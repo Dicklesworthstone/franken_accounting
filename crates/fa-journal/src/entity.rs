@@ -13,7 +13,7 @@
 //! across entities — cross-entity entries balance each entity through its
 //! intercompany due-to/due-from accounts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_model::{LEGAL_ENTITY_DIMENSION, LegPayload};
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
@@ -109,6 +109,7 @@ pub(crate) fn leg_entities(
                     ),
                 )
                 .at("leg", i)
+                .at("dimension", fa_model::LEGAL_ENTITY_DIMENSION_CODE)
                 .because(Why::Law("FA-INV-01.dimensions".to_string()))
                 .or_field_change(
                     format!("legs[{i}].entity"),
@@ -120,6 +121,70 @@ pub(crate) fn leg_entities(
         out.push(entity);
     }
     Ok(out)
+}
+
+/// The legal entity a numbered document belongs to (bead fa-r8zg.38), so that
+/// one document has one identity however it was typed: the entity its legs
+/// name, or the book's only declared entity when they name none, or `None` in
+/// a book that declares none. A document whose legs belong to several
+/// entities has no single owner of its number, so the caller names it, and a
+/// name that none of the legs carries is refused.
+pub fn document_entity(
+    spec: &BookSpec,
+    legs: &[LegPayload],
+    named: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    const LAW: &str = "plan §4.1 (LegalEntity); fa-r8zg.38 (a document number belongs to one legal entity, the one its legs post for)";
+    let resolved = leg_entities(spec, legs).map_err(|error| match error {
+        LegEntityError::Refused(refusal) => refusal,
+        LegEntityError::OtherDimension => Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            "a leg of this document carries a dimension that is not registered",
+            LAW,
+            "name only registered dimensions on the document's legs (fa dimension list)",
+        ),
+    })?;
+    let carried: BTreeSet<Option<String>> = resolved.into_iter().collect();
+    let codes: Vec<&str> = carried.iter().flatten().map(String::as_str).collect();
+    match named {
+        Some(code) if codes.contains(&code) => Ok(Some(code.to_string())),
+        Some(code) => Err(Refusal::new(
+            code::ENTITY_UNDECLARED,
+            exit::REFUSAL,
+            if codes.is_empty() {
+                format!(
+                    "the document names legal entity `{code}`, but this book declares no legal entities"
+                )
+            } else {
+                format!(
+                    "the document names legal entity `{code}`, but its legs post for {}",
+                    codes.join(", ")
+                )
+            },
+            LAW,
+            "name the entity on every leg of the document, or leave it out of `document`: it is then taken from the legs",
+        )),
+        None if codes.len() > 1 => Err(Refusal::new(
+            code::DIMENSION_MISSING,
+            exit::REFUSAL,
+            format!(
+                "the legs of this document post for {} legal entities ({}), so its number has no single owner",
+                codes.len(),
+                codes.join(", ")
+            ),
+            LAW,
+            format!(
+                "name the entity whose document this is: `document.entity`, one of {}",
+                codes.join(", ")
+            ),
+        )
+        .or_field_change(
+            "document.entity".to_string(),
+            codes.iter().map(|code| (*code).to_string()).collect(),
+        )),
+        None => Ok(codes.first().map(|code| (*code).to_string())),
+    }
 }
 
 /// The per-`(unit, entity)` balance law (FA-INV-01 `per-entity`): `Ok(None)`

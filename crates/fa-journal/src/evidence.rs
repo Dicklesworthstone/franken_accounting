@@ -71,6 +71,20 @@ pub const DOCUMENT_SIGNATURE_DOMAIN: &[u8] = b"fa:document-signature:v1";
 /// (plan §9.3, bead `fa-81lu`).
 pub const CONNECTOR_TRANSCRIPT_DOMAIN: &[u8] = b"fa:connector-transcript:v1";
 
+/// Domain-separated Ed25519 signature message prefix for authenticated
+/// external `Connector` transcripts (plan §9.3, bead `fa-r8zg.25`).
+pub const CONNECTOR_SIGNATURE_DOMAIN: &[u8] = b"fa:connector-transcript-signature:v1";
+
+/// Domain-separated canonical payload prefix for stored/bundled connector
+/// transcript attestations (`fa-r8zg.25`).
+pub const CONNECTOR_ATTESTATION_DOMAIN: &[u8] = b"fa:connector-attestation:v1";
+
+/// Wire version of [`SignedConnectorAttestation`].
+pub const CONNECTOR_ATTESTATION_VERSION: u16 = 1;
+
+/// Maximum UTF-8 byte length of a connector metadata string field.
+pub const MAX_CONNECTOR_FIELD_BYTES: usize = 128;
+
 /// Maximum canonical transcript byte length accepted for `Connector` intake.
 pub const MAX_CONNECTOR_TRANSCRIPT_BYTES: usize = 64 * 1024;
 
@@ -112,19 +126,22 @@ pub fn connector_transcript_digest(
 }
 
 /// Cryptographic proof for `ThirdPartySigned` document provenance (plan §9.3,
-/// bead `fa-81lu`): an Ed25519 signature over [`document_signature_message`]
-/// by a key registered in the book's active `TrustAnchorSet` (`WitnessPolicy`).
+/// bead `fa-81lu`, `fa-r8zg.22`): an Ed25519 signature over
+/// [`document_signature_message`] by a key registered with
+/// `KEY_PURPOSE_DOCUMENT_SIGNER` in the book's active `TrustAnchorSet`,
+/// matching the document kind and `signer_party`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThirdPartySignatureProof {
-    /// Raw 32-byte Ed25519 public key (must match an active `TrustAnchorSet` key).
+    /// Raw 32-byte Ed25519 public key (must match an active `document_signer` anchor).
     pub public_key: [u8; 32],
     /// Raw 64-byte Ed25519 signature over [`document_signature_message`].
     pub signature: [u8; 64],
+    /// Party the external signer speaks for (must equal the anchor's `signer_party`).
+    pub signer_party: Option<String>,
 }
 
 /// Cryptographic proof for `Connector` document provenance (plan §9.3,
-/// bead `fa-81lu`): a registered intake connector's retrieval transcript
-/// bound by [`connector_transcript_digest`].
+/// bead `fa-81lu`): an unkeyed retrieval transcript (refused under `fa-r8zg.16`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorTranscriptProof {
     /// Registered connector name (`registries/intake_sources.toml [[connector]]`).
@@ -137,13 +154,252 @@ pub struct ConnectorTranscriptProof {
     pub transcript_digest: [u8; 32],
 }
 
+/// Authenticated Ed25519-signed connector transcript proof (`fa-r8zg.25`).
+///
+/// The connector holds an external Ed25519 key enrolled in the book's active
+/// `TrustAnchorSet` (`WitnessPolicy`) with `KeyPurpose::Connector` and an
+/// explicit [`crate::witness_policy::ConnectorKeyScope`] limiting its connector
+/// name, document kinds, parties, and accounts. The signature binds book id,
+/// connector name and version, document kind, party, account, document
+/// commitment, transcript digest, retrieval time, and a per-connector
+/// sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedConnectorTranscriptProof {
+    /// Registered connector name (`registries/intake_sources.toml [[connector]]`).
+    pub connector_name: String,
+    /// Registered connector version.
+    pub connector_version: String,
+    /// Raw 32-byte Ed25519 public key enrolled with `connector` purpose.
+    pub public_key: [u8; 32],
+    /// Non-empty canonical transcript bytes (`1..=MAX_CONNECTOR_TRANSCRIPT_BYTES`).
+    pub transcript: Vec<u8>,
+    /// Expected [`connector_transcript_digest`] binding this transcript to `doc_commit`.
+    pub transcript_digest: [u8; 32],
+    /// Retrieval timestamp (Unix seconds, strictly positive) bound by the signature.
+    pub retrieval_time_unix_secs: i64,
+    /// Per-connector sequence number (strictly positive); reuse on any other
+    /// document or transcript is refused as a replay.
+    pub connector_sequence: u64,
+    /// Party the connector vouches this document came from (checked against scope).
+    pub party: String,
+    /// Account code the connector vouches this document covers (checked against scope).
+    pub account_code: String,
+    /// Raw 64-byte Ed25519 signature over [`connector_transcript_signature_message`].
+    pub signature: [u8; 64],
+}
+
+/// Stored and bundle-portable signed connector attestation (`fa:connector-attestation:v1`,
+/// bead `fa-r8zg.25`). Carries every signed metadata field and signature so
+/// `fa-verify` can check the `Connector` grade offline without the book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedConnectorAttestation {
+    pub book_id: Id128,
+    pub connector_name: String,
+    pub connector_version: String,
+    pub public_key: [u8; 32],
+    pub document_kind: u8,
+    pub party: String,
+    pub account_code: String,
+    pub doc_commit: [u8; 32],
+    pub transcript_digest: [u8; 32],
+    pub retrieval_time_unix_secs: i64,
+    pub connector_sequence: u64,
+    pub signature: [u8; 64],
+}
+
+impl SignedConnectorAttestation {
+    #[must_use]
+    pub fn key_id(&self) -> [u8; 32] {
+        crate::witness_policy::witness_signer_key_id(&self.public_key)
+    }
+
+    #[must_use]
+    pub fn signature_message(&self) -> [u8; 32] {
+        connector_transcript_signature_message(
+            self.book_id,
+            &self.connector_name,
+            &self.connector_version,
+            self.document_kind,
+            &self.party,
+            &self.account_code,
+            &self.doc_commit,
+            &self.transcript_digest,
+            self.retrieval_time_unix_secs,
+            self.connector_sequence,
+        )
+    }
+
+    /// Canonical wire bytes (`fa:connector-attestation:v1`).
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
+        let mut w = Writer::with_capacity(256);
+        w.u16(CONNECTOR_ATTESTATION_VERSION)
+            .fixed(&self.book_id.0)
+            .str(&self.connector_name)
+            .str(&self.connector_version)
+            .fixed(&self.public_key)
+            .u8(self.document_kind)
+            .str(&self.party)
+            .str(&self.account_code)
+            .fixed(&self.doc_commit)
+            .fixed(&self.transcript_digest)
+            .i64(self.retrieval_time_unix_secs)
+            .u64(self.connector_sequence)
+            .fixed(&self.signature);
+        w.finish().map_err(|e| KernelError::Model(e.into()))
+    }
+
+    /// Decode canonical `fa:connector-attestation:v1` bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.u16("connector_attestation.version")? != CONNECTOR_ATTESTATION_VERSION {
+            return Err(r.invalid("connector_attestation.version"));
+        }
+        let book_id = Id128(r.fixed("connector_attestation.book_id")?);
+        let connector_name = r
+            .str(
+                MAX_CONNECTOR_FIELD_BYTES,
+                "connector_attestation.connector_name",
+            )?
+            .to_string();
+        let connector_version = r
+            .str(
+                MAX_CONNECTOR_FIELD_BYTES,
+                "connector_attestation.connector_version",
+            )?
+            .to_string();
+        let public_key = r.fixed("connector_attestation.public_key")?;
+        let document_kind = r.u8("connector_attestation.document_kind")?;
+        let party = r
+            .str(MAX_CONNECTOR_FIELD_BYTES, "connector_attestation.party")?
+            .to_string();
+        let account_code = r
+            .str(
+                MAX_CONNECTOR_FIELD_BYTES,
+                "connector_attestation.account_code",
+            )?
+            .to_string();
+        let doc_commit = r.fixed("connector_attestation.doc_commit")?;
+        let transcript_digest = r.fixed("connector_attestation.transcript_digest")?;
+        let retrieval_time_unix_secs = r.i64("connector_attestation.retrieval_time_unix_secs")?;
+        let connector_sequence = r.u64("connector_attestation.connector_sequence")?;
+        let signature = r.fixed("connector_attestation.signature")?;
+        r.finish()?;
+        Ok(Self {
+            book_id,
+            connector_name,
+            connector_version,
+            public_key,
+            document_kind,
+            party,
+            account_code,
+            doc_commit,
+            transcript_digest,
+            retrieval_time_unix_secs,
+            connector_sequence,
+            signature,
+        })
+    }
+
+    /// Content-addressed digest of this signed connector attestation.
+    pub fn digest(&self) -> Result<[u8; 32], KernelError> {
+        Ok(domain_digest(
+            CONNECTOR_ATTESTATION_DOMAIN,
+            &[&self.canonical_bytes()?],
+        ))
+    }
+
+    /// Honest epistemic statement for `fa explain evidence` (`fa-r8zg.25` item 5).
+    #[must_use]
+    pub fn explanation(&self) -> String {
+        format!(
+            "Connector grade: the holder of connector key {} (`{}` v{}, sequence {}, retrieved at unix {}, party `{}`, account `{}`) vouched for these bytes (transcript digest {}). It does not prove that the remote system was honest.",
+            hex(&self.key_id()),
+            self.connector_name,
+            self.connector_version,
+            self.connector_sequence,
+            self.retrieval_time_unix_secs,
+            self.party,
+            self.account_code,
+            hex(&self.transcript_digest),
+        )
+    }
+}
+
+/// Exact domain-separated Ed25519 signature message for a signed external
+/// connector transcript (`fa-r8zg.25`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn connector_transcript_signature_message(
+    book_id: Id128,
+    connector_name: &str,
+    connector_version: &str,
+    document_kind: u8,
+    party: &str,
+    account_code: &str,
+    doc_commit: &[u8; 32],
+    transcript_digest: &[u8; 32],
+    retrieval_time_unix_secs: i64,
+    connector_sequence: u64,
+) -> [u8; 32] {
+    domain_digest(
+        CONNECTOR_SIGNATURE_DOMAIN,
+        &[
+            &book_id.0,
+            connector_name.as_bytes(),
+            connector_version.as_bytes(),
+            &[document_kind],
+            party.as_bytes(),
+            account_code.as_bytes(),
+            doc_commit,
+            transcript_digest,
+            &retrieval_time_unix_secs.to_le_bytes(),
+            &connector_sequence.to_le_bytes(),
+        ],
+    )
+}
+
+/// Target-derived replay-protection slot for one `(book, connector_key_id,
+/// connector_name, connector_sequence)` tuple (`fa-r8zg.25`).
+#[must_use]
+pub fn connector_seq_slot_vid(
+    book_id: Id128,
+    connector_key_id: &[u8; 32],
+    connector_name: &str,
+    connector_sequence: u64,
+) -> VId {
+    let d = domain_digest(
+        b"fa:vid:connector-seq:v1",
+        &[
+            &book_id.0,
+            connector_key_id,
+            connector_name.as_bytes(),
+            &connector_sequence.to_le_bytes(),
+        ],
+    );
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&d[..16]);
+    VId(u128::from_le_bytes(lo))
+}
+
+/// Target-derived slot storing the signed connector attestation associated
+/// with `(book_id, doc_commit)` for bundle assembly and `fa explain evidence`
+/// (`fa-r8zg.25`).
+#[must_use]
+pub fn connector_doc_proof_vid(book_id: Id128, doc_commit: &[u8; 32]) -> VId {
+    let d = domain_digest(b"fa:vid:connector-doc-proof:v1", &[&book_id.0, doc_commit]);
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&d[..16]);
+    VId(u128::from_le_bytes(lo))
+}
+
 /// Cryptographic receipt proof elevating an intake to a non-self-sourced
-/// receipt-derived provenance grade (`ThirdPartySigned` or `Connector`,
-/// plan §9.3, bead `fa-81lu`).
+/// receipt-derived provenance grade (`ThirdPartySigned`, `Connector`, or
+/// `SignedConnector`, plan §9.3, beads `fa-81lu`, `fa-r8zg.25`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentProvenanceProof {
     ThirdPartySigned(ThirdPartySignatureProof),
     Connector(ConnectorTranscriptProof),
+    SignedConnector(SignedConnectorTranscriptProof),
 }
 
 impl DocumentProvenanceProof {
@@ -152,7 +408,7 @@ impl DocumentProvenanceProof {
     pub fn grade_name(&self) -> &'static str {
         match self {
             Self::ThirdPartySigned(_) => "ThirdPartySigned",
-            Self::Connector(_) => "Connector",
+            Self::Connector(_) | Self::SignedConnector(_) => "Connector",
         }
     }
 }
@@ -800,15 +1056,17 @@ pub(crate) fn intake_check_admitting(
 /// typed `FA-REF-084` (`GRADE_UNVERIFIED`, exit 3) refusal on any missing
 /// anchor set, unknown key, invalid signature, unregistered connector, or
 /// mismatched transcript digest.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
     policy: &EvidencePolicy,
+    document_kind: u8,
     doc_commit: &[u8; 32],
     proof: &DocumentProvenanceProof,
     verifier: &dyn SignatureVerifier,
-) -> Outcome<(u8, Option<IntakeSource>)> {
+) -> Outcome<(u8, Option<IntakeSource>, Option<SignedConnectorAttestation>)> {
     let grade_name = proof.grade_name();
     let grade = policy.grade_by_name(grade_name).ok_or_else(|| {
         KernelError::Corrupt(format!("evidence policy has no {grade_name} grade"))
@@ -821,25 +1079,29 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
                     code::GRADE_UNVERIFIED,
                     exit::REFUSAL,
                     "ThirdPartySigned requires an active journaled TrustAnchorSet (WitnessPolicy), and none is active in this book",
-                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-81lu)",
-                    "activate a WitnessPolicy with the external signer's Ed25519 key under dual Human control, or upload honestly as HumanUpload/AgentUpload",
+                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-81lu, fa-r8zg.22)",
+                    "activate a WitnessPolicy with a document_signer Ed25519 key under dual Human control, or upload honestly as HumanUpload/AgentUpload",
                 )));
             }
             let key_id = crate::witness_policy::witness_signer_key_id(&sig.public_key);
-            if !crate::witness_policy::witness_authorized_for_checkpoint(
+            let decision = crate::witness_policy::check_document_signer(
                 &chain,
                 txn.basis(),
                 &key_id,
-            ) {
+                document_kind,
+                sig.signer_party.as_deref(),
+            );
+            if !decision.admitted {
                 return Ok(Err(Refusal::new(
                     code::GRADE_UNVERIFIED,
                     exit::REFUSAL,
                     format!(
-                        "signer key {} is not authorized by the book's active TrustAnchorSet (WitnessPolicy)",
-                        hex(&key_id)
+                        "signer key {} is not authorized by the book's active TrustAnchorSet (WitnessPolicy) for document_signer: {}",
+                        hex(&key_id),
+                        decision.reason
                     ),
-                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-81lu)",
-                    "sign the document with an active TrustAnchorSet key, rotate the WitnessPolicy under dual Human control, or upload honestly as HumanUpload/AgentUpload",
+                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-81lu, fa-r8zg.22: only active document_signer anchors matching kind and party may mint ThirdPartySigned)",
+                    "sign the document with an active document_signer anchor scoped to this document kind and party (--signer-key <64-hex>@<party>), rotate the WitnessPolicy under dual Human control, or upload honestly as HumanUpload/AgentUpload",
                 )));
             }
             let msg = document_signature_message(book.book_id, doc_commit);
@@ -856,7 +1118,7 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
                     "obtain a valid RFC 8032 Ed25519 signature over fa:document-signature:v1 for this book and document commitment",
                 )));
             }
-            Ok(Ok((grade.tag, None)))
+            Ok(Ok((grade.tag, None, None)))
         }
         DocumentProvenanceProof::Connector(conn) => Ok(Err(Refusal::new(
             code::GRADE_UNVERIFIED,
@@ -868,9 +1130,252 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
                 conn.transcript.len(),
             ),
             "plan §9.3; FA-INV-05 (bead fa-r8zg.16: raising provenance above the session's upload grade requires an authenticated external signature; see fa-r8zg.25)",
-            "upload honestly as HumanUpload or AgentUpload (with an independent Human Reviewed attestation where required), or use ThirdPartySigned with an active TrustAnchorSet Ed25519 signature",
+            "upload honestly as HumanUpload or AgentUpload (with an independent Human Reviewed attestation where required), or supply a SignedConnector proof from an enrolled connector key",
         ))),
+        DocumentProvenanceProof::SignedConnector(conn) => {
+            let valid_text = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= MAX_CONNECTOR_FIELD_BYTES
+                    && s.trim() == s
+                    && !s.chars().any(char::is_control)
+            };
+            if !valid_text(&conn.connector_name)
+                || !valid_text(&conn.connector_version)
+                || !valid_text(&conn.party)
+                || !valid_text(&conn.account_code)
+            {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    "SignedConnector metadata (connector_name, connector_version, party, account_code) must be trimmed non-empty UTF-8 strings",
+                    "plan §9.3; FA-INV-05 (bead fa-r8zg.25)",
+                    "supply valid registered connector metadata, party, and account code",
+                )));
+            }
+            if conn.retrieval_time_unix_secs <= 0 || conn.connector_sequence == 0 {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "SignedConnector retrieval_time ({}) and sequence ({}) must both be strictly positive",
+                        conn.retrieval_time_unix_secs, conn.connector_sequence
+                    ),
+                    "plan §9.3; FA-INV-05 (bead fa-r8zg.25)",
+                    "supply a positive Unix retrieval timestamp and a strictly positive per-connector sequence number",
+                )));
+            }
+            if conn.transcript.is_empty() || conn.transcript.len() > MAX_CONNECTOR_TRANSCRIPT_BYTES
+            {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "SignedConnector transcript length ({} bytes) must be in 1..={MAX_CONNECTOR_TRANSCRIPT_BYTES}",
+                        conn.transcript.len()
+                    ),
+                    "plan §9.3; FA-INV-05 (bead fa-r8zg.25)",
+                    "supply the non-empty canonical retrieval transcript matching transcript_digest",
+                )));
+            }
+            let source = IntakeSource::Connector {
+                name: conn.connector_name.clone(),
+                version: conn.connector_version.clone(),
+            };
+            if let Err(refusal) = crate::custody::admit_source(&source) {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "connector `{}` version `{}` is not registered in intake_sources.toml: {}",
+                        conn.connector_name, conn.connector_version, refusal.message
+                    ),
+                    "plan §9.3; registries/intake_sources.toml (bead fa-r8zg.25)",
+                    "register the connector in intake_sources.toml or use an enrolled registered connector",
+                )));
+            }
+            let expected_td = connector_transcript_digest(
+                book.book_id,
+                &conn.connector_name,
+                &conn.connector_version,
+                doc_commit,
+                &conn.transcript,
+            );
+            if expected_td != conn.transcript_digest {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "SignedConnector transcript digest mismatch for `{}` seq {}: expected {}, supplied {}",
+                        conn.connector_name,
+                        conn.connector_sequence,
+                        hex(&expected_td),
+                        hex(&conn.transcript_digest)
+                    ),
+                    "plan §9.3; FA-INV-05 (bead fa-r8zg.25: transcript bytes must reproduce transcript_digest)",
+                    "submit the unmodified retrieval transcript whose fa:connector-transcript:v1 digest was signed",
+                )));
+            }
+            let chain = crate::witness_policy::witness_policy_chain_in_txn(txn, db, book)?;
+            if chain.is_empty() {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    "SignedConnector requires an active journaled TrustAnchorSet (WitnessPolicy) with a scoped connector key, and none is active in this book",
+                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-r8zg.25)",
+                    "activate a WitnessPolicy with a scoped connector Ed25519 key under dual Human control",
+                )));
+            }
+            let key_id = crate::witness_policy::witness_signer_key_id(&conn.public_key);
+            let decision = crate::witness_policy::check_connector_transcript_key(
+                &chain,
+                txn.basis(),
+                &key_id,
+                &conn.connector_name,
+                document_kind,
+                &conn.party,
+                &conn.account_code,
+            );
+            if !decision.admitted {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "connector key {} is not authorized by the book's active TrustAnchorSet for `{}` (kind {document_kind}, party `{}`, account `{}`): {}",
+                        hex(&key_id),
+                        conn.connector_name,
+                        conn.party,
+                        conn.account_code,
+                        decision.reason
+                    ),
+                    "plan §9.3, §13.5, Appendix A TrustAnchorSet (bead fa-r8zg.25: only active scoped connector keys may mint Connector)",
+                    "sign with an active connector-purpose key whose registered scope covers this connector, document kind, party, and account",
+                )));
+            }
+            let attestation = SignedConnectorAttestation {
+                book_id: book.book_id,
+                connector_name: conn.connector_name.clone(),
+                connector_version: conn.connector_version.clone(),
+                public_key: conn.public_key,
+                document_kind,
+                party: conn.party.clone(),
+                account_code: conn.account_code.clone(),
+                doc_commit: *doc_commit,
+                transcript_digest: conn.transcript_digest,
+                retrieval_time_unix_secs: conn.retrieval_time_unix_secs,
+                connector_sequence: conn.connector_sequence,
+                signature: conn.signature,
+            };
+            let msg = attestation.signature_message();
+            if !verifier.verify_ed25519(&conn.public_key, &msg, &conn.signature) {
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "SignedConnector Ed25519 signature by key {} did not verify for book {}, connector `{}` seq {}, doc {}",
+                        hex(&key_id),
+                        hex(&book.book_id.0),
+                        conn.connector_name,
+                        conn.connector_sequence,
+                        hex(doc_commit)
+                    ),
+                    "plan §9.3, §13.5 (bead fa-r8zg.25: signature binds book, connector, scope, doc_commit, transcript_digest, retrieval_time, and sequence)",
+                    "obtain a valid RFC 8032 Ed25519 signature over fa:connector-transcript-signature:v1 for this book and document",
+                )));
+            }
+            let seq_slot = connector_seq_slot_vid(
+                book.book_id,
+                &key_id,
+                &conn.connector_name,
+                conn.connector_sequence,
+            );
+            if let Some(existing_row) = txn.vertex(db, seq_slot)? {
+                let raw = crate::rows::bytes(&existing_row, property::FA_PAYLOAD, "connector_seq")?;
+                let stored = SignedConnectorAttestation::decode(&raw)
+                    .map_err(|e| KernelError::Model(e.into()))?;
+                if stored == attestation {
+                    // Exact idempotent retry of the same signed connector upload:
+                    // fall through to `txn.vertex(db, document_vid)` which returns
+                    // `AlreadyRecorded` without re-staging the sequence slot.
+                    return Ok(Ok((grade.tag, Some(source), None)));
+                }
+                return Ok(Err(Refusal::new(
+                    code::GRADE_UNVERIFIED,
+                    exit::REFUSAL,
+                    format!(
+                        "connector transcript replay refused: connector `{}` key {} already committed sequence {} for document {} (transcript {})",
+                        conn.connector_name,
+                        hex(&key_id),
+                        conn.connector_sequence,
+                        hex(&stored.doc_commit),
+                        hex(&stored.transcript_digest)
+                    ),
+                    "plan §9.3; FA-INV-05 (bead fa-r8zg.25: a repeated per-connector sequence number for a different document or transcript is a replay)",
+                    "issue a fresh strictly unused sequence number from the connector, or retry the exact original upload verbatim",
+                )));
+            }
+            Ok(Ok((grade.tag, Some(source), Some(attestation))))
+        }
     }
+}
+
+/// Stage the immutable per-connector replay slot and document-keyed signed
+/// connector attestation inside the intake `WriteTxn` (`fa-r8zg.25`).
+pub(crate) fn stage_connector_attestation(
+    batch: &mut WriteBatch,
+    book: &BookContext,
+    attestation: &SignedConnectorAttestation,
+) -> Result<(), KernelError> {
+    let payload = attestation.canonical_bytes()?;
+    let digest = attestation.digest()?;
+    let key_id = attestation.key_id();
+    let seq_vid = connector_seq_slot_vid(
+        book.book_id,
+        &key_id,
+        &attestation.connector_name,
+        attestation.connector_sequence,
+    );
+    let doc_proof_vid = connector_doc_proof_vid(book.book_id, &attestation.doc_commit);
+    let mut seq_props = vec![
+        (
+            property::FA_PAYLOAD,
+            scalar_bytes("_fa_payload", payload.clone())?,
+        ),
+        (
+            property::FA_DIGEST,
+            scalar_bytes("_fa_digest", digest.to_vec())?,
+        ),
+        (
+            property::BOOK_ID,
+            scalar_bytes("book_id", book.book_id.0.to_vec())?,
+        ),
+    ];
+    seq_props.sort_by_key(|(k, _)| k.0);
+    batch.create_vertex(seq_vid, vec![label::REDACTED_VIEW], seq_props.clone());
+    batch.create_vertex(doc_proof_vid, vec![label::REDACTED_VIEW], seq_props);
+    Ok(())
+}
+
+/// Read the signed connector attestation bound to `(book_id, doc_commit)` at
+/// current frontier, if this document entered via an authenticated connector
+/// transcript (`fa-r8zg.25`).
+pub fn read_connector_attestation<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book_id: Id128,
+    doc_commit: &[u8; 32],
+) -> Result<Option<SignedConnectorAttestation>, KernelError> {
+    let vid = connector_doc_proof_vid(book_id, doc_commit);
+    let Some(row) = db.vertex(vid)? else {
+        return Ok(None);
+    };
+    let raw = crate::rows::bytes(&row, property::FA_PAYLOAD, "connector_doc_proof")?;
+    let att = SignedConnectorAttestation::decode(&raw).map_err(|e| KernelError::Model(e.into()))?;
+    if att.book_id != book_id || &att.doc_commit != doc_commit {
+        return Err(KernelError::Corrupt(format!(
+            "connector proof slot {:032x} does not match book/document commitment",
+            vid.0
+        )));
+    }
+    Ok(Some(att))
 }
 
 /// Stage a new Document vertex with its payload, mirrors and `custody_len`
@@ -1915,7 +2420,7 @@ pub(crate) fn integrity_label_admits(
         return false;
     };
     if externally_signed {
-        return obtained.name == "ThirdPartySigned";
+        return obtained.name == "ThirdPartySigned" || obtained.name == "Connector";
     }
     let Some(session) = policy.grade_by_tag(session_grade) else {
         return false;
@@ -3483,7 +3988,6 @@ fn third_party_signed_requires_trusted_key() {
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
     use crate::genesis::{BookSpec, create_book};
-    use crate::policy::record_approval_for;
     use crate::upload::{UploadRequest, upload_document, upload_verified_document};
     use crate::witness_policy::{
         WitnessAnchor, WitnessPolicyActivationRequest, WitnessPolicyRecord,
@@ -3546,6 +4050,7 @@ fn third_party_signed_requires_trusted_key() {
     let trusted_proof = DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
         public_key: TRUSTED_PK,
         signature: test_sign(&TRUSTED_PK, &msg),
+        signer_party: Some("bank-alpha".into()),
     });
 
     // 1. Negative: before any TrustAnchorSet (WitnessPolicy) is active,
@@ -3575,13 +4080,18 @@ fn third_party_signed_requires_trusted_key() {
     assert_eq!(db.frontier().unwrap(), before);
 
     // Activate a real journaled TrustAnchorSet (WitnessPolicy) with TRUSTED_PK
-    // under dual Human control.
+    // enrolled specifically as a `document_signer` for BankStatement / bank-alpha.
     let wp_record = WitnessPolicyRecord::new(
         book.book_id,
         0,
         None,
-        1,
-        vec![WitnessAnchor::new(TRUSTED_PK, "bank-trust-anchor")],
+        0,
+        vec![WitnessAnchor::document_signer(
+            TRUSTED_PK,
+            "bank-trust-anchor",
+            vec![bank_kind],
+            "bank-alpha",
+        )],
         None,
         "Admit external bank signing trust anchor",
     );
@@ -3622,24 +4132,30 @@ fn third_party_signed_requires_trusted_key() {
     )
     .unwrap();
     let app_a = runtime
-        .block_on(record_approval_for(
+        .block_on(crate::signed_approval::approve(
             &mut db,
             &ctx,
             &book,
-            cap_a,
-            &wp_proposal,
-            1,
+            crate::policy::ApprovalRequest {
+                capability: cap_a,
+                approved_proposal_digest: wp_proposal.proposal_digest().unwrap(),
+                role: 1,
+            },
+            Some(&wp_proposal),
         ))
         .unwrap()
         .unwrap();
     let app_b = runtime
-        .block_on(record_approval_for(
+        .block_on(crate::signed_approval::approve(
             &mut db,
             &ctx,
             &book,
-            cap_b,
-            &wp_proposal,
-            1,
+            crate::policy::ApprovalRequest {
+                capability: cap_b,
+                approved_proposal_digest: wp_proposal.proposal_digest().unwrap(),
+                role: 1,
+            },
+            Some(&wp_proposal),
         ))
         .unwrap()
         .unwrap();
@@ -3665,6 +4181,7 @@ fn third_party_signed_requires_trusted_key() {
     let unknown_proof = DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
         public_key: UNKNOWN_PK,
         signature: test_sign(&UNKNOWN_PK, &msg),
+        signer_party: Some("bank-alpha".into()),
     });
     let err_unknown = runtime
         .block_on(upload_verified_document(
@@ -3712,6 +4229,7 @@ fn third_party_signed_requires_trusted_key() {
             &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
                 public_key: TRUSTED_PK,
                 signature: bad_sig,
+                signer_party: Some("bank-alpha".into()),
             }),
             &TestEd25519Verifier,
         ))
@@ -3796,6 +4314,7 @@ fn third_party_signed_requires_trusted_key() {
             &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
                 public_key: TRUSTED_PK,
                 signature: test_sign(&TRUSTED_PK, &launder_msg),
+                signer_party: Some("bank-alpha".into()),
             }),
             &TestEd25519Verifier,
         ))
@@ -4034,7 +4553,6 @@ fn grade_never_exceeds_session_without_external_signature() {
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
     use crate::genesis::{BookSpec, create_book};
-    use crate::policy::record_approval_for;
     use crate::upload::{UploadRequest, upload_document, upload_verified_document};
     use crate::witness_policy::{
         WitnessAnchor, WitnessPolicyActivationRequest, WitnessPolicyRecord,
@@ -4089,8 +4607,13 @@ fn grade_never_exceeds_session_without_external_signature() {
         book.book_id,
         0,
         None,
-        1,
-        vec![WitnessAnchor::new(TRUSTED_PK, "bank-signer")],
+        0,
+        vec![WitnessAnchor::document_signer(
+            TRUSTED_PK,
+            "bank-signer",
+            vec![bank_kind],
+            "bank-alpha",
+        )],
         None,
         "test trust anchor",
     );
@@ -4114,24 +4637,30 @@ fn grade_never_exceeds_session_without_external_signature() {
     let cap_a = Capability::new(VId(2), Profile::Human, &[fa_policy::Op::Approve], VId(2)).unwrap();
     let cap_b = Capability::new(VId(3), Profile::Human, &[fa_policy::Op::Approve], VId(3)).unwrap();
     let app_a = runtime
-        .block_on(record_approval_for(
+        .block_on(crate::signed_approval::approve(
             &mut db,
             &ctx,
             &book,
-            cap_a,
-            &wp_proposal,
-            1,
+            crate::policy::ApprovalRequest {
+                capability: cap_a,
+                approved_proposal_digest: wp_proposal.proposal_digest().unwrap(),
+                role: 1,
+            },
+            Some(&wp_proposal),
         ))
         .unwrap()
         .unwrap();
     let app_b = runtime
-        .block_on(record_approval_for(
+        .block_on(crate::signed_approval::approve(
             &mut db,
             &ctx,
             &book,
-            cap_b,
-            &wp_proposal,
-            1,
+            crate::policy::ApprovalRequest {
+                capability: cap_b,
+                approved_proposal_digest: wp_proposal.proposal_digest().unwrap(),
+                role: 1,
+            },
+            Some(&wp_proposal),
         ))
         .unwrap()
         .unwrap();
@@ -4164,14 +4693,21 @@ fn grade_never_exceeds_session_without_external_signature() {
                     grade.name
                 );
             }
+            let admitted_signed = integrity_label_admits(&policy, session, grade.tag, true);
+            assert_eq!(
+                admitted_signed,
+                grade.name == "ThirdPartySigned" || grade.name == "Connector",
+                "only ThirdPartySigned and Connector may be admitted via external signature: obtained={}",
+                grade.name
+            );
             if grade.name == "Connector" {
                 assert!(
-                    !integrity_label_admits(&policy, session, grade.tag, false),
+                    !admitted_unsigned,
                     "Connector must never be admitted unsigned"
                 );
                 assert!(
-                    !integrity_label_admits(&policy, session, grade.tag, true),
-                    "Connector has no external signature verifier yet (fa-r8zg.25)"
+                    admitted_signed,
+                    "signed Connector transcript is admitted for cryptographic verification (fa-r8zg.25)"
                 );
             }
         }
@@ -4292,6 +4828,7 @@ fn grade_never_exceeds_session_without_external_signature() {
                     &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
                         public_key: UNTRUSTED_PK,
                         signature: test_sign(&UNTRUSTED_PK, &umsg),
+                        signer_party: Some("bank-alpha".into()),
                     }),
                     &TestEd25519Verifier,
                 ))
@@ -4323,6 +4860,7 @@ fn grade_never_exceeds_session_without_external_signature() {
                 &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
                     public_key: TRUSTED_PK,
                     signature: test_sign(&TRUSTED_PK, &smsg),
+                    signer_party: Some("bank-alpha".into()),
                 }),
                 &TestEd25519Verifier,
             ))
@@ -4335,4 +4873,1342 @@ fn grade_never_exceeds_session_without_external_signature() {
             assert!(!self_sourced(&policy, added.grade));
         }
     }
+}
+
+/// Acceptance test for `fa-r8zg.22`: a `checkpoint_witness` key enrolled in a
+/// v1/v2 WitnessPolicy can NEVER grade a document `ThirdPartySigned`; cross-domain
+/// checkpoint signatures never verify as document signatures; a `document_signer`
+/// key is scoped strictly to its kind and party; and rotating a key out preserves
+/// previously graded documents while refusing new intakes by the retired key.
+#[cfg(test)]
+#[test]
+fn checkpoint_witness_key_cannot_grade_a_document_third_party_signed() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{Erasable, Id128, Oid, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_policy::{Capability, Profile};
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::genesis::{BookSpec, create_book};
+    use crate::upload::{UploadRequest, upload_verified_document};
+    use crate::witness_policy::{
+        WitnessAnchor, WitnessPolicyActivationRequest, WitnessPolicyRecord,
+        activate_witness_policy, witness_policy_proposal,
+    };
+
+    const PREPARER: VId = VId(401);
+    const APPROVER_A: VId = VId(402);
+    const APPROVER_B: VId = VId(403);
+    const AGENT: VId = VId(404);
+    const PUBLISHER_PK: [u8; 32] = [0x90; 32];
+    const WITNESS_PK: [u8; 32] = [0x91; 32];
+    const BANK_A_PK: [u8; 32] = [0x92; 32];
+    const CONNECTOR_PK: [u8; 32] = [0x93; 32];
+
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0xb1; 32],
+        DatabaseSecurityNamespaceId([0xb2; 32]),
+        [0xb3; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    let units = UnitRegistry::with_defaults();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let symbols = SymbolTable::compiled();
+    let spec = BookSpec {
+        book_id: Id128([0xb4; 16]),
+        name: "Key purpose separation book".into(),
+        base_unit: units.lookup("USD").unwrap(),
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    runtime
+        .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .unwrap();
+    let book = BookContext {
+        book_id: spec.book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0xb5; 32]),
+        symbols,
+    };
+
+    let policy = EvidencePolicy::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let invoice_kind = policy.kind_by_name("Invoice").unwrap().tag;
+    let signed_tag = policy.grade_by_name("ThirdPartySigned").unwrap().tag;
+
+    let cap_prep = Capability::new(
+        PREPARER,
+        Profile::Human,
+        &[fa_policy::Op::RuleChange],
+        PREPARER,
+    )
+    .unwrap();
+    let cap_a = Capability::new(
+        APPROVER_A,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_A,
+    )
+    .unwrap();
+    let cap_b = Capability::new(
+        APPROVER_B,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_B,
+    )
+    .unwrap();
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[fa_policy::Op::Post], AGENT).unwrap();
+
+    let activate = |db: &mut Database<fgdb::MemVfs>, rec: WitnessPolicyRecord, key: &[u8]| {
+        let proposal = witness_policy_proposal(
+            &book,
+            PREPARER,
+            &rec,
+            DateDay::from_ymd(2026, 3, 1).unwrap(),
+            key,
+            Erasable::seal(
+                &format!("Activate witness policy gen {}", rec.generation),
+                None,
+                &book.seal_key,
+                [5; 32],
+                [6; 24],
+            ),
+        )
+        .unwrap();
+        let app_a = runtime
+            .block_on(crate::signed_approval::approve(
+                db,
+                &ctx,
+                &book,
+                crate::policy::ApprovalRequest {
+                    capability: cap_a.clone(),
+                    approved_proposal_digest: proposal.proposal_digest().unwrap(),
+                    role: 1,
+                },
+                Some(&proposal),
+            ))
+            .unwrap()
+            .unwrap();
+        let app_b = runtime
+            .block_on(crate::signed_approval::approve(
+                db,
+                &ctx,
+                &book,
+                crate::policy::ApprovalRequest {
+                    capability: cap_b.clone(),
+                    approved_proposal_digest: proposal.proposal_digest().unwrap(),
+                    role: 1,
+                },
+                Some(&proposal),
+            ))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(activate_witness_policy(
+                db,
+                &ctx,
+                &book,
+                WitnessPolicyActivationRequest {
+                    record: rec,
+                    proposal,
+                    capability: cap_prep.clone(),
+                    approvals: vec![app_a.approval(), app_b.approval()],
+                    publisher_public_key: PUBLISHER_PK,
+                },
+                |_| Ok(()),
+            ))
+            .unwrap()
+            .unwrap()
+    };
+
+    // Gen 0 (v1): enroll WITNESS_PK strictly as a checkpoint_witness.
+    let gen0 = activate(
+        &mut db,
+        WitnessPolicyRecord::new(
+            book.book_id,
+            0,
+            None,
+            1,
+            vec![WitnessAnchor::new(WITNESS_PK, "audit-cosigner")],
+            None,
+            "Audit firm checkpoint witness only",
+        ),
+        b"kp-gen-0",
+    );
+
+    let stmt_bytes = b"date,amount\n2026-03-10,500.00\n".to_vec();
+    let stmt_commit = doc_commit(bank_kind, &stmt_bytes);
+    let doc_msg = document_signature_message(book.book_id, &stmt_commit);
+
+    // 1. Planted negative: checkpoint_witness key signing a bank statement MUST fail closed.
+    let before = db.frontier().unwrap();
+    let err_witness = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: WITNESS_PK,
+                signature: test_sign(&WITNESS_PK, &doc_msg),
+                signer_party: Some("audit-cosigner".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (err_witness.code, err_witness.exit),
+        (code::GRADE_UNVERIFIED, exit::REFUSAL)
+    );
+    assert!(
+        err_witness.message.contains("document_signer"),
+        "{}",
+        err_witness.message
+    );
+    assert_eq!(db.frontier().unwrap(), before);
+
+    // 2. Gen 1 (v2): dual-control rotation adds BANK_A_PK as document_signer
+    //    for (BankStatement, "bank-alpha") and CONNECTOR_PK as connector.
+    let gen1 = activate(
+        &mut db,
+        WitnessPolicyRecord::new(
+            book.book_id,
+            1,
+            Some(Oid(gen0.policy_digest)),
+            1,
+            vec![
+                WitnessAnchor::new(WITNESS_PK, "audit-cosigner"),
+                WitnessAnchor::document_signer(
+                    BANK_A_PK,
+                    "bank-alpha-signer",
+                    vec![bank_kind],
+                    "bank-alpha",
+                ),
+                WitnessAnchor::connector(CONNECTOR_PK, "bank-feed-connector"),
+            ],
+            None,
+            "Enroll bank-alpha document signer and connector separately from checkpoint witness",
+        ),
+        b"kp-gen-1",
+    );
+
+    // 3. Planted negative: distinct signed-message domains. A checkpoint-domain
+    //    signature by BANK_A_PK over `fa:checkpoint-signature:v1 || stmt_commit`
+    //    MUST NOT verify as a document signature.
+    let mut checkpoint_domain_msg = b"fa:checkpoint-signature:v1".to_vec();
+    checkpoint_domain_msg.extend_from_slice(&stmt_commit);
+    assert_ne!(checkpoint_domain_msg, doc_msg);
+    let err_cross_domain = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: BANK_A_PK,
+                signature: test_sign(&BANK_A_PK, &checkpoint_domain_msg),
+                signer_party: Some("bank-alpha".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_cross_domain.code, code::GRADE_UNVERIFIED);
+
+    // 4. Planted negatives: connector key, wrong document kind, wrong party, missing party.
+    let err_connector = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: CONNECTOR_PK,
+                signature: test_sign(&CONNECTOR_PK, &doc_msg),
+                signer_party: Some("bank-alpha".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_connector.code, code::GRADE_UNVERIFIED);
+
+    let inv_commit = doc_commit(invoice_kind, &stmt_bytes);
+    let inv_msg = document_signature_message(book.book_id, &inv_commit);
+    let err_wrong_kind = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: invoice_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: BANK_A_PK,
+                signature: test_sign(&BANK_A_PK, &inv_msg),
+                signer_party: Some("bank-alpha".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_wrong_kind.code, code::GRADE_UNVERIFIED);
+
+    let err_wrong_party = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: BANK_A_PK,
+                signature: test_sign(&BANK_A_PK, &doc_msg),
+                signer_party: Some("bank-beta".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_wrong_party.code, code::GRADE_UNVERIFIED);
+    assert!(
+        err_wrong_party.message.contains("bank-alpha")
+            && err_wrong_party.message.contains("bank-beta"),
+        "{}",
+        err_wrong_party.message
+    );
+
+    // 5. Positive: matching BANK_A_PK + BankStatement + bank-alpha grades ThirdPartySigned.
+    let graded = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes,
+                asserted_grade: Some(signed_tag),
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: BANK_A_PK,
+                signature: test_sign(&BANK_A_PK, &doc_msg),
+                signer_party: Some("bank-alpha".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(graded.grade, signed_tag);
+
+    // 6. Rotate BANK_A_PK out in Gen 2: already-graded document keeps its
+    //    ThirdPartySigned grade, while a new document signed by BANK_A_PK fails closed.
+    activate(
+        &mut db,
+        WitnessPolicyRecord::new(
+            book.book_id,
+            2,
+            Some(Oid(gen1.policy_digest)),
+            1,
+            vec![WitnessAnchor::new(WITNESS_PK, "audit-cosigner")],
+            None,
+            "Retire bank-alpha signing key",
+        ),
+        b"kp-gen-2",
+    );
+    let stored = read_document(&db, &graded.oid).unwrap().unwrap().unwrap();
+    assert_eq!(
+        stored.grade, signed_tag,
+        "previously graded document must keep its recorded ThirdPartySigned grade after rotation"
+    );
+
+    let after_bytes = b"date,amount\n2026-03-11,900.00\n".to_vec();
+    let after_commit = doc_commit(bank_kind, &after_bytes);
+    let after_msg = document_signature_message(book.book_id, &after_commit);
+    let err_retired = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: after_bytes,
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::ThirdPartySigned(ThirdPartySignatureProof {
+                public_key: BANK_A_PK,
+                signature: test_sign(&BANK_A_PK, &after_msg),
+                signer_party: Some("bank-alpha".into()),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_retired.code, code::GRADE_UNVERIFIED);
+}
+
+/// Acceptance test (`fa-r8zg.25`): an Ed25519-signed connector transcript from
+/// an active scoped `connector` anchor in `TrustAnchorSet` grants the
+/// `Connector` provenance grade, lets an agent cite the statement without a
+/// human `Reviewed` attestation, supports exact idempotent retry without
+/// false replay refusal, explains its epistemic boundary honestly, and never
+/// launders an earlier `AgentUpload` into `Connector`.
+#[cfg(test)]
+#[test]
+fn signed_connector_transcript_grants_the_connector_grade() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{Erasable, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_policy::{Capability, Profile};
+    use fa_registry::reason_codes::ReasonCodes;
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::genesis::{BookSpec, create_book};
+    use crate::upload::{UploadRequest, upload_document, upload_verified_document};
+    use crate::witness_policy::{
+        ConnectorKeyScope, WitnessAnchor, WitnessPolicyActivationRequest, WitnessPolicyRecord,
+        activate_witness_policy, witness_policy_proposal,
+    };
+
+    const PREPARER: VId = VId(501);
+    const APPROVER_A: VId = VId(502);
+    const APPROVER_B: VId = VId(503);
+    const AGENT: VId = VId(504);
+    const PUBLISHER_PK: [u8; 32] = [0x19; 32];
+    const WITNESS_PK: [u8; 32] = [0x2a; 32];
+    const CONNECTOR_PK: [u8; 32] = [0x3b; 32];
+
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x91; 32],
+        DatabaseSecurityNamespaceId([0x92; 32]),
+        [0x93; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    let units = UnitRegistry::with_defaults();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let symbols = SymbolTable::compiled();
+    let spec = BookSpec {
+        book_id: Id128([0x94; 16]),
+        name: "Signed Connector Transcript Test".into(),
+        base_unit: units.lookup("USD").unwrap(),
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    runtime
+        .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .unwrap();
+    let book = BookContext {
+        book_id: spec.book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0x95; 32]),
+        symbols,
+    };
+
+    let policy = EvidencePolicy::embedded().unwrap();
+    let reasons = ReasonCodes::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let connector_tag = policy.grade_by_name("Connector").unwrap().tag;
+    let agent_tag = policy.grade_by_name("AgentUpload").unwrap().tag;
+
+    let human_prep = Capability::new(
+        PREPARER,
+        Profile::Human,
+        &[fa_policy::Op::RuleChange],
+        PREPARER,
+    )
+    .unwrap();
+    let human_a = Capability::new(
+        APPROVER_A,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_A,
+    )
+    .unwrap();
+    let human_b = Capability::new(
+        APPROVER_B,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_B,
+    )
+    .unwrap();
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[fa_policy::Op::Post], AGENT).unwrap();
+
+    // Enroll a scoped `connector` key in TrustAnchorSet under dual Human control.
+    let scope = ConnectorKeyScope::new(
+        "fa-import",
+        vec![bank_kind],
+        vec!["acme-bank".into()],
+        vec!["1010".into()],
+    );
+    let wp = WitnessPolicyRecord::new(
+        book.book_id,
+        0,
+        None,
+        1,
+        vec![
+            WitnessAnchor::new(WITNESS_PK, "audit-witness"),
+            WitnessAnchor::scoped_connector(CONNECTOR_PK, "acme-bank-feed", scope),
+        ],
+        None,
+        "Enroll scoped connector key for acme-bank feed",
+    );
+    assert_eq!(
+        wp.wire_version(),
+        crate::witness_policy::WITNESS_POLICY_VERSION_V3
+    );
+    let proposal = witness_policy_proposal(
+        &book,
+        PREPARER,
+        &wp,
+        DateDay::from_ymd(2026, 3, 1).unwrap(),
+        b"wp-conn-0",
+        Erasable::seal(
+            &"Enroll acme-bank connector".to_string(),
+            None,
+            &book.seal_key,
+            [7; 32],
+            [8; 24],
+        ),
+    )
+    .unwrap();
+    let digest = proposal.proposal_digest().unwrap();
+    let app_a = runtime
+        .block_on(crate::signed_approval::approve(
+            &mut db,
+            &ctx,
+            &book,
+            crate::policy::ApprovalRequest {
+                capability: human_a,
+                approved_proposal_digest: digest,
+                role: 1,
+            },
+            Some(&proposal),
+        ))
+        .unwrap()
+        .unwrap();
+    let app_b = runtime
+        .block_on(crate::signed_approval::approve(
+            &mut db,
+            &ctx,
+            &book,
+            crate::policy::ApprovalRequest {
+                capability: human_b,
+                approved_proposal_digest: digest,
+                role: 1,
+            },
+            Some(&proposal),
+        ))
+        .unwrap()
+        .unwrap();
+    runtime
+        .block_on(activate_witness_policy(
+            &mut db,
+            &ctx,
+            &book,
+            WitnessPolicyActivationRequest {
+                record: wp,
+                proposal,
+                capability: human_prep,
+                approvals: vec![app_a.approval(), app_b.approval()],
+                publisher_public_key: PUBLISHER_PK,
+            },
+            |_| Ok(()),
+        ))
+        .unwrap()
+        .unwrap();
+
+    // Sign a bank statement retrieval transcript with CONNECTOR_PK.
+    let stmt_bytes = b"date,desc,amount\n2026-03-15,WIRE ACME,1500.00\n".to_vec();
+    let commit = doc_commit(bank_kind, &stmt_bytes);
+    let transcript = b"GET /statements/2026-03 -> 200 OK sha256=ok".to_vec();
+    let td = connector_transcript_digest(book.book_id, "fa-import", "1", &commit, &transcript);
+    let retrieval_ts: i64 = 1_773_576_000;
+    let seq: u64 = 1;
+    let msg = connector_transcript_signature_message(
+        book.book_id,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &commit,
+        &td,
+        retrieval_ts,
+        seq,
+    );
+    let proof = DocumentProvenanceProof::SignedConnector(SignedConnectorTranscriptProof {
+        connector_name: "fa-import".into(),
+        connector_version: "1".into(),
+        public_key: CONNECTOR_PK,
+        transcript,
+        transcript_digest: td,
+        retrieval_time_unix_secs: retrieval_ts,
+        connector_sequence: seq,
+        party: "acme-bank".into(),
+        account_code: "1010".into(),
+        signature: test_sign(&CONNECTOR_PK, &msg),
+    });
+
+    // 1. Agent session uploads with the signed connector proof -> Connector grade!
+    let added = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes.clone(),
+                asserted_grade: Some(connector_tag),
+            },
+            &proof,
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(added.grade, connector_tag);
+    assert!(!added.already_recorded);
+
+    // 2. Connector-graded evidence satisfies Original evidence minimum WITHOUT
+    //    any human Reviewed attestation.
+    let cited = CitedDocument {
+        vid: added.vid,
+        oid: added.oid,
+        kind: added.kind,
+        grade: added.grade,
+        uploader: AGENT,
+        review: None,
+    };
+    check_minimum(&policy, &reasons, "Original", &[cited], None)
+        .expect("Connector-graded bank statement must be citable without human review");
+
+    // 3. Exact idempotent retry of the same upload returns already_recorded = true,
+    //    not a replay refusal.
+    let retried = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: stmt_bytes,
+                asserted_grade: Some(connector_tag),
+            },
+            &proof,
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(retried.already_recorded);
+    assert_eq!(retried.grade, connector_tag);
+    assert_eq!(retried.oid, added.oid);
+
+    // 4. Stored attestation reproduces exact metadata and honest epistemic statement.
+    let att = read_connector_attestation(&db, book.book_id, &commit)
+        .unwrap()
+        .expect("connector attestation must be stored for bundle and explain");
+    assert_eq!(att.connector_sequence, 1);
+    assert_eq!(att.party, "acme-bank");
+    assert_eq!(att.account_code, "1010");
+    let explanation = att.explanation();
+    assert!(
+        explanation.contains("vouched for these bytes")
+            && explanation.contains("does not prove that the remote system was honest"),
+        "{explanation}"
+    );
+
+    // 5. Anti-laundering: bytes already uploaded as AgentUpload retain AgentUpload
+    //    even if a valid signed connector proof arrives later.
+    let prior_bytes = b"date,desc,amount\n2026-03-16,AGENT FIRST,250.00\n".to_vec();
+    let first = runtime
+        .block_on(upload_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: prior_bytes.clone(),
+                asserted_grade: None,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.grade, agent_tag);
+    let prior_commit = doc_commit(bank_kind, &prior_bytes);
+    let prior_tr = b"GET /statements/2026-03-16 -> 200 OK".to_vec();
+    let prior_td =
+        connector_transcript_digest(book.book_id, "fa-import", "1", &prior_commit, &prior_tr);
+    let prior_msg = connector_transcript_signature_message(
+        book.book_id,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &prior_commit,
+        &prior_td,
+        retrieval_ts + 60,
+        2,
+    );
+    let launder = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: prior_bytes,
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(SignedConnectorTranscriptProof {
+                connector_name: "fa-import".into(),
+                connector_version: "1".into(),
+                public_key: CONNECTOR_PK,
+                transcript: prior_tr,
+                transcript_digest: prior_td,
+                retrieval_time_unix_secs: retrieval_ts + 60,
+                connector_sequence: 2,
+                party: "acme-bank".into(),
+                account_code: "1010".into(),
+                signature: test_sign(&CONNECTOR_PK, &prior_msg),
+            }),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(launder.already_recorded);
+    assert_eq!(
+        launder.grade, agent_tag,
+        "existing AgentUpload must never be upgraded to Connector"
+    );
+}
+
+/// Acceptance test (`fa-r8zg.25`): every planted negative — wrong key, wrong
+/// key purpose (`checkpoint_witness` or `document_signer`), another book's
+/// signature, replayed sequence number, 1-byte transcript alteration, and
+/// out-of-scope document kind, party, account, or unregistered connector — is
+/// refused with `FA-REF-084` and leaves the book frontier unchanged.
+#[cfg(test)]
+#[test]
+fn connector_transcript_replay_and_scope_violations_are_refused() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{Erasable, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_policy::{Capability, Profile};
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::genesis::{BookSpec, create_book};
+    use crate::upload::{UploadRequest, upload_verified_document};
+    use crate::witness_policy::{
+        ConnectorKeyScope, WitnessAnchor, WitnessPolicyActivationRequest, WitnessPolicyRecord,
+        activate_witness_policy, witness_policy_proposal,
+    };
+
+    const PREPARER: VId = VId(601);
+    const APPROVER_A: VId = VId(602);
+    const APPROVER_B: VId = VId(603);
+    const AGENT: VId = VId(604);
+    const PUBLISHER_PK: [u8; 32] = [0x1a; 32];
+    const WITNESS_PK: [u8; 32] = [0x2b; 32];
+    const DOC_SIGNER_PK: [u8; 32] = [0x3c; 32];
+    const CONNECTOR_PK: [u8; 32] = [0x4d; 32];
+    const UNKNOWN_PK: [u8; 32] = [0x5e; 32];
+
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0xa1; 32],
+        DatabaseSecurityNamespaceId([0xa2; 32]),
+        [0xa3; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    let units = UnitRegistry::with_defaults();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let symbols = SymbolTable::compiled();
+    let spec = BookSpec {
+        book_id: Id128([0xa4; 16]),
+        name: "Connector Replay and Scope Negatives".into(),
+        base_unit: units.lookup("USD").unwrap(),
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    runtime
+        .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .unwrap();
+    let book = BookContext {
+        book_id: spec.book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0xa5; 32]),
+        symbols,
+    };
+
+    let policy = EvidencePolicy::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let invoice_kind = policy.kind_by_name("Invoice").unwrap().tag;
+
+    let human_prep = Capability::new(
+        PREPARER,
+        Profile::Human,
+        &[fa_policy::Op::RuleChange],
+        PREPARER,
+    )
+    .unwrap();
+    let human_a = Capability::new(
+        APPROVER_A,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_A,
+    )
+    .unwrap();
+    let human_b = Capability::new(
+        APPROVER_B,
+        Profile::Human,
+        &[fa_policy::Op::Approve],
+        APPROVER_B,
+    )
+    .unwrap();
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[fa_policy::Op::Post], AGENT).unwrap();
+
+    let scope = ConnectorKeyScope::new(
+        "fa-import",
+        vec![bank_kind],
+        vec!["acme-bank".into()],
+        vec!["1010".into()],
+    );
+    let wp = WitnessPolicyRecord::new(
+        book.book_id,
+        0,
+        None,
+        1,
+        vec![
+            WitnessAnchor::new(WITNESS_PK, "audit-witness"),
+            WitnessAnchor::document_signer(
+                DOC_SIGNER_PK,
+                "bank-signer",
+                vec![bank_kind],
+                "acme-bank",
+            ),
+            WitnessAnchor::scoped_connector(CONNECTOR_PK, "acme-connector", scope),
+        ],
+        None,
+        "Enroll separate witness, document_signer, and scoped connector keys",
+    );
+    let proposal = witness_policy_proposal(
+        &book,
+        PREPARER,
+        &wp,
+        DateDay::from_ymd(2026, 3, 1).unwrap(),
+        b"wp-neg-0",
+        Erasable::seal(
+            &"Enroll keys".to_string(),
+            None,
+            &book.seal_key,
+            [9; 32],
+            [10; 24],
+        ),
+    )
+    .unwrap();
+    let digest = proposal.proposal_digest().unwrap();
+    let app_a = runtime
+        .block_on(crate::signed_approval::approve(
+            &mut db,
+            &ctx,
+            &book,
+            crate::policy::ApprovalRequest {
+                capability: human_a,
+                approved_proposal_digest: digest,
+                role: 1,
+            },
+            Some(&proposal),
+        ))
+        .unwrap()
+        .unwrap();
+    let app_b = runtime
+        .block_on(crate::signed_approval::approve(
+            &mut db,
+            &ctx,
+            &book,
+            crate::policy::ApprovalRequest {
+                capability: human_b,
+                approved_proposal_digest: digest,
+                role: 1,
+            },
+            Some(&proposal),
+        ))
+        .unwrap()
+        .unwrap();
+    runtime
+        .block_on(activate_witness_policy(
+            &mut db,
+            &ctx,
+            &book,
+            WitnessPolicyActivationRequest {
+                record: wp,
+                proposal,
+                capability: human_prep,
+                approvals: vec![app_a.approval(), app_b.approval()],
+                publisher_public_key: PUBLISHER_PK,
+            },
+            |_| Ok(()),
+        ))
+        .unwrap()
+        .unwrap();
+
+    #[allow(clippy::too_many_arguments)]
+    let make_proof = |sign_book: Id128,
+                      pk: [u8; 32],
+                      name: &str,
+                      ver: &str,
+                      kind: u8,
+                      party: &str,
+                      acct: &str,
+                      bytes: &[u8],
+                      transcript: Vec<u8>,
+                      ts: i64,
+                      seq: u64| {
+        let commit = doc_commit(kind, bytes);
+        let td = connector_transcript_digest(sign_book, name, ver, &commit, &transcript);
+        let msg = connector_transcript_signature_message(
+            sign_book, name, ver, kind, party, acct, &commit, &td, ts, seq,
+        );
+        SignedConnectorTranscriptProof {
+            connector_name: name.into(),
+            connector_version: ver.into(),
+            public_key: pk,
+            transcript,
+            transcript_digest: td,
+            retrieval_time_unix_secs: ts,
+            connector_sequence: seq,
+            party: party.into(),
+            account_code: acct.into(),
+            signature: test_sign(&pk, &msg),
+        }
+    };
+
+    // Baseline valid upload at seq 1 so we can test replay against it.
+    let doc1 = b"date,amount\n2026-03-01,100.00\n".to_vec();
+    let p1 = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc1,
+        b"transcript-seq-1".to_vec(),
+        1_773_000_001,
+        1,
+    );
+    runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc1,
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(p1),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap();
+
+    let frontier_before = db.frontier().unwrap();
+    let doc2 = b"date,amount\n2026-03-02,200.00\n".to_vec();
+
+    // 1. Wrong key (unknown key not in TrustAnchorSet).
+    let wrong_key = make_proof(
+        book.book_id,
+        UNKNOWN_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-wrong-key".to_vec(),
+        1_773_000_002,
+        2,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(wrong_key),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+
+    // 2. Wrong purpose: checkpoint_witness and document_signer keys cannot mint Connector.
+    for (pk, label) in [(WITNESS_PK, "witness"), (DOC_SIGNER_PK, "doc_signer")] {
+        let wrong_purpose = make_proof(
+            book.book_id,
+            pk,
+            "fa-import",
+            "1",
+            bank_kind,
+            "acme-bank",
+            "1010",
+            &doc2,
+            format!("tr-wrong-purpose-{label}").into_bytes(),
+            1_773_000_003,
+            3,
+        );
+        let err = runtime
+            .block_on(upload_verified_document(
+                &mut db,
+                &ctx,
+                &book,
+                &agent_cap,
+                UploadRequest {
+                    kind: bank_kind,
+                    mime: "text/csv".into(),
+                    bytes: doc2.clone(),
+                    asserted_grade: None,
+                },
+                &DocumentProvenanceProof::SignedConnector(wrong_purpose),
+                &TestEd25519Verifier,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, code::GRADE_UNVERIFIED);
+        assert!(
+            err.message.contains("connector purpose"),
+            "{label}: {}",
+            err.message
+        );
+    }
+
+    // 3. Another book's signature.
+    let other_book = make_proof(
+        Id128([0xff; 16]),
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-other-book".to_vec(),
+        1_773_000_004,
+        4,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(other_book),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+
+    // 4. Replayed sequence number (seq 1 reused on doc2).
+    let replay = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-replay-seq-1".to_vec(),
+        1_773_000_005,
+        1,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(replay),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(err.message.contains("replay"), "{}", err.message);
+
+    // 5. Transcript altered by one byte after signing.
+    let mut tampered = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-original-bytes".to_vec(),
+        1_773_000_006,
+        6,
+    );
+    tampered.transcript[0] ^= 0x01;
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(tampered),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(err.message.contains("transcript digest"), "{}", err.message);
+
+    // 6a. Document kind outside connector scope (Invoice vs [BankStatement]).
+    let bad_kind = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        invoice_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-bad-kind".to_vec(),
+        1_773_000_007,
+        7,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: invoice_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(bad_kind),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(err.message.contains("document kind"), "{}", err.message);
+
+    // 6b. Party outside connector scope.
+    let bad_party = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "other-bank",
+        "1010",
+        &doc2,
+        b"tr-bad-party".to_vec(),
+        1_773_000_008,
+        8,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(bad_party),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(err.message.contains("party"), "{}", err.message);
+
+    // 6c. Account outside connector scope.
+    let bad_acct = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "fa-import",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "9999",
+        &doc2,
+        b"tr-bad-acct".to_vec(),
+        1_773_000_009,
+        9,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2.clone(),
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(bad_acct),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(err.message.contains("account"), "{}", err.message);
+
+    // 6d. Unregistered connector name/version.
+    let bad_conn = make_proof(
+        book.book_id,
+        CONNECTOR_PK,
+        "shadow-bank-feed",
+        "1",
+        bank_kind,
+        "acme-bank",
+        "1010",
+        &doc2,
+        b"tr-bad-conn".to_vec(),
+        1_773_000_010,
+        10,
+    );
+    let err = runtime
+        .block_on(upload_verified_document(
+            &mut db,
+            &ctx,
+            &book,
+            &agent_cap,
+            UploadRequest {
+                kind: bank_kind,
+                mime: "text/csv".into(),
+                bytes: doc2,
+                asserted_grade: None,
+            },
+            &DocumentProvenanceProof::SignedConnector(bad_conn),
+            &TestEd25519Verifier,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, code::GRADE_UNVERIFIED);
+    assert!(
+        err.message.contains("intake_sources.toml"),
+        "{}",
+        err.message
+    );
+
+    // Every refusal left the book frontier untouched.
+    assert_eq!(
+        db.frontier().unwrap(),
+        frontier_before,
+        "refused connector uploads must commit nothing"
+    );
 }

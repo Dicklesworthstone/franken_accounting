@@ -326,7 +326,7 @@ fn encode_body(spec: &RecurringSpec, capability: &Capability) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn decode_body(bytes: &[u8]) -> Result<(RecurringSpec, Capability), KernelError> {
+pub(crate) fn decode_body(bytes: &[u8]) -> Result<(RecurringSpec, Capability), KernelError> {
     if bytes.len() > MAX_BODY_BYTES {
         return Err(corrupt("body exceeds its bound"));
     }

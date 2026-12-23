@@ -1997,6 +1997,43 @@ pub fn verify_bank_reconciliation_history<V: Vfs + Clone>(
     verify_history_at(db, cx, book, at)
 }
 
+/// Read-only lookup of all attested bank reconciliation locks (`reconciled_through`)
+/// recorded in `db` for `book`, used by schedule inspection (`due_reversals`,
+/// `fa-r8zg.33`) to classify reversals blocked by a bank reconciliation honestly
+/// as `Blocked` rather than `Due`. Transaction execution still witnesses locks
+/// inside its `WriteTxn` via [`witness_reconciliation_locks`].
+pub(crate) fn active_reconciliation_locks<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+) -> Result<Vec<BankReconciliationLock>, KernelError> {
+    let mut locks = Vec::new();
+    for row in crate::op_witness::vertices(db)? {
+        if !row.labels.contains(&label::ATTESTATION) {
+            continue;
+        }
+        let Ok(stored) = verify_attestation_row(&row) else {
+            continue;
+        };
+        let AttestationClaim::Reconciled(claim) = stored.attestation.claim else {
+            continue;
+        };
+        if stored.attestation.book_id != book.book_id {
+            continue;
+        }
+        locks.push(BankReconciliationLock {
+            attestation: BankDecisionRef {
+                vid: row.vid,
+                digest: stored.signed_digest,
+            },
+            account: claim.manifest.account,
+            unit: claim.manifest.unit,
+            reconciled_through: claim.manifest.statement_date,
+            evaluated_known_at: claim.evaluated_known_at,
+        });
+    }
+    Ok(locks)
+}
+
 /// Native integrity primitive shared by admitted readers and scratch replay.
 /// Replay validates the original source before omitting maintenance rows, so
 /// a source mutation cannot disappear through maintenance classification.

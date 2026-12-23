@@ -939,11 +939,11 @@ async fn install_chart_impl<V: asupersync::fs::Vfs + Clone>(
                 code::STRUCTURE,
                 exit::USAGE,
                 format!(
-                    "account `{}` names parent `{p}` which is not in the chart",
+                    "account `{}` names parent `{p}` which is not in the imported file",
                     a.code
                 ),
                 "plan §4.3 (the chart is a forest)",
-                "add the parent account or drop parent_code",
+                "add the parent account to the file, or drop `parent`; to put an account under a heading the book already has, open it by itself: fa chart open <account.json> --opened <YYYY-MM-DD>",
             )));
         }
         if let Some(p) = &a.parent_code

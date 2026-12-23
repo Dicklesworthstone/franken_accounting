@@ -469,6 +469,14 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::rule::validate_control(canonical_bytes)?;
                 continue;
             }
+            // Nor does a rule's run that produced no entry.
+            Some(ControlPayload::SchemaChange {
+                kind: crate::rule::SCHEMA_CHANGE_RULE_NO_ENTRY,
+                canonical_bytes,
+            }) => {
+                crate::rule::RuleNoEntrySpec::decode(canonical_bytes)?;
+                continue;
+            }
             // A journaled unit registration or precision upgrade changes the
             // unit table (verified by unit_evolution), not accounts.
             Some(ControlPayload::SchemaChange {
@@ -1726,20 +1734,14 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
 
     // Plan §10.3: a chart change that removes an account a live rule
     // references is refused with the rule's name. A binding is live on or
-    // after the close date unless the name's next binding starts on or
-    // before it; each live version is a point witness of this transaction.
+    // after the close date unless it was withdrawn or superseded on or before
+    // `closed_on`, or its inclusive `effective_until` ended before `closed_on`;
+    // each live version is a point witness of this transaction.
     for vrow in &snapshot_rows {
         let Some(name) = crate::rule::RuleNameRow::decode(vrow)? else {
             continue;
         };
-        let bindings = &name.bindings.0;
-        for (i, binding) in bindings.iter().enumerate() {
-            if bindings
-                .get(i + 1)
-                .is_some_and(|next| next.effective_from <= closed_on)
-            {
-                continue;
-            }
+        for binding in name.bindings.active_on_or_after(closed_on) {
             let version_vid = fa_model::rule_version_vid(book.book_id, &binding.ir_digest);
             let version = match txn.vertex(db, version_vid)? {
                 Some(row) => crate::rule::RuleVersionRow::read_staged(&txn, db, &row, book)?,
@@ -1766,7 +1768,7 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
                     ),
                     "plan §10.3 (a chart change that removes an account a live rule references is refused with the rule's name)",
                     format!(
-                        "activate a version of rule {} that does not post to `{code_str}` from a date on or before {closed_on} (fa rule propose, fa rule activate), then close the account",
+                        "withdraw rule {} on or before {closed_on} (fa rule withdraw), or activate a version that does not post to `{code_str}`, then close the account",
                         name.name
                     ),
                 )));

@@ -2301,7 +2301,7 @@ pub fn originally_reported<V: asupersync::fs::Vfs + Clone>(
             ),
             "plan §7.4 (AS ORIGINALLY REPORTED pins the first StatementIssuance, else the first Lock; never the first Close)",
             format!(
-                "read the period as currently stated (omit --as-originally-reported); record the statements that left the entity with `fa statement issue --certificate C:<oid> --for {period_code} --issued-to <audience>`, or lock the period once it is final: fa period lock {period_code} --reason AuditComplete --yes"
+                "read the period as currently stated (omit --as-originally-reported); record the statements that left the entity with `fa statement issue --certificate C:<oid> --for {period_code} --issued-to <audience> --dry-run`, or lock the period once it is final: fa period lock {period_code} --reason AuditComplete --yes"
             ),
         )),
     })

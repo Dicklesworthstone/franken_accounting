@@ -244,6 +244,27 @@ impl CarryingIndex {
                         .entry(index)
                         .or_default();
                 }
+            } else if entry.proposal.class == EntryClass::RECLASSIFICATION
+                && entry
+                    .proposal
+                    .base_totals
+                    .as_ref()
+                    .is_some_and(|bt| bt.fx_law_oid == FxLawId::CarryingTransfer.oid())
+                && let Some((_, raw)) = entry
+                    .proposal
+                    .extensions
+                    .iter()
+                    .find(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION)
+            {
+                let basis = fa_model::entry::FxCarryingTransferBasis::decode(raw)
+                    .map_err(|error| KernelError::Corrupt(error.to_string()))?;
+                let target = (basis.source_entry.vid, basis.source_ordinal);
+                applications
+                    .entry(target)
+                    .or_default()
+                    .entry(index)
+                    .or_default();
+                targets.insert(target);
             } else if entry.proposal.class.carries_open_items() {
                 for (leg_ordinal, leg) in entry.proposal.legs.iter().enumerate() {
                     for (application_ordinal, application) in leg.settles.iter().enumerate() {
@@ -495,6 +516,14 @@ impl CarryingHistory {
                             })
                         })
                         .err()
+                } else if super::is_carrying_transfer(&entry.proposal) {
+                    super::carrying_transfer_valuation_shape(
+                        &entry.proposal,
+                        self.spec.base_unit,
+                        source,
+                        &valuation_accounts,
+                    )
+                    .err()
                 } else {
                     let adjustment = self.index.adjustments.get(&index).map(|value| &value.basis);
                     if adjustment.is_some_and(|basis| {
@@ -550,6 +579,16 @@ impl CarryingHistory {
         work.item_effect_entries += 1;
         self.work.set(work);
         &self.index.entries[index]
+    }
+
+    pub(crate) fn routes_at<V: Vfs + Clone>(
+        &self,
+        db: &Database<V>,
+        book: &BookContext,
+        date: DateDay,
+        at: CommitSeq,
+    ) -> Result<Option<Rc<FxRevaluationRoutes>>, KernelError> {
+        self.index.routes_at(db, book, date, at)
     }
 
     pub(crate) fn applications(&self, target: ItemKey, index: usize) -> &[(usize, usize)] {

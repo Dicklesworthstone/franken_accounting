@@ -173,6 +173,22 @@ pub(crate) fn exact_side_swap(original: &EntryPayload, reversal: &EntryPayload) 
         && original
             .extensions
             .iter()
+            .find(|(tag, _)| *tag == fa_model::entry::ASSET_DISPOSAL_EXTENSION)
+            == reversal
+                .extensions
+                .iter()
+                .find(|(tag, _)| *tag == fa_model::entry::ASSET_DISPOSAL_EXTENSION)
+        && original
+            .extensions
+            .iter()
+            .find(|(tag, _)| *tag == fa_model::entry::ASSET_IMPAIRMENT_EXTENSION)
+            == reversal
+                .extensions
+                .iter()
+                .find(|(tag, _)| *tag == fa_model::entry::ASSET_IMPAIRMENT_EXTENSION)
+        && original
+            .extensions
+            .iter()
             .find(|(tag, _)| *tag == fa_model::entry::LOT_DISPOSAL_EXTENSION)
             == reversal
                 .extensions
@@ -533,6 +549,7 @@ fn unreversed_ancestry_stands<V: asupersync::fs::Vfs + Clone>(
 pub(super) fn reclassification_admissible<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
+    ctx: &PurposeContexts,
     book: &BookContext,
     base_unit: fa_money::UnitId,
     target: EntryRef,
@@ -593,14 +610,54 @@ pub(super) fn reclassification_admissible<V: asupersync::fs::Vfs + Clone>(
             prior.push(entry.proposal);
         }
     }
-    let prior: Vec<&EntryPayload> = prior.iter().collect();
+    // A 4-leg foreign CarryingTransfer carries 2 base-currency valuation-account
+    // transfer legs (legs 2..4) in addition to the 2 foreign legs reclassifying
+    // the target entry (legs 0..2). Check native foreign leg conservation via
+    // fa_palimpsest on the foreign pair while verify_carrying_transfer_in_txn
+    // authenticates all 2 or 4 legs and their active FX revaluation routes.
+    fn strip_val_legs(p: &EntryPayload) -> Result<std::borrow::Cow<'_, EntryPayload>, Refusal> {
+        if crate::carrying::is_carrying_transfer(p) && p.legs.len() == 4 {
+            let mut stripped = p.clone();
+            stripped.legs.truncate(2);
+            stripped.unit_totals = EntryPayload::fold_unit_totals(&stripped.legs).map_err(|e| {
+                reclassification_shape(format!("CarryingTransfer foreign legs: {e}"))
+            })?;
+            Ok(std::borrow::Cow::Owned(stripped))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(p))
+        }
+    }
+    let mut prior_stripped = Vec::with_capacity(prior.len());
+    for p in &prior {
+        match strip_val_legs(p) {
+            Ok(s) => prior_stripped.push(s),
+            Err(r) => return Ok(Err(r)),
+        }
+    }
+    let prior_refs: Vec<&EntryPayload> = prior_stripped.iter().map(|c| c.as_ref()).collect();
+    let prop_stripped = match strip_val_legs(proposal) {
+        Ok(s) => s,
+        Err(r) => return Ok(Err(r)),
+    };
     let remaining =
-        match fa_palimpsest::remaining_after_reclassifications(&original.proposal, &prior) {
+        match fa_palimpsest::remaining_after_reclassifications(&original.proposal, &prior_refs) {
             Ok(remaining) => remaining,
             Err(e) => return Ok(Err(reclassification_shape(e.to_string()))),
         };
-    match fa_palimpsest::validate_reclassification(&remaining, target, proposal) {
-        Ok(()) => Ok(Ok(())),
+    match fa_palimpsest::validate_reclassification(&remaining, target, prop_stripped.as_ref()) {
+        Ok(()) => {
+            if proposal
+                .base_totals
+                .as_ref()
+                .is_some_and(|bt| bt.fx_law_oid == crate::fx::FxLawId::CarryingTransfer.oid())
+            {
+                crate::fx::verify_carrying_transfer_in_txn(
+                    txn, db, ctx, book, base_unit, target, proposal,
+                )
+            } else {
+                Ok(Ok(()))
+            }
+        }
         Err(e) => {
             let mut r =
                 reclassification_shape(e.to_string()).at("entry", format!("{:032x}", target.vid.0));
@@ -843,6 +900,7 @@ pub(crate) fn prepare_replacement_pair_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         reconciliation,
         false,
+        true,
     )? {
         Err(refusal) => return Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => {
@@ -881,6 +939,7 @@ pub(crate) fn prepare_replacement_pair_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        false,
         false,
     )?;
     if let Ok(PostPreparation::Ready(p)) = &prepared {

@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use asupersync::fs::Vfs;
 use fa_model::{Entry, EntryRef};
 use fgdb::{Database, MemVfs};
-use fgdb_delta_types::{DeltaRow, ElementId};
+use fgdb_delta_types::{DeltaRow, ElementId, LabelId, LogicalDeltaBatch};
 use fgdb_types::{CommitSeq, EId};
 
 use super::*;
 use crate::batch::BatchPosted;
-use crate::rows::same_props;
+use crate::rows::{book_root, same_props};
 use crate::scratch::SeqMap;
 
 mod sequence;
@@ -28,7 +28,19 @@ pub use sequence::{
 
 const SOURCE_FORMAT: &[u8] = b"fa:draft-rehearsal-source:v1";
 const SOURCE_DOMAIN: &[u8] = b"fa:draft-rehearsal-source-digest:v1";
+const ENTRIES_ONLY_FORMAT: &[u8] = b"fa:draft-entries-source:v1";
+const ENTRIES_ONLY_DOMAIN: &[u8] = b"fa:draft-entries-source-digest:v1";
 const MAX_SOURCE_BYTES: usize = 1024 + (fa_model::limits::MAX_BATCH_ENTRIES + 1) * 56;
+
+/// Derived cache vertex labels that never alter accounting truth (`fa-r8zg.43`
+/// item 4 closed list: sweep index pages/root and maintained registers/checkpoints).
+/// Intentionally excludes `Entry`, `AccumulatorState`, `TransparencyCheckpoint`,
+/// `Certificate`, and every accounting/control/audit object.
+const DERIVED_CACHE_LABELS: [LabelId; 3] = [
+    label::REGISTER,
+    label::REGISTER_STATE,
+    label::REGISTER_CHECKPOINT,
+];
 
 /// Only the source-validated rehearsal factories construct this token,
 /// through their private staging helper, while owning a fresh MemVfs target
@@ -164,6 +176,418 @@ impl DraftRehearsalSource {
     pub fn digest(&self) -> Result<[u8; 32], KernelError> {
         Ok(domain_digest(SOURCE_DOMAIN, &[&self.canonical_bytes()?]))
     }
+
+    /// The exact whole-book review digest computed as if `known_at` were
+    /// `effective_known_at` (`fa-r8zg.43` item 4). Equal to [`Self::digest`]
+    /// when `effective_known_at == self.known_at`.
+    pub fn digest_at(&self, effective_known_at: CommitSeq) -> Result<[u8; 32], KernelError> {
+        let mut copy = self.clone();
+        copy.known_at = effective_known_at;
+        copy.digest()
+    }
+
+    /// Narrower review digest covering ONLY the draft's own body, Open record,
+    /// and planned entries — excluding trunk's `known_at` (`fa-r8zg.43` item 4).
+    /// Admitted only for narrow-scope reviewers on drafts without `Closing`
+    /// entries or bank statements; later trunk commits are not checked.
+    pub fn entries_only_digest(&self) -> Result<[u8; 32], KernelError> {
+        self.check()?;
+        let mut w = Writer::new();
+        w.bytes(ENTRIES_ONLY_FORMAT)
+            .bytes(&self.body.canonical_bytes()?);
+        self.open.encode(&mut w);
+        w.list(&self.plans, |w, record| record.encode(w));
+        let bytes = w.finish().map_err(|e| KernelError::Model(e.into()))?;
+        Ok(domain_digest(ENTRIES_ONLY_DOMAIN, &[&bytes]))
+    }
+}
+
+/// Fail-closed tracker for the closed housekeeping list in `fa-r8zg.43` item 4:
+/// 1. Access records (`AccessEvent` vertices only),
+/// 2. Clock ticks (`TimeControl` `TimeTick` entry + its matching `IntentOutcome`
+///    claim vertex + optional `book_root.LATEST_TICK`),
+/// 3. Derived cache writes (sweep index + maintained registers: strictly
+///    `{Register, RegisterState, RegisterCheckpoint}` vertices and `IN_PERIOD`
+///    edges incident to a `Register` vertex).
+///
+/// Every other commit — including `SweepControl` cursors, expiries, reversals,
+/// recurring entries, checkpoints, approvals, documents, or future kinds —
+/// returns `false` and invalidates a whole-book draft review.
+#[derive(Default)]
+struct HousekeepingTracker {
+    access_vertices: BTreeSet<VId>,
+    cache_vertices: BTreeSet<VId>,
+    cache_edges: BTreeSet<EId>,
+}
+
+impl HousekeepingTracker {
+    fn observe_and_classify<V: Vfs + Clone>(
+        &mut self,
+        db: &Database<V>,
+        batch: &LogicalDeltaBatch,
+    ) -> Result<bool, KernelError> {
+        let seq = batch.commit_seq();
+        let mut saw_any_row = false;
+        let mut all_access = true;
+        let mut all_cache = true;
+        let mut tick_entries: BTreeSet<VId> = BTreeSet::new();
+        let mut expected_tick_outcomes: BTreeSet<VId> = BTreeSet::new();
+        let mut batch_outcome_vids: BTreeSet<VId> = BTreeSet::new();
+        let mut non_tick_or_extra = false;
+
+        // First pass: register newly created access / derived-cache vertices so
+        // properties and incident edges in the same commit classify cleanly.
+        let mut batch_access_vids = BTreeSet::new();
+        let mut batch_cache_vids = BTreeSet::new();
+        let mut batch_register_vids = BTreeSet::new();
+        for coordinate in batch.coordinate_entries() {
+            for row in &coordinate.rows {
+                saw_any_row = true;
+                match row {
+                    DeltaRow::CreateVertex {
+                        vid,
+                        labels,
+                        valid_time,
+                        ..
+                    } => {
+                        if valid_time.is_some() || labels.is_empty() {
+                            all_access = false;
+                            all_cache = false;
+                            non_tick_or_extra = true;
+                            continue;
+                        }
+                        if labels.as_slice() == [label::ACCESS_EVENT] {
+                            batch_access_vids.insert(*vid);
+                            all_cache = false;
+                            non_tick_or_extra = true;
+                        } else if labels.iter().all(|l| DERIVED_CACHE_LABELS.contains(l)) {
+                            batch_cache_vids.insert(*vid);
+                            if labels.contains(&label::REGISTER) {
+                                batch_register_vids.insert(*vid);
+                            }
+                            all_access = false;
+                            non_tick_or_extra = true;
+                        } else if labels.as_slice() == [label::ENTRY] {
+                            all_access = false;
+                            all_cache = false;
+                            let tick_outcome = db.vertex_at(*vid, seq)?.and_then(|vrow| {
+                                if !crate::entry_storage::has_class_mirror(
+                                    &vrow,
+                                    EntryClass::TIME_CONTROL,
+                                ) {
+                                    return None;
+                                }
+                                let e = crate::entry_storage::decode_at(db, &vrow, seq).ok()?;
+                                if e.proposal.class == EntryClass::TIME_CONTROL
+                                    && matches!(
+                                        e.proposal.control,
+                                        Some(ControlPayload::TimeTick { .. })
+                                    )
+                                {
+                                    Some(crate::outcome::entry_outcome_vid(&e.proposal))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(outcome_vid) = tick_outcome {
+                                tick_entries.insert(*vid);
+                                expected_tick_outcomes.insert(outcome_vid);
+                            } else {
+                                non_tick_or_extra = true;
+                            }
+                        } else if labels.as_slice() == [label::INTENT_OUTCOME] {
+                            all_access = false;
+                            all_cache = false;
+                            batch_outcome_vids.insert(*vid);
+                        } else {
+                            all_access = false;
+                            all_cache = false;
+                            non_tick_or_extra = true;
+                        }
+                    }
+                    DeltaRow::LabelMembership { vid, label, .. } => {
+                        if DERIVED_CACHE_LABELS.contains(label)
+                            && (self.cache_vertices.contains(vid) || batch_cache_vids.contains(vid))
+                        {
+                            batch_cache_vids.insert(*vid);
+                            all_access = false;
+                            non_tick_or_extra = true;
+                        } else {
+                            all_access = false;
+                            all_cache = false;
+                            non_tick_or_extra = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !batch_outcome_vids
+            .iter()
+            .all(|vid| expected_tick_outcomes.contains(vid))
+        {
+            non_tick_or_extra = true;
+        }
+
+        // Second pass: verify every row in the commit belongs strictly to one
+        // of the three closed patterns.
+        let root = book_root();
+        let mut batch_cache_edges = BTreeSet::new();
+        for coordinate in batch.coordinate_entries() {
+            for row in &coordinate.rows {
+                match row {
+                    DeltaRow::CreateVertex { .. } => {}
+                    DeltaRow::Property {
+                        elem: ElementId::Vertex(vid),
+                        property,
+                        ..
+                    } => {
+                        let is_access =
+                            self.access_vertices.contains(vid) || batch_access_vids.contains(vid);
+                        let is_cache =
+                            self.cache_vertices.contains(vid) || batch_cache_vids.contains(vid);
+                        let is_tick_prop = tick_entries.contains(vid)
+                            || expected_tick_outcomes.contains(vid)
+                            || (*vid == root && *property == property::LATEST_TICK);
+                        if !is_access {
+                            all_access = false;
+                        }
+                        if !is_cache {
+                            all_cache = false;
+                        }
+                        if !is_tick_prop {
+                            non_tick_or_extra = true;
+                        }
+                    }
+                    DeltaRow::LabelMembership { vid, label, .. } => {
+                        all_access = false;
+                        non_tick_or_extra = true;
+                        if !(DERIVED_CACHE_LABELS.contains(label)
+                            && (self.cache_vertices.contains(vid)
+                                || batch_cache_vids.contains(vid)))
+                        {
+                            all_cache = false;
+                        }
+                    }
+                    DeltaRow::CreateEdge {
+                        eid,
+                        src,
+                        valid_time,
+                        ..
+                    } => {
+                        all_access = false;
+                        non_tick_or_extra = true;
+                        let is_register_edge = valid_time.is_none()
+                            && coordinate.relation == relation::IN_PERIOD
+                            && (self.cache_vertices.contains(src)
+                                || batch_register_vids.contains(src));
+                        if is_register_edge {
+                            batch_cache_edges.insert(*eid);
+                        } else {
+                            all_cache = false;
+                        }
+                    }
+                    DeltaRow::DeleteEdge { eid, .. } => {
+                        all_access = false;
+                        non_tick_or_extra = true;
+                        if !(coordinate.relation == relation::IN_PERIOD
+                            && (self.cache_edges.contains(eid) || batch_cache_edges.contains(eid)))
+                        {
+                            all_cache = false;
+                        }
+                    }
+                    _ => {
+                        all_access = false;
+                        all_cache = false;
+                        non_tick_or_extra = true;
+                    }
+                }
+            }
+        }
+
+        self.access_vertices.extend(batch_access_vids);
+        self.cache_vertices.extend(batch_cache_vids);
+        self.cache_edges.extend(batch_cache_edges);
+
+        if !saw_any_row {
+            return Ok(false);
+        }
+        let is_access_commit = all_access;
+        let is_cache_commit = all_cache;
+        let is_tick_commit = !tick_entries.is_empty() && !non_tick_or_extra;
+        Ok(is_access_commit || is_cache_commit || is_tick_commit)
+    }
+}
+
+/// The last non-housekeeping commit sequence at or before `at`, floored at
+/// `min_seq` (`fa-r8zg.43` item 4). If the delta window has retired, falls back
+/// conservatively to `at` so no non-housekeeping commit is ever skipped.
+pub(super) fn effective_review_seq<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    at: CommitSeq,
+    min_seq: CommitSeq,
+) -> Result<CommitSeq, KernelError> {
+    let batches = match db.delta_since(CommitSeq(0)) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(at.max(min_seq)),
+        Err(error) => return Err(error.into()),
+    };
+    let mut tracker = HousekeepingTracker::default();
+    let mut expected_seq = CommitSeq(0);
+    let mut last_substantive = min_seq;
+    for batch in batches {
+        checkpoint(cx)?;
+        let seq = batch.commit_seq();
+        if seq > at {
+            break;
+        }
+        if expected_seq.0.checked_add(1) != Some(seq.0) {
+            return Ok(at.max(min_seq));
+        }
+        expected_seq = seq;
+        let housekeeping = tracker.observe_and_classify(db, batch)?;
+        if !housekeeping && seq > last_substantive {
+            last_substantive = seq;
+        }
+    }
+    if expected_seq < at {
+        return Ok(at.max(min_seq));
+    }
+    Ok(last_substantive.min(at).max(min_seq))
+}
+
+/// Summarize what non-housekeeping commits landed in `(reviewed_at, effective_at]`
+/// by entry class (or object kind) and count (`fa-r8zg.43` item 4).
+fn summarize_commits_since<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    reviewed_at: CommitSeq,
+    effective_at: CommitSeq,
+) -> Result<String, KernelError> {
+    let batches = match db.delta_since(CommitSeq(0)) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => {
+            return Ok(format!(
+                "commits after sequence {} through {} (history window retired)",
+                reviewed_at.0, effective_at.0
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut tracker = HousekeepingTracker::default();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for batch in batches {
+        checkpoint(cx)?;
+        let seq = batch.commit_seq();
+        if seq > effective_at {
+            break;
+        }
+        let housekeeping = tracker.observe_and_classify(db, batch)?;
+        if seq <= reviewed_at || housekeeping {
+            continue;
+        }
+        let mut recorded_for_commit = false;
+        for coordinate in batch.coordinate_entries() {
+            for row in &coordinate.rows {
+                if let DeltaRow::CreateVertex { vid, labels, .. } = row {
+                    if labels.contains(&label::ENTRY) {
+                        let class_name = db
+                            .vertex_at(*vid, seq)?
+                            .and_then(|vrow| crate::entry_storage::decode_at(db, &vrow, seq).ok())
+                            .and_then(|entry| entry.proposal.class.name())
+                            .unwrap_or("Entry");
+                        *counts.entry(class_name.to_string()).or_insert(0) += 1;
+                        recorded_for_commit = true;
+                    } else if let Some(first_label) = labels.first() {
+                        let label_name = fa_model::symbols::label::ALL
+                            .iter()
+                            .find(|(_, id)| *id == first_label.0)
+                            .map_or("Other", |(name, _)| *name);
+                        *counts.entry(label_name.to_string()).or_insert(0) += 1;
+                        recorded_for_commit = true;
+                    }
+                }
+            }
+        }
+        if !recorded_for_commit {
+            *counts.entry("BookUpdate".to_string()).or_insert(0) += 1;
+        }
+    }
+    if counts.is_empty() {
+        return Ok(format!(
+            "book advanced from sequence {} to {}",
+            reviewed_at.0, effective_at.0
+        ));
+    }
+    let summary = counts
+        .into_iter()
+        .map(|(kind, count)| format!("{count} {kind}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(summary)
+}
+
+/// Explain why `expected` did not match the current draft review digest
+/// (`fa-r8zg.43` item 4):
+/// - If `expected` matches an earlier trunk position of this unchanged draft,
+///   lists every non-housekeeping commit since that review by class and count.
+/// - If `expected` matches an earlier plan prefix of this draft, reports that
+///   the draft itself changed since that review.
+/// - Otherwise reports that the digest belongs to another draft or state.
+pub(super) fn stale_review_diagnostic<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    source: &DraftRehearsalSource,
+    effective_at: CommitSeq,
+    expected: [u8; 32],
+) -> Result<String, KernelError> {
+    let last_change = source
+        .plans
+        .last()
+        .map_or(source.open.recorded_at, |p| p.recorded_at);
+    // 1. Try positions since the last change to this draft.
+    for raw_seq in (last_change.0..effective_at.0).rev() {
+        checkpoint(cx)?;
+        let candidate = CommitSeq(raw_seq);
+        if source.digest_at(candidate)? == expected {
+            let committed = summarize_commits_since(db, cx, candidate, effective_at)?;
+            return Ok(format!(
+                "draft `{}` review from sequence {} is stale; committed since: {committed}",
+                source.body.name, candidate.0
+            ));
+        }
+    }
+    // 2. Check whether the digest matched an earlier plan prefix of this draft.
+    for prefix_len in (1..source.plans.len()).rev() {
+        let mut earlier = source.clone();
+        earlier.plans.truncate(prefix_len);
+        if earlier.entries_only_digest()? == expected {
+            return Ok(format!(
+                "draft `{}` has changed since that review (plans were added after the reviewed state)",
+                source.body.name
+            ));
+        }
+        let start = earlier
+            .plans
+            .last()
+            .map_or(earlier.open.recorded_at.0, |p| p.recorded_at.0);
+        let end = source.plans[prefix_len].recorded_at.0;
+        for raw_seq in (start..end).rev() {
+            checkpoint(cx)?;
+            if earlier.digest_at(CommitSeq(raw_seq))? == expected {
+                return Ok(format!(
+                    "draft `{}` has changed since that review at sequence {} (new plan(s) were added)",
+                    source.body.name, raw_seq
+                ));
+            }
+        }
+    }
+    Ok(format!(
+        "the supplied --expect-source digest does not match any reviewed state of draft `{}` (it may be from another draft or an unrelated book state)",
+        source.body.name
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

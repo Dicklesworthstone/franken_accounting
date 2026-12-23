@@ -86,6 +86,14 @@ pub mod upload;
 pub mod usage;
 pub mod witness_policy;
 
+// The signed-approval fixture is shared with the test targets and with the
+// crates above, so it names this crate from outside.
+#[cfg(test)]
+extern crate self as fa_journal;
+#[cfg(test)]
+#[path = "../tests/support/signed_approval.rs"]
+pub(crate) mod signed_approval;
+
 pub use account_role::{
     AccountRoleControl, AccountRoleRecorded, AccountRoleSpec, AccountRoles, account_roles_at,
     record_account_role, role_control,
@@ -294,8 +302,9 @@ pub use scenario::{
     fork_receivership, list_scenarios, open_scenario, plan_into_scenario, read_scenario,
 };
 pub use schedule::{
-    DueReversal, ReversalBatch, ReversalStatus, Schedule, ScheduleVerification, due_reversals,
-    due_reversals_with_witness, sweep_reversals_batch, verify_schedules, with_auto_reverse,
+    ClockWaitReason, DueReversal, ReversalBatch, ReversalStatus, Schedule, ScheduleVerification,
+    clock_day, due_reversals, due_reversals_with_witness, reversal_schedules_status,
+    reversals_left_out, sweep_reversals_batch, verify_schedules, with_auto_reverse,
 };
 pub use scratch::{SeqMap, SeqPair, replay_into};
 pub use subledger::{

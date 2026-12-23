@@ -21,7 +21,7 @@ pub(crate) fn fresh_source_shape(proposal: &EntryPayload) -> Result<bool, Kernel
         && proposal.pending.is_none()
         && proposal.control.is_none()
         && proposal.supersession.is_empty()
-        && proposal.extensions.is_empty()
+        && !proposal.has_effect_extension()
         && proposal.legs.iter().all(|leg| leg.settles.is_empty())
         && proposal.base_totals.as_ref().is_some_and(|totals| {
             matches!(

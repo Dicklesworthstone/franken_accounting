@@ -5,6 +5,9 @@
 //! base-currency format; version 2 transfers the exact native and functional
 //! carrying amounts of committed source valuations. Version 3 additionally
 //! preserves each source Fund value, including offsetting fund balances.
+//! Version 4 retains version 3's carrying and Fund rules and additionally
+//! closes Party-tagged nominal legs with their account (carrying no party on
+//! closing legs, matching analytic dimensions; `fa-r8zg.31`).
 //! This is not the larger CloseRun task DAG and does not execute generic
 //! Canon rules.
 //!
@@ -20,26 +23,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_model::closing::{
-    YEAR_END_CLOSE_CARRYING_VERSION, YEAR_END_CLOSE_FUND_VERSION, YEAR_END_CLOSE_VERSION,
+    YEAR_END_CLOSE_CARRYING_VERSION, YEAR_END_CLOSE_FUND_VERSION, YEAR_END_CLOSE_PARTY_VERSION,
+    YEAR_END_CLOSE_VERSION,
 };
 use fa_model::entry::{EXTENSIONS_MINOR, YEAR_END_CLOSE_EXTENSION};
 use fa_model::symbols::{label, property};
 use fa_model::{
     AccountType, BaseTotals, ControlPayload, Entry, EntryClass, EntryOrigin, EntryPayload,
-    EntryRef, Id128, LEGAL_ENTITY_DIMENSION, LegPayload, Writer, YearEndCloseBasis,
-    dimension_value_vid, entity_value_vid, period_vid,
+    EntryRef, Id128, LEGAL_ENTITY_DIMENSION, LegPayload, PARTY_DIMENSION, PARTY_DIMENSION_CODE,
+    Writer, YearEndCloseBasis, dimension_kind_of, dimension_value_vid, entity_value_vid,
+    period_vid,
 };
 use fa_money::{Amount, Side, UnitId};
 use fa_policy::{Capability, Op, Reach};
 use fa_time::{DateDay, PeriodKind, PeriodState};
 use fgdb::{Database, WriteTxn};
 use fgdb_types::context::PurposeContexts;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::chart::{ChartSnapshot, closing_routes_at};
 use crate::genesis::{BookContext, BookSpec, UnitPolicy};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, bytes};
+use crate::rows::{AccountRow, PeriodRow, bytes, prop};
 
 const FUND_DIMENSION: u32 = 7;
 
@@ -286,7 +291,7 @@ fn unsupported(message: impl core::fmt::Display) -> Refusal {
         exit::REFUSAL,
         format!("year-end close: {message}"),
         "plan §5.2 / §7.5; FA-INV-03.nominal-zero; intrinsic YearEndClose",
-        "use reviewed Revenue/Expense-to-Equity routes accepting the source currencies, retained functional valuations and supported legal-entity and fund dimensions; prepare and review fa close year-end --fiscal-year <year> --period FY<year>-CLOSE --key <new-key> --review-only (plan §7.5 / fa-4o0)",
+        "use reviewed Revenue/Expense-to-Equity routes accepting the source currencies, retained functional valuations and supported legal-entity, fund, analytic and party dimensions; prepare and review fa close year-end --fiscal-year <year> --period FY<year>-CLOSE --key <new-key> --review-only (plan §7.5 / fa-4o0 / fa-r8zg.31)",
     )
 }
 
@@ -370,6 +375,12 @@ enum CloseMode {
     Recorded,
     Ordinary,
     Case,
+    /// Derived reclose inside an `open-for-scenario` scratch branch (`fa-r8zg.39`).
+    /// Treats any non-Future closing period ending on or after `from` as open
+    /// on the branch only; trunk periods never change.
+    OpenScenario {
+        from: DateDay,
+    },
 }
 
 /// A Closing draft is one complete intrinsic computation. No other member
@@ -455,6 +466,44 @@ pub fn prepare_year_end_close_for_case<V: Vfs + Clone>(
     })
 }
 
+/// Derive a branch-local reclose on a materialized `open-for-scenario` scratch
+/// database (`fa-r8zg.39` item 5). Treats any non-Future closing period ending
+/// on or after `open_periods_from` as open inside the scenario replay only;
+/// trunk periods and balances are untouched.
+pub fn prepare_year_end_close_for_open_scenario<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: &YearEndCloseRequest,
+    open_periods_from: DateDay,
+) -> Outcome<PreparedYearEndClose> {
+    let query = cx.query();
+    query
+        .checkpoint()
+        .map_err(fgdb::WriteTxnError::Interrupted)?;
+    query.with_restriction(|| {
+        if let Err(refusal) = authorize_draft_preparation(db, book, capability)? {
+            return Ok(Err(refusal));
+        }
+        let at = db.frontier()?;
+        if let Err(refusal) = validate_sources(db, cx, book, at)? {
+            return Ok(Err(refusal));
+        }
+        observe(
+            db,
+            cx,
+            book,
+            request,
+            at,
+            CloseMode::OpenScenario {
+                from: open_periods_from,
+            },
+            None,
+        )
+    })
+}
+
 fn selected_period<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -504,6 +553,20 @@ fn selected_period<V: Vfs + Clone>(
         CloseMode::Case if period.state != PeriodState::Locked => {
             return Ok(Err(case_scope_refusal()));
         }
+        CloseMode::OpenScenario { from } => {
+            if period.state == PeriodState::Future {
+                return Ok(Err(unsupported(
+                    "a scenario reclose cannot run on a Future period",
+                )));
+            }
+            // `end` is the day after the period's last.
+            if period.end <= from {
+                return Ok(Err(unsupported(format!(
+                    "closing period {} ends before {from}, where the scenario starts to treat periods as open",
+                    period.code
+                ))));
+            }
+        }
         CloseMode::Recorded if period.state == PeriodState::Future => {
             return Ok(Err(unsupported(
                 "a recorded Closing cannot precede period opening",
@@ -514,20 +577,91 @@ fn selected_period<V: Vfs + Clone>(
     Ok(Ok(period))
 }
 
+fn unsupported_nominal_dimension(
+    leg: &LegPayload,
+    preserves_fund: bool,
+    closes_party: bool,
+) -> Option<(u32, VId)> {
+    use fa_model::ids::DimensionClosingTreatment;
+    leg.dimension_set.iter().copied().find(|(dimension, _)| {
+        match fa_model::ids::dimension_closing_treatment(*dimension) {
+            Some(DimensionClosingTreatment::BalancingScope) => false,
+            Some(DimensionClosingTreatment::ClosesWithAccount) => false,
+            Some(DimensionClosingTreatment::PreservedFromVersion3) => !preserves_fund,
+            Some(DimensionClosingTreatment::ClosesWithAccountFromVersion4) => !closes_party,
+            None => true,
+        }
+    })
+}
+
+enum NominalDimensionProblem {
+    Unsupported { dim_id: u32, value_vid: VId },
+    UndeclaredLegalEntity { value_vid: VId },
+    MissingLegalEntity,
+}
+
+fn nominal_dimension_problem(
+    spec: &BookSpec,
+    leg: &LegPayload,
+    preserves_fund: bool,
+    closes_party: bool,
+) -> Option<NominalDimensionProblem> {
+    if let Some((dim_id, value_vid)) =
+        unsupported_nominal_dimension(leg, preserves_fund, closes_party)
+    {
+        return Some(NominalDimensionProblem::Unsupported { dim_id, value_vid });
+    }
+    match leg
+        .dimension_set
+        .iter()
+        .find(|(dimension, _)| *dimension == LEGAL_ENTITY_DIMENSION)
+        .map(|(_, value)| *value)
+    {
+        Some(value_vid) if spec.entity_of(value_vid).is_none() => {
+            Some(NominalDimensionProblem::UndeclaredLegalEntity { value_vid })
+        }
+        None if spec.entities.len() > 1 => Some(NominalDimensionProblem::MissingLegalEntity),
+        _ => None,
+    }
+}
+
+fn closing_dimension_name(id: u32) -> String {
+    match id {
+        LEGAL_ENTITY_DIMENSION => "legal_entity".to_string(),
+        FUND_DIMENSION => "fund".to_string(),
+        PARTY_DIMENSION => PARTY_DIMENSION_CODE.to_string(),
+        other => dimension_kind_of(other)
+            .map(|kind| kind.code.to_string())
+            .unwrap_or_else(|| format!("dimension_{other}")),
+    }
+}
+
+fn closing_dimension_value_label<V: Vfs + Clone>(
+    db: &Database<V>,
+    value_vid: VId,
+    at: CommitSeq,
+) -> Result<String, KernelError> {
+    if let Some(row) = db.vertex_at(value_vid, at)?
+        && let Some(CanonicalScalar::Text(code)) = prop(&row, property::CODE)
+        && let Ok(text) = core::str::from_utf8(code.as_bytes())
+    {
+        return Ok(text.to_string());
+    }
+    Ok(format!("{:032x}", value_vid.0))
+}
+
 fn closing_entity(
     spec: &BookSpec,
     leg: &LegPayload,
     preserves_fund: bool,
+    closes_party: bool,
 ) -> Result<Option<VId>, Refusal> {
     // An analytic value (a cost center, department, project, product,
-    // region, grant or segment) closes with its account: the close moves the
-    // account's net per unit and entity and carries none (fa-ficc). Version
-    // 3 separately preserves funds. Party still has no closing treatment.
-    if leg.dimension_set.iter().any(|(dimension, _)| {
-        *dimension != LEGAL_ENTITY_DIMENSION
-            && !(preserves_fund && *dimension == FUND_DIMENSION)
-            && !crate::dimension::closes_with_account(*dimension)
-    }) {
+    // region, grant, segment, site, cell, route, contract or vintage) closes
+    // with its account: the close moves the account's net per unit and entity
+    // and carries none (fa-ficc). Version 3 separately preserves funds.
+    // Version 4 additionally closes party with its nominal account (fa-r8zg.31).
+    if unsupported_nominal_dimension(leg, preserves_fund, closes_party).is_some() {
         return Err(unsupported(
             "a nominal contribution uses a dimension without an implemented closing treatment",
         ));
@@ -1057,6 +1191,20 @@ fn observe<V: Vfs + Clone>(
                     && leg
                         .dimension_set
                         .iter()
+                        .any(|(id, _)| *id == PARTY_DIMENSION)
+            })
+        }) {
+            return YEAR_END_CLOSE_PARTY_VERSION;
+        }
+        if entries.iter().any(|(_, entry, _)| {
+            entry.proposal.legs.iter().any(|leg| {
+                chart
+                    .accounts()
+                    .get(&leg.account_ref)
+                    .is_some_and(|row| AccountType(row.account_type).is_flow())
+                    && leg
+                        .dimension_set
+                        .iter()
                         .any(|(id, _)| *id == FUND_DIMENSION)
             })
         }) {
@@ -1088,21 +1236,26 @@ fn observe<V: Vfs + Clone>(
     });
     let valued = match version {
         YEAR_END_CLOSE_VERSION => false,
-        YEAR_END_CLOSE_CARRYING_VERSION | YEAR_END_CLOSE_FUND_VERSION => true,
+        YEAR_END_CLOSE_CARRYING_VERSION
+        | YEAR_END_CLOSE_FUND_VERSION
+        | YEAR_END_CLOSE_PARTY_VERSION => true,
         _ => {
             return Ok(Err(unsupported(
                 "unknown year-end closing computation version",
             )));
         }
     };
-    let preserves_fund = version == YEAR_END_CLOSE_FUND_VERSION;
+    let preserves_fund = matches!(
+        version,
+        YEAR_END_CLOSE_FUND_VERSION | YEAR_END_CLOSE_PARTY_VERSION
+    );
+    let closes_party = version == YEAR_END_CLOSE_PARTY_VERSION;
     let mut source = ClosingSource::new();
-    source.update(if preserves_fund {
-        b"fa:year-end-close-source:v3"
-    } else if valued {
-        b"fa:year-end-close-source:v2"
-    } else {
-        b"fa:year-end-close-source:v1"
+    source.update(match version {
+        YEAR_END_CLOSE_PARTY_VERSION => b"fa:year-end-close-source:v4",
+        YEAR_END_CLOSE_FUND_VERSION => b"fa:year-end-close-source:v3",
+        YEAR_END_CLOSE_CARRYING_VERSION => b"fa:year-end-close-source:v2",
+        _ => b"fa:year-end-close-source:v1",
     });
     source.update(&book.book_id.0);
     source.update(&request.fiscal_year.to_le_bytes());
@@ -1156,6 +1309,49 @@ fn observe<V: Vfs + Clone>(
             };
             bind_account(&mut source, &chart, row)?;
         }
+    }
+    // Pre-scan nominal legs for any dimension refusal (unsupported dimension,
+    // undeclared legal entity, or missing required legal entity in a group
+    // book) so the refusal names the first entry, account code, dimension kind
+    // and value, and how many other entries have the same problem (fa-r8zg.31).
+    let mut first_bad_dim: Option<(VId, String, NominalDimensionProblem)> = None;
+    let mut bad_dim_entries: BTreeSet<VId> = BTreeSet::new();
+    for (vid, entry, _) in &entries {
+        for leg in &entry.proposal.legs {
+            let Some(account) = chart.accounts().get(&leg.account_ref) else {
+                continue;
+            };
+            if !AccountType(account.account_type).is_flow() {
+                continue;
+            }
+            if let Some(problem) =
+                nominal_dimension_problem(&spec, leg, preserves_fund, closes_party)
+            {
+                if first_bad_dim.is_none() {
+                    first_bad_dim = Some((*vid, account.code.clone(), problem));
+                }
+                bad_dim_entries.insert(*vid);
+            }
+        }
+    }
+    if let Some((entry_vid, account_code, problem)) = first_bad_dim {
+        let other_entries = bad_dim_entries.len().saturating_sub(1);
+        let value_label = match problem {
+            NominalDimensionProblem::Unsupported { value_vid, .. }
+            | NominalDimensionProblem::UndeclaredLegalEntity { value_vid } => {
+                Some(closing_dimension_value_label(db, value_vid, at)?)
+            }
+            NominalDimensionProblem::MissingLegalEntity => None,
+        };
+        return Ok(Err(format_nominal_dimension_refusal(
+            entry_vid,
+            &account_code,
+            problem,
+            value_label.as_deref(),
+            &spec,
+            version,
+            other_entries,
+        )));
     }
     let mut balances: BTreeMap<(VId, UnitId, Option<VId>, Option<VId>), CarryingCell> =
         BTreeMap::new();
@@ -1218,7 +1414,7 @@ fn observe<V: Vfs + Clone>(
                     )));
                 }
             };
-            let entity = match closing_entity(&spec, leg, preserves_fund) {
+            let entity = match closing_entity(&spec, leg, preserves_fund, closes_party) {
                 Ok(entity) => entity,
                 Err(refusal) => return Ok(Err(refusal)),
             };
@@ -1431,7 +1627,9 @@ pub(crate) fn admit(proposal: &EntryPayload) -> Result<Option<YearEndCloseBasis>
                 ));
             }
         }
-        YEAR_END_CLOSE_CARRYING_VERSION | YEAR_END_CLOSE_FUND_VERSION => {
+        YEAR_END_CLOSE_CARRYING_VERSION
+        | YEAR_END_CLOSE_FUND_VERSION
+        | YEAR_END_CLOSE_PARTY_VERSION => {
             let totals = proposal.base_totals.as_ref().ok_or_else(|| {
                 unsupported(format!(
                     "version {} requires its source-bound retained carrying law",
@@ -1462,6 +1660,7 @@ pub(crate) fn admit(proposal: &EntryPayload) -> Result<Option<YearEndCloseBasis>
     Ok(Some(basis))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_post<V: Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
@@ -1470,6 +1669,7 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
     proposal: &EntryPayload,
     basis: &YearEndCloseBasis,
     in_case: bool,
+    open_scenario_from: Option<DateDay>,
 ) -> Outcome<()> {
     if proposal
         .effective_period
@@ -1491,7 +1691,9 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
         if let Err(refusal) = validate_sources(db, cx, book, at)? {
             return Ok(Err(refusal));
         }
-        let mode = if in_case {
+        let mode = if let Some(from) = open_scenario_from {
+            CloseMode::OpenScenario { from }
+        } else if in_case {
             CloseMode::Case
         } else {
             CloseMode::Ordinary
@@ -1782,7 +1984,9 @@ pub(crate) fn verify_recorded_carrying<V: Vfs + Clone>(
     };
     if !matches!(
         basis.version,
-        YEAR_END_CLOSE_CARRYING_VERSION | YEAR_END_CLOSE_FUND_VERSION
+        YEAR_END_CLOSE_CARRYING_VERSION
+            | YEAR_END_CLOSE_FUND_VERSION
+            | YEAR_END_CLOSE_PARTY_VERSION
     ) {
         return Ok(false);
     }
@@ -1799,4 +2003,182 @@ pub(crate) fn verify_recorded_carrying<V: Vfs + Clone>(
             recorded_at,
         },
     )
+}
+
+fn format_nominal_dimension_refusal(
+    entry_vid: VId,
+    account_code: &str,
+    problem: NominalDimensionProblem,
+    value_label: Option<&str>,
+    spec: &BookSpec,
+    version: u16,
+    other_entries: usize,
+) -> Refusal {
+    let (reason, dimension_field, fix) = match problem {
+        NominalDimensionProblem::Unsupported { dim_id, .. } => {
+            let kind_name = closing_dimension_name(dim_id);
+            let value_label = value_label.unwrap_or("<unknown>");
+            let fix = if dim_id == PARTY_DIMENSION {
+                "prepare a YearEndClose v4 close (auto-selected when nominal legs carry party); versions 1..=3 keep their historical refusal of party dimensions".to_string()
+            } else if dim_id == FUND_DIMENSION {
+                "prepare a YearEndClose v3 or v4 close (auto-selected when nominal legs carry fund); versions 1..=2 keep their historical refusal of fund dimensions".to_string()
+            } else {
+                format!(
+                    "dimension `{kind_name}` (id {dim_id}) has no implemented closing treatment; reverse entry {:032x} (and {other_entries} other offending entry(ies)) or use a supported dimension",
+                    entry_vid.0
+                )
+            };
+            (
+                format!(
+                    "year-end close: entry {:032x} on account `{account_code}` uses dimension `{kind_name}` (id {dim_id}, value `{value_label}`) without an implemented closing treatment in YearEndClose v{version} ({other_entries} other offending entry(ies))",
+                    entry_vid.0
+                ),
+                format!("{kind_name}={value_label}"),
+                fix,
+            )
+        }
+        NominalDimensionProblem::UndeclaredLegalEntity { .. } => {
+            let value_label = value_label.unwrap_or("<unknown>");
+            let declared: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+            (
+                format!(
+                    "year-end close: entry {:032x} on account `{account_code}` uses dimension `legal_entity` (value `{value_label}`), which is not a declared legal entity of this book ({other_entries} other offending entry(ies))",
+                    entry_vid.0
+                ),
+                format!("legal_entity={value_label}"),
+                format!(
+                    "reverse entry {:032x} (and {other_entries} other offending entry(ies)) and repost with a declared legal_entity ({})",
+                    entry_vid.0,
+                    declared.join(", ")
+                ),
+            )
+        }
+        NominalDimensionProblem::MissingLegalEntity => {
+            let declared: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+            (
+                format!(
+                    "year-end close: entry {:032x} on account `{account_code}` omits required dimension `legal_entity` (value `<missing>`) in a multi-entity book ({other_entries} other offending entry(ies))",
+                    entry_vid.0
+                ),
+                "legal_entity=<missing>".to_string(),
+                format!(
+                    "reverse entry {:032x} (and {other_entries} other offending entry(ies)) and repost each nominal leg with a declared legal_entity ({})",
+                    entry_vid.0,
+                    declared.join(", ")
+                ),
+            )
+        }
+    };
+    Refusal::new(
+        code::CLASS_NOT_IMPLEMENTED,
+        exit::REFUSAL,
+        reason,
+        "plan §7.5; FA-INV-03.nominal-zero; intrinsic YearEndClose (fa-r8zg.31)",
+        fix,
+    )
+    .at("entry", format!("{:032x}", entry_vid.0))
+    .at("account", account_code)
+    .at("dimension", dimension_field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::genesis::{BookSpec, LegalEntitySpec};
+    use fa_money::{Amount, Side};
+    use fa_time::FiscalCalendar;
+
+    fn group_spec() -> BookSpec {
+        let book_id = Id128([4; 16]);
+        BookSpec {
+            book_id,
+            name: "Group Co".into(),
+            base_unit: UnitId(0),
+            calendar: FiscalCalendar::monthly("cal", 1, 1).unwrap(),
+            time_zone_policy: None,
+            opening_date: None,
+            entities: vec![
+                LegalEntitySpec {
+                    code: "E1".into(),
+                    name: "Entity One".into(),
+                    functional_unit: UnitId(0),
+                },
+                LegalEntitySpec {
+                    code: "E2".into(),
+                    name: "Entity Two".into(),
+                    functional_unit: UnitId(0),
+                },
+            ],
+        }
+    }
+
+    fn leg_with(dims: Vec<(u32, VId)>) -> LegPayload {
+        LegPayload {
+            side: Side::Credit,
+            account_ref: VId(4000),
+            amount: Amount {
+                unit: UnitId(0),
+                mantissa: 100,
+            },
+            base_amount: None,
+            dimension_set: dims,
+            memo: None,
+            settles: vec![],
+        }
+    }
+
+    #[test]
+    fn a_refused_close_names_the_first_entry_its_account_and_the_dimension() {
+        let spec = group_spec();
+        let entry = VId(0x1234_5678_9abc_def0);
+        let ghost = entity_value_vid(spec.book_id, "GHOST");
+
+        // 1. Missing legal_entity in a multi-entity group book.
+        let missing = nominal_dimension_problem(&spec, &leg_with(vec![]), true, true)
+            .expect("missing legal_entity must be detected");
+        assert!(matches!(
+            missing,
+            NominalDimensionProblem::MissingLegalEntity
+        ));
+        let r_missing = format_nominal_dimension_refusal(entry, "4000", missing, None, &spec, 4, 2);
+        assert!(r_missing.message.contains(&format!("{:032x}", entry.0)));
+        assert!(r_missing.message.contains("4000"));
+        assert!(r_missing.message.contains("legal_entity"));
+        assert!(r_missing.message.contains("<missing>"));
+        assert!(r_missing.message.contains("2 other offending entry"));
+
+        // 2. Undeclared legal_entity in a multi-entity group book.
+        let undeclared = nominal_dimension_problem(
+            &spec,
+            &leg_with(vec![(LEGAL_ENTITY_DIMENSION, ghost)]),
+            true,
+            true,
+        )
+        .expect("undeclared legal_entity must be detected");
+        assert!(matches!(
+            undeclared,
+            NominalDimensionProblem::UndeclaredLegalEntity { value_vid } if value_vid == ghost
+        ));
+        let r_undecl =
+            format_nominal_dimension_refusal(entry, "4000", undeclared, Some("GHOST"), &spec, 4, 1);
+        assert!(r_undecl.message.contains(&format!("{:032x}", entry.0)));
+        assert!(r_undecl.message.contains("4000"));
+        assert!(r_undecl.message.contains("legal_entity"));
+        assert!(r_undecl.message.contains("GHOST"));
+        assert!(r_undecl.message.contains("1 other offending entry"));
+
+        // 3. Party dimension refused under v3 but accepted under v4.
+        let e1 = entity_value_vid(spec.book_id, "E1");
+        let party_leg = leg_with(vec![
+            (LEGAL_ENTITY_DIMENSION, e1),
+            (PARTY_DIMENSION, VId(77)),
+        ]);
+        let bad_v3 = nominal_dimension_problem(&spec, &party_leg, true, false)
+            .expect("party must be refused under v3");
+        assert!(matches!(
+            bad_v3,
+            NominalDimensionProblem::Unsupported { dim_id, .. } if dim_id == PARTY_DIMENSION
+        ));
+        assert!(nominal_dimension_problem(&spec, &party_leg, true, true).is_none());
+    }
 }

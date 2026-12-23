@@ -354,7 +354,7 @@ pub(crate) fn requires_aggregate_basis(proposal: &EntryPayload) -> Result<bool, 
         || crate::carrying::is_source_bound(proposal)
         || crate::carrying::has_allocated_basis(proposal)
         || crate::disposal::has_basis(proposal)
-        || crate::asset_cost::has_basis(proposal)
+        || crate::asset_cost::has_lifecycle_extension(proposal)
         || (proposal.class == EntryClass::REVERSAL
             && proposal.base_totals.as_ref().is_some_and(|total| {
                 proposal
@@ -454,6 +454,7 @@ pub(crate) async fn post_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         reconciliation,
         false,
+        false,
     )? {
         Err(refusal) => Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => Ok(Ok(posted)),
@@ -505,6 +506,7 @@ pub fn prepare_post<V: asupersync::fs::Vfs + Clone>(
         None,
         &mut None,
         false,
+        false,
     )
 }
 
@@ -529,6 +531,7 @@ pub(crate) fn prepare_verified_plan<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        false,
         false,
     )
 }
@@ -561,6 +564,7 @@ pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
         None,
         reconciliation,
         stage_allocation_driver,
+        false,
     )?;
     if let Ok(PostPreparation::Ready(p)) = &prepared {
         let accounts = crate::register_capacity::accounts(
@@ -614,6 +618,7 @@ pub(crate) fn prepare_recurring<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         &mut None,
+        false,
         false,
     )
 }
@@ -679,7 +684,23 @@ pub(crate) fn prepare_member<V: asupersync::fs::Vfs + Clone>(
         carried_tracker,
         reconciliation,
         false,
+        false,
     )
+}
+
+/// Whether the caller may read the recorded entry `vid`: its capability holds
+/// `read` and, when scoped, reaches the entry. Metadata decides, before the
+/// entry is loaded (Doctrine 8).
+fn may_read<V: asupersync::fs::Vfs + Clone>(
+    txn: &fgdb::WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    req: &PostRequest,
+    scope: Option<&fa_policy::AccountScope>,
+    vid: VId,
+) -> Result<bool, KernelError> {
+    Ok(req.capability.holds(fa_policy::Op::Read)
+        && (!req.capability.is_scoped() || reaches(txn, db, book, req, scope, vid)?))
 }
 
 /// Prepare the actual class over an optional already-staged reversal.
@@ -700,6 +721,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     carried_tracker: Option<crate::batch::TemplateByteTracker>,
     reconciliation: &mut Option<crate::bank::ReconciliationHistory>,
     preview_allocation_driver: bool,
+    skip_document_claim: bool,
 ) -> Outcome<PostPreparation> {
     let (carried, proofs) = match member {
         Some(member) => (member.txn, member.proofs),
@@ -814,6 +836,20 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(crate::asset_cost::unsupported_batch()));
         }
     }
+    if crate::asset_cost::has_disposal_or_impairment(proposal) {
+        if let Err(refusal) = crate::asset_cost::authorize(db, book, &req.capability)? {
+            return Ok(Err(refusal));
+        }
+        if carried.is_some()
+            || replacement_basis.is_some()
+            || !matches!(
+                admission,
+                Admission::Commit | Admission::VerifiedPlan(_) | Admission::Plan
+            )
+        {
+            return Ok(Err(crate::asset_cost::unsupported_batch()));
+        }
+    }
     // A lot disposal observes the complete native population at its exact
     // prefix. A native batch may share that prefix only when its complete
     // member set proves that no member can alter another member's lot source.
@@ -856,8 +892,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         Ok(basis) => basis,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let open_scenario_from = match admission {
+        Admission::ScratchScenario(rehearsing) => rehearsing.open_periods_from(),
+        _ => None,
+    };
     if closing.is_some() {
-        let authority = if case_member.is_some() || scratch_closing {
+        let authority = if open_scenario_from.is_some() {
+            crate::closing::authorize_draft_preparation(db, book, &req.capability)?
+        } else if case_member.is_some() || scratch_closing {
             crate::closing::authorize_case_preparation(db, book, &req.capability)?
         } else if closing_draft.is_some() {
             crate::closing::authorize_draft_preparation(db, book, &req.capability)?
@@ -926,6 +968,12 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         {
             return Ok(Err(crate::carrying::unsupported_batch()));
         }
+    }
+    if crate::carrying::is_carrying_transfer(proposal)
+        && !admission.admits_confined_draft_sources(&req.capability)
+        && let Err(refusal) = crate::revaluation::authorize(db, book, &req.capability)?
+    {
+        return Ok(Err(refusal));
     }
     if proposal.class == EntryClass::REVERSAL && crate::carrying::has_allocated_basis(proposal) {
         if !admission.admits_confined_draft_sources(&req.capability)
@@ -1653,6 +1701,26 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         && let Some(row) = txn.vertex(db, evid)?
     {
         let checked = checked_entry_staged(&txn, db, &row);
+        // Another content under this key may be another entry of a document
+        // that is already entered. That is then the answer, never the advice
+        // to choose a new key, which would enter it twice (bead fa-r8zg.38).
+        let document = if identity == Identity::Key
+            && proposal
+                .document_claim()?
+                .is_some_and(|claim| claim.identity.has_claim_place())
+        {
+            crate::outcome::document_claim::validate_post(
+                &txn,
+                db,
+                book,
+                proposal,
+                &leg_entities,
+                &|vid| may_read(&txn, db, book, &req, scope.as_ref(), vid),
+            )?
+            .err()
+        } else {
+            None
+        };
         txn.abort();
         let (recorded, _) = checked?;
         // A distinct request cannot claim a target's one reversal or resolution,
@@ -1669,7 +1737,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             && (recorded.approvals != req.approvals
                 || !crate::outcome::verify_recorded(db, &ctx.query(), book, &row, &recorded)?)
         {
-            return Ok(Err(crate::outcome::key_conflict()));
+            return Ok(Err(document.unwrap_or_else(crate::outcome::key_conflict)));
         }
         if is_replacement && pair_recorded_at != Some(row.created_at) {
             return Ok(Err(identity_conflict(identity, evid)));
@@ -1682,7 +1750,8 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         }
         return Ok(
             recorded_or_conflict(&row, &recorded, proposal, &book.seal_key, identity)?
-                .map(PostPreparation::AlreadyRecorded),
+                .map(PostPreparation::AlreadyRecorded)
+                .map_err(|conflict| document.unwrap_or(conflict)),
         );
     }
     if claimed {
@@ -1741,6 +1810,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             proposal,
             basis,
             case_member.is_some() || scratch_closing,
+            open_scenario_from,
         )?
     {
         txn.abort();
@@ -1818,6 +1888,22 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) =
         crate::asset_cost::validate_post(&txn, db, ctx, book, proposal, &req.capability)?
     {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    let document = if skip_document_claim {
+        crate::outcome::document_claim::validate_unclaimed_reversal(proposal)?
+    } else {
+        crate::outcome::document_claim::validate_post(
+            &txn,
+            db,
+            book,
+            proposal,
+            &leg_entities,
+            &|vid| may_read(&txn, db, book, &req, scope.as_ref(), vid),
+        )?
+    };
+    if let Err(refusal) = document {
         txn.abort();
         return Ok(Err(refusal));
     }
@@ -1901,7 +1987,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     //      commit), and it moves no more out of any target leg than they left.
     if let Some(target) = reclass_target
         && let Err(refusal) =
-            reclassification_admissible(&txn, db, book, spec.base_unit, target, proposal)?
+            reclassification_admissible(&txn, db, ctx, book, spec.base_unit, target, proposal)?
     {
         txn.abort();
         return Ok(Err(refusal));
@@ -2137,6 +2223,20 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             class: class_name.to_string(),
         })));
     }
+    let effective_state = match admission {
+        Admission::ScratchScenario(rehearsing)
+            if rehearsing.opens_period(period.end)
+                && matches!(
+                    state,
+                    fa_time::PeriodState::SoftClosed
+                        | fa_time::PeriodState::Closed
+                        | fa_time::PeriodState::Locked
+                ) =>
+        {
+            fa_time::PeriodState::Open
+        }
+        _ => state,
+    };
     let family = match &resolution {
         Some((_, Disposition::Posts { .. })) => "(Posts)",
         Some((_, Disposition::Voids)) => "(Voids)",
@@ -2144,9 +2244,10 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     };
     let cell = format!(
         "admissibility.toml ({class_name}{family}, {})",
-        state.name()
+        effective_state.name()
     );
-    let matrix_approvals = match matrix.decide_disposition(class_name, state, is_release) {
+    let matrix_approvals = match matrix.decide_disposition(class_name, effective_state, is_release)
+    {
         Some(Decision::Admit) => 0,
         Some(Decision::With { op, approvals }) => {
             let op = op.as_str();
@@ -2184,7 +2285,25 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         }
         Some(Decision::Refuse) | None => {
             txn.abort();
-            let fix = if state == fa_time::PeriodState::Future {
+            let fix = if class_name == "Migration" {
+                // The run check (4') already admitted this period, so only
+                // its state is wrong. A chunk posts into a Locked period
+                // alone: name the next step of that period's own close.
+                let period_code = &period.code;
+                let next = match state {
+                    fa_time::PeriodState::Future => format!("fa period open {period_code}"),
+                    fa_time::PeriodState::Open => format!("fa period soft-close {period_code}"),
+                    fa_time::PeriodState::SoftClosed => {
+                        format!("fa period close {period_code} --reason Scheduled --yes")
+                    }
+                    fa_time::PeriodState::Closed | fa_time::PeriodState::Locked => format!(
+                        "fa period lock {period_code} --reason Scheduled --plan-out lock.plan"
+                    ),
+                };
+                format!(
+                    "a migration run posts into a period only once it is Locked, where no ordinary entry can join the migrated balances; the next step for this one: {next}; repeat until it is Locked (the lock needs one approval), then run the migration command again"
+                )
+            } else if state == fa_time::PeriodState::Future {
                 format!(
                     "open period `{}` first: fa period open {}",
                     period.code, period.code
@@ -2295,6 +2414,38 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         matches!(resolution, Some((_, Disposition::Posts { .. }))),
     );
     let preparer = fa_policy::Party::for_capability(proposal.principal_ref, &req.capability);
+    // To enter one document beside, or after the reversal of, an earlier
+    // entry of it is a person's decision (bead fa-r8zg.38). What an Agent
+    // prepares that way needs an independent approval, even in a cell that
+    // asks for none. In a draft, whoever promotes it decides.
+    let in_draft = matches!(
+        admission,
+        Admission::PlanDraft(_) | Admission::Promote(_) | Admission::ScratchDraft(_)
+    );
+    let named_place = if preparer.profile == fa_policy::Profile::Agent && !in_draft {
+        proposal
+            .document_claim()?
+            .and_then(|claim| claim.action.named())
+    } else {
+        None
+    };
+    let matrix_approvals = matrix_approvals.max(u8::from(named_place.is_some()));
+    if let Some((_, named)) = named_place
+        && req.approvals.is_empty()
+        && !scratch_case
+    {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::APPROVALS,
+            exit::SAFETY,
+            format!(
+                "an Agent enters a document again only with a person's approval; this entry names {:032x}, an earlier entry of it",
+                named.0
+            ),
+            "plan §10.4 (one document, one live entry; bead fa-r8zg.38)",
+            "retain the entry in a draft with --draft <name> for a person to promote, or seal it with `fa post --intent <file> --review-out <file>` and post it with their approval",
+        )));
+    }
     let balancing = proposal
         .extensions
         .iter()
@@ -2506,6 +2657,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     | crate::fx::FxLawId::SettlementAllocatedCarrying
                     | crate::fx::FxLawId::SettlementSpotCarrying
                     | crate::fx::FxLawId::YearEndCloseCarrying
+                    | crate::fx::FxLawId::CarryingTransfer
             ) =>
         {
             match reversal_fx_origin(&txn, db, ctx, book, proposal, target)? {
@@ -2880,15 +3032,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     _ => None,
                 });
             let leg_entity = leg_entities.get(i).and_then(Option::as_deref);
-            let other_dims_match = target_leg
-                .dimension_set
-                .iter()
-                .filter(|(d, _)| *d != fa_model::LEGAL_ENTITY_DIMENSION)
-                .eq(leg
-                    .dimension_set
-                    .iter()
-                    .filter(|(d, _)| *d != fa_model::LEGAL_ENTITY_DIMENSION));
-            if target_entity.as_deref() != leg_entity || !other_dims_match {
+            if target_entity.as_deref() != leg_entity {
                 txn.abort();
                 let applying_who = leg_entity.unwrap_or("(the book)");
                 let target_who = target_entity.as_deref().unwrap_or("(the book)");
@@ -2896,14 +3040,36 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     code::SETTLE_SHAPE,
                     exit::REFUSAL,
                     format!(
-                        "leg {i} (entity `{applying_who}`) does not settle entry {:032x} leg {} (entity `{target_who}`): an application must match the open item's legal entity and balancing dimensions",
+                        "leg {i} (entity `{applying_who}`) does not settle entry {:032x} leg {} (entity `{target_who}`): an application must match the open item's legal entity",
                         s.target.vid.0, s.ordinal
                     ),
                     "plan §4.1, §5.2, §5.7 (per-entity open-item settlement)",
                     format!(
-                        "apply an entry for entity `{target_who}` with matching balancing dimensions; cross-entity settlement requires an intercompany transfer first"
+                        "apply an entry for entity `{target_who}`; cross-entity settlement requires an intercompany transfer first"
                     ),
                 )));
+            }
+            let differing = crate::dimension::differing(target_leg, leg);
+            if !differing.is_empty() {
+                txn.abort();
+                return Ok(Err(Refusal::new(
+                    code::SETTLE_SHAPE,
+                    exit::REFUSAL,
+                    format!(
+                        "leg {i} does not settle entry {:032x} leg {}: the two differ in their {}",
+                        s.target.vid.0,
+                        s.ordinal,
+                        differing.join(" and ")
+                    ),
+                    "plan §5.7 (an open item is settled with the party and the dimension values it was opened with)",
+                    format!(
+                        "`fa entry show {:032x}` shows the values on leg {}; name the same ones: \"party\" and \"dimensions\" in an entry file, --party and --dimension <dimension>=<value> on a command",
+                        s.target.vid.0, s.ordinal
+                    ),
+                )
+                .at("leg", i)
+                .at("settles", j)
+                .at("entry", format!("{:032x}", s.target.vid.0))));
             }
             let target_leg_vid = leg_vid(s.target.vid, s.ordinal);
             if let MapEntry::Vacant(slot) = applied_delta.entry(target_leg_vid) {
@@ -2940,14 +3106,78 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     *slot.insert(capacity)
                 }
             };
-            if *witnessed > capacity {
+            // Deduct live CarryingTransfer reclassifications targeting this source
+            // leg (`fa-r8zg.27`) so a transferred balance cannot still be settled
+            // at its old account. Witnessing `SUPERSEDES` in-edges also turns a
+            // concurrent CarryingTransfer vs Settlement into an SSI conflict.
+            let mut transferred_out: i128 = 0;
+            for sup_vid in txn.in_neighbours(db, s.target.vid, relation::SUPERSEDES)? {
+                let mut sup_reversed = false;
+                let mut cur = sup_vid;
+                let mut sup_seen: BTreeSet<VId> = BTreeSet::new();
+                loop {
+                    if txn
+                        .vertex_has_label(db, reversal_vid(cur), label::ENTRY)?
+                        .is_none()
+                    {
+                        break;
+                    }
+                    if !sup_seen.insert(cur) {
+                        return Err(KernelError::Corrupt(format!(
+                            "reversal lineage of {:032x} cycles",
+                            sup_vid.0
+                        )));
+                    }
+                    sup_reversed = !sup_reversed;
+                    cur = reversal_vid(cur);
+                }
+                if sup_reversed {
+                    continue;
+                }
+                let Some(sup_row) = txn.vertex(db, sup_vid)? else {
+                    continue;
+                };
+                if !sup_row.labels.contains(&label::ENTRY) {
+                    continue;
+                }
+                let sup_entry = crate::entry_storage::decode_at(db, &sup_row, txn.basis())?;
+                if sup_entry.proposal.class == EntryClass::RECLASSIFICATION
+                    && sup_entry.proposal.base_totals.as_ref().is_some_and(|bt| {
+                        bt.fx_law_oid == crate::fx::FxLawId::CarryingTransfer.oid()
+                    })
+                    && let Some((_, raw)) =
+                        sup_entry.proposal.extensions.iter().find(|(tag, _)| {
+                            *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION
+                        })
+                {
+                    let basis =
+                        fa_model::entry::FxCarryingTransferBasis::decode(raw).map_err(|e| {
+                            KernelError::Corrupt(format!(
+                                "corrupt CarryingTransfer basis on {:032x}: {e}",
+                                sup_vid.0
+                            ))
+                        })?;
+                    if basis.source_entry == s.target && basis.source_ordinal == s.ordinal {
+                        transferred_out = transferred_out
+                            .checked_add(basis.moved_native)
+                            .ok_or_else(|| {
+                                KernelError::Corrupt("transferred_out overflow".into())
+                            })?;
+                    }
+                }
+            }
+            if witnessed
+                .checked_add(transferred_out)
+                .is_none_or(|used| used > capacity)
+            {
                 return Err(KernelError::Corrupt(format!(
-                    "leg {:032x} applied mirror {} exceeds its capacity {capacity}; `fa verify open-items` names it",
-                    target_leg_vid.0, *witnessed
+                    "leg {:032x} applied mirror {} + transferred {} exceeds its capacity {capacity}; `fa verify open-items` names it",
+                    target_leg_vid.0, *witnessed, transferred_out
                 )));
             }
             let open = capacity
                 .checked_sub(*witnessed)
+                .and_then(|o| o.checked_sub(transferred_out))
                 .and_then(|o| o.checked_sub(*delta))
                 .ok_or_else(|| KernelError::Corrupt("open amount underflow".into()))?;
             if s.amount.mantissa > open {
@@ -3671,6 +3901,16 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         &mut has_leg,
         &mut template_tracker,
     )?;
+    let updates_claim = !skip_document_claim
+        && crate::outcome::document_claim::stage_post(
+            &txn,
+            db,
+            book,
+            &entry,
+            evid,
+            &mut has_leg,
+            &mut template_tracker,
+        )?;
     if let Some(basis) = &external_subledger {
         template_tracker.record_external_subledger(relation::HAS_LEG, basis);
         crate::external_subledger::stage(&mut has_leg, basis, entry.entry_ref(evid))?;
@@ -4014,6 +4254,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         && applications.is_empty()
         && undo.is_empty()
         && cancelled_schedule.is_none()
+        && !updates_claim
         && !matches!(admission, Admission::Recurring(_));
     Ok(Ok(PostPreparation::Ready(Box::new(PreparedPost {
         txn,

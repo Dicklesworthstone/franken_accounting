@@ -32,10 +32,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::Cx;
-use fa_model::symbols::{label, property};
+use fa_model::symbols::{label, property, relation};
 use fa_model::{
-    BaseTotals, EntryClass, EntryPayload, EvidenceRef, Id128, LegPayload, Oid, Reader, Residual,
-    SupersessionKind, Writer, domain_digest,
+    BaseTotals, EntryClass, EntryPayload, EntryRef, EvidenceRef, FxCarryingTransferBasis, Id128,
+    LegPayload, Oid, Reader, Residual, Supersession, SupersessionKind, Writer, domain_digest,
 };
 use fa_money::rate::{ArithmeticBudget, BudgetLimits};
 use fa_money::valuation::{LegValue, ValuationError, value_legs};
@@ -75,10 +75,11 @@ pub enum FxLawId {
     PeriodEndItemRevaluation = 9,
     SettlementAllocatedCarrying = 10,
     SettlementSpotCarrying = 11,
+    CarryingTransfer = 12,
 }
 
 impl FxLawId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::SpotClose,
         Self::PeriodEndRevaluation,
         Self::PeriodAverage,
@@ -89,6 +90,7 @@ impl FxLawId {
         Self::PeriodEndItemRevaluation,
         Self::SettlementAllocatedCarrying,
         Self::SettlementSpotCarrying,
+        Self::CarryingTransfer,
     ];
 
     #[must_use]
@@ -114,6 +116,7 @@ impl FxLawId {
             Self::PeriodEndItemRevaluation => "PeriodEndItemRevaluation",
             Self::SettlementAllocatedCarrying => "SettlementAllocatedCarrying",
             Self::SettlementSpotCarrying => "SettlementSpotCarrying",
+            Self::CarryingTransfer => "CarryingTransfer",
         }
     }
 
@@ -131,7 +134,7 @@ impl FxLawId {
             Self::SettlementCarryingBasis
             | Self::SettlementAllocatedCarrying
             | Self::SettlementSpotCarrying => Some(FxRatePurpose::Settlement),
-            Self::YearEndCloseCarrying => None,
+            Self::YearEndCloseCarrying | Self::CarryingTransfer => None,
         }
     }
 
@@ -774,12 +777,10 @@ pub(crate) fn admit_fresh_claim(proposal: &EntryPayload, claim: &FxClaim) -> Res
     Ok(())
 }
 
-/// A native-only foreign reclassification cannot bypass the absence of a
-/// carrying-transfer law by omitting its functional valuation. The native
-/// shape law does not derive a partial transfer of the source's base amounts
-/// or its retained revaluation adjustments. No registered FX law currently
-/// admits this class, so neither a quoted valuation nor no valuation admits
-/// a fresh foreign-currency move.
+/// Foreign-currency Reclassification requires the registered `CarryingTransfer`
+/// law (`FX law 12`) and its source-bound `fa:fx-carrying-transfer:v1`
+/// extension (`fa-r8zg.27`). Moving native foreign amounts alone or attempting
+/// to attach a quote-based FX law to a Reclassification is refused.
 ///
 /// Called only after exact recorded-outcome recognition. Historical payloads
 /// and their retries keep their original meaning; base-currency amounts need
@@ -798,16 +799,26 @@ pub(crate) fn admit_fresh_reclassification(
             .filter(|unit| matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
     });
     if let Some(unit) = foreign {
-        return Err(Refusal::new(
-            code::CLASS_NOT_IMPLEMENTED,
-            exit::REFUSAL,
-            format!(
-                "Reclassification has no source-bound carrying-value law for {}; native amounts alone cannot transfer its functional carrying value",
-                unit.spelling(),
-            ),
-            "plan §5.2, §6.4, §8.2 (foreign reclassification transfers functional carrying value under a registered law)",
-            "inspect the source with fa explain lineage <entry>; a foreign-currency Reclassification requires a registered source-bound carrying-value law before it can be posted",
-        ));
+        let uses_carrying_transfer = proposal
+            .base_totals
+            .as_ref()
+            .is_some_and(|bt| bt.fx_law_oid == FxLawId::CarryingTransfer.oid());
+        let has_transfer_ext = proposal
+            .extensions
+            .iter()
+            .any(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION);
+        if !uses_carrying_transfer || !has_transfer_ext {
+            return Err(Refusal::new(
+                code::CLASS_NOT_IMPLEMENTED,
+                exit::REFUSAL,
+                format!(
+                    "foreign-currency Reclassification for {} requires the registered CarryingTransfer law (id 12) and its source-bound carrying-transfer basis extension",
+                    unit.spelling(),
+                ),
+                "plan §5.2, §6.4, §8.2 (foreign reclassification transfers functional carrying value under CarryingTransfer; fa-r8zg.27)",
+                "build the foreign reclassification with prepare_foreign_reclassification / `fa reclass` so its source leg carrying basis and RemainingCarryingValue transfer are bound without a new rate",
+            ));
+        }
     }
     Ok(())
 }
@@ -820,6 +831,19 @@ pub(crate) fn admit_structure(
     leg_entities: &[Option<String>],
     units: &UnitRegistry,
 ) -> Result<Option<FxClaim>, Refusal> {
+    let transfer_extension = proposal
+        .extensions
+        .iter()
+        .any(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION);
+    let transfer_law = proposal
+        .base_totals
+        .as_ref()
+        .is_some_and(|total| total.fx_law_oid == FxLawId::CarryingTransfer.oid());
+    if transfer_extension != transfer_law {
+        return Err(fx_structure(
+            "CarryingTransfer and its source-bound fa:fx-carrying-transfer:v1 extension are required together",
+        ));
+    }
     let release_extension = proposal
         .extensions
         .iter()
@@ -924,6 +948,16 @@ pub(crate) fn admit_structure(
             "YearEndCloseCarrying is only admissible on a Closing or its exact Reversal",
         ));
     }
+    if law == FxLawId::CarryingTransfer
+        && !matches!(
+            proposal.class,
+            EntryClass::RECLASSIFICATION | EntryClass::REVERSAL
+        )
+    {
+        return Err(fx_structure(
+            "CarryingTransfer is only admissible on a Reclassification or its exact Reversal",
+        ));
+    }
 
     if bt.unit_id != spec.base_unit.0 {
         return Err(fx_structure(format!(
@@ -935,6 +969,18 @@ pub(crate) fn admit_structure(
         if !bt.rate_doc_oids.is_empty() || bt.residual.is_some() {
             return Err(fx_structure(
                 "YearEndCloseCarrying transfers recorded balances without Rate documents or a conversion residual",
+            ));
+        }
+    } else if law == FxLawId::CarryingTransfer {
+        if !bt.rate_doc_oids.is_empty()
+            || bt.residual.is_some()
+            || proposal
+                .evidence
+                .iter()
+                .any(|e| e.role == RATE_EVIDENCE_ROLE)
+        {
+            return Err(fx_structure(
+                "CarryingTransfer transfers recorded carrying value without Rate documents or a conversion residual",
             ));
         }
     } else if bt.rate_doc_oids.is_empty() {
@@ -983,6 +1029,7 @@ pub(crate) fn admit_structure(
                 | FxLawId::SettlementAllocatedCarrying
                 | FxLawId::SettlementSpotCarrying
                 | FxLawId::YearEndCloseCarrying
+                | FxLawId::CarryingTransfer
         ) && leg.amount.unit != spec.base_unit
             && base_amt.mantissa == 0;
         if base_amt.unit != spec.base_unit
@@ -1489,6 +1536,71 @@ fn verify_claim(
                 )));
             }
         }
+        FxLawId::CarryingTransfer => {
+            let Some((_, raw)) = valuation
+                .extensions
+                .iter()
+                .find(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION)
+            else {
+                return Ok(Err(fx_structure(
+                    "CarryingTransfer requires its fa:fx-carrying-transfer:v1 extension",
+                )));
+            };
+            let basis = match FxCarryingTransferBasis::decode(raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Ok(Err(fx_structure(format!(
+                        "malformed CarryingTransfer basis extension: {e}"
+                    ))));
+                }
+            };
+            if valuation.class != EntryClass::RECLASSIFICATION
+                || !claim.rate_doc_oids.is_empty()
+                || valuation
+                    .base_totals
+                    .as_ref()
+                    .is_none_or(|totals| totals.residual.is_some())
+            {
+                return Ok(Err(fx_structure(
+                    "CarryingTransfer requires a source-bound Reclassification or its exact inherited Reversal without Rate documents or residuals",
+                )));
+            }
+            let expected_len = if basis.moved_valuation_base == 0 {
+                2
+            } else {
+                4
+            };
+            if valuation.legs.len() != expected_len {
+                return Ok(Err(fx_structure(
+                    "CarryingTransfer leg count disagrees with whether valuation adjustment is moved",
+                )));
+            }
+            if valuation.legs[..2].iter().any(|leg| {
+                leg.base_amount.is_none_or(|b| {
+                    b.unit != spec.base_unit || b.mantissa != basis.moved_historical_base
+                })
+            }) {
+                return Ok(Err(fx_structure(
+                    "CarryingTransfer foreign leg base_amount must equal basis.moved_historical_base",
+                )));
+            }
+            if basis.moved_valuation_base != 0 {
+                let Some(val_mag) = basis.moved_valuation_base.checked_abs() else {
+                    return Ok(Err(fx_structure(
+                        "CarryingTransfer valuation magnitude overflow",
+                    )));
+                };
+                if valuation.legs[2..4].iter().any(|leg| {
+                    leg.amount.unit != spec.base_unit
+                        || leg.amount.mantissa != val_mag
+                        || leg.base_amount != Some(leg.amount)
+                }) {
+                    return Ok(Err(fx_structure(
+                        "CarryingTransfer valuation legs must equal |moved_valuation_base| in base_unit",
+                    )));
+                }
+            }
+        }
     }
 
     Ok(Ok(()))
@@ -1543,6 +1655,9 @@ pub fn verify_fx_conversions<V: asupersync::fs::Vfs + Clone>(
         checked: BTreeMap::new(),
         drift: Vec::new(),
     };
+    // An item audit covers every allocation of its account, so one verdict
+    // answers for each of them.
+    let mut item_audits: BTreeMap<VId, Result<(), String>> = BTreeMap::new();
     for row in crate::op_witness::vertices_at(db, at)? {
         if !row.labels.contains(&label::ENTRY) {
             continue;
@@ -1571,6 +1686,17 @@ pub fn verify_fx_conversions<V: asupersync::fs::Vfs + Clone>(
             )?
             .map_err(|refusal| refusal.message);
         }
+        if verification.is_ok() && crate::carrying::is_carrying_transfer(proposal) {
+            verification = verify_recorded_carrying_transfer(
+                db,
+                cx,
+                book,
+                spec.base_unit,
+                proposal,
+                row.created_at,
+            )?
+            .map_err(|refusal| refusal.message);
+        }
         if verification.is_ok()
             && let Some((_, raw)) = proposal
                 .extensions
@@ -1580,18 +1706,20 @@ pub fn verify_fx_conversions<V: asupersync::fs::Vfs + Clone>(
             let basis = fa_model::FxRevaluationBasis::decode(raw)
                 .map_err(|error| crate::KernelError::Corrupt(error.to_string()))?;
             if basis.item_allocation.is_some() {
-                verification = cx
-                    .query()
-                    .with_restriction(|| {
-                        crate::revaluation::verify_item_history(
-                            db,
-                            cx,
-                            book,
-                            basis.source_account,
-                            at,
-                        )
-                    })?
-                    .map_err(|refusal| refusal.message);
+                let source = basis.source_account;
+                verification = match item_audits.get(&source) {
+                    Some(verdict) => verdict.clone(),
+                    None => {
+                        let verdict = cx
+                            .query()
+                            .with_restriction(|| {
+                                crate::revaluation::verify_item_history(db, cx, book, source, at)
+                            })?
+                            .map_err(|refusal| refusal.message);
+                        item_audits.insert(source, verdict.clone());
+                        verdict
+                    }
+                };
             }
         }
         if verification.is_ok()
@@ -1688,6 +1816,7 @@ fn verify_recorded<V: asupersync::fs::Vfs + Clone>(
                 | FxLawId::SettlementAllocatedCarrying
                 | FxLawId::SettlementSpotCarrying
                 | FxLawId::YearEndCloseCarrying
+                | FxLawId::CarryingTransfer
         )
     {
         let Some(target) = proposal
@@ -2361,4 +2490,2774 @@ mod tests {
         let err = admit_structure(&oob, &spec, &[None, None], &units).unwrap_err();
         assert_eq!(err.code, code::STRUCTURE);
     }
+}
+
+// =============================================================================
+// CarryingTransfer foreign-currency reclassification (plan §5.2, §6.4, §8.2;
+// bead `fa-r8zg.27`)
+// =============================================================================
+
+/// Journal-derived remaining native and functional carrying state of one
+/// foreign-currency source leg at a fixed committed prefix (`fa-r8zg.27`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarryingTransferSourceState {
+    pub source_entry: EntryRef,
+    pub source_ordinal: u16,
+    pub source_account: VId,
+    pub source_side: Side,
+    pub source_dimensions: Vec<(u32, VId)>,
+    pub foreign_unit: UnitId,
+    pub base_unit: UnitId,
+    pub known_at: CommitSeq,
+    pub original_native: i128,
+    pub historical_base: i128,
+    pub valuation_adjustment: i128,
+    pub remaining_native: i128,
+    pub remaining_base: i128,
+    pub valuation_route: Option<crate::chart::FxRevaluationRoute>,
+    pub latest_effective_date: DateDay,
+    pub basis_digest: [u8; 32],
+}
+
+/// Prepared foreign-currency `Reclassification` proposal under `CarryingTransfer`
+/// (`FX law 12`) together with its exact source-bound basis (`fa-r8zg.27`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarryingTransferPlan {
+    pub source: CarryingTransferSourceState,
+    pub basis: FxCarryingTransferBasis,
+    pub proposal: EntryPayload,
+}
+
+impl CarryingTransferPlan {
+    /// Structured audit log line (source leg, native and functional amounts
+    /// moved and remaining, law id, basis digest, `known_at`) per `fa-r8zg.27`.
+    #[must_use]
+    pub fn log_line(&self, units: &UnitRegistry) -> String {
+        let fmt = |u: UnitId, m: i128| {
+            if units.get(u).is_some() {
+                Amount::new(u, m).render(units)
+            } else {
+                m.to_string()
+            }
+        };
+        format!(
+            "carrying_transfer source={:032x}:{} moved_native={} moved_hist={} moved_val={} moved_base={} rem_native={} rem_base={} law_id={} basis_digest={} known_at={}",
+            self.basis.source_entry.vid.0,
+            self.basis.source_ordinal,
+            fmt(self.source.foreign_unit, self.basis.moved_native),
+            fmt(self.source.base_unit, self.basis.moved_historical_base),
+            fmt(self.source.base_unit, self.basis.moved_valuation_base),
+            fmt(self.source.base_unit, self.basis.moved_base),
+            fmt(self.source.foreign_unit, self.basis.remaining_after_native),
+            fmt(self.source.base_unit, self.basis.remaining_after_base),
+            FxLawId::CarryingTransfer.id(),
+            crate::evidence::hex(&self.basis.basis_digest),
+            self.basis.known_at,
+        )
+    }
+}
+
+/// Derive the canonical extension-33 (`OBLIGATION_MATURITY_EXTENSION`) bytes
+/// carried onto leg ordinal `1` (the destination item) of a `CarryingTransfer`,
+/// relieving `prior_relief` FIFO and taking `moved_native` FIFO across sorted
+/// installments (`fa-r8zg.27`).
+fn carried_maturity_terms_bytes(
+    src_proposal: &EntryPayload,
+    source_ordinal: u16,
+    prior_relief: i128,
+    moved_native: i128,
+    dest_legs: &[LegPayload],
+) -> Result<Option<Vec<u8>>, Refusal> {
+    use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
+
+    let Some((_, raw)) = src_proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::OBLIGATION_MATURITY_EXTENSION)
+    else {
+        return Ok(None);
+    };
+    let terms = InlineObligationTerms::decode_list(raw).map_err(|e| {
+        Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!("source entry carries malformed obligation maturity terms: {e}"),
+            "plan §8.2, §11.6 (CarryingTransfer preserves valid maturity terms; fa-r8zg.27)",
+            "inspect the source entry's maturity terms before reclassifying",
+        )
+    })?;
+    let Some(src_term) = terms.into_iter().find(|t| t.ordinal == source_ordinal) else {
+        return Ok(None);
+    };
+
+    let dest_term = match src_term.status {
+        ObligationStatus::MissingMaturity => InlineObligationTerms {
+            ordinal: 1,
+            status: ObligationStatus::MissingMaturity,
+            installments: Vec::new(),
+        },
+        ObligationStatus::Disputed { reason_code } if src_term.installments.is_empty() => {
+            InlineObligationTerms {
+                ordinal: 1,
+                status: ObligationStatus::Disputed { reason_code },
+                installments: Vec::new(),
+            }
+        }
+        status => {
+            let mut sorted = src_term.installments;
+            sorted.sort();
+            let mut skip = prior_relief;
+            let mut take = moved_native;
+            let mut moved_installments = Vec::new();
+            for inst in sorted {
+                let relieved = skip.min(inst.amount);
+                skip -= relieved;
+                let avail = inst.amount - relieved;
+                if avail == 0 {
+                    continue;
+                }
+                if take == 0 {
+                    break;
+                }
+                let slice = take.min(avail);
+                take -= slice;
+                moved_installments.push(ObligationInstallment {
+                    due_date: inst.due_date,
+                    amount: slice,
+                });
+            }
+            if take != 0 || moved_installments.is_empty() {
+                return Err(Refusal::new(
+                    code::RECLASSIFICATION_SHAPE,
+                    exit::REFUSAL,
+                    format!(
+                        "source leg maturity installments do not cover moved_native ({moved_native}) after prior relief ({prior_relief})"
+                    ),
+                    "plan §8.2, §11.6 (CarryingTransfer splits contractual installments FIFO; fa-r8zg.27)",
+                    "inspect the source leg's maturity schedule and prior applications",
+                ));
+            }
+            InlineObligationTerms {
+                ordinal: 1,
+                status,
+                installments: moved_installments,
+            }
+        }
+    };
+
+    let bytes =
+        InlineObligationTerms::encode_list_for_legs(&[dest_term], dest_legs).map_err(|e| {
+            Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                format!("failed to encode carried maturity terms: {e}"),
+                "plan §8.2, §11.6 (CarryingTransfer maturity extension encoding; fa-r8zg.27)",
+                "check the source entry's maturity schedule",
+            )
+        })?;
+    Ok(Some(bytes))
+}
+
+/// Compute the exact remaining native and functional carrying value of
+/// `(source_entry, source_ordinal)` at committed prefix `at` by delegating
+/// directly to [`crate::carrying::open_item_carrying_at`] so all carrying laws
+/// (Law 4, 9, 10, 11, 12) share one recorded-effect fold (`fa-r8zg.27`).
+///
+/// Requires an installed caller `Cx` (e.g., inside `query` context). Prefer
+/// [`carrying_transfer_source_state_at_with_cx`] when a [`fgdb_types::context::PurposeContexts`]
+/// is directly in scope.
+pub fn carrying_transfer_source_state_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &crate::genesis::BookContext,
+    source_entry: EntryRef,
+    source_ordinal: u16,
+    at: CommitSeq,
+) -> Outcome<CarryingTransferSourceState> {
+    let current = asupersync::Cx::current().ok_or_else(|| {
+        crate::KernelError::Corrupt(
+            "carrying-transfer source evaluation requires an installed caller context".into(),
+        )
+    })?;
+    let cx = fgdb_types::context::PurposeContexts::narrow_runtime_root(&current);
+    carrying_transfer_source_state_at_with_cx(db, &cx, book, source_entry, source_ordinal, at)
+}
+
+/// Explicit-context variant of [`carrying_transfer_source_state_at`].
+pub fn carrying_transfer_source_state_at_with_cx<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &fgdb_types::context::PurposeContexts,
+    book: &crate::genesis::BookContext,
+    source_entry: EntryRef,
+    source_ordinal: u16,
+    at: CommitSeq,
+) -> Outcome<CarryingTransferSourceState> {
+    let item = match crate::carrying::open_item_carrying_at(
+        db,
+        cx,
+        book,
+        source_entry,
+        source_ordinal,
+        at,
+    )? {
+        Ok(item) => item,
+        Err(mut r) => {
+            if r.code == code::SETTLE_SHAPE {
+                r.code = code::RECLASSIFICATION_SHAPE;
+            }
+            return Ok(Err(r));
+        }
+    };
+    let foreign_unit = item.original_native.unit;
+    if !book
+        .units
+        .get(foreign_unit)
+        .is_some_and(|u| matches!(u.kind, fa_money::UnitKind::Currency { .. }))
+    {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer applies only to foreign-currency legs, not unit {}",
+                foreign_unit.0
+            ),
+            "plan §5.2, §8.2 (CarryingTransfer is for foreign currencies; base currency uses native Reclassification and commodities/shares use lot laws)",
+            "use native Reclassification for base-currency legs or lot laws for non-currency quantities",
+        )));
+    }
+    Ok(Ok(CarryingTransferSourceState {
+        source_entry,
+        source_ordinal,
+        source_account: item.account,
+        source_side: item.side,
+        source_dimensions: item.dimensions,
+        foreign_unit,
+        base_unit: item.original_base.unit,
+        known_at: item.known_at,
+        original_native: item.original_native.mantissa,
+        historical_base: item.historical_open_base.mantissa,
+        valuation_adjustment: item.valuation_open_base.mantissa,
+        remaining_native: item.open_native.mantissa,
+        remaining_base: item.open_base.mantissa,
+        valuation_route: item.valuation_route,
+        latest_effective_date: item.latest_effective_date,
+        basis_digest: item.carrying_source_digest,
+    }))
+}
+
+/// Build a source-bound foreign-currency `Reclassification` proposal under
+/// `FxLawId::CarryingTransfer` (`id = 12`) using `crate::carrying::remaining_carrying_relief`
+/// (`RemainingCarryingValue`, `HalfEven`; `fa-r8zg.27`).
+///
+/// Emits 2 foreign legs when `moved_valuation_base == 0`, or 4 legs (2 foreign
+/// historical legs + 2 base-currency valuation-account transfer legs) when a
+/// non-zero item-allocated valuation adjustment moves with the item. Also
+/// carries any extension-33 due-date maturity terms (FIFO-split on partial
+/// moves) onto the destination leg (ordinal 1).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_foreign_reclassification<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &crate::genesis::BookContext,
+    source_entry: EntryRef,
+    source_ordinal: u16,
+    to_account: VId,
+    to_dimensions: Option<Vec<(u32, VId)>>,
+    moved_native: i128,
+    effective_date: DateDay,
+    principal: VId,
+    idempotency_key: &[u8],
+    description: fa_model::Erasable<String>,
+    reason_code: u16,
+    evidence: Vec<EvidenceRef>,
+) -> Outcome<CarryingTransferPlan> {
+    let at = db.frontier()?;
+    let source =
+        match carrying_transfer_source_state_at(db, book, source_entry, source_ordinal, at)? {
+            Ok(s) => s,
+            Err(r) => return Ok(Err(r)),
+        };
+    if moved_native <= 0 || moved_native > source.remaining_native {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "requested native move {moved_native} exceeds remaining {} on source {:032x}:{}",
+                source.remaining_native, source_entry.vid.0, source_ordinal
+            ),
+            "plan §8.2 (CarryingTransfer remaining balance; fa-r8zg.27)",
+            "move a positive amount up to the source leg's remaining native balance",
+        )));
+    }
+    if effective_date < source.latest_effective_date {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "foreign reclassification effective date {effective_date} precedes source carrying history date {}",
+                source.latest_effective_date
+            ),
+            "plan §8.2 (CarryingTransfer effective date cannot precede earlier carrying effects; fa-r8zg.27)",
+            "choose an effective date on or after the source item's latest revaluation or application date",
+        )));
+    }
+    let dest_dims = to_dimensions.unwrap_or_else(|| source.source_dimensions.clone());
+    if to_account == source.source_account && dest_dims == source.source_dimensions {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            "foreign reclassification destination account and dimensions must differ from the source leg",
+            "plan §8.2 (Reclassifies moves balance to another account or dimension)",
+            "specify a different destination account or dimension set",
+        )));
+    }
+    let stripped = Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let moved_hist_amt = match crate::carrying::remaining_carrying_relief(
+        &mut budget,
+        Amount::new(source.foreign_unit, source.remaining_native),
+        Amount::new(source.base_unit, source.historical_base),
+        Amount::new(source.foreign_unit, moved_native),
+    ) {
+        Ok(a) => a,
+        Err(r) => return Ok(Err(r)),
+    };
+    let moved_base_amt = if source.valuation_adjustment == 0 {
+        moved_hist_amt
+    } else {
+        match crate::carrying::remaining_carrying_relief(
+            &mut budget,
+            Amount::new(source.foreign_unit, source.remaining_native),
+            Amount::new(source.base_unit, source.remaining_base),
+            Amount::new(source.foreign_unit, moved_native),
+        ) {
+            Ok(a) => a,
+            Err(r) => return Ok(Err(r)),
+        }
+    };
+    let moved_historical_base = moved_hist_amt.mantissa;
+    let moved_base = moved_base_amt.mantissa;
+    let moved_valuation_base = moved_base
+        .checked_sub(moved_historical_base)
+        .ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer valuation split overflow".into())
+        })?;
+
+    let (source_valuation_account, destination_valuation_account) = if moved_valuation_base != 0 {
+        let routes = crate::chart::fx_revaluation_routes_at(db, book, effective_date, at)?;
+        let Some(routes) = routes else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                format!(
+                    "moving non-zero FX valuation adjustment ({}) requires active FX revaluation routes for both source and destination accounts, but no route map applies on {effective_date}",
+                    Amount::new(source.base_unit, moved_valuation_base).render(&book.units)
+                ),
+                "plan §5.2, §8.2 (CarryingTransfer transfers valuation adjustment between dedicated route valuation accounts; fa-r8zg.27)",
+                "install FX revaluation routes covering both source and destination accounts before reclassifying a revalued open item",
+            )));
+        };
+        let Some(src_route) = routes.routes.get(&source.source_account).copied() else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                format!(
+                    "source account {:032x} lacks an active FX revaluation route on {effective_date} for non-zero valuation adjustment",
+                    source.source_account.0
+                ),
+                "plan §5.2, §8.2 (CarryingTransfer source valuation route; fa-r8zg.27)",
+                "ensure the source account has an active FX revaluation route",
+            )));
+        };
+        if source
+            .valuation_route
+            .is_some_and(|prior| prior.valuation_account != src_route.valuation_account)
+        {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                "source account FX revaluation route disagrees with the item's retained valuation route",
+                "plan §5.2, §8.2 (CarryingTransfer route consistency; fa-r8zg.27)",
+                "preserve the source account's dedicated valuation account route",
+            )));
+        }
+        let Some(dst_route) = routes.routes.get(&to_account).copied() else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                format!(
+                    "destination account {:032x} has no active FX revaluation route on {effective_date}; moving non-zero valuation adjustment ({}) requires a destination valuation route",
+                    to_account.0,
+                    Amount::new(source.base_unit, moved_valuation_base).render(&book.units)
+                ),
+                "plan §5.2, §8.2 (CarryingTransfer cannot move a revalued item's valuation adjustment without a destination route; fa-r8zg.27)",
+                "register an FX revaluation route (valuation_account and unrealized_account) for the destination account before reclassifying",
+            )));
+        };
+        (
+            Some(src_route.valuation_account),
+            Some(dst_route.valuation_account),
+        )
+    } else {
+        (None, None)
+    };
+
+    let basis = FxCarryingTransferBasis {
+        source_entry,
+        source_ordinal,
+        known_at: at.0,
+        basis_digest: source.basis_digest,
+        source_remaining_native: source.remaining_native,
+        source_remaining_base: source.remaining_base,
+        moved_native,
+        moved_historical_base,
+        moved_valuation_base,
+        moved_base,
+        remaining_after_native: source.remaining_native - moved_native,
+        remaining_after_base: source.remaining_base - moved_base,
+        source_valuation_account,
+        destination_valuation_account,
+    };
+    let basis_bytes = basis
+        .encode()
+        .map_err(|e| crate::KernelError::Corrupt(format!("encode CarryingTransfer basis: {e}")))?;
+
+    let opposite = source.source_side.flipped();
+    let mut release_leg = LegPayload::simple(
+        opposite,
+        source.source_account,
+        Amount::new(source.foreign_unit, moved_native),
+    );
+    release_leg.base_amount = Some(moved_hist_amt);
+    release_leg.dimension_set = source.source_dimensions.clone();
+
+    let mut dest_leg = LegPayload::simple(
+        source.source_side,
+        to_account,
+        Amount::new(source.foreign_unit, moved_native),
+    );
+    dest_leg.base_amount = Some(moved_hist_amt);
+    dest_leg.dimension_set = dest_dims.clone();
+
+    let mut legs = vec![release_leg, dest_leg];
+    let mut base_gross = moved_historical_base;
+    if let (Some(src_val), Some(dst_val)) =
+        (source_valuation_account, destination_valuation_account)
+    {
+        let val_mag = moved_valuation_base.checked_abs().ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer valuation magnitude overflow".into())
+        })?;
+        let val_amt = Amount::new(source.base_unit, val_mag);
+        let est_side = if moved_valuation_base > 0 {
+            source.source_side
+        } else {
+            opposite
+        };
+        let mut val_release = LegPayload::simple(est_side.flipped(), src_val, val_amt);
+        val_release.base_amount = Some(val_amt);
+        val_release.dimension_set = source.source_dimensions.clone();
+
+        let mut val_dest = LegPayload::simple(est_side, dst_val, val_amt);
+        val_dest.base_amount = Some(val_amt);
+        val_dest.dimension_set = dest_dims;
+
+        legs.push(val_release);
+        legs.push(val_dest);
+        base_gross = base_gross.checked_add(val_mag).ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer base_totals overflow".into())
+        })?;
+    }
+
+    let (src_entry_full, _) =
+        crate::post::read_entry_at(db, source_entry.vid, at)?.ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer source entry disappeared".into())
+        })?;
+    let prior_relief = source
+        .original_native
+        .checked_sub(source.remaining_native)
+        .ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer prior relief overflow".into())
+        })?;
+    let maturity_ext = match carried_maturity_terms_bytes(
+        &src_entry_full.proposal,
+        source_ordinal,
+        prior_relief,
+        moved_native,
+        &legs,
+    ) {
+        Ok(bytes) => bytes,
+        Err(r) => return Ok(Err(r)),
+    };
+
+    let mut extensions = Vec::with_capacity(2);
+    if let Some(mbytes) = maturity_ext {
+        extensions.push((fa_model::entry::OBLIGATION_MATURITY_EXTENSION, mbytes));
+    }
+    extensions.push((fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION, basis_bytes));
+
+    let unit_totals = EntryPayload::fold_unit_totals(&legs)
+        .map_err(|e| crate::KernelError::Corrupt(format!("CarryingTransfer unit_totals: {e:?}")))?;
+    let mut ev = evidence;
+    ev.sort();
+    ev.dedup();
+    let proposal = EntryPayload {
+        schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+        book_id: book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::RECLASSIFICATION,
+        effective_date,
+        document_date: Some(effective_date),
+        description,
+        effective_period: None,
+        legs,
+        control: None,
+        unit_totals,
+        base_totals: Some(BaseTotals {
+            unit_id: source.base_unit.0,
+            debits: base_gross,
+            credits: base_gross,
+            fx_law_oid: FxLawId::CarryingTransfer.oid(),
+            rate_doc_oids: Vec::new(),
+            residual: None,
+        }),
+        idempotency_key: idempotency_key.to_vec(),
+        origin: fa_model::EntryOrigin::Intent {
+            intent_oid: Oid(domain_digest(b"fa:intent:v1", &[idempotency_key])),
+            intent_kind: 1,
+        },
+        principal_ref: principal,
+        session_ref: None,
+        evidence: ev,
+        supersession: vec![Supersession {
+            target: source_entry,
+            kind: SupersessionKind::Reclassifies,
+            reason_code,
+        }],
+        pending: None,
+        external_ids: Vec::new(),
+        extensions,
+        tags: Vec::new(),
+    };
+    Ok(Ok(CarryingTransferPlan {
+        source,
+        basis,
+        proposal,
+    }))
+}
+
+/// Transactional verification of a fresh foreign-currency `Reclassification`
+/// under `FxLawId::CarryingTransfer` (`fa-r8zg.27`):
+/// - Rejects stale basis / stale prefix with `FA-REF-030` (`CONFLICT`);
+/// - Rejects caller-typed functional amounts that diverge from exact
+///   `RemainingCarryingValue` (`HalfEven`) historical and valuation splits;
+/// - Verifies 2-leg shape when `moved_valuation_base == 0` and 4-leg shape
+///   with active source & destination FX revaluation routes when non-zero;
+/// - Verifies carried due-date maturity terms (extension 33);
+/// - Rejects any cited `Rate` document or conversion residual.
+pub(crate) fn verify_carrying_transfer_in_txn<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    cx: &fgdb_types::context::PurposeContexts,
+    book: &crate::genesis::BookContext,
+    base_unit: UnitId,
+    target: EntryRef,
+    proposal: &EntryPayload,
+) -> Outcome<()> {
+    // Witness source SUPERSEDES in-edges so concurrent transfers/settlements conflict under FCW.
+    let _ = txn.in_neighbours(db, target.vid, relation::SUPERSEDES)?;
+    verify_carrying_transfer_at_prefix(db, cx, book, base_unit, target, proposal, txn.basis())
+}
+
+/// Verify a recorded `CarryingTransfer` entry against its live source carrying
+/// state at the exact prefix `CommitSeq(recorded_at.0 - 1)` preceding its commit
+/// (`fa verify fx-conversion`).
+fn verify_recorded_carrying_transfer<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &fgdb_types::context::PurposeContexts,
+    book: &crate::genesis::BookContext,
+    base_unit: UnitId,
+    proposal: &EntryPayload,
+    recorded_at: CommitSeq,
+) -> Outcome<()> {
+    let Some(pre_seq) = recorded_at.0.checked_sub(1).filter(|&s| s > 0) else {
+        return Ok(Err(fx_structure(
+            "recorded CarryingTransfer lacks a preceding commit prefix",
+        )));
+    };
+    let [sup] = proposal.supersession.as_slice() else {
+        return Ok(Err(fx_structure(
+            "recorded CarryingTransfer must cite exactly one Reclassifies target",
+        )));
+    };
+    if sup.kind != SupersessionKind::Reclassifies {
+        return Ok(Err(fx_structure(
+            "recorded CarryingTransfer supersession must have kind Reclassifies",
+        )));
+    }
+    verify_carrying_transfer_at_prefix(
+        db,
+        cx,
+        book,
+        base_unit,
+        sup.target,
+        proposal,
+        CommitSeq(pre_seq),
+    )
+}
+
+fn verify_carrying_transfer_at_prefix<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &fgdb_types::context::PurposeContexts,
+    book: &crate::genesis::BookContext,
+    base_unit: UnitId,
+    target: EntryRef,
+    proposal: &EntryPayload,
+    prefix: CommitSeq,
+) -> Outcome<()> {
+    let Some((_, raw)) = proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION)
+    else {
+        return Ok(Err(fx_structure(
+            "CarryingTransfer Reclassification is missing its fa:fx-carrying-transfer:v1 basis extension",
+        )));
+    };
+    let basis = match FxCarryingTransferBasis::decode(raw) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(Err(fx_structure(format!(
+                "invalid fa:fx-carrying-transfer:v1 extension: {e}"
+            ))));
+        }
+    };
+    if basis.source_entry != target {
+        return Ok(Err(fx_structure(
+            "CarryingTransfer basis source_entry does not match supersession Reclassifies target",
+        )));
+    }
+    if basis.known_at > prefix.0 {
+        return Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            format!(
+                "CarryingTransfer basis known_at {} is ahead of transaction frontier {}",
+                basis.known_at, prefix.0
+            ),
+            "plan §8.2 (CarryingTransfer source prefix binding; fa-r8zg.27)",
+            "re-plan the foreign reclassification against the current frontier",
+        )));
+    }
+    let live = match carrying_transfer_source_state_at_with_cx(
+        db,
+        cx,
+        book,
+        target,
+        basis.source_ordinal,
+        prefix,
+    )? {
+        Ok(s) => s,
+        Err(r) => return Ok(Err(r)),
+    };
+    if live.basis_digest != basis.basis_digest
+        || live.remaining_native != basis.source_remaining_native
+        || live.remaining_base != basis.source_remaining_base
+    {
+        return Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            format!(
+                "stale CarryingTransfer basis (prepared at known_at={}, live frontier={}): source remaining carrying state changed",
+                basis.known_at, prefix.0
+            ),
+            "plan §8.2 (CarryingTransfer stale basis conflicts; fa-r8zg.27)",
+            "re-plan the foreign reclassification against the current frontier",
+        )));
+    }
+    if proposal.effective_date < live.latest_effective_date {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer effective date {} precedes source carrying history date {}",
+                proposal.effective_date, live.latest_effective_date
+            ),
+            "plan §8.2 (CarryingTransfer effective date ordering; fa-r8zg.27)",
+            "choose an effective date on or after the source item's latest revaluation or application date",
+        )));
+    }
+    if basis.moved_native <= 0 || basis.moved_native > live.remaining_native {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer moved_native {} is outside live remaining range 1..={}",
+                basis.moved_native, live.remaining_native
+            ),
+            "plan §8.2 (CarryingTransfer remaining balance; fa-r8zg.27)",
+            "move a positive amount up to the remaining native balance",
+        )));
+    }
+
+    let stripped = Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let expected_hist = match crate::carrying::remaining_carrying_relief(
+        &mut budget,
+        Amount::new(live.foreign_unit, live.remaining_native),
+        Amount::new(base_unit, live.historical_base),
+        Amount::new(live.foreign_unit, basis.moved_native),
+    ) {
+        Ok(a) => a,
+        Err(r) => return Ok(Err(r)),
+    };
+    let expected_total = if live.valuation_adjustment == 0 {
+        expected_hist
+    } else {
+        match crate::carrying::remaining_carrying_relief(
+            &mut budget,
+            Amount::new(live.foreign_unit, live.remaining_native),
+            Amount::new(base_unit, live.remaining_base),
+            Amount::new(live.foreign_unit, basis.moved_native),
+        ) {
+            Ok(a) => a,
+            Err(r) => return Ok(Err(r)),
+        }
+    };
+    let expected_val = expected_total
+        .mantissa
+        .checked_sub(expected_hist.mantissa)
+        .ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer valuation split overflow".into())
+        })?;
+    if basis.moved_historical_base != expected_hist.mantissa
+        || basis.moved_valuation_base != expected_val
+        || basis.moved_base != expected_total.mantissa
+    {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "caller-typed functional amount does not equal CarryingTransfer RemainingCarryingValue relief (historical={}, valuation={}, total={})",
+                expected_hist.render(&book.units),
+                Amount::new(base_unit, expected_val).render(&book.units),
+                expected_total.render(&book.units),
+            ),
+            "plan §5.2, §6.4, §8.2 (CarryingTransfer rejects caller-typed functional amounts; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification so functional relief follows RemainingCarryingValue (HalfEven)",
+        )));
+    }
+
+    let expected_legs = if expected_val == 0 { 2 } else { 4 };
+    if proposal.legs.len() != expected_legs {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer Reclassification requires exactly {expected_legs} legs, found {}",
+                proposal.legs.len()
+            ),
+            "plan §8.2 (CarryingTransfer 2-leg / 4-leg shape; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification",
+        )));
+    }
+    let expected_native = Amount::new(live.foreign_unit, basis.moved_native);
+    let rel_leg = &proposal.legs[0];
+    let dst_leg = &proposal.legs[1];
+    if !rel_leg.settles.is_empty()
+        || !dst_leg.settles.is_empty()
+        || rel_leg.amount != expected_native
+        || dst_leg.amount != expected_native
+        || rel_leg.account_ref != live.source_account
+        || rel_leg.side != live.source_side.flipped()
+        || rel_leg.dimension_set != live.source_dimensions
+        || dst_leg.side != live.source_side
+        || (dst_leg.account_ref == live.source_account
+            && dst_leg.dimension_set == live.source_dimensions)
+    {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            "CarryingTransfer legs[0..2] must relieve the source leg and open a distinct destination with exact moved_native and no settlements",
+            "plan §8.2 (CarryingTransfer source relief and destination shape; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification",
+        )));
+    }
+    if rel_leg.base_amount != Some(expected_hist) || dst_leg.base_amount != Some(expected_hist) {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer foreign legs base_amount must equal exact historical carrying relief ({})",
+                expected_hist.render(&book.units)
+            ),
+            "plan §5.2, §6.4, §8.2 (CarryingTransfer historical base split; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification",
+        )));
+    }
+
+    let mut expected_gross = expected_hist.mantissa;
+    if expected_val != 0 {
+        let Some(routes) =
+            crate::chart::fx_revaluation_routes_at(db, book, proposal.effective_date, prefix)?
+        else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                "CarryingTransfer with non-zero valuation adjustment requires active FX revaluation routes",
+                "plan §5.2, §8.2 (CarryingTransfer valuation route enforcement; fa-r8zg.27)",
+                "install active FX revaluation routes covering source and destination accounts",
+            )));
+        };
+        let Some(src_route) = routes.routes.get(&live.source_account).copied() else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                "source account lacks an active FX revaluation route for non-zero valuation transfer",
+                "plan §5.2, §8.2 (CarryingTransfer source valuation route; fa-r8zg.27)",
+                "ensure the source account has an active FX revaluation route",
+            )));
+        };
+        let Some(dst_route) = routes.routes.get(&dst_leg.account_ref).copied() else {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                format!(
+                    "destination account {:032x} lacks an active FX revaluation route required to receive non-zero valuation adjustment",
+                    dst_leg.account_ref.0
+                ),
+                "plan §5.2, §8.2 (CarryingTransfer destination valuation route; fa-r8zg.27)",
+                "register an FX revaluation route for the destination account before reclassifying",
+            )));
+        };
+        let val_mag = expected_val.checked_abs().ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer valuation magnitude overflow".into())
+        })?;
+        let val_amt = Amount::new(base_unit, val_mag);
+        let est_side = if expected_val > 0 {
+            live.source_side
+        } else {
+            live.source_side.flipped()
+        };
+        let val_rel = &proposal.legs[2];
+        let val_dst = &proposal.legs[3];
+        if basis.source_valuation_account != Some(src_route.valuation_account)
+            || basis.destination_valuation_account != Some(dst_route.valuation_account)
+            || !val_rel.settles.is_empty()
+            || !val_dst.settles.is_empty()
+            || val_rel.account_ref != src_route.valuation_account
+            || val_rel.side != est_side.flipped()
+            || val_rel.amount != val_amt
+            || val_rel.base_amount != Some(val_amt)
+            || val_rel.dimension_set != live.source_dimensions
+            || val_dst.account_ref != dst_route.valuation_account
+            || val_dst.side != est_side
+            || val_dst.amount != val_amt
+            || val_dst.base_amount != Some(val_amt)
+            || val_dst.dimension_set != dst_leg.dimension_set
+        {
+            return Ok(Err(Refusal::new(
+                code::RECLASSIFICATION_SHAPE,
+                exit::REFUSAL,
+                "CarryingTransfer valuation legs[2..4] must move exact valuation adjustment from source route to destination route",
+                "plan §5.2, §8.2 (CarryingTransfer valuation leg conservation; fa-r8zg.27)",
+                "recompute the foreign reclassification with prepare_foreign_reclassification",
+            )));
+        }
+        expected_gross = expected_gross.checked_add(val_mag).ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer base_totals overflow".into())
+        })?;
+    }
+
+    if proposal
+        .base_totals
+        .as_ref()
+        .is_none_or(|bt| bt.debits != expected_gross || bt.credits != expected_gross)
+    {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "CarryingTransfer BaseTotals must equal exact functional total ({})",
+                Amount::new(base_unit, expected_gross).render(&book.units)
+            ),
+            "plan §5.2, §6.4, §8.2 (CarryingTransfer BaseTotals conservation; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification",
+        )));
+    }
+
+    // Verify carried extension-33 due-date maturity terms match source leg's schedule.
+    let (src_entry_full, _) =
+        crate::post::read_entry_at(db, target.vid, prefix)?.ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer target entry missing".into())
+        })?;
+    let prior_relief = live
+        .original_native
+        .checked_sub(live.remaining_native)
+        .ok_or_else(|| {
+            crate::KernelError::Corrupt("CarryingTransfer prior relief overflow".into())
+        })?;
+    let expected_maturity = match carried_maturity_terms_bytes(
+        &src_entry_full.proposal,
+        basis.source_ordinal,
+        prior_relief,
+        basis.moved_native,
+        &proposal.legs,
+    ) {
+        Ok(bytes) => bytes,
+        Err(r) => return Ok(Err(r)),
+    };
+    let actual_maturity = proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::OBLIGATION_MATURITY_EXTENSION)
+        .map(|(_, b)| b.as_slice());
+    if actual_maturity != expected_maturity.as_deref() {
+        return Ok(Err(Refusal::new(
+            code::RECLASSIFICATION_SHAPE,
+            exit::REFUSAL,
+            "CarryingTransfer maturity terms (extension 33) must carry the source leg's FIFO remaining due-date schedule onto leg 1",
+            "plan §8.2, §11.6 (CarryingTransfer due-date preservation; fa-r8zg.27)",
+            "recompute the foreign reclassification with prepare_foreign_reclassification",
+        )));
+    }
+    Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod carrying_transfer_test_harness {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{AccountType, Erasable, PeriodRef, SealKey, SymbolTable, account_vid};
+    use fa_policy::Capability;
+    use fa_time::{FiscalCalendar, PeriodTransition};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::chart::{FxRevaluationRoute, FxRevaluationRoutesRequest, set_fx_revaluation_routes};
+    use crate::genesis::{AccountSpec, BookContext, UnitPolicy};
+    use crate::post::{PostRequest, Posted, post};
+    use crate::revaluation::{FxRevaluationRequest, prepare_fx_revaluation};
+
+    pub const OPERATOR: VId = VId(801);
+
+    pub struct FxReclassHarness {
+        pub runtime: asupersync::runtime::Runtime,
+        pub ctx: PurposeContexts,
+        pub db: Database<fgdb::MemVfs>,
+        pub book: BookContext,
+        pub spec: BookSpec,
+        pub usd: UnitId,
+        pub eur: UnitId,
+        pub ar_wrong: VId,
+        pub ar_right: VId,
+        pub ar_val: VId,
+        pub ar_right_val: VId,
+        pub rev_eur: VId,
+        pub fx_unrealized: VId,
+        pub cash_usd: VId,
+        pub fx_conv: VId,
+        pub fx_realized: VId,
+        pub cap: Capability,
+        pub doc_ref: EvidenceRef,
+        pub day_post: DateDay,
+        pub day_reval: DateDay,
+        pub day_reclass: DateDay,
+    }
+
+    impl FxReclassHarness {
+        pub fn new(seed: u8) -> Self {
+            let runtime = RuntimeBuilder::new().build().unwrap();
+            let root = runtime.request_cx_with_budget(Budget::INFINITE);
+            let ctx = PurposeContexts::narrow_runtime_root(&root);
+            let keys = DatabaseKeys::new(
+                [seed; 32],
+                DatabaseSecurityNamespaceId([seed.wrapping_add(1); 32]),
+                [seed.wrapping_add(2); 32],
+            );
+            let mut db = runtime
+                .block_on(Database::open_memory(&ctx.commit(), keys))
+                .unwrap();
+            let units = UnitRegistry::with_defaults();
+            let usd = units.lookup("USD").unwrap();
+            let eur = units.lookup("EUR").unwrap();
+            let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+            let symbols = SymbolTable::compiled();
+            let opening = DateDay::from_ymd(2026, 1, 1).unwrap();
+            let spec = BookSpec {
+                book_id: Id128([seed.wrapping_add(3); 16]),
+                name: "fx-carrying-transfer-test".into(),
+                base_unit: usd,
+                calendar: calendar.clone(),
+                time_zone_policy: None,
+                entities: Vec::new(),
+                opening_date: Some(opening),
+            };
+            runtime
+                .block_on(crate::genesis::create_book(
+                    &mut db, &ctx, &spec, &units, &symbols,
+                ))
+                .unwrap();
+            let book = BookContext {
+                book_id: spec.book_id,
+                calendar,
+                units,
+                seal_key: SealKey([seed.wrapping_add(4); 32]),
+                symbols,
+            };
+            let cap = Capability::embedded(OPERATOR, &["read", "post", "schema_change", "close"])
+                .unwrap();
+            let accounts = vec![
+                AccountSpec {
+                    code: "1000".into(),
+                    name: "Cash USD".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "1090".into(),
+                    name: "FX Conversion".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::AnyCurrency,
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "1200".into(),
+                    name: "AR EUR Wrong".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(eur),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "1205".into(),
+                    name: "AR EUR Valuation Allowance".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "1210".into(),
+                    name: "AR EUR Right".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(eur),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "1215".into(),
+                    name: "AR EUR Right Valuation Allowance".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "4000".into(),
+                    name: "Revenue EUR".into(),
+                    account_type: AccountType::REVENUE.0,
+                    normal_balance: 1,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::AnyCurrency,
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "7100".into(),
+                    name: "Unrealized FX".into(),
+                    account_type: AccountType::REVENUE.0,
+                    normal_balance: 1,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "7200".into(),
+                    name: "Realized FX".into(),
+                    account_type: AccountType::REVENUE.0,
+                    normal_balance: 1,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+            ];
+            let chart_desc = Erasable::seal(
+                &"install chart".to_string(),
+                None,
+                &book.seal_key,
+                [seed; 32],
+                [seed; 24],
+            );
+            runtime
+                .block_on(crate::genesis::install_chart(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    &accounts,
+                    OPERATOR,
+                    opening,
+                    b"fx-reclass:chart",
+                    chart_desc,
+                    &cap,
+                ))
+                .unwrap()
+                .unwrap();
+            let pdesc = Erasable::seal(
+                &"create periods".to_string(),
+                None,
+                &book.seal_key,
+                [seed.wrapping_add(5); 32],
+                [seed.wrapping_add(5); 24],
+            );
+            runtime
+                .block_on(crate::period_creation::create_periods(
+                    &mut db, &ctx, &book, 2026, OPERATOR, pdesc, &cap,
+                ))
+                .unwrap()
+                .unwrap();
+            for pcode in ["FY2026-P01", "FY2026-P02"] {
+                let d = Erasable::seal(
+                    &format!("open {pcode}"),
+                    None,
+                    &book.seal_key,
+                    [seed.wrapping_add(6); 32],
+                    [seed.wrapping_add(6); 24],
+                );
+                runtime
+                    .block_on(crate::period::transition_period(
+                        &mut db,
+                        &ctx,
+                        &book,
+                        pcode,
+                        PeriodTransition::Open,
+                        OPERATOR,
+                        1,
+                        format!("open:{pcode}").as_bytes(),
+                        d,
+                        &cap,
+                        &[],
+                    ))
+                    .unwrap()
+                    .unwrap();
+            }
+            let doc = Document {
+                book_id: book.book_id,
+                kind: 1,
+                mime: "text/plain".into(),
+                grade: 3,
+                retrieved_by: OPERATOR,
+                bytes: format!("fx-reclass-invoice-{seed}").into_bytes(),
+            };
+            runtime
+                .block_on(crate::evidence::add_document(&mut db, &ctx, &book, &doc))
+                .unwrap()
+                .unwrap();
+            let doc_ref = doc.evidence_ref(1);
+            let ar_wrong = account_vid(book.book_id, "1200");
+            let ar_right = account_vid(book.book_id, "1210");
+            let ar_val = account_vid(book.book_id, "1205");
+            let ar_right_val = account_vid(book.book_id, "1215");
+            let rev_eur = account_vid(book.book_id, "4000");
+            let fx_unrealized = account_vid(book.book_id, "7100");
+            let cash_usd = account_vid(book.book_id, "1000");
+            let fx_conv = account_vid(book.book_id, "1090");
+            let fx_realized = account_vid(book.book_id, "7200");
+            Self {
+                runtime,
+                ctx,
+                db,
+                book,
+                spec,
+                usd,
+                eur,
+                ar_wrong,
+                ar_right,
+                ar_val,
+                ar_right_val,
+                rev_eur,
+                fx_unrealized,
+                cash_usd,
+                fx_conv,
+                fx_realized,
+                cap,
+                doc_ref,
+                day_post: DateDay::from_ymd(2026, 1, 10).unwrap(),
+                day_reval: DateDay::from_ymd(2026, 1, 31).unwrap(),
+                day_reclass: DateDay::from_ymd(2026, 2, 5).unwrap(),
+            }
+        }
+
+        pub fn seal(&self, text: &str, nonce: u8) -> Erasable<String> {
+            Erasable::seal(
+                &text.to_string(),
+                None,
+                &self.book.seal_key,
+                [nonce; 32],
+                [nonce; 24],
+            )
+        }
+
+        pub fn add_rate(
+            &mut self,
+            num: u128,
+            den: u128,
+            as_of: DateDay,
+            purpose: FxRatePurpose,
+        ) -> FxRateDocument {
+            let rate = FxRateDocument::new(
+                FxRateTerms {
+                    base_unit: self.usd,
+                    quote_unit: self.eur,
+                    rate_num: num,
+                    rate_den: den,
+                    rounding: RoundingLaw::HalfEven,
+                },
+                as_of,
+                1_000,
+                purpose,
+                "ecb-test-feed",
+            )
+            .unwrap();
+            let doc = rate.document(self.book.book_id, OPERATOR, 3).unwrap();
+            self.runtime
+                .block_on(crate::evidence::add_document(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    &doc,
+                ))
+                .unwrap()
+                .unwrap();
+            rate
+        }
+
+        pub fn post_eur_invoice(
+            &mut self,
+            eur_mantissa: i128,
+            rate_num: u128,
+            rate_den: u128,
+            key: &[u8],
+            nonce: u8,
+        ) -> (EntryRef, FxRateDocument) {
+            let rate = self.add_rate(rate_num, rate_den, self.day_post, FxRatePurpose::SpotClose);
+            let legs = vec![
+                LegPayload::simple(
+                    Side::Debit,
+                    self.ar_wrong,
+                    Amount::new(self.eur, eur_mantissa),
+                ),
+                LegPayload::simple(
+                    Side::Credit,
+                    self.rev_eur,
+                    Amount::new(self.eur, eur_mantissa),
+                ),
+            ];
+            let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+            let raw = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id: self.book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: self.day_post,
+                document_date: Some(self.day_post),
+                description: self.seal("EUR invoice", nonce),
+                effective_period: None,
+                legs,
+                control: None,
+                unit_totals,
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: fa_model::EntryOrigin::Intent {
+                    intent_oid: Oid(domain_digest(b"fa:intent:v1", &[key])),
+                    intent_kind: 1,
+                },
+                principal_ref: OPERATOR,
+                session_ref: None,
+                evidence: vec![self.doc_ref],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            let stripped = Cx::detached_cancel_context();
+            let mut budget =
+                ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+            let valued = value_proposal(
+                &mut budget,
+                raw,
+                &self.spec,
+                &self.book.units,
+                FxLawId::SpotClose,
+                std::slice::from_ref(&rate),
+            )
+            .unwrap();
+            let posted = self.commit_proposal(valued).unwrap();
+            (posted.entry_ref(), rate)
+        }
+
+        pub fn install_source_only_reval_route(&mut self, nonce: u8) {
+            let mut routes = BTreeMap::new();
+            routes.insert(
+                self.ar_wrong,
+                FxRevaluationRoute {
+                    valuation_account: self.ar_val,
+                    unrealized_account: self.fx_unrealized,
+                },
+            );
+            let req = FxRevaluationRoutesRequest {
+                principal: OPERATOR,
+                effective_from: DateDay::from_ymd(2026, 1, 1).unwrap(),
+                routes,
+                idempotency_key: format!("fx-routes-src:{nonce}").into_bytes(),
+                description: self.seal("install source-only FX revaluation route", nonce),
+            };
+            self.runtime
+                .block_on(set_fx_revaluation_routes(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    &self.cap,
+                    req,
+                ))
+                .unwrap()
+                .unwrap();
+        }
+
+        pub fn install_reval_route(&mut self, nonce: u8) {
+            let mut routes = BTreeMap::new();
+            routes.insert(
+                self.ar_wrong,
+                FxRevaluationRoute {
+                    valuation_account: self.ar_val,
+                    unrealized_account: self.fx_unrealized,
+                },
+            );
+            routes.insert(
+                self.ar_right,
+                FxRevaluationRoute {
+                    valuation_account: self.ar_right_val,
+                    unrealized_account: self.fx_unrealized,
+                },
+            );
+            let req = FxRevaluationRoutesRequest {
+                principal: OPERATOR,
+                effective_from: DateDay::from_ymd(2026, 1, 1).unwrap(),
+                routes,
+                idempotency_key: format!("fx-routes:{nonce}").into_bytes(),
+                description: self.seal("install FX revaluation routes", nonce),
+            };
+            self.runtime
+                .block_on(set_fx_revaluation_routes(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    &self.cap,
+                    req,
+                ))
+                .unwrap()
+                .unwrap();
+        }
+
+        pub fn post_revaluation(
+            &mut self,
+            rate_num: u128,
+            rate_den: u128,
+            item_allocation: bool,
+            key: &[u8],
+            nonce: u8,
+        ) {
+            self.post_revaluation_on(
+                self.ar_wrong,
+                "FY2026-P01",
+                self.day_reval,
+                rate_num,
+                rate_den,
+                item_allocation,
+                key,
+                nonce,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn post_revaluation_on(
+            &mut self,
+            source_account: VId,
+            period: &str,
+            day: DateDay,
+            rate_num: u128,
+            rate_den: u128,
+            item_allocation: bool,
+            key: &[u8],
+            nonce: u8,
+        ) {
+            let rate = self.add_rate(rate_num, rate_den, day, FxRatePurpose::PeriodClose);
+            let rate_ev = rate.evidence_ref(self.book.book_id).unwrap();
+            let req = FxRevaluationRequest {
+                period: period.into(),
+                source_account,
+                rate_document: rate_ev.document_oid,
+                entity: None,
+                item_allocation,
+            };
+            let stripped = Cx::detached_cancel_context();
+            let mut budget =
+                ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+            let prep = prepare_fx_revaluation(
+                &self.db,
+                &self.ctx,
+                &self.book,
+                &self.cap,
+                &req,
+                &mut budget,
+            )
+            .unwrap()
+            .unwrap();
+            let tmpl = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id: self.book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::REVALUATION,
+                effective_date: day,
+                document_date: Some(day),
+                description: self.seal("month-end FX revaluation", nonce),
+                effective_period: Some(PeriodRef {
+                    calendar: self.book.calendar.id.clone(),
+                    code: period.into(),
+                }),
+                legs: Vec::new(),
+                control: None,
+                unit_totals: Vec::new(),
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: fa_model::EntryOrigin::Intent {
+                    intent_oid: Oid(domain_digest(b"fa:intent:v1", &[key])),
+                    intent_kind: 1,
+                },
+                principal_ref: OPERATOR,
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            let proposal = prep.proposal(tmpl).unwrap();
+            self.commit_proposal(proposal).unwrap();
+        }
+
+        /// Direct journal fold of net `(native, functional_base)` signed balances
+        /// (`Debit - Credit`) for `(account, unit)` at the current frontier.
+        pub fn account_net_native_and_base(&self, account: VId, unit: UnitId) -> (i128, i128) {
+            let at = self.db.frontier().unwrap();
+            let mut native = 0i128;
+            let mut base = 0i128;
+            for row in crate::op_witness::vertices_at(&self.db, at).unwrap() {
+                if !row.labels.contains(&label::ENTRY) {
+                    continue;
+                }
+                let entry = crate::entry_storage::decode_at(&self.db, &row, at).unwrap();
+                if entry.proposal.book_id != self.book.book_id
+                    || entry.proposal.branch_id != Id128::TRUNK
+                    || entry.proposal.class.is_control()
+                    || entry.proposal.class == EntryClass::PENDING
+                {
+                    continue;
+                }
+                for leg in &entry.proposal.legs {
+                    if leg.account_ref != account || leg.amount.unit != unit {
+                        continue;
+                    }
+                    let sign = if leg.side == Side::Debit { 1 } else { -1 };
+                    native += sign * leg.amount.mantissa;
+                    if let Some(b) = leg.base_amount {
+                        base += sign * b.mantissa;
+                    }
+                }
+            }
+            (native, base)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn post_settlement(
+            &mut self,
+            target: EntryRef,
+            target_ordinal: u16,
+            eur_mantissa: i128,
+            usd_cash: i128,
+            rate_num: u128,
+            rate_den: u128,
+            day: DateDay,
+            key: &[u8],
+            nonce: u8,
+        ) -> Result<Posted, Refusal> {
+            let rate = self.add_rate(rate_num, rate_den, day, FxRatePurpose::Settlement);
+            let rate_ev = rate.evidence_ref(self.book.book_id).unwrap();
+            let req = crate::carrying::FxSettlementRequest {
+                target,
+                target_ordinal,
+                amount: Amount::new(self.eur, eur_mantissa),
+                settlement_amount: Amount::new(self.usd, usd_cash),
+                settlement_account: self.cash_usd,
+                conversion_account: self.fx_conv,
+                realized_fx_account: self.fx_realized,
+                rate_document: rate_ev.document_oid,
+            };
+            let tmpl = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id: self.book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: day,
+                document_date: Some(day),
+                description: self.seal("FX settlement", nonce),
+                effective_period: None,
+                legs: Vec::new(),
+                control: None,
+                unit_totals: Vec::new(),
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: fa_model::EntryOrigin::Intent {
+                    intent_oid: Oid(domain_digest(b"fa:intent:v1", &[key])),
+                    intent_kind: 1,
+                },
+                principal_ref: OPERATOR,
+                session_ref: None,
+                evidence: vec![self.doc_ref],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            let stripped = Cx::detached_cancel_context();
+            let mut budget =
+                ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+            let prep = crate::carrying::prepare_fx_settlement(
+                &self.db,
+                &self.ctx,
+                &self.book,
+                &self.cap,
+                &req,
+                tmpl,
+                &mut budget,
+            )
+            .unwrap()?;
+            self.commit_proposal(prep.into_proposal())
+        }
+
+        pub fn commit_proposal(&mut self, proposal: EntryPayload) -> Result<Posted, Refusal> {
+            self.runtime
+                .block_on(post(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    PostRequest {
+                        proposal,
+                        approvals: Vec::new(),
+                        capability: self.cap.clone(),
+                        plan_certificate: None,
+                    },
+                ))
+                .unwrap()
+        }
+    }
+}
+
+/// Acceptance test for `fa-r8zg.27`: full foreign-currency reclassification
+/// under `CarryingTransfer` transfers exact remaining carrying value including
+/// retained revaluation adjustments, emits no FX gain/loss, and refuses
+/// caller-typed functional amounts, attached rate documents, and stale prefixes.
+#[cfg(test)]
+#[test]
+fn foreign_reclassification_transfers_remaining_carrying_value_exactly() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(71);
+    h.install_reval_route(70);
+    // 100.00 EUR receivable posted at 1.10 USD/EUR (= 110.00 USD) to wrong account `1200`.
+    let (src_ref, spot_rate) = h.post_eur_invoice(10_000, 11, 10, b"inv:eur:100", 72);
+    // Month-end item-allocated revaluation raises carrying value by +8.00 USD (to 118.00 USD at 1.18).
+    h.post_revaluation(59, 50, true, b"reval:p01", 73);
+
+    // Prepare full foreign reclassification from `1200` (wrong) to `1210` (right).
+    let plan = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                10_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:full",
+                h.seal("reclass EUR AR to correct account", 74),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.basis.source_remaining_native, 10_000);
+    assert_eq!(plan.basis.source_remaining_base, 11_800);
+    assert_eq!(plan.basis.moved_native, 10_000);
+    assert_eq!(plan.basis.moved_historical_base, 11_000);
+    assert_eq!(plan.basis.moved_valuation_base, 800);
+    assert_eq!(plan.basis.moved_base, 11_800);
+    assert_eq!(plan.basis.source_valuation_account, Some(h.ar_val));
+    assert_eq!(
+        plan.basis.destination_valuation_account,
+        Some(h.ar_right_val)
+    );
+    assert_eq!(plan.proposal.legs.len(), 4);
+    assert_eq!(plan.basis.remaining_after_native, 0);
+    assert_eq!(plan.basis.remaining_after_base, 0);
+    assert!(plan.log_line(&h.book.units).contains("law_id=12"));
+
+    // Planted negative 1: caller-typed functional amount (105.00 USD instead of 110.00 USD historical) is refused!
+    let mut forged_amt = plan.proposal.clone();
+    for leg in &mut forged_amt.legs[..2] {
+        leg.base_amount = Some(Amount::new(h.usd, 10_500));
+    }
+    forged_amt.base_totals.as_mut().unwrap().debits = 11_300;
+    forged_amt.base_totals.as_mut().unwrap().credits = 11_300;
+    forged_amt.idempotency_key = b"reclass:forged-amt".to_vec();
+    assert!(h.commit_proposal(forged_amt).is_err());
+
+    // Planted negative 2: attaching a Rate document to CarryingTransfer is refused!
+    let mut with_rate = plan.proposal.clone();
+    let rate_ev = spot_rate.evidence_ref(h.book.book_id).unwrap();
+    with_rate.evidence.push(rate_ev);
+    with_rate.evidence.sort();
+    with_rate.base_totals.as_mut().unwrap().rate_doc_oids = vec![rate_ev.document_oid];
+    with_rate.idempotency_key = b"reclass:with-rate".to_vec();
+    assert!(h.commit_proposal(with_rate).is_err());
+
+    // Planted negative 3: stale prefix conflicts after an intervening partial transfer!
+    let partial_first = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                4_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:part1",
+                h.seal("first 40 EUR", 75),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial_first.basis.moved_base, 4_720);
+    h.commit_proposal(partial_first.proposal).unwrap();
+
+    // Now the earlier `plan` (prepared before `part1`) has a stale prefix -> MUST CONFLICT!
+    let stale_err = h.commit_proposal(plan.proposal).unwrap_err();
+    assert_eq!(stale_err.code, code::CONFLICT);
+    assert_eq!(stale_err.exit, exit::CONFLICT);
+
+    // Re-planning against the fresh frontier transfers the exact remaining 60.00 EUR / 70.80 USD!
+    let partial_second = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                6_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:part2",
+                h.seal("remaining 60 EUR", 76),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial_second.basis.moved_native, 6_000);
+    assert_eq!(partial_second.basis.moved_base, 7_080);
+    assert_eq!(partial_second.basis.remaining_after_base, 0);
+    h.commit_proposal(partial_second.proposal).unwrap();
+
+    // Final source state has 0 native and 0 carrying base remaining!
+    let final_state = carrying_transfer_source_state_at_with_cx(
+        &h.db,
+        &h.ctx,
+        &h.book,
+        src_ref,
+        0,
+        h.db.frontier().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(final_state.remaining_native, 0);
+    assert_eq!(final_state.remaining_base, 0);
+}
+
+/// Acceptance test for `fa-r8zg.27`: any partition of partial foreign-currency
+/// reclassifications conserves both native and functional carrying amounts
+/// exactly, with the final step always taking the exact remainder.
+#[cfg(test)]
+#[test]
+fn partial_foreign_reclassifications_sum_to_the_source_carrying_value() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    /// Nonce seed, euro cents, rate, optional revaluation rate, split.
+    type Case<'a> = (u8, i128, u128, u128, Option<(u128, u128)>, &'a [i128]);
+    let cases: &[Case<'_>] = &[
+        // Ugly prime-ratio split: 100.00 EUR at 1.0001 (= 100.01 USD), split 33.33 + 33.33 + 33.34.
+        (81, 10_000, 10_001, 10_000, None, &[3_333, 3_333, 3_334]),
+        // Four-way prime split with post-revaluation carrying value: 100.00 EUR at 1.13 (= 113.00) -> 117.37 USD.
+        (
+            86,
+            10_000,
+            113,
+            100,
+            Some((11_737, 10_000)),
+            &[700, 1_300, 1_900, 6_100],
+        ),
+        // Five uneven small slices including 1-cent move: 10.00 EUR at 1.073 (= 10.73 USD).
+        (91, 1_000, 1_073, 1_000, None, &[1, 299, 300, 199, 201]),
+    ];
+
+    for &(seed, orig_eur, r_num, r_den, reval_rate, splits) in cases {
+        let mut h = FxReclassHarness::new(seed);
+        if reval_rate.is_some() {
+            h.install_reval_route(seed.wrapping_add(1));
+        }
+        let (src_ref, _) = h.post_eur_invoice(orig_eur, r_num, r_den, b"inv:prop", seed + 2);
+        if let Some((rn, rd)) = reval_rate {
+            h.post_revaluation(rn, rd, true, b"reval:prop", seed + 3);
+        }
+        let initial = carrying_transfer_source_state_at_with_cx(
+            &h.db,
+            &h.ctx,
+            &h.book,
+            src_ref,
+            0,
+            h.db.frontier().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let expected_total_base = initial.remaining_base;
+        let mut sum_native = 0i128;
+        let mut sum_base = 0i128;
+
+        for (step_idx, &chunk) in splits.iter().enumerate() {
+            let key = format!("part:{seed}:{step_idx}");
+            let plan = h
+                .ctx
+                .query()
+                .with_restriction(|| {
+                    prepare_foreign_reclassification(
+                        &h.db,
+                        &h.book,
+                        src_ref,
+                        0,
+                        h.ar_right,
+                        None,
+                        chunk,
+                        h.day_reclass,
+                        OPERATOR,
+                        key.as_bytes(),
+                        h.seal(&key, seed.wrapping_add(10 + step_idx as u8)),
+                        1,
+                        vec![h.doc_ref],
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            sum_native += plan.basis.moved_native;
+            sum_base += plan.basis.moved_base;
+            h.commit_proposal(plan.proposal).unwrap();
+        }
+
+        assert_eq!(
+            sum_native, orig_eur,
+            "native conservation failed on seed {seed}"
+        );
+        assert_eq!(
+            sum_base, expected_total_base,
+            "functional carrying conservation failed on seed {seed}"
+        );
+        let after = carrying_transfer_source_state_at_with_cx(
+            &h.db,
+            &h.ctx,
+            &h.book,
+            src_ref,
+            0,
+            h.db.frontier().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(after.remaining_native, 0);
+        assert_eq!(after.remaining_base, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_refuses_tampered_native_amount_and_bad_leg_shape() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(96);
+    let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:native-check", 97);
+    let plan = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                5_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:half",
+                h.seal("move 50 EUR", 98),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    // Tamper legs' native EUR from 50.00 to 100.00 while leaving basis.moved_native=50.00 and moved_base=55.00 USD.
+    let mut bad_native = plan.proposal.clone();
+    for leg in &mut bad_native.legs {
+        leg.amount = Amount::new(h.eur, 10_000);
+    }
+    bad_native.unit_totals = EntryPayload::fold_unit_totals(&bad_native.legs).unwrap();
+    bad_native.idempotency_key = b"reclass:bad-native".to_vec();
+    let err = h
+        .commit_proposal(bad_native)
+        .expect_err("leg native amount diverging from basis.moved_native must be refused");
+    assert_eq!(err.code, code::RECLASSIFICATION_SHAPE);
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_after_law10_settlement_computes_exact_remaining_carrying_base() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(101);
+    h.install_reval_route(102);
+    // 100.00 EUR @ 1.00 USD = 100.00 USD historical.
+    let (src_ref, _) = h.post_eur_invoice(10_000, 1, 1, b"inv:law10", 103);
+    // Law 9 item-allocated revaluation at 1.10 -> 110.00 USD carrying (+10.00 USD valuation).
+    h.post_revaluation(11, 10, true, b"reval:law9", 104);
+    // Law 10 settlement of 46.00 EUR at 1.20 USD/EUR (cash 55.20 USD):
+    // historical relief = 46.00 USD, total carrying relief = round_half_even(110.00 * 46 / 100) = 50.60 USD,
+    // valuation relief = 4.60 USD -> remaining carrying MUST be 59.40 USD (5_940), NOT 64.00 USD!
+    h.post_settlement(
+        src_ref,
+        0,
+        4_600,
+        5_520,
+        6,
+        5,
+        DateDay::from_ymd(2026, 2, 2).unwrap(),
+        b"settle:law10",
+        105,
+    )
+    .expect("Law 10 settlement must succeed");
+
+    let state = carrying_transfer_source_state_at_with_cx(
+        &h.db,
+        &h.ctx,
+        &h.book,
+        src_ref,
+        0,
+        h.db.frontier().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.remaining_native, 5_400);
+    assert_eq!(state.remaining_base, 5_940);
+    assert_eq!(state.valuation_adjustment, 540);
+
+    let plan = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                5_400,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:after-law10",
+                h.seal("move remaining 54 EUR", 106),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.basis.moved_native, 5_400);
+    assert_eq!(plan.basis.moved_base, 5_940);
+    h.commit_proposal(plan.proposal).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_refuses_aggregate_law2_revaluation_on_route_valuation_account() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(111);
+    h.install_reval_route(112);
+    let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:law2", 113);
+    // Aggregate Law 2 revaluation posts to the dedicated valuation account `1205`, NOT `1200`.
+    h.post_revaluation(59, 50, false, b"reval:law2-agg", 114);
+
+    let err = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                10_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:after-law2",
+                h.seal("must refuse aggregate reval", 115),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .expect_err(
+            "aggregate Law 2 revaluation on route valuation account must block CarryingTransfer",
+        );
+    assert_eq!(err.code, code::RECLASSIFICATION_SHAPE);
+    assert!(
+        err.message.contains("aggregate") || err.message.contains("per-item"),
+        "{err}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn transferred_foreign_item_cannot_be_settled_at_its_old_account() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(121);
+    let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:transfer-settle", 122);
+
+    // Transfer 60.00 EUR of the 100.00 EUR invoice from `1200` to `1210`.
+    let part = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                6_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:60",
+                h.seal("move 60 EUR to 1210", 123),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    h.commit_proposal(part.proposal).unwrap();
+
+    // Settling 50.00 EUR at old account `1200` exceeds remaining 40.00 EUR -> MUST be refused!
+    let over_err = h
+        .post_settlement(
+            src_ref,
+            0,
+            5_000,
+            6_000,
+            6,
+            5,
+            DateDay::from_ymd(2026, 2, 6).unwrap(),
+            b"settle:over-after-part",
+            124,
+        )
+        .expect_err("settling 50 EUR after 60 EUR was transferred must be refused");
+    assert!(
+        over_err.code == code::OVER_APPLICATION || over_err.code == code::SETTLE_SHAPE,
+        "{over_err}"
+    );
+
+    // Settling the remaining 40.00 EUR at old account `1200` succeeds cleanly.
+    h.post_settlement(
+        src_ref,
+        0,
+        4_000,
+        4_800,
+        6,
+        5,
+        DateDay::from_ymd(2026, 2, 6).unwrap(),
+        b"settle:remaining-40",
+        125,
+    )
+    .expect("settling remaining 40 EUR at 1200 must succeed");
+
+    // Second invoice: transfer 100% (100.00 EUR) to `1210`, then attempt a raw `post()`
+    // settlement against the old `1200` leg directly (bypassing prepare_fx_settlement).
+    let (src2, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:full-transfer", 126);
+    let full = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src2,
+                0,
+                h.ar_right,
+                None,
+                10_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:full-100",
+                h.seal("move all 100 EUR", 127),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    h.commit_proposal(full.proposal).unwrap();
+
+    // Build a direct settlement leg targeting `src2:0` and submit straight to `post()`.
+    let rate = h.add_rate(
+        6,
+        5,
+        DateDay::from_ymd(2026, 2, 7).unwrap(),
+        FxRatePurpose::Settlement,
+    );
+    let rate_ev = rate.evidence_ref(h.book.book_id).unwrap();
+    let raw_legs = vec![
+        LegPayload {
+            base_amount: Some(Amount::new(h.usd, 110)),
+            settles: vec![fa_model::Settlement {
+                target: src2,
+                ordinal: 0,
+                amount: Amount::new(h.eur, 100),
+            }],
+            ..LegPayload::simple(Side::Credit, h.ar_wrong, Amount::new(h.eur, 100))
+        },
+        LegPayload {
+            base_amount: Some(Amount::new(h.usd, 110)),
+            ..LegPayload::simple(Side::Debit, h.fx_conv, Amount::new(h.eur, 100))
+        },
+        LegPayload {
+            base_amount: Some(Amount::new(h.usd, 120)),
+            ..LegPayload::simple(Side::Debit, h.cash_usd, Amount::new(h.usd, 120))
+        },
+        LegPayload {
+            base_amount: Some(Amount::new(h.usd, 110)),
+            ..LegPayload::simple(Side::Credit, h.fx_conv, Amount::new(h.usd, 110))
+        },
+        LegPayload {
+            base_amount: Some(Amount::new(h.usd, 10)),
+            ..LegPayload::simple(Side::Credit, h.fx_realized, Amount::new(h.usd, 10))
+        },
+    ];
+    let unit_totals = EntryPayload::fold_unit_totals(&raw_legs).unwrap();
+    let mut ev = vec![h.doc_ref, rate_ev];
+    ev.sort();
+    let raw_prop = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: DateDay::from_ymd(2026, 2, 7).unwrap(),
+        document_date: Some(DateDay::from_ymd(2026, 2, 7).unwrap()),
+        description: h.seal("attempt settle fully transferred leg", 128),
+        effective_period: None,
+        legs: raw_legs,
+        control: None,
+        unit_totals,
+        base_totals: Some(BaseTotals {
+            unit_id: h.usd.0,
+            debits: 230,
+            credits: 230,
+            fx_law_oid: FxLawId::SettlementCarryingBasis.oid(),
+            rate_doc_oids: vec![rate_ev.document_oid],
+            residual: None,
+        }),
+        idempotency_key: b"settle:raw-after-full-transfer".to_vec(),
+        origin: fa_model::EntryOrigin::Intent {
+            intent_oid: Oid(domain_digest(
+                b"fa:intent:v1",
+                &[b"settle:raw-after-full-transfer"],
+            )),
+            intent_kind: 1,
+        },
+        principal_ref: OPERATOR,
+        session_ref: None,
+        evidence: ev,
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let head = h.db.frontier().unwrap();
+    let raw_err = h
+        .commit_proposal(raw_prop)
+        .expect_err("direct post() settlement on fully transferred item MUST be refused");
+    // The carrying law finds nothing left to relieve before the open-item
+    // check (FA-REF-072) is reached.
+    assert_eq!(raw_err.code, code::SETTLE_SHAPE, "{raw_err}");
+    assert!(
+        raw_err
+            .message
+            .contains("no greater than the remaining native amount"),
+        "{raw_err}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), head, "a refusal writes nothing");
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_moves_valuation_to_destination_route_and_refuses_missing_dest_route() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    // 1. Missing destination route when valuation != 0 MUST refuse naming missing route.
+    {
+        let mut h = FxReclassHarness::new(131);
+        h.install_source_only_reval_route(132);
+        let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:missing-dst-route", 133);
+        h.post_revaluation(59, 50, true, b"reval:missing-dst-route", 134);
+        let err = h
+            .ctx
+            .query()
+            .with_restriction(|| {
+                prepare_foreign_reclassification(
+                    &h.db,
+                    &h.book,
+                    src_ref,
+                    0,
+                    h.ar_right,
+                    None,
+                    10_000,
+                    h.day_reclass,
+                    OPERATOR,
+                    b"reclass:no-dst-route",
+                    h.seal("must refuse missing destination route", 135),
+                    1,
+                    vec![h.doc_ref],
+                )
+            })
+            .unwrap()
+            .expect_err("moving non-zero valuation without destination route must be refused");
+        assert_eq!(err.code, code::RECLASSIFICATION_SHAPE);
+        assert!(
+            err.message.contains("destination account") && err.message.contains("route"),
+            "{err}"
+        );
+    }
+
+    // 2. With both routes installed, full move leaves 1200 at (0 EUR, 0 USD), 1205 at 0 USD,
+    // 1210 at (100 EUR, 110 USD), and 1215 at +8 USD.
+    {
+        let mut h = FxReclassHarness::new(136);
+        h.install_reval_route(137);
+        let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:per-acct-bal", 138);
+        h.post_revaluation(59, 50, true, b"reval:per-acct-bal", 139);
+        let plan = h
+            .ctx
+            .query()
+            .with_restriction(|| {
+                prepare_foreign_reclassification(
+                    &h.db,
+                    &h.book,
+                    src_ref,
+                    0,
+                    h.ar_right,
+                    None,
+                    10_000,
+                    h.day_reclass,
+                    OPERATOR,
+                    b"reclass:per-acct-bal",
+                    h.seal("move 100 EUR + 8 USD valuation", 140),
+                    1,
+                    vec![h.doc_ref],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.proposal.legs.len(), 4);
+        h.commit_proposal(plan.proposal).unwrap();
+
+        assert_eq!(h.account_net_native_and_base(h.ar_wrong, h.eur), (0, 0));
+        assert_eq!(h.account_net_native_and_base(h.ar_val, h.usd), (0, 0));
+        assert_eq!(
+            h.account_net_native_and_base(h.ar_right, h.eur),
+            (10_000, 11_000)
+        );
+        assert_eq!(
+            h.account_net_native_and_base(h.ar_right_val, h.usd),
+            (800, 800)
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_allows_subsequent_item_revaluation_on_both_accounts_and_law10_settlement() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(141);
+    h.install_reval_route(142);
+    // 100.00 EUR @ 1.10 -> 110.00 USD on 1200; Jan 31 Law 9 reval @ 1.18 -> +8.00 USD on 1205.
+    let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:reval-both", 143);
+    h.post_revaluation(59, 50, true, b"reval:p01", 144);
+
+    // Partial transfer of 40.00 EUR (44.00 USD hist + 3.20 USD val = 47.20 USD) to 1210/1215.
+    let part = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                4_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:part-40",
+                h.seal("move 40 EUR to 1210", 145),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(part.basis.moved_historical_base, 4_400);
+    assert_eq!(part.basis.moved_valuation_base, 320);
+    let transfer_ref = h.commit_proposal(part.proposal).unwrap().entry_ref();
+
+    // Feb 28: second Law 9 item revaluation at 1.25 MUST succeed on BOTH 1200 (60 EUR) and 1210 (40 EUR)!
+    let feb28 = DateDay::from_ymd(2026, 2, 28).unwrap();
+    h.post_revaluation_on(
+        h.ar_wrong,
+        "FY2026-P02",
+        feb28,
+        5,
+        4,
+        true,
+        b"reval:p02:1200",
+        146,
+    );
+    h.post_revaluation_on(
+        h.ar_right,
+        "FY2026-P02",
+        feb28,
+        5,
+        4,
+        true,
+        b"reval:p02:1210",
+        147,
+    );
+
+    // 1200 now holds 60 EUR @ 1.25 = 75.00 USD (66.00 hist + 9.00 val on 1205).
+    // 1210 now holds 40 EUR @ 1.25 = 50.00 USD (44.00 hist + 6.00 val on 1215).
+    assert_eq!(
+        h.account_net_native_and_base(h.ar_wrong, h.eur),
+        (6_000, 6_600)
+    );
+    assert_eq!(h.account_net_native_and_base(h.ar_val, h.usd), (900, 900));
+    assert_eq!(
+        h.account_net_native_and_base(h.ar_right, h.eur),
+        (4_000, 4_400)
+    );
+    assert_eq!(
+        h.account_net_native_and_base(h.ar_right_val, h.usd),
+        (600, 600)
+    );
+
+    // Settle destination item `(transfer_ref, 1)` (40.00 EUR) at 1.30 (cash 52.00 USD) under Law 10:
+    // releases 44.00 from 1210 and 6.00 from 1215, leaving both at 0!
+    h.post_settlement(
+        transfer_ref,
+        1,
+        4_000,
+        5_200,
+        13,
+        10,
+        feb28,
+        b"settle:dest-law10",
+        148,
+    )
+    .expect("Law 10 settlement on transferred destination item must succeed");
+    assert_eq!(h.account_net_native_and_base(h.ar_right, h.eur), (0, 0));
+    assert_eq!(h.account_net_native_and_base(h.ar_right_val, h.usd), (0, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_uses_recorded_effects_after_settlement_reversal_counterexample() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    // Counterexample from ProudPond (#55503):
+    // 3 minor EUR at base 100 (rate 100/3).
+    // Settle 1 EUR -> relief 33 (remaining 2 EUR, 67 base).
+    // Settle 1 EUR -> relief 34 (remaining 1 EUR, 33 base).
+    // Reverse first settlement -> ledger holds 100 - 33 - 34 + 33 = 66 (NOT 67!).
+    let mut h = FxReclassHarness::new(151);
+    let (src_ref, _) = h.post_eur_invoice(3, 100, 3, b"inv:3eur-100usd", 152);
+
+    let s1_day = DateDay::from_ymd(2026, 1, 15).unwrap();
+    let s1 = h
+        .post_settlement(src_ref, 0, 1, 33, 33, 1, s1_day, b"settle:first-1", 153)
+        .expect("first 1-minor settlement");
+    let s2_day = DateDay::from_ymd(2026, 1, 20).unwrap();
+    let _s2 = h
+        .post_settlement(src_ref, 0, 1, 34, 34, 1, s2_day, b"settle:second-1", 154)
+        .expect("second 1-minor settlement");
+
+    // Reverse the first settlement (restoring its recorded 33 relief, leaving 34 relief from s2).
+    let (s1_entry, _) =
+        crate::post::read_entry_at(&h.db, s1.entry_ref().vid, h.db.frontier().unwrap())
+            .unwrap()
+            .unwrap();
+    let mut rev_s1 = s1_entry.proposal.clone();
+    rev_s1.class = EntryClass::REVERSAL;
+    rev_s1.effective_date = DateDay::from_ymd(2026, 1, 25).unwrap();
+    rev_s1.document_date = Some(rev_s1.effective_date);
+    rev_s1.idempotency_key = b"rev:first-1".to_vec();
+    rev_s1.supersession = vec![Supersession {
+        target: s1.entry_ref(),
+        kind: SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    // Undoing the application follows from the target; it is never re-entered.
+    for leg in &mut rev_s1.legs {
+        leg.side = leg.side.flipped();
+        leg.settles.clear();
+    }
+    rev_s1.unit_totals = EntryPayload::fold_unit_totals(&rev_s1.legs).unwrap();
+    h.commit_proposal(rev_s1).unwrap();
+
+    let state = carrying_transfer_source_state_at_with_cx(
+        &h.db,
+        &h.ctx,
+        &h.book,
+        src_ref,
+        0,
+        h.db.frontier().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.remaining_native, 2);
+    assert_eq!(
+        state.remaining_base, 66,
+        "recorded-effect fold must give 100 - 33 - 34 + 33 = 66, never 67"
+    );
+
+    let plan = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                2,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:exact-66",
+                h.seal("move remaining 2 minor EUR at exact 66", 155),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.basis.moved_base, 66);
+    h.commit_proposal(plan.proposal).unwrap();
+    assert_eq!(h.account_net_native_and_base(h.ar_wrong, h.eur), (0, 0));
+    assert_eq!(h.account_net_native_and_base(h.ar_right, h.eur), (2, 66));
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_preserves_and_fifo_splits_due_date_maturity_terms() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+    use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
+
+    let mut h = FxReclassHarness::new(161);
+    let rate = h.add_rate(11, 10, h.day_post, FxRatePurpose::SpotClose);
+    let due1 = DateDay::from_ymd(2026, 1, 31).unwrap();
+    let due2 = DateDay::from_ymd(2026, 2, 28).unwrap();
+    let legs = vec![
+        LegPayload::simple(Side::Debit, h.ar_wrong, Amount::new(h.eur, 10_000)),
+        LegPayload::simple(Side::Credit, h.rev_eur, Amount::new(h.eur, 10_000)),
+    ];
+    let terms_ext = InlineObligationTerms::to_extension_for_legs(
+        &[InlineObligationTerms {
+            ordinal: 0,
+            status: ObligationStatus::Contractual,
+            installments: vec![
+                ObligationInstallment {
+                    due_date: due1,
+                    amount: 5_000,
+                },
+                ObligationInstallment {
+                    due_date: due2,
+                    amount: 5_000,
+                },
+            ],
+        }],
+        &legs,
+    )
+    .unwrap();
+    let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+    let raw = EntryPayload {
+        schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: h.day_post,
+        document_date: Some(h.day_post),
+        description: h.seal("EUR invoice with 2 due dates", 162),
+        effective_period: None,
+        legs,
+        control: None,
+        unit_totals,
+        base_totals: None,
+        idempotency_key: b"inv:due-dates".to_vec(),
+        origin: fa_model::EntryOrigin::Intent {
+            intent_oid: Oid(domain_digest(b"fa:intent:v1", &[b"inv:due-dates"])),
+            intent_kind: 1,
+        },
+        principal_ref: OPERATOR,
+        session_ref: None,
+        evidence: vec![h.doc_ref],
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: vec![terms_ext],
+        tags: Vec::new(),
+    };
+    let stripped = Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&stripped, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let valued = value_proposal(
+        &mut budget,
+        raw,
+        &h.spec,
+        &h.book.units,
+        FxLawId::SpotClose,
+        std::slice::from_ref(&rate),
+    )
+    .unwrap();
+    let src_ref = h.commit_proposal(valued).unwrap().entry_ref();
+
+    // Partial transfer of 40.00 EUR -> leg 1 receives [due1: 40.00].
+    let p1 = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                4_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:due-40",
+                h.seal("move 40 EUR with due1", 163),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let (_, ext1) = p1
+        .proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::OBLIGATION_MATURITY_EXTENSION)
+        .expect("partial transfer must carry extension 33 maturity terms");
+    let decoded1 = InlineObligationTerms::decode_list(ext1).unwrap();
+    assert_eq!(
+        decoded1,
+        vec![InlineObligationTerms {
+            ordinal: 1,
+            status: ObligationStatus::Contractual,
+            installments: vec![ObligationInstallment {
+                due_date: due1,
+                amount: 4_000,
+            }],
+        }]
+    );
+
+    // Dropping extension 33 before posting MUST be refused!
+    let mut stripped_due = p1.proposal.clone();
+    stripped_due
+        .extensions
+        .retain(|(tag, _)| *tag != fa_model::entry::OBLIGATION_MATURITY_EXTENSION);
+    stripped_due.idempotency_key = b"reclass:drop-due".to_vec();
+    let drop_err = h
+        .commit_proposal(stripped_due)
+        .expect_err("dropping source due dates on CarryingTransfer must be refused");
+    assert_eq!(drop_err.code, code::RECLASSIFICATION_SHAPE);
+
+    h.commit_proposal(p1.proposal).unwrap();
+
+    // Second transfer of remaining 60.00 EUR -> leg 1 receives [due1: 10.00, due2: 50.00].
+    let p2 = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                6_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:due-60",
+                h.seal("move remaining 60 EUR with due1+due2", 164),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let (_, ext2) = p2
+        .proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::OBLIGATION_MATURITY_EXTENSION)
+        .expect("second transfer must carry remaining maturity terms");
+    let decoded2 = InlineObligationTerms::decode_list(ext2).unwrap();
+    assert_eq!(
+        decoded2,
+        vec![InlineObligationTerms {
+            ordinal: 1,
+            status: ObligationStatus::Contractual,
+            installments: vec![
+                ObligationInstallment {
+                    due_date: due1,
+                    amount: 1_000,
+                },
+                ObligationInstallment {
+                    due_date: due2,
+                    amount: 5_000,
+                },
+            ],
+        }]
+    );
+    h.commit_proposal(p2.proposal).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn carrying_transfer_requires_read_authority_and_verify_fx_conversions_catches_forged_basis() {
+    use carrying_transfer_test_harness::{FxReclassHarness, OPERATOR};
+
+    let mut h = FxReclassHarness::new(171);
+    let (src_ref, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:auth-verify", 172);
+
+    // 1. ProudPond #55510 item 5: a post-only token submitting a CarryingTransfer
+    //    (even with a forged carrying amount) MUST be refused with DENIED BEFORE
+    //    carrying_transfer_source_state_at runs, disclosing zero live carrying amounts.
+    let plan = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src_ref,
+                0,
+                h.ar_right,
+                None,
+                10_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:post-only",
+                h.seal("post-only attempt", 173),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let mut forged = plan.proposal.clone();
+    for leg in &mut forged.legs {
+        leg.base_amount = Some(Amount::new(h.usd, 100));
+    }
+    if let Some(bt) = forged.base_totals.as_mut() {
+        bt.debits = 100;
+        bt.credits = 100;
+    }
+    let post_only = fa_policy::Capability::embedded(OPERATOR, &["post"]).unwrap();
+    let denied = h
+        .runtime
+        .block_on(crate::post::post(
+            &mut h.db,
+            &h.ctx,
+            &h.book,
+            crate::post::PostRequest {
+                proposal: forged,
+                approvals: Vec::new(),
+                capability: post_only,
+                plan_certificate: None,
+            },
+        ))
+        .unwrap()
+        .expect_err("post-only token must be refused on CarryingTransfer");
+    assert_eq!(denied.code, code::CAPABILITY, "{denied}");
+    assert!(
+        !denied.message.contains("11000") && !denied.message.contains("110.00"),
+        "denied refusal must not disclose live carrying value: {denied}"
+    );
+
+    // 2. ProudPond #55510 item 6: an honest CarryingTransfer passes verify_fx_conversions,
+    //    and a directly planted CarryingTransfer with self-consistent legs + forged basis
+    //    (basis claims 1.00 USD while source carries 110.00 USD) is caught by verify_fx_conversions!
+    h.commit_proposal(plan.proposal.clone()).unwrap();
+    let head = h.db.frontier().unwrap();
+    let clean = verify_fx_conversions(&h.db, &h.ctx, &h.book, head).unwrap();
+    assert!(
+        clean.drift.is_empty(),
+        "honest CarryingTransfer must pass verify_fx_conversions: {:?}",
+        clean.drift
+    );
+
+    // Build a second fresh invoice and tamper a committed CarryingTransfer vertex payload
+    // so legs and extension 45 agree on 100 cents while the source actually carries 11_000 cents.
+    let (src2, _) = h.post_eur_invoice(10_000, 11, 10, b"inv:tamper-verify", 174);
+    let plan2 = h
+        .ctx
+        .query()
+        .with_restriction(|| {
+            prepare_foreign_reclassification(
+                &h.db,
+                &h.book,
+                src2,
+                0,
+                h.ar_right,
+                None,
+                10_000,
+                h.day_reclass,
+                OPERATOR,
+                b"reclass:tamper-target",
+                h.seal("honest before tamper", 175),
+                1,
+                vec![h.doc_ref],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let mut bad_prop = plan2.proposal.clone();
+    let mut bad_basis = plan2.basis.clone();
+    bad_basis.source_remaining_base = 100;
+    bad_basis.moved_base = 100;
+    bad_basis.moved_historical_base = 100;
+    bad_prop
+        .extensions
+        .retain(|(tag, _)| *tag != fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION);
+    bad_prop.extensions.push((
+        fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION,
+        bad_basis.encode().unwrap(),
+    ));
+    bad_prop.extensions.sort_by_key(|(tag, _)| *tag);
+    for leg in &mut bad_prop.legs {
+        leg.base_amount = Some(Amount::new(h.usd, 100));
+    }
+    if let Some(bt) = bad_prop.base_totals.as_mut() {
+        bt.debits = 100;
+        bt.credits = 100;
+    }
+    // Inject directly into storage to simulate a forged recorded entry whose
+    // own legs and extension are internally consistent (would fool verify_recorded alone).
+    let bad_entry = bad_prop.seal(Vec::new(), None).unwrap();
+    let bad_vid = fa_model::entry_vid(
+        h.book.book_id,
+        &OPERATOR.0.to_le_bytes(),
+        b"reclass:tamper-target",
+    );
+    let mut txn = h.db.begin(&h.ctx.txn()).unwrap();
+    let mut batch = fgdb::WriteBatch::new(fa_model::symbols::relation::HAS_LEG);
+    let mirrors = crate::entry_storage::stored_mirrors(&bad_entry).unwrap();
+    batch.create_vertex(bad_vid, vec![label::ENTRY], mirrors);
+    crate::entry_storage::stage(&h.ctx.query(), &mut batch, &bad_entry, bad_vid).unwrap();
+    txn.write(&mut h.db, batch).unwrap();
+    h.runtime
+        .block_on(txn.commit(&mut h.db, &h.ctx.commit()))
+        .unwrap();
+
+    let after_tamper =
+        verify_fx_conversions(&h.db, &h.ctx, &h.book, h.db.frontier().unwrap()).unwrap();
+    assert!(
+        after_tamper.drift.iter().any(|d| d.entry == bad_vid),
+        "verify_fx_conversions must catch forged CarryingTransfer basis against source prefix: {:?}",
+        after_tamper.drift
+    );
 }

@@ -1925,6 +1925,57 @@ fn transition_view<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(view_of(db, &query, &row, body)?))
 }
 
+/// Review digests of one non-empty draft (`fa-r8zg.43` item 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftReviewDigest {
+    /// Effective non-housekeeping book sequence bound by `source_digest`.
+    pub effective_known_at: CommitSeq,
+    /// Whole-book review digest (changes on any non-housekeeping commit or draft change).
+    pub source_digest: [u8; 32],
+    /// Draft-entries-only digest for narrow-scope reviewers (`None` for drafts
+    /// holding a `Closing` entry or any bank statement).
+    pub entries_only_digest: Option<[u8; 32]>,
+}
+
+/// Compute the current review digests for `name` using the closed
+/// non-housekeeping effective-position rule (`fa-r8zg.43` item 4).
+pub async fn draft_review_digest<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+) -> Outcome<Option<DraftReviewDigest>> {
+    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
+        return Ok(Err(unknown_draft_refusal(book.book_id, name, None)));
+    };
+    let Some(source) = (match verify_plan_history(db, ctx, book, &view).await? {
+        Ok(opt) => opt,
+        Err(refusal) => return Ok(Err(refusal)),
+    }) else {
+        return Ok(Ok(None));
+    };
+    let min_seq = source
+        .plans
+        .last()
+        .map_or(source.open.recorded_at, |p| p.recorded_at);
+    let effective_known_at = rehearsal::effective_review_seq(db, ctx, source.known_at, min_seq)?;
+    let source_digest = source.digest_at(effective_known_at)?;
+    let closing = view
+        .intents
+        .iter()
+        .any(|planned| planned.intent.proposal().class == EntryClass::CLOSING);
+    let entries_only_digest = if !closing && view.bank_sources.is_empty() {
+        Some(source.entries_only_digest()?)
+    } else {
+        None
+    };
+    Ok(Ok(Some(DraftReviewDigest {
+        effective_known_at,
+        source_digest,
+        entries_only_digest,
+    })))
+}
+
 /// The adjacency witness guards against concurrent writes. It cannot detect
 /// a membership lost before we read the draft. Refold the original controls
 /// before using the member list, even if it appears empty. A retry can still
@@ -2534,16 +2585,16 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Promote, name)? {
         return Ok(Err(r));
     }
-    if expected_source.is_some() {
+    let whole_book_reader = if expected_source.is_some() {
         let reads =
             match crate::policy::admit_reads(db, book, req.capability.holder(), &req.capability)? {
                 Ok(reads) => reads,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        if let Err(refusal) = reads.whole_book(db.frontier()?) {
-            return Ok(Err(refusal));
-        }
-    }
+        reads.whole_book(db.frontier()?).is_ok()
+    } else {
+        false
+    };
     let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Promote)? {
         Ok(view) => view,
         Err(refusal) => return Ok(Err(refusal)),
@@ -2672,16 +2723,67 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
         }
         Ok(Some(source)) => source,
     };
-    if let Some(expected) = expected_source
-        && source.digest()? != expected
-    {
-        return Ok(Err(Refusal::new(
-            code::PLAN_INVALIDATED,
-            exit::CONFLICT,
-            format!("draft `{name}` or its book prefix differs from the selected review"),
-            "plan §15.2 (the complete reviewed draft at its original prefix)",
-            "inspect the draft state and review the current open draft again before selecting its source_digest",
-        )));
+    if let Some(expected) = expected_source {
+        let min_seq = source
+            .plans
+            .last()
+            .map_or(source.open.recorded_at, |p| p.recorded_at);
+        let effective_seq = rehearsal::effective_review_seq(db, ctx, source.known_at, min_seq)?;
+        let entries_only = source.entries_only_digest()?;
+        let matched_entries_only = expected == entries_only;
+        if matched_entries_only {
+            if closing || !view.bank_sources.is_empty() {
+                return Ok(Err(Refusal::new(
+                    code::PLAN_INVALIDATED,
+                    exit::CONFLICT,
+                    format!(
+                        "draft `{name}` contains a Closing entry or bank statement and requires the whole-book source_digest, not the draft-entries-only digest"
+                    ),
+                    "plan §15.2 / fa-r8zg.43 (Closing and bank drafts bind the full trunk position)",
+                    "review the draft with whole-book read authority and pass the whole-book --expect-source digest",
+                )));
+            }
+        } else {
+            if !whole_book_reader {
+                // Re-run the whole-book read check to emit the exact typed
+                // capability denial for a scoped caller passing a non-entries-only digest.
+                let reads = match crate::policy::admit_reads(
+                    db,
+                    book,
+                    req.capability.holder(),
+                    &req.capability,
+                )? {
+                    Ok(reads) => reads,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if let Err(refusal) = reads.whole_book(db.frontier()?) {
+                    return Ok(Err(refusal));
+                }
+            }
+            let mut matched_whole_book = source.digest_at(effective_seq)? == expected;
+            if !matched_whole_book {
+                // Also accept a review digest stamped on a trailing housekeeping
+                // sequence in `(effective_seq, source.known_at]` (zero substantive
+                // commits landed between `effective_seq` and `source.known_at`).
+                for raw_seq in (effective_seq.0 + 1)..=source.known_at.0 {
+                    if source.digest_at(CommitSeq(raw_seq))? == expected {
+                        matched_whole_book = true;
+                        break;
+                    }
+                }
+            }
+            if !matched_whole_book {
+                let message =
+                    rehearsal::stale_review_diagnostic(db, ctx, &source, effective_seq, expected)?;
+                return Ok(Err(Refusal::new(
+                    code::PLAN_INVALIDATED,
+                    exit::CONFLICT,
+                    message,
+                    "plan §15.2 (the complete reviewed draft at its original prefix)",
+                    "inspect the draft state with `fa draft show` and review the current open draft again before selecting its source_digest",
+                )));
+            }
+        }
     }
     match (view.state, &view.closed) {
         (DraftState::Promoted, Some(closure)) => {
@@ -4424,5 +4526,291 @@ mod tests {
                 .state,
             DraftState::Promoted
         );
+    }
+
+    #[test]
+    fn housekeeping_commits_keep_draft_review_current_while_substantive_commits_report_exact_diff()
+    {
+        let mut f = ScopedDraftFixture::new();
+        let name = "review-housekeeping";
+        let march = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let agent = Capability::new(
+            ScopedDraftFixture::AGENT,
+            fa_policy::Profile::Agent,
+            &[Op::Post],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(fa_model::draft_branch(f.book.book_id, name))
+        .unwrap();
+        let controller = Capability::new(
+            ScopedDraftFixture::APPROVER,
+            fa_policy::Profile::Human,
+            &[Op::Read, Op::Approve],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap();
+
+        let ctx = f.ctx();
+        let open_req = scoped_req(&f.book, agent.clone(), march, "open");
+        f.runtime
+            .block_on(open_draft(&mut f.db, &ctx, &f.book, name, open_req))
+            .unwrap()
+            .unwrap();
+        let intent1 = f.intent(
+            ScopedDraftFixture::AGENT,
+            "1000",
+            "4000",
+            march,
+            25_000,
+            b"hk-1",
+        );
+        let plan_req = scoped_req(&f.book, agent.clone(), march, "plan 1");
+        f.runtime
+            .block_on(plan_into_draft(
+                &mut f.db, &ctx, &f.book, name, intent1, plan_req,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let review_before = f
+            .runtime
+            .block_on(draft_review_digest(&mut f.db, &ctx, &f.book, name))
+            .unwrap()
+            .unwrap()
+            .expect("non-empty draft has review digest");
+        assert!(review_before.entries_only_digest.is_some());
+
+        // 1. Commit an AccessEvent (recorded read) + a TimeTick + a derived RegisterState cache write:
+        //    NONE of these may change `source_digest`!
+        let mut access_batch = WriteBatch::new(relation::DERIVED_FROM);
+        access_batch.create_vertex(
+            VId(88_001),
+            vec![label::ACCESS_EVENT],
+            vec![(
+                property::BOOK_ID,
+                scalar_bytes("book", f.book.book_id.0.to_vec()).unwrap(),
+            )],
+        );
+        f.runtime
+            .block_on(f.db.write(&ctx.commit(), access_batch))
+            .unwrap();
+
+        let tick_cap = Capability::embedded(ScopedDraftFixture::OWNER, &["witness"]).unwrap();
+        let tick_ns = u64::try_from(march.0).unwrap() * 86_400_000_000_000 + 3_600_000_000_000;
+        let tick_req = crate::sweep::TickRequest {
+            observed_utc_ns: tick_ns,
+            source: crate::sweep::SOURCE_DAEMON_CLOCK,
+            monotonic_ok: true,
+            principal_ref: ScopedDraftFixture::OWNER,
+            capability: tick_cap,
+            idempotency_key: b"hk-tick-1".to_vec(),
+            description: Erasable::seal(
+                &"tick".to_string(),
+                None,
+                &f.book.seal_key,
+                [0x41; 32],
+                [0x42; 24],
+            ),
+        };
+        f.runtime
+            .block_on(crate::sweep::record_tick(
+                &mut f.db, &ctx, &f.book, tick_req,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let mut cache_batch = WriteBatch::new(relation::IN_PERIOD);
+        cache_batch.ensure_vertex(VId(88_002), vec![label::REGISTER_STATE], Vec::new());
+        cache_batch.set_vertex_label(VId(88_002), label::REGISTER_STATE, true);
+        cache_batch.set_vertex_property(
+            VId(88_002),
+            property::BOOK_ID,
+            Some(scalar_bytes("book", f.book.book_id.0.to_vec()).unwrap()),
+        );
+        f.runtime
+            .block_on(f.db.write(&ctx.commit(), cache_batch))
+            .unwrap();
+
+        let review_after_hk = f
+            .runtime
+            .block_on(draft_review_digest(&mut f.db, &ctx, &f.book, name))
+            .unwrap()
+            .unwrap()
+            .expect("review after housekeeping");
+        assert_eq!(
+            review_after_hk.source_digest, review_before.source_digest,
+            "AccessEvent, TimeTick, and derived RegisterState writes must not stale a review"
+        );
+        assert_eq!(
+            review_after_hk.effective_known_at,
+            review_before.effective_known_at
+        );
+
+        // 2. Commit a substantive unrelated draft elsewhere in the book:
+        //    NOW `review_before.source_digest` MUST be refused with FA-REF-034 naming DraftControl!
+        let other_open = scoped_req(
+            &f.book,
+            Capability::embedded(ScopedDraftFixture::OWNER, &["post"]).unwrap(),
+            march,
+            "other draft",
+        );
+        f.runtime
+            .block_on(open_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                "unrelated-other",
+                other_open,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let stale_req = scoped_req(&f.book, controller.clone(), march, "stale promote");
+        let stale_err = f
+            .runtime
+            .block_on(promote_reviewed_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                stale_req,
+                review_before.source_digest,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(stale_err.code, code::PLAN_INVALIDATED);
+        assert!(
+            stale_err.message.contains("DraftControl"),
+            "stale refusal must list what committed since: {}",
+            stale_err.message
+        );
+
+        // 3. A foreign digest must say it matches no reviewed state of this draft.
+        let foreign_req = scoped_req(&f.book, controller.clone(), march, "foreign promote");
+        let foreign_err = f
+            .runtime
+            .block_on(promote_reviewed_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                foreign_req,
+                [0xEF; 32],
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(foreign_err.code, code::PLAN_INVALIDATED);
+        assert!(
+            foreign_err.message.contains("another draft")
+                || foreign_err
+                    .message
+                    .contains("does not match any reviewed state"),
+            "foreign digest refusal should say so: {}",
+            foreign_err.message
+        );
+
+        // 4. Adding a second plan to the draft makes the old digest say the draft changed.
+        let before_plan2 = f
+            .runtime
+            .block_on(draft_review_digest(&mut f.db, &ctx, &f.book, name))
+            .unwrap()
+            .unwrap()
+            .expect("review before plan 2");
+        let intent2 = f.intent(
+            ScopedDraftFixture::AGENT,
+            "5000",
+            "1000",
+            march,
+            5_000,
+            b"hk-2",
+        );
+        let plan2_req = scoped_req(&f.book, agent, march, "plan 2");
+        f.runtime
+            .block_on(plan_into_draft(
+                &mut f.db, &ctx, &f.book, name, intent2, plan2_req,
+            ))
+            .unwrap()
+            .unwrap();
+        let changed_req = scoped_req(&f.book, controller.clone(), march, "changed promote");
+        let changed_err = f
+            .runtime
+            .block_on(promote_reviewed_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                changed_req,
+                before_plan2.source_digest,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(changed_err.code, code::PLAN_INVALIDATED);
+        assert!(
+            changed_err
+                .message
+                .contains("has changed since that review"),
+            "changed draft refusal should say draft changed: {}",
+            changed_err.message
+        );
+
+        // 5. A narrow-scope approver covering the draft's accounts/periods can
+        //    promote with `entries_only_digest`, and an exact retry still works
+        //    after another AccessEvent read!
+        let current = f
+            .runtime
+            .block_on(draft_review_digest(&mut f.db, &ctx, &f.book, name))
+            .unwrap()
+            .unwrap()
+            .expect("current review");
+        let scoped_controller = controller
+            .for_accounts(&["1000", "4000", "5000"])
+            .unwrap()
+            .for_periods(&["FY2026-P03"])
+            .unwrap();
+        let entries_digest = current.entries_only_digest.expect("entries_only_digest");
+        let ok_req = scoped_req(&f.book, scoped_controller.clone(), march, "scoped promote");
+        let promoted = f
+            .runtime
+            .block_on(promote_reviewed_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                ok_req,
+                entries_digest,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.entries.len(), 2);
+        assert!(!promoted.already_recorded);
+
+        // Retry with the whole-book digest succeeds even after a post-promotion read!
+        let retry_req = scoped_req(
+            &f.book,
+            Capability::new(
+                ScopedDraftFixture::APPROVER,
+                fa_policy::Profile::Human,
+                &[Op::Read, Op::Approve],
+                ScopedDraftFixture::OWNER,
+            )
+            .unwrap(),
+            march,
+            "retry promote",
+        );
+        let retried = f
+            .runtime
+            .block_on(promote_reviewed_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                retry_req,
+                current.source_digest,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(retried.already_recorded);
+        assert_eq!(retried.recorded_at, promoted.recorded_at);
     }
 }

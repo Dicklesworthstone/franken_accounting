@@ -474,12 +474,13 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
                         code::STRUCTURE,
                         exit::USAGE,
                         format!(
-                            "leg {i} names party dimension value {:032x}, which does not exist in this book",
+                            "leg {i} names a party which does not exist in this book (party dimension value {:032x})",
                             dim_val_vid.0
                         ),
                         "plan §4.1, §4.5 (Party dimension values are bound to created Party vertices)",
-                        "create the Party first (`fa party add <party.json>`) or use party_value_vid(book_id, party_code)",
-                    )));
+                        "`fa party list` shows the party codes of this book; `fa party add <party.json>` records a new party",
+                    )
+                    .at("leg", i)));
                 }
             }
         }

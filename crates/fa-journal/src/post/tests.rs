@@ -342,7 +342,7 @@ fn reclassification_and_revision_refuse_non_entry_pending_and_unfinalized_migrat
         .into_iter()
         .map(|approver| {
             runtime
-                .block_on(crate::policy::record_approval(
+                .block_on(crate::signed_approval::approve(
                     &mut db,
                     &ctx,
                     &book,
@@ -351,6 +351,7 @@ fn reclassification_and_revision_refuse_non_entry_pending_and_unfinalized_migrat
                         approved_proposal_digest: mig_digest,
                         role: 0,
                     },
+                    None,
                 ))
                 .unwrap()
                 .unwrap()
@@ -416,10 +417,17 @@ fn reclassification_and_revision_refuse_non_entry_pending_and_unfinalized_migrat
     let txn = db.begin(&txn_cx).unwrap();
 
     // Non-Entry VId (account vertex) must return a lawful Refusal, never KernelError::Corrupt.
-    let r_reclass =
-        reclassification_admissible(&txn, &db, &book, usd, non_entry, &reclass_prop(non_entry))
-            .expect("non-Entry target must refuse, not error as Corrupt")
-            .expect_err("account VId is not a committed entry");
+    let r_reclass = reclassification_admissible(
+        &txn,
+        &db,
+        &ctx,
+        &book,
+        usd,
+        non_entry,
+        &reclass_prop(non_entry),
+    )
+    .expect("non-Entry target must refuse, not error as Corrupt")
+    .expect_err("account VId is not a committed entry");
     assert_eq!(r_reclass.code, code::RECLASSIFICATION_SHAPE);
     assert_eq!(r_reclass.exit, exit::REFUSAL);
 
@@ -446,7 +454,7 @@ fn reclassification_and_revision_refuse_non_entry_pending_and_unfinalized_migrat
     assert!(r_rev_mig.message.contains("migration"));
 
     // Positive control: standing Original entry is admitted by both.
-    reclassification_admissible(&txn, &db, &book, usd, orig, &reclass_prop(orig))
+    reclassification_admissible(&txn, &db, &ctx, &book, usd, orig, &reclass_prop(orig))
         .unwrap()
         .expect("standing Original entry must be reclassifiable");
     revision_admissible(&txn, &db, &book, orig, &rev_prop(orig))

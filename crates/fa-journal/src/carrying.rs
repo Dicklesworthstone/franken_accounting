@@ -544,13 +544,28 @@ fn carrying_target_at<'a, V: Vfs + Clone>(
         || original.proposal.base_totals.as_ref().is_none_or(|totals| {
             !matches!(
                 FxLawId::from_oid(&totals.fx_law_oid),
-                Some(FxLawId::SpotClose | FxLawId::PeriodAverage)
+                Some(FxLawId::SpotClose | FxLawId::PeriodAverage | FxLawId::CarryingTransfer)
             )
         })
     {
         return Ok(Err(invalid(
-            "carrying-value relief requires an original foreign item valued by SpotClose or PeriodAverage, with no outgoing applications",
+            "carrying-value relief requires a foreign item valued by SpotClose, PeriodAverage, or CarryingTransfer, with no outgoing applications",
         )));
+    }
+    if is_carrying_transfer(&original.proposal) {
+        let Some(basis) = carrying_transfer_basis(&original.proposal)? else {
+            return Ok(Err(invalid(
+                "CarryingTransfer open-item source is missing its fa:fx-carrying-transfer:v1 basis",
+            )));
+        };
+        if ordinal != 1
+            || basis.moved_native != leg.amount.mantissa
+            || basis.moved_historical_base != original_base.mantissa
+        {
+            return Ok(Err(invalid(
+                "CarryingTransfer only establishes a destination open item on leg ordinal 1 matching moved_native and moved_historical_base",
+            )));
+        }
     }
     Ok(Ok(CarryingTarget {
         original,
@@ -558,6 +573,153 @@ fn carrying_target_at<'a, V: Vfs + Clone>(
         spec,
         original_base,
     }))
+}
+
+pub(crate) fn is_carrying_transfer(proposal: &EntryPayload) -> bool {
+    proposal.class == EntryClass::RECLASSIFICATION
+        && proposal
+            .base_totals
+            .as_ref()
+            .is_some_and(|bt| bt.fx_law_oid == FxLawId::CarryingTransfer.oid())
+        && proposal
+            .extensions
+            .iter()
+            .any(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION)
+}
+
+pub(crate) fn carrying_transfer_basis(
+    proposal: &EntryPayload,
+) -> Result<Option<fa_model::entry::FxCarryingTransferBasis>, KernelError> {
+    if !is_carrying_transfer(proposal) {
+        return Ok(None);
+    }
+    let Some((_, raw)) = proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION)
+    else {
+        return Ok(None);
+    };
+    let basis = fa_model::entry::FxCarryingTransferBasis::decode(raw)
+        .map_err(|error| KernelError::Corrupt(error.to_string()))?;
+    Ok(Some(basis))
+}
+
+/// Verify that a `CarryingTransfer` entry touching any valuation account in
+/// `valuation_accounts` carries exact, source/destination-bound valuation
+/// transfer legs (legs 2 & 3) matching its `FxCarryingTransferBasis`.
+pub(crate) fn carrying_transfer_valuation_shape(
+    proposal: &EntryPayload,
+    base_unit: fa_money::UnitId,
+    source_account: VId,
+    valuation_accounts: &BTreeSet<VId>,
+) -> Result<(), Refusal> {
+    let basis = match carrying_transfer_basis(proposal) {
+        Ok(Some(b)) => b,
+        _ => {
+            return Err(invalid(
+                "CarryingTransfer touching a valuation account lacks a valid basis extension",
+            ));
+        }
+    };
+    if basis.moved_valuation_base == 0 {
+        if proposal
+            .legs
+            .iter()
+            .any(|l| valuation_accounts.contains(&l.account_ref))
+        {
+            return Err(invalid(
+                "zero-valuation CarryingTransfer must not post to a valuation account",
+            ));
+        }
+        return Ok(());
+    }
+    if proposal.legs.len() != 4 {
+        return Err(invalid(
+            "non-zero valuation CarryingTransfer must carry exactly 4 legs (2 foreign + 2 valuation)",
+        ));
+    }
+    let Some(val_mag) = basis.moved_valuation_base.checked_abs() else {
+        return Err(invalid("CarryingTransfer valuation magnitude overflow"));
+    };
+    let (Some(src_val), Some(dst_val)) = (
+        basis.source_valuation_account,
+        basis.destination_valuation_account,
+    ) else {
+        return Err(invalid(
+            "non-zero valuation CarryingTransfer requires both source and destination valuation accounts",
+        ));
+    };
+    let est_side = if basis.moved_valuation_base > 0 {
+        proposal.legs[1].side
+    } else {
+        proposal.legs[1].side.flipped()
+    };
+    let expected_amt = Amount::new(base_unit, val_mag);
+    let rel = &proposal.legs[2];
+    let est = &proposal.legs[3];
+    if rel.account_ref != src_val
+        || rel.side != est_side.flipped()
+        || rel.amount != expected_amt
+        || rel.base_amount != Some(expected_amt)
+        || rel.dimension_set != proposal.legs[0].dimension_set
+        || est.account_ref != dst_val
+        || est.side != est_side
+        || est.amount != expected_amt
+        || est.base_amount != Some(expected_amt)
+        || est.dimension_set != proposal.legs[1].dimension_set
+    {
+        return Err(invalid(
+            "CarryingTransfer valuation legs disagree with basis valuation accounts, sides, amounts, or dimensions",
+        ));
+    }
+    if valuation_accounts.contains(&src_val) && proposal.legs[0].account_ref != source_account {
+        return Err(invalid(
+            "CarryingTransfer source valuation leg does not match the source foreign account",
+        ));
+    }
+    if valuation_accounts.contains(&dst_val) && proposal.legs[1].account_ref != source_account {
+        return Err(invalid(
+            "CarryingTransfer destination valuation leg does not match the destination foreign account",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `entry` is a `CarryingTransfer` or an exact `Reversal` chain rooted
+/// at one (used by revaluation observation when inspecting valuation-account legs).
+pub(crate) fn is_carrying_transfer_or_reversal<V: Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    entry: &fa_model::Entry,
+) -> Result<bool, KernelError> {
+    if is_carrying_transfer(&entry.proposal) {
+        return Ok(true);
+    }
+    if entry.proposal.class != EntryClass::REVERSAL {
+        return Ok(false);
+    }
+    let mut cur = entry.clone();
+    let mut seen = BTreeSet::new();
+    while cur.proposal.class == EntryClass::REVERSAL {
+        let [link] = cur.proposal.supersession.as_slice() else {
+            return Ok(false);
+        };
+        if link.kind != SupersessionKind::Reverses || !seen.insert(link.target.vid) {
+            return Ok(false);
+        }
+        let Some((parent, _)) = crate::post::read_entry_at(db, link.target.vid, at)? else {
+            return Ok(false);
+        };
+        if parent.entry_digest != link.target.entry_digest {
+            return Ok(false);
+        }
+        if is_carrying_transfer(&parent.proposal) {
+            return Ok(true);
+        }
+        cur = parent;
+    }
+    Ok(false)
 }
 
 /// The same monetary fold with an optional shared, fixed-prefix observation.
@@ -670,6 +832,17 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
                 }
                 continue;
             }
+            if is_carrying_transfer(&entry.proposal) {
+                if let Err(refusal) = carrying_transfer_valuation_shape(
+                    &entry.proposal,
+                    spec.base_unit,
+                    leg.account_ref,
+                    &valuation_accounts,
+                ) {
+                    return Ok(Err(refusal));
+                }
+                continue;
+            }
             if adjustment.as_ref().is_some_and(|basis| {
                 basis.source_account == leg.account_ref && basis.item_allocation.is_some()
             }) {
@@ -692,12 +865,49 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
     }
     entries.sort_by_key(|(seq, vid, _)| (*seq, *vid));
     let mut open_native = leg.amount;
-    let mut open_base = original_base;
     let mut historical_open_base = original_base;
     let mut valuation_open_base = Amount::new(original_base.unit, 0);
     let mut valuation_route = None;
     let mut valuation_routes_entry = None;
     let mut valuation_routes_digest = None;
+    if let Some(orig_basis) = carrying_transfer_basis(&original.proposal)?
+        && orig_basis.moved_valuation_base != 0
+    {
+        valuation_open_base = Amount::new(original_base.unit, orig_basis.moved_valuation_base);
+        let dst_routes = match history {
+            Some(history) => {
+                history.routes_at(db, book, original.proposal.effective_date, recorded)?
+            }
+            None => crate::chart::fx_revaluation_routes_at(
+                db,
+                book,
+                original.proposal.effective_date,
+                recorded,
+            )?
+            .map(std::rc::Rc::new),
+        };
+        let Some(dst_routes) = dst_routes else {
+            return Ok(Err(invalid(
+                "CarryingTransfer item with non-zero valuation has no retained destination FX revaluation route",
+            )));
+        };
+        let Some(dst_route) = dst_routes.routes.get(&leg.account_ref).copied() else {
+            return Ok(Err(invalid(
+                "CarryingTransfer destination account lacks its retained FX revaluation route",
+            )));
+        };
+        if orig_basis.destination_valuation_account != Some(dst_route.valuation_account) {
+            return Ok(Err(invalid(
+                "CarryingTransfer destination valuation account disagrees with retained FX revaluation route",
+            )));
+        }
+        valuation_route = Some(dst_route);
+        valuation_routes_entry = Some(dst_routes.control_entry);
+        valuation_routes_digest = Some(dst_routes.digest);
+    }
+    let mut open_base = historical_open_base
+        .checked_add(valuation_open_base)
+        .map_err(|error| KernelError::Corrupt(error.to_string()))?;
     let mut source_hash = fgdb_crypto::Hasher::new();
     source_hash.update(b"fa:allocated-carrying-source:v1");
     source_hash.update(&target.vid.0.to_le_bytes());
@@ -840,6 +1050,50 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
                         })?,
                     );
                 }
+            }
+        } else if is_carrying_transfer(&entry.proposal) {
+            let Some(basis) = carrying_transfer_basis(&entry.proposal)? else {
+                return Ok(Err(invalid("CarryingTransfer lacks basis extension")));
+            };
+            if basis.source_entry == target && basis.source_ordinal == ordinal {
+                let expected_hist = match remaining_carrying_relief(
+                    &mut budget,
+                    open_native,
+                    historical_open_base,
+                    Amount::new(open_native.unit, basis.moved_native),
+                ) {
+                    Ok(value) => value.mantissa,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let expected_total = if valuation_open_base.mantissa == 0 {
+                    expected_hist
+                } else {
+                    match remaining_carrying_relief(
+                        &mut budget,
+                        open_native,
+                        open_base,
+                        Amount::new(open_native.unit, basis.moved_native),
+                    ) {
+                        Ok(value) => value.mantissa,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                };
+                let expected_val = expected_total.checked_sub(expected_hist).ok_or_else(|| {
+                    KernelError::Corrupt("carrying transfer valuation relief underflow".into())
+                })?;
+                if basis.moved_historical_base != expected_hist
+                    || basis.moved_valuation_base != expected_val
+                    || basis.moved_base != expected_total
+                {
+                    return Ok(Err(invalid(
+                        "retained CarryingTransfer historical/valuation split does not reproduce RemainingCarryingValue",
+                    )));
+                }
+                effect = (
+                    basis.moved_native,
+                    basis.moved_historical_base,
+                    basis.moved_valuation_base,
+                );
             }
         } else if entry.proposal.class.carries_open_items() {
             let applications: Cow<'_, [(usize, usize)]> = match history {
@@ -1164,7 +1418,7 @@ fn settlement_template(
         || template.control.is_some()
         || template.pending.is_some()
         || !template.supersession.is_empty()
-        || !template.extensions.is_empty()
+        || template.has_effect_extension()
     {
         return Err(invalid(
             "foreign settlement requires an empty Original or Adjusting template for the authorized principal",

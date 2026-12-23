@@ -12,15 +12,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_model::asset_cost::SCHEMA_CHANGE_ASSET_SCHEDULE;
-pub use fa_model::asset_cost::{AssetChargeBasis, AssetCostKind, AssetScheduleSpec};
-use fa_model::entry::{ASSET_CHARGE_EXTENSION, ASSET_CHARGE_SCHEMA_MINOR};
+pub use fa_model::asset_cost::{
+    AssetAmountSplit, AssetBalanceSplit, AssetChargeBasis, AssetCostKind, AssetDisposalAmounts,
+    AssetDisposalKind, AssetDisposalSpec, AssetFraction, AssetImpairmentSpec, AssetScheduleSpec,
+    FinalPeriodConvention, ReportingFramework,
+};
+use fa_model::asset_cost::{
+    compute_disposal_amounts, compute_impairment_loss, compute_impairment_reversal,
+    final_period_charge, split_asset_balances, split_nonnegative_amount,
+};
+use fa_model::entry::{
+    ASSET_CHARGE_EXTENSION, ASSET_CHARGE_SCHEMA_MINOR, ASSET_DISPOSAL_EXTENSION,
+    ASSET_IMPAIRMENT_EXTENSION,
+};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     AccountType, ApprovalRef, ControlKind, ControlPayload, Entry, EntryClass, EntryOrigin,
-    EntryPayload, EntryRef, Erasable, Id128, LegPayload, PeriodRef, SupersessionKind, Writer,
+    EntryPayload, EntryRef, Erasable, Id128, LegPayload, Oid, PeriodRef, SupersessionKind, Writer,
     domain_digest, entry_mirrors, entry_vid,
 };
-use fa_money::{Amount, Side, UnitKind};
+use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitKind};
 use fa_policy::{Capability, Op, Reach};
 use fa_time::{CalendarKind, DateDay, PeriodDef, PeriodKind};
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
@@ -176,12 +187,29 @@ impl PreparedAssetCharge {
 }
 
 fn invalid(detail: impl core::fmt::Display) -> Refusal {
+    invalid_with_fix(
+        detail,
+        "use an immutable native-currency acquisition schedule, complete normal fiscal periods and its journal-derived Adjusting charge",
+    )
+}
+
+fn invalid_with_fix(detail: impl core::fmt::Display, fix: impl Into<String>) -> Refusal {
     Refusal::new(
         code::STRUCTURE,
         exit::USAGE,
         format!("asset cost: {detail}"),
         "plan §10.2 / Appendix B (source-bound Depreciate and Amortize)",
-        "use an immutable native-currency acquisition schedule, complete normal fiscal periods and its journal-derived Adjusting charge",
+        fix,
+    )
+}
+
+fn asset_lifecycle(detail: impl core::fmt::Display, fix: impl Into<String>) -> Refusal {
+    Refusal::new(
+        code::ASSET_LIFECYCLE,
+        exit::REFUSAL,
+        format!("asset lifecycle: {detail}"),
+        "plan §6.3, §8.5 (fixed-asset disposal, impairment, and depreciation lifecycle)",
+        fix,
     )
 }
 
@@ -246,6 +274,17 @@ pub(crate) fn has_basis(proposal: &EntryPayload) -> bool {
         .any(|(tag, _)| *tag == ASSET_CHARGE_EXTENSION)
 }
 
+pub(crate) fn has_disposal_or_impairment(proposal: &EntryPayload) -> bool {
+    proposal
+        .extensions
+        .iter()
+        .any(|(tag, _)| *tag == ASSET_DISPOSAL_EXTENSION || *tag == ASSET_IMPAIRMENT_EXTENSION)
+}
+
+pub(crate) fn has_lifecycle_extension(proposal: &EntryPayload) -> bool {
+    has_basis(proposal) || has_disposal_or_impairment(proposal)
+}
+
 fn empty_template(proposal: &EntryPayload) -> Result<(), Refusal> {
     if proposal.class != EntryClass::ADJUSTING
         || !matches!(proposal.origin, EntryOrigin::Intent { intent_kind: 1, .. })
@@ -305,6 +344,36 @@ fn period<V: Vfs + Clone>(
         )));
     }
     Ok(Ok(period))
+}
+
+fn normal_period_for_date<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    date: DateDay,
+    at: CommitSeq,
+) -> Outcome<PeriodRow> {
+    let fy = match book.calendar.fiscal_year_of(date) {
+        Ok(fy) => fy,
+        Err(e) => return Ok(Err(invalid(e))),
+    };
+    let defs = match book.calendar.periods_for_year(fy) {
+        Ok(defs) => defs,
+        Err(e) => return Ok(Err(invalid(e))),
+    };
+    let Some(def) = defs
+        .into_iter()
+        .find(|p| p.kind == PeriodKind::Normal && date >= p.start && date < p.end)
+    else {
+        return Ok(Err(invalid(
+            "the date does not fall within a normal fiscal period",
+        )));
+    };
+    let Some(row) = crate::period_creation::canonical_period_at(db, book, &def.code, at)? else {
+        return Ok(Err(invalid(
+            "the fiscal period containing this date was not installed at this prefix",
+        )));
+    };
+    Ok(Ok(row))
 }
 
 fn period_index(book: &BookContext, period: &PeriodRow) -> Result<i64, KernelError> {
@@ -385,12 +454,187 @@ fn guard_bytes(book: Id128, source: EntryRef, last: EntryRef) -> Result<Vec<u8>,
     Ok(writer.finish().map_err(fa_model::EntryError::from)?)
 }
 
-#[derive(Default)]
-struct ChargeState {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduleSegment {
+    cost: i128,
+    salvage: i128,
+    base_accum: i128,
+    base_elapsed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LifecycleSnapshot {
+    active_cost: i128,
+    active_salvage: i128,
     recognized: i128,
     high_water: Option<i64>,
     covered_through: Option<PeriodRef>,
-    versions: Vec<(CommitSeq, i128, Option<i64>)>,
+    segment: ScheduleSegment,
+    unimpaired: ScheduleSegment,
+    retired_by: Option<EntryRef>,
+    net_impairment: i128,
+    impairment_framework: Option<ReportingFramework>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StateVersion {
+    active_cost: i128,
+    active_salvage: i128,
+    recognized: i128,
+    high_water: Option<i64>,
+    retired_by: Option<EntryRef>,
+    net_impairment: i128,
+    impairment_framework: Option<ReportingFramework>,
+    segment: ScheduleSegment,
+    unimpaired: ScheduleSegment,
+}
+
+struct ChargeState {
+    active_cost: i128,
+    active_salvage: i128,
+    recognized: i128,
+    high_water: Option<i64>,
+    covered_through: Option<PeriodRef>,
+    segment: ScheduleSegment,
+    unimpaired: ScheduleSegment,
+    retired_by: Option<EntryRef>,
+    net_impairment: i128,
+    impairment_framework: Option<ReportingFramework>,
+    active_events: Vec<VId>,
+    snapshots: BTreeMap<VId, LifecycleSnapshot>,
+    versions: Vec<(CommitSeq, StateVersion)>,
+}
+
+impl ChargeState {
+    fn initial(recorded: CommitSeq, cost: i128, salvage: i128) -> Self {
+        let seg = ScheduleSegment {
+            cost,
+            salvage,
+            base_accum: 0,
+            base_elapsed: 0,
+        };
+        let mut s = Self {
+            active_cost: cost,
+            active_salvage: salvage,
+            recognized: 0,
+            high_water: None,
+            covered_through: None,
+            segment: seg.clone(),
+            unimpaired: seg,
+            retired_by: None,
+            net_impairment: 0,
+            impairment_framework: None,
+            active_events: Vec::new(),
+            snapshots: BTreeMap::new(),
+            versions: Vec::new(),
+        };
+        s.push_version(recorded);
+        s
+    }
+
+    fn snapshot(&self) -> LifecycleSnapshot {
+        LifecycleSnapshot {
+            active_cost: self.active_cost,
+            active_salvage: self.active_salvage,
+            recognized: self.recognized,
+            high_water: self.high_water,
+            covered_through: self.covered_through.clone(),
+            segment: self.segment.clone(),
+            unimpaired: self.unimpaired.clone(),
+            retired_by: self.retired_by,
+            net_impairment: self.net_impairment,
+            impairment_framework: self.impairment_framework,
+        }
+    }
+
+    fn restore(&mut self, snap: LifecycleSnapshot) {
+        self.active_cost = snap.active_cost;
+        self.active_salvage = snap.active_salvage;
+        self.recognized = snap.recognized;
+        self.high_water = snap.high_water;
+        self.covered_through = snap.covered_through;
+        self.segment = snap.segment;
+        self.unimpaired = snap.unimpaired;
+        self.retired_by = snap.retired_by;
+        self.net_impairment = snap.net_impairment;
+        self.impairment_framework = snap.impairment_framework;
+    }
+
+    fn version(&self) -> StateVersion {
+        StateVersion {
+            active_cost: self.active_cost,
+            active_salvage: self.active_salvage,
+            recognized: self.recognized,
+            high_water: self.high_water,
+            retired_by: self.retired_by,
+            net_impairment: self.net_impairment,
+            impairment_framework: self.impairment_framework,
+            segment: self.segment.clone(),
+            unimpaired: self.unimpaired.clone(),
+        }
+    }
+
+    fn push_version(&mut self, at: CommitSeq) {
+        let v = self.version();
+        self.versions.push((at, v));
+    }
+
+    fn version_at(&self, at: CommitSeq) -> Option<&StateVersion> {
+        let idx = self.versions.partition_point(|(seq, _)| *seq <= at);
+        idx.checked_sub(1).map(|i| &self.versions[i].1)
+    }
+
+    fn standing_lifecycle_after(
+        &self,
+        entries: &BTreeMap<VId, (Entry, CommitSeq)>,
+        target_recorded: CommitSeq,
+    ) -> Option<VId> {
+        self.active_events.iter().copied().find(|event_vid| {
+            self.snapshots.contains_key(event_vid)
+                && entries
+                    .get(event_vid)
+                    .is_some_and(|(_, seq)| *seq > target_recorded)
+        })
+    }
+}
+
+fn segment_target(
+    seg: &ScheduleSegment,
+    unit: UnitId,
+    elapsed_total: u32,
+    life: u32,
+    law: RoundingLaw,
+) -> Result<i128, KernelError> {
+    let clamped = elapsed_total.min(life);
+    if clamped <= seg.base_elapsed {
+        return Ok(seg.base_accum);
+    }
+    let remaining_life = life
+        .checked_sub(seg.base_elapsed)
+        .ok_or_else(|| corrupt("remaining life underflow"))?;
+    if remaining_life == 0 {
+        return Ok(seg.base_accum);
+    }
+    let seg_elapsed = clamped - seg.base_elapsed;
+    let start_carrying = seg
+        .cost
+        .checked_sub(seg.base_accum)
+        .ok_or_else(|| corrupt("segment carrying underflow"))?;
+    if start_carrying <= seg.salvage {
+        return Ok(seg.base_accum);
+    }
+    let seg_charge = fa_money::straight_line::cumulative(
+        Amount::new(unit, start_carrying),
+        Amount::new(unit, seg.salvage),
+        seg_elapsed.min(remaining_life),
+        remaining_life,
+        law,
+    )
+    .map_err(corrupt)?
+    .mantissa;
+    seg.base_accum
+        .checked_add(seg_charge)
+        .ok_or_else(|| corrupt("segment target overflow"))
 }
 
 struct History {
@@ -503,7 +747,7 @@ fn source_leg<'a>(
         || source.class != EntryClass::ORIGINAL
         || source.pending.is_some()
         || !source.supersession.is_empty()
-        || !source.extensions.is_empty()
+        || source.has_effect_extension()
         || source.base_totals.is_some()
         || leg.side != Side::Debit
         || leg.amount.mantissa <= 0
@@ -544,29 +788,382 @@ fn charge_legs(
     legs
 }
 
+fn disposal_legs(
+    schedule: &AssetScheduleSpec,
+    source_account: VId,
+    spec: &AssetDisposalSpec,
+    final_dep: Amount,
+    disposed_accum_total: Amount,
+    amounts: &AssetDisposalAmounts,
+    dimensions: &[(u32, VId)],
+) -> Vec<LegPayload> {
+    let mut legs = Vec::new();
+    let tag = |mut leg: LegPayload| {
+        leg.dimension_set = dimensions.to_vec();
+        leg
+    };
+    if final_dep.mantissa > 0 {
+        legs.push(tag(LegPayload::simple(
+            Side::Debit,
+            schedule.expense_account,
+            final_dep,
+        )));
+        legs.push(tag(LegPayload::simple(
+            Side::Credit,
+            schedule.accumulated_account,
+            final_dep,
+        )));
+    }
+    if disposed_accum_total.mantissa > 0 {
+        legs.push(tag(LegPayload::simple(
+            Side::Debit,
+            schedule.accumulated_account,
+            disposed_accum_total,
+        )));
+    }
+    if spec.proceeds.mantissa > 0
+        && let Some(proceeds_acc) = spec.proceeds_account
+    {
+        legs.push(tag(LegPayload::simple(
+            Side::Debit,
+            proceeds_acc,
+            spec.proceeds,
+        )));
+    }
+    legs.push(tag(LegPayload::simple(
+        Side::Credit,
+        source_account,
+        amounts.disposed_cost,
+    )));
+    let gain = amounts.gain_credit();
+    let loss = amounts.loss_debit();
+    if gain.mantissa > 0 {
+        legs.push(tag(LegPayload::simple(
+            Side::Credit,
+            spec.gain_loss_account,
+            gain,
+        )));
+    } else if loss.mantissa > 0 {
+        legs.push(tag(LegPayload::simple(
+            Side::Debit,
+            spec.gain_loss_account,
+            loss,
+        )));
+    }
+    legs
+}
+
+fn impairment_legs(
+    schedule: &AssetScheduleSpec,
+    spec: &AssetImpairmentSpec,
+    amount: Amount,
+    dimensions: &[(u32, VId)],
+) -> Vec<LegPayload> {
+    if amount.mantissa == 0 {
+        return Vec::new();
+    }
+    let mut legs = if spec.is_reversal {
+        vec![
+            LegPayload::simple(Side::Debit, schedule.accumulated_account, amount),
+            LegPayload::simple(Side::Credit, spec.impairment_loss_account, amount),
+        ]
+    } else {
+        vec![
+            LegPayload::simple(Side::Debit, spec.impairment_loss_account, amount),
+            LegPayload::simple(Side::Credit, schedule.accumulated_account, amount),
+        ]
+    };
+    for leg in &mut legs {
+        leg.dimension_set = dimensions.to_vec();
+    }
+    legs
+}
+
+fn event_period_coverage(
+    state: &ChargeState,
+    schedule: &AssetScheduleSpec,
+    unit: UnitId,
+    first_idx: i64,
+    event_period_idx: i64,
+    event_kind: &str,
+) -> Result<(u32, i128), Refusal> {
+    if event_period_idx < first_idx {
+        return Err(invalid(format!(
+            "{event_kind} period cannot precede the schedule's first period"
+        )));
+    }
+    let prior_elapsed = u32::try_from(event_period_idx - first_idx)
+        .map_err(invalid)?
+        .min(schedule.useful_life_periods);
+    let prior_target = segment_target(
+        &state.segment,
+        unit,
+        prior_elapsed,
+        schedule.useful_life_periods,
+        schedule.rounding_law,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    if state.recognized < prior_target {
+        return Err(asset_lifecycle(
+            format!(
+                "asset schedule `{}` has unposted prior-period depreciation before this {event_kind} (recognized {} < required cumulative {} through prior period); post depreciation through the preceding period first",
+                schedule.name, state.recognized, prior_target
+            ),
+            format!(
+                "post prior-period depreciation first with `fa depreciate --schedule {} --period <period>` through the preceding period",
+                schedule.name
+            ),
+        ));
+    }
+    let event_elapsed = prior_elapsed
+        .saturating_add(1)
+        .min(schedule.useful_life_periods);
+    let event_target = segment_target(
+        &state.segment,
+        unit,
+        event_elapsed,
+        schedule.useful_life_periods,
+        schedule.rounding_law,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    if state.recognized > event_target {
+        return Err(asset_lifecycle(
+            format!(
+                "asset schedule `{}` already has depreciation recognized beyond this {event_kind} period (recognized {} > cumulative {} through event period); reverse later charges first",
+                schedule.name, state.recognized, event_target
+            ),
+            format!(
+                "reverse later depreciation entries on `{}` with `fa reverse <vid> --reason DataEntryError` before recording this {event_kind}",
+                schedule.name
+            ),
+        ));
+    }
+    let uncharged_in_event_period = event_target.saturating_sub(state.recognized).max(0);
+    let event_period_covered = uncharged_in_event_period == 0
+        && (event_target > prior_target
+            || state.high_water.is_some_and(|hw| hw >= event_period_idx));
+    let elapsed_so_far = if event_period_covered {
+        event_elapsed
+    } else {
+        prior_elapsed
+    };
+    Ok((elapsed_so_far, uncharged_in_event_period))
+}
+
+fn compute_disposal_math(
+    state: &ChargeState,
+    schedule: &AssetScheduleSpec,
+    spec: &AssetDisposalSpec,
+    unit: UnitId,
+    first_idx: i64,
+    disposal_period_idx: i64,
+) -> Result<(Amount, AssetBalanceSplit, AssetDisposalAmounts, u32), Refusal> {
+    if let Some(retired) = state.retired_by {
+        return Err(asset_lifecycle(
+            format!(
+                "asset schedule `{}` was already fully retired by disposal {:032x}",
+                schedule.name, retired.vid.0
+            ),
+            format!(
+                "reverse disposal {:032x} with `fa reverse {:032x} --reason DataEntryError` before recording another disposal",
+                retired.vid.0, retired.vid.0
+            ),
+        ));
+    }
+    if spec.proceeds.unit != unit {
+        return Err(invalid(
+            "disposal proceeds must use the schedule's native unit",
+        ));
+    }
+    let (elapsed_so_far, uncharged_in_event_period) = event_period_coverage(
+        state,
+        schedule,
+        unit,
+        first_idx,
+        disposal_period_idx,
+        "disposal",
+    )?;
+    let final_dep = match spec.final_period {
+        FinalPeriodConvention::None => Amount::new(unit, 0),
+        FinalPeriodConvention::Half | FinalPeriodConvention::Full => {
+            if uncharged_in_event_period == 0 {
+                Amount::new(unit, 0)
+            } else {
+                let share_dep = split_nonnegative_amount(
+                    Amount::new(unit, uncharged_in_event_period),
+                    spec.fraction,
+                    spec.rounding_law,
+                )
+                .ok_or_else(|| invalid("final-period disposal share split overflow"))?
+                .disposed;
+                final_period_charge(share_dep, spec.final_period, spec.rounding_law)
+                    .ok_or_else(|| invalid("final-period depreciation calculation failed"))?
+            }
+        }
+    };
+    let split = split_asset_balances(
+        Amount::new(unit, state.active_cost),
+        Amount::new(unit, state.recognized),
+        Amount::new(unit, state.active_salvage),
+        spec.fraction,
+        spec.rounding_law,
+    )
+    .ok_or_else(|| invalid("partial-disposal balance split failed"))?;
+    let disposed_accum_mantissa = split
+        .accumulated
+        .disposed
+        .mantissa
+        .checked_add(final_dep.mantissa)
+        .ok_or_else(|| invalid("disposal accumulated depreciation overflow"))?
+        .min(split.cost.disposed.mantissa);
+    let disposed_accum_total = Amount::new(unit, disposed_accum_mantissa);
+    let amounts =
+        compute_disposal_amounts(split.cost.disposed, disposed_accum_total, spec.proceeds)
+            .ok_or_else(|| invalid("disposal gain/loss calculation failed"))?;
+    Ok((final_dep, split, amounts, elapsed_so_far))
+}
+
+fn compute_impairment_math(
+    state: &ChargeState,
+    schedule: &AssetScheduleSpec,
+    spec: &AssetImpairmentSpec,
+    unit: UnitId,
+    first_idx: i64,
+    impairment_period_idx: i64,
+) -> Result<(Amount, Amount, Option<Amount>, u32), Refusal> {
+    if let Some(retired) = state.retired_by {
+        return Err(asset_lifecycle(
+            format!(
+                "asset schedule `{}` was already fully retired by disposal {:032x}",
+                schedule.name, retired.vid.0
+            ),
+            format!(
+                "reverse disposal {:032x} with `fa reverse {:032x} --reason DataEntryError` before impairing `{}`",
+                retired.vid.0, retired.vid.0, schedule.name
+            ),
+        ));
+    }
+    if spec.recoverable_amount.unit != unit {
+        return Err(invalid(
+            "impairment recoverable amount must use the schedule's native unit",
+        ));
+    }
+    if spec.is_reversal
+        && (!spec.framework.allows_impairment_reversal()
+            || state.impairment_framework == Some(ReportingFramework::UsGaap))
+    {
+        return Err(asset_lifecycle(
+            "impairment reversals are prohibited under US GAAP; only IFRS permits reversal up to unimpaired carrying amount",
+            "under US GAAP an impairment loss is permanent; to correct an erroneous impairment entry use `fa reverse <vid> --reason DataEntryError`, or under IFRS record with `--framework ifrs --reversal`",
+        ));
+    }
+    let (elapsed_so_far, _) = event_period_coverage(
+        state,
+        schedule,
+        unit,
+        first_idx,
+        impairment_period_idx,
+        "impairment",
+    )?;
+    let carrying_mantissa = state
+        .active_cost
+        .checked_sub(state.recognized)
+        .ok_or_else(|| invalid("carrying amount underflow"))?;
+    let carrying = Amount::new(unit, carrying_mantissa);
+    if !spec.is_reversal {
+        if let Some(existing_fw) = state.impairment_framework
+            && existing_fw != spec.framework
+        {
+            return Err(asset_lifecycle(
+                format!(
+                    "schedule `{}` already recorded impairment under `{}`; cannot switch to `{}`",
+                    schedule.name,
+                    existing_fw.name(),
+                    spec.framework.name()
+                ),
+                format!(
+                    "use `--framework {}`, or reverse prior impairment entries on `{}` with `fa reverse <vid> --reason DataEntryError` before changing frameworks",
+                    existing_fw.name(),
+                    schedule.name
+                ),
+            ));
+        }
+        let loss = compute_impairment_loss(carrying, spec.recoverable_amount)
+            .ok_or_else(|| invalid("impairment loss calculation failed"))?;
+        if loss.mantissa <= 0 {
+            return Err(asset_lifecycle(
+                "recoverable amount is at least current carrying amount; no impairment loss exists",
+                "inspect carrying amount with `fa verify assets --json`; record an impairment only when recoverable amount is strictly below carrying amount",
+            ));
+        }
+        Ok((carrying, loss, None, elapsed_so_far))
+    } else {
+        if state.net_impairment <= 0 {
+            return Err(asset_lifecycle(
+                "no prior impairment loss exists on this schedule to reverse",
+                "inspect net impairment with `fa verify assets --json`; an IFRS impairment reversal requires a standing impairment loss",
+            ));
+        }
+        let unimpaired_accum = segment_target(
+            &state.unimpaired,
+            unit,
+            elapsed_so_far,
+            schedule.useful_life_periods,
+            schedule.rounding_law,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let unimpaired_cap = Amount::new(
+            unit,
+            state
+                .unimpaired
+                .cost
+                .checked_sub(unimpaired_accum)
+                .ok_or_else(|| invalid("unimpaired carrying cap underflow"))?,
+        );
+        let raw_recovery = compute_impairment_reversal(
+            spec.framework,
+            carrying,
+            unimpaired_cap,
+            spec.recoverable_amount,
+        )
+        .map_err(invalid)?;
+        let capped = raw_recovery.mantissa.min(state.net_impairment);
+        if capped <= 0 {
+            return Err(asset_lifecycle(
+                "no positive impairment reversal is admissible below the unimpaired carrying ceiling",
+                "inspect carrying amount with `fa verify assets --json`; IFRS limits impairment reversal to the asset's unimpaired carrying ceiling",
+            ));
+        }
+        Ok((
+            carrying,
+            Amount::new(unit, capped),
+            Some(unimpaired_cap),
+            elapsed_so_far,
+        ))
+    }
+}
+
 fn recognized_ceiling<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     schedule: &StoredAssetSchedule,
-    cost: Amount,
-    high_water: Option<i64>,
+    state: &ChargeState,
+    unit: UnitId,
     at: CommitSeq,
 ) -> Result<i128, KernelError> {
-    let Some(high) = high_water else {
-        return Ok(0);
+    let Some(high) = state.high_water else {
+        return Ok(state.segment.base_accum);
     };
     let first =
         period(db, book, &schedule.spec.first_period, at)?.map_err(|r| corrupt(r.message))?;
     let elapsed = u32::try_from(high - period_index(book, &first)? + 1).map_err(corrupt)?;
-    Ok(fa_money::straight_line::cumulative(
-        cost,
-        schedule.spec.salvage,
-        elapsed.min(schedule.spec.useful_life_periods),
+    segment_target(
+        &state.segment,
+        unit,
+        elapsed,
         schedule.spec.useful_life_periods,
         schedule.spec.rounding_law,
     )
-    .map_err(corrupt)?
-    .mantissa)
 }
 
 /// A single ordered fold validates each original cumulative target, exact
@@ -619,7 +1216,9 @@ fn history<V: Vfs + Clone>(
                     "duplicate immutable schedule name or acquisition leg",
                 ));
             }
-            source_leg(&result, &schedule).map_err(|r| corrupt(r.message))?;
+            let source_cost = source_leg(&result, &schedule)
+                .map_err(|r| corrupt(r.message))?
+                .amount;
             if !live_source(&result, schedule.spec.acquisition.vid)
                 .map_err(|r| corrupt(r.message))?
             {
@@ -633,10 +1232,11 @@ fn history<V: Vfs + Clone>(
             );
             result.states.insert(
                 vid,
-                ChargeState {
-                    versions: vec![(recorded, 0, None)],
-                    ..ChargeState::default()
-                },
+                ChargeState::initial(
+                    recorded,
+                    source_cost.mantissa,
+                    schedule.spec.salvage.mantissa,
+                ),
             );
             result.schedules.insert(vid, schedule);
         }
@@ -672,15 +1272,13 @@ fn history<V: Vfs + Clone>(
                     .states
                     .get_mut(&basis.schedule.vid)
                     .ok_or_else(|| corrupt("missing charge state"))?;
-                let observed = state
-                    .versions
-                    .partition_point(|(at, _, _)| *at <= basis.known_at);
-                let Some((_, recognized, high_water)) =
-                    observed.checked_sub(1).map(|index| state.versions[index])
-                else {
+                if state.retired_by.is_some() {
+                    return Err(corrupt("charge posted against a retired asset schedule"));
+                }
+                let Some(observed) = state.version_at(basis.known_at).cloned() else {
                     return Err(corrupt("charge has no state at its reviewed prefix"));
                 };
-                if recognized != state.recognized || high_water != state.high_water {
+                if observed != state.version() {
                     return Err(corrupt(
                         "the reviewed asset state changed before its charge was published",
                     ));
@@ -691,16 +1289,14 @@ fn history<V: Vfs + Clone>(
                 if state.high_water.is_some_and(|high| selected_index < high) {
                     return Err(corrupt("charge moved behind its historical coverage"));
                 }
-                let target = fa_money::straight_line::cumulative(
-                    cost,
-                    schedule.spec.salvage,
-                    elapsed.min(schedule.spec.useful_life_periods),
+                let target_mantissa = segment_target(
+                    &state.segment,
+                    cost.unit,
+                    elapsed,
                     schedule.spec.useful_life_periods,
                     schedule.spec.rounding_law,
-                )
-                .map_err(corrupt)?;
-                let delta = target
-                    .mantissa
+                )?;
+                let delta = target_mantissa
                     .checked_sub(state.recognized)
                     .ok_or_else(|| corrupt("charge difference overflow"))?;
                 if delta <= 0
@@ -719,6 +1315,7 @@ fn history<V: Vfs + Clone>(
                 }
                 state.high_water = Some(selected_index);
                 state.covered_through = Some(basis.through_period.clone());
+                state.active_events.push(vid);
                 delta
             } else if entry.proposal.class == EntryClass::REVERSAL {
                 if entry.proposal.supersession.len() != 1
@@ -727,10 +1324,11 @@ fn history<V: Vfs + Clone>(
                     return Err(corrupt("charge reversal has invalid lineage"));
                 }
                 let target = entry.proposal.supersession[0].target;
-                let (original, _) = result
+                let (original, original_recorded) = result
                     .entries
                     .get(&target.vid)
                     .ok_or_else(|| corrupt("charge reversal target is absent"))?;
+                let original_recorded = *original_recorded;
                 if original.entry_digest != target.entry_digest
                     || !crate::post::exact_side_swap(&original.proposal, &entry.proposal)
                 {
@@ -743,14 +1341,35 @@ fn history<V: Vfs + Clone>(
                     .legs
                     .get(1)
                     .ok_or_else(|| corrupt("charge reversal lacks its contra leg"))?;
-                if leg.side == Side::Credit {
+                let delta = if leg.side == Side::Credit {
                     leg.amount.mantissa
                 } else {
                     leg.amount
                         .mantissa
                         .checked_neg()
                         .ok_or_else(|| corrupt("charge reversal negation overflow"))?
+                };
+                if let Some(state) = result.states.get(&basis.schedule.vid)
+                    && state
+                        .standing_lifecycle_after(&result.entries, original_recorded)
+                        .is_some()
+                {
+                    return Err(corrupt(
+                        "charge reversal precedes a standing disposal or impairment; reverse later lifecycle events first",
+                    ));
                 }
+                if let Some(state) = result.states.get_mut(&basis.schedule.vid) {
+                    if delta < 0 {
+                        if let Some(pos) =
+                            state.active_events.iter().rposition(|v| *v == target.vid)
+                        {
+                            state.active_events.remove(pos);
+                        }
+                    } else {
+                        state.active_events.push(vid);
+                    }
+                }
+                delta
             } else {
                 return Err(corrupt("asset basis on an unsupported entry class"));
             };
@@ -762,27 +1381,342 @@ fn history<V: Vfs + Clone>(
                 .recognized
                 .checked_add(delta)
                 .ok_or_else(|| corrupt("recognized amount overflow"))?;
-            if state.recognized < 0
-                || state.recognized
-                    > cost
-                        .checked_sub(schedule.spec.salvage)
-                        .map_err(corrupt)?
-                        .mantissa
-            {
+            let max_dep = state
+                .active_cost
+                .checked_sub(state.active_salvage)
+                .ok_or_else(|| corrupt("active cost less salvage underflow"))?;
+            if state.recognized < 0 || state.recognized > max_dep {
                 return Err(corrupt(
                     "recognized amount escaped the cost less salvage bound",
                 ));
             }
             if state.recognized
-                > recognized_ceiling(db, book, schedule, cost, state.high_water, recorded)?
+                > recognized_ceiling(db, book, schedule, state, cost.unit, recorded)?
             {
                 return Err(corrupt(
                     "recognized amount exceeds the cumulative target at recorded coverage",
                 ));
             }
-            state
-                .versions
-                .push((recorded, state.recognized, state.high_water));
+            state.push_version(recorded);
+            result.heads.insert(
+                schedule.spec.acquisition.vid,
+                (schedule.spec.acquisition, reference),
+            );
+        }
+        if let Some(disp) = entry.proposal.asset_disposal().map_err(corrupt)? {
+            let schedule = result
+                .schedules
+                .get(&disp.schedule.vid)
+                .ok_or_else(|| corrupt("disposal has no earlier schedule"))?;
+            if schedule.entry != disp.schedule {
+                return Err(corrupt("disposal schedule digest differs"));
+            }
+            let source = source_leg(&result, schedule).map_err(|r| corrupt(r.message))?;
+            let cost = source.amount;
+            let source_account = source.account_ref;
+            let dimensions = source.dimension_set.clone();
+            if entry.proposal.class == EntryClass::ADJUSTING {
+                if disp.known_at < schedule.recorded_at || disp.known_at >= recorded {
+                    return Err(corrupt(
+                        "disposal observation does not precede publication or its schedule",
+                    ));
+                }
+                if !live_source(&result, schedule.spec.acquisition.vid)
+                    .map_err(|r| corrupt(r.message))?
+                {
+                    return Err(corrupt("disposal used a reversed acquisition"));
+                }
+                let first = period(db, book, &schedule.spec.first_period, disp.known_at)?
+                    .map_err(|r| corrupt(r.message))?;
+                let first_idx = period_index(book, &first)?;
+                let disp_period =
+                    normal_period_for_date(db, book, disp.disposal_date, disp.known_at)?
+                        .map_err(|r| corrupt(r.message))?;
+                let disp_period_idx = period_index(book, &disp_period)?;
+                let state = result
+                    .states
+                    .get_mut(&disp.schedule.vid)
+                    .ok_or_else(|| corrupt("missing disposal schedule state"))?;
+                let Some(observed) = state.version_at(disp.known_at).cloned() else {
+                    return Err(corrupt("disposal has no state at its reviewed prefix"));
+                };
+                if observed != state.version() {
+                    return Err(corrupt(
+                        "the reviewed asset state changed before its disposal was published",
+                    ));
+                }
+                let (final_dep, split, amounts, elapsed_so_far) = compute_disposal_math(
+                    state,
+                    &schedule.spec,
+                    &disp,
+                    cost.unit,
+                    first_idx,
+                    disp_period_idx,
+                )
+                .map_err(|r| corrupt(r.message))?;
+                let expected_legs = disposal_legs(
+                    &schedule.spec,
+                    source_account,
+                    &disp,
+                    final_dep,
+                    amounts.disposed_accumulated,
+                    &amounts,
+                    &dimensions,
+                );
+                if entry.proposal.legs != expected_legs
+                    || entry.proposal.effective_date != disp.disposal_date
+                    || entry.proposal.extensions.len() != 1
+                    || entry.proposal.base_totals.is_some()
+                    || entry.proposal.pending.is_some()
+                    || !entry.proposal.supersession.is_empty()
+                {
+                    return Err(corrupt(
+                        "recorded asset disposal differs from its exact law",
+                    ));
+                }
+                let snap = state.snapshot();
+                state.snapshots.insert(vid, snap);
+                if disp.fraction.is_full() {
+                    state.active_cost = 0;
+                    state.active_salvage = 0;
+                    state.recognized = 0;
+                    state.net_impairment = 0;
+                    state.retired_by = Some(reference);
+                    state.segment = ScheduleSegment {
+                        cost: 0,
+                        salvage: 0,
+                        base_accum: 0,
+                        base_elapsed: elapsed_so_far,
+                    };
+                } else {
+                    let u_accum = segment_target(
+                        &state.unimpaired,
+                        cost.unit,
+                        elapsed_so_far,
+                        schedule.spec.useful_life_periods,
+                        schedule.spec.rounding_law,
+                    )?;
+                    let u_split = split_asset_balances(
+                        Amount::new(cost.unit, state.unimpaired.cost),
+                        Amount::new(cost.unit, u_accum),
+                        Amount::new(cost.unit, state.unimpaired.salvage),
+                        disp.fraction,
+                        disp.rounding_law,
+                    )
+                    .ok_or_else(|| corrupt("unimpaired partial split failed"))?;
+                    let imp_rem = split_nonnegative_amount(
+                        Amount::new(cost.unit, state.net_impairment),
+                        disp.fraction,
+                        disp.rounding_law,
+                    )
+                    .ok_or_else(|| corrupt("impairment partial split failed"))?
+                    .remaining
+                    .mantissa;
+                    state.active_cost = split.cost.remaining.mantissa;
+                    state.active_salvage = split.salvage.remaining.mantissa;
+                    state.recognized = split.accumulated.remaining.mantissa;
+                    state.net_impairment = imp_rem;
+                    state.segment = ScheduleSegment {
+                        cost: state.active_cost,
+                        salvage: state.active_salvage,
+                        base_accum: state.recognized,
+                        base_elapsed: elapsed_so_far,
+                    };
+                    state.unimpaired = ScheduleSegment {
+                        cost: u_split.cost.remaining.mantissa,
+                        salvage: u_split.salvage.remaining.mantissa,
+                        base_accum: u_split.accumulated.remaining.mantissa,
+                        base_elapsed: elapsed_so_far,
+                    };
+                }
+                state.active_events.push(vid);
+                state.push_version(recorded);
+            } else if entry.proposal.class == EntryClass::REVERSAL {
+                if entry.proposal.supersession.len() != 1
+                    || entry.proposal.supersession[0].kind != SupersessionKind::Reverses
+                {
+                    return Err(corrupt("disposal reversal has invalid lineage"));
+                }
+                let target = entry.proposal.supersession[0].target;
+                let (original, _) = result
+                    .entries
+                    .get(&target.vid)
+                    .ok_or_else(|| corrupt("disposal reversal target is absent"))?;
+                if original.entry_digest != target.entry_digest
+                    || !crate::post::exact_side_swap(&original.proposal, &entry.proposal)
+                {
+                    return Err(corrupt(
+                        "disposal reversal is not its target's exact negation",
+                    ));
+                }
+                let state = result
+                    .states
+                    .get_mut(&disp.schedule.vid)
+                    .ok_or_else(|| corrupt("missing disposal schedule state"))?;
+                if state.active_events.last() != Some(&target.vid) {
+                    return Err(corrupt(
+                        "disposal reversal requires reversing later asset lifecycle entries first",
+                    ));
+                }
+                let snap = state
+                    .snapshots
+                    .remove(&target.vid)
+                    .ok_or_else(|| corrupt("missing pre-disposal snapshot"))?;
+                state.active_events.pop();
+                state.restore(snap);
+                state.push_version(recorded);
+            } else {
+                return Err(corrupt("asset disposal on an unsupported entry class"));
+            }
+            result.heads.insert(
+                schedule.spec.acquisition.vid,
+                (schedule.spec.acquisition, reference),
+            );
+        }
+        if let Some(imp) = entry.proposal.asset_impairment().map_err(corrupt)? {
+            let schedule = result
+                .schedules
+                .get(&imp.schedule.vid)
+                .ok_or_else(|| corrupt("impairment has no earlier schedule"))?;
+            if schedule.entry != imp.schedule {
+                return Err(corrupt("impairment schedule digest differs"));
+            }
+            let source = source_leg(&result, schedule).map_err(|r| corrupt(r.message))?;
+            let cost = source.amount;
+            let dimensions = source.dimension_set.clone();
+            if entry.proposal.class == EntryClass::ADJUSTING {
+                if imp.known_at < schedule.recorded_at || imp.known_at >= recorded {
+                    return Err(corrupt(
+                        "impairment observation does not precede publication or its schedule",
+                    ));
+                }
+                if !live_source(&result, schedule.spec.acquisition.vid)
+                    .map_err(|r| corrupt(r.message))?
+                {
+                    return Err(corrupt("impairment used a reversed acquisition"));
+                }
+                if !entry
+                    .proposal
+                    .evidence
+                    .iter()
+                    .any(|ev| ev.document_oid == imp.memo_document)
+                {
+                    return Err(corrupt("impairment entry lacks its cited memo document"));
+                }
+                let first = period(db, book, &schedule.spec.first_period, imp.known_at)?
+                    .map_err(|r| corrupt(r.message))?;
+                let first_idx = period_index(book, &first)?;
+                let imp_period =
+                    normal_period_for_date(db, book, imp.impairment_date, imp.known_at)?
+                        .map_err(|r| corrupt(r.message))?;
+                let imp_period_idx = period_index(book, &imp_period)?;
+                let state = result
+                    .states
+                    .get_mut(&imp.schedule.vid)
+                    .ok_or_else(|| corrupt("missing impairment schedule state"))?;
+                let Some(observed) = state.version_at(imp.known_at).cloned() else {
+                    return Err(corrupt("impairment has no state at its reviewed prefix"));
+                };
+                if observed != state.version() {
+                    return Err(corrupt(
+                        "the reviewed asset state changed before its impairment was published",
+                    ));
+                }
+                let (_, amount, _, elapsed_so_far) = compute_impairment_math(
+                    state,
+                    &schedule.spec,
+                    &imp,
+                    cost.unit,
+                    first_idx,
+                    imp_period_idx,
+                )
+                .map_err(|r| corrupt(r.message))?;
+                let expected_legs = impairment_legs(&schedule.spec, &imp, amount, &dimensions);
+                if entry.proposal.legs != expected_legs
+                    || entry.proposal.effective_date != imp.impairment_date
+                    || entry.proposal.extensions.len() != 1
+                    || entry.proposal.base_totals.is_some()
+                    || entry.proposal.pending.is_some()
+                    || !entry.proposal.supersession.is_empty()
+                {
+                    return Err(corrupt(
+                        "recorded asset impairment differs from its exact law",
+                    ));
+                }
+                let snap = state.snapshot();
+                state.snapshots.insert(vid, snap);
+                if !imp.is_reversal {
+                    state.recognized = state
+                        .recognized
+                        .checked_add(amount.mantissa)
+                        .ok_or_else(|| corrupt("impairment recognized overflow"))?;
+                    state.net_impairment = state
+                        .net_impairment
+                        .checked_add(amount.mantissa)
+                        .ok_or_else(|| corrupt("net impairment overflow"))?;
+                    state.impairment_framework = Some(imp.framework);
+                    state.active_salvage =
+                        state.active_salvage.min(imp.recoverable_amount.mantissa);
+                } else {
+                    state.recognized = state
+                        .recognized
+                        .checked_sub(amount.mantissa)
+                        .ok_or_else(|| corrupt("impairment reversal recognized underflow"))?;
+                    state.net_impairment = state
+                        .net_impairment
+                        .checked_sub(amount.mantissa)
+                        .ok_or_else(|| corrupt("net impairment reversal underflow"))?;
+                    let new_carrying = state
+                        .active_cost
+                        .checked_sub(state.recognized)
+                        .ok_or_else(|| corrupt("carrying underflow after impairment reversal"))?;
+                    state.active_salvage = state.unimpaired.salvage.min(new_carrying);
+                }
+                state.segment = ScheduleSegment {
+                    cost: state.active_cost,
+                    salvage: state.active_salvage,
+                    base_accum: state.recognized,
+                    base_elapsed: elapsed_so_far,
+                };
+                state.active_events.push(vid);
+                state.push_version(recorded);
+            } else if entry.proposal.class == EntryClass::REVERSAL {
+                if entry.proposal.supersession.len() != 1
+                    || entry.proposal.supersession[0].kind != SupersessionKind::Reverses
+                {
+                    return Err(corrupt("impairment reversal has invalid lineage"));
+                }
+                let target = entry.proposal.supersession[0].target;
+                let (original, _) = result
+                    .entries
+                    .get(&target.vid)
+                    .ok_or_else(|| corrupt("impairment reversal target is absent"))?;
+                if original.entry_digest != target.entry_digest
+                    || !crate::post::exact_side_swap(&original.proposal, &entry.proposal)
+                {
+                    return Err(corrupt(
+                        "impairment reversal is not its target's exact negation",
+                    ));
+                }
+                let state = result
+                    .states
+                    .get_mut(&imp.schedule.vid)
+                    .ok_or_else(|| corrupt("missing impairment schedule state"))?;
+                if state.active_events.last() != Some(&target.vid) {
+                    return Err(corrupt(
+                        "impairment reversal requires reversing later asset lifecycle entries first",
+                    ));
+                }
+                let snap = state
+                    .snapshots
+                    .remove(&target.vid)
+                    .ok_or_else(|| corrupt("missing pre-impairment snapshot"))?;
+                state.active_events.pop();
+                state.restore(snap);
+                state.push_version(recorded);
+            } else {
+                return Err(corrupt("asset impairment on an unsupported entry class"));
+            }
             result.heads.insert(
                 schedule.spec.acquisition.vid,
                 (schedule.spec.acquisition, reference),
@@ -899,25 +1833,82 @@ fn accounts<V: Vfs + Clone>(
     }
     let source = &history.entries[&schedule.spec.acquisition.vid].0.proposal;
     let source_account = source.legs[usize::from(schedule.spec.acquisition_ordinal)].account_ref;
-    for (vid, kind, normal) in [
-        (source_account, AccountType::ASSET.0, 0),
-        (schedule.spec.expense_account, AccountType::EXPENSE.0, 0),
-        (schedule.spec.accumulated_account, AccountType::ASSET.0, 1),
+    let side_label = |s: u8| if s == 0 { "debit" } else { "credit" };
+    let type_label = |t: u8| AccountType(t).name().unwrap_or("unknown");
+    for (slot, vid, kind, normal, needed_desc) in [
+        (
+            "acquisition",
+            source_account,
+            AccountType::ASSET.0,
+            0u8,
+            "debit Asset posting leaf",
+        ),
+        (
+            "expense",
+            schedule.spec.expense_account,
+            AccountType::EXPENSE.0,
+            0u8,
+            "debit Expense posting leaf",
+        ),
+        (
+            "accumulated",
+            schedule.spec.accumulated_account,
+            AccountType::ASSET.0,
+            1u8,
+            "credit Asset contra posting leaf",
+        ),
     ] {
         let Some(row) = db.vertex_at(vid, at)? else {
-            return Ok(Err(invalid("a schedule account is absent")));
+            return Ok(Err(invalid(format!(
+                "the {slot} schedule account ({:032x}) is absent",
+                vid.0
+            ))));
         };
         let account = AccountRow::decode(&row)?;
-        if !row.labels.contains(&label::ACCOUNT)
-            || !account.is_leaf
-            || account.account_type != kind
-            || account.normal_balance != normal
-            || !matches!(account.unit_policy, UnitPolicy::AnyUnit)
-                && account.unit_policy != UnitPolicy::Single(cost.unit)
-        {
-            return Ok(Err(invalid(
-                "schedule accounts must be native-currency posting leaves: debit Asset, debit Expense and credit Asset contra",
+        if !row.labels.contains(&label::ACCOUNT) {
+            return Ok(Err(invalid(format!(
+                "the {slot} schedule account `{}` is not an Account vertex",
+                account.code
+            ))));
+        }
+        if !account.is_leaf {
+            return Ok(Err(invalid(format!(
+                "{slot} account `{}` ({}) is a summary account; schedule requires a native-currency {needed_desc}",
+                account.code, account.name
+            ))));
+        }
+        if account.account_type != kind || account.normal_balance != normal {
+            let declared_side = side_label(account.normal_balance);
+            let declared_type = type_label(account.account_type);
+            let needed_side = side_label(normal);
+            let fix = if slot == "accumulated"
+                && account.account_type == AccountType::ASSET.0
+                && account.normal_balance == 0
+            {
+                format!(
+                    "open a credit-normal contra-asset leaf with `fa chart open <account.json> --opened YYYY-MM-DD` setting \"type\": \"Asset\" and \"normal_balance\": \"credit\" (and reclassify any balance from `{}` into it), then pass that account code to --accumulated",
+                    account.code
+                )
+            } else {
+                format!(
+                    "pass a native-currency {needed_desc} to --{slot} (schedule accounts must be debit Asset, debit Expense and credit Asset contra)"
+                )
+            };
+            return Ok(Err(invalid_with_fix(
+                format!(
+                    "{slot} account `{}` ({}) has declared side {declared_side} ({declared_type}), but schedule requires side {needed_side} ({needed_desc})",
+                    account.code, account.name
+                ),
+                fix,
             )));
+        }
+        if !matches!(account.unit_policy, UnitPolicy::AnyUnit)
+            && account.unit_policy != UnitPolicy::Single(cost.unit)
+        {
+            return Ok(Err(invalid(format!(
+                "{slot} account `{}` ({}) does not accept the book's native base currency (required for {needed_desc})",
+                account.code, account.name
+            ))));
         }
         if crate::chart::lots::policy_at(db, book, vid, at)?.is_some() {
             return Ok(Err(invalid(
@@ -1287,19 +2278,9 @@ pub fn asset_register<V: Vfs + Clone>(
             .get(&schedule.entry.vid)
             .ok_or_else(|| corrupt("asset register schedule has no recognition state"))?;
         let recognized = Amount::new(original_cost.unit, state.recognized);
-        let (carrying_amount, remaining_depreciable) = if source_live {
-            let carrying = original_cost.checked_sub(recognized).map_err(corrupt)?;
-            let remaining = original_cost
-                .checked_sub(schedule.spec.salvage)
-                .and_then(|basis| basis.checked_sub(recognized))
-                .map_err(corrupt)?;
-            if carrying.mantissa < schedule.spec.salvage.mantissa || remaining.mantissa < 0 {
-                return Err(corrupt(
-                    "asset register recognition exceeds depreciable cost",
-                ));
-            }
-            (carrying, remaining)
-        } else {
+        let active_cost = Amount::new(original_cost.unit, state.active_cost);
+        let active_salvage = Amount::new(original_cost.unit, state.active_salvage);
+        let (carrying_amount, remaining_depreciable) = if !source_live {
             if recognized.mantissa != 0 {
                 return Err(corrupt(
                     "a reversed acquisition retains recognized asset cost",
@@ -1309,6 +2290,23 @@ pub fn asset_register<V: Vfs + Clone>(
                 Amount::new(original_cost.unit, 0),
                 Amount::new(original_cost.unit, 0),
             )
+        } else if state.retired_by.is_some() {
+            (
+                Amount::new(original_cost.unit, 0),
+                Amount::new(original_cost.unit, 0),
+            )
+        } else {
+            let carrying = active_cost.checked_sub(recognized).map_err(corrupt)?;
+            let remaining = active_cost
+                .checked_sub(active_salvage)
+                .and_then(|basis| basis.checked_sub(recognized))
+                .map_err(corrupt)?;
+            if carrying.mantissa < active_salvage.mantissa || remaining.mantissa < 0 {
+                return Err(corrupt(
+                    "asset register recognition exceeds depreciable cost",
+                ));
+            }
+            (carrying, remaining)
         };
         rows.push(AssetRegisterRow {
             schedule: schedule.clone(),
@@ -1380,21 +2378,31 @@ fn derive_in_period<V: Vfs + Clone>(
         )));
     }
     let state = &history.states[&schedule.entry.vid];
+    if let Some(retired) = state.retired_by {
+        return Ok(Err(asset_lifecycle(
+            format!(
+                "asset schedule `{}` was retired by disposal {:032x}; later depreciation is refused (reverse the disposal to reopen)",
+                schedule.spec.name, retired.vid.0
+            ),
+            format!(
+                "reverse disposal {:032x} with `fa reverse {:032x} --reason DataEntryError` to reopen `{}` for depreciation",
+                retired.vid.0, retired.vid.0, schedule.spec.name
+            ),
+        )));
+    }
     if state.high_water.is_some_and(|high| selected_index < high) {
         return Ok(Err(invalid(
             "the through-period precedes previously recognized coverage, including reversed charges",
         )));
     }
-    let target = match fa_money::straight_line::cumulative(
-        cost,
-        schedule.spec.salvage,
-        elapsed.min(schedule.spec.useful_life_periods),
+    let target_mantissa = segment_target(
+        &state.segment,
+        cost.unit,
+        elapsed,
         schedule.spec.useful_life_periods,
         schedule.spec.rounding_law,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Ok(Err(invalid(e))),
-    };
+    )?;
+    let target = Amount::new(cost.unit, target_mantissa);
     let recognized = Amount::new(cost.unit, state.recognized);
     let delta = target
         .checked_sub(recognized)
@@ -1412,7 +2420,7 @@ fn derive_in_period<V: Vfs + Clone>(
     Ok(Ok(PreparedAssetCharge {
         basis,
         schedule,
-        cost,
+        cost: Amount::new(cost.unit, state.active_cost),
         target,
         recognized,
         delta,
@@ -1450,6 +2458,9 @@ pub fn period_asset_charges<V: Vfs + Clone>(
             .states
             .get(&schedule.entry.vid)
             .ok_or_else(|| corrupt("asset schedule has no recognition state"))?;
+        if state.retired_by.is_some() {
+            continue;
+        }
         let first = match period(db, book, &schedule.spec.first_period, at)? {
             Ok(period) => period,
             Err(refusal) => return Ok(Err(refusal)),
@@ -1556,6 +2567,813 @@ pub fn prepare_asset_charge<V: Vfs + Clone>(
     Ok(Ok(prepared))
 }
 
+/// Request to prepare a fixed-asset disposal (full, partial, scrap, or trade-in; `fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetDisposalRequest {
+    pub schedule: EntryRef,
+    pub kind: AssetDisposalKind,
+    pub disposal_date: DateDay,
+    pub final_period: FinalPeriodConvention,
+    pub fraction: AssetFraction,
+    pub proceeds: Amount,
+    pub proceeds_account: Option<VId>,
+    pub gain_loss_account: VId,
+    pub rounding_law: RoundingLaw,
+    pub replacement_asset_account: Option<VId>,
+}
+
+/// Verified, source-bound fixed-asset disposal ready to fill an Adjusting proposal (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedAssetDisposal {
+    spec: AssetDisposalSpec,
+    schedule: StoredAssetSchedule,
+    final_depreciation: Amount,
+    split: AssetBalanceSplit,
+    amounts: AssetDisposalAmounts,
+    legs: Vec<LegPayload>,
+}
+
+impl PreparedAssetDisposal {
+    pub fn spec(&self) -> &AssetDisposalSpec {
+        &self.spec
+    }
+    pub fn schedule(&self) -> &StoredAssetSchedule {
+        &self.schedule
+    }
+    pub fn final_depreciation(&self) -> Amount {
+        self.final_depreciation
+    }
+    pub fn split(&self) -> AssetBalanceSplit {
+        self.split
+    }
+    pub fn amounts(&self) -> AssetDisposalAmounts {
+        self.amounts
+    }
+    pub fn legs(&self) -> &[LegPayload] {
+        &self.legs
+    }
+
+    pub fn proposal(&self, mut template: EntryPayload) -> Result<EntryPayload, Refusal> {
+        empty_template(&template)?;
+        if template.effective_date != self.spec.disposal_date {
+            return Err(invalid(
+                "the disposal entry effective_date must equal the declared disposal_date",
+            ));
+        }
+        template.legs = self.legs.clone();
+        template.unit_totals = EntryPayload::fold_unit_totals(&template.legs).map_err(invalid)?;
+        template.set_asset_disposal(&self.spec).map_err(invalid)?;
+        template.validate().map_err(invalid)?;
+        Ok(template)
+    }
+}
+
+/// Request to prepare a fixed-asset impairment or IFRS impairment reversal (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetImpairmentRequest {
+    pub schedule: EntryRef,
+    pub impairment_date: DateDay,
+    pub framework: ReportingFramework,
+    pub recoverable_amount: Amount,
+    pub impairment_loss_account: VId,
+    pub is_reversal: bool,
+    pub memo_document: Oid,
+}
+
+/// Verified, source-bound fixed-asset impairment or IFRS reversal (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedAssetImpairment {
+    spec: AssetImpairmentSpec,
+    schedule: StoredAssetSchedule,
+    carrying_before: Amount,
+    carrying_after: Amount,
+    unimpaired_carrying_cap: Option<Amount>,
+    amount: Amount,
+    legs: Vec<LegPayload>,
+}
+
+impl PreparedAssetImpairment {
+    pub fn spec(&self) -> &AssetImpairmentSpec {
+        &self.spec
+    }
+    pub fn schedule(&self) -> &StoredAssetSchedule {
+        &self.schedule
+    }
+    pub fn carrying_before(&self) -> Amount {
+        self.carrying_before
+    }
+    pub fn carrying_after(&self) -> Amount {
+        self.carrying_after
+    }
+    pub fn unimpaired_carrying_cap(&self) -> Option<Amount> {
+        self.unimpaired_carrying_cap
+    }
+    pub fn amount(&self) -> Amount {
+        self.amount
+    }
+    pub fn legs(&self) -> &[LegPayload] {
+        &self.legs
+    }
+
+    pub fn proposal(&self, mut template: EntryPayload) -> Result<EntryPayload, Refusal> {
+        empty_template(&template)?;
+        if template.effective_date != self.spec.impairment_date {
+            return Err(invalid(
+                "the impairment entry effective_date must equal the declared impairment_date",
+            ));
+        }
+        if !template
+            .evidence
+            .iter()
+            .any(|ev| ev.document_oid == self.spec.memo_document)
+        {
+            return Err(invalid(
+                "impairment entries must cite their memo_document in proposal.evidence",
+            ));
+        }
+        template.legs = self.legs.clone();
+        template.unit_totals = EntryPayload::fold_unit_totals(&template.legs).map_err(invalid)?;
+        template.set_asset_impairment(&self.spec).map_err(invalid)?;
+        template.validate().map_err(invalid)?;
+        Ok(template)
+    }
+}
+
+fn check_leaf_account<V: Vfs + Clone>(
+    db: &Database<V>,
+    vid: VId,
+    unit: UnitId,
+    slot: &str,
+    at: CommitSeq,
+) -> Outcome<AccountRow> {
+    let Some(row) = db.vertex_at(vid, at)? else {
+        return Ok(Err(invalid_with_fix(
+            format!("the {slot} account ({:032x}) is absent", vid.0),
+            "run `fa chart list --json` to select an active native-currency leaf account",
+        )));
+    };
+    let acc = AccountRow::decode(&row)?;
+    if !row.labels.contains(&label::ACCOUNT) || !acc.is_leaf {
+        return Ok(Err(invalid_with_fix(
+            format!(
+                "{slot} account `{}` ({}) must be a posting leaf account",
+                acc.code, acc.name
+            ),
+            "run `fa chart list --json` and pass a leaf posting account, or open one with `fa chart open <account.json> --opened YYYY-MM-DD`",
+        )));
+    }
+    if !matches!(acc.unit_policy, UnitPolicy::AnyUnit)
+        && acc.unit_policy != UnitPolicy::Single(unit)
+    {
+        return Ok(Err(invalid_with_fix(
+            format!(
+                "{slot} account `{}` ({}) does not accept the schedule's native currency",
+                acc.code, acc.name
+            ),
+            "run `fa chart list --json` and pass a leaf account whose unit policy admits the book's native currency",
+        )));
+    }
+    Ok(Ok(acc))
+}
+
+fn derive_disposal<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    spec: AssetDisposalSpec,
+) -> Outcome<PreparedAssetDisposal> {
+    match spec.encode() {
+        Err(e) => return Ok(Err(invalid(format!("invalid disposal spec: {e}")))),
+        Ok(b) => {
+            if let Err(e) = AssetDisposalSpec::decode(&b) {
+                return Ok(Err(invalid(format!("invalid disposal spec: {e}"))));
+            }
+        }
+    }
+    let history = history(db, cx, book, spec.known_at)?;
+    let Some(schedule) = history.schedules.get(&spec.schedule.vid).cloned() else {
+        return Ok(Err(invalid(
+            "the schedule was absent at the selected prefix",
+        )));
+    };
+    if schedule.entry != spec.schedule {
+        return Ok(Err(invalid("schedule digest differs")));
+    }
+    let cost = match accounts(db, book, &schedule, &history, spec.known_at)? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
+    };
+    if !match live_source(&history, schedule.spec.acquisition.vid) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    } {
+        return Ok(Err(invalid(
+            "the acquisition is reversed; its schedule cannot be disposed",
+        )));
+    }
+    let source = match source_leg(&history, &schedule) {
+        Ok(l) => l,
+        Err(r) => return Ok(Err(r)),
+    };
+    let source_entry = &history.entries[&schedule.spec.acquisition.vid].0.proposal;
+    if spec.disposal_date < source_entry.effective_date {
+        return Ok(Err(invalid(
+            "disposal date cannot precede the acquisition effective date",
+        )));
+    }
+    let first = match period(db, book, &schedule.spec.first_period, spec.known_at)? {
+        Ok(p) => p,
+        Err(r) => return Ok(Err(r)),
+    };
+    let first_idx = period_index(book, &first)?;
+    let disp_period = match normal_period_for_date(db, book, spec.disposal_date, spec.known_at)? {
+        Ok(p) => p,
+        Err(r) => return Ok(Err(r)),
+    };
+    let disp_period_idx = period_index(book, &disp_period)?;
+    if disp_period_idx < first_idx {
+        return Ok(Err(invalid(
+            "disposal period cannot precede the schedule's first period",
+        )));
+    }
+    if let Err(r) = check_leaf_account(
+        db,
+        spec.gain_loss_account,
+        cost.unit,
+        "gain/loss",
+        spec.known_at,
+    )? {
+        return Ok(Err(r));
+    }
+    if let Some(p_acc) = spec.proceeds_account
+        && let Err(r) = check_leaf_account(db, p_acc, cost.unit, "proceeds", spec.known_at)?
+    {
+        return Ok(Err(r));
+    }
+    if let Some(r_acc) = spec.replacement_asset_account
+        && let Err(r) =
+            check_leaf_account(db, r_acc, cost.unit, "replacement asset", spec.known_at)?
+    {
+        return Ok(Err(r));
+    }
+    let state = &history.states[&schedule.entry.vid];
+    let (final_dep, split, amounts, _) = match compute_disposal_math(
+        state,
+        &schedule.spec,
+        &spec,
+        cost.unit,
+        first_idx,
+        disp_period_idx,
+    ) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    };
+    let legs = disposal_legs(
+        &schedule.spec,
+        source.account_ref,
+        &spec,
+        final_dep,
+        amounts.disposed_accumulated,
+        &amounts,
+        &source.dimension_set,
+    );
+    Ok(Ok(PreparedAssetDisposal {
+        spec,
+        schedule,
+        final_depreciation: final_dep,
+        split,
+        amounts,
+        legs,
+    }))
+}
+
+pub fn prepare_asset_disposal<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    cap: &Capability,
+    request: &AssetDisposalRequest,
+    template: &EntryPayload,
+) -> Outcome<PreparedAssetDisposal> {
+    if let Err(r) = authorize(db, book, cap)? {
+        return Ok(Err(r));
+    }
+    if let Err(r) = empty_template(template) {
+        return Ok(Err(r));
+    }
+    if template.book_id != book.book_id || template.principal_ref != cap.holder() {
+        return Ok(Err(invalid(
+            "the template must belong to the acting principal and this book",
+        )));
+    }
+    if template.effective_date != request.disposal_date {
+        return Ok(Err(invalid(
+            "the template effective_date must equal the declared disposal_date",
+        )));
+    }
+    let head = db.frontier()?;
+    let spec = AssetDisposalSpec {
+        schedule: request.schedule,
+        kind: request.kind,
+        disposal_date: request.disposal_date,
+        final_period: request.final_period,
+        fraction: request.fraction,
+        proceeds: request.proceeds,
+        proceeds_account: request.proceeds_account,
+        gain_loss_account: request.gain_loss_account,
+        rounding_law: request.rounding_law,
+        replacement_asset_account: request.replacement_asset_account,
+        known_at: head,
+    };
+    derive_disposal(db, cx, book, spec)
+}
+
+fn derive_impairment<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    spec: AssetImpairmentSpec,
+) -> Outcome<PreparedAssetImpairment> {
+    if spec.is_reversal && !spec.framework.allows_impairment_reversal() {
+        return Ok(Err(asset_lifecycle(
+            "impairment reversals are prohibited under US GAAP; only IFRS permits reversal up to unimpaired carrying amount",
+            "under US GAAP an impairment loss is permanent; to correct an erroneous impairment entry use `fa reverse <vid> --reason DataEntryError`, or under IFRS record with `--framework ifrs --reversal`",
+        )));
+    }
+    match spec.encode() {
+        Err(e) => return Ok(Err(invalid(format!("invalid impairment spec: {e}")))),
+        Ok(b) => {
+            if let Err(e) = AssetImpairmentSpec::decode(&b) {
+                return Ok(Err(invalid(format!("invalid impairment spec: {e}"))));
+            }
+        }
+    }
+    let history = history(db, cx, book, spec.known_at)?;
+    let Some(schedule) = history.schedules.get(&spec.schedule.vid).cloned() else {
+        return Ok(Err(invalid(
+            "the schedule was absent at the selected prefix",
+        )));
+    };
+    if schedule.entry != spec.schedule {
+        return Ok(Err(invalid("schedule digest differs")));
+    }
+    let cost = match accounts(db, book, &schedule, &history, spec.known_at)? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
+    };
+    if !match live_source(&history, schedule.spec.acquisition.vid) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    } {
+        return Ok(Err(invalid(
+            "the acquisition is reversed; its schedule cannot be impaired",
+        )));
+    }
+    let source = match source_leg(&history, &schedule) {
+        Ok(l) => l,
+        Err(r) => return Ok(Err(r)),
+    };
+    let source_entry = &history.entries[&schedule.spec.acquisition.vid].0.proposal;
+    if spec.impairment_date < source_entry.effective_date {
+        return Ok(Err(invalid(
+            "impairment date cannot precede the acquisition effective date",
+        )));
+    }
+    let first = match period(db, book, &schedule.spec.first_period, spec.known_at)? {
+        Ok(p) => p,
+        Err(r) => return Ok(Err(r)),
+    };
+    let first_idx = period_index(book, &first)?;
+    let imp_period = match normal_period_for_date(db, book, spec.impairment_date, spec.known_at)? {
+        Ok(p) => p,
+        Err(r) => return Ok(Err(r)),
+    };
+    let imp_period_idx = period_index(book, &imp_period)?;
+    if imp_period_idx < first_idx {
+        return Ok(Err(invalid(
+            "impairment period cannot precede the schedule's first period",
+        )));
+    }
+    if let Err(r) = check_leaf_account(
+        db,
+        spec.impairment_loss_account,
+        cost.unit,
+        "impairment loss/recovery",
+        spec.known_at,
+    )? {
+        return Ok(Err(r));
+    }
+    let state = &history.states[&schedule.entry.vid];
+    let (carrying_before, amount, unimpaired_cap, _) = match compute_impairment_math(
+        state,
+        &schedule.spec,
+        &spec,
+        cost.unit,
+        first_idx,
+        imp_period_idx,
+    ) {
+        Ok(v) => v,
+        Err(r) => return Ok(Err(r)),
+    };
+    let carrying_after = if spec.is_reversal {
+        Amount::new(
+            cost.unit,
+            carrying_before
+                .mantissa
+                .checked_add(amount.mantissa)
+                .ok_or_else(|| corrupt("carrying after reversal overflow"))?,
+        )
+    } else {
+        Amount::new(
+            cost.unit,
+            carrying_before
+                .mantissa
+                .checked_sub(amount.mantissa)
+                .ok_or_else(|| corrupt("carrying after impairment underflow"))?,
+        )
+    };
+    let legs = impairment_legs(&schedule.spec, &spec, amount, &source.dimension_set);
+    Ok(Ok(PreparedAssetImpairment {
+        spec,
+        schedule,
+        carrying_before,
+        carrying_after,
+        unimpaired_carrying_cap: unimpaired_cap,
+        amount,
+        legs,
+    }))
+}
+
+pub fn prepare_asset_impairment<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    cap: &Capability,
+    request: &AssetImpairmentRequest,
+    template: &EntryPayload,
+) -> Outcome<PreparedAssetImpairment> {
+    if let Err(r) = authorize(db, book, cap)? {
+        return Ok(Err(r));
+    }
+    if let Err(r) = empty_template(template) {
+        return Ok(Err(r));
+    }
+    if template.book_id != book.book_id || template.principal_ref != cap.holder() {
+        return Ok(Err(invalid(
+            "the template must belong to the acting principal and this book",
+        )));
+    }
+    if template.effective_date != request.impairment_date {
+        return Ok(Err(invalid(
+            "the template effective_date must equal the declared impairment_date",
+        )));
+    }
+    if !template
+        .evidence
+        .iter()
+        .any(|ev| ev.document_oid == request.memo_document)
+    {
+        return Ok(Err(invalid(
+            "impairment entries must cite their memo_document in template.evidence",
+        )));
+    }
+    let head = db.frontier()?;
+    let spec = AssetImpairmentSpec {
+        schedule: request.schedule,
+        impairment_date: request.impairment_date,
+        framework: request.framework,
+        recoverable_amount: request.recoverable_amount,
+        impairment_loss_account: request.impairment_loss_account,
+        is_reversal: request.is_reversal,
+        memo_document: request.memo_document,
+        known_at: head,
+    };
+    derive_impairment(db, cx, book, spec)
+}
+
+/// Detailed lifecycle state of one scheduled asset for register-to-ledger tie-out (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetScheduleReconciliationRow {
+    pub schedule: StoredAssetSchedule,
+    pub cost_account: VId,
+    pub accumulated_account: VId,
+    pub original_cost: Amount,
+    pub active_cost: Amount,
+    pub active_salvage: Amount,
+    pub accumulated: Amount,
+    pub carrying_amount: Amount,
+    pub net_impairment: Amount,
+    pub impairment_framework: Option<ReportingFramework>,
+    pub retired_by: Option<EntryRef>,
+}
+
+/// Account-level tie-out between the asset register and the general ledger (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetAccountTieRow {
+    pub account_vid: VId,
+    pub account_code: String,
+    pub account_name: String,
+    pub is_accumulated_contra: bool,
+    pub register_balance: Amount,
+    pub ledger_balance: Amount,
+    pub difference: Amount,
+}
+
+/// Non-scheduled fixed asset account (e.g. Land) carried on the ledger with no schedule (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnscheduledAssetAccount {
+    pub account_vid: VId,
+    pub account_code: String,
+    pub account_name: String,
+    pub status: &'static str,
+    pub ledger_balance: Amount,
+}
+
+/// Difference between the asset register and a governed ledger account (`fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetRegisterDifference {
+    pub account_vid: VId,
+    pub account_code: String,
+    pub is_accumulated_contra: bool,
+    pub register_balance: Amount,
+    pub ledger_balance: Amount,
+    pub difference: Amount,
+    pub detail: String,
+}
+
+/// Complete register-to-ledger asset reconciliation (`fa verify assets`, `fa-r8zg.40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetRegisterReconciliation {
+    pub known_at: CommitSeq,
+    pub unit: UnitId,
+    pub schedules: Vec<AssetScheduleReconciliationRow>,
+    pub account_ties: Vec<AssetAccountTieRow>,
+    pub unscheduled_assets: Vec<UnscheduledAssetAccount>,
+    pub differences: Vec<AssetRegisterDifference>,
+    pub total_scheduled_cost: Amount,
+    pub total_scheduled_accumulated: Amount,
+    pub total_unscheduled_cost: Amount,
+    pub total_ledger_scheduled_cost: Amount,
+    pub total_ledger_scheduled_accumulated: Amount,
+}
+
+impl AssetRegisterReconciliation {
+    #[must_use]
+    pub fn tied(&self) -> bool {
+        self.differences.is_empty()
+    }
+}
+
+/// Reconcile the fixed-asset register against actual general-ledger balances on
+/// every scheduled cost and accumulated-depreciation account, listing
+/// non-scheduled asset accounts (such as Land) explicitly as `"not scheduled"`
+/// without causing a false difference (`fa-r8zg.40`).
+pub fn reconcile_asset_register<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    cap: &Capability,
+    at: CommitSeq,
+) -> Outcome<AssetRegisterReconciliation> {
+    let history = match authorized_history(db, cx, book, cap, at)? {
+        Ok(h) => h,
+        Err(r) => return Ok(Err(r)),
+    };
+    let spec =
+        crate::genesis::read_book_spec_at(db, at)?.ok_or_else(|| corrupt("book is absent"))?;
+    let unit = spec.base_unit;
+
+    // Collect every Asset leaf account from the chart at `at`.
+    let mut accounts_by_vid: BTreeMap<VId, AccountRow> = BTreeMap::new();
+    for row in crate::op_witness::vertices_at(db, at)? {
+        if row.labels.contains(&label::ACCOUNT) {
+            let acc = AccountRow::decode(&row)?;
+            if acc.is_leaf {
+                accounts_by_vid.insert(row.vid, acc);
+            }
+        }
+    }
+
+    // Fold exact native-unit ledger balances across all committed monetary entries <= at.
+    // Pending holds do not post; Resolution entries DO post their legs (even though they
+    // carry `pending: Some(resolution_of)`). Migration chunks count only when visible_at.
+    // Debit-normal accounts store (debits - credits); credit-normal contra accounts store (credits - debits).
+    let mut migration_cache = BTreeMap::new();
+    let mut ledger_net_debit: BTreeMap<VId, i128> = BTreeMap::new();
+    for (entry, _) in history.entries.values() {
+        if entry.proposal.class == EntryClass::PENDING
+            || entry.proposal.class.is_control()
+            || entry.proposal.control.is_some()
+        {
+            continue;
+        }
+        if entry.proposal.class == EntryClass::MIGRATION
+            && !crate::migration::visible_at(db, entry, at, &mut migration_cache)?
+        {
+            continue;
+        }
+        for leg in &entry.proposal.legs {
+            if leg.amount.unit != unit {
+                continue;
+            }
+            let signed = match leg.side {
+                Side::Debit => leg.amount.mantissa,
+                Side::Credit => leg
+                    .amount
+                    .mantissa
+                    .checked_neg()
+                    .ok_or_else(|| corrupt("ledger balance fold overflow"))?,
+            };
+            let cell = ledger_net_debit.entry(leg.account_ref).or_insert(0);
+            *cell = cell
+                .checked_add(signed)
+                .ok_or_else(|| corrupt("ledger balance sum overflow"))?;
+        }
+    }
+
+    let mut schedules = Vec::with_capacity(history.schedules.len());
+    let mut reg_cost_by_acc: BTreeMap<VId, i128> = BTreeMap::new();
+    let mut reg_accum_by_acc: BTreeMap<VId, i128> = BTreeMap::new();
+    let mut governed_cost_accounts: BTreeSet<VId> = BTreeSet::new();
+    let mut governed_accum_accounts: BTreeSet<VId> = BTreeSet::new();
+    let mut total_scheduled_cost = 0i128;
+    let mut total_scheduled_accumulated = 0i128;
+
+    for schedule in history.schedules.values() {
+        let source = source_leg(&history, schedule).map_err(|r| corrupt(r.message))?;
+        let state = &history.states[&schedule.entry.vid];
+        let live =
+            live_source(&history, schedule.spec.acquisition.vid).map_err(|r| corrupt(r.message))?;
+        let active_cost = if live { state.active_cost } else { 0 };
+        let accumulated = if live { state.recognized } else { 0 };
+        let carrying = active_cost
+            .checked_sub(accumulated)
+            .ok_or_else(|| corrupt("reconcile carrying underflow"))?;
+
+        governed_cost_accounts.insert(source.account_ref);
+        governed_accum_accounts.insert(schedule.spec.accumulated_account);
+        let c_entry = reg_cost_by_acc.entry(source.account_ref).or_insert(0);
+        *c_entry = c_entry
+            .checked_add(active_cost)
+            .ok_or_else(|| corrupt("register cost total overflow"))?;
+        let a_entry = reg_accum_by_acc
+            .entry(schedule.spec.accumulated_account)
+            .or_insert(0);
+        *a_entry = a_entry
+            .checked_add(accumulated)
+            .ok_or_else(|| corrupt("register accum total overflow"))?;
+        total_scheduled_cost = total_scheduled_cost
+            .checked_add(active_cost)
+            .ok_or_else(|| corrupt("total scheduled cost overflow"))?;
+        total_scheduled_accumulated = total_scheduled_accumulated
+            .checked_add(accumulated)
+            .ok_or_else(|| corrupt("total scheduled accumulated overflow"))?;
+
+        schedules.push(AssetScheduleReconciliationRow {
+            schedule: schedule.clone(),
+            cost_account: source.account_ref,
+            accumulated_account: schedule.spec.accumulated_account,
+            original_cost: source.amount,
+            active_cost: Amount::new(unit, active_cost),
+            active_salvage: Amount::new(unit, if live { state.active_salvage } else { 0 }),
+            accumulated: Amount::new(unit, accumulated),
+            carrying_amount: Amount::new(unit, carrying),
+            net_impairment: Amount::new(unit, if live { state.net_impairment } else { 0 }),
+            impairment_framework: state.impairment_framework,
+            retired_by: state.retired_by,
+        });
+    }
+    schedules.sort_by(|a, b| a.schedule.spec.name.cmp(&b.schedule.spec.name));
+
+    let mut account_ties = Vec::new();
+    let mut differences = Vec::new();
+    let mut total_ledger_scheduled_cost = 0i128;
+    let mut total_ledger_scheduled_accumulated = 0i128;
+
+    for &acc_vid in &governed_cost_accounts {
+        let acc = accounts_by_vid
+            .get(&acc_vid)
+            .ok_or_else(|| corrupt("governed cost account missing from chart"))?;
+        let reg_val = *reg_cost_by_acc.get(&acc_vid).unwrap_or(&0);
+        let led_val = *ledger_net_debit.get(&acc_vid).unwrap_or(&0);
+        let diff = led_val
+            .checked_sub(reg_val)
+            .ok_or_else(|| corrupt("cost difference overflow"))?;
+        total_ledger_scheduled_cost = total_ledger_scheduled_cost
+            .checked_add(led_val)
+            .ok_or_else(|| corrupt("ledger cost total overflow"))?;
+        account_ties.push(AssetAccountTieRow {
+            account_vid: acc_vid,
+            account_code: acc.code.clone(),
+            account_name: acc.name.clone(),
+            is_accumulated_contra: false,
+            register_balance: Amount::new(unit, reg_val),
+            ledger_balance: Amount::new(unit, led_val),
+            difference: Amount::new(unit, diff),
+        });
+        if diff != 0 {
+            differences.push(AssetRegisterDifference {
+                account_vid: acc_vid,
+                account_code: acc.code.clone(),
+                is_accumulated_contra: false,
+                register_balance: Amount::new(unit, reg_val),
+                ledger_balance: Amount::new(unit, led_val),
+                difference: Amount::new(unit, diff),
+                detail: format!(
+                    "asset cost account `{}` ledger balance ({led_val}) differs from asset register ({reg_val}) by {diff}",
+                    acc.code
+                ),
+            });
+        }
+    }
+
+    for &acc_vid in &governed_accum_accounts {
+        let acc = accounts_by_vid
+            .get(&acc_vid)
+            .ok_or_else(|| corrupt("governed accumulated account missing from chart"))?;
+        let reg_val = *reg_accum_by_acc.get(&acc_vid).unwrap_or(&0);
+        // Contra-asset accumulated depreciation is credit-normal, so ledger credit-net = -net_debit.
+        let led_val = ledger_net_debit
+            .get(&acc_vid)
+            .copied()
+            .unwrap_or(0)
+            .checked_neg()
+            .ok_or_else(|| corrupt("accumulated ledger negation overflow"))?;
+        let diff = led_val
+            .checked_sub(reg_val)
+            .ok_or_else(|| corrupt("accumulated difference overflow"))?;
+        total_ledger_scheduled_accumulated = total_ledger_scheduled_accumulated
+            .checked_add(led_val)
+            .ok_or_else(|| corrupt("ledger accumulated total overflow"))?;
+        account_ties.push(AssetAccountTieRow {
+            account_vid: acc_vid,
+            account_code: acc.code.clone(),
+            account_name: acc.name.clone(),
+            is_accumulated_contra: true,
+            register_balance: Amount::new(unit, reg_val),
+            ledger_balance: Amount::new(unit, led_val),
+            difference: Amount::new(unit, diff),
+        });
+        if diff != 0 {
+            differences.push(AssetRegisterDifference {
+                account_vid: acc_vid,
+                account_code: acc.code.clone(),
+                is_accumulated_contra: true,
+                register_balance: Amount::new(unit, reg_val),
+                ledger_balance: Amount::new(unit, led_val),
+                difference: Amount::new(unit, diff),
+                detail: format!(
+                    "accumulated depreciation account `{}` ledger balance ({led_val}) differs from asset register ({reg_val}) by {diff}",
+                    acc.code
+                ),
+            });
+        }
+    }
+    account_ties.sort_by(|a, b| a.account_code.cmp(&b.account_code));
+    differences.sort_by(|a, b| a.account_code.cmp(&b.account_code));
+
+    // List non-scheduled debit-normal Asset accounts (e.g. Land) with nonzero balance as "not scheduled".
+    let mut unscheduled_assets = Vec::new();
+    let mut total_unscheduled_cost = 0i128;
+    for (&acc_vid, acc) in &accounts_by_vid {
+        if acc.account_type != AccountType::ASSET.0 || acc.normal_balance != 0 {
+            continue;
+        }
+        if governed_cost_accounts.contains(&acc_vid) || governed_accum_accounts.contains(&acc_vid) {
+            continue;
+        }
+        let led_val = *ledger_net_debit.get(&acc_vid).unwrap_or(&0);
+        if led_val == 0 {
+            continue;
+        }
+        total_unscheduled_cost = total_unscheduled_cost
+            .checked_add(led_val)
+            .ok_or_else(|| corrupt("unscheduled asset total overflow"))?;
+        unscheduled_assets.push(UnscheduledAssetAccount {
+            account_vid: acc_vid,
+            account_code: acc.code.clone(),
+            account_name: acc.name.clone(),
+            status: "not scheduled",
+            ledger_balance: Amount::new(unit, led_val),
+        });
+    }
+    unscheduled_assets.sort_by(|a, b| a.account_code.cmp(&b.account_code));
+
+    Ok(Ok(AssetRegisterReconciliation {
+        known_at: at,
+        unit,
+        schedules,
+        account_ties,
+        unscheduled_assets,
+        differences,
+        total_scheduled_cost: Amount::new(unit, total_scheduled_cost),
+        total_scheduled_accumulated: Amount::new(unit, total_scheduled_accumulated),
+        total_unscheduled_cost: Amount::new(unit, total_unscheduled_cost),
+        total_ledger_scheduled_cost: Amount::new(unit, total_ledger_scheduled_cost),
+        total_ledger_scheduled_accumulated: Amount::new(unit, total_ledger_scheduled_accumulated),
+    }))
+}
+
 /// Fresh native admission, after ordinary exact outcome recognition. Source
 /// corrections point-witness even an absent schedule projection, closing the
 /// race in which a schedule is registered after a reversal was prepared.
@@ -1615,9 +3433,10 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
                 )));
             }
             let target = proposal.supersession[0].target;
-            let Some((original, _)) = history.entries.get(&target.vid) else {
+            let Some((original, original_recorded)) = history.entries.get(&target.vid) else {
                 return Ok(Err(invalid("charge reversal target is absent")));
             };
+            let original_recorded = *original_recorded;
             if original.entry_digest != target.entry_digest
                 || !crate::post::exact_side_swap(&original.proposal, proposal)
             {
@@ -1641,29 +3460,47 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
                     .checked_neg()
                     .ok_or_else(|| corrupt("charge reversal negation overflow"))?
             };
-            let recognized = history.states[&schedule.entry.vid]
+            let state = &history.states[&schedule.entry.vid];
+            if let Some(retired) = state.retired_by {
+                return Ok(Err(asset_lifecycle(
+                    format!(
+                        "charge reversal refused: schedule `{}` was retired by disposal {:032x}; reverse the disposal first",
+                        schedule.spec.name, retired.vid.0
+                    ),
+                    format!(
+                        "reverse disposal {:032x} with `fa reverse {:032x} --reason DataEntryError` before reversing earlier depreciation",
+                        retired.vid.0, retired.vid.0
+                    ),
+                )));
+            }
+            if let Some(later_event) =
+                state.standing_lifecycle_after(&history.entries, original_recorded)
+            {
+                return Ok(Err(asset_lifecycle(
+                    format!(
+                        "charge reversal refused: schedule `{}` has a later standing disposal or impairment ({:032x}); reverse later asset lifecycle events first",
+                        schedule.spec.name, later_event.0
+                    ),
+                    format!(
+                        "reverse later lifecycle entry {:032x} with `fa reverse {:032x} --reason DataEntryError` before reversing this charge",
+                        later_event.0, later_event.0
+                    ),
+                )));
+            }
+            let recognized = state
                 .recognized
                 .checked_add(delta)
                 .ok_or_else(|| corrupt("charge reversal amount overflow"))?;
-            if recognized < 0
-                || recognized
-                    > cost
-                        .checked_sub(schedule.spec.salvage)
-                        .map_err(corrupt)?
-                        .mantissa
-            {
+            let max_dep = state
+                .active_cost
+                .checked_sub(state.active_salvage)
+                .ok_or_else(|| corrupt("active cost less salvage underflow"))?;
+            if recognized < 0 || recognized > max_dep {
                 return Ok(Err(invalid(
                     "reinstating a reversed charge would escape cost less salvage; reverse subsequent recognition first",
                 )));
             }
-            let ceiling = recognized_ceiling(
-                db,
-                book,
-                schedule,
-                cost,
-                history.states[&schedule.entry.vid].high_water,
-                txn.basis(),
-            )?;
+            let ceiling = recognized_ceiling(db, book, schedule, state, cost.unit, txn.basis())?;
             if recognized > ceiling {
                 return Ok(Err(invalid(
                     "reinstating this charge would duplicate cost already caught up through the covered period; reverse the later recognition first",
@@ -1732,6 +3569,174 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
             }
         }
     }
+    if let Some(disp) = proposal.asset_disposal().map_err(corrupt)? {
+        if proposal.class == EntryClass::REVERSAL {
+            let history = history(db, cx, book, txn.basis())?;
+            let Some(schedule) = history.schedules.get(&disp.schedule.vid) else {
+                return Ok(Err(invalid("disposal reversal has no schedule")));
+            };
+            if schedule.entry != disp.schedule
+                || proposal.supersession.len() != 1
+                || proposal.supersession[0].kind != SupersessionKind::Reverses
+            {
+                return Ok(Err(invalid(
+                    "disposal reversal must retain its schedule and exact target",
+                )));
+            }
+            let target = proposal.supersession[0].target;
+            let Some((original, _)) = history.entries.get(&target.vid) else {
+                return Ok(Err(invalid("disposal reversal target is absent")));
+            };
+            if original.entry_digest != target.entry_digest
+                || !crate::post::exact_side_swap(&original.proposal, proposal)
+            {
+                return Ok(Err(invalid(
+                    "asset disposal reversals must be exact recorded side swaps",
+                )));
+            }
+            let state = &history.states[&schedule.entry.vid];
+            if state.active_events.last() != Some(&target.vid) {
+                return Ok(Err(asset_lifecycle(
+                    "reverse subsequent asset lifecycle entries on this schedule before reversing this disposal",
+                    format!(
+                        "reverse the latest lifecycle entry on `{}` first with `fa reverse <vid> --reason DataEntryError`",
+                        schedule.spec.name
+                    ),
+                )));
+            }
+        } else {
+            if disp.known_at > txn.basis() {
+                return Ok(Err(invalid("the disposal observation is in the future")));
+            }
+            let expected = match derive_disposal(db, cx, book, disp.clone())? {
+                Ok(p) => p,
+                Err(r) => return Ok(Err(r)),
+            };
+            if disp.known_at != txn.basis() {
+                let current = match derive_disposal(
+                    db,
+                    cx,
+                    book,
+                    AssetDisposalSpec {
+                        known_at: txn.basis(),
+                        ..disp
+                    },
+                )? {
+                    Ok(p) => p,
+                    Err(r) => return Ok(Err(changed(r.message))),
+                };
+                if current.legs != expected.legs
+                    || current.amounts != expected.amounts
+                    || current.split != expected.split
+                {
+                    return Ok(Err(changed(
+                        "the independently recomputed asset disposal state differs",
+                    )));
+                }
+            }
+            if proposal.class != EntryClass::ADJUSTING
+                || proposal.legs != expected.legs
+                || proposal.effective_date != expected.spec.disposal_date
+                || proposal.base_totals.is_some()
+                || proposal.pending.is_some()
+                || proposal.control.is_some()
+                || proposal.extensions.len() != 1
+                || !proposal.supersession.is_empty()
+                || !matches!(proposal.origin, EntryOrigin::Intent { intent_kind: 1, .. })
+            {
+                return Ok(Err(invalid(
+                    "the proposed asset disposal differs from its journal-derived derecognition law",
+                )));
+            }
+        }
+    }
+    if let Some(imp) = proposal.asset_impairment().map_err(corrupt)? {
+        if proposal.class == EntryClass::REVERSAL {
+            let history = history(db, cx, book, txn.basis())?;
+            let Some(schedule) = history.schedules.get(&imp.schedule.vid) else {
+                return Ok(Err(invalid("impairment reversal has no schedule")));
+            };
+            if schedule.entry != imp.schedule
+                || proposal.supersession.len() != 1
+                || proposal.supersession[0].kind != SupersessionKind::Reverses
+            {
+                return Ok(Err(invalid(
+                    "impairment reversal must retain its schedule and exact target",
+                )));
+            }
+            let target = proposal.supersession[0].target;
+            let Some((original, _)) = history.entries.get(&target.vid) else {
+                return Ok(Err(invalid("impairment reversal target is absent")));
+            };
+            if original.entry_digest != target.entry_digest
+                || !crate::post::exact_side_swap(&original.proposal, proposal)
+            {
+                return Ok(Err(invalid(
+                    "asset impairment reversals must be exact recorded side swaps",
+                )));
+            }
+            let state = &history.states[&schedule.entry.vid];
+            if state.active_events.last() != Some(&target.vid) {
+                return Ok(Err(asset_lifecycle(
+                    "reverse subsequent asset lifecycle entries on this schedule before reversing this impairment",
+                    format!(
+                        "reverse the latest lifecycle entry on `{}` first with `fa reverse <vid> --reason DataEntryError`",
+                        schedule.spec.name
+                    ),
+                )));
+            }
+        } else {
+            if imp.known_at > txn.basis() {
+                return Ok(Err(invalid("the impairment observation is in the future")));
+            }
+            if !proposal
+                .evidence
+                .iter()
+                .any(|ev| ev.document_oid == imp.memo_document)
+            {
+                return Ok(Err(invalid(
+                    "impairment entries must cite their memo_document in proposal.evidence",
+                )));
+            }
+            let expected = match derive_impairment(db, cx, book, imp.clone())? {
+                Ok(p) => p,
+                Err(r) => return Ok(Err(r)),
+            };
+            if imp.known_at != txn.basis() {
+                let current = match derive_impairment(
+                    db,
+                    cx,
+                    book,
+                    AssetImpairmentSpec {
+                        known_at: txn.basis(),
+                        ..imp
+                    },
+                )? {
+                    Ok(p) => p,
+                    Err(r) => return Ok(Err(changed(r.message))),
+                };
+                if current.legs != expected.legs || current.amount != expected.amount {
+                    return Ok(Err(changed(
+                        "the independently recomputed asset impairment state differs",
+                    )));
+                }
+            }
+            if proposal.class != EntryClass::ADJUSTING
+                || proposal.legs != expected.legs
+                || proposal.effective_date != expected.spec.impairment_date
+                || proposal.base_totals.is_some()
+                || proposal.pending.is_some()
+                || proposal.control.is_some()
+                || proposal.extensions.len() != 1
+                || !proposal.supersession.is_empty()
+                || !matches!(proposal.origin, EntryOrigin::Intent { intent_kind: 1, .. })
+            {
+                return Ok(Err(invalid(
+                    "the proposed asset impairment differs from its journal-derived law",
+                )));
+            }
+        }
+    }
     for link in &proposal.supersession {
         if let Some(row) = txn.vertex(db, link.target.vid)?
             && row.labels.contains(&label::ENTRY)
@@ -1795,12 +3800,13 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
                 "a scheduled acquisition supports exact reversal only; replacement, reclassification and estimate revision need an asset lifecycle protocol",
             )));
         }
-        if governed
-            .iter()
-            .any(|schedule| history.states[&schedule.entry.vid].recognized != 0)
-        {
-            return Ok(Err(invalid(
-                "reverse the acquisition's recognized asset charges before reversing its source",
+        if governed.iter().any(|schedule| {
+            let st = &history.states[&schedule.entry.vid];
+            st.recognized != 0 || st.retired_by.is_some() || !st.active_events.is_empty()
+        }) {
+            return Ok(Err(asset_lifecycle(
+                "reverse the acquisition's recognized asset charges, disposals, and impairments before reversing its source",
+                "inspect standing schedule activity with `fa verify assets --json` and reverse all recognized charges, disposals, and impairments with `fa reverse <vid> --reason DataEntryError` first",
             )));
         }
     }
@@ -1817,14 +3823,20 @@ pub(crate) fn stage_post<V: Vfs + Clone>(
     batch: &mut WriteBatch,
     tracker: &mut crate::batch::TemplateByteTracker,
 ) -> Result<(), KernelError> {
-    let Some(basis) = entry.proposal.asset_charge_basis().map_err(corrupt)? else {
+    let schedule_vid = if let Some(basis) = entry.proposal.asset_charge_basis().map_err(corrupt)? {
+        basis.schedule.vid
+    } else if let Some(disp) = entry.proposal.asset_disposal().map_err(corrupt)? {
+        disp.schedule.vid
+    } else if let Some(imp) = entry.proposal.asset_impairment().map_err(corrupt)? {
+        imp.schedule.vid
+    } else {
         return Ok(());
     };
     let row = txn
-        .vertex(db, basis.schedule.vid)?
-        .ok_or_else(|| corrupt("charge schedule disappeared"))?;
+        .vertex(db, schedule_vid)?
+        .ok_or_else(|| corrupt("asset schedule disappeared"))?;
     let schedule = declared(&row, book.book_id)?
-        .ok_or_else(|| corrupt("charge does not name a schedule control"))?;
+        .ok_or_else(|| corrupt("asset entry does not name a schedule control"))?;
     let guard = source_guard_vid(book.book_id, schedule.spec.acquisition.vid);
     let old = txn.vertex_scalar(db, guard, property::FA_PAYLOAD)?;
     let next = scalar_bytes(
@@ -1874,7 +3886,7 @@ pub fn verify_asset_schedules<V: Vfs + Clone>(
         }
         if row.labels.contains(&label::ENTRY) {
             let entry = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
-            if has_basis(&entry.proposal)
+            if has_lifecycle_extension(&entry.proposal)
                 || matches!(
                     entry.proposal.control,
                     Some(ControlPayload::SchemaChange {

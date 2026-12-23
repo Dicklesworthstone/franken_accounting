@@ -33,6 +33,7 @@
 //! inline, external and bank intake share the same admission and claim.
 //! Existing normal-key controls are checked before a posting takes their key.
 
+pub mod document_claim;
 mod keys;
 mod rebuild;
 mod refusal;
@@ -797,21 +798,55 @@ pub fn is_cash_flow_policy_activation(entry: &Entry) -> bool {
 /// Other lifecycle transitions must not acquire its legacy retry exception.
 #[must_use]
 pub fn is_rule_activation(entry: &Entry) -> bool {
+    rule_version_transition(entry) == Some((0, crate::rule::ACTIVATED))
+}
+
+/// The dedicated rule writer takes exactly one immutable rule version out of
+/// force (bead fa-r8zg.37).
+#[must_use]
+pub fn is_rule_withdrawal(entry: &Entry) -> bool {
+    rule_version_transition(entry) == Some((crate::rule::ACTIVATED, crate::rule::WITHDRAWN))
+}
+
+/// The `(from, to)` states of a registered rule-version control, or `None`
+/// for any other entry. An open-ended activation's body digest is the version
+/// itself. An end-dated activation and a withdrawal bind more than the version
+/// in that digest, so each cites the version as its single proof; in every
+/// form the transition's object is that version's vertex in this book.
+fn rule_version_transition(entry: &Entry) -> Option<(u8, u8)> {
+    use crate::rule::{ACTIVATED, WITHDRAWN};
     let proposal = &entry.proposal;
     let fa_model::EntryOrigin::Control {
         control_kind: fa_model::ControlKind::RULE_ACTIVATION,
         spec_body_digest,
     } = &proposal.origin
     else {
-        return false;
+        return None;
     };
-    proposal.class == EntryClass::POLICY_CONTROL
+    let Some(fa_model::ControlPayload::LifecycleTransition {
+        object_ref,
+        from,
+        to,
+        proof_refs,
+        reason_code: 0,
+    }) = &proposal.control
+    else {
+        return None;
+    };
+    let version = match (*from, *to, proof_refs.as_slice()) {
+        (0, ACTIVATED, []) => spec_body_digest,
+        (0, ACTIVATED, [fa_model::TypedRef::Object(version)])
+        | (ACTIVATED, WITHDRAWN, [fa_model::TypedRef::Object(version)])
+            if version.0 != *spec_body_digest =>
+        {
+            &version.0
+        }
+        _ => return None,
+    };
+    (proposal.class == EntryClass::POLICY_CONTROL
         && entry.plan_certificate.is_none()
-        && matches!(&proposal.control,
-            Some(fa_model::ControlPayload::LifecycleTransition {
-                object_ref, from: 0, to: 1, proof_refs, reason_code: 0,
-            }) if proof_refs.is_empty()
-                && *object_ref == fa_model::rule_version_vid(proposal.book_id, spec_body_digest))
+        && *object_ref == fa_model::rule_version_vid(proposal.book_id, version))
+    .then_some((*from, *to))
 }
 
 fn normal_key_control(entry: &Entry, vid: VId) -> bool {
@@ -828,7 +863,14 @@ fn normal_key_control(entry: &Entry, vid: VId) -> bool {
             && matches!(
                 &proposal.control,
                 Some(fa_model::ControlPayload::SchemaChange {
-                    kind: 2..=12 | 14..=23 | 25..=26 | 28 | fa_model::SCHEMA_CHANGE_UNIT_REGISTER,
+                    kind:
+                        2..=12
+                        | 14..=23
+                        | 25..=26
+                        | 28
+                        | fa_model::SCHEMA_CHANGE_UNIT_REGISTER
+                        | crate::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT
+                        | crate::rule::SCHEMA_CHANGE_RULE_NO_ENTRY,
                     ..
                 })
             ));
@@ -859,6 +901,7 @@ fn normal_key_control(entry: &Entry, vid: VId) -> bool {
         || is_statement_activation(entry)
         || is_cash_flow_policy_activation(entry)
         || is_rule_activation(entry)
+        || is_rule_withdrawal(entry)
         || crate::issuance::is_issuance_control(entry, vid)
         || crate::production::is_lifecycle_control(entry, vid)
         || crate::case::is_lifecycle_control(entry, vid)

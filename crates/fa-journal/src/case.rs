@@ -1602,9 +1602,20 @@ pub async fn rehearse_case<V: asupersync::fs::Vfs + Clone>(
     }
     // The Plan records are immutable; the open scenario's planning order
     // must begin with exactly the ones the diff certificate covers.
-    let planned = crate::scenario::read_scenario(db, book, &rehearsal.scenario)?
-        .map(|view| view.intents)
-        .unwrap_or_default();
+    // A scenario that treated closed periods as open (`open-for-scenario`)
+    // can never reach trunk via a restatement case (plan §15.6, fa-r8zg.39).
+    let scenario_view = crate::scenario::read_scenario(db, book, &rehearsal.scenario)?;
+    if let Some(view) = &scenario_view
+        && view.body.period_rule.opens_periods()
+    {
+        txn.abort();
+        return Ok(Err(rehearsal_refused(format!(
+            "scenario `{}` uses period rule `{}` (treats closed periods as open in scratch replay only); a scenario with opened periods cannot be rehearsed into a restatement case",
+            rehearsal.scenario,
+            view.body.period_rule.name()
+        ))));
+    }
+    let planned = scenario_view.map(|view| view.intents).unwrap_or_default();
     let order: Vec<VId> = planned.iter().map(|intent| intent.record).collect();
     if !order.starts_with(&rehearsal.intents) {
         txn.abort();
@@ -1733,6 +1744,13 @@ fn manifest_of<V: asupersync::fs::Vfs + Clone>(
             rehearsal.scenario
         ))));
     };
+    if scenario.body.period_rule.opens_periods() {
+        return Ok(Err(rehearsal_refused(format!(
+            "case {ordinal}'s scenario `{}` uses period rule `{}`; a scenario with opened periods cannot reach trunk through a restatement case",
+            rehearsal.scenario,
+            scenario.body.period_rule.name()
+        ))));
+    }
     let mut entries = Vec::with_capacity(rehearsal.intents.len());
     for plan in &rehearsal.intents {
         let Some(planned) = scenario.intents.iter().find(|p| p.record == *plan) else {
@@ -2578,6 +2596,13 @@ fn case_members<V: asupersync::fs::Vfs + Clone>(
             rehearsal.scenario
         ))));
     };
+    if scenario.body.period_rule.opens_periods() {
+        return Ok(Err(rehearsal_refused(format!(
+            "case {ordinal}'s scenario `{}` uses period rule `{}`; a scenario with opened periods cannot reach trunk through a restatement case",
+            rehearsal.scenario,
+            scenario.body.period_rule.name()
+        ))));
+    }
     let mut out = Vec::with_capacity(approval.manifest.entries.len());
     for entry in &approval.manifest.entries {
         let Some(planned) = scenario.intents.iter().find(|p| p.record == entry.plan) else {

@@ -1062,11 +1062,12 @@ mod tests {
                 };
                 approvals.push(
                     self.runtime
-                        .block_on(policy::record_approval(
+                        .block_on(crate::signed_approval::approve(
                             &mut self.db,
                             &ctx,
                             &self.book,
                             request,
+                            None,
                         ))
                         .unwrap()
                         .unwrap()

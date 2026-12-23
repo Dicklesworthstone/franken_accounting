@@ -41,6 +41,16 @@
 //! approved proposal digest, epoch); a transcript's `ApprovalRef` must name
 //! one, bind this proposal's digest, and pass SoD. A fabricated reference
 //! is a refusal, not a count.
+//!
+//! **An approval counts only if its approver signed it** (plan §14.5,
+//! fa-z46b). A principal name is whatever the caller types, so two names are
+//! not two approvers: recording refuses a principal with no registered key,
+//! and `witness_approvals` refuses every cited approval that does not carry
+//! a signature bound to the key valid when it was recorded. Records an earlier
+//! version admitted unsigned stay readable, and an operation they already
+//! authorized still replays its recorded outcome; nothing new may cite them.
+//! Distinct keys show distinct key files, not distinct people: one person can
+//! register two.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -629,7 +639,8 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Preserve both the principal and the cryptographic identity of every
-/// approval. Unsigned historical records have no signer identity to count.
+/// approval. The three lists are parallel, one element per cited approval:
+/// an approval without a signer identity is refused, never listed.
 struct WitnessedApprovals {
     approvers: Vec<Approver>,
     commitments: Vec<[u8; 32]>,
@@ -638,7 +649,9 @@ struct WitnessedApprovals {
 
 /// The registered key valid when this approval was recorded, not the key
 /// current when it is consumed. Later rotation neither invalidates a valid
-/// approval nor changes the signer's identity. Native registration and
+/// approval nor changes the signer's identity. An unsigned approval names no
+/// signer, whether or not its principal had a key, so it is refused here even
+/// though an earlier version recorded it. Native registration and
 /// approval creation verify the signatures through the injected verifier;
 /// consumption requires unchanged creation rows and checks their retained
 /// scheme/generation/key binding. It does not independently re-run Ed25519
@@ -647,10 +660,14 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
+    vid: VId,
     approval: &Approval,
     signature: Option<&PrincipalSignature>,
     recorded_at: CommitSeq,
-) -> Outcome<Option<[u8; 32]>> {
+) -> Outcome<[u8; 32]> {
+    let Some(signed) = signature else {
+        return Ok(Err(unsigned_approval(vid, approval.principal)));
+    };
     let keys =
         crate::principal_key::chain(db, book, approval.principal, |vid| Ok(txn.vertex(db, vid)?))?;
     let at_recording = keys
@@ -665,11 +682,9 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
             true,
         )));
     }
-    let key = match (at_recording, signature) {
-        (None, None) => return Ok(Ok(None)),
-        (None, Some(_)) => Err(KeyError::NoKey),
-        (Some(_), None) => Err(KeyError::Unsigned),
-        (Some(current), Some(signed)) => {
+    let key = match at_recording {
+        None => Err(KeyError::NoKey),
+        Some(current) => {
             let scheme = signed.scheme;
             let generation = signed.generation;
             let expected_generation = current.key.generation;
@@ -690,16 +705,15 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
             }
         }
     };
-    Ok(key
-        .map(Some)
-        .map_err(|error| crate::principal_key::key_refusal(&error, true)))
+    Ok(key.map_err(|error| crate::principal_key::key_refusal(&error, true)))
 }
 
 /// Resolve the policy's excluded preparers to their journaled public keys.
 /// All registered generations remain evidence of shared key possession:
 /// rotating a preparer's key cannot make an alias's old key independent.
-/// Every key-chain point read is a transaction witness. Legacy unsigned
-/// approvals retain their existing behavior and require no preparer-key reads.
+/// Every key-chain point read is a transaction witness. [`witness_approvals`]
+/// yields one signer per cited approval, so this runs whenever an approval is
+/// cited; with none there is no signer to compare and no preparer key is read.
 fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
@@ -798,11 +812,28 @@ fn rewritten_approval(vid: VId) -> Refusal {
     )
 }
 
+/// A cited approval that carries no signature. Its immutable record occupies
+/// the one slot of its approver, proposal and epoch, so the way forward is a
+/// fresh proposal digest, not a second approval of the same one.
+fn unsigned_approval(vid: VId, principal: VId) -> Refusal {
+    Refusal::new(
+        code::APPROVAL_SIGNATURE,
+        exit::SAFETY,
+        format!(
+            "approval {:032x} by principal {:032x} is unsigned, so it does not show who approved and authorizes nothing new",
+            vid.0, principal.0
+        ),
+        "plan §14.3 and §14.5 (an approval counts only with its approver's signature; fa-z46b)",
+        "plan the operation again under a new idempotency key and have each approver sign the new proposal digest with --sign-key; an approver with no key first runs fa principal key new --out <new key file> and fa principal key add --sign-key <new key file> --as <approver>. The unsigned approval stays in history",
+    )
+}
+
 /// Witness every cited approval inside `txn`: each binds `proposal_digest`
 /// (and optional `expected_effects` / `expected_target`), names a recorded
-/// approval of this book whose identity matches its content, and was recorded
-/// under `epoch`. Returns the approvers, their retained capability commitments
-/// and any registered signing-key identities.
+/// approval of this book whose identity matches its content, was recorded
+/// under `epoch`, and is signed by the key its principal had registered at
+/// that point. Returns the approvers, their retained capability commitments
+/// and their signing-key identities, one of each per approval.
 #[allow(clippy::too_many_arguments)]
 fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
@@ -942,9 +973,16 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
         // capability body. Their historical caveats cannot be recovered;
         // keep those records compatible. New scoped/amount-bound approvals
         // require retained issuance so every such approval can be checked.
-        match approval_signing_key(txn, db, book, &approval, signature.as_ref(), row.created_at)? {
-            Ok(Some(key)) => signers.push((approval.principal, key)),
-            Ok(None) => {}
+        match approval_signing_key(
+            txn,
+            db,
+            book,
+            cited.approval_vid,
+            &approval,
+            signature.as_ref(),
+            row.created_at,
+        )? {
+            Ok(key) => signers.push((approval.principal, key)),
             Err(refused) => return Ok(Err(refused)),
         }
         witnessed.push(Approver::from(&approval));
@@ -1272,11 +1310,11 @@ impl Approved {
     }
 }
 
-/// Record an approval (plan Appendix A `Approval`): admitted from the
-/// capability alone (it holds `approve`, which no Agent or System profile
-/// can), current at the admission point, bound to the epoch witnessed in
-/// the same transaction. One commit on success. An unsigned approval: its
-/// principal must have no registered signing key ([`record_signed_approval`]).
+/// Submit an approval without a signature. It is admitted like
+/// [`record_signed_approval`] and then always refused (FA-REF-205): with no
+/// registered key the refusal says how to register one, with a key it asks
+/// for that key's signature (plan §14.5, fa-z46b). It exists so a caller that
+/// holds no key learns which of the two applies; it never records.
 pub async fn record_approval<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1294,12 +1332,17 @@ pub struct SignedBy {
     pub verifier: &'static dyn SignatureVerifier,
 }
 
-/// [`record_approval`] for a principal that may hold a signing key (plan
-/// §14.5 non-repudiation, fa-kae). The principal's key chain is read with
-/// point witnesses in the approval's transaction: with no key the approval
-/// is unsigned; with one, `signed` must be its current key's Ed25519
-/// signature over the approval's digest, and the record keeps it beside
-/// the unchanged body. A concurrent rotation invalidates the approval.
+/// Record an approval (plan Appendix A `Approval`): admitted from the
+/// capability alone (it holds `approve`, which no Agent or System profile
+/// can), current at the admission point, bound to the epoch witnessed in
+/// the same transaction. One commit on success.
+///
+/// The approver signs (plan §14.5 non-repudiation, fa-kae, fa-z46b). Its key
+/// chain is read with point witnesses in the approval's transaction, and
+/// `signed` must be its current key's Ed25519 signature over the approval's
+/// digest; the record keeps it beside the unchanged body. A principal with no
+/// registered key, or no signature, is refused. A concurrent rotation
+/// invalidates the approval.
 pub async fn record_signed_approval<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1311,8 +1354,8 @@ pub async fn record_signed_approval<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// [`record_signed_approval`] with explicit Appendix A `effects_digest` and/or
-/// `target_coordinate` binding (v3 body when either is `Some`, byte-identical
-/// v1 when both are `None`). Any principal-key signature covers the scoped v3
+/// `target_coordinate` binding (v3 body when either is `Some`, the v1 body
+/// when both are `None`). The principal-key signature covers the scoped v3
 /// approval digest.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_scoped_approval<V: asupersync::fs::Vfs + Clone>(
@@ -1337,15 +1380,9 @@ pub async fn record_scoped_approval<V: asupersync::fs::Vfs + Clone>(
     .await
 }
 
-/// Record an approval of a complete canonical proposal. The digest and
-/// class are derived together from `proposal`; no caller-supplied class
-/// can stand in for the bytes being approved. An ordinary Original/Adjusting
-/// posting also establishes its account, period, effective-date and per-leg
-/// amount reach. Nonlocal and control effects remain whole-book approvals.
-///
-/// A scoped or amount-bound capability must have its canonical body retained
-/// in this book's issuance journal, so consumption independently enforces its
-/// restrictions without changing the Approval wire format.
+/// [`record_approval`] of a complete canonical proposal: admitted like
+/// [`record_signed_approval_for`], then always refused for want of a
+/// signature.
 pub async fn record_approval_for<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1357,9 +1394,16 @@ pub async fn record_approval_for<V: asupersync::fs::Vfs + Clone>(
     record_signed_approval_for(db, ctx, book, capability, proposal, role, None).await
 }
 
-/// [`record_approval_for`] with the approver's principal-key signature.
-/// The signed Approval body is unchanged; its approved digest commits the
-/// same canonical proposal whose complete scope is admitted here.
+/// Record a signed approval of a complete canonical proposal. The digest and
+/// class are derived together from `proposal`; no caller-supplied class
+/// can stand in for the bytes being approved. An ordinary Original/Adjusting
+/// posting also establishes its account, period, effective-date and per-leg
+/// amount reach. Nonlocal and control effects remain whole-book approvals.
+/// The approver's signature is required as in [`record_signed_approval`].
+///
+/// A scoped or amount-bound capability must have its canonical body retained
+/// in this book's issuance journal, so consumption independently enforces its
+/// restrictions without changing the Approval wire format.
 pub async fn record_signed_approval_for<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1476,8 +1520,7 @@ async fn record_approval_with_target<V: asupersync::fs::Vfs + Clone>(
         )));
     }
     let signature_check = match (keys.last(), &signed) {
-        (None, None) => Ok(()),
-        (None, Some(_)) => Err(KeyError::NoKey),
+        (None, _) => Err(KeyError::NoKey),
         (Some(_), None) => Err(KeyError::Unsigned),
         (Some(current), Some(signed)) => signed.signature.check(
             &digest,
@@ -1515,6 +1558,20 @@ async fn record_approval_with_target<V: asupersync::fs::Vfs + Clone>(
                 } else {
                     Err(rewritten_approval(vid))
                 }
+            }
+            // An earlier version recorded this slot unsigned. The record is
+            // immutable, so signing the same proposal again cannot repair it.
+            Some(CanonicalScalar::Bytes(b))
+                if Approval::decode_record(b.as_slice())
+                    .map_err(|e| KernelError::Model(e.into()))?
+                    .1
+                    .is_none() =>
+            {
+                Err(if crate::outcome::original(db, &row)? {
+                    unsigned_approval(vid, approval.principal)
+                } else {
+                    rewritten_approval(vid)
+                })
             }
             _ => Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,

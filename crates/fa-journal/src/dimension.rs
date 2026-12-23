@@ -41,8 +41,8 @@ use fa_model::rea::{MAX_REA_CODE_BYTES, MAX_REA_NAME_BYTES};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ControlPayload, DIMENSION_KINDS, DimensionKind, Entry, EntryPayload, Erasable, LegPayload,
-    Reader, Writer, dimension_kind, dimension_kind_of, dimension_value_vid, dimension_vid,
-    entry_mirrors, entry_vid,
+    PARTY_DIMENSION, PARTY_DIMENSION_CODE, Reader, Writer, dimension_kind, dimension_kind_of,
+    dimension_value_vid, dimension_vid, entry_mirrors, entry_vid,
 };
 use fa_policy::Capability;
 use fa_time::DateDay;
@@ -64,6 +64,28 @@ const FORMAT: &[u8] = b"fa:dimension-value:v1";
 const REQUIREMENT_FORMAT: &[u8] = b"fa:dimension-requirement:v1";
 const REQUIRED_FORMAT: &[u8] = b"fa:dimension-required-accounts:v1";
 const CLOSE_FORMAT: &[u8] = b"fa:dimension-close:v1";
+
+/// Party dimension descriptor for account-level `dimension_requirements`
+/// (`fa dimension require party <account>`, `fa-r8zg.31`). Parties are still
+/// created via `fa party add`, not `fa dimension add`.
+const PARTY_REQUIREMENT_KIND: DimensionKind = DimensionKind {
+    code: PARTY_DIMENSION_CODE,
+    id: PARTY_DIMENSION,
+    tag: 12,
+    closing_treatment: fa_model::ids::DimensionClosingTreatment::ClosesWithAccountFromVersion4,
+};
+
+#[must_use]
+fn requireable_dimension_kind(code: &str) -> Option<DimensionKind> {
+    dimension_kind(code)
+        .or_else(|| (code == PARTY_DIMENSION_CODE).then_some(PARTY_REQUIREMENT_KIND))
+}
+
+fn requireable_dimension_kinds() -> impl Iterator<Item = DimensionKind> {
+    DIMENSION_KINDS
+        .into_iter()
+        .chain(core::iter::once(PARTY_REQUIREMENT_KIND))
+}
 
 /// One dimension value's declaration, the canonical body of its control.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +290,29 @@ pub fn kinds_listing() -> String {
         .map(|kind| kind.code)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The dimensions in which two legs differ, the party among them. The legal
+/// entity is judged apart: a leg may leave out a book's only entity.
+pub(crate) fn differing(one: &LegPayload, other: &LegPayload) -> Vec<&'static str> {
+    let (one, other) = (&one.dimension_set, &other.dimension_set);
+    let differing: BTreeSet<u32> = one
+        .iter()
+        .filter(|named| !other.contains(named))
+        .chain(other.iter().filter(|named| !one.contains(named)))
+        .map(|(dimension, _)| *dimension)
+        .filter(|dimension| *dimension != fa_model::LEGAL_ENTITY_DIMENSION)
+        .collect();
+    differing
+        .into_iter()
+        .map(|dimension| {
+            if dimension == PARTY_DIMENSION {
+                PARTY_DIMENSION_CODE
+            } else {
+                dimension_kind_of(dimension).map_or("dimensions", |kind| kind.code)
+            }
+        })
+        .collect()
 }
 
 fn usage_refusal(message: String, fix: impl Into<String>) -> Refusal {
@@ -668,7 +713,7 @@ impl DimensionRequirementSpec {
         let account = VId(r.u128("requiring account").map_err(bad)?);
         let required = r.bool("required").map_err(bad)?;
         r.finish().map_err(bad)?;
-        if dimension_kind(&dimension).is_none() {
+        if requireable_dimension_kind(&dimension).is_none() {
             return Err(corrupt(format!(
                 "a requirement names unregistered dimension `{dimension}`"
             )));
@@ -728,7 +773,7 @@ pub fn requirements_at<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Result<Vec<(DimensionKind, BTreeSet<VId>)>, KernelError> {
     let mut out = Vec::new();
-    for kind in DIMENSION_KINDS {
+    for kind in requireable_dimension_kinds() {
         if let Some(row) = db.vertex_at(dimension_vid(book.book_id, kind.code), at)? {
             out.push((kind, decode_required(&row)?));
         }
@@ -764,10 +809,10 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
     if let Some(refusal) = admit_schema_change(db, book, principal, capability)? {
         return Ok(Err(refusal));
     }
-    let Some(kind) = dimension_kind(&spec.dimension) else {
+    let Some(kind) = requireable_dimension_kind(&spec.dimension) else {
         return Ok(Err(usage_refusal(
             format!(
-                "`{}` is not a registered dimension; the dimensions are {}",
+                "`{}` is not a registered dimension; the requireable dimensions are {}, party",
                 spec.dimension,
                 kinds_listing()
             ),
@@ -853,12 +898,17 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
     }
     let Some(dimension) = txn.vertex(db, dim_vid)? else {
         txn.abort();
-        return Ok(Err(usage_refusal(
-            format!("{} has no value yet, so no leg could name one", kind.code),
+        let fix = if kind.id == PARTY_DIMENSION {
+            "create a party first: fa party add <party.json>".to_string()
+        } else {
             format!(
                 "create a value first: fa dimension add {} <code> --name <name>",
                 kind.code
-            ),
+            )
+        };
+        return Ok(Err(usage_refusal(
+            format!("{} has no value yet, so no leg could name one", kind.code),
+            fix,
         )));
     };
     let account = match txn.vertex(db, spec.account)? {
@@ -1292,14 +1342,18 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
     }
 }
 
-/// Whether dimension `id` is analytic and closes with its account: a
-/// registered kind other than the fund. A year-end close or an FX
-/// revaluation transfers an account's net per unit and entity and carries no
-/// analytic value. YearEndClose v3 instead preserves fund balance per fund
-/// (plan §7.5); that treatment is not an analytic collapse or an FX revaluation.
+/// Whether dimension `id` is analytic and closes with its account in all
+/// closing versions: backed by the single `ALL_DIMENSION_CLOSING_RULES` table
+/// (plan §7.5, `fa-r8zg.31`). A year-end close or an FX revaluation transfers
+/// an account's net per unit and entity and carries no analytic value.
+/// YearEndClose v3/v4 instead preserve fund balance per fund; v4 additionally
+/// closes party with its nominal account.
 #[must_use]
 pub fn closes_with_account(id: u32) -> bool {
-    dimension_kind_of(id).is_some_and(|kind| kind.code != "fund")
+    matches!(
+        fa_model::ids::dimension_closing_treatment(id),
+        Some(fa_model::ids::DimensionClosingTreatment::ClosesWithAccount)
+    )
 }
 
 /// Whether an entry of `class` has legs a preparer chooses, so dimension
@@ -1327,7 +1381,7 @@ pub(crate) fn required_dimensions(
     mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
 ) -> Result<BTreeMap<VId, Vec<DimensionKind>>, KernelError> {
     let mut by_account: BTreeMap<VId, Vec<DimensionKind>> = BTreeMap::new();
-    for kind in DIMENSION_KINDS {
+    for kind in requireable_dimension_kinds() {
         let Some(row) = read_vertex(dimension_vid(book.book_id, kind.code))? else {
             continue;
         };
@@ -1354,6 +1408,17 @@ pub(crate) fn admit_required_dimensions(
     let kind = kinds
         .iter()
         .find(|kind| !leg.dimension_set.iter().any(|(id, _)| *id == kind.id))?;
+    let fix = if kind.id == PARTY_DIMENSION {
+        format!(
+            "add \"party\": \"<code>\" to leg {i} with a declared party (fa party list shows declared parties)"
+        )
+    } else {
+        format!(
+            "add \"dimensions\": {{\"{0}\": \"<code>\"}} to leg {i} with a {0} value effective on {1} (fa dimension list {0} shows each value's window)",
+            kind.code,
+            effective_date.render()
+        )
+    };
     Some(
         Refusal::new(
             code::DIMENSION_MISSING,
@@ -1363,14 +1428,11 @@ pub(crate) fn admit_required_dimensions(
                 kind.code
             ),
             "plan §4.3 (dimension_requirements: a leg on a requiring account names a value of the dimension)",
-            format!(
-                "add \"dimensions\": {{\"{0}\": \"<code>\"}} to leg {i} with a {0} value effective on {1} (fa dimension list {0} shows each value's window)",
-                kind.code,
-                effective_date.render()
-            ),
+            fix,
         )
         .at("leg", i)
-        .at("account", account_code.to_string()),
+        .at("account", account_code.to_string())
+        .at("dimension", kind.code),
     )
 }
 

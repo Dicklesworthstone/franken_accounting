@@ -124,7 +124,9 @@ impl FxRevaluationRoutesSpec {
             ],
         ))
     }
+}
 
+impl FxRevaluationRoutesSpec {
     pub(super) fn validate(
         &self,
         accounts: &BTreeMap<VId, AccountRow>,

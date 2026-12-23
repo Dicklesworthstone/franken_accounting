@@ -21,10 +21,9 @@ use fa_model::{
     ControlPayload, Entry, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, entry_mirrors,
 };
 use fa_policy::principal_key::{
-    KeyError, MAX_KEY_GENERATIONS, PrincipalKey, PrincipalKeyRetirement, SCHEME_ED25519,
-    SignatureVerifier, attestation_message,
+    KeyError, MAX_KEY_GENERATIONS, PrincipalKeyRetirement, attestation_message,
 };
-use fa_policy::{Approval, Capability, Intent, Op, PrincipalSignature, PrincipalSigner};
+use fa_policy::{Capability, Intent, Op};
 use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteBatch, WriteTxnError};
 use fgdb_crypto::Hasher;
@@ -34,6 +33,13 @@ use fgdb_types::{CommitSeq, VId};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::same_props;
+
+// A caller builds these to register a key and sign an approval.
+pub use fa_policy::Approval;
+pub use fa_policy::principal_key::{
+    PrincipalKey, PrincipalSignature, PrincipalSigner, SCHEME_ED25519, SignatureVerifier,
+    approval_message,
+};
 
 /// `SchemaChange.kind` of a principal-key generation (kinds 1–23 are
 /// taken).
@@ -229,20 +235,22 @@ pub fn read_principal_keys<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Look up the approval signing key after admitting the caller's authority.
-/// An unkeyed principal has no generation. A retired generation produces a
-/// refusal, so a caller cannot prepare a new signature against it.
+/// A principal with no registered key cannot approve (fa-z46b), and a retired
+/// generation cannot sign, so either is refused before a caller prepares a
+/// signature.
 pub fn active_approval_signing_key<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     principal: VId,
-) -> Outcome<Option<KeyGeneration>> {
+) -> Outcome<KeyGeneration> {
     let current = read_principal_keys(db, book, principal)?.pop();
-    if let Some(key) = &current
-        && retirement_at(db, key, |vid| Ok(db.vertex(vid)?))?.is_some()
-    {
+    let Some(key) = current else {
+        return Ok(Err(key_refusal(&KeyError::NoKey, true)));
+    };
+    if retirement_at(db, &key, |vid| Ok(db.vertex(vid)?))?.is_some() {
         return Ok(Err(key_refusal(&KeyError::Retired, true)));
     }
-    Ok(Ok(current))
+    Ok(Ok(key))
 }
 
 /// The signature `principal`'s attestation of `signed_digest` carries,
@@ -316,6 +324,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// FA-REF-205's fix for an approver that has a key: every approval verb
+/// that takes `--sign-key`. Each carries a placeholder, so no surface offers
+/// a bare `fa allocate approve` as the command to run.
+const APPROVAL_SIGNATURE_FIX: &str = "approve with --sign-key <the principal's current key file> (fa approve --proposal <digest>, --proposals <digests> or --review <review>, fa allocate approve --review <review>, fa settle approve --review <review>)";
+
+/// FA-REF-205's fix for an approver that has no key (fa-z46b). The kernel
+/// can tell keys apart, not people, and says so.
+const APPROVAL_KEY_FIX: &str = "as the approver, run fa principal key new --out <new key file>, then fa principal key add --sign-key <new key file> --as <approver>, then approve with --sign-key <new key file>. Each approver keeps their own key file: distinct keys do not prove distinct people";
+
 /// The refusal for a key or signature `error` under `code`.
 pub(crate) fn key_refusal(error: &KeyError, signature: bool) -> Refusal {
     if matches!(error, KeyError::Retired) {
@@ -326,12 +343,17 @@ pub(crate) fn key_refusal(error: &KeyError, signature: bool) -> Refusal {
         };
     }
     if signature {
+        let fix = if matches!(error, KeyError::NoKey) {
+            APPROVAL_KEY_FIX
+        } else {
+            APPROVAL_SIGNATURE_FIX
+        };
         Refusal::new(
             code::APPROVAL_SIGNATURE,
             exit::SAFETY,
             error.to_string(),
             CITE,
-            "approve with --sign-key <the principal's current key file> (fa approve --proposal or --review, fa allocate approve, fa settle approve), never routed through fad; a principal with no registered key approves without --sign-key",
+            fix,
         )
     } else {
         Refusal::new(
