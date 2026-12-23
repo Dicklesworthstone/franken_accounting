@@ -429,6 +429,8 @@ impl FxLaws {
             }
             let carrying_close =
                 id == 8 || code == "year_end_close_carrying" || name == "YearEndCloseCarrying";
+            let carrying_transfer =
+                id == 12 || code == "carrying_transfer" || name == "CarryingTransfer";
             for (expected_id, expected_code, expected_name, purpose, selector, allowed) in [
                 (
                     9,
@@ -456,6 +458,7 @@ impl FxLaws {
                 ),
             ] {
                 if !carrying_close
+                    && !carrying_transfer
                     && (id == expected_id || code == expected_code || name == expected_name)
                     && (id != expected_id
                         || version != 1
@@ -496,6 +499,26 @@ impl FxLaws {
                     return Err(invalid(
                         R,
                         "YearEndCloseCarrying id 8 version 1 must transfer recorded source balances without a rate, rounding or residual, only on Closing and Reversal",
+                    ));
+                }
+            } else if carrying_transfer {
+                if id != 12
+                    || version != 1
+                    || code != "carrying_transfer"
+                    || name != "CarryingTransfer"
+                    || rate_purpose != "None"
+                    || date_selector != "source_leg_prefix"
+                    || rounding_law != "HalfEven"
+                    || residual_mode != "none"
+                    || status != "live"
+                    || !admitted_classes
+                        .iter()
+                        .map(String::as_str)
+                        .eq(["Reclassification", "Reversal"])
+                {
+                    return Err(invalid(
+                        R,
+                        "CarryingTransfer id 12 version 1 must transfer source-bound carrying value with HalfEven, no rate or residual, only on Reclassification and Reversal",
                     ));
                 }
             } else {
@@ -592,7 +615,9 @@ impl FxLaws {
                 meaning,
             });
         }
-        let expected_count = 10 + usize::from(seen_codes.contains("settlement_spot_carrying"));
+        let expected_count = 10
+            + usize::from(seen_codes.contains("settlement_spot_carrying"))
+            + usize::from(seen_codes.contains("carrying_transfer"));
         if laws.len() != expected_count {
             return Err(invalid(
                 R,

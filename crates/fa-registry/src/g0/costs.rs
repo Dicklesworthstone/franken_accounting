@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::slo::{SloRowJudgement, SloTargetKind, SloTargetRow, recompute_slo_row_state};
 use super::{OPERATION_COSTS_TOML, SLO_TOML, opt_str_field, opt_u64_field, req_bool, req_str_vec};
+use crate::evidence_artifacts::EvidenceArtifacts;
 use crate::{RegistryError, invalid, load, req_int, req_str};
 
 // ---------------------------------------------------------------------------
@@ -385,8 +387,8 @@ pub struct SloRow {
     pub claim_class: String,
     pub counting_unit: String,
     pub pinned_fsync_p50_us: u64,
-    pub target_p50_us: u64,
-    pub target_p99_us: u64,
+    pub target_p50_us: Option<u64>,
+    pub target_p99_us: Option<u64>,
     pub max_bytes_per_leg: Option<u64>,
     pub requires_watermark_disclosure: bool,
     pub activated: bool,
@@ -398,6 +400,7 @@ pub struct SloRow {
     pub required_leg_count: Option<u64>,
     pub required_entry_count: Option<u64>,
     pub required_bundle_bytes: Option<u64>,
+    pub targets: Vec<SloTargetRow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,6 +415,198 @@ const BALANCE_READ_NAMES: &[&str] = &[
     "known_at_trial_balance",
     "register_watermark_lag",
 ];
+
+fn parse_positive_opt_u64(
+    registry: &'static str,
+    t: &crate::toml::Table,
+    id: &str,
+    key: &str,
+) -> Result<Option<u64>, RegistryError> {
+    let Some(v) = t.get(key) else {
+        return Ok(None);
+    };
+    let raw = v
+        .as_int()
+        .ok_or_else(|| invalid(registry, format!("{id}: {key} must be an integer")))?;
+    let n = u64::try_from(raw)
+        .ok()
+        .filter(|val| *val > 0)
+        .ok_or_else(|| invalid(registry, format!("{id}: {key} must be > 0")))?;
+    Ok(Some(n))
+}
+
+fn parse_slo_target(
+    registry: &'static str,
+    t: &crate::toml::Table,
+) -> Result<SloTargetRow, RegistryError> {
+    let slo_id = req_str(registry, t, "slo_id")?.to_string();
+    let clause = req_str(registry, t, "clause")?.to_string();
+    let kind_raw = req_str(registry, t, "kind")?;
+    let unit = req_str(registry, t, "unit")?.to_string();
+    let direction = req_str(registry, t, "direction")?.to_string();
+    let gating = req_bool(registry, t, "gating")?;
+    let ctx = format!("{slo_id}.{clause}");
+
+    let kind = match kind_raw {
+        "latency_percentile" => {
+            if !gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: latency_percentile target must have gating = true"),
+                ));
+            }
+            if !matches!(direction.as_str(), "le" | "lt") {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: latency_percentile direction must be `le` or `lt`"),
+                ));
+            }
+            if unit != "us" {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: latency_percentile unit must be `us`"),
+                ));
+            }
+            let percentile_bps = u16::try_from(req_int(registry, t, "percentile_bps")?)
+                .ok()
+                .filter(|&p| (1..10_000).contains(&p))
+                .ok_or_else(|| {
+                    invalid(
+                        registry,
+                        format!("{ctx}: percentile_bps must be in 1..=9999"),
+                    )
+                })?;
+            let max_us = u64::try_from(req_int(registry, t, "max_us")?)
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| invalid(registry, format!("{ctx}: max_us must be > 0")))?;
+            SloTargetKind::LatencyPercentile {
+                percentile_bps,
+                max_us,
+            }
+        }
+        "throughput" => {
+            if !gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: throughput target must have gating = true"),
+                ));
+            }
+            if direction != "ge" {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: throughput direction must be `ge`"),
+                ));
+            }
+            let min_per_sec = u64::try_from(req_int(registry, t, "min_per_sec")?)
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| invalid(registry, format!("{ctx}: min_per_sec must be > 0")))?;
+            SloTargetKind::Throughput { min_per_sec }
+        }
+        "bytes" => {
+            if !gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: bytes target must have gating = true"),
+                ));
+            }
+            if !matches!(direction.as_str(), "le" | "lt") {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: bytes direction must be `le` or `lt`"),
+                ));
+            }
+            let max_bytes = u64::try_from(req_int(registry, t, "max_bytes")?)
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| invalid(registry, format!("{ctx}: max_bytes must be > 0")))?;
+            SloTargetKind::Bytes { max_bytes }
+        }
+        "ratio" => {
+            if !gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: ratio target must have gating = true"),
+                ));
+            }
+            if !matches!(direction.as_str(), "le" | "lt") {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: ratio direction must be `le` or `lt`"),
+                ));
+            }
+            let reference_slo_id = req_str(registry, t, "reference_slo_id")?.to_string();
+            let percentile_bps = u16::try_from(req_int(registry, t, "percentile_bps")?)
+                .ok()
+                .filter(|&p| (1..10_000).contains(&p))
+                .ok_or_else(|| {
+                    invalid(
+                        registry,
+                        format!("{ctx}: ratio percentile_bps must be in 1..=9999"),
+                    )
+                })?;
+            let max_ratio_bps = u64::try_from(req_int(registry, t, "max_ratio_bps")?)
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| invalid(registry, format!("{ctx}: max_ratio_bps must be > 0")))?;
+            SloTargetKind::Ratio {
+                reference_slo_id,
+                percentile_bps,
+                max_ratio_bps,
+            }
+        }
+        "check" => {
+            if !gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: check target must have gating = true"),
+                ));
+            }
+            if direction != "pass" {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: check direction must be `pass`"),
+                ));
+            }
+            let predicate = req_str(registry, t, "predicate")?.to_string();
+            SloTargetKind::Check { predicate }
+        }
+        "reported_only" => {
+            if gating {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: reported_only clause must set gating = false"),
+                ));
+            }
+            if direction != "reported" {
+                return Err(invalid(
+                    registry,
+                    format!("{ctx}: reported_only direction must be `reported`"),
+                ));
+            }
+            let note = req_str(registry, t, "note")?.to_string();
+            SloTargetKind::ReportedOnly { note }
+        }
+        other => {
+            return Err(invalid(
+                registry,
+                format!(
+                    "{ctx}: unknown target kind `{other}` (expected latency_percentile, throughput, bytes, ratio, check, or reported_only)"
+                ),
+            ));
+        }
+    };
+
+    Ok(SloTargetRow {
+        slo_id,
+        clause,
+        kind,
+        unit,
+        direction,
+        gating,
+    })
+}
 
 impl SloRegistry {
     pub fn embedded(op_costs: &OperationCosts) -> Result<Self, RegistryError> {
@@ -477,27 +672,44 @@ impl SloRegistry {
             };
             let pinned_fsync_p50_us = u64::try_from(req_int(R, t, "pinned_fsync_p50_us")?)
                 .map_err(|_| invalid(R, format!("{id}: pinned_fsync_p50_us must be > 0")))?;
-            let target_p50_us = u64::try_from(req_int(R, t, "target_p50_us")?)
-                .map_err(|_| invalid(R, format!("{id}: target_p50_us must be > 0")))?;
-            let target_p99_us = u64::try_from(req_int(R, t, "target_p99_us")?)
-                .map_err(|_| invalid(R, format!("{id}: target_p99_us must be > 0")))?;
-            if pinned_fsync_p50_us == 0 || target_p50_us == 0 || target_p99_us < target_p50_us {
+            if pinned_fsync_p50_us == 0 {
                 return Err(invalid(
                     R,
-                    format!(
-                        "`{id}` (`{name}`): requires pinned_fsync_p50_us > 0 and target_p99_us >= target_p50_us > 0"
-                    ),
+                    format!("`{id}` (`{name}`): pinned_fsync_p50_us must be > 0"),
+                ));
+            }
+            let target_p50_us = parse_positive_opt_u64(R, t, &id, "target_p50_us")?;
+            let target_p99_us = parse_positive_opt_u64(R, t, &id, "target_p99_us")?;
+            if let (Some(p50), Some(p99)) = (target_p50_us, target_p99_us)
+                && p99 < p50
+            {
+                return Err(invalid(
+                    R,
+                    format!("`{id}` (`{name}`): requires target_p99_us >= target_p50_us"),
                 ));
             }
             // Derivability law (§17 & Appendix G Law 1): a gate below
             // `barrier_count * pinned_fsync_p50_us` is a registry error.
             let barrier_floor =
                 u128::from(op_class.barrier_count) * u128::from(pinned_fsync_p50_us);
-            if u128::from(target_p50_us) < barrier_floor {
+            if let Some(p50) = target_p50_us
+                && u128::from(p50) < barrier_floor
+            {
                 return Err(invalid(
                     R,
                     format!(
-                        "derivability law violation on `{id}` (`{name}`): target_p50_us ({target_p50_us} us) < barrier_count ({}) * pinned_fsync_p50_us ({pinned_fsync_p50_us} us) = {barrier_floor} us",
+                        "derivability law violation on `{id}` (`{name}`): target_p50_us ({p50} us) < barrier_count ({}) * pinned_fsync_p50_us ({pinned_fsync_p50_us} us) = {barrier_floor} us",
+                        op_class.barrier_count
+                    ),
+                ));
+            }
+            if let Some(p99) = target_p99_us
+                && u128::from(p99) < barrier_floor
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "derivability law violation on `{id}` (`{name}`): target_p99_us ({p99} us) < barrier_count ({}) * pinned_fsync_p50_us ({pinned_fsync_p50_us} us) = {barrier_floor} us",
                         op_class.barrier_count
                     ),
                 ));
@@ -559,6 +771,7 @@ impl SloRegistry {
                 required_leg_count: opt_u64_field(R, t, "required_leg_count")?,
                 required_entry_count: opt_u64_field(R, t, "required_entry_count")?,
                 required_bundle_bytes: opt_u64_field(R, t, "required_bundle_bytes")?,
+                targets: Vec::new(),
             });
         }
         if rows.len() < 19 {
@@ -569,6 +782,201 @@ impl SloRegistry {
                     rows.len()
                 ),
             ));
+        }
+
+        // Parse typed `[[target]]` clauses and bind them to their owning `[[slo]]` row (`fa-r8zg.44`).
+        let target_tables = doc
+            .arrays
+            .get("target")
+            .ok_or_else(|| invalid(R, "missing [[target]] typed clauses (fa-r8zg.44)"))?;
+        let mut by_slo: BTreeMap<String, Vec<SloTargetRow>> = BTreeMap::new();
+        let mut seen_clauses: BTreeSet<(String, String)> = BTreeSet::new();
+        for t in target_tables {
+            let target = parse_slo_target(R, t)?;
+            if !ids.contains(&target.slo_id) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "[[target]] clause `{}` references unknown slo_id `{}`",
+                        target.clause, target.slo_id
+                    ),
+                ));
+            }
+            if !seen_clauses.insert((target.slo_id.clone(), target.clause.clone())) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "duplicate [[target]] clause `{}` on `{}`",
+                        target.clause, target.slo_id
+                    ),
+                ));
+            }
+            if let SloTargetKind::Ratio {
+                ref reference_slo_id,
+                ..
+            } = target.kind
+            {
+                if reference_slo_id == &target.slo_id {
+                    return Err(invalid(
+                        R,
+                        format!(
+                            "`{}`.{}: ratio target cannot reference itself",
+                            target.slo_id, target.clause
+                        ),
+                    ));
+                }
+                if !ids.contains(reference_slo_id) {
+                    return Err(invalid(
+                        R,
+                        format!(
+                            "`{}`.{}: ratio target references unknown slo_id `{reference_slo_id}`",
+                            target.slo_id, target.clause
+                        ),
+                    ));
+                }
+            }
+            by_slo
+                .entry(target.slo_id.clone())
+                .or_default()
+                .push(target);
+        }
+
+        for row in &mut rows {
+            let targets = by_slo.remove(&row.id).unwrap_or_default();
+            if targets.is_empty() {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): missing typed [[target]] clauses for provisional_gate",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            if !targets.iter().any(|t| t.gating) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): must declare at least one gating [[target]] clause",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            let gate_clauses = row
+                .provisional_gate
+                .split(';')
+                .filter(|c| !c.trim().is_empty())
+                .count();
+            if targets.len() < gate_clauses {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): provisional_gate has {gate_clauses} clauses but only {} typed [[target]] rows",
+                        row.id,
+                        row.name,
+                        targets.len()
+                    ),
+                ));
+            }
+            if row
+                .provisional_gate
+                .to_ascii_lowercase()
+                .contains("reported")
+                && !targets
+                    .iter()
+                    .any(|t| matches!(t.kind, SloTargetKind::ReportedOnly { .. }))
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): provisional_gate mentions a reported clause without a `kind = \"reported_only\"` [[target]]",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            let op_class = op_costs
+                .class(&row.operation_class)
+                .expect("validated operation_class");
+            let barrier_floor =
+                u128::from(op_class.barrier_count) * u128::from(row.pinned_fsync_p50_us);
+            let mut has_latency = false;
+            for target in &targets {
+                if let SloTargetKind::LatencyPercentile { max_us, .. } = target.kind {
+                    has_latency = true;
+                    if u128::from(max_us) < barrier_floor {
+                        return Err(invalid(
+                            R,
+                            format!(
+                                "derivability law violation on `{}`.{}: max_us ({max_us} us) < barrier_count ({}) * pinned_fsync_p50_us ({} us) = {barrier_floor} us",
+                                row.id,
+                                target.clause,
+                                op_class.barrier_count,
+                                row.pinned_fsync_p50_us
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !has_latency && (row.target_p50_us.is_some() || row.target_p99_us.is_some()) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): carries target_p50_us/target_p99_us without any latency_percentile [[target]] (drop latency targets from rows that do not promise one)",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            if let Some(p50) = row.target_p50_us
+                && !targets.iter().any(|t| {
+                    matches!(
+                        t.kind,
+                        SloTargetKind::LatencyPercentile {
+                            percentile_bps: 5000,
+                            max_us
+                        } if max_us == p50
+                    )
+                })
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): target_p50_us ({p50}) does not match any latency_percentile(5000) [[target]]",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            if let Some(p99) = row.target_p99_us
+                && !targets.iter().any(|t| {
+                    matches!(
+                        t.kind,
+                        SloTargetKind::LatencyPercentile {
+                            percentile_bps: 9900,
+                            max_us
+                        } if max_us == p99
+                    )
+                })
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): target_p99_us ({p99}) does not match any latency_percentile(9900) [[target]]",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            if let Some(max_b) = row.max_bytes_per_leg
+                && !targets.iter().any(
+                    |t| matches!(t.kind, SloTargetKind::Bytes { max_bytes } if max_bytes == max_b),
+                )
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "`{}` (`{}`): max_bytes_per_leg ({max_b}) does not match any bytes [[target]]",
+                        row.id, row.name
+                    ),
+                ));
+            }
+            row.targets = targets;
         }
 
         Ok(Self {
@@ -583,6 +991,16 @@ impl SloRegistry {
             .iter()
             .filter(|r| r.activated)
             .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// Recompute the honest published state (`unmeasured`, `measured, misses target`,
+    /// or `measured, meets target`) for every `[[slo]]` row from `artifacts`.
+    #[must_use]
+    pub fn recompute_states(&self, artifacts: &EvidenceArtifacts) -> Vec<SloRowJudgement> {
+        self.rows
+            .iter()
+            .map(|row| recompute_slo_row_state(row, artifacts, &self.rows))
             .collect()
     }
 }

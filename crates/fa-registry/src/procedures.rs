@@ -24,6 +24,187 @@ const SOLVENCY_V6_SUMMARY_SUFFIX: &str = " Version 6 also partitions the unsched
 
 const INTERCOMPANY_V2_SUMMARY: &str = "Exact intercompany reciprocal balance reconciliation over the accounts holding the `intercompany` account role (registries/account_roles.toml, assigned with fa chart role), per period and unit: a non-zero net reciprocal balance is a finding. Statistical until the kernel pairs intercompany legs at commit (FA-INV-13). Refused when no account holds the role. Version 1 guessed the accounts from code and name tokens.";
 const INTERCOMPANY_V3_SUMMARY: &str = "Native atomic intercompany declarations are checked across the full recorded prefix for reciprocal amounts and entities, unique original pair keys and exact reversal inheritance. Positive live legs on intercompany or intercompany_activity role accounts that lack a declared pair each produce a Critical finding; unrelated legs never cancel. Optional effective_through selects postings before reversal liveness. Declared pairs also enter the population without account roles. Refused when neither a selected declaration nor either role exists. Version 2's aggregate period/unit balance screen remains available only for retained replay. This checks declared native coverage, not cross-book matching, FX differences, consolidation or accounting intent.";
+const PAYROLL_GHOST_V2_SUMMARY: &str = "Ghost-employee and anomalous payroll detector: payroll postings (an entry with a leg on an account holding the `payroll` account role (registries/account_roles.toml, assigned with fa chart role)) citing parties with shared bank/tax identifiers, missing employee master records, or duplicate payroll disbursements to the same party in one period. Refused when no account holds the role. Version 1 guessed payroll from account codes and names and from `payroll` in an external id's system name.";
+const PAYROLL_GHOST_V3_SUMMARY: &str = "Ghost-employee and anomalous payroll detector: inspects per-employee payroll payment legs (entries crediting cash or settling a payroll liability on accounts holding the `payroll` role; pure accrual entries do not add a payment) grouped by payee, unit and amount. Emits separate statistics for same-day duplicate payments to the same payee (High), same-period repeat amounts on different dates (Low), shared bank/tax identifiers across distinct parties (High), payees without an Employee party record (High), payments after a recorded end_date without a later rehire_date (High), and separate Low hygiene counts for weekend dates and self-approved payroll entries. Signals without their required facts in the book are reported as not tested rather than clean. Refused when no account holds the `payroll` role. Version 2 is superseded (it grouped by period/unit/amount without payee, inspected only one leg and lowest party per entry, counted accruals beside payments, and scored weekends/self-approval as High) and remains retained for certificate replay. Version 1 guessed payroll from account codes and names and from `payroll` in an external id's system name.";
+const PONZI_MOTIF_V1_SUMMARY: &str = "Windows in which new investors' money funds payouts to earlier investors (plan §11.4). Cash is the accounts holding the `cash` account role; a subscription is cash in against an Equity account or one holding the `investor_capital` account role, in an entry naming exactly one party, and an investor's cohort is the window_days window of its first subscription, counted from the unit's first. Per window and unit: new money is what investors in that window's cohort subscribed in it, and redemptions are the cash paid in it to investors of earlier cohorts, whatever the contra account. A window is flagged when new money is at least min_coverage_bps of its redemptions: High when the window's operating cash in (cash in that is not a capital movement) is less than the redemptions, otherwise Medium. The statistic is new money over redemptions in basis points, and the finding cites the redemption entries, then the new-money entries. Refused when no account holds the cash role.";
+const PONZI_MOTIF_V2_SUMMARY: &str = "Sliding temporal scan statistic (Naus 1965; Kulldorff 1997; plan §11.4, fa-m35p) detecting windows in which new investors' capital inflows fund payouts to earlier investors regardless of scheme start day. Slides two-pointer windows of registered lengths (7, 14, 30, 60, 90 days up to window_days) across every event start date, selects the strongest window per unit with coverage >= min_coverage_bps, and corrects for multiple windows by shuffling payout dates uniformly across the book's calendar scan_shuffles times from scan_seed to report how often chance equals or exceeds the observed scan score. Reports window start, length, new money, payouts, ratio, operating cash in, and scan-correction p-value. Version 1 (fixed end-to-end window_days grid from the unit's first subscription) remains retained for certificate replay. Refused when no account holds the cash role.";
+const PONZI_MOTIF_V2_COMPLEXITY: &str =
+    "O(legs log legs + scan_lengths × (1 + scan_shuffles) × movements)";
+const PONZI_MOTIF_V1_WINDOW_MEANING: &str = "The cohort and comparison window in civil days, counted from the unit's first subscription; at least 1.";
+const PONZI_MOTIF_V2_WINDOW_MEANING: &str = "Maximum scan window length in civil days (version 2 scans registered lengths up to window_days; version 1 uses a fixed window_days grid from the first subscription); at least 1.";
+
+/// Reconstruct exactly the superseded graph.ponzi_motif v1 row and parameter set (bead fa-m35p).
+pub fn ponzi_motif_v1_document(
+    mut doc: crate::toml::Document,
+) -> Result<crate::toml::Document, RegistryError> {
+    let rows = doc
+        .arrays
+        .get_mut("procedure")
+        .ok_or_else(|| invalid(R, "missing retained graph.ponzi_motif row"))?;
+    let mut matching = rows.iter_mut().filter(|row| {
+        row.get("id").and_then(crate::toml::Value::as_str) == Some("graph.ponzi_motif")
+    });
+    let row = matching
+        .next()
+        .ok_or_else(|| invalid(R, "missing retained graph.ponzi_motif row"))?;
+    if matching.next().is_some()
+        || row.len() != 9
+        || row.get("version").and_then(crate::toml::Value::as_int) != Some(2)
+        || req_str(R, row, "claim")? != "statistical"
+        || req_str(R, row, "evidence")? != "FA-EVID-L65"
+        || req_str(R, row, "tie_break")? != "entry_vid"
+        || req_str(R, row, "complexity")? != PONZI_MOTIF_V2_COMPLEXITY
+        || req_str(R, row, "calibration")? != "uncalibrated"
+        || req_str(R, row, "summary")? != PONZI_MOTIF_V2_SUMMARY
+        || req_str(R, row, "effective_through")? != "optional"
+    {
+        return Err(invalid(R, "unavailable graph.ponzi_motif v2 revision"));
+    }
+    row.insert("version".into(), crate::toml::Value::Int(1));
+    row.insert(
+        "complexity".into(),
+        crate::toml::Value::Str("O(legs log legs)".into()),
+    );
+    row.insert(
+        "summary".into(),
+        crate::toml::Value::Str(PONZI_MOTIF_V1_SUMMARY.into()),
+    );
+
+    let params = doc
+        .arrays
+        .get_mut("parameter")
+        .ok_or_else(|| invalid(R, "missing parameter array"))?;
+    let mut removed_shuffles = 0usize;
+    let mut removed_seed = 0usize;
+    let mut updated_window = 0usize;
+    params.retain_mut(|p| {
+        if p.get("procedure").and_then(crate::toml::Value::as_str) != Some("graph.ponzi_motif") {
+            return true;
+        }
+        match p.get("name").and_then(crate::toml::Value::as_str) {
+            Some("scan_shuffles") => {
+                removed_shuffles += 1;
+                false
+            }
+            Some("scan_seed") => {
+                removed_seed += 1;
+                false
+            }
+            Some("window_days") => {
+                if p.get("meaning").and_then(crate::toml::Value::as_str)
+                    == Some(PONZI_MOTIF_V2_WINDOW_MEANING)
+                {
+                    p.insert(
+                        "meaning".into(),
+                        crate::toml::Value::Str(PONZI_MOTIF_V1_WINDOW_MEANING.into()),
+                    );
+                    updated_window += 1;
+                }
+                true
+            }
+            _ => true,
+        }
+    });
+    if removed_shuffles != 1 || removed_seed != 1 || updated_window != 1 {
+        return Err(invalid(R, "unavailable graph.ponzi_motif v2 parameters"));
+    }
+    Ok(doc)
+}
+
+/// Restore only the known graph.ponzi_motif block in a raw-text certificate epoch.
+pub fn ponzi_motif_v1_registry_text(text: &str) -> Result<String, RegistryError> {
+    let expected = ponzi_motif_v1_document(load(R, text)?)?.canonical_bytes();
+    let v2_block = format!(
+        "[[procedure]]\nid = \"graph.ponzi_motif\"\nversion = 2\nclaim = \"statistical\"\nevidence = \"FA-EVID-L65\"\ntie_break = \"entry_vid\"\ncomplexity = \"{PONZI_MOTIF_V2_COMPLEXITY}\"\ncalibration = \"uncalibrated\"\nsummary = \"{PONZI_MOTIF_V2_SUMMARY}\"\neffective_through = \"optional\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"window_days\"\ndefault = 90\nmeaning = \"{PONZI_MOTIF_V2_WINDOW_MEANING}\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"min_coverage_bps\"\ndefault = 10000\nmeaning = \"The least new money, as basis points of the window's redemptions to earlier investors, that flags it (10000 = new money covers every redemption); at least 1.\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"scan_shuffles\"\ndefault = 199\nmeaning = \"Number of deterministic permutation shuffles across the book's calendar used to compute the multiple-window scan-correction p-value (1..=9999).\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"scan_seed\"\ndefault = 1\nmeaning = \"Recorded non-negative integer seed for deterministic SplitMix64 payout-date shuffling during scan correction (0..=4294967295).\""
+    );
+    let v1_block = format!(
+        "[[procedure]]\nid = \"graph.ponzi_motif\"\nversion = 1\nclaim = \"statistical\"\nevidence = \"FA-EVID-L65\"\ntie_break = \"entry_vid\"\ncomplexity = \"O(legs log legs)\"\ncalibration = \"uncalibrated\"\nsummary = \"{PONZI_MOTIF_V1_SUMMARY}\"\neffective_through = \"optional\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"window_days\"\ndefault = 90\nmeaning = \"{PONZI_MOTIF_V1_WINDOW_MEANING}\"\n\n[[parameter]]\nprocedure = \"graph.ponzi_motif\"\nname = \"min_coverage_bps\"\ndefault = 10000\nmeaning = \"The least new money, as basis points of the window's redemptions to earlier investors, that flags it (10000 = new money covers every redemption); at least 1.\""
+    );
+    if text.matches(&v2_block).count() != 1 {
+        return Err(invalid(R, "unavailable raw graph.ponzi_motif v2 block"));
+    }
+    let out = text.replacen(&v2_block, &v1_block, 1);
+    if load(R, &out)?.canonical_bytes() != expected {
+        return Err(invalid(
+            R,
+            "restored raw graph.ponzi_motif v1 registry drifted from canonical document",
+        ));
+    }
+    Ok(out)
+}
+
+/// Reconstruct exactly the superseded payroll.ghost v2 row (bead fa-r8zg.41).
+/// Other procedures and all unrelated registry fields remain committed.
+pub fn payroll_ghost_v2_document(
+    mut doc: crate::toml::Document,
+) -> Result<crate::toml::Document, RegistryError> {
+    let rows = doc
+        .arrays
+        .get_mut("procedure")
+        .ok_or_else(|| invalid(R, "missing retained payroll.ghost row"))?;
+    let mut matching = rows
+        .iter_mut()
+        .filter(|row| row.get("id").and_then(crate::toml::Value::as_str) == Some("payroll.ghost"));
+    let row = matching
+        .next()
+        .ok_or_else(|| invalid(R, "missing retained payroll.ghost row"))?;
+    if matching.next().is_some()
+        || row.len() != 8
+        || row.get("version").and_then(crate::toml::Value::as_int) != Some(3)
+        || req_str(R, row, "claim")? != "statistical"
+        || req_str(R, row, "evidence")? != "FA-EVID-L47"
+        || req_str(R, row, "tie_break")? != "entry_vid"
+        || req_str(R, row, "complexity")? != "O(legs log legs)"
+        || req_str(R, row, "calibration")? != "uncalibrated"
+        || req_str(R, row, "summary")? != PAYROLL_GHOST_V3_SUMMARY
+    {
+        return Err(invalid(R, "unavailable payroll.ghost v3 revision"));
+    }
+    row.insert("version".into(), crate::toml::Value::Int(2));
+    row.insert(
+        "summary".into(),
+        crate::toml::Value::Str(PAYROLL_GHOST_V2_SUMMARY.into()),
+    );
+    Ok(doc)
+}
+
+/// Restore only the known payroll.ghost block in a raw-text certificate epoch.
+pub fn payroll_ghost_v2_registry_text(text: &str) -> Result<String, RegistryError> {
+    let expected = payroll_ghost_v2_document(load(R, text)?)?.canonical_bytes();
+    let prefix = "[[procedure]]\nid = \"payroll.ghost\"\n";
+    if text.matches(prefix).count() != 1 {
+        return Err(invalid(R, "unavailable raw payroll.ghost revision"));
+    }
+    let start = text
+        .find(prefix)
+        .ok_or_else(|| invalid(R, "missing raw payroll.ghost row"))?;
+    let tail = &text[start + prefix.len()..];
+    let end = tail
+        .find("\n[[")
+        .map_or(text.len(), |offset| start + prefix.len() + offset);
+    let block = &text[start..end];
+    let summary = format!("summary = \"{PAYROLL_GHOST_V3_SUMMARY}\"\n");
+    for line in ["version = 3\n", summary.as_str()] {
+        if block.matches(line).count() != 1 {
+            return Err(invalid(R, "unavailable raw payroll.ghost fields"));
+        }
+    }
+    let restored = block
+        .replacen("version = 3\n", "version = 2\n", 1)
+        .replacen(
+            &summary,
+            &format!("summary = \"{PAYROLL_GHOST_V2_SUMMARY}\"\n"),
+            1,
+        );
+    let retained = format!("{}{restored}{}", &text[..start], &text[end..]);
+    if load(R, &retained)?.canonical_bytes() != expected {
+        return Err(invalid(
+            R,
+            "retained raw and canonical payroll.ghost registries disagree",
+        ));
+    }
+    Ok(retained)
+}
 
 /// Reconstruct exactly the aggregate intercompany screen's published row.
 /// Other procedures and all unrelated registry fields remain committed.
@@ -1519,5 +1700,42 @@ meaning = "power of ten"
             &MINIMAL.replace("\nversion = 1", "\nversion = 0"),
             "1..=65535",
         );
+    }
+
+    #[test]
+    fn retained_payroll_ghost_v2_restores_exact_row_and_preserves_other_procedures() {
+        let before = payroll_ghost_v2_document(load(R, PROCEDURES).unwrap()).unwrap();
+        let raw = payroll_ghost_v2_registry_text(PROCEDURES).unwrap();
+        assert_eq!(load(R, &raw).unwrap(), before);
+        let row = before.arrays["procedure"]
+            .iter()
+            .find(|row| row.get("id").and_then(crate::toml::Value::as_str) == Some("payroll.ghost"))
+            .unwrap();
+        assert_eq!(
+            row.get("version").and_then(crate::toml::Value::as_int),
+            Some(2)
+        );
+        assert_eq!(
+            row.get("summary").and_then(crate::toml::Value::as_str),
+            Some(PAYROLL_GHOST_V2_SUMMARY)
+        );
+        // Must reject already-restored v2 text instead of silently re-rewriting.
+        assert!(payroll_ghost_v2_document(before).is_err());
+        assert!(payroll_ghost_v2_registry_text(&raw).is_err());
+    }
+
+    #[test]
+    fn retained_ponzi_motif_v1_restores_exact_row_and_parameters() {
+        let before = ponzi_motif_v1_document(load(R, PROCEDURES).unwrap()).unwrap();
+        let raw = ponzi_motif_v1_registry_text(PROCEDURES).unwrap();
+        assert_eq!(load(R, &raw).unwrap(), before);
+        let parsed = Procedures::from_text(&raw).unwrap();
+        let row = parsed.get("graph.ponzi_motif").unwrap();
+        assert_eq!(row.version, 1);
+        assert_eq!(row.complexity, "O(legs log legs)");
+        assert!(row.parameter("scan_shuffles").is_none());
+        assert!(row.parameter("scan_seed").is_none());
+        assert!(ponzi_motif_v1_document(before).is_err());
+        assert!(ponzi_motif_v1_registry_text(&raw).is_err());
     }
 }

@@ -13,6 +13,7 @@ mod costs;
 mod formats;
 mod fx_tracing;
 mod laws;
+pub mod slo;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,11 @@ pub use self::fx_tracing::{
 pub use self::laws::{
     ConversionLawRow, ConversionLaws, IfrsRuleRow, LotLawRow, LotLaws, ReversalTargetClassRow,
     SupersessionKindRow, SupersessionKinds,
+};
+pub use self::slo::{
+    SLO_CONFIDENCE_ALPHA, SloClauseJudgement, SloPublishedState, SloRowJudgement, SloTargetKind,
+    SloTargetRow, exact_binomial_lower_quantile_index, exact_binomial_upper_quantile_index,
+    min_samples_for_quantile_ucb, recompute_slo_row_state, render_performance_states_markdown,
 };
 use crate::invariants::Invariants;
 use crate::toml::{Table, Value};

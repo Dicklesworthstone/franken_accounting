@@ -61,7 +61,7 @@ fn embedded_g0_registries_parse_and_agree_with_code() {
     assert_eq!(tracing_laws.replenishment_modes.len(), 2);
 
     let fx_laws = FxLaws::embedded(&classes).expect("fx_laws.toml");
-    assert_eq!(fx_laws.laws.len(), 11);
+    assert_eq!(fx_laws.laws.len(), 12);
     assert_eq!(fx_laws.application_difference_kinds.len(), 5);
 
     let formats = Formats::embedded().expect("formats.toml");
@@ -354,8 +354,8 @@ fn planted_slo_and_operation_cost_violations_fail() {
 
     // Planted negative 3 (§17 standing law): balance read without watermark disclosure fails.
     let bad_watermark = SLO_TOML.replacen(
-        "name = \"balance_read_watermark\"\ndomain = \"Balance read at watermark (SnapshotQuery class)\"\noperation_class = \"balance_read_at_watermark\"\nclaim_class = \"benchmark\"\ncounting_unit = \"balance_read\"\npinned_fsync_p50_us = 1000\ntarget_p50_us = 10\ntarget_p99_us = 50\nrequires_watermark_disclosure = true",
-        "name = \"balance_read_watermark\"\ndomain = \"Balance read at watermark (SnapshotQuery class)\"\noperation_class = \"balance_read_at_watermark\"\nclaim_class = \"benchmark\"\ncounting_unit = \"balance_read\"\npinned_fsync_p50_us = 1000\ntarget_p50_us = 10\ntarget_p99_us = 50\nrequires_watermark_disclosure = false",
+        "name = \"balance_read_watermark\"\ndomain = \"Balance read at watermark (SnapshotQuery class)\"\noperation_class = \"balance_read_at_watermark\"\nclaim_class = \"benchmark\"\ncounting_unit = \"balance_read\"\npinned_fsync_p50_us = 1000\ntarget_p99_us = 50\nrequires_watermark_disclosure = true",
+        "name = \"balance_read_watermark\"\ndomain = \"Balance read at watermark (SnapshotQuery class)\"\noperation_class = \"balance_read_at_watermark\"\nclaim_class = \"benchmark\"\ncounting_unit = \"balance_read\"\npinned_fsync_p50_us = 1000\ntarget_p99_us = 50\nrequires_watermark_disclosure = false",
         1,
     );
     let err =

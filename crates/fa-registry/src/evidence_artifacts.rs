@@ -77,6 +77,16 @@ pub struct BenchmarkWitness {
     pub host_cpu_model: String,
     pub host_kernel: String,
     pub runner: String,
+    /// Optional repeated-run throughput observations (units/sec) for `throughput` targets.
+    pub throughput_samples_per_sec: Vec<u64>,
+    /// Optional observed bytes-per-leg samples for `bytes` targets.
+    pub bytes_per_leg_samples: Vec<u64>,
+    /// Optional exact pass/fail check outcomes (`(clause, passed)`) for `check` targets.
+    pub check_results: Vec<(String, bool)>,
+    /// Optional per-clause nanosecond samples (`(clause, sorted_samples_ns)`) for multi-latency rows.
+    pub clause_samples_ns: Vec<(String, Vec<u64>)>,
+    /// Optional reference-row nanosecond samples for `ratio` targets.
+    pub ratio_reference_samples_ns: Vec<u64>,
 }
 
 /// Work-witness fields for `kind = "external-oracle"`.
@@ -485,6 +495,21 @@ pub fn verify_claim_artifact_cross_refs(
                 format!(
                     "activated SLO `{}` (`bundle_verify_50mb`) requires scale_witness.bundle_bytes >= 50,000,000, artifact `{art_id}` has {}",
                     row.id, bench.scale_witness.bundle_bytes
+                ),
+            ));
+        }
+        // Always recompute every typed target from the artifact's retained raw samples;
+        // never trust a stored verdict (`fa-r8zg.44`).
+        let judgement = crate::g0::recompute_slo_row_state(row, artifacts, &slo.rows);
+        if judgement.state != crate::g0::SloPublishedState::MeasuredMeetsTarget {
+            return Err(invalid(
+                "slo.toml",
+                format!(
+                    "activated SLO `{}` (`{}`) recomputed state is `{}` from `{art_id}`: {}",
+                    row.id,
+                    row.name,
+                    judgement.state.label(),
+                    judgement.reason
                 ),
             ));
         }
@@ -1172,6 +1197,20 @@ fn parse_witness(
                     ),
                 ));
             }
+            let throughput_samples_per_sec =
+                opt_u64_list(registry, id, table, "throughput_samples_per_sec")?;
+            let bytes_per_leg_samples = opt_u64_list(registry, id, table, "bytes_per_leg_samples")?;
+            let check_results = opt_check_results(registry, id, table, "check_results")?;
+            let clause_samples_ns =
+                opt_clause_samples_ns(registry, id, table, "clause_samples_ns")?;
+            let ratio_reference_samples_ns =
+                opt_u64_list(registry, id, table, "ratio_reference_samples_ns")?;
+            if ratio_reference_samples_ns.windows(2).any(|w| w[0] > w[1]) {
+                return Err(invalid(
+                    registry,
+                    format!("{id}: benchmark ratio_reference_samples_ns must be sorted ascending"),
+                ));
+            }
             Ok(ArtifactWitness::Benchmark(BenchmarkWitness {
                 scale_witness,
                 iterations,
@@ -1181,6 +1220,11 @@ fn parse_witness(
                 host_cpu_model,
                 host_kernel,
                 runner,
+                throughput_samples_per_sec,
+                bytes_per_leg_samples,
+                check_results,
+                clause_samples_ns,
+                ratio_reference_samples_ns,
             }))
         }
         ArtifactKind::ExternalOracle => {
@@ -1652,6 +1696,110 @@ fn req_u64_list(
             )
         })?;
         out.push(n);
+    }
+    Ok(out)
+}
+
+fn opt_u64_list(
+    registry: &'static str,
+    id: &str,
+    table: &Table,
+    key: &str,
+) -> Result<Vec<u64>, RegistryError> {
+    if !table.contains_key(key) {
+        return Ok(Vec::new());
+    }
+    req_u64_list(registry, id, table, key)
+}
+
+fn opt_check_results(
+    registry: &'static str,
+    id: &str,
+    table: &Table,
+    key: &str,
+) -> Result<Vec<(String, bool)>, RegistryError> {
+    if !table.contains_key(key) {
+        return Ok(Vec::new());
+    }
+    let items = req_str_list_owned(registry, id, table, key)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some((clause, verdict)) = item.split_once('=') else {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` item `{item}` must have format `clause=pass|fail`"),
+            ));
+        };
+        let passed = match verdict {
+            "pass" => true,
+            "fail" => false,
+            other => {
+                return Err(invalid(
+                    registry,
+                    format!(
+                        "{id}: `{key}` clause `{clause}` has invalid verdict `{other}` (expected `pass` or `fail`)"
+                    ),
+                ));
+            }
+        };
+        if clause.trim().is_empty() {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` clause name must not be empty"),
+            ));
+        }
+        out.push((clause.to_string(), passed));
+    }
+    Ok(out)
+}
+
+fn opt_clause_samples_ns(
+    registry: &'static str,
+    id: &str,
+    table: &Table,
+    key: &str,
+) -> Result<Vec<(String, Vec<u64>)>, RegistryError> {
+    if !table.contains_key(key) {
+        return Ok(Vec::new());
+    }
+    let items = req_str_list_owned(registry, id, table, key)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some((clause, nums_str)) = item.split_once(':') else {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` item `{item}` must have format `clause:n1,n2,...`"),
+            ));
+        };
+        if clause.trim().is_empty() {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` clause name must not be empty"),
+            ));
+        }
+        let mut samples = Vec::new();
+        for tok in nums_str.split(',').filter(|s| !s.trim().is_empty()) {
+            let n = tok.trim().parse::<u64>().map_err(|_| {
+                invalid(
+                    registry,
+                    format!("{id}: `{key}` clause `{clause}` contains non-u64 `{tok}`"),
+                )
+            })?;
+            samples.push(n);
+        }
+        if samples.is_empty() {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` clause `{clause}` must contain at least one sample"),
+            ));
+        }
+        if samples.windows(2).any(|w| w[0] > w[1]) {
+            return Err(invalid(
+                registry,
+                format!("{id}: `{key}` clause `{clause}` samples must be sorted ascending"),
+            ));
+        }
+        out.push((clause.to_string(), samples));
     }
     Ok(out)
 }

@@ -36,6 +36,66 @@ const ROW_KEYS: [&str; 15] = [
     "clean_rate_upper_bps",
 ];
 
+const EXEMPT_KEYS: [&str; 3] = ["id", "category", "reason"];
+const UNCALIBRATED_KEYS: [&str; 3] = ["id", "owner_bead", "reason"];
+
+/// Why binary fraud-label precision and recall do not apply to an exempt procedure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExemptionCategory {
+    InvariantReconciliation,
+    CertifiedComputation,
+    DeterministicListing,
+}
+
+impl ExemptionCategory {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvariantReconciliation => "invariant_reconciliation",
+            Self::CertifiedComputation => "certified_computation",
+            Self::DeterministicListing => "deterministic_listing",
+        }
+    }
+
+    fn parse(raw: &str, id: &str) -> Result<Self, RegistryError> {
+        match raw {
+            "invariant_reconciliation" => Ok(Self::InvariantReconciliation),
+            "certified_computation" => Ok(Self::CertifiedComputation),
+            "deterministic_listing" => Ok(Self::DeterministicListing),
+            other => Err(invalid(
+                R,
+                format!(
+                    "{id}: unknown exemption category `{other}` (expected invariant_reconciliation, certified_computation, or deterministic_listing)"
+                ),
+            )),
+        }
+    }
+}
+
+/// A registered procedure for which precision/recall over fraud labels does not apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationExemption {
+    pub id: String,
+    pub category: ExemptionCategory,
+    pub reason: String,
+}
+
+/// A registered statistical detector not yet measured on a labeled corpus, with a live owner bead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UncalibratedProcedure {
+    pub id: String,
+    pub owner_bead: String,
+    pub reason: String,
+}
+
+/// The complete calibration disposition of any registered Lantern procedure (`fa-4psc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationDisposition<'a> {
+    Measured(&'a CalibrationRow),
+    Exempt(&'a CalibrationExemption),
+    Uncalibrated(&'a UncalibratedProcedure),
+}
+
 /// One procedure's measurement. Counts are entries: a flagged entry is one a
 /// finding cites. Over the fraud scenarios a flagged labeled entry is a true
 /// positive, a flagged unlabeled one a false positive and a missed labeled
@@ -71,11 +131,18 @@ pub struct LanternCalibration {
     pub artifact: Option<String>,
     /// Ascending by procedure id.
     pub rows: Vec<CalibrationRow>,
+    /// Procedures where precision/recall over fraud labels does not apply, ascending by id.
+    pub exempt: Vec<CalibrationExemption>,
+    /// Statistical detectors not yet measured on a labeled corpus, ascending by id.
+    pub uncalibrated: Vec<UncalibratedProcedure>,
 }
 
 impl LanternCalibration {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::from_text(LANTERN_CALIBRATION, &Procedures::embedded()?)
+        let procedures = Procedures::embedded()?;
+        let cal = Self::from_text(LANTERN_CALIBRATION, &procedures)?;
+        cal.verify_all_procedures_accounted_for(&procedures)?;
+        Ok(cal)
     }
 
     pub fn from_text(text: &str, procedures: &Procedures) -> Result<Self, RegistryError> {
@@ -99,7 +166,11 @@ impl LanternCalibration {
                     .ok_or_else(|| invalid(R, "`artifact` must be a string"))?,
             ),
         };
-        if let Some(key) = doc.arrays.keys().find(|k| *k != "procedure") {
+        if let Some(key) = doc
+            .arrays
+            .keys()
+            .find(|k| !matches!(k.as_str(), "procedure" | "exempt" | "uncalibrated"))
+        {
             return Err(invalid(R, format!("unknown table array `[[{key}]]`")));
         }
         if !doc.tables.is_empty() {
@@ -177,17 +248,201 @@ impl LanternCalibration {
                 ),
             ));
         }
-        Ok(Self {
+
+        let mut exempt: Vec<CalibrationExemption> = Vec::new();
+        for t in doc.arrays.get("exempt").unwrap_or(&empty) {
+            if let Some(key) = t.keys().find(|k| !EXEMPT_KEYS.contains(&k.as_str())) {
+                return Err(invalid(
+                    R,
+                    format!("unknown key `{key}` in an [[exempt]] row"),
+                ));
+            }
+            let id = req_str(R, t, "id")?.to_string();
+            let category = ExemptionCategory::parse(req_str(R, t, "category")?, &id)?;
+            let reason = req_str(R, t, "reason")?.trim().to_string();
+            if reason.is_empty() {
+                return Err(invalid(
+                    R,
+                    format!("{id}: exempt procedure must carry a non-empty reason"),
+                ));
+            }
+            if let Some(last) = exempt.last()
+                && last.id >= id
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "exempt rows are strictly ascending by id: `{id}` follows `{}`",
+                        last.id
+                    ),
+                ));
+            }
+            let Some(procedure) = procedures.get(&id) else {
+                return Err(invalid(R, format!("{id}: not a registered procedure")));
+            };
+            if procedure.calibration == Calibration::Corpus || measured.contains(id.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!("{id}: already measured as corpus-calibrated; cannot also be exempt"),
+                ));
+            }
+            exempt.push(CalibrationExemption {
+                id,
+                category,
+                reason,
+            });
+        }
+        let exempt_ids: BTreeSet<&str> = exempt.iter().map(|e| e.id.as_str()).collect();
+
+        let mut uncalibrated: Vec<UncalibratedProcedure> = Vec::new();
+        for t in doc.arrays.get("uncalibrated").unwrap_or(&empty) {
+            if let Some(key) = t.keys().find(|k| !UNCALIBRATED_KEYS.contains(&k.as_str())) {
+                return Err(invalid(
+                    R,
+                    format!("unknown key `{key}` in an [[uncalibrated]] row"),
+                ));
+            }
+            let id = req_str(R, t, "id")?.to_string();
+            let owner_bead = req_str(R, t, "owner_bead")?.trim().to_string();
+            if !owner_bead.starts_with("fa-") || owner_bead.len() <= 3 {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "{id}: uncalibrated procedure must name a valid owner_bead (`fa-...`), got `{owner_bead}`"
+                    ),
+                ));
+            }
+            let reason = req_str(R, t, "reason")?.trim().to_string();
+            if reason.is_empty() {
+                return Err(invalid(
+                    R,
+                    format!("{id}: uncalibrated procedure must carry a non-empty reason"),
+                ));
+            }
+            if let Some(last) = uncalibrated.last()
+                && last.id >= id
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "uncalibrated rows are strictly ascending by id: `{id}` follows `{}`",
+                        last.id
+                    ),
+                ));
+            }
+            let Some(procedure) = procedures.get(&id) else {
+                return Err(invalid(R, format!("{id}: not a registered procedure")));
+            };
+            if procedure.calibration != Calibration::Uncalibrated {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "{id}: listed as [[uncalibrated]], but procedures.toml does not say calibration = \"uncalibrated\""
+                    ),
+                ));
+            }
+            if measured.contains(id.as_str()) || exempt_ids.contains(id.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!("{id}: appears in multiple calibration dispositions"),
+                ));
+            }
+            uncalibrated.push(UncalibratedProcedure {
+                id,
+                owner_bead,
+                reason,
+            });
+        }
+
+        let cal = Self {
             seeds,
             scale,
             artifact,
             rows,
-        })
+            exempt,
+            uncalibrated,
+        };
+        if !cal.exempt.is_empty() || !cal.uncalibrated.is_empty() {
+            cal.verify_all_procedures_accounted_for(procedures)?;
+        }
+        Ok(cal)
+    }
+
+    /// Enforce totality: every procedure in `procedures.toml` appears in exactly
+    /// one of `[[procedure]]` (measured), `[[exempt]]` (with category & reason),
+    /// or `[[uncalibrated]]` (with owner bead & reason).
+    pub fn verify_all_procedures_accounted_for(
+        &self,
+        procedures: &Procedures,
+    ) -> Result<(), RegistryError> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for r in &self.rows {
+            if !seen.insert(r.id.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!("{}: duplicate calibration disposition", r.id),
+                ));
+            }
+        }
+        for e in &self.exempt {
+            if !seen.insert(e.id.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!("{}: appears in multiple calibration dispositions", e.id),
+                ));
+            }
+        }
+        for u in &self.uncalibrated {
+            if !seen.insert(u.id.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!("{}: appears in multiple calibration dispositions", u.id),
+                ));
+            }
+        }
+        if let Some(missing) = procedures
+            .rows
+            .iter()
+            .find(|p| !seen.contains(p.id.as_str()))
+        {
+            return Err(invalid(
+                R,
+                format!(
+                    "{}: registered in procedures.toml but not accounted for in lantern_calibration.toml (must be [[procedure]], [[exempt]], or [[uncalibrated]])",
+                    missing.id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     #[must_use]
     pub fn row(&self, id: &str) -> Option<&CalibrationRow> {
         self.rows.iter().find(|r| r.id == id)
+    }
+
+    #[must_use]
+    pub fn exemption(&self, id: &str) -> Option<&CalibrationExemption> {
+        self.exempt.iter().find(|e| e.id == id)
+    }
+
+    #[must_use]
+    pub fn uncalibrated_row(&self, id: &str) -> Option<&UncalibratedProcedure> {
+        self.uncalibrated.iter().find(|u| u.id == id)
+    }
+
+    #[must_use]
+    pub fn disposition(&self, id: &str) -> Option<CalibrationDisposition<'_>> {
+        if let Some(r) = self.row(id) {
+            return Some(CalibrationDisposition::Measured(r));
+        }
+        if let Some(e) = self.exemption(id) {
+            return Some(CalibrationDisposition::Exempt(e));
+        }
+        if let Some(u) = self.uncalibrated_row(id) {
+            return Some(CalibrationDisposition::Uncalibrated(u));
+        }
+        None
     }
 }
 
