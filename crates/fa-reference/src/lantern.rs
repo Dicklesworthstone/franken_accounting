@@ -1670,6 +1670,1254 @@ pub fn paid_fold(
         .collect()
 }
 
+// ===========================================================================
+// Independent naive oracles written strictly from `registries/procedures.toml`
+// (bead `fa-r8zg.45`: accusing detectors + solvency/preference/distribution).
+// Zero `fa-lantern`, `fa-money`, or `fa-model` imports; `std` + `fa-time` +
+// `crate::Int` exact arithmetic only.
+// ===========================================================================
+
+/// Per-employee payroll leg extracted for `naive_payroll_ghost`
+/// (`registries/procedures.toml` `payroll.ghost` v3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayrollPaymentRow {
+    pub entry_id: u128,
+    pub date: DateDay,
+    pub period: String,
+    pub payee_id: u128,
+    pub unit: u32,
+    pub amount: i128,
+    /// True iff the entry credits cash or settles a payroll liability (pure
+    /// accrual entries have `is_payment = false` and are excluded).
+    pub is_payment: bool,
+    pub preparer: u128,
+    pub approvers: Vec<u128>,
+}
+
+/// Party metadata for `naive_payroll_ghost`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayrollPartyMeta {
+    pub is_employee: bool,
+    pub bank_account: Option<String>,
+    pub tax_id: Option<String>,
+    pub end_date: Option<DateDay>,
+    pub rehire_date: Option<DateDay>,
+}
+
+/// Independent naive output for `payroll.ghost` v3 (`procedures.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NaivePayrollGhostReport {
+    /// High: `(payee_id, unit, amount, date)` groups with >= 2 distinct entries.
+    pub same_day_duplicates: Vec<(u128, u32, i128, DateDay, Vec<u128>)>,
+    /// Low: `(payee_id, period, unit, amount)` groups with >= 2 distinct dates.
+    pub same_period_repeats: Vec<(u128, String, u32, i128, Vec<u128>)>,
+    /// High: shared normalized bank/tax identifier -> sorted distinct payee IDs.
+    pub shared_identifiers: Vec<(String, Vec<u128>)>,
+    /// High: payees paid without an Employee party record.
+    pub non_employee_payees: Vec<u128>,
+    /// High: `(entry_id, payee_id)` paid after recorded `end_date` without later `rehire_date`.
+    pub post_termination_payments: Vec<(u128, u128)>,
+    /// Low: distinct payment entries dated on Saturday or Sunday.
+    pub weekend_entries: Vec<u128>,
+    /// Low: distinct payment entries whose approvers include their preparer.
+    pub self_approved_entries: Vec<u128>,
+    /// Signal names that had no input facts to test.
+    pub untested_signals: Vec<&'static str>,
+}
+
+/// Independent naive oracle for `payroll.ghost` v3, written strictly from
+/// `registries/procedures.toml` (`fa-r8zg.45`).
+#[must_use]
+pub fn naive_payroll_ghost(
+    rows: &[PayrollPaymentRow],
+    parties: &BTreeMap<u128, PayrollPartyMeta>,
+) -> NaivePayrollGhostReport {
+    let mut out = NaivePayrollGhostReport::default();
+    let payments: Vec<&PayrollPaymentRow> = rows.iter().filter(|r| r.is_payment).collect();
+
+    type PeriodRepeatKey = (u128, String, u32, i128);
+    type PeriodRepeatVal = (BTreeSet<DateDay>, BTreeSet<u128>);
+    // 1. Same-day duplicate payments to the same payee (High).
+    let mut by_day: BTreeMap<(u128, u32, i128, DateDay), BTreeSet<u128>> = BTreeMap::new();
+    // 2. Same-period repeat amounts to the same payee on different dates (Low).
+    let mut by_period: BTreeMap<PeriodRepeatKey, PeriodRepeatVal> = BTreeMap::new();
+    let mut paid_payees: BTreeSet<u128> = BTreeSet::new();
+    let mut weekend_set: BTreeSet<u128> = BTreeSet::new();
+    let mut self_approved_set: BTreeSet<u128> = BTreeSet::new();
+    let mut post_term_set: BTreeSet<(u128, u128)> = BTreeSet::new();
+
+    for p in &payments {
+        paid_payees.insert(p.payee_id);
+        by_day
+            .entry((p.payee_id, p.unit, p.amount, p.date))
+            .or_default()
+            .insert(p.entry_id);
+        let slot = by_period
+            .entry((p.payee_id, p.period.clone(), p.unit, p.amount))
+            .or_default();
+        slot.0.insert(p.date);
+        slot.1.insert(p.entry_id);
+
+        if matches!(p.date.weekday(), Weekday::Saturday | Weekday::Sunday) {
+            weekend_set.insert(p.entry_id);
+        }
+        if p.approvers.contains(&p.preparer) {
+            self_approved_set.insert(p.entry_id);
+        }
+        if let Some(meta) = parties.get(&p.payee_id)
+            && let Some(end_day) = meta.end_date
+            && p.date > end_day
+        {
+            let rehired = meta
+                .rehire_date
+                .is_some_and(|rehire| rehire > end_day && rehire <= p.date);
+            if !rehired {
+                post_term_set.insert((p.entry_id, p.payee_id));
+            }
+        }
+    }
+
+    for ((payee, unit, amount, date), entries) in by_day {
+        if entries.len() >= 2 {
+            out.same_day_duplicates.push((
+                payee,
+                unit,
+                amount,
+                date,
+                entries.into_iter().collect(),
+            ));
+        }
+    }
+    for ((payee, period, unit, amount), (dates, entries)) in by_period {
+        if dates.len() >= 2 {
+            out.same_period_repeats.push((
+                payee,
+                period,
+                unit,
+                amount,
+                entries.into_iter().collect(),
+            ));
+        }
+    }
+
+    // 3. Shared bank/tax identifiers across distinct paid parties (High).
+    let mut id_to_payees: BTreeMap<String, BTreeSet<u128>> = BTreeMap::new();
+    let mut any_identifier = false;
+    let mut any_end_date = false;
+    for &payee in &paid_payees {
+        match parties.get(&payee) {
+            None => out.non_employee_payees.push(payee),
+            Some(meta) => {
+                if !meta.is_employee {
+                    out.non_employee_payees.push(payee);
+                }
+                if meta.end_date.is_some() {
+                    any_end_date = true;
+                }
+                if let Some(bank) = meta.bank_account.as_deref().map(str::trim)
+                    && !bank.is_empty()
+                {
+                    any_identifier = true;
+                    id_to_payees
+                        .entry(format!("bank:{}", bank.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(payee);
+                }
+                if let Some(tax) = meta.tax_id.as_deref().map(str::trim)
+                    && !tax.is_empty()
+                {
+                    any_identifier = true;
+                    id_to_payees
+                        .entry(format!("tax:{}", tax.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(payee);
+                }
+            }
+        }
+    }
+    for (ident, owners) in id_to_payees {
+        if owners.len() >= 2 {
+            out.shared_identifiers
+                .push((ident, owners.into_iter().collect()));
+        }
+    }
+
+    out.post_termination_payments = post_term_set.into_iter().collect();
+    out.weekend_entries = weekend_set.into_iter().collect();
+    out.self_approved_entries = self_approved_set.into_iter().collect();
+
+    if !any_identifier {
+        out.untested_signals.push("shared_identifiers");
+    }
+    if !any_end_date {
+        out.untested_signals.push("post_termination_payments");
+    }
+    if payments.iter().all(|p| p.approvers.is_empty()) {
+        out.untested_signals.push("self_approved_entries");
+    }
+    out
+}
+
+/// Directed money-flow hop for `naive_layering` (`graph.layering` v3 and
+/// `graph.party_layering` v3 in `registries/procedures.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayeringTransfer {
+    pub entry_id: u128,
+    pub recorded_seq: u64,
+    pub effective_day: DateDay,
+    pub from: u128,
+    pub to: u128,
+    pub unit: u32,
+    pub entity: String,
+    pub amount: i128,
+}
+
+/// Independent brute-force naive oracle for `graph.layering` v3 and
+/// `graph.party_layering` v3 (`procedures.toml`): finds all simple non-closing
+/// pass-through chains of at least `min_hops` hops within `window_days`,
+/// advancing strictly in `(effective_day, recorded_seq, entry_id)` order, with
+/// each hop forwarding at least `min_passthrough_bps` of the incoming amount.
+#[must_use]
+pub fn naive_layering(
+    transfers: &[LayeringTransfer],
+    min_hops: usize,
+    window_days: i32,
+    min_passthrough_bps: u32,
+) -> Vec<Vec<u128>> {
+    if min_hops < 2 || window_days < 0 {
+        return Vec::new();
+    }
+    let mut by_part: BTreeMap<(u32, String), Vec<&LayeringTransfer>> = BTreeMap::new();
+    for t in transfers {
+        if t.from != t.to && t.amount > 0 {
+            by_part
+                .entry((t.unit, t.entity.clone()))
+                .or_default()
+                .push(t);
+        }
+    }
+
+    let mut found: BTreeSet<Vec<u128>> = BTreeSet::new();
+    let bps = crate::Int::from_i128(i128::from(min_passthrough_bps));
+    let ten_k = crate::Int::from_i128(10_000);
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        edges: &[&LayeringTransfer],
+        start_day: i32,
+        last_idx: usize,
+        visited_nodes: &mut Vec<u128>,
+        path_entries: &mut Vec<u128>,
+        min_hops: usize,
+        window_days: i32,
+        bps: &crate::Int,
+        ten_k: &crate::Int,
+        found: &mut BTreeSet<Vec<u128>>,
+    ) {
+        if path_entries.len() >= min_hops {
+            found.insert(path_entries.clone());
+        }
+        if path_entries.len() >= 8 {
+            return;
+        }
+        let prev = edges[last_idx];
+        let prev_key = (prev.effective_day.0, prev.recorded_seq, prev.entry_id);
+        let lhs_min = crate::Int::from_i128(prev.amount).mul(bps);
+        for (idx, next) in edges.iter().enumerate().skip(last_idx + 1) {
+            let next_key = (next.effective_day.0, next.recorded_seq, next.entry_id);
+            if next_key <= prev_key {
+                continue;
+            }
+            if next.effective_day.0 - start_day > window_days {
+                break;
+            }
+            if next.from != prev.to {
+                continue;
+            }
+            // No round-trip closure or revisited node.
+            if visited_nodes.contains(&next.to) {
+                continue;
+            }
+            // Exact wide check: next.amount * 10_000 >= prev.amount * min_passthrough_bps.
+            let rhs = crate::Int::from_i128(next.amount).mul(ten_k);
+            if rhs < lhs_min {
+                continue;
+            }
+            visited_nodes.push(next.to);
+            path_entries.push(next.entry_id);
+            dfs(
+                edges,
+                start_day,
+                idx,
+                visited_nodes,
+                path_entries,
+                min_hops,
+                window_days,
+                bps,
+                ten_k,
+                found,
+            );
+            path_entries.pop();
+            visited_nodes.pop();
+        }
+    }
+
+    for (_, mut edges) in by_part {
+        edges.sort_by_key(|e| (e.effective_day.0, e.recorded_seq, e.entry_id));
+        for (i, first) in edges.iter().enumerate() {
+            let mut visited = vec![first.from, first.to];
+            let mut path = vec![first.entry_id];
+            dfs(
+                &edges,
+                first.effective_day.0,
+                i,
+                &mut visited,
+                &mut path,
+                min_hops,
+                window_days,
+                &bps,
+                &ten_k,
+                &mut found,
+            );
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Authenticated paired bank transfer for `naive_kiting` (`graph.kiting` v1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KitingTransfer {
+    pub entry_id: u128,
+    pub from_bank: u128,
+    pub to_bank: u128,
+    pub unit: u32,
+    pub entity: String,
+    pub amount: i128,
+    /// Receiver availability = max(credit booking day, credit value day).
+    pub credit_avail_day: DateDay,
+    /// Sender clearance = debit value day.
+    pub debit_clear_day: DateDay,
+}
+
+/// Independent brute-force naive oracle for `graph.kiting` v1 (`procedures.toml`):
+/// bounded simple cycles of `2..=max_hops` distinct bank instruments with identical
+/// `(unit, entity, amount)`, statement-date span <= `window_days`, and nonempty
+/// common float interval (`max(credit_avail_day) <= min(debit_clear_day)`).
+#[must_use]
+pub fn naive_kiting(
+    transfers: &[KitingTransfer],
+    window_days: i32,
+    max_hops: usize,
+    effective_through: Option<DateDay>,
+) -> Vec<Vec<u128>> {
+    if max_hops < 2 || window_days < 1 {
+        return Vec::new();
+    }
+    let mut by_part: BTreeMap<(u32, String, i128), Vec<&KitingTransfer>> = BTreeMap::new();
+    for t in transfers {
+        if t.from_bank != t.to_bank && t.amount > 0 {
+            by_part
+                .entry((t.unit, t.entity.clone(), t.amount))
+                .or_default()
+                .push(t);
+        }
+    }
+
+    let mut cycles: BTreeSet<Vec<u128>> = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        edges: &[&KitingTransfer],
+        start_bank: u128,
+        cur_bank: u128,
+        visited_banks: &mut Vec<u128>,
+        path: &mut Vec<(u128, i32, i32)>,
+        window_days: i32,
+        max_hops: usize,
+        effective_through: Option<DateDay>,
+        cycles: &mut BTreeSet<Vec<u128>>,
+    ) {
+        if path.len() >= max_hops {
+            return;
+        }
+        for e in edges {
+            if e.from_bank != cur_bank {
+                continue;
+            }
+            // Enforce canonical start bank (smallest bank id in cycle).
+            if e.to_bank < start_bank {
+                continue;
+            }
+            if path.iter().any(|(id, _, _)| *id == e.entry_id) {
+                continue;
+            }
+            if e.to_bank == start_bank {
+                if path.len() + 1 >= 2 {
+                    let mut min_avail = e.credit_avail_day.0;
+                    let mut max_avail = e.credit_avail_day.0;
+                    let mut min_clear = e.debit_clear_day.0;
+                    for &(_, a, c) in path.iter() {
+                        min_avail = min_avail.min(a);
+                        max_avail = max_avail.max(a);
+                        min_clear = min_clear.min(c);
+                    }
+                    let span_ok = max_avail - min_avail <= window_days;
+                    let float_ok = max_avail <= min_clear;
+                    let cutoff_ok = effective_through.is_none_or(|cut| max_avail <= cut.0);
+                    if span_ok && float_ok && cutoff_ok {
+                        let mut ids: Vec<u128> = path.iter().map(|(id, _, _)| *id).collect();
+                        ids.push(e.entry_id);
+                        cycles.insert(ids);
+                    }
+                }
+                continue;
+            }
+            if visited_banks.contains(&e.to_bank) {
+                continue;
+            }
+            visited_banks.push(e.to_bank);
+            path.push((e.entry_id, e.credit_avail_day.0, e.debit_clear_day.0));
+            dfs(
+                edges,
+                start_bank,
+                e.to_bank,
+                visited_banks,
+                path,
+                window_days,
+                max_hops,
+                effective_through,
+                cycles,
+            );
+            path.pop();
+            visited_banks.pop();
+        }
+    }
+
+    for (_, mut edges) in by_part {
+        edges.sort_by_key(|e| (e.from_bank, e.to_bank, e.entry_id));
+        let start_banks: BTreeSet<u128> = edges.iter().map(|e| e.from_bank).collect();
+        for start in start_banks {
+            let mut visited = vec![start];
+            let mut path = Vec::new();
+            dfs(
+                &edges,
+                start,
+                start,
+                &mut visited,
+                &mut path,
+                window_days,
+                max_hops,
+                effective_through,
+                &mut cycles,
+            );
+        }
+    }
+    cycles.into_iter().collect()
+}
+
+/// Directed valid-time REA relationship edge (`OWNS`/`CONTROLS`/`RELATED_TO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelatedEdge {
+    pub from: u128,
+    pub to: u128,
+    pub valid_from: DateDay,
+    pub valid_until: Option<DateDay>,
+}
+
+/// Posting row for `naive_related_party_exposure`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelatedPostingRow {
+    pub entry_id: u128,
+    pub effective_day: DateDay,
+    pub unit: u32,
+    pub entity: String,
+    pub referenced_nodes: Vec<u128>,
+    pub debit_exposure: i128,
+}
+
+/// Independent brute-force BFS oracle for `graph.related_party_exposure` v2
+/// (`procedures.toml`): returns sorted `(entry_id, unit, entity, debit_exposure)`
+/// for every live posting referencing a node reachable from `roots` within
+/// `max_depth` valid-time hops active on that posting's effective date.
+#[must_use]
+pub fn naive_related_party_exposure(
+    roots: &[u128],
+    edges: &[RelatedEdge],
+    postings: &[RelatedPostingRow],
+    max_depth: usize,
+) -> Vec<(u128, u32, String, i128)> {
+    let mut out: BTreeMap<(u128, u32, String), i128> = BTreeMap::new();
+    for p in postings {
+        let mut reached: BTreeSet<u128> = BTreeSet::new();
+        let mut frontier: BTreeSet<u128> = roots.iter().copied().collect();
+        for _depth in 0..max_depth {
+            let mut next = BTreeSet::new();
+            for e in edges {
+                if e.valid_from <= p.effective_day
+                    && e.valid_until.is_none_or(|u| p.effective_day < u)
+                    && frontier.contains(&e.from)
+                    && reached.insert(e.to)
+                {
+                    next.insert(e.to);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        if p.referenced_nodes.iter().any(|n| reached.contains(n)) && p.debit_exposure > 0 {
+            let slot = out
+                .entry((p.entry_id, p.unit, p.entity.clone()))
+                .or_insert(0);
+            *slot = slot.saturating_add(p.debit_exposure);
+        }
+    }
+    out.into_iter()
+        .map(|((eid, u, ent), amt)| (eid, u, ent, amt))
+        .collect()
+}
+
+/// Asset-account leg for `naive_shell_signature` (`graph.shell_signature` v2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellLegRow {
+    pub entry_id: u128,
+    pub account: u128,
+    pub is_asset: bool,
+    pub unit: u32,
+    pub entity: String,
+    pub is_debit: bool,
+    pub amount: i128,
+    pub has_document_citation: bool,
+}
+
+/// Independent naive oracle for `graph.shell_signature` v2 (`procedures.toml`):
+/// flags `(account, unit, entity)` partitions on asset accounts with >= 2
+/// distinct postings, zero supporting document citations, and exact pass-through
+/// ratio `min(in, out) * 10_000 >= max(in, out) * min_passthrough_bps`.
+#[must_use]
+pub fn naive_shell_signature(
+    legs: &[ShellLegRow],
+    min_passthrough_bps: u32,
+) -> Vec<(u128, u32, String, i128)> {
+    #[derive(Default)]
+    struct Acc {
+        entries: BTreeSet<u128>,
+        inflow: i128,
+        outflow: i128,
+        any_doc: bool,
+    }
+    let mut parts: BTreeMap<(u128, u32, String), Acc> = BTreeMap::new();
+    for l in legs {
+        if !l.is_asset || l.amount <= 0 {
+            continue;
+        }
+        let acc = parts
+            .entry((l.account, l.unit, l.entity.clone()))
+            .or_default();
+        acc.entries.insert(l.entry_id);
+        if l.has_document_citation {
+            acc.any_doc = true;
+        }
+        if l.is_debit {
+            acc.inflow = acc.inflow.saturating_add(l.amount);
+        } else {
+            acc.outflow = acc.outflow.saturating_add(l.amount);
+        }
+    }
+    let ten_k = crate::Int::from_i128(10_000);
+    let min_bps = crate::Int::from_i128(i128::from(min_passthrough_bps));
+    let mut out = Vec::new();
+    for ((acct, unit, ent), acc) in parts {
+        if acc.entries.len() < 2 || acc.any_doc {
+            continue;
+        }
+        let hi = acc.inflow.max(acc.outflow);
+        let lo = acc.inflow.min(acc.outflow);
+        if hi <= 0 || lo <= 0 {
+            continue;
+        }
+        let lhs = crate::Int::from_i128(lo).mul(&ten_k);
+        let rhs = crate::Int::from_i128(hi).mul(&min_bps);
+        if lhs >= rhs {
+            let (q, _) = lhs.div_rem(&crate::Int::from_i128(hi)).expect("hi > 0");
+            out.push((acct, unit, ent, q.to_i128().unwrap_or(10_000)));
+        }
+    }
+    out
+}
+
+/// Movement kind for `naive_ponzi_motif` (`graph.ponzi_motif` v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PonziMovementKind {
+    Subscription,
+    Redemption,
+    OperatingInflow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PonziMovement {
+    pub entry_id: u128,
+    pub effective_day: DateDay,
+    pub unit: u32,
+    pub party: Option<u128>,
+    pub amount: i128,
+    pub kind: PonziMovementKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NaivePonziWindowFinding {
+    pub unit: u32,
+    pub window_index: i64,
+    pub new_money: i128,
+    pub redemptions: i128,
+    pub operating_in: i128,
+    pub coverage_bps: i128,
+    pub high_severity: bool,
+}
+
+/// Independent naive oracle for `graph.ponzi_motif` v1 (`procedures.toml`).
+#[must_use]
+pub fn naive_ponzi_motif(
+    movements: &[PonziMovement],
+    window_days: i32,
+    min_coverage_bps: u32,
+) -> Vec<NaivePonziWindowFinding> {
+    if window_days < 1 || min_coverage_bps < 1 {
+        return Vec::new();
+    }
+    let mut by_unit: BTreeMap<u32, Vec<&PonziMovement>> = BTreeMap::new();
+    for m in movements {
+        if m.amount > 0 {
+            by_unit.entry(m.unit).or_default().push(m);
+        }
+    }
+    let ten_k = crate::Int::from_i128(10_000);
+    let min_bps = crate::Int::from_i128(i128::from(min_coverage_bps));
+    let mut out = Vec::new();
+
+    for (unit, list) in by_unit {
+        let Some(first_sub_day) = list
+            .iter()
+            .filter(|m| m.kind == PonziMovementKind::Subscription && m.party.is_some())
+            .map(|m| m.effective_day.0)
+            .min()
+        else {
+            continue;
+        };
+        let win_of =
+            |d: i32| -> i64 { i64::from(d - first_sub_day).div_euclid(i64::from(window_days)) };
+        let mut cohort_of: BTreeMap<u128, i64> = BTreeMap::new();
+        for m in &list {
+            if m.kind == PonziMovementKind::Subscription
+                && let Some(p) = m.party
+            {
+                let w = win_of(m.effective_day.0);
+                cohort_of
+                    .entry(p)
+                    .and_modify(|cur| *cur = (*cur).min(w))
+                    .or_insert(w);
+            }
+        }
+        let mut windows: BTreeMap<i64, (i128, i128, i128)> = BTreeMap::new();
+        for m in &list {
+            let w = win_of(m.effective_day.0);
+            let slot = windows.entry(w).or_default();
+            match m.kind {
+                PonziMovementKind::Subscription => {
+                    if let Some(p) = m.party
+                        && cohort_of.get(&p) == Some(&w)
+                    {
+                        slot.0 = slot.0.saturating_add(m.amount);
+                    }
+                }
+                PonziMovementKind::Redemption => {
+                    if let Some(p) = m.party
+                        && cohort_of.get(&p).is_some_and(|&c| c < w)
+                    {
+                        slot.1 = slot.1.saturating_add(m.amount);
+                    }
+                }
+                PonziMovementKind::OperatingInflow => {
+                    slot.2 = slot.2.saturating_add(m.amount);
+                }
+            }
+        }
+        for (w, (new_money, redemptions, operating_in)) in windows {
+            if redemptions <= 0 {
+                continue;
+            }
+            let lhs = crate::Int::from_i128(new_money).mul(&ten_k);
+            let rhs = crate::Int::from_i128(redemptions).mul(&min_bps);
+            if lhs >= rhs {
+                let (q, _) = lhs
+                    .div_rem(&crate::Int::from_i128(redemptions))
+                    .expect("redemptions > 0");
+                out.push(NaivePonziWindowFinding {
+                    unit,
+                    window_index: w,
+                    new_money,
+                    redemptions,
+                    operating_in,
+                    coverage_bps: q.to_i128().unwrap_or(i128::MAX),
+                    high_severity: operating_in < redemptions,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Balance-sheet leg for `naive_solvency_balance_sheet`
+/// (`solvency.balance_sheet_test` v3 in `registries/procedures.toml`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalanceSheetLeg {
+    pub unit: u32,
+    pub effective_day: DateDay,
+    pub is_asset: bool,
+    pub is_liability: bool,
+    pub is_debit: bool,
+    pub mantissa: i128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NaiveBalanceSheetSolvency {
+    pub unit: u32,
+    pub net_assets: i128,
+    pub adjusted_assets: i128,
+    pub net_liabilities: i128,
+    pub deficit: i128,
+    pub insolvent: bool,
+}
+
+/// Independent naive oracle for `solvency.balance_sheet_test` v3
+/// (`procedures.toml`): signed contra-account netting, haircut applied once to
+/// positive net assets only (truncated toward zero in exact wide arithmetic;
+/// negative bases preserved).
+#[must_use]
+pub fn naive_solvency_balance_sheet(
+    legs: &[BalanceSheetLeg],
+    effective_through: Option<DateDay>,
+    fair_value_haircut_bps: u32,
+) -> Vec<NaiveBalanceSheetSolvency> {
+    let mut by_unit: BTreeMap<u32, (crate::Int, crate::Int)> = BTreeMap::new();
+    for l in legs {
+        if let Some(cut) = effective_through
+            && l.effective_day > cut
+        {
+            continue;
+        }
+        let slot = by_unit
+            .entry(l.unit)
+            .or_insert_with(|| (crate::Int::zero(), crate::Int::zero()));
+        let mag = crate::Int::from_i128(l.mantissa);
+        if l.is_asset {
+            if l.is_debit {
+                slot.0 = slot.0.add(&mag);
+            } else {
+                slot.0 = slot.0.sub(&mag);
+            }
+        } else if l.is_liability {
+            if l.is_debit {
+                slot.1 = slot.1.sub(&mag);
+            } else {
+                slot.1 = slot.1.add(&mag);
+            }
+        }
+    }
+    let haircut = crate::Int::from_i128(i128::from(fair_value_haircut_bps.min(10_000)));
+    let ten_k = crate::Int::from_i128(10_000);
+    let mut out = Vec::new();
+    for (unit, (assets_i, liab_i)) in by_unit {
+        let net_assets = assets_i.to_i128().unwrap_or(0);
+        let net_liabilities = liab_i.to_i128().unwrap_or(0);
+        let adjusted_i = if net_assets > 0 {
+            let (cut, _) = assets_i.mul(&haircut).div_rem(&ten_k).expect("10_000 > 0");
+            assets_i.sub(&cut)
+        } else {
+            assets_i
+        };
+        let adjusted_assets = adjusted_i.to_i128().unwrap_or(0);
+        let deficit = liab_i.sub(&adjusted_i).to_i128().unwrap_or(0);
+        out.push(NaiveBalanceSheetSolvency {
+            unit,
+            net_assets,
+            adjusted_assets,
+            net_liabilities,
+            deficit,
+            insolvent: deficit > 0,
+        });
+    }
+    out
+}
+
+/// Scheduled cash-flow event for `naive_solvency_cash_flow`
+/// (`solvency.cash_flow_test` v7 in `registries/procedures.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashFlowEvent {
+    pub unit: u32,
+    pub entity: String,
+    pub day: DateDay,
+    pub is_inflow: bool,
+    pub amount: i128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NaiveCashFlowSolvency {
+    pub unit: u32,
+    pub entity: String,
+    pub starting_cash: i128,
+    pub peak_funding_gap: i128,
+    pub shortfall: bool,
+}
+
+/// Independent naive oracle for `solvency.cash_flow_test` v7 (`procedures.toml`):
+/// nets cash-role accounts per `(unit, entity)` and floors at zero once, then
+/// computes exact peak funding gap across `[as_of, as_of + horizon_days]` under
+/// `same_day_order == 1` (outflows before same-day receipts) or `2` (end-of-day netting).
+#[must_use]
+pub fn naive_solvency_cash_flow(
+    cash_accounts: &[(u32, String, i128)],
+    events: &[CashFlowEvent],
+    as_of: DateDay,
+    horizon_days: i32,
+    same_day_order: u8,
+) -> Vec<NaiveCashFlowSolvency> {
+    let end_day = as_of.0.saturating_add(horizon_days.max(1));
+    let mut cash_by_scope: BTreeMap<(u32, String), i128> = BTreeMap::new();
+    for (unit, ent, bal) in cash_accounts {
+        let slot = cash_by_scope.entry((*unit, ent.clone())).or_insert(0);
+        *slot = slot.saturating_add(*bal);
+    }
+    let mut ev_by_scope: BTreeMap<(u32, String), BTreeMap<i32, (i128, i128)>> = BTreeMap::new();
+    for ev in events {
+        if ev.day.0 < as_of.0 || ev.day.0 > end_day || ev.amount <= 0 {
+            continue;
+        }
+        cash_by_scope
+            .entry((ev.unit, ev.entity.clone()))
+            .or_insert(0);
+        let day_slot = ev_by_scope
+            .entry((ev.unit, ev.entity.clone()))
+            .or_default()
+            .entry(ev.day.0)
+            .or_insert((0, 0));
+        if ev.is_inflow {
+            day_slot.0 = day_slot.0.saturating_add(ev.amount);
+        } else {
+            day_slot.1 = day_slot.1.saturating_add(ev.amount);
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((unit, entity), raw_cash) in cash_by_scope {
+        let starting_cash = raw_cash.max(0);
+        let mut running = starting_cash;
+        let mut peak_gap = 0i128;
+        if let Some(days) = ev_by_scope.get(&(unit, entity.clone())) {
+            for (&_day, &(inflows, outflows)) in days {
+                if same_day_order == 2 {
+                    running = running.saturating_add(inflows).saturating_sub(outflows);
+                    if running < 0 {
+                        peak_gap = peak_gap.max(-running);
+                    }
+                } else {
+                    running = running.saturating_sub(outflows);
+                    if running < 0 {
+                        peak_gap = peak_gap.max(-running);
+                    }
+                    running = running.saturating_add(inflows);
+                }
+            }
+        }
+        out.push(NaiveCashFlowSolvency {
+            unit,
+            entity,
+            starting_cash,
+            peak_funding_gap: peak_gap,
+            shortfall: peak_gap > 0,
+        });
+    }
+    out
+}
+
+/// Creditor transfer input for `naive_lookback_preferences`
+/// (`lookback.preferences` v4, 11 U.S.C. §547(b)–(c)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreferenceTransfer {
+    pub entry_id: u128,
+    pub creditor: u128,
+    pub unit: u32,
+    pub entity: String,
+    pub transfer_day: DateDay,
+    pub invoice_day: Option<DateDay>,
+    pub amount: i128,
+}
+
+/// Subsequent new-value advance under 11 U.S.C. §547(c)(4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewValueAdvance {
+    pub creditor: u128,
+    pub unit: u32,
+    pub entity: String,
+    pub advance_day: DateDay,
+    pub unpaid_amount: i128,
+}
+
+/// Independent naive oracle for `lookback.preferences` v4 (`procedures.toml`):
+/// returns `(creditor, unit, entity, gross_in_window, net_preference_exposure)`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn naive_lookback_preferences(
+    transfers: &[PreferenceTransfer],
+    new_values: &[NewValueAdvance],
+    baseline_days_to_pay: &BTreeMap<(u128, u32, String), i64>,
+    insiders: &BTreeSet<u128>,
+    petition_day: DateDay,
+    window_days: u32,
+    insider_window_days: u32,
+    ordinary_course_tolerance_days: i64,
+    contemporaneous_days: i64,
+) -> Vec<(u128, u32, String, i128, i128)> {
+    let mut by_cred: BTreeMap<(u128, u32, String), Vec<&PreferenceTransfer>> = BTreeMap::new();
+    for t in transfers {
+        if t.amount <= 0 || t.transfer_day > petition_day {
+            continue;
+        }
+        let age = i64::from(petition_day.0) - i64::from(t.transfer_day.0);
+        let limit = if insiders.contains(&t.creditor) {
+            i64::from(insider_window_days)
+        } else {
+            i64::from(window_days)
+        };
+        if age >= 0 && age <= limit {
+            by_cred
+                .entry((t.creditor, t.unit, t.entity.clone()))
+                .or_default()
+                .push(t);
+        }
+    }
+
+    let mut nv_by_cred: BTreeMap<(u128, u32, String), Vec<&NewValueAdvance>> = BTreeMap::new();
+    for nv in new_values {
+        if nv.unpaid_amount > 0 && nv.advance_day <= petition_day {
+            nv_by_cred
+                .entry((nv.creditor, nv.unit, nv.entity.clone()))
+                .or_default()
+                .push(nv);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (key, list) in by_cred {
+        let mut gross = 0i128;
+        let mut timeline: Vec<(i32, u8, u128, i128)> = Vec::new();
+        for t in list {
+            gross = gross.saturating_add(t.amount);
+            let mut defended = false;
+            if let Some(inv_day) = t.invoice_day {
+                let dtp = i64::from(t.transfer_day.0) - i64::from(inv_day.0);
+                // 547(c)(1) contemporaneous exchange.
+                if dtp >= 0 && dtp <= contemporaneous_days {
+                    defended = true;
+                }
+                // 547(c)(2) ordinary course of business.
+                if !defended
+                    && let Some(&base_dtp) = baseline_days_to_pay.get(&key)
+                    && (dtp - base_dtp).abs() <= ordinary_course_tolerance_days
+                {
+                    defended = true;
+                }
+            }
+            if !defended {
+                timeline.push((t.transfer_day.0, 0, t.entry_id, t.amount));
+            }
+        }
+        if let Some(nvs) = nv_by_cred.get(&key) {
+            for (idx, nv) in nvs.iter().enumerate() {
+                timeline.push((nv.advance_day.0, 1, idx as u128, nv.unpaid_amount));
+            }
+        }
+        // Chronological 547(c)(4) subsequent-new-value netting: transfers before
+        // same-day new value; new value cannot create a negative exposure carry.
+        timeline.sort();
+        let mut exposure = 0i128;
+        for (_, kind, _, amt) in timeline {
+            if kind == 0 {
+                exposure = exposure.saturating_add(amt);
+            } else {
+                exposure = exposure.saturating_sub(amt).max(0);
+            }
+        }
+        out.push((key.0, key.1, key.2, gross, exposure));
+    }
+    out
+}
+
+/// Outflow input for `naive_lookback_fraudulent_transfer`
+/// (`lookback.fraudulent_transfer` v2, 11 U.S.C. §548 & UVTA §9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FraudulentOutflow {
+    pub entry_id: u128,
+    pub day: DateDay,
+    pub amount: i128,
+    pub is_insider: bool,
+    pub book_insolvent_on_day: bool,
+    pub has_corroborated_rev: bool,
+    pub is_manual_or_round: bool,
+}
+
+/// Independent naive oracle for `lookback.fraudulent_transfer` v2
+/// (`procedures.toml`): returns `(entry_id, within_548, badge_count)` for every
+/// outflow within `uvta_days` carrying at least one badge of fraud.
+#[must_use]
+pub fn naive_lookback_fraudulent_transfer(
+    outflows: &[FraudulentOutflow],
+    petition_day: DateDay,
+    section_548_days: u32,
+    uvta_days: u32,
+) -> Vec<(u128, bool, u8)> {
+    let mut out = Vec::new();
+    for o in outflows {
+        if o.amount <= 0 || o.day > petition_day {
+            continue;
+        }
+        let age = i64::from(petition_day.0) - i64::from(o.day.0);
+        if age < 0 || age > i64::from(uvta_days) {
+            continue;
+        }
+        let mut badges = 0u8;
+        if o.is_insider {
+            badges += 1;
+        }
+        if o.book_insolvent_on_day {
+            badges += 1;
+        }
+        if !o.has_corroborated_rev {
+            badges += 1;
+        }
+        if o.is_manual_or_round {
+            badges += 1;
+        }
+        if badges > 0 {
+            out.push((o.entry_id, age <= i64::from(section_548_days), badges));
+        }
+    }
+    out.sort_by_key(|&(id, _, _)| id);
+    out
+}
+
+/// Investor cash/principal flow for `naive_ponzi_net_investment`
+/// (`ponzi.net_investment` v5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvestorFlow {
+    pub investor: u128,
+    pub unit: u32,
+    pub day: DateDay,
+    pub cash_in: i128,
+    pub cash_out: i128,
+    pub transfer_in: i128,
+    pub transfer_out: i128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NaiveInvestorScheduleRow {
+    pub unit: u32,
+    pub investor: u128,
+    pub cash_in: i128,
+    pub cash_out: i128,
+    pub transfer_in: i128,
+    pub transfer_out: i128,
+    pub net_equity: i128,
+    pub cohort: i64,
+}
+
+/// Independent naive oracle for `ponzi.net_investment` v5 (`procedures.toml`).
+#[must_use]
+pub fn naive_ponzi_net_investment(
+    flows: &[InvestorFlow],
+    cohort_window_days: i32,
+) -> Vec<NaiveInvestorScheduleRow> {
+    let width = i64::from(cohort_window_days.max(1));
+    let mut by_unit: BTreeMap<u32, Vec<&InvestorFlow>> = BTreeMap::new();
+    for f in flows {
+        by_unit.entry(f.unit).or_default().push(f);
+    }
+    let mut out = Vec::new();
+    for (unit, list) in by_unit {
+        let Some(earliest_in) = list
+            .iter()
+            .filter(|f| f.cash_in > 0 || f.transfer_in > 0)
+            .map(|f| f.day.0)
+            .min()
+        else {
+            continue;
+        };
+        let mut per_inv: BTreeMap<u128, (i128, i128, i128, i128, Option<i32>)> = BTreeMap::new();
+        for f in list {
+            let slot = per_inv.entry(f.investor).or_insert((0, 0, 0, 0, None));
+            slot.0 = slot.0.saturating_add(f.cash_in);
+            slot.1 = slot.1.saturating_add(f.cash_out);
+            slot.2 = slot.2.saturating_add(f.transfer_in);
+            slot.3 = slot.3.saturating_add(f.transfer_out);
+            if f.cash_in > 0 || f.transfer_in > 0 {
+                slot.4 = Some(slot.4.map_or(f.day.0, |prev| prev.min(f.day.0)));
+            }
+        }
+        for (investor, (ci, co, ti, to, first_in)) in per_inv {
+            let net_equity = ci.saturating_add(ti).saturating_sub(co).saturating_sub(to);
+            let cohort = first_in.map_or(0, |d| i64::from(d - earliest_in).div_euclid(width));
+            out.push(NaiveInvestorScheduleRow {
+                unit,
+                investor,
+                cash_in: ci,
+                cash_out: co,
+                transfer_in: ti,
+                transfer_out: to,
+                net_equity,
+                cohort,
+            });
+        }
+    }
+    out
+}
+
+/// Independent naive oracle for `distribution.pro_rata` v4 (`procedures.toml`):
+/// allocates `pool` across net-loser claims `(investor_id, net_loss > 0)` under
+/// exact Hamilton LargestRemainder (ties broken by smallest `investor_id`).
+#[must_use]
+pub fn naive_distribution_pro_rata(
+    claims: &[(u128, i128)],
+    distributable_pool: i128,
+) -> Vec<(u128, i128)> {
+    let losers: Vec<(u128, i128)> = claims.iter().copied().filter(|&(_, l)| l > 0).collect();
+    if losers.is_empty() || distributable_pool <= 0 {
+        return Vec::new();
+    }
+    let total_loss: i128 = losers.iter().map(|&(_, l)| l).sum();
+    let pool = distributable_pool.min(total_loss);
+    let pool_i = crate::Int::from_i128(pool);
+    let den_i = crate::Int::from_i128(total_loss);
+
+    let mut rows: Vec<(u128, i128, crate::Int)> = losers
+        .iter()
+        .map(|&(id, loss)| {
+            let num = pool_i.mul(&crate::Int::from_i128(loss));
+            let (q, r) = num.div_rem(&den_i).expect("total_loss > 0");
+            (id, q.to_i128().unwrap_or(0), r)
+        })
+        .collect();
+    let allocated: i128 = rows.iter().map(|&(_, q, _)| q).sum();
+    let mut leftover = (pool - allocated) as usize;
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        rows[b]
+            .2
+            .cmp(&rows[a].2)
+            .then_with(|| rows[a].0.cmp(&rows[b].0))
+    });
+    for idx in order {
+        if leftover == 0 {
+            break;
+        }
+        rows[idx].1 += 1;
+        leftover -= 1;
+    }
+    rows.sort_by_key(|&(id, _, _)| id);
+    rows.into_iter().map(|(id, amt, _)| (id, amt)).collect()
+}
+
+/// Independent naive oracle for `distribution.rising_tide` v4 (`procedures.toml`):
+/// equalizes cumulative recovery `(cash_out + dist_i) / cash_in` across
+/// net-loser investors `(investor_id, cash_in, cash_out)` under exact rational
+/// water-level search and Hamilton LargestRemainder.
+#[must_use]
+pub fn naive_distribution_rising_tide(
+    investors: &[(u128, i128, i128)],
+    distributable_pool: i128,
+) -> Vec<(u128, i128)> {
+    let mut losers: Vec<(u128, i128, i128)> = investors
+        .iter()
+        .copied()
+        .filter(|&(_, ci, co)| ci > 0 && co >= 0 && ci > co)
+        .collect();
+    if losers.is_empty() || distributable_pool <= 0 {
+        return Vec::new();
+    }
+    let total_loss: i128 = losers.iter().map(|&(_, ci, co)| ci - co).sum();
+    let pool = distributable_pool.min(total_loss);
+    if pool == total_loss {
+        losers.sort_by_key(|&(id, _, _)| id);
+        return losers
+            .into_iter()
+            .map(|(id, ci, co)| (id, ci - co))
+            .collect();
+    }
+
+    // Sort by prior recovery ratio `co / ci` ascending using exact wide cross-multiplication.
+    losers.sort_by(|a, b| {
+        let lhs = crate::Int::from_i128(a.2).mul(&crate::Int::from_i128(b.1));
+        let rhs = crate::Int::from_i128(b.2).mul(&crate::Int::from_i128(a.1));
+        lhs.cmp(&rhs).then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Find exact active prefix `0..active_len` whose water level W = (pool + sum co) / (sum ci)
+    // satisfies `co_k / ci_k < W` for all `k < active_len` and `W <= co_k / ci_k` for `k >= active_len`.
+    let mut active_len = 0usize;
+    let mut sum_ci = crate::Int::zero();
+    let mut sum_co = crate::Int::zero();
+    let pool_i = crate::Int::from_i128(pool);
+    for (idx, &(_, ci, co)) in losers.iter().enumerate() {
+        let cand_ci = sum_ci.add(&crate::Int::from_i128(ci));
+        let cand_co = sum_co.add(&crate::Int::from_i128(co));
+        let w_num = pool_i.add(&cand_co);
+        // Check if this investor's prior ratio `co / ci` is strictly below water level `w_num / cand_ci`:
+        // `co * cand_ci < w_num * ci`.
+        let inv_lhs = crate::Int::from_i128(co).mul(&cand_ci);
+        let inv_rhs = w_num.mul(&crate::Int::from_i128(ci));
+        if idx == 0 || inv_lhs < inv_rhs {
+            sum_ci = cand_ci;
+            sum_co = cand_co;
+            active_len = idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    let w_num = pool_i.add(&sum_co);
+    let w_den = sum_ci;
+    let mut allocs: Vec<(u128, i128, crate::Int)> = Vec::with_capacity(losers.len());
+    for &(id, ci, co) in &losers[..active_len] {
+        // Exact rational entitlement: `(w_num * ci - co * w_den) / w_den`.
+        let num = w_num
+            .mul(&crate::Int::from_i128(ci))
+            .sub(&crate::Int::from_i128(co).mul(&w_den));
+        let (q, r) = num.div_rem(&w_den).expect("w_den > 0");
+        allocs.push((id, q.to_i128().unwrap_or(0), r));
+    }
+    let allocated: i128 = allocs.iter().map(|&(_, q, _)| q).sum();
+    let mut leftover = (pool - allocated) as usize;
+    let mut order: Vec<usize> = (0..allocs.len()).collect();
+    order.sort_by(|&a, &b| {
+        allocs[b]
+            .2
+            .cmp(&allocs[a].2)
+            .then_with(|| allocs[a].0.cmp(&allocs[b].0))
+    });
+    for idx in order {
+        if leftover == 0 {
+            break;
+        }
+        allocs[idx].1 += 1;
+        leftover -= 1;
+    }
+    for &(id, _, _) in &losers[active_len..] {
+        allocs.push((id, 0, crate::Int::zero()));
+    }
+    allocs.sort_by_key(|&(id, _, _)| id);
+    allocs.into_iter().map(|(id, amt, _)| (id, amt)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

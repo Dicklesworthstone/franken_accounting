@@ -23,13 +23,17 @@
 
 pub mod admissibility;
 pub mod canon;
+pub mod closing;
 pub mod consolidation;
+pub mod document_places;
 pub mod equity;
 pub mod evidence;
 pub mod external_subledger;
 pub mod fx;
 pub mod lantern;
+pub mod lifecycle;
 pub mod lots;
+pub mod progress;
 pub mod rea;
 pub mod read_scope;
 pub mod reconciliation;
@@ -2162,6 +2166,107 @@ impl Oracle {
         }
     }
 
+    /// Read-only check that the swapped legs of `target` pass account
+    /// effectivity and balance limits in `s.period` (`fa-r8zg.33` item 4).
+    fn reversal_accounts_and_limits_ok(&self, target: usize, s: &ScheduleState) -> bool {
+        let Some(original) = self.journal.get(target) else {
+            return false;
+        };
+        let swapped: Vec<Leg> = original
+            .legs
+            .iter()
+            .map(|l| Leg {
+                side: l.side.flipped(),
+                ..l.clone()
+            })
+            .collect();
+        for l in &swapped {
+            let Some(a) = self.accounts.get(&l.account) else {
+                return false;
+            };
+            if !a.is_leaf {
+                return false;
+            }
+            if let Some(&(opened, closed, _)) = self.account_effectivity.get(&l.account)
+                && (opened.is_some_and(|o| s.reverse_on < o)
+                    || closed.is_some_and(|c| s.reverse_on >= c))
+            {
+                return false;
+            }
+            if !self.units.contains(&l.unit) || a.unit.is_some_and(|u| u != l.unit) {
+                return false;
+            }
+        }
+        let mut order: Vec<(String, Option<String>)> = Vec::new();
+        for l in &swapped {
+            if let Some(limit) = self.limits.get(&l.account) {
+                let key = (
+                    l.account.clone(),
+                    limit.per_period.then(|| s.period.clone()),
+                );
+                if !order.contains(&key) {
+                    order.push(key);
+                }
+            }
+        }
+        for (account, cell_period) in &order {
+            let limit = &self.limits[account];
+            let before = self.availability_in(account, cell_period.as_deref());
+            let mut after = before.clone();
+            for l in swapped.iter().filter(|l| &l.account == account) {
+                let m = Int::from_i128(l.mantissa);
+                match l.side {
+                    Side::Debit => after.debits_posted = after.debits_posted.add(&m),
+                    Side::Credit => after.credits_posted = after.credits_posted.add(&m),
+                }
+            }
+            if [
+                &after.debits_posted,
+                &after.credits_posted,
+                &after.debits_pending,
+                &after.credits_pending,
+            ]
+            .iter()
+            .any(|v| v.to_i128().is_none())
+            {
+                return false;
+            }
+            let lu = |a: &Availability| {
+                let (n, o, pin, pout) = match limit.normal {
+                    Side::Debit => (
+                        &a.debits_posted,
+                        &a.credits_posted,
+                        &a.debits_pending,
+                        &a.credits_pending,
+                    ),
+                    Side::Credit => (
+                        &a.credits_posted,
+                        &a.debits_posted,
+                        &a.credits_pending,
+                        &a.debits_pending,
+                    ),
+                };
+                let net = n.sub(o);
+                (net.sub(pout), net.add(pin))
+            };
+            let (l0, u0) = lu(&before);
+            let (l1, u1) = lu(&after);
+            if let Some(lower) = limit.lower
+                && l1.sub(&l0).is_negative()
+                && l1.sub(&Int::from_i128(lower)).is_negative()
+            {
+                return false;
+            }
+            if let Some(upper) = limit.upper
+                && u0.sub(&u1).is_negative()
+                && Int::from_i128(upper).sub(&u1).is_negative()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Every live schedule whose date the latest tick has reached, in target
     /// order, with where it stands (the kernel's `due_reversals`).
     #[must_use]
@@ -2185,7 +2290,9 @@ impl Oracle {
                 };
                 let live_applications =
                     (0..self.journal[*target].legs.len()).any(|i| self.applied_to(*target, i) != 0);
-                let status = if status == Reached::Due && live_applications {
+                let status = if status == Reached::Due
+                    && (live_applications || !self.reversal_accounts_and_limits_ok(*target, s))
+                {
                     Reached::Blocked
                 } else {
                     status
@@ -2196,9 +2303,10 @@ impl Oracle {
     }
 
     /// One scheduled-reversal sweep batch (plan §7.6 rule (a), §5.4 cursor
-    /// discipline): up to `max_batch` reached schedules whose periods exist
-    /// and are not Future, after the cursor when it belongs to the latest
-    /// tick, each minted or blocked; then the cursor moves to the last.
+    /// discipline, `fa-r8zg.33` item 4): mint up to `max_batch` runnable
+    /// schedules after the cursor when it belongs to the latest tick; blocked
+    /// reversals never consume batch capacity and never advance the cursor
+    /// when nothing minted.
     pub fn sweep_reversals_batch(
         &mut self,
         max_batch: usize,
@@ -2216,30 +2324,66 @@ impl Oracle {
             Some((t, last)) if t == tick_index => Some(last),
             _ => None,
         };
-        let reached: Vec<usize> = self
-            .reached_reversals()
-            .into_iter()
-            .filter(|(_, s)| *s != Reached::Waiting)
-            .map(|(t, _)| t)
-            .filter(|t| after.is_none_or(|a| *t > a))
-            .collect();
-        let take = reached.len().min(max_batch);
-        if take == 0 {
-            return Ok(None);
-        }
-        let (mut minted, mut blocked) = (Vec::new(), Vec::new());
-        for &target in &reached[..take] {
-            match self.mint_scheduled(target) {
-                Some(index) => minted.push((target, index)),
-                None => blocked.push(target),
+        let mut due = Vec::new();
+        let mut pre_blocked = Vec::new();
+        for (target, status) in self.reached_reversals() {
+            match status {
+                Reached::Due => {
+                    if after.is_none_or(|a| target > a) {
+                        due.push(target);
+                    }
+                }
+                Reached::Blocked => pre_blocked.push(target),
+                Reached::Waiting => {}
             }
         }
-        self.schedule_cursor = Some((tick_index, reached[take - 1]));
+        if due.is_empty() {
+            if pre_blocked.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(ReversalSweep {
+                tick: self.ticks[tick_index],
+                minted: Vec::new(),
+                blocked: pre_blocked,
+                remaining: 0,
+            }));
+        }
+        let (mut minted, mut runtime_blocked) = (Vec::new(), Vec::new());
+        let mut processed = 0usize;
+        let mut last_minted: Option<usize> = None;
+        for &target in &due {
+            if minted.len() >= max_batch {
+                break;
+            }
+            processed += 1;
+            match self.mint_scheduled(target) {
+                Some(index) => {
+                    minted.push((target, index));
+                    last_minted = Some(target);
+                }
+                None => runtime_blocked.push(target),
+            }
+        }
+        let mut blocked = pre_blocked;
+        blocked.extend(runtime_blocked);
+        if minted.is_empty() {
+            if blocked.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(ReversalSweep {
+                tick: self.ticks[tick_index],
+                minted: Vec::new(),
+                blocked,
+                remaining: 0,
+            }));
+        }
+        let cursor_target = last_minted.unwrap_or(due[processed - 1]);
+        self.schedule_cursor = Some((tick_index, cursor_target));
         Ok(Some(ReversalSweep {
             tick: self.ticks[tick_index],
             minted,
             blocked,
-            remaining: reached.len() - take,
+            remaining: due.len() - processed,
         }))
     }
 

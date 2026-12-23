@@ -209,7 +209,7 @@ mod instant_tests {
                 });
             }
         }
-        if let Some(tick) = visible.iter().find(|tick| tick.source != 0) {
+        if let Some(tick) = visible.iter().find(|tick| ![0, 3].contains(&tick.source)) {
             return Err(InstantResolutionError::UnsupportedSource {
                 recorded_at: tick.recorded_at,
                 source: tick.source,
@@ -319,6 +319,18 @@ mod instant_tests {
             assert_eq!(result.resolved_seq, expected);
             assert_eq!(resolve_instant(&ticks, 105, frontier), Ok(result));
         }
+        let command = [
+            TimeObservation {
+                source: 3,
+                ..observation(10, 100)
+            },
+            observation(13, 110),
+        ];
+        assert_eq!(
+            resolve_instant(&command, 105, 20),
+            literal_resolution(&command, 105, 20)
+        );
+        assert!(literal_resolution(&command, 105, 20).is_ok());
         for ticks in [
             vec![],
             vec![observation(10, 106)],
