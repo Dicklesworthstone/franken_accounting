@@ -46,7 +46,7 @@ pub(super) fn post_rule_population(f: &mut Fixture) -> Vec<VId> {
     for approver in [VId(74), VId(75)] {
         let approved = f
             .runtime
-            .block_on(f.book.approve(
+            .block_on(f.book.approve_with_key(
                 &cx,
                 Capability::embedded(approver, &["approve"]).unwrap(),
                 proposal_digest,

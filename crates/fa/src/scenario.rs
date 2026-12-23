@@ -78,6 +78,26 @@ pub struct ScenarioBook {
     pub view: ScenarioView,
     /// The scratch entry each intent posted, in planning order.
     pub entries: Vec<VId>,
+    /// Recorded trunk period states at `view.body.fork_at` for periods on or
+    /// after `view.body.from` when `view.body.period_rule.opens_periods()`.
+    pub recorded_period_states: Vec<(String, fa_time::PeriodState)>,
+}
+
+impl ScenarioBook {
+    /// Required notice when this scenario treats closed periods as open (`fa-r8zg.39`).
+    #[must_use]
+    pub fn period_rule_notice(&self) -> Option<String> {
+        if self.view.body.period_rule.opens_periods()
+            && let Some(from) = self.view.body.from
+        {
+            Some(fa_journal::scenario::format_period_rule_notice(
+                from,
+                &self.recorded_period_states,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// A recorded counterfactual intent and the scratch entry its rehearsal
@@ -134,6 +154,8 @@ pub struct ScenarioDiff {
     pub intents: usize,
     pub fork_at: CommitSeq,
     pub from: Option<DateDay>,
+    pub period_rule: fa_journal::scenario::ScenarioPeriodRule,
+    pub recorded_period_states: Vec<(String, fa_time::PeriodState)>,
     pub assumptions: Vec<Oid>,
     pub periods: Vec<String>,
     pub activity: bool,
@@ -142,6 +164,23 @@ pub struct ScenarioDiff {
     pub scenario_known_at: CommitSeq,
     /// Only the rows the scenario changes, by account code then unit.
     pub rows: Vec<ScenarioDiffRow>,
+}
+
+impl ScenarioDiff {
+    /// Required notice when this diff's scenario treated closed periods as open (`fa-r8zg.39`).
+    #[must_use]
+    pub fn period_rule_notice(&self) -> Option<String> {
+        if self.period_rule.opens_periods()
+            && let Some(from) = self.from
+        {
+            Some(fa_journal::scenario::format_period_rule_notice(
+                from,
+                &self.recorded_period_states,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 fn unknown(name: &str) -> Refusal {
@@ -698,6 +737,13 @@ impl Book {
             ScenarioReplay::LegacyCertificateV1 => Coordinates::LegacyV1,
         };
         let fork_at = view.body.fork_at;
+        let recorded_period_states = if view.body.period_rule.opens_periods()
+            && let Some(from) = view.body.from
+        {
+            self.recorded_period_states_internal(fork_at, from)?
+        } else {
+            Vec::new()
+        };
         let (book, map, entries) =
             match self.materialize_scenario_scratch(fork_at, coordinates, requests)? {
                 Ok(materialized) => materialized,
@@ -711,7 +757,72 @@ impl Book {
             map,
             view,
             entries,
+            recorded_period_states,
         }))
+    }
+
+    /// Materialize the scenario's full history into a scratch book and derive
+    /// a branch-local year-end close for an `open-for-scenario` branch
+    /// (`fa-r8zg.39` item 5). Trunk periods and balances are never modified.
+    pub fn prepare_year_end_close_for_open_scenario(
+        &mut self,
+        name: &str,
+        request: &fa_journal::closing::YearEndCloseRequest,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::closing::PreparedYearEndClose> {
+        // Authority before observation: an unauthorized caller does not learn
+        // whether the scenario exists.
+        if let Err(refusal) = self.admit_scenario_plan(capability)? {
+            return Ok(Err(refusal));
+        }
+        let Some(view) = self.scenario_internal(name)? else {
+            return Ok(Err(unknown(name)));
+        };
+        if view.body.owner != capability.holder() {
+            return Ok(Err(Refusal::new(
+                code::CAPABILITY,
+                exit::SAFETY,
+                format!(
+                    "scenario `{name}` belongs to principal {:032x}; only its owner can derive a branch reclose",
+                    view.body.owner.0
+                ),
+                "plan §15.2 (a scenario is its owner's counterfactual intent log)",
+                "fork your own scenario with `fa scenario fork <name> --from <date> --periods open-for-scenario --evidence <oid>`",
+            )));
+        }
+        if view.state != fa_journal::ScenarioState::Open {
+            return Ok(Err(Refusal::new(
+                code::SCENARIO_NOT_OPEN,
+                exit::REFUSAL,
+                format!("scenario `{name}` is not open"),
+                "plan §15.2 (only an open scenario accepts new intents)",
+                "fork a new scenario with `fa scenario fork <name>`",
+            )));
+        }
+        let Some(from) = view
+            .body
+            .from
+            .filter(|_| view.body.period_rule.opens_periods())
+        else {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                format!(
+                    "scenario `{name}` uses period rule `{}`; branch-derived year-end reclose requires `--periods open-for-scenario`",
+                    view.body.period_rule.name()
+                ),
+                "plan §15.6.5 / fa-r8zg.39 (derived branch reclose runs only in an open-for-scenario branch)",
+                "fork with `fa scenario fork <name> --from YYYY-MM-DD --periods open-for-scenario --evidence <oid>`, or for a Locked trunk case pass `--review <file> --digest <hex>`",
+            )));
+        };
+        let through = view.intents.len();
+        let mut materialized = match self.materialize(view, through)? {
+            Ok(materialized) => materialized,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        materialized
+            .book
+            .prepare_year_end_close_for_open_scenario_db(request, capability, from)
     }
 
     /// Run `intent` in the open scenario `name`: rehearse it on the
@@ -938,6 +1049,8 @@ impl Book {
             intents: through,
             fork_at,
             from: view.body.from,
+            period_rule: view.body.period_rule,
+            recorded_period_states: scenario.recorded_period_states,
             assumptions: view.assumptions.clone(),
             periods: other.periods.clone(),
             activity,
@@ -978,6 +1091,7 @@ fn scratch_request(
                     fa_journal::FxLawId::SettlementCarryingBasis
                         | fa_journal::FxLawId::SettlementAllocatedCarrying
                         | fa_journal::FxLawId::SettlementSpotCarrying
+                        | fa_journal::FxLawId::CarryingTransfer
                 )
             )
         });
@@ -1172,5 +1286,53 @@ mod tests {
         let trunk = tb(vec![row("1000", 1, 0, 0)]);
         let scenario = tb(vec![row("1000", 1, i128::MIN, 1)]);
         assert!(diff_rows(&trunk, &scenario).is_err());
+    }
+
+    #[test]
+    fn open_for_scenario_diff_notice_and_v2_output_bind_recorded_period_states() {
+        let base = ScenarioDiff {
+            name: "but-for".into(),
+            scenario: VId(77),
+            body_digest: [1; 32],
+            intents_digest: [2; 32],
+            intents: 1,
+            fork_at: CommitSeq(12),
+            from: Some(DateDay::from_ymd(2025, 7, 1).unwrap()),
+            period_rule: fa_journal::scenario::ScenarioPeriodRule::AsRecorded,
+            recorded_period_states: Vec::new(),
+            assumptions: vec![Oid([3; 32])],
+            periods: vec!["FY2025-P07".into()],
+            activity: false,
+            seq_map_digest: [4; 32],
+            scenario_known_at: CommitSeq(15),
+            rows: Vec::new(),
+        };
+        assert_eq!(base.period_rule_notice(), None);
+        let v1_bytes = certificate::output_bytes(&base).unwrap();
+        assert!(
+            v1_bytes
+                .windows(SCENARIO_DIFF_OUTPUT_FORMAT.len())
+                .any(|w| w == SCENARIO_DIFF_OUTPUT_FORMAT.as_bytes())
+        );
+
+        let opened = ScenarioDiff {
+            period_rule: fa_journal::scenario::ScenarioPeriodRule::OpenForScenario,
+            recorded_period_states: vec![
+                ("FY2025-P07".into(), fa_time::PeriodState::Closed),
+                ("FY2025-P08".into(), fa_time::PeriodState::Locked),
+            ],
+            ..base
+        };
+        let notice = opened.period_rule_notice().expect("notice required");
+        assert!(notice.starts_with("Periods from 2025-07-01 are treated as open in this scenario"));
+        assert!(notice.contains("FY2025-P07=Closed"));
+        assert!(notice.contains("FY2025-P08=Locked"));
+        let v2_bytes = certificate::output_bytes(&opened).unwrap();
+        assert_ne!(v1_bytes, v2_bytes);
+        assert!(
+            v2_bytes
+                .windows(certificate::OUTPUT_FORMAT_PERIOD_RULE.len())
+                .any(|w| w == certificate::OUTPUT_FORMAT_PERIOD_RULE.as_bytes())
+        );
     }
 }

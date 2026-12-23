@@ -224,7 +224,7 @@ impl Book {
                 || p.base_totals.is_some()
                 || p.pending.is_some()
                 || !p.supersession.is_empty()
-                || !p.extensions.is_empty()
+                || p.has_effect_extension()
                 || p.legs.len() < 2
                 || p.unit_totals
                     .iter()

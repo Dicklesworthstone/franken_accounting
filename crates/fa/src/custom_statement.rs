@@ -8,7 +8,7 @@ use fa_model::{DecodeError, EncodeError, Reader, Writer};
 use fa_statements::Statement;
 use fa_statements::custom::{
     CustomStatementDefinition, PresentationRoundingSpec, PresentedStatement,
-    apply_presentation_rounding, evaluate_custom,
+    apply_presentation_rounding, evaluate_custom, verify_presented_footing,
 };
 use fgdb::Database;
 use fgdb_types::context::PurposeContexts;
@@ -327,7 +327,7 @@ pub(crate) fn report_at<V: Vfs + Clone>(
             "invalid custom statement selection",
         )));
     }
-    let input = match crate::statements::statement_input(
+    let (input, excluded_quantity_units) = match crate::statements::statement_input(
         db,
         book,
         selection.definition.kind,
@@ -372,13 +372,27 @@ pub(crate) fn report_at<V: Vfs + Clone>(
         )));
     }
     let statement = match evaluate_custom(&selection.definition, &input) {
-        Ok(statement) => statement,
+        Ok(statement) => Statement {
+            excluded_quantity_units,
+            ..statement
+        },
         Err(error) => return Ok(Err(crate::statements::invalid(error.to_string()))),
     };
     let presented = match &selection.presentation {
         None => None,
         Some(spec) => match apply_presentation_rounding(&statement, &selection.definition, spec) {
-            Ok(statement) => Some(statement),
+            Ok(statement) => {
+                // A second calculation of the footing and every rounding
+                // error, before anyone can read or certify the rounded lines.
+                verify_presented_footing(&statement, &selection.definition, spec).map_err(
+                    |error| {
+                        fa_journal::KernelError::Corrupt(format!(
+                            "the rounded statement does not foot: {error}"
+                        ))
+                    },
+                )?;
+                Some(statement)
+            }
             Err(error) => return Ok(Err(crate::statements::invalid(error.to_string()))),
         },
     };

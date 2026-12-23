@@ -8,10 +8,13 @@ use asupersync::fs::Vfs;
 use fa_journal::attestation::{Subject, review_vid};
 use fa_journal::custody::{custody_chain_at, custody_vid};
 use fa_journal::evidence::{document_vid, verify_row};
-use fa_journal::{AttestationClaim, CustodyBody, Document, DocumentRead, KernelError, Refusal};
+use fa_journal::{
+    AttestationClaim, CustodyBody, Document, DocumentRead, KernelError, Refusal,
+    UnitEvolutionState, read_unit_evolution_at,
+};
 use fa_model::json::{self, Json};
 use fa_model::{Id128, IntakeSource, Oid};
-use fa_money::{Amount, UnitRegistry};
+use fa_money::Amount;
 use fa_policy::{Capability, Observes, Profile, Reach};
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::DateDay;
@@ -105,7 +108,7 @@ struct Provenance {
 fn parse(
     bytes: &[u8],
     group: Id128,
-    units: &UnitRegistry,
+    evolution: &UnitEvolutionState,
     provenance: Provenance,
 ) -> Result<NativeAcquisition, Refusal> {
     let root = std::str::from_utf8(bytes)
@@ -147,7 +150,8 @@ fn parse(
         .map_err(|_| invalid("invalid acquisition date"))?;
     let investment_account = code(&root, "investment_account", 64)?;
     let money = |obj: &Json, key: &str| {
-        Amount::parse(text(obj, key)?, units)
+        evolution
+            .parse_amount_on(text(obj, key)?, acquired_on)
             .map_err(|_| invalid(&format!("invalid acquisition {key} amount")))
     };
     let consideration = money(&root, "consideration")?;
@@ -430,25 +434,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(pair) => pair,
             Err(r) => return Ok(Err(r)),
         };
-        let provenance = match self.query(cx, |db, book| {
-            review_at(
+        let (provenance, evolution) = match self.query(cx, |db, book| {
+            let provenance = match review_at(
                 db,
                 book.book_id,
                 at,
                 document,
                 paper.retrieved_by,
                 uploaded_at,
-            )
+            )? {
+                Ok(provenance) => provenance,
+                Err(r) => return Ok(Err(r)),
+            };
+            let evolution = read_unit_evolution_at(db, book.book_id, &book.units, at)?;
+            Ok(Ok((provenance, evolution)))
         })? {
-            Ok(provenance) => provenance,
+            Ok(pair) => pair,
             Err(r) => return Ok(Err(r)),
         };
-        let acquisition = match parse(
-            &paper.bytes,
-            paper.book_id,
-            &self.context().units,
-            provenance,
-        ) {
+        let acquisition = match parse(&paper.bytes, paper.book_id, &evolution, provenance) {
             Ok(acquisition) => acquisition,
             Err(r) => return Ok(Err(r)),
         };
@@ -470,6 +474,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use fa_journal::UnitVersionCutoverRecord;
+    use fa_model::ScaleConversionLaw;
+    use fa_money::{Unit, UnitRegistry};
+
     use super::*;
 
     const PAPER: &str = r#"{
@@ -486,11 +496,27 @@ mod tests {
         ]
     }"#;
 
+    fn genesis_evolution() -> UnitEvolutionState {
+        UnitEvolutionState {
+            units: UnitRegistry::embedded().unwrap(),
+            cutovers: BTreeMap::new(),
+            predecessor_of: BTreeMap::new(),
+            added_by: BTreeMap::new(),
+        }
+    }
+
     fn decode(input: &str) -> Result<NativeAcquisition, Refusal> {
+        decode_with(input, &genesis_evolution())
+    }
+
+    fn decode_with(
+        input: &str,
+        evolution: &UnitEvolutionState,
+    ) -> Result<NativeAcquisition, Refusal> {
         parse(
             input.as_bytes(),
             Id128([0xaa; 16]),
-            &UnitRegistry::embedded().unwrap(),
+            evolution,
             Provenance {
                 document: Oid([0xee; 32]),
                 evidence: Oid([0xdd; 32]),
@@ -509,6 +535,78 @@ mod tests {
         assert_eq!(acquisition.components[1].amount.mantissa, -700);
         assert_eq!(acquisition.components[2].amount.mantissa, 200);
         assert_eq!(acquisition.evidence, Oid([0xdd; 32]));
+    }
+
+    #[test]
+    fn acquisition_amounts_resolve_against_unit_evolution_on_acquired_on() {
+        let mut units = UnitRegistry::embedded().unwrap();
+        let eur_v0 = units.lookup("EUR").unwrap();
+        let base = units.get(eur_v0).unwrap().clone();
+        let eur_v1 = units
+            .register(Unit {
+                code: base.code.clone(),
+                scale: 4,
+                version: 1,
+                kind: base.kind,
+                rounding_default: base.rounding_default,
+            })
+            .unwrap();
+        let cutover = UnitVersionCutoverRecord {
+            previous_unit_id: eur_v0,
+            previous_code: base.code,
+            previous_version: base.version,
+            previous_scale: base.scale,
+            successor_unit_id: eur_v1,
+            successor_version: 1,
+            successor_scale: 4,
+            effective_from: DateDay::from_ymd(2026, 4, 1).unwrap(),
+            law: ScaleConversionLaw::ExactPowerOfTen,
+            control_entry: VId(9),
+            recorded_at: CommitSeq(12),
+        };
+        let evolution = UnitEvolutionState {
+            units,
+            cutovers: BTreeMap::from([(eur_v0, cutover)]),
+            predecessor_of: BTreeMap::from([(eur_v1, eur_v0)]),
+            added_by: BTreeMap::from([(eur_v1, (VId(9), CommitSeq(12)))]),
+        };
+
+        let pre_cutover = PAPER.replace(" USD", " EUR");
+        let parsed_pre = decode_with(&pre_cutover, &evolution).unwrap();
+        assert_eq!(parsed_pre.consideration, Amount::new(eur_v0, 12_500));
+        assert_eq!(parsed_pre.components[1].amount, Amount::new(eur_v0, -700));
+        assert!(
+            decode_with(
+                &pre_cutover.replace("125.00 EUR", "125.1234 EUR"),
+                &evolution,
+            )
+            .is_err(),
+            "4-decimal amount must fail before 2026-04-01 cutover"
+        );
+
+        let post_cutover = r#"{
+            "format":"fa:acquisition:v1", "group_book_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parent":"P", "parent_book_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "subsidiary":"S", "subsidiary_book_id":"cccccccccccccccccccccccccccccccc",
+            "ownership_bps":10000, "acquired_on":"2026-04-10", "investment_account":"1500",
+            "evidence":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "consideration":"125.1234 EUR", "historical_capital":"100.0000 EUR",
+            "components":[
+                {"kind":"asset","account":"1800","amount":"16.1234 EUR"},
+                {"kind":"liability","account":"2100","amount":"-7.0005 EUR"},
+                {"kind":"goodwill","account":"1900","amount":"1.9995 EUR"}
+            ]
+        }"#;
+        let parsed_post = decode_with(post_cutover, &evolution).unwrap();
+        assert_eq!(parsed_post.consideration, Amount::new(eur_v1, 1_251_234));
+        assert_eq!(
+            parsed_post.historical_capital,
+            Amount::new(eur_v1, 1_000_000)
+        );
+        assert_eq!(
+            parsed_post.components[1].amount,
+            Amount::new(eur_v1, -70_005)
+        );
     }
 
     #[test]

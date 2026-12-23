@@ -568,9 +568,13 @@ fn benford_replays_a_scored_large_entry_and_all_parameter_decision_features() {
     assert!(certified.report.findings[0].cites.is_empty());
     assert_eq!(
         certified.report.decision_card.chosen.action,
-        "split_conformal_calibrated"
+        "registry_default"
     );
-    assert_eq!(certified.report.decision_card.chosen.parameter, 5);
+    assert_eq!(
+        certified.report.decision_card.reason,
+        fa_policy::DecisionReason::Uncalibrated
+    );
+    assert_eq!(certified.report.decision_card.chosen.parameter, 0);
     assert_eq!(certified.report.decision_card.features.len(), 8);
     let produced = produce(&mut f, &certified.certificate);
     let result = verify(
@@ -2241,11 +2245,12 @@ fn round_amounts_large_population_replays_the_calibrated_decision_branch() {
             comparisons: 0
         }
     );
+    assert_eq!(replayed.decision_card.chosen.action, "registry_default");
     assert_eq!(
-        replayed.decision_card.chosen.action,
-        "split_conformal_calibrated"
+        replayed.decision_card.reason,
+        fa_policy::DecisionReason::Uncalibrated
     );
-    assert_eq!(replayed.decision_card.chosen.parameter, 3);
+    assert_eq!(replayed.decision_card.chosen.parameter, 0);
 }
 
 #[test]
@@ -3055,7 +3060,7 @@ fn post_closing_transition(
         let digest = f.book.plan_digest(&plan).unwrap().unwrap();
         let approval = f
             .runtime
-            .block_on(f.book.approve(
+            .block_on(f.book.approve_with_key(
                 &cx,
                 Capability::embedded(VId(74), &["approve"]).unwrap(),
                 digest,

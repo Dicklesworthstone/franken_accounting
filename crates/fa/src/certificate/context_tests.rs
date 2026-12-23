@@ -10,9 +10,7 @@ use asupersync::fs::{UnixVfs, Vfs};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
 use fa_journal::blob::DurableDirectory;
-use fa_journal::policy::{
-    ActivationRequest, ApprovalRequest, activate_policy, activation_proposal, record_approval,
-};
+use fa_journal::policy::{ActivationRequest, activate_policy, activation_proposal};
 use fa_journal::rows::{book_root, bytes, prop, scalar_bytes, scalar_props};
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, UnitPolicy};
 use fa_model::symbols::{SYMBOLS_DIGEST_DOMAIN, label, property, relation};
@@ -28,6 +26,7 @@ use fgdb_crypto::Hasher;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{AsyncBook, BookError, BookKeys, CertifiedReport, Entropy, ReportOutput};
 
 const BOOK: Id128 = Id128([0xd4; 16]);
@@ -538,15 +537,10 @@ fn legal_tick_and_policy_updates_do_not_rewrite_the_original_symbol_evidence() {
     for reviewer in [VId(55), VId(56)] {
         let approved = h
             .runtime
-            .block_on(record_approval(
-                &mut h.book.db,
+            .block_on(h.book.approve_with_key(
                 &cx,
-                &context,
-                ApprovalRequest {
-                    capability: Capability::embedded(reviewer, &["approve"]).unwrap(),
-                    approved_proposal_digest: digest,
-                    role: 0,
-                },
+                Capability::embedded(reviewer, &["approve"]).unwrap(),
+                digest,
             ))
             .unwrap()
             .unwrap();

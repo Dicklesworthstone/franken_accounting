@@ -61,7 +61,8 @@ pub const EXTENDED_CERTIFIABLE_PROCEDURES: &[(&str, u16)] = &[
     // H18 (fa-yugf.98): a closed boundary is a period whose latest transition closed it.
     ("events.subsequent", 3),
     ("party.master_changes", 1),
-    ("payroll.ghost", 2),
+    // Version 3 inspects per-employee payment legs and separates ghost signals (fa-r8zg.41).
+    ("payroll.ghost", 3),
     ("expense.capitalization", 2),
     // Version 3 nets supersession within the as-of window.
     ("aging.inventory", 3),
@@ -101,6 +102,7 @@ pub(super) fn supported(id: &str, version: u16) -> bool {
                 | ("recon.lapping", 2 | 3)
                 | ("recon.intercompany", 2)
                 | ("solvency.cash_flow_test", 5 | 6)
+                | ("payroll.ghost", 2)
         )
 }
 
@@ -143,6 +145,7 @@ const RETAINED_CLOSURES: &[(&str, u16)] = &[
     ("lookback.preferences", 1),
     ("lookback.preferences", 2),
     ("payroll.ghost", 1),
+    ("payroll.ghost", 2),
     ("ponzi.net_investment", 1),
     ("ponzi.net_investment", 2),
     ("ponzi.net_investment", 3),

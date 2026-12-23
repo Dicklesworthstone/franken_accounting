@@ -192,6 +192,8 @@ pub struct ReportArtifact {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayedReportArtifact {
     /// Derived in the same historical run that passed canonical byte comparison.
+    pub procedure_run: Option<fa_lantern::ProcedureRun>,
+    /// Derived in the same historical run that passed canonical byte comparison.
     pub procedure_detail: fa_lantern::ProcedureDetail,
     pub family: ReportArtifactFamily,
     pub book_id: Id128,
@@ -900,11 +902,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "report artifact differs from the independently expected digest",
             )));
         }
+        let mut procedure_run = None;
         let mut procedure_detail = fa_lantern::ProcedureDetail::None;
         let replayed = match (&artifact.inner, expected) {
             (Artifact::Procedure(c), ReportArtifactExpectation::AsSupplied) => self
                 .replay_procedure_prepared(cx, principal, capability, c, prepared)?
-                .map(|(_, detail)| procedure_detail = detail),
+                .map(|(report, detail)| {
+                    procedure_run = Some(report);
+                    procedure_detail = detail;
+                }),
             (Artifact::Native(c), ReportArtifactExpectation::AsSupplied) => {
                 self.replay_report(cx, c)?.map(|_| ())
             }
@@ -1054,6 +1060,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
         cx.query().checkpoint().map_err(BookError::Context)?;
         Ok(Ok(ReplayedReportArtifact {
+            procedure_run,
             procedure_detail,
             family: artifact.family(),
             book_id: artifact.book_id(),

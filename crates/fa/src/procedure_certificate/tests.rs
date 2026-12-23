@@ -1,4 +1,5 @@
 use super::*;
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{BookKeys, Entropy, ReportArtifact, ReportArtifactFamily};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
@@ -239,7 +240,7 @@ impl Fixture {
         let approvals = if approve {
             let approved = self
                 .runtime
-                .block_on(self.book.approve(
+                .block_on(self.book.approve_with_key(
                     &cx,
                     Capability::embedded(VId(74), &["approve"]).unwrap(),
                     proposal.proposal_digest().unwrap(),

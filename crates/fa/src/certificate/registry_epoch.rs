@@ -125,8 +125,8 @@ fn document(name: &str, text: &str) -> Result<Document, Refusal> {
     Ok(doc)
 }
 
-/// Additive FX difference and dividend roles and new consumers preserve the
-/// older consolidation meanings. Accept only the exact published documents,
+/// Additive statement-line, FX difference and dividend roles and new consumers
+/// preserve the older consolidation meanings. Accept only the exact published documents,
 /// reversing each known transition in order. Every retained role meaning,
 /// mapping and consumer remains bound.
 fn supported_account_roles(archived: &Document) -> Result<bool, Refusal> {
@@ -137,24 +137,43 @@ fn supported_account_roles(archived: &Document) -> Result<bool, Refusal> {
     if archived == &previous {
         return Ok(true);
     }
-    for added in ["intercompany_difference", "dividends"] {
+    // Roles published together are one transition: no document held only some.
+    for transition in [
+        &[
+            "income_tax_expense",
+            "interest_expense",
+            "cost_of_sales",
+            "other_income",
+            "debt",
+            "other_current_liability",
+            "current_debt",
+            "tax_payable",
+            "other_current_asset",
+            "accumulated_depreciation",
+            "receivable_allowance",
+        ][..],
+        &["intercompany_difference"],
+        &["dividends"],
+    ] {
         let roles = previous
             .arrays
             .get_mut("role")
             .ok_or_else(|| unavailable("the retained account role registry is unavailable"))?;
-        if roles
-            .pop()
-            .as_ref()
-            .and_then(|row| row.get("name"))
-            .and_then(Value::as_str)
-            != Some(added)
-            || roles
-                .iter()
-                .any(|row| row.get("name").and_then(Value::as_str) == Some(added))
-        {
-            return Err(unavailable(format!(
-                "the retained role epoch before {added} is unavailable"
-            )));
+        for &added in transition {
+            if roles
+                .pop()
+                .as_ref()
+                .and_then(|row| row.get("name"))
+                .and_then(Value::as_str)
+                != Some(added)
+                || roles
+                    .iter()
+                    .any(|row| row.get("name").and_then(Value::as_str) == Some(added))
+            {
+                return Err(unavailable(format!(
+                    "the retained role epoch before {added} is unavailable"
+                )));
+            }
         }
         if archived == &previous {
             return Ok(true);
@@ -705,6 +724,7 @@ pub(crate) fn stage<V: Vfs + Clone>(
 mod tests {
     use super::*;
     use crate::certificate_store::tests::Harness;
+    use crate::signed_approval::ApproveWithKeyAsync;
     use fa_model::symbols::relation;
 
     fn certificate(h: &Harness, statement: bool) -> ReportCertificate {
@@ -890,7 +910,7 @@ mod tests {
         for principal in [VId(2), VId(3)] {
             approvals.push(
                 h.runtime
-                    .block_on(h.book.approve(
+                    .block_on(h.book.approve_with_key(
                         &cx,
                         fa_journal::Capability::embedded(principal, &["approve"]).unwrap(),
                         plan.proposal_digest().unwrap(),
@@ -1131,8 +1151,45 @@ mod tests {
         }
     }
 
-    fn pre_difference_account_roles_source() -> &'static str {
+    fn pre_statement_line_account_roles_source() -> &'static str {
         let source = include_str!("../../../../registries/account_roles.toml");
+        let boundary = "\n[[role]]\nname = \"receivable_allowance\"\n";
+        assert_eq!(source.matches(boundary).count(), 1);
+        let (previous, added) = source.split_once(boundary).unwrap();
+        assert_eq!(
+            added.matches("[[role]]").count(),
+            10,
+            "the eleven statement-line roles were appended last, together"
+        );
+        previous
+    }
+
+    #[test]
+    fn consolidation_replays_the_epoch_before_the_statement_line_roles_but_no_part_of_them() {
+        let previous = pre_statement_line_account_roles_source();
+        let current = include_str!("../../../../registries/account_roles.toml");
+        let supported =
+            |source| supported_account_roles(&document("account_roles", source).unwrap()).unwrap();
+        assert!(supported(current));
+        assert!(supported(previous));
+        let (partial, _) = current
+            .split_once("\n[[role]]\nname = \"income_tax_expense\"\n")
+            .unwrap();
+        assert!(
+            !supported(partial),
+            "ten of the eleven were never published"
+        );
+        let changed = current.replacen(
+            "name = \"debt\"\naccount_types = [\"Liability\"]",
+            "name = \"debt\"\naccount_types = [\"Asset\"]",
+            1,
+        );
+        assert_ne!(changed, current);
+        assert!(!supported(&changed));
+    }
+
+    fn pre_difference_account_roles_source() -> &'static str {
+        let source = pre_statement_line_account_roles_source();
         let boundary = "\n[[role]]\nname = \"intercompany_difference\"\n";
         assert_eq!(source.matches(boundary).count(), 1);
         let (previous, difference) = source.split_once(boundary).unwrap();
@@ -1158,7 +1215,7 @@ mod tests {
     #[test]
     fn consolidation_replays_the_exact_epoch_before_fx_differences_and_rejects_mixed_roles() {
         let previous = pre_difference_account_roles_source();
-        let current = include_str!("../../../../registries/account_roles.toml");
+        let current = pre_statement_line_account_roles_source();
         let difference = current.strip_prefix(previous).unwrap();
         let mixed = format!("{}{difference}", pre_dividend_account_roles_source());
         let changed = current.replacen(

@@ -280,7 +280,8 @@ impl ReconstructedSchema {
             // Other registered schema control kinds do not mutate immutable
             // account labels/types or fiscal period boundaries. Kind 24
             // (principal key registration) belongs solely to PolicyControl.
-            5..=12 | 14..=23 | 25 | 28 => {}
+            // 33 is an account limit, 34 a rule run without an entry.
+            5..=12 | 14..=23 | 25 | 28 | 33 | 34 => {}
             other => {
                 return Err(verify_refusal(
                     format!("unsupported parent schema control kind {other}"),

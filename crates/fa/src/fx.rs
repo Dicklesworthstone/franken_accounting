@@ -50,6 +50,100 @@ fn invalid(message: impl Into<String>) -> Refusal {
     )
 }
 
+fn transfer_shape(message: impl Into<String>) -> Refusal {
+    Refusal::new(
+        code::RECLASSIFICATION_SHAPE,
+        exit::REFUSAL,
+        message,
+        "plan §5.2 / §8.2 (a foreign Reclassification moves its source leg's carrying value; law CarryingTransfer)",
+        "fa reclass <vid> --from <account> --to <account> --amount \"<foreign amount>\" --reason <name>, once per moved leg; supply no base amount and no rate",
+    )
+}
+
+/// The one move a foreign Reclassification states in native units.
+struct TransferShape {
+    target: EntryRef,
+    reason_code: u16,
+    legs: [LegPayload; 2],
+}
+
+impl TransferShape {
+    fn of(template: &EntryPayload, book_id: fa_model::Id128) -> Result<Self, Refusal> {
+        if template.book_id != book_id {
+            return Err(transfer_shape(
+                "the Reclassification names a different book",
+            ));
+        }
+        let ([link], [first, second]) =
+            (template.supersession.as_slice(), template.legs.as_slice())
+        else {
+            return Err(transfer_shape(
+                "a foreign Reclassification moves one leg of one entry: two legs and one target",
+            ));
+        };
+        if link.kind != fa_model::SupersessionKind::Reclassifies {
+            return Err(transfer_shape(
+                "a foreign Reclassification names its target with Reclassifies",
+            ));
+        }
+        if first.amount != second.amount || first.side == second.side {
+            return Err(transfer_shape(
+                "a foreign Reclassification takes an amount out of one account and puts the same amount in another",
+            ));
+        }
+        if template.base_totals.is_some()
+            || template.legs.iter().any(|leg| leg.base_amount.is_some())
+        {
+            return Err(transfer_shape(
+                "the functional amount of a foreign Reclassification is its source leg's carrying value; it cannot be supplied",
+            ));
+        }
+        Ok(Self {
+            target: link.target,
+            reason_code: link.reason_code,
+            legs: [first.clone(), second.clone()],
+        })
+    }
+
+    /// The target leg being relieved, and the leg that opens the amount again.
+    /// `fa reclass` states the relieving leg first; an intent's own legs may
+    /// come in either order, so the target's legs decide.
+    fn resolve(&self, target: &EntryPayload) -> Result<(u16, &LegPayload), Refusal> {
+        let relieved_by = |taking: &LegPayload| {
+            target
+                .legs
+                .iter()
+                .enumerate()
+                .filter(|(_, leg)| {
+                    leg.account_ref == taking.account_ref
+                        && leg.amount.unit == taking.amount.unit
+                        && leg.side != taking.side
+                        && leg.dimension_set == taking.dimension_set
+                })
+                .map(|(ordinal, _)| ordinal)
+                .collect::<Vec<_>>()
+        };
+        let [first, second] = &self.legs;
+        let (sources, opened) = match relieved_by(first) {
+            sources if sources.is_empty() => (relieved_by(second), first),
+            sources => (sources, second),
+        };
+        let Some(&ordinal) = sources.first() else {
+            return Err(transfer_shape(
+                "the target has no leg on the account, side and dimensions this Reclassification takes the amount out of",
+            ));
+        };
+        if sources.len() > 1 {
+            return Err(transfer_shape(
+                "the target has several legs on that account, side and dimensions, each with its own carrying value, so the moved one is ambiguous; reverse the entry and post it again with the right accounts",
+            ));
+        }
+        let ordinal = u16::try_from(ordinal)
+            .map_err(|_| transfer_shape("the target leg's ordinal is too large"))?;
+        Ok((ordinal, opened))
+    }
+}
+
 fn currency_units(rate: &FxRateDocument, units: &UnitRegistry) -> Result<(), Refusal> {
     for (name, id) in [
         ("base_unit", rate.base_unit),
@@ -721,6 +815,150 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         Ok(result)
+    }
+
+    /// Complete a foreign-currency Reclassification from its source leg's
+    /// retained carrying value (law `CarryingTransfer`; `fa-r8zg.27`).
+    ///
+    /// `template` names the target entry and, in the foreign currency, one leg
+    /// that relieves a target leg and one that opens the same amount elsewhere.
+    /// The functional amounts, totals and source basis are derived here: no
+    /// rate is read and no caller-supplied base amount is accepted. The
+    /// posting kernel repeats the derivation inside its own transaction.
+    ///
+    /// The derived basis discloses what remains open on the source leg, so a
+    /// draft needs whole-book Read authority as well as its own admission.
+    pub async fn prepare_foreign_reclassification(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        draft: Option<&str>,
+        mut template: EntryPayload,
+    ) -> Outcome<EntryPayload> {
+        let admission = match draft {
+            Some(name) => {
+                match self.query(cx, |db, book| {
+                    Ok(fa_journal::draft::admit_sources(
+                        db, book, capability, name,
+                    )?)
+                })? {
+                    Ok(admission) => Some(admission),
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            }
+            None => None,
+        };
+        let admission = admission.as_ref();
+        if let Err(refusal) =
+            self.authorize_carrying_transfer(cx, capability, template.principal_ref, admission)?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Some(admission) = admission
+            && let Err(refusal) = self.query(cx, |db, book| {
+                Ok(admission.admit_proposal(db, book, &template)?)
+            })?
+        {
+            return Ok(Err(refusal));
+        }
+        let shape = match TransferShape::of(&template, self.context().book_id) {
+            Ok(shape) => shape,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        // An item revaluation is replayed at its original prefixes, which a
+        // freshly opened book may not have loaded yet.
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) =
+            self.authorize_carrying_transfer(cx, capability, template.principal_ref, admission)?
+        {
+            return Ok(Err(refusal));
+        }
+        let plan = match self.query(cx, |db, book| {
+            let Some((target, _)) = fa_journal::post::read_entry(db, shape.target.vid)? else {
+                return Ok(Err(transfer_shape(
+                    "the entry this Reclassification names is not in the book",
+                )));
+            };
+            let (ordinal, opened) = match shape.resolve(&target.proposal) {
+                Ok(resolved) => resolved,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            // The target's own Rate documents price the target. A transfer
+            // reads no rate, so it does not cite them again; a rate the target
+            // does not cite was added by the caller and is refused below.
+            let evidence = template
+                .evidence
+                .iter()
+                .filter(|cited| {
+                    cited.role != fa_journal::fx::RATE_EVIDENCE_ROLE
+                        || !target.proposal.evidence.contains(cited)
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            if evidence
+                .iter()
+                .any(|cited| cited.role == fa_journal::fx::RATE_EVIDENCE_ROLE)
+            {
+                return Ok(Err(transfer_shape(
+                    "a foreign Reclassification reads no exchange rate; remove the Rate document from its evidence",
+                )));
+            }
+            Ok(fa_journal::fx::prepare_foreign_reclassification(
+                db,
+                book,
+                shape.target,
+                ordinal,
+                opened.account_ref,
+                Some(opened.dimension_set.clone()),
+                opened.amount.mantissa,
+                template.effective_date,
+                template.principal_ref,
+                &template.idempotency_key,
+                template.description.clone(),
+                shape.reason_code,
+                evidence,
+            )?)
+        })? {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        template.schema_minor = template.schema_minor.max(plan.proposal.schema_minor);
+        template.legs = plan.proposal.legs;
+        template.unit_totals = plan.proposal.unit_totals;
+        template.base_totals = plan.proposal.base_totals;
+        template.evidence = plan.proposal.evidence;
+        template.extensions.extend(plan.proposal.extensions);
+        template.extensions.sort_by_key(|(tag, _)| *tag);
+        if let Some(admission) = admission
+            && let Err(refusal) = self.query(cx, |db, book| {
+                Ok(admission.admit_derived_proposal(db, book, &template)?)
+            })?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) =
+            self.authorize_carrying_transfer(cx, capability, capability.holder(), admission)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(template))
+    }
+
+    fn authorize_carrying_transfer(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        principal: VId,
+        draft: Option<&fa_journal::draft::DraftSourceAdmission>,
+    ) -> Outcome<CommitSeq> {
+        if let Some(admission) = draft
+            && let Err(refusal) = self.query(cx, |db, book| Ok(admission.recheck(db, book)?))?
+        {
+            return Ok(Err(refusal));
+        }
+        self.authorize_fx_read(cx, capability, principal, draft.is_none(), None)
     }
 
     /// Prepare a foreign open-item settlement from its retained carrying

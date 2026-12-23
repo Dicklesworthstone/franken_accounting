@@ -2,6 +2,7 @@
 //! conditional mathematics. The verifier never opens the producer's book.
 
 use super::*;
+use crate::signed_approval::ApproveWithKey;
 use crate::{BookKeys, Entropy, ProducedBundle, scenario_math_request};
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, ScenarioFork, UnitPolicy};
 use fa_model::{EntryClass, EntryOrigin, EntryPayload, LegPayload, Oid, account_vid};
@@ -345,7 +346,7 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
     proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
     let approval = f
         .book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
             proposal.proposal_digest().unwrap(),
         )

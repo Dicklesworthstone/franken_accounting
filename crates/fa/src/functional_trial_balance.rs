@@ -89,6 +89,11 @@ pub struct FunctionalTrialBalance {
     pub fold_digest: [u8; 32],
     /// Exactly the accounts named by posted or pending cells, keyed by identity.
     pub accounts: BTreeMap<VId, AccountRow>,
+    /// Quantity units such as hours or shares, by code, with the number of
+    /// posted and held legs in the selection. They have no value in the book's
+    /// currency, so no cell contains them. The canonical bytes, which older
+    /// certificates bind, do not repeat what the journal says at `known_at`.
+    pub excluded_quantity_units: BTreeMap<String, u64>,
 }
 
 impl FunctionalTrialBalance {
@@ -296,6 +301,7 @@ fn report_filtered_at<V: Vfs + Clone>(
                 entries: fold.entries,
                 fold_digest: fold.fold_digest,
                 accounts: BTreeMap::new(),
+                excluded_quantity_units: fold.excluded_quantity_units,
             }
         }
         TrialBalanceSelection::AsOf(_) | TrialBalanceSelection::Periods(_) => {
@@ -363,6 +369,7 @@ fn report_filtered_at<V: Vfs + Clone>(
                 entries: fold.entries,
                 fold_digest: fold.fold_digest,
                 accounts: BTreeMap::new(),
+                excluded_quantity_units: fold.excluded_quantity_units,
             }
         }
     };
@@ -398,6 +405,7 @@ fn combine_activity(
     let base_unit = first.base_unit;
     let known_at = first.known_at;
     let mut entries = 0u64;
+    let mut excluded_quantity_units = BTreeMap::new();
     let mut watermark = None;
     for fold in folds {
         if fold.base_unit != base_unit || fold.known_at != known_at {
@@ -408,6 +416,10 @@ fn combine_activity(
         entries = entries
             .checked_add(fold.entries)
             .ok_or(RegisterError::Overflow)?;
+        for (unit, legs) in &fold.excluded_quantity_units {
+            let total = excluded_quantity_units.entry(unit.clone()).or_insert(0u64);
+            *total = total.checked_add(*legs).ok_or(RegisterError::Overflow)?;
+        }
         if let Some(at) = fold.watermark {
             watermark = Some(watermark.map_or(at, |previous: CommitSeq| previous.max(at)));
         }
@@ -430,6 +442,7 @@ fn combine_activity(
         entries,
         fold_digest: digest.finalize().0,
         accounts: BTreeMap::new(),
+        excluded_quantity_units,
     })
 }
 

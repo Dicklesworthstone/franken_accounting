@@ -88,6 +88,14 @@ impl FunctionalDimensionTrialBalance {
 }
 
 fn tags(dimension: &str, values: &[String], book: Id128, leg: &fa_model::LegPayload) -> bool {
+    if dimension == fa_model::PARTY_DIMENSION_CODE {
+        return leg.dimension_set.iter().any(|(id, vid)| {
+            *id == fa_model::PARTY_DIMENSION
+                && values
+                    .iter()
+                    .any(|code| fa_model::party_value_vid(book, code) == *vid)
+        });
+    }
     let Some(kind) = fa_model::dimension_kind(dimension) else {
         return false;
     };
@@ -150,6 +158,86 @@ pub(crate) fn verify_functional_hierarchy<V: Vfs + Clone>(
     dimension: &str,
     at: CommitSeq,
 ) -> Result<(), BookError> {
+    if dimension == fa_model::PARTY_DIMENSION_CODE {
+        let corrupt = |why: &str| {
+            fa_journal::KernelError::Corrupt(format!(
+                "functional party dimension differs from immutable controls: {why}"
+            ))
+        };
+        let rows =
+            fa_journal::op_witness::vertices_at(db, at).map_err(fa_journal::KernelError::from)?;
+        let by_id: BTreeMap<_, _> = rows.iter().map(|row| (row.vid, row)).collect();
+        let mut controls: Vec<_> = rows
+            .iter()
+            .filter(|row| row.labels.contains(&label::ENTRY))
+            .collect();
+        controls.sort_by_key(|row| (row.created_at, row.birth_ordinal));
+        let mut declared: BTreeMap<VId, String> = BTreeMap::new();
+        for row in controls {
+            let entry = fa_journal::entry_storage::decode_at(db, row, at)?;
+            let Some(ControlPayload::SchemaChange {
+                kind: fa_model::rea::SCHEMA_CHANGE_CREATE_PARTY,
+                canonical_bytes,
+            }) = &entry.proposal.control
+            else {
+                continue;
+            };
+            if entry.proposal.class != EntryClass::SCHEMA_CONTROL
+                || entry.proposal.book_id != book.book_id
+                || entry.proposal.branch_id != Id128::TRUNK
+                || !entry.proposal.legs.is_empty()
+            {
+                return Err(
+                    corrupt("a party declaration is not a same-book schema control").into(),
+                );
+            }
+            let spec = fa_model::PartySpec::decode(canonical_bytes)
+                .map_err(|error| corrupt(&format!("invalid party declaration: {error}")))?;
+            let vid = fa_model::party_value_vid(book.book_id, &spec.code);
+            if declared.insert(vid, spec.code).is_some() {
+                return Err(corrupt("a party was declared more than once").into());
+            }
+        }
+        let in_book: BTreeSet<_> = db
+            .in_neighbours_at(book_root(), relation::IN_BOOK, at)
+            .map_err(fa_journal::KernelError::from)?
+            .into_iter()
+            .collect();
+        for (vid, code) in &declared {
+            let row = by_id
+                .get(vid)
+                .ok_or_else(|| corrupt("a declared party dimension value is missing"))?;
+            let party = by_id
+                .get(&fa_model::party_vid(book.book_id, code))
+                .ok_or_else(|| corrupt("a declared party vertex is missing"))?;
+            if !row.labels.contains(&label::DIMENSION_VALUE)
+                || !party.labels.contains(&label::PARTY)
+                || prop(row, property::DIMENSION_ID)
+                    != Some(&fgdb_types::CanonicalScalar::Int(i64::from(
+                        fa_model::PARTY_DIMENSION,
+                    )))
+                || !in_book.contains(&party.vid)
+                || bytes(row, property::BOOK_ID, "party value book")? != book.book_id.0
+                || text(row, property::CODE, "party value code")? != *code
+            {
+                return Err(corrupt("a party projection differs from its declaration").into());
+            }
+        }
+        for row in &rows {
+            if row.labels.contains(&label::DIMENSION_VALUE)
+                && prop(row, property::DIMENSION_ID)
+                    == Some(&fgdb_types::CanonicalScalar::Int(i64::from(
+                        fa_model::PARTY_DIMENSION,
+                    )))
+                && !declared.contains_key(&row.vid)
+            {
+                return Err(
+                    corrupt("a party value projection has no immutable declaration").into(),
+                );
+            }
+        }
+        return Ok(());
+    }
     let Some(kind) = fa_model::dimension_kind(dimension) else {
         // The ordinary selector validator supplies the user-facing refusal.
         return Ok(());
@@ -280,7 +368,7 @@ pub(crate) fn trial_balance_at<V: Vfs + Clone>(
     value: &str,
     at: CommitSeq,
 ) -> Outcome<DimensionTrialBalance> {
-    let (filter, values) = match filter_at(db, dimension, value, at)? {
+    let (filter, values) = match filter_at(db, book, dimension, value, at)? {
         Ok(selected) => selected,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -305,17 +393,55 @@ pub(crate) fn trial_balance_at<V: Vfs + Clone>(
 
 fn filter_at<V: Vfs + Clone>(
     db: &Database<V>,
+    book: &BookContext,
     dimension: &str,
     value: &str,
     at: CommitSeq,
 ) -> Outcome<(DimensionFilter, Vec<String>)> {
+    if dimension == fa_model::PARTY_DIMENSION_CODE {
+        let pvid = fa_model::party_vid(book.book_id, value);
+        let pval = fa_model::party_value_vid(book.book_id, value);
+        let exists = db
+            .vertex_at(pvid, at)
+            .map_err(fa_journal::KernelError::from)?
+            .is_some_and(|row| row.labels.contains(&label::PARTY))
+            && db
+                .vertex_at(pval, at)
+                .map_err(fa_journal::KernelError::from)?
+                .is_some_and(|row| {
+                    row.labels.contains(&label::DIMENSION_VALUE)
+                        && prop(&row, property::DIMENSION_ID)
+                            == Some(&fgdb_types::CanonicalScalar::Int(i64::from(
+                                fa_model::PARTY_DIMENSION,
+                            )))
+                });
+        if !exists {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                format!("party `{value}` does not exist in this book at {}", at.0),
+                "plan §4.1 (a party filter names a created party)",
+                "fa party list lists declared parties",
+            )));
+        }
+        return Ok(Ok((
+            DimensionFilter {
+                dimension: fa_model::PARTY_DIMENSION,
+                values: std::collections::BTreeSet::from([pval]),
+            },
+            vec![value.to_string()],
+        )));
+    }
     let Some(kind) = fa_model::dimension_kind(dimension) else {
         return Ok(Err(Refusal::new(
             code::STRUCTURE,
             exit::USAGE,
             format!("`{dimension}` is not a registered dimension"),
             "plan §4.1 (Dimension)",
-            format!("name one of: {}", fa_journal::dimension::kinds_listing()),
+            format!(
+                "name one of: {}, party",
+                fa_journal::dimension::kinds_listing()
+            ),
         )));
     };
     let Some(values) = values_under(db, &kind, value, at)? else {
@@ -346,7 +472,7 @@ pub(crate) fn functional_trial_balance_at<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Outcome<FunctionalDimensionTrialBalance> {
     verify_functional_hierarchy(db, book, dimension, at)?;
-    let (filter, values) = match filter_at(db, dimension, value, at)? {
+    let (filter, values) = match filter_at(db, book, dimension, value, at)? {
         Ok(selected) => selected,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -645,5 +771,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    #[test]
+    fn registered_dimensions_and_closing_treatments_match_fa_verify_exactly() {
+        let model: Vec<(u32, &str, &str)> = fa_model::ids::ALL_DIMENSION_CLOSING_RULES
+            .iter()
+            .map(|r| (r.id, r.code, r.closing_treatment.as_str()))
+            .collect();
+        let verify = fa_verify::cli::registered_dimension_closing_rules();
+        assert_eq!(
+            model, verify,
+            "fa-model ALL_DIMENSION_CLOSING_RULES and fa-verify REGISTERED_DIMENSIONS must stay identical"
+        );
+        for kind in fa_model::DIMENSION_KINDS {
+            assert!(
+                verify.iter().any(|(id, code, treatment)| *id == kind.id
+                    && *code == kind.code
+                    && *treatment == kind.closing_treatment.as_str()),
+                "DIMENSION_KINDS entry `{}` (id {}) missing or mismatched in fa-verify",
+                kind.code,
+                kind.id
+            );
+        }
     }
 }

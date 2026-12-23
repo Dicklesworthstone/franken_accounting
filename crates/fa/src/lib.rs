@@ -51,11 +51,21 @@
 
 #![forbid(unsafe_code)]
 
+// The approval fixture names this crate from outside, as an integration test
+// does; the crate's own tests include the same file.
+#[cfg(test)]
+extern crate self as fa;
+#[cfg(test)]
+#[path = "../tests/support/signed_approval.rs"]
+pub(crate) mod signed_approval;
+
 pub mod access_log;
 pub use access_log::{
     ACCESS_LOG_CERTIFICATE_FORMAT, ACCESS_LOG_OUTPUT_FORMAT, AccessLogCertificate,
     AccessLogCertificateStatus, AccessLogReport, AccessLogRequest, CertifiedAccessLog,
 };
+pub mod account_limit;
+pub use account_limit::AccountLimitHistory;
 pub mod account_role;
 pub mod aging;
 pub mod allocation_review;
@@ -73,6 +83,7 @@ pub mod cash_flow_policy_activation;
 pub mod cash_flow_split;
 pub mod certificate;
 mod certificate_store;
+pub mod clock;
 pub mod close_rehearsal;
 pub mod close_run;
 pub mod consolidation;
@@ -155,7 +166,8 @@ pub use close_rehearsal::{
 pub use close_run::{
     CloseRunExecution, CloseRunStop, CloseRunTransition, CompletedCloseReport,
     CompletedCloseStatement, CompletedCloseStatements, EquityRollForwardInclusion,
-    ReviewedCloseAction, ReviewedCloseTask, StatementPackageOptions,
+    ReviewedCloseAction, ReviewedCloseTask, StatementPackageOptions, may_name_reversals,
+    reversal_reason,
 };
 pub use rehearsal_status::RehearsalCertificateStatus;
 
@@ -187,8 +199,8 @@ pub use bank::{
     BankUnmatchRequest,
 };
 pub use book::{
-    ApprovalSigningRequest, Book, BookError, BookKeys, Entropy, Outcome, PLAN_BINDINGS,
-    ProducedBundle, ReadScope, Replanned,
+    ApprovalSigningRequest, Book, BookError, BookKeys, DocumentStanding, Entropy, Outcome,
+    PLAN_BINDINGS, ProducedBundle, ReadScope, Replanned,
 };
 pub use case_statements::{
     CaseEquityComparisonSelection, CaseEquityDisclosureComparison, CaseStatementBasis,
@@ -356,8 +368,8 @@ pub use fa_statements::render::{
     validate_pdfa2b,
 };
 pub use fa_statements::{
-    AccountMapping, Column as StatementColumn, Statement, StatementDefinition, StatementError,
-    StatementKind, StatementLine,
+    AccountMapping, Column as StatementColumn, ExcludedQuantityUnit, Statement,
+    StatementDefinition, StatementError, StatementKind, StatementLine,
 };
 pub use findings::{RecordedFindings, finding_run_vid, finding_vid};
 pub use functional_trial_balance::{FunctionalTrialBalance, FunctionalTrialBalanceCell};
@@ -473,7 +485,7 @@ pub use statement_trace::{
     StatementTraceRequest,
 };
 pub use statements::{
-    CertifiedStatement, RegulatorySelection, StatementSelection, UncorrectedLine,
+    AbsorbedAccount, CertifiedStatement, RegulatorySelection, StatementSelection, UncorrectedLine,
     UncorrectedStatement, statement_definition_kind,
 };
 pub use subledger::{

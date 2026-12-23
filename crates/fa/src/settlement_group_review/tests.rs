@@ -13,6 +13,7 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{
     AsyncBook, BookKeys, Entropy, FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, PostPlan,
     SettlementPostRequest,
@@ -527,7 +528,7 @@ fn reopened_review_accepts_approval_publications_then_one_commit_and_exact_plan_
     let cx = h.cx();
     let approved = h
         .runtime
-        .block_on(h.book.approve(
+        .block_on(h.book.approve_with_key(
             &cx,
             Capability::embedded(VId(8), &["approve"]).unwrap(),
             review.proposal().proposal_digest().unwrap(),
@@ -689,7 +690,7 @@ fn approvals_cannot_be_smuggled_in_the_unsigned_review_intent() {
     let cx = h.cx();
     let approval = h
         .runtime
-        .block_on(h.book.approve(
+        .block_on(h.book.approve_with_key(
             &cx,
             Capability::embedded(VId(8), &["approve"]).unwrap(),
             review.proposal().proposal_digest().unwrap(),

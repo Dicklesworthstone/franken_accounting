@@ -43,6 +43,9 @@ pub const CERTIFICATE_FORMAT: &[u8] = b"fa:scenario-diff-certificate:v2";
 pub const LEGACY_CERTIFICATE_FORMAT: &[u8] = b"fa:scenario-diff-certificate:v1";
 /// The canonical output's format (`report_certificate.output_format`).
 pub const OUTPUT_FORMAT: &str = "fa:scenario-diff:v1";
+/// Version-2 canonical output binding an `open-for-scenario` period rule and
+/// each affected period's recorded trunk state (`fa-r8zg.39`).
+pub const OUTPUT_FORMAT_PERIOD_RULE: &str = "fa:scenario-diff:v2";
 const DIGEST_DOMAIN: &[u8] = b"fa:scenario-diff-certificate-digest:v2";
 const LEGACY_DIGEST_DOMAIN: &[u8] = b"fa:scenario-diff-certificate-digest:v1";
 const MAX_BYTES: usize = crate::certificate::MAX_CERTIFICATE_BYTES;
@@ -109,42 +112,53 @@ fn malformed(error: DecodeError) -> Refusal {
 
 /// The diff's exact canonical output: every field a reader sees, in order.
 pub(crate) fn output_bytes(diff: &ScenarioDiff) -> Result<Vec<u8>, Refusal> {
+    let opens = diff.period_rule.opens_periods();
     let mut w = Writer::new();
-    w.str(OUTPUT_FORMAT)
-        .str(&diff.name)
-        .u128(diff.scenario.0)
-        .fixed(&diff.body_digest)
-        .fixed(&diff.intents_digest)
-        .u64(diff.intents as u64)
-        .u64(diff.fork_at.0)
-        .opt(diff.from.as_ref(), |w, d| {
-            w.i32(d.0);
-        })
-        .list(&diff.assumptions, |w, oid| {
-            w.fixed(&oid.0);
-        })
-        .list(&diff.periods, |w, period| {
-            w.str(period);
-        })
-        .bool(diff.activity)
-        .fixed(&diff.seq_map_digest)
-        .u64(diff.scenario_known_at.0)
-        .list(&diff.rows, |w, row| {
-            w.u128(row.account.0)
-                .str(&row.code)
-                .str(&row.name)
-                .u32(row.unit_id)
-                .i128(row.trunk_debits)
-                .i128(row.trunk_credits)
-                .i128(row.scenario_debits)
-                .i128(row.scenario_credits)
-                .i128(row.delta)
-                .i128(row.trunk_debits_pending)
-                .i128(row.trunk_credits_pending)
-                .i128(row.scenario_debits_pending)
-                .i128(row.scenario_credits_pending)
-                .i128(row.pending_delta);
-        });
+    w.str(if opens {
+        OUTPUT_FORMAT_PERIOD_RULE
+    } else {
+        OUTPUT_FORMAT
+    })
+    .str(&diff.name)
+    .u128(diff.scenario.0)
+    .fixed(&diff.body_digest)
+    .fixed(&diff.intents_digest)
+    .u64(diff.intents as u64)
+    .u64(diff.fork_at.0)
+    .opt(diff.from.as_ref(), |w, d| {
+        w.i32(d.0);
+    })
+    .list(&diff.assumptions, |w, oid| {
+        w.fixed(&oid.0);
+    })
+    .list(&diff.periods, |w, period| {
+        w.str(period);
+    })
+    .bool(diff.activity)
+    .fixed(&diff.seq_map_digest)
+    .u64(diff.scenario_known_at.0)
+    .list(&diff.rows, |w, row| {
+        w.u128(row.account.0)
+            .str(&row.code)
+            .str(&row.name)
+            .u32(row.unit_id)
+            .i128(row.trunk_debits)
+            .i128(row.trunk_credits)
+            .i128(row.scenario_debits)
+            .i128(row.scenario_credits)
+            .i128(row.delta)
+            .i128(row.trunk_debits_pending)
+            .i128(row.trunk_credits_pending)
+            .i128(row.scenario_debits_pending)
+            .i128(row.scenario_credits_pending)
+            .i128(row.pending_delta);
+    });
+    if opens {
+        w.u8(diff.period_rule.tag())
+            .list(&diff.recorded_period_states, |w, (code, state)| {
+                w.str(code).str(state.name());
+            });
+    }
     w.finish().map_err(|e| invalid(e.to_string()))
 }
 

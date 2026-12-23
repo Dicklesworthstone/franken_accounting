@@ -21,7 +21,7 @@ use fa_time::DateDay;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
-use crate::{AsyncBook, Outcome};
+use crate::{AsyncBook, BookError, Outcome};
 
 pub use fa_canon::excise_at_entry::{
     CombinedContainerDerivation, CombinedContainerError, ExciseAtEntryDerivation,
@@ -46,9 +46,10 @@ pub use fa_canon::{
 };
 pub use fa_journal::refusal::code::CANON_RULE;
 pub use fa_journal::rule::{
-    RULE_ACTIVATION_PLAN_DOMAIN, RuleActivated, RuleActivationPlan, RuleBatchInputs, RuleBinding,
-    RuleBindings, RuleDerivation, RuleNameRow, RuleVersionRecorded, RuleVersionRow,
-    RuleVersionSpec, derived_legs, evaluation_refusal, rule_derived_proposal, rule_refusal,
+    RULE_ACTIVATION_PLAN_DOMAIN, RULE_WITHDRAWAL_PLAN_DOMAIN, RuleActivated, RuleActivationPlan,
+    RuleBatchInputs, RuleBinding, RuleBindings, RuleDerivation, RuleNameRow, RuleVersionRecorded,
+    RuleVersionRow, RuleVersionSpec, RuleWithdrawalPlan, RuleWithdrawn, derived_legs,
+    evaluation_refusal, rule_derived_proposal, rule_refusal,
 };
 
 /// Compile `source` against this book's registered units.
@@ -78,12 +79,80 @@ pub struct RuleBatchMember {
 
 /// Every applicable rule over one recorded event with its exact inputs, prepared at
 /// one admitted book prefix. No entry has been published. Pass `batch` to
-/// native batch planning or posting; the kernel rechecks complete selection.
+/// native batch planning or posting; the kernel rechecks complete selection,
+/// and it accepts a group without a rule only when that rule's run is on
+/// record as producing no entry. Record `without_entry` first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRuleBatch {
     pub event_code: String,
     pub rules: Vec<RuleBatchMember>,
-    pub batch: fa_intents::PostBatch,
+    /// The entries to post, one per member of `rules`; `None` when no
+    /// matching rule produces one.
+    pub batch: Option<fa_intents::PostBatch>,
+    pub without_entry: Vec<RuleWithoutEntry>,
+    /// Rules that read this kind of event and left force before its date.
+    /// They post nothing for it, so a caller says so.
+    pub lapsed: Vec<fa_journal::rule::LapsedRule>,
+}
+
+impl PreparedRuleBatch {
+    /// Why `batch` cannot be planned or drafted yet: a rule without an entry
+    /// whose run is not on record. Planning and drafting write no record.
+    #[must_use]
+    pub fn unrecorded(&self) -> Option<Refusal> {
+        let run = self
+            .without_entry
+            .iter()
+            .find(|run| run.recorded_at.is_none())?;
+        Some(Refusal::new(
+            fa_journal::refusal::code::CANON_RULE,
+            fa_journal::refusal::exit::REFUSAL,
+            format!(
+                "{}, and its run is not on record yet, so the group for this event is incomplete",
+                run.reason()
+            ),
+            "plan §5.8 / §10.3 (one atomic event derivation over the complete selected rule population)",
+            format!(
+                "someone who may post records the run with fa rule derive --rule {} --event {} (add its --input values); then plan the rest",
+                fa_journal::evidence::hex(&run.run.ir_digest),
+                run.event_code
+            ),
+        ))
+    }
+}
+
+/// A rule version whose legs all come to zero for an event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleWithoutEntry {
+    pub name: String,
+    pub version: u32,
+    pub event_code: String,
+    pub run: fa_journal::rule::RuleNoEntrySpec,
+    /// The derivation's key, which its entry would have carried.
+    pub key: Vec<u8>,
+    /// Where the run is on record; `None` until it is.
+    pub recorded_at: Option<CommitSeq>,
+}
+
+impl RuleWithoutEntry {
+    #[must_use]
+    pub fn reason(&self) -> String {
+        format!(
+            "every leg of rule {} v{} comes to zero for event {}",
+            self.name, self.version, self.event_code
+        )
+    }
+}
+
+/// What `rule` derives from the event: its canonical inputs and the result.
+fn derive_from(
+    rule: &CompiledRule,
+    event: &fa_journal::rea::EventRow,
+    inputs: &Inputs,
+) -> Result<(Vec<u8>, fa_canon::Derivation), Refusal> {
+    encode_inputs(rule, inputs)
+        .and_then(|bytes| Ok((bytes, evaluate(rule, &event.spec, inputs)?)))
+        .map_err(|error| evaluation_refusal(rule, &event.spec.code, &error))
 }
 
 /// Stable member identity shared by explicit and automatic derivation.
@@ -95,6 +164,38 @@ pub fn default_derivation_key(
     inputs: &Inputs,
 ) -> Result<String, EvalError> {
     fa_journal::rule::default_derivation_key(rule, event, inputs)
+}
+
+/// A prepared derivation, moved to the place its caller names: after the
+/// reversal of an earlier entry of the same rule and event, or beside that
+/// entry (bead fa-r8zg.38). The place gives the entry a key of its own, or
+/// it would pass for a retry of the first derivation, unless `keep_key` says
+/// the caller chose the key. The kernel judges the place when it posts.
+pub fn derivation_in_place(
+    intent: &fa_intents::PostIntent,
+    place: fa_model::DocumentPlaceAction,
+    keep_key: bool,
+) -> Result<fa_intents::PostIntent, BookError> {
+    let corrupt = |error: &dyn std::fmt::Display| {
+        fa_journal::KernelError::Corrupt(format!("the place of a rule derivation: {error}"))
+    };
+    let mut proposal = intent.proposal().clone();
+    let mut claim = proposal
+        .document_claim()
+        .map_err(|error| corrupt(&error))?
+        .ok_or_else(|| corrupt(&"the derivation names no event"))?;
+    claim.action = place;
+    proposal
+        .set_document_claim(&claim)
+        .map_err(|error| corrupt(&error))?;
+    if !keep_key && let Some((name, entry)) = place.named() {
+        let key = fa_model::placed_document_key(&proposal.idempotency_key, name, entry);
+        proposal.idempotency_key = fa_journal::evidence::hex(&key).into_bytes();
+    }
+    Ok(
+        fa_intents::PostIntent::rule_derived(proposal, intent.approvals().to_vec())
+            .map_err(|error| corrupt(&error))?,
+    )
 }
 
 /// A named-source factory cannot reveal private rule declarations, event
@@ -194,6 +295,115 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 description,
             )?)
         })
+    }
+
+    /// The rule a planned activation puts in force, under the authority that
+    /// plans it, so the plan can show approvers what they allow.
+    pub fn rule_to_activate(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        ir_digest: &[u8; 32],
+    ) -> Outcome<CompiledRule> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) = fa_journal::rule::admit_rule_activation(db, book, capability)? {
+                return Ok(Err(refusal));
+            }
+            let head = db.frontier().map_err(fa_journal::KernelError::from)?;
+            Ok(
+                fa_journal::rule::rule_version_at(db, book, ir_digest, head)?
+                    .map(|version| version.rule)
+                    .ok_or_else(|| fa_journal::rule::unknown_version(ir_digest)),
+            )
+        })
+    }
+
+    /// Plan activating the version `ir_digest` from `effective_from` through
+    /// `effective_until`, inclusive, as [`Self::plan_rule_activation`] does
+    /// without an end date. Approvals bind the whole range.
+    pub fn plan_rule_activation_until(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        ir_digest: &[u8; 32],
+        effective_from: DateDay,
+        effective_until: DateDay,
+        key: &[u8],
+    ) -> Outcome<RuleActivationPlan> {
+        let description = self.seal_text(
+            cx,
+            &format!(
+                "activate rule version {} from {} through {}",
+                fa_journal::evidence::hex(ir_digest),
+                effective_from.render(),
+                effective_until.render()
+            ),
+        )?;
+        self.query(cx, |db, book| {
+            Ok(fa_journal::rule::plan_rule_activation_until(
+                db,
+                book,
+                capability,
+                ir_digest,
+                effective_from,
+                Some(effective_until),
+                key,
+                description,
+            )?)
+        })
+    }
+
+    /// Plan taking `rule_name` out of force from `effective_from` for the
+    /// recorded `reason`, with the description sealed once (bead
+    /// fa-r8zg.37). Nothing is written.
+    pub fn plan_rule_withdrawal(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        rule_name: &str,
+        effective_from: DateDay,
+        reason: &str,
+        key: &[u8],
+    ) -> Outcome<RuleWithdrawalPlan> {
+        // The control binds the reason by digest; the journal holds its words
+        // here. The name stays out: with a long one the text would not fit.
+        let description = self.seal_text(
+            cx,
+            &format!("rule withdrawn from {}: {reason}", effective_from.render()),
+        )?;
+        self.query(cx, |db, book| {
+            Ok(fa_journal::rule::plan_rule_withdrawal(
+                db,
+                book,
+                capability,
+                rule_name,
+                effective_from,
+                reason,
+                key,
+                description,
+            )?)
+        })
+    }
+
+    /// Commit a planned withdrawal under `capability` and the cited
+    /// `approvals`, the same `rule-activate` SoD row an activation needs.
+    /// The same plan committed again returns its record.
+    pub async fn withdraw_rule_name(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        plan: RuleWithdrawalPlan,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<RuleWithdrawn> {
+        Ok(fa_journal::rule::withdraw_rule_name(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            plan,
+            approvals,
+        )
+        .await?)
     }
 
     /// Commit a planned activation under `capability` and the cited
@@ -452,6 +662,123 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         inputs: &Inputs,
         key: &[u8],
     ) -> Outcome<fa_intents::PostIntent> {
+        let (rule, event_row, _) =
+            match self.selected_rule_and_event(cx, capability, kind, ir_digest, event)? {
+                Ok(selected) => selected,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let (inputs_bytes, derivation) = match derive_from(&rule, &event_row, inputs) {
+            Ok(derived) => derived,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.prepare_selected_rule_entry(
+            cx,
+            capability,
+            &rule,
+            &event_row,
+            &inputs_bytes,
+            &derivation,
+            key,
+        )
+    }
+
+    /// The named version's run over the event when it produces no entry;
+    /// `None` when it derives one. Nothing is written: pass the run to
+    /// [`Self::record_rule_no_entry`].
+    pub fn rule_without_entry(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        ir_digest: &[u8; 32],
+        event: VId,
+        inputs: &Inputs,
+        key: &[u8],
+    ) -> Outcome<Option<RuleWithoutEntry>> {
+        let (rule, event_row, at) =
+            match self.selected_rule_and_event(cx, capability, None, ir_digest, event)? {
+                Ok(selected) => selected,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let (inputs, derivation) = match derive_from(&rule, &event_row, inputs) {
+            Ok(derived) => derived,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if !derivation.legs.is_empty() {
+            return Ok(Ok(None));
+        }
+        let run = fa_journal::rule::RuleNoEntrySpec {
+            event,
+            ir_digest: *ir_digest,
+            inputs,
+        };
+        // A run on record stays the answer to its own repetition, whatever
+        // became of the rule since. A new one must be lawful now, so that a
+        // dry run never promises a record the kernel would refuse.
+        let recorded_at = self.query(cx, |db, book| {
+            let recorded = fa_journal::rule::rule_no_entry_at(db, book, event, ir_digest, at)?
+                .filter(|recorded| recorded.spec == run)
+                .map(|recorded| recorded.recorded_at);
+            if recorded.is_none()
+                && let Err(refusal) = fa_journal::rule::admits_no_entry_at(
+                    db,
+                    book,
+                    &rule,
+                    &event_row,
+                    derivation.effective,
+                    at,
+                )?
+            {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(recorded))
+        })?;
+        let recorded_at = match recorded_at {
+            Ok(recorded_at) => recorded_at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(Some(RuleWithoutEntry {
+            name: rule.name().to_string(),
+            version: rule.version(),
+            event_code: event_row.spec.code,
+            recorded_at,
+            run,
+            key: key.to_vec(),
+        })))
+    }
+
+    /// Record that a rule ran over an event and produced no entry (plan
+    /// §10.3), under the authority its entry would have needed. The kernel
+    /// re-runs the rule; the same run again writes nothing.
+    pub async fn record_rule_no_entry(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        run: &RuleWithoutEntry,
+    ) -> Outcome<fa_journal::rule::RuleNoEntryRecorded> {
+        let description = self.seal_text(cx, &format!("no entry: {}", run.reason()))?;
+        Ok(fa_journal::rule::record_rule_no_entry(
+            &mut self.db,
+            cx,
+            &self.context,
+            &run.run,
+            &run.key,
+            description,
+            capability,
+        )
+        .await?)
+    }
+
+    /// The named version and the event, under whole-book read authority, with
+    /// the prefix the version was read at. A typed business operation also
+    /// requires its rule family.
+    fn selected_rule_and_event(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        kind: Option<RuleIntentKind>,
+        ir_digest: &[u8; 32],
+        event: VId,
+    ) -> Outcome<(CompiledRule, fa_journal::rea::EventRow, CommitSeq)> {
         let built = self.query(cx, |db, book| {
             let at = match crate::subledger::admitted_at(db, book, capability, None)? {
                 Ok(at) => at,
@@ -460,10 +787,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let Some(version) = fa_journal::rule::rule_version_at(db, book, ir_digest, at)? else {
                 return Ok(Err(fa_journal::rule::unknown_version(ir_digest)));
             };
-            Ok(Ok(version))
+            Ok(Ok((version, at)))
         })?;
-        let version = match built {
-            Ok(version) => version,
+        let (version, at) = match built {
+            Ok(found) => found,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Some(kind) = kind
@@ -480,7 +807,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "fa event list names the recorded events",
             )));
         };
-        self.prepare_selected_rule_entry(cx, capability, &version.rule, &event_row, inputs, key)
+        Ok(Ok((version.rule, event_row, at)))
     }
 
     /// Prepare every matching active rule for an owned open draft using only
@@ -590,6 +917,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let event_code = selected.event.spec.code.clone();
+        let mut without_entry: Vec<RuleWithoutEntry> = selected
+            .without_entry
+            .into_iter()
+            .map(|(version, recorded)| RuleWithoutEntry {
+                name: version.rule.name().to_string(),
+                version: version.rule.version(),
+                event_code: event_code.clone(),
+                run: recorded.spec,
+                key: Vec::new(),
+                recorded_at: Some(recorded.recorded_at),
+            })
+            .collect();
         let empty = Inputs::new();
         let mut members = Vec::with_capacity(selected.versions.len());
         let mut rules = Vec::with_capacity(selected.versions.len());
@@ -609,12 +949,45 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     )));
                 }
             };
+            let (inputs_bytes, derivation) = match derive_from(rule, &selected.event, inputs) {
+                Ok(derived) => derived,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if derivation.legs.is_empty() {
+                let admitted = self.query(cx, |db, book| {
+                    Ok(fa_journal::rule::admits_no_entry_at(
+                        db,
+                        book,
+                        rule,
+                        &selected.event,
+                        derivation.effective,
+                        db.frontier().map_err(fa_journal::KernelError::from)?,
+                    )?)
+                })?;
+                if let Err(refusal) = admitted {
+                    return Ok(Err(refusal));
+                }
+                without_entry.push(RuleWithoutEntry {
+                    name: rule.name().to_string(),
+                    version: rule.version(),
+                    event_code: event_code.clone(),
+                    run: fa_journal::rule::RuleNoEntrySpec {
+                        event,
+                        ir_digest: rule.ir_digest(),
+                        inputs: inputs_bytes,
+                    },
+                    key: key.into_bytes(),
+                    recorded_at: None,
+                });
+                continue;
+            }
             let intent = match self.prepare_selected_rule_entry(
                 cx,
                 capability,
                 rule,
                 &selected.event,
-                inputs,
+                &inputs_bytes,
+                &derivation,
                 key.as_bytes(),
             )? {
                 Ok(intent) => intent,
@@ -635,35 +1008,41 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             b"fa:automatic-rule-batch-key:v1",
             &[&selected.event.vid.0.to_le_bytes(), &key_material],
         ));
-        let batch =
-            fa_intents::PostBatch::automatic_rules(selected.event.vid, key.into_bytes(), members)
+        let batch = if members.is_empty() {
+            None
+        } else {
+            Some(
+                fa_intents::PostBatch::automatic_rules(
+                    selected.event.vid,
+                    key.into_bytes(),
+                    members,
+                )
                 .map_err(|error| {
-                fa_journal::KernelError::Corrupt(format!("automatic rule batch: {error}"))
-            })?;
+                    fa_journal::KernelError::Corrupt(format!("automatic rule batch: {error}"))
+                })?,
+            )
+        };
+        without_entry.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Ok(PreparedRuleBatch {
-            event_code: selected.event.spec.code,
+            event_code,
             rules,
             batch,
+            without_entry,
+            lapsed: selected.lapsed,
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_selected_rule_entry(
         &self,
         cx: &PurposeContexts,
         capability: &Capability,
         rule: &CompiledRule,
         event_row: &fa_journal::rea::EventRow,
-        inputs: &Inputs,
+        inputs_bytes: &[u8],
+        derivation: &fa_canon::Derivation,
         key: &[u8],
     ) -> Outcome<fa_intents::PostIntent> {
-        let derived = fa_canon::encode_inputs(rule, inputs)
-            .and_then(|bytes| Ok((bytes, fa_canon::evaluate(rule, &event_row.spec, inputs)?)));
-        let (inputs_bytes, derivation) = match derived {
-            Ok(derived) => derived,
-            Err(error) => {
-                return Ok(Err(evaluation_refusal(rule, &event_row.spec.code, &error)));
-            }
-        };
         let description = self.seal_text(
             cx,
             &format!(
@@ -678,8 +1057,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &fa_journal::rule::RuleDerivation {
                 rule,
                 event: event_row.vid,
-                inputs: &inputs_bytes,
-                derivation: &derivation,
+                inputs: inputs_bytes,
+                derivation,
                 evidence: &event_row.spec.evidence,
             },
             capability.holder(),

@@ -3416,15 +3416,18 @@ fn statement_chart_additions<V: Vfs + Clone>(
                     12
                     | 14..=22
                     | fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT
-                    | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION,
+                    | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION
+                    | fa_journal::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT
+                    | fa_journal::rule::SCHEMA_CHANGE_RULE_NO_ENTRY,
                 ..
             }) => {
                 // Closing and FX routes, native subledger designations,
                 // account roles, dimension values, requirements, closes and
-                // constraints, Canon rule versions, lot policies and asset
-                // schedules change no account membership. Validate the
-                // complete canonical chart history before treating one as an
-                // unrelated control; a malformed control is not skippable.
+                // constraints, Canon rule versions and their runs without an
+                // entry, account limits, lot policies and asset schedules
+                // change no account membership. Validate the complete canonical
+                // chart history before treating one as an unrelated control; a
+                // malformed control is not skippable.
                 fa_journal::chart::read_at(db, book, journal.through_seq)?;
                 continue;
             }

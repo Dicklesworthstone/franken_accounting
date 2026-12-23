@@ -49,7 +49,7 @@ impl StatementPackageOptions {
 }
 
 use fa_journal::close_run::{CloseRunView, CloseTaskRecorded, CloseTaskReview};
-use fa_journal::{Refusal, TransitionPlan};
+use fa_journal::{DueReversal, Refusal, ReversalStatus, TransitionPlan};
 use fa_model::{ApprovalRef, CloseTaskBodyAction};
 use fa_policy::{Capability, Intent, Op, Reach};
 use fa_time::PeriodTransition;
@@ -165,6 +165,137 @@ fn invalid(message: impl Into<String>) -> Refusal {
         message,
         "plan §7.5 (resumable execution of immutable reviewed close tasks)",
         "inspect close status; supply a task-specific review request or its unchanged native plan and independent approvals",
+    )
+}
+
+/// This module's own refusal (`refusal_catalog.toml`).
+pub mod code {
+    /// A soft close or close would leave scheduled reversals out of the
+    /// period: the journal does not hold them, and nobody accepted that.
+    pub const REVERSAL_UNRECORDED: &str = "FA-REF-216";
+}
+
+/// Names one exact set of scheduled reversals inside a transition's sealed
+/// description, so a plan accepts the reversals its reader saw and no others.
+fn reversal_set(left_out: &[DueReversal]) -> String {
+    let mut targets: Vec<[u8; 16]> = left_out
+        .iter()
+        .map(|due| due.schedule.target.vid.0.to_be_bytes())
+        .collect();
+    targets.sort_unstable();
+    let digest = fa_model::domain_digest(b"fa:reversals-left-out:v1", &[&targets.concat()]);
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use core::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Why a scheduled reversal has not happened, in a few words.
+#[must_use]
+pub fn reversal_reason(status: &ReversalStatus) -> String {
+    match status {
+        ReversalStatus::Due => "due, not swept".into(),
+        ReversalStatus::Waiting { period } => format!("waiting for {period} to open"),
+        ReversalStatus::WaitingForClock { reason } => format!("waiting: {}", reason.code()),
+        ReversalStatus::Blocked { row, .. } => format!("blocked: {row}"),
+        ReversalStatus::Undone { standing } => format!(
+            "reversed by hand, and that was undone: {:032x} stands in its place",
+            standing.0
+        ),
+    }
+}
+
+/// Whether `capability` may be told which accruals a close leaves out. The
+/// authority to close a period does not by itself read the book, and a
+/// confined reader sees its own part through `fa schedule list`.
+#[must_use]
+pub fn may_name_reversals(capability: &Capability) -> bool {
+    capability.holds(fa_policy::Op::Read) && !capability.is_scoped()
+}
+
+/// Where a close over missing reversals was refused, which decides how a
+/// person accepts them.
+enum Closing<'a> {
+    Direct,
+    /// By a plan that does not accept these reversals.
+    Planned,
+    /// By a whole close run, whose tasks are accepted one at a time.
+    Run {
+        name: &'a str,
+        task: &'a str,
+    },
+}
+
+fn reversals_unrecorded(
+    period: &str,
+    left_out: &[DueReversal],
+    closing: &Closing<'_>,
+    capability: &Capability,
+) -> Refusal {
+    const NAMED: usize = 3;
+    let mut named = left_out
+        .iter()
+        .take(NAMED)
+        .map(|due| {
+            format!(
+                "{:032x} on {} ({})",
+                due.schedule.target.vid.0,
+                due.schedule.reverse_on,
+                reversal_reason(&due.status)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if left_out.len() > NAMED {
+        named.push_str(&format!("; and {} more", left_out.len() - NAMED));
+    }
+    let by_hand = left_out.iter().any(|due| {
+        matches!(
+            due.status,
+            ReversalStatus::Blocked { .. } | ReversalStatus::Undone { .. }
+        )
+    });
+    let mut fix = String::from(
+        "run fa sweep now, which records the clock and mints every reversal whose date has come (fa schedule list shows each one)",
+    );
+    if by_hand {
+        fix.push_str(
+            "; reverse by hand each one that fa schedule list shows as blocked, with the command it gives",
+        );
+    }
+    match closing {
+        Closing::Direct => fix.push_str(
+            "; then close again, or add --accept-waiting <reason> to close without them and record why",
+        ),
+        Closing::Planned => fix.push_str(
+            "; then plan the close again, or plan it with --accept-waiting <reason> to close without them",
+        ),
+        Closing::Run { name, task } => fix.push_str(&format!(
+            "; then run the close again, or plan task {task} of run {name} by itself with fa close step --run <name> --task <task> --dry-run --key <key> --reason <reason> --accept-waiting <why> to close without them"
+        )),
+    }
+    Refusal::new(
+        code::REVERSAL_UNRECORDED,
+        fa_journal::exit::REFUSAL,
+        format!(
+            "{period} is not ready to close: {} scheduled reversal(s) dated in it are not in the journal{}{}",
+            left_out.len(),
+            if matches!(closing, Closing::Planned) {
+                ", and this plan was not made with them accepted"
+            } else {
+                ""
+            },
+            if may_name_reversals(capability) {
+                format!(": {named}")
+            } else {
+                String::new()
+            }
+        ),
+        "plan §7.6 (a scheduled reversal belongs to the period of its date); fa-r8zg.33",
+        fix,
     )
 }
 
@@ -410,6 +541,76 @@ fn validate_transition(
 }
 
 impl Book {
+    /// Judge a soft close or close of `period` against the scheduled
+    /// reversals it would leave out (`fa-r8zg.33`). With none, `None`. With
+    /// some, the close is refused, unless `accept` says why it goes ahead:
+    /// then the sentence returned belongs in the transition's description
+    /// ([`Book::transition_period_noted`], [`Book::plan_transition_noted`]),
+    /// where the journal keeps it.
+    pub fn admit_close_over_reversals(
+        &self,
+        period: &str,
+        transition: PeriodTransition,
+        capability: &Capability,
+        accept: Option<&str>,
+    ) -> Outcome<Option<String>> {
+        let left_out = match self.reversals_left_out(period, transition, capability)? {
+            Ok(left_out) => left_out,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if left_out.is_empty() {
+            return Ok(Ok(None));
+        }
+        Ok(match accept {
+            Some(reason) => Ok(Some(format!(
+                "{} scheduled reversal(s) of this period left out (set {}): {reason}",
+                left_out.len(),
+                reversal_set(&left_out)
+            ))),
+            None => Err(reversals_unrecorded(
+                period,
+                &left_out,
+                &Closing::Direct,
+                capability,
+            )),
+        })
+    }
+
+    /// The same judgement for a transition planned earlier: the plan's sealed
+    /// description must accept exactly the reversals left out now. One that
+    /// began to wait after the plan was made was in front of no approver.
+    pub fn admit_planned_close(
+        &self,
+        plan: &TransitionPlan,
+        transition: PeriodTransition,
+        capability: &Capability,
+    ) -> Outcome<()> {
+        let left_out = match self.reversals_left_out(&plan.period_code, transition, capability)? {
+            Ok(left_out) => left_out,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if left_out.is_empty() {
+            return Ok(Ok(()));
+        }
+        let accepted = plan
+            .description
+            .open(
+                &self.context().seal_key,
+                fa_model::limits::MAX_DESCRIPTION_BYTES,
+            )
+            .is_ok_and(|text| text.contains(&format!("(set {})", reversal_set(&left_out))));
+        Ok(if accepted {
+            Ok(())
+        } else {
+            Err(reversals_unrecorded(
+                &plan.period_code,
+                &left_out,
+                &Closing::Planned,
+                capability,
+            ))
+        })
+    }
+
     /// Read the original retained bytes and reproduce their complete historical
     /// result. For new effects, also compare against the current native result.
     /// A container digest or certificate producer never grants execution rights.
@@ -1134,6 +1335,30 @@ impl Book {
                         reason_code,
                         idempotency_key,
                     }) if selected == &task => {
+                        // An exception belongs to the one period task, so it
+                        // is accepted where that task alone is planned
+                        // (`close step`), never for a whole run.
+                        let left_out = match self.reversals_left_out(
+                            &run.body.period,
+                            transition(to)?,
+                            &capability,
+                        )? {
+                            Ok(left_out) if left_out.is_empty() => Ok(()),
+                            Ok(left_out) => Err(reversals_unrecorded(
+                                &run.body.period,
+                                &left_out,
+                                &Closing::Run { name, task: &task },
+                                &capability,
+                            )),
+                            Err(refusal) => Err(refusal),
+                        };
+                        if let Err(refusal) = left_out {
+                            return Ok(Ok(CloseRunExecution {
+                                run,
+                                completed,
+                                stop: Some(CloseRunStop::Refused { task, refusal }),
+                            }));
+                        }
                         let stop = match self.plan_close_task_transition(
                             name,
                             &task,
@@ -1162,7 +1387,18 @@ impl Book {
                         task: selected,
                         plan,
                         approvals,
-                    }) if selected == &task => (Some(plan.as_ref().clone()), approvals.clone()),
+                    }) if selected == &task => {
+                        if let Err(refusal) =
+                            self.admit_planned_close(plan, transition(to)?, &capability)?
+                        {
+                            return Ok(Ok(CloseRunExecution {
+                                run,
+                                completed,
+                                stop: Some(CloseRunStop::Refused { task, refusal }),
+                            }));
+                        }
+                        (Some(plan.as_ref().clone()), approvals.clone())
+                    }
                     Some(_) => {
                         return Err(corrupt(
                             "a validated close transition input does not name the ready period task",

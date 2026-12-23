@@ -3,6 +3,7 @@
 
 use super::tests::Fixture;
 use crate::query::{CertifiedQuery, QueryCell, QueryCertificate, QueryRows};
+use crate::signed_approval::ApproveWithKey;
 use fa_journal::{
     Capability, Document, PostRequest, RunBody, RunControlRequest, RunMode, TrialBalanceLine,
 };
@@ -24,7 +25,7 @@ fn approvals(f: &mut Fixture, proposal: &EntryPayload) -> Vec<ApprovalRef> {
         .into_iter()
         .map(|principal| {
             f.book
-                .approve(
+                .approve_with_key(
                     Capability::embedded(principal, &["approve"]).unwrap(),
                     digest,
                 )
@@ -72,7 +73,7 @@ fn stage(f: &mut Fixture) -> (RunBody, EntryRef, CommitSeq) {
     let digest = f.book.plan_digest(&lock).unwrap().unwrap();
     let approval = f
         .book
-        .approve(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
+        .approve_with_key(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
         .unwrap()
         .unwrap()
         .approval();

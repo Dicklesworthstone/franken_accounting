@@ -8,6 +8,7 @@ use fa_journal::{AccountSpec, BookSpec, UnitPolicy};
 use fa_time::FiscalCalendar;
 use fgdb::MemVfs;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{BookKeys, Entropy};
 
 const PREPARER: VId = VId(1);
@@ -130,15 +131,10 @@ impl Harness {
     fn approval(&mut self, plan: &CashFlowPolicyPlan, principal: VId) -> ApprovalRef {
         let cx = self.cx();
         self.runtime
-            .block_on(fa_journal::policy::record_approval(
-                &mut self.book.db,
+            .block_on(self.book.approve_with_key(
                 &cx,
-                &self.book.context,
-                fa_journal::ApprovalRequest {
-                    capability: cap(principal, &["approve"]),
-                    approved_proposal_digest: plan.proposal_digest().unwrap(),
-                    role: 0,
-                },
+                cap(principal, &["approve"]),
+                plan.proposal_digest().unwrap(),
             ))
             .unwrap()
             .unwrap()

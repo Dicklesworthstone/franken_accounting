@@ -210,7 +210,8 @@ fn admitted_chain<V: Vfs + Clone>(
     }
     // States and their signed checkpoints are both recomputed from the
     // journal and the book's key before any proof is cut from them.
-    let verified = fa_notary::verify_accumulator(db, ctx, book, signer)?;
+    let k_book = crate::async_book::totals_index_key(book);
+    let verified = fa_notary::verify_accumulator_with_totals(db, ctx, book, signer, Some(&k_book))?;
     if !verified.is_green() {
         return Ok(Err(Refusal::new(
             fa_notary::code::ACCUMULATOR_DRIFT,
@@ -439,8 +440,16 @@ pub(crate) fn export<V: Vfs + Clone>(
         ProofKind::State => Ok(checkpoint.bytes.clone()),
         ProofKind::Checkpoint => Ok(checkpoint_bytes(&checkpoint)?),
         ProofKind::SignedCheckpoint => {
-            fa_notary::stored_checkpoint(db, ctx, book, &checkpoint, signer)?
-                .map(|stored| stored.bytes)
+            let k_book = crate::async_book::totals_index_key(book);
+            fa_notary::stored_checkpoint_with_totals(
+                db,
+                ctx,
+                book,
+                &checkpoint,
+                signer,
+                Some(&k_book),
+            )?
+            .map(|stored| stored.bytes)
         }
         ProofKind::Inclusion { entry, with_record } => {
             fa_notary::prove_inclusion(db, book, &checkpoint.state, entry, with_record)?
@@ -472,7 +481,15 @@ pub(crate) fn export<V: Vfs + Clone>(
                     "select a checkpoint whose canonical state declares access-event coverage",
                 )));
             }
-            let signed = match fa_notary::stored_checkpoint(db, ctx, book, &checkpoint, signer)? {
+            let k_book = crate::async_book::totals_index_key(book);
+            let signed = match fa_notary::stored_checkpoint_with_totals(
+                db,
+                ctx,
+                book,
+                &checkpoint,
+                signer,
+                Some(&k_book),
+            )? {
                 Ok(signed) => signed,
                 Err(refusal) => return Ok(Err(refusal)),
             };
@@ -681,7 +698,8 @@ pub(crate) fn witness<V: Vfs + Clone>(
             Some(prior.body)
         }
     };
-    let verified = fa_notary::verify_accumulator(db, ctx, book, signer)?;
+    let k_book = crate::async_book::totals_index_key(book);
+    let verified = fa_notary::verify_accumulator_with_totals(db, ctx, book, signer, Some(&k_book))?;
     if !verified.is_green() {
         return Ok(Err(Refusal::new(
             fa_notary::code::ACCUMULATOR_DRIFT,
@@ -736,7 +754,15 @@ pub(crate) fn witness<V: Vfs + Clone>(
             Err(refusal) => return Ok(Err(refusal)),
         }
     }
-    let signed = match fa_notary::stored_checkpoint(db, ctx, book, &checkpoint, signer)? {
+    let k_book = crate::async_book::totals_index_key(book);
+    let signed = match fa_notary::stored_checkpoint_with_totals(
+        db,
+        ctx,
+        book,
+        &checkpoint,
+        signer,
+        Some(&k_book),
+    )? {
         Ok(stored) => stored.bytes,
         Err(refusal) => return Ok(Err(refusal)),
     };

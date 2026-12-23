@@ -37,6 +37,7 @@ pub const EXTENDED_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = extended::FORMAT;
 pub const BANK_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = bank::FORMAT;
 pub const KITING_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = kiting::FORMAT;
 pub const PROCEDURE_OUTPUT_FORMAT: &[u8] = b"fa:procedure-output:v1";
+pub const PROCEDURE_OUTPUT_FORMAT_V2: &[u8] = b"fa:procedure-output:v2";
 pub const MAX_PROCEDURE_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const MAX_NATIVE: usize = 1024 * 1024;
@@ -138,6 +139,7 @@ pub struct ProcedureCertificate {
     producer: VId,
     capability_commitment: [u8; 32],
     report: ProcedureRun,
+    threshold_card: Option<(u8, fa_lantern::RetainedThresholdCard)>,
     output: Vec<u8>,
     digest: [u8; 32],
 }
@@ -396,13 +398,63 @@ fn registry_digest() -> Result<[u8; 32], Refusal> {
     crate::certificate::canonical_closure(b"fa:procedure-registry:v2", PROCEDURE_REGISTRIES)
 }
 
+/// Superseding `graph.ponzi_motif` v1 with v2 (fa-m35p) does not rewrite any
+/// previously published registry epoch. Restore the exact pre-v2 registry so
+/// retained `graph.ponzi_motif@1` certificates and all prior epochs replay verbatim.
+fn pre_ponzi_motif_registry_text() -> Result<&'static str, Refusal> {
+    static TEXT: std::sync::OnceLock<Result<String, Refusal>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        fa_registry::procedures::ponzi_motif_v1_registry_text(PROCEDURE_REGISTRIES[0].1)
+            .map_err(|error| invalid(format!("retained raw graph.ponzi_motif registry: {error}")))
+    })
+    .as_deref()
+    .map_err(Clone::clone)
+}
+
+fn pre_ponzi_motif_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
+    fa_registry::toml::parse(pre_ponzi_motif_registry_text()?)
+        .map_err(|error| invalid(format!("pre-ponzi-motif procedure registry: {error}")))
+}
+
+fn ponzi_motif_v1_registry_digest() -> Result<[u8; 32], Refusal> {
+    canonical_procedure_closure(
+        &pre_ponzi_motif_registry_document()?.canonical_bytes(),
+        PROCEDURE_REGISTRIES[1].1,
+    )
+}
+
+/// Superseding `payroll.ghost` v2 with v3 (fa-r8zg.41) does not rewrite any
+/// previously published registry epoch. Restore the exact pre-v3 registry so
+/// retained `payroll.ghost@2` certificates and all prior epochs replay verbatim.
+fn pre_payroll_ghost_registry_text() -> Result<&'static str, Refusal> {
+    static TEXT: std::sync::OnceLock<Result<String, Refusal>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        fa_registry::procedures::payroll_ghost_v2_registry_text(pre_ponzi_motif_registry_text()?)
+            .map_err(|error| invalid(format!("retained raw payroll.ghost registry: {error}")))
+    })
+    .as_deref()
+    .map_err(Clone::clone)
+}
+
+fn pre_payroll_ghost_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
+    fa_registry::toml::parse(pre_payroll_ghost_registry_text()?)
+        .map_err(|error| invalid(format!("pre-payroll-ghost procedure registry: {error}")))
+}
+
+fn payroll_ghost_v2_registry_digest() -> Result<[u8; 32], Refusal> {
+    canonical_procedure_closure(
+        &pre_payroll_ghost_registry_document()?.canonical_bytes(),
+        PROCEDURE_REGISTRIES[1].1,
+    )
+}
+
 /// Adding `jet.weekend_holiday` does not rewrite any previously published
 /// registry epoch. The explicit suffix boundary retains the exact prior
 /// raw-text and canonical closures (including solvency v7 / intercompany v3 /
 /// graph.kiting).
 fn pre_weekend_holiday_registry_text() -> Result<&'static str, Refusal> {
     const BOUNDARY: &str = "# jet.weekend_holiday v1 registry epoch begins here; preserve the preceding raw closure.\n";
-    let text = PROCEDURE_REGISTRIES[0].1;
+    let text = pre_payroll_ghost_registry_text()?;
     if text.matches(BOUNDARY).count() != 1 {
         return Err(invalid(
             "the pre-weekend-holiday procedure registry is unavailable",
@@ -485,7 +537,7 @@ fn intercompany_v2_registry_digest() -> Result<[u8; 32], Refusal> {
 fn pre_kiting_current_registry_text() -> Result<&'static str, Refusal> {
     const BOUNDARY: &str =
         "# graph.kiting v1 registry epoch begins here; preserve the preceding raw closure.\n";
-    let text = PROCEDURE_REGISTRIES[0].1;
+    let text = pre_payroll_ghost_registry_text()?;
     if text.matches(BOUNDARY).count() != 1 {
         return Err(invalid("the pre-kiting procedure registry is unavailable"));
     }
@@ -631,14 +683,34 @@ fn current_procedure_document() -> Result<Vec<u8>, Refusal> {
         .map_err(|error| invalid(format!("procedure registry: {error}")))
 }
 
-/// The full catalog with cash-flow v7, before or after jet.weekend_holiday.
-fn declares_solvency_v7(registry: &[u8; 32]) -> Result<bool, Refusal> {
-    if registry == &registry_digest()? {
+/// The full catalog with graph.ponzi_motif v2.
+fn declares_ponzi_motif_v2(registry: &[u8; 32]) -> Result<bool, Refusal> {
+    Ok(registry == &registry_digest()?
+        || issued_on_relation_index(registry, &current_procedure_document()?)?)
+}
+
+/// The full catalog with payroll.ghost v3 (before or after graph.ponzi_motif v2).
+fn declares_payroll_ghost_v3(registry: &[u8; 32]) -> Result<bool, Refusal> {
+    if declares_ponzi_motif_v2(registry)? {
         return Ok(true);
     }
+    let before_ponzi_motif = pre_ponzi_motif_registry_document()?.canonical_bytes();
+    Ok(registry == &ponzi_motif_v1_registry_digest()?
+        || issued_on_relation_index(registry, &before_ponzi_motif)?
+        || published_canonical(registry, &before_ponzi_motif)?)
+}
+
+/// The full catalog with cash-flow v7, before or after jet.weekend_holiday / payroll.ghost v3.
+fn declares_solvency_v7(registry: &[u8; 32]) -> Result<bool, Refusal> {
+    if declares_payroll_ghost_v3(registry)? {
+        return Ok(true);
+    }
+    let before_payroll_ghost = pre_payroll_ghost_registry_document()?.canonical_bytes();
     let before_weekend_holiday = pre_weekend_holiday_registry_document()?.canonical_bytes();
-    Ok(registry == &pre_weekend_holiday_registry_digest()?
-        || issued_on_relation_index(registry, &current_procedure_document()?)?
+    Ok(registry == &payroll_ghost_v2_registry_digest()?
+        || issued_on_relation_index(registry, &before_payroll_ghost)?
+        || published_canonical(registry, &before_payroll_ghost)?
+        || registry == &pre_weekend_holiday_registry_digest()?
         || issued_on_relation_index(registry, &before_weekend_holiday)?
         || published_canonical(registry, &before_weekend_holiday)?)
 }
@@ -690,6 +762,10 @@ fn registry_digest_for_run(procedure: &str, version: u16) -> Result<[u8; 32], Re
         solvency_v6_registry_digest()
     } else if procedure == "recon.intercompany" && version == 2 {
         intercompany_v2_registry_digest()
+    } else if procedure == "payroll.ghost" && version == 2 {
+        payroll_ghost_v2_registry_digest()
+    } else if procedure == "graph.ponzi_motif" && version == 1 {
+        ponzi_motif_v1_registry_digest()
     } else {
         registry_digest()
     }
@@ -913,6 +989,20 @@ fn canonical_registry_document(registry: &[u8; 32]) -> Result<Option<Vec<u8>>, R
     if registry == &registry_digest()? || issued_on_relation_index(registry, &current)? {
         return Ok(Some(current));
     }
+    let before_ponzi_motif = pre_ponzi_motif_registry_document()?.canonical_bytes();
+    if registry == &ponzi_motif_v1_registry_digest()?
+        || issued_on_relation_index(registry, &before_ponzi_motif)?
+        || published_canonical(registry, &before_ponzi_motif)?
+    {
+        return Ok(Some(before_ponzi_motif));
+    }
+    let before_payroll_ghost = pre_payroll_ghost_registry_document()?.canonical_bytes();
+    if registry == &payroll_ghost_v2_registry_digest()?
+        || issued_on_relation_index(registry, &before_payroll_ghost)?
+        || published_canonical(registry, &before_payroll_ghost)?
+    {
+        return Ok(Some(before_payroll_ghost));
+    }
     let before_weekend_holiday = pre_weekend_holiday_registry_document()?.canonical_bytes();
     if registry == &pre_weekend_holiday_registry_digest()?
         || issued_on_relation_index(registry, &before_weekend_holiday)?
@@ -1099,10 +1189,23 @@ fn check_run(run: &ProcedureRun) -> Result<(), Refusal> {
     Ok(())
 }
 
+#[cfg(test)]
 fn encode_run(run: &ProcedureRun) -> Result<Vec<u8>, Refusal> {
+    encode_run_with_card(run, None)
+}
+
+fn encode_run_with_card(
+    run: &ProcedureRun,
+    threshold_card: Option<(u8, &fa_lantern::RetainedThresholdCard)>,
+) -> Result<Vec<u8>, Refusal> {
     check_run(run)?;
     let mut w = Writer::new();
-    w.bytes(PROCEDURE_OUTPUT_FORMAT)
+    let format = if threshold_card.is_some() {
+        PROCEDURE_OUTPUT_FORMAT_V2
+    } else {
+        PROCEDURE_OUTPUT_FORMAT
+    };
+    w.bytes(format)
         .str(&run.procedure)
         .u16(run.version)
         .u8(match run.claim {
@@ -1127,6 +1230,10 @@ fn encode_run(run: &ProcedureRun) -> Result<Vec<u8>, Refusal> {
     w.fixed(&run.findings_digest)
         .bytes(&run.decision_card.canonical_bytes().map_err(encode_error)?)
         .fixed(&run.decision_card_digest);
+    if let Some((doc_kind, card)) = threshold_card {
+        w.u8(doc_kind)
+            .bytes(&card.canonical_bytes().map_err(encode_error)?);
+    }
     let bytes = w.finish().map_err(encode_error)?;
     if bytes.len() > MAX_OUTPUT {
         return Err(invalid("procedure output exceeds 32 MiB"));
@@ -1134,15 +1241,33 @@ fn encode_run(run: &ProcedureRun) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn decode_run(bytes: &[u8]) -> Result<ProcedureRun, Refusal> {
+    decode_run_with_card(bytes).map(|(run, _)| run)
+}
+
+fn decode_run_with_card(
+    bytes: &[u8],
+) -> Result<
+    (
+        ProcedureRun,
+        Option<(u8, fa_lantern::RetainedThresholdCard)>,
+    ),
+    Refusal,
+> {
     if bytes.len() > MAX_OUTPUT {
         return Err(invalid("procedure output exceeds 32 MiB"));
     }
-    let read = || -> Result<ProcedureRun, DecodeError> {
+    let read = || -> Result<(ProcedureRun, Option<(u8, fa_lantern::RetainedThresholdCard)>), DecodeError> {
         let mut r = Reader::new(bytes);
-        if r.bytes(64, "procedure output format")? != PROCEDURE_OUTPUT_FORMAT {
+        let output_format = r.bytes(64, "procedure output format")?;
+        let output_v2 = if output_format == PROCEDURE_OUTPUT_FORMAT {
+            false
+        } else if output_format == PROCEDURE_OUTPUT_FORMAT_V2 {
+            true
+        } else {
             return Err(r.invalid("procedure output format"));
-        }
+        };
         let procedure = r.str(128, "procedure")?.to_string();
         let version = r.u16("procedure version")?;
         let claim = match r.u8("claim")? {
@@ -1200,30 +1325,77 @@ fn decode_run(bytes: &[u8]) -> Result<ProcedureRun, Refusal> {
         let findings_digest = r.fixed("findings digest")?;
         let decision_card = fa_policy::DecisionCard::decode(r.bytes(MAX_NATIVE, "decision card")?)?;
         let decision_card_digest = r.fixed("decision digest")?;
+        let threshold_card = if output_v2 {
+            let doc_kind = r.u8("threshold card kind")?;
+            let card_bytes = r.bytes(MAX_OUTPUT, "threshold card")?;
+            let card = fa_lantern::RetainedThresholdCard::decode(card_bytes)?;
+            Some((doc_kind, card))
+        } else {
+            None
+        };
         r.finish()?;
-        Ok(ProcedureRun {
-            procedure,
+        // The measured precision and recall belong to one version at its
+        // default parameters, so the status is derived from what this run used.
+        let calibration = fa_lantern::CalibrationStatus::for_procedure_with_params(
+            &procedure,
             version,
-            claim,
-            evidence,
-            coordinate,
-            parameters,
-            inputs,
-            parameters_digest,
-            inputs_digest,
-            population,
-            work,
-            findings,
-            findings_digest,
-            decision_card,
-            decision_card_digest,
-        })
+            &parameters,
+            None,
+        );
+        Ok((
+            ProcedureRun {
+                procedure,
+                version,
+                claim,
+                evidence,
+                coordinate,
+                parameters,
+                inputs,
+                parameters_digest,
+                inputs_digest,
+                population,
+                work,
+                findings,
+                findings_digest,
+                decision_card,
+                decision_card_digest,
+                coverage: None,
+                calibration,
+            },
+            threshold_card,
+        ))
     };
-    let run = read().map_err(decode_error)?;
-    if encode_run(&run)?.as_slice() != bytes {
+    let (mut run, threshold_card) = read().map_err(decode_error)?;
+    if let Some((_, ref card)) = threshold_card {
+        card.validate_conformal_integrity()
+            .map_err(|e| invalid(format!("threshold card integrity: {e}")))?;
+        let cited = card.to_cited().map_err(lantern_error)?;
+        if run.decision_card.version != fa_policy::DECISION_CARD_VERSION_V2
+            || run.decision_card.cited_threshold_card != Some(cited.card_digest)
+        {
+            return Err(invalid(
+                "calibrated procedure output requires an FADC v2 decision card citing the same threshold card digest",
+            ));
+        }
+        if run.decision_card.chosen.action == fa_policy::CALIBRATED_ACTION_NAME {
+            run.calibration = fa_lantern::CalibrationStatus::for_procedure_with_params(
+                &run.procedure,
+                run.version,
+                &run.parameters,
+                Some(&cited),
+            );
+        }
+    }
+    if encode_run_with_card(
+        &run,
+        threshold_card.as_ref().map(|(kind, card)| (*kind, card)),
+    )?
+    .as_slice()
+        != bytes
+    {
         return Err(invalid("noncanonical procedure output"));
     }
-    Ok(run)
+    Ok((run, threshold_card))
 }
 
 impl ProcedureCertificate {
@@ -1535,7 +1707,13 @@ impl ProcedureCertificate {
                 "approval read is not the same certified native snapshot",
             ));
         }
-        if encode_run(&self.report)? != self.output {
+        if encode_run_with_card(
+            &self.report,
+            self.threshold_card
+                .as_ref()
+                .map(|(kind, card)| (*kind, card)),
+        )? != self.output
+        {
             return Err(invalid("procedure output record differs"));
         }
         let supplementary = if self.extended_inputs.is_empty() {
@@ -1635,7 +1813,7 @@ impl ProcedureCertificate {
             .bytes(MAX_OUTPUT, "procedure output")
             .map_err(decode_error)?
             .to_vec();
-        let report = decode_run(&output)?;
+        let (report, threshold_card) = decode_run_with_card(&output)?;
         let digest = r.fixed("certificate digest").map_err(decode_error)?;
         r.finish().map_err(decode_error)?;
         let certificate = Self {
@@ -1646,6 +1824,7 @@ impl ProcedureCertificate {
             producer,
             capability_commitment,
             report,
+            threshold_card,
             output,
             digest,
         };
@@ -1708,6 +1887,16 @@ impl ProcedureCertificate {
                 3
             } else {
                 2
+            }),
+            "payroll.ghost" => Some(if declares_payroll_ghost_v3(&self.registry)? {
+                3
+            } else {
+                2
+            }),
+            "graph.ponzi_motif" => Some(if declares_ponzi_motif_v2(&self.registry)? {
+                2
+            } else {
+                1
             }),
             _ => None,
         };
@@ -1903,6 +2092,54 @@ fn unchanged_approvals<V: Vfs + Clone>(db: &Database<V>, snapshot: &Snapshot) ->
     Ok(Ok(()))
 }
 
+/// Authenticate that a cited split-conformal [`fa_lantern::RetainedThresholdCard`]
+/// was retained in this book as a document at or before `known_at` via its
+/// immutable `ImportReceipt` (custody index 0; `fa-r8zg.20` item 5).
+fn verify_threshold_card_retained<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &fa_journal::BookContext,
+    known_at: CommitSeq,
+    doc_kind: u8,
+    card: &fa_lantern::RetainedThresholdCard,
+) -> Outcome<()> {
+    let card_bytes = card
+        .canonical_bytes()
+        .map_err(|e| BookError::Kernel(KernelError::Model(e.into())))?;
+    let commitment = fa_journal::evidence::doc_commit(doc_kind, &card_bytes);
+    let oid = fa_journal::evidence::document_oid(book.book_id, &commitment);
+    let intake_vid = fa_journal::custody::custody_vid(book.book_id, &oid, 0);
+    let Some(row) =
+        fa_journal::op_witness::vertex_at(db, intake_vid, known_at).map_err(KernelError::from)?
+    else {
+        return Ok(Err(invalid(
+            "cited threshold card has no retained ImportReceipt at known-at",
+        )));
+    };
+    let payload = fa_journal::rows::bytes(&row, property::FA_PAYLOAD, "threshold card receipt")?;
+    let digest =
+        fa_journal::rows::bytes(&row, property::FA_DIGEST, "threshold card receipt digest")?;
+    let event = fa_journal::custody::CustodyEvent::decode(&payload).map_err(BookError::Kernel)?;
+    let event_digest = event.digest().map_err(BookError::Kernel)?;
+    if !row.labels.contains(&label::IMPORT_RECEIPT)
+        || digest.as_slice() != event_digest
+        || event.book_id != book.book_id
+        || event.document_oid != oid
+        || event.index != 0
+        || !matches!(
+            event.body,
+            fa_journal::custody::CustodyBody::Receipt {
+                digest_at_receipt,
+                ..
+            } if digest_at_receipt == commitment
+        )
+    {
+        return Ok(Err(invalid(
+            "cited threshold card intake receipt does not match its document commitment",
+        )));
+    }
+    Ok(Ok(()))
+}
+
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Bound native cutoff export to the calendar facts actually disclosed in
     /// the original prefix. Native replay may generate an undeclared year from
@@ -2057,6 +2294,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         request: &ProcedureRequest,
     ) -> Outcome<ProcedureRun> {
+        self.run_procedure_with_history_and_threshold_card(cx, principal, capability, request, None)
+            .await
+    }
+
+    /// Like [`Self::run_procedure_with_history`], optionally citing a retained
+    /// split-conformal [`fa_lantern::RetainedThresholdCard`] (`fa-r8zg.20`).
+    pub async fn run_procedure_with_history_and_threshold_card(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        request: &ProcedureRequest,
+        threshold_card: Option<&fa_lantern::RetainedThresholdCard>,
+    ) -> Outcome<ProcedureRun> {
         if let Err(refusal) = self
             .prepare_procedure_history(cx, principal, capability, &request.procedure, false)
             .await?
@@ -2113,13 +2364,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             {
                 return Ok(Err(refusal));
             }
-            Ok(Ok(fa_lantern::run_over_metered(
+            let (run, _) = fa_lantern::run_over_with_threshold_card(
                 &snapshot,
                 book,
                 built.as_ref(),
                 request.budget,
                 Some(&cx.query()),
-            )?))
+                threshold_card,
+            )?;
+            Ok(Ok(run))
         })?;
         if let Err(refusal) = authorize(self, cx, principal, capability, false, &request.procedure)?
         {
@@ -2136,6 +2389,23 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         principal: VId,
         capability: &Capability,
         request: &ProcedureRequest,
+    ) -> Outcome<CertifiedProcedure> {
+        self.certify_procedure_with_history_and_threshold_card(
+            cx, principal, capability, request, None,
+        )
+        .await
+    }
+
+    /// Like [`Self::certify_procedure_with_history`], optionally binding a
+    /// retained split-conformal [`fa_lantern::RetainedThresholdCard`] in
+    /// `fa:procedure-output:v2` (`fa-r8zg.20` item 5).
+    pub async fn certify_procedure_with_history_and_threshold_card(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        request: &ProcedureRequest,
+        threshold_card: Option<(u8, &fa_lantern::RetainedThresholdCard)>,
     ) -> Outcome<CertifiedProcedure> {
         if let Err(refusal) = self
             .prepare_procedure_history(cx, principal, capability, &request.procedure, true)
@@ -2159,9 +2429,23 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             };
             let mut pinned = request.clone();
             pinned.known_at = Some(prepared.known_at());
-            self.certify_procedure_prepared(cx, principal, capability, &pinned, Some(&prepared))
+            self.certify_procedure_prepared(
+                cx,
+                principal,
+                capability,
+                &pinned,
+                Some(&prepared),
+                threshold_card,
+            )
         } else {
-            self.certify_procedure(cx, principal, capability, request)
+            self.certify_procedure_prepared(
+                cx,
+                principal,
+                capability,
+                request,
+                None,
+                threshold_card,
+            )
         }
     }
 
@@ -2337,13 +2621,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(refusal) = unchanged_approvals(db, &snapshot)? {
                 return Ok(Err(refusal));
             }
-            Ok(Ok(fa_lantern::run_over_metered(
+            let (report, _) = fa_lantern::run_over_with_threshold_card(
                 &snapshot,
                 book,
                 built.as_ref(),
                 None,
                 Some(&cx.query()),
-            )?))
+                certificate.threshold_card.as_ref().map(|(_, card)| card),
+            )?;
+            Ok(Ok(report))
         })?;
         if let Err(refusal) = authorize(self, cx, principal, capability, false, &request.procedure)?
         {
@@ -2364,6 +2650,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         normalized.coordinate.known_at = original.coordinate.known_at;
         normalized.inputs_digest = original.inputs_digest;
         normalized.findings_digest = original.findings_digest;
+        if original.coverage.is_none() {
+            normalized.coverage = None;
+        }
+        if original.decision_card.version == fa_policy::DECISION_CARD_VERSION_V1 {
+            let policy_oid = fa_policy::Steward::embedded()
+                .map_err(|e| BookError::Kernel(KernelError::Corrupt(e.to_string())))?
+                .policy_oid;
+            let v1_card = fa_policy::decide_lantern_threshold_v1(
+                Some(policy_oid),
+                policy_oid,
+                &normalized.procedure,
+                normalized.version,
+                &normalized.parameters,
+                normalized.population,
+            );
+            normalized.decision_card_digest = v1_card
+                .digest()
+                .map_err(|e| BookError::Kernel(KernelError::Model(e.into())))?;
+            normalized.decision_card = v1_card;
+        }
         // The run hash also includes its coordinate. Compare the complete
         // paired bank sources independently before normalizing that hash, so
         // even a zero-finding run detects later changes to its bank population.
@@ -2393,7 +2699,27 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         request: &ProcedureRequest,
     ) -> Outcome<CertifiedProcedure> {
-        self.certify_procedure_prepared(cx, principal, capability, request, None)
+        self.certify_procedure_prepared(cx, principal, capability, request, None, None)
+    }
+
+    /// Certify a catalog procedure citing a retained split-conformal
+    /// [`fa_lantern::RetainedThresholdCard`] (`fa:procedure-output:v2`, `fa-r8zg.20`).
+    pub fn certify_procedure_with_threshold_card(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        request: &ProcedureRequest,
+        threshold_card: (u8, &fa_lantern::RetainedThresholdCard),
+    ) -> Outcome<CertifiedProcedure> {
+        self.certify_procedure_prepared(
+            cx,
+            principal,
+            capability,
+            request,
+            None,
+            Some(threshold_card),
+        )
     }
 
     fn certify_procedure_prepared(
@@ -2403,6 +2729,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         request: &ProcedureRequest,
         prepared: Option<&crate::bank::PreparedBankTransfers>,
+        threshold_card: Option<(u8, &fa_lantern::RetainedThresholdCard)>,
     ) -> Outcome<CertifiedProcedure> {
         let bank_procedure = request.procedure == bank::PROCEDURE;
         let kiting_procedure = request.procedure == kiting::PROCEDURE;
@@ -2498,14 +2825,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(r) = unchanged_approvals(db, &snapshot)? {
                 return Ok(Err(r));
             }
-            let (report, detail) = fa_lantern::run_over_detailed(
+            if let Some((doc_kind, card)) = threshold_card
+                && let Err(r) =
+                    verify_threshold_card_retained(db, book, source.known_at, doc_kind, card)?
+            {
+                return Ok(Err(r));
+            }
+            let (report, detail) = fa_lantern::run_over_with_threshold_card(
                 &snapshot,
                 book,
                 built.as_ref(),
                 request.budget,
                 Some(&cx.query()),
+                threshold_card.map(|(_, card)| card),
             )?;
-            let output = match encode_run(&report) {
+            let output = match encode_run_with_card(&report, threshold_card) {
                 Ok(b) => b,
                 Err(r) => return Ok(Err(r)),
             };
@@ -2523,6 +2857,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     .commitment()
                     .map_err(|e| BookError::Kernel(KernelError::Corrupt(e.to_string())))?,
                 report: report.clone(),
+                threshold_card: threshold_card.map(|(kind, card)| (kind, card.clone())),
                 output,
                 digest: [0; 32],
             };
@@ -2635,14 +2970,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(r) = unchanged_approvals(db, &snapshot)? {
                 return Ok(Err(r));
             }
+            if let Some((doc_kind, ref card)) = certificate.threshold_card
+                && let Err(r) = verify_threshold_card_retained(
+                    db,
+                    book,
+                    certificate.known_at(),
+                    doc_kind,
+                    card,
+                )?
+            {
+                return Ok(Err(r));
+            }
             // A replay re-executes the certified run under the caller's
             // cancellation; its work is the certificate's, never budgeted.
-            let (report, detail) = match fa_lantern::run_over_detailed(
+            let (mut report, detail) = match fa_lantern::run_over_with_threshold_card(
                 &snapshot,
                 book,
                 built.as_ref(),
                 None,
                 Some(&cx.query()),
+                certificate.threshold_card.as_ref().map(|(_, card)| card),
             ) {
                 Ok(report) => report,
                 // These parameters and role requirements came from the
@@ -2656,7 +3003,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let actual = match encode_run(&report) {
+            if certificate.report.decision_card.version == fa_policy::DECISION_CARD_VERSION_V1 {
+                // Historical FADC v1 certificates replay byte-for-byte under the
+                // retained v1 decision-card encoder (fa-r8zg.20 item 3).
+                let policy_oid = fa_policy::Steward::embedded()
+                    .map_err(|e| BookError::Kernel(KernelError::Corrupt(e.to_string())))?
+                    .policy_oid;
+                let v1_card = fa_policy::decide_lantern_threshold_v1(
+                    Some(policy_oid),
+                    policy_oid,
+                    &report.procedure,
+                    report.version,
+                    &report.parameters,
+                    report.population,
+                );
+                report.decision_card_digest = v1_card
+                    .digest()
+                    .map_err(|e| BookError::Kernel(KernelError::Model(e.into())))?;
+                report.decision_card = v1_card;
+            }
+            let actual = match encode_run_with_card(
+                &report,
+                certificate
+                    .threshold_card
+                    .as_ref()
+                    .map(|(kind, card)| (*kind, card)),
+            ) {
                 Ok(b) => b,
                 Err(r) => return Ok(Err(r)),
             };

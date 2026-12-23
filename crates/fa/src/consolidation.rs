@@ -334,6 +334,7 @@ fn accumulate_pair(
             .or_insert_with(|| MatchedIntercompanyPair {
                 entity_a_net: 0,
                 entity_b_net: 0,
+                difference_leg: None,
                 ..pair.clone()
             });
     if accumulated.kind != pair.kind
@@ -355,6 +356,22 @@ fn accumulate_pair(
         .entity_b_net
         .checked_add(pair.entity_b_net)
         .ok_or_else(|| invalid_pair_history("declared pair stock overflow"))?;
+    accumulated.difference_leg = match (accumulated.difference_leg, pair.difference_leg) {
+        (None, None) => None,
+        (None, Some((acct, delta))) => (delta != 0).then_some((acct, delta)),
+        (Some(existing), None) => Some(existing),
+        (Some((a_acct, a_delta)), Some((b_acct, b_delta))) => {
+            if a_acct != b_acct {
+                return Err(invalid_pair_history(
+                    "an immutable pair key changed its difference account",
+                ));
+            }
+            let sum = a_delta
+                .checked_add(b_delta)
+                .ok_or_else(|| invalid_pair_history("declared pair difference overflow"))?;
+            (sum != 0).then_some((a_acct, sum))
+        }
+    };
     Ok(())
 }
 
@@ -363,6 +380,7 @@ fn accumulate_pair(
 /// reversing a pair never frees its key, and a later-effective reversal does
 /// not erase an earlier stock. Income includes the actual period's reversal
 /// movement even when its cumulative pair balance is zero.
+#[allow(clippy::too_many_arguments)]
 fn declared_pair_inputs<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -371,6 +389,7 @@ fn declared_pair_inputs<V: Vfs + Clone>(
     period: &str,
     through: DateDay,
     at: CommitSeq,
+    functional: bool,
 ) -> Outcome<(Vec<MatchedIntercompanyPair>, Vec<MatchedIntercompanyPair>)> {
     let entries = fa_registers::entries_at(db, book, at).map_err(BookError::from)?;
     let by_vid: BTreeMap<_, _> = entries
@@ -457,6 +476,7 @@ fn declared_pair_inputs<V: Vfs + Clone>(
         pairs
             .validate_shape(proposal.legs.len())
             .map_err(|error| invalid_pair_history(error.to_string()))?;
+        let fx_valued = proposal.base_totals.is_some();
         if proposal.schema_minor < fa_model::entry::INTERCOMPANY_PAIRS_SCHEMA_MINOR
             || !matches!(
                 proposal.class,
@@ -464,12 +484,17 @@ fn declared_pair_inputs<V: Vfs + Clone>(
             )
             || (proposal.class != EntryClass::REVERSAL
                 && !matches!(&proposal.origin, EntryOrigin::Intent { .. }))
-            || proposal.base_totals.is_some()
-            || proposal.legs.iter().any(|leg| {
-                leg.amount.unit != spec.base_unit
-                    || leg.base_amount.is_some()
-                    || leg.amount.mantissa < 0
-            })
+            || proposal.legs.iter().any(|leg| leg.amount.mantissa < 0)
+            || (!fx_valued
+                && proposal
+                    .legs
+                    .iter()
+                    .any(|leg| leg.amount.unit != spec.base_unit || leg.base_amount.is_some()))
+            || (fx_valued
+                && proposal.legs.iter().any(|leg| {
+                    leg.base_amount
+                        .is_none_or(|b| b.unit != spec.base_unit || b.mantissa < 0)
+                }))
         {
             return Err(invalid_pair_history("unsupported native pair proposal"));
         }
@@ -480,8 +505,15 @@ fn declared_pair_inputs<V: Vfs + Clone>(
                 fa_money::Side::Debit => &mut total.0,
                 fa_money::Side::Credit => &mut total.1,
             };
+            let valued_mantissa = if fx_valued {
+                leg.base_amount
+                    .expect("validated FX leg base_amount")
+                    .mantissa
+            } else {
+                leg.amount.mantissa
+            };
             *slot = slot
-                .checked_add(leg.amount.mantissa)
+                .checked_add(valued_mantissa)
                 .ok_or_else(|| invalid_pair_history("paired entry entity amount overflow"))?;
         }
         if totals.values().any(|(debits, credits)| debits != credits) {
@@ -489,26 +521,108 @@ fn declared_pair_inputs<V: Vfs + Clone>(
                 "paired entry does not balance per entity",
             ));
         }
+        let signed_mantissa = |side: fa_money::Side, mantissa: i128| match side {
+            fa_money::Side::Debit => Ok(mantissa),
+            fa_money::Side::Credit => mantissa
+                .checked_neg()
+                .ok_or_else(|| invalid_pair_history("paired amount cannot be negated")),
+        };
         for pair in pairs.pairs {
             let left = &proposal.legs[usize::from(pair.left_leg)];
             let right = &proposal.legs[usize::from(pair.right_leg)];
             let entity_a = paired_entity(left, &entities)?;
             let entity_b = paired_entity(right, &entities)?;
             if left.amount.mantissa <= 0
-                || left.amount != right.amount
+                || right.amount.mantissa <= 0
                 || left.side == right.side
                 || left.account_ref == right.account_ref
                 || entity_a == entity_b
                 || (proposal.class != EntryClass::REVERSAL && !keys.insert(pair.pair_key.clone()))
             {
                 return Err(invalid_pair_history(
-                    "pair requires one unused key and equal reciprocal legs on distinct entities and accounts",
+                    "pair requires one unused key and reciprocal legs on distinct entities and accounts",
                 ));
             }
+            let (left_functional, right_functional, diff_info) = if fx_valued {
+                let left_base = left.base_amount.expect("validated FX base_amount");
+                let right_base = right.base_amount.expect("validated FX base_amount");
+                if left_base.mantissa <= 0 || right_base.mantissa <= 0 {
+                    return Err(invalid_pair_history(
+                        "FX-valued pair legs require positive base-unit valuations",
+                    ));
+                }
+                let a_net = signed_mantissa(left.side, left_base.mantissa)?;
+                let b_net = signed_mantissa(right.side, right_base.mantissa)?;
+                let net_base = a_net
+                    .checked_add(b_net)
+                    .ok_or_else(|| invalid_pair_history("FX pair base sum overflow"))?;
+                let diff_leg = match (net_base == 0, pair.difference_leg) {
+                    (true, None) => None,
+                    (false, Some(diff_ord)) => {
+                        let diff = &proposal.legs[usize::from(diff_ord)];
+                        let diff_entity = paired_entity(diff, &entities)?;
+                        if (diff_entity != entity_a && diff_entity != entity_b)
+                            || diff.account_ref == left.account_ref
+                            || diff.account_ref == right.account_ref
+                            || diff.amount.unit != spec.base_unit
+                            || diff.amount.mantissa <= 0
+                            || diff.base_amount != Some(diff.amount)
+                        {
+                            return Err(invalid_pair_history(
+                                "FX intercompany difference_leg does not satisfy kernel shape",
+                            ));
+                        }
+                        let diff_signed = signed_mantissa(diff.side, diff.amount.mantissa)?;
+                        if net_base.checked_add(diff_signed) != Some(0) {
+                            return Err(invalid_pair_history(
+                                "FX intercompany difference_leg does not absorb the exact base difference",
+                            ));
+                        }
+                        Some((diff.account_ref.0, net_base))
+                    }
+                    _ => {
+                        return Err(invalid_pair_history(
+                            "FX-valued pair requires difference_leg iff base-unit difference is non-zero",
+                        ));
+                    }
+                };
+                (a_net, b_net, diff_leg)
+            } else {
+                if left.amount != right.amount || pair.difference_leg.is_some() {
+                    return Err(invalid_pair_history(
+                        "pure base-unit pair requires equal positive amounts without a difference_leg",
+                    ));
+                }
+                (
+                    signed_mantissa(left.side, left.amount.mantissa)?,
+                    signed_mantissa(right.side, right.amount.mantissa)?,
+                    None,
+                )
+            };
             // A future-effective declaration cannot change an earlier stock
             // or its income. Still validate its immutable key and history above.
             if proposal.effective_date > through {
                 continue;
+            }
+            if !functional
+                && (fx_valued
+                    || left.amount.unit != spec.base_unit
+                    || right.amount.unit != spec.base_unit
+                    || pair.difference_leg.is_some())
+            {
+                return Ok(Err(refusal(
+                    format!(
+                        "declared intercompany pair `{}` is FX-valued ({} / {}); native-unit consolidation cannot eliminate legs across currencies",
+                        pair.pair_key,
+                        book.units
+                            .get(left.amount.unit)
+                            .map_or("?", |u| u.code.as_str()),
+                        book.units
+                            .get(right.amount.unit)
+                            .map_or("?", |u| u.code.as_str()),
+                    ),
+                    "rerun consolidation in functional currency with `--functional` (fa consolidate --period <PERIOD> --functional)",
+                )));
             }
             let account_type = |id| {
                 accounts
@@ -534,25 +648,20 @@ fn declared_pair_inputs<V: Vfs + Clone>(
                     )));
                 }
             };
-            let signed = |leg: &fa_model::LegPayload| match leg.side {
-                fa_money::Side::Debit => Ok(leg.amount.mantissa),
-                fa_money::Side::Credit => leg
-                    .amount
-                    .mantissa
-                    .checked_neg()
-                    .ok_or_else(|| invalid_pair_history("paired amount cannot be negated")),
-            };
+            if let Some((diff_acct, _)) = diff_info {
+                account_type(diff_acct)?;
+            }
             let contribution = MatchedIntercompanyPair {
                 pair_code: pair.pair_key,
                 kind,
                 unit_id: spec.base_unit.0,
                 entity_a,
                 account_a: left.account_ref.0,
-                entity_a_net: signed(left)?,
+                entity_a_net: left_functional,
                 entity_b,
                 account_b: right.account_ref.0,
-                entity_b_net: signed(right)?,
-                difference_leg: None,
+                entity_b_net: right_functional,
+                difference_leg: diff_info,
             };
             accumulate_pair(&mut stock, &contribution)?;
             if kind == IntercompanyPairKind::ReciprocalRevenueExpense
@@ -758,6 +867,10 @@ fn consolidate_at_basis<V: Vfs + Clone>(
     let mut intercompany = role("intercompany");
     intercompany.extend(role("intercompany_activity"));
 
+    // The quantities (hours, shares) that the balance sheet and the income
+    // statement leave out, in that order. Only a functional group has any.
+    let mut left_out = [BTreeMap::new(), BTreeMap::new()];
+
     // Each member's posted stock through the period's last day.
     let stock = if functional {
         let stock = fa_registers::fold_functional_stock(db, book, through, Some(at))
@@ -768,6 +881,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
             )
             .into());
         }
+        left_out[0] = stock.excluded_quantity_units;
         fa_registers::entity::EntityStock {
             known_at: stock.known_at,
             through: stock.effective_through,
@@ -861,6 +975,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
             )
             .into());
         }
+        left_out[1] = activity.excluded_quantity_units;
         fa_registers::entity::EntityActivity {
             known_at: activity.known_at,
             periods: vec![activity.period],
@@ -1044,7 +1159,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         });
     }
     let declared_inputs = if declared {
-        match declared_pair_inputs(db, book, &spec, &chart, period, through, at)? {
+        match declared_pair_inputs(db, book, &spec, &chart, period, through, at, functional)? {
             Ok(inputs) => Some(inputs),
             Err(refusal) => return Ok(Err(refusal)),
         }
@@ -1095,7 +1210,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         Some((stock, income)) => consolidate_declared(&input, &stock, &income),
         None => consolidate(&input),
     };
-    let run = match evaluated {
+    let mut run = match evaluated {
         Ok(run) => run,
         Err(error) => {
             return Ok(Err(concordat_refusal(
@@ -1106,6 +1221,21 @@ fn consolidate_at_basis<V: Vfs + Clone>(
             )));
         }
     };
+    if functional {
+        let [stock, activity] = left_out;
+        for (statement, quantities) in [
+            (&mut run.balance_sheet, stock),
+            (&mut run.income_statement, activity),
+        ] {
+            let column = statement
+                .columns
+                .first()
+                .map(|column| column.label.clone())
+                .unwrap_or_default();
+            statement.excluded_quantity_units =
+                Some(crate::statements::excluded_from(&column, quantities).collect());
+        }
+    }
     let run_digest = run
         .digest()
         .map_err(|e| KernelError::Corrupt(format!("consolidation run encoding: {e}")))?
@@ -1876,7 +2006,7 @@ fn reconcile_book_to_book_at<V: Vfs + Clone>(
                     row.code
                 ),
                 format!(
-                    "install or add matching account `{}` in the adjustment-layer book (fa chart add / fa chart install)",
+                    "open the matching account `{}` in the adjustment-layer book: fa chart open <account.json> --opened YYYY-MM-DD",
                     row.code
                 ),
             )));
@@ -2409,4 +2539,663 @@ mod parent_unit_tests {
             .is_err()
         );
     }
+}
+
+#[cfg(test)]
+mod fx_intercompany_helpers {
+    use crate::{Book, BookKeys, Entropy};
+    use fa_journal::{AccountSpec, BookSpec, PostRequest, UnitPolicy};
+    use fa_model::{
+        AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef, Id128,
+        IntercompanyPair, IntercompanyPairs, LEGAL_ENTITY_DIMENSION, LegPayload, Oid, Supersession,
+        SupersessionKind, account_vid, entity_value_vid,
+    };
+    use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
+    use fa_policy::Capability;
+    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fgdb_types::VId;
+
+    pub(super) const PRINCIPAL: VId = VId(0x91);
+
+    pub(super) fn cap(ops: &[&str]) -> Capability {
+        Capability::embedded(PRINCIPAL, ops).unwrap()
+    }
+
+    pub(super) struct FxGroup {
+        pub(super) book: Book,
+        pub(super) usd: UnitId,
+        pub(super) eur: UnitId,
+        pub(super) evidence: EvidenceRef,
+        pub(super) rate_mar: Oid,
+        pub(super) rate_apr: Oid,
+    }
+
+    impl FxGroup {
+        pub(super) fn new(seed: u8) -> Self {
+            let units = UnitRegistry::embedded().unwrap();
+            let usd = units.lookup("USD").unwrap();
+            let eur = units.lookup("EUR").unwrap();
+            let book_id = Id128([seed; 16]);
+            let spec = BookSpec {
+                book_id,
+                name: "FX Intercompany Group".into(),
+                base_unit: usd,
+                calendar: FiscalCalendar::monthly("fx-ic-cal", 1, 1).unwrap(),
+                time_zone_policy: None,
+                entities: ["P", "S"]
+                    .into_iter()
+                    .map(|code| fa_journal::genesis::LegalEntitySpec {
+                        code: code.into(),
+                        name: code.into(),
+                        functional_unit: usd,
+                    })
+                    .collect(),
+                opening_date: None,
+            };
+            let mut book = Book::create_memory(
+                BookKeys::for_development(seed),
+                spec,
+                Entropy::deterministic(u64::from(seed)),
+            )
+            .unwrap();
+            let schema = cap(&["read", "schema_change"]);
+            let accounts: Vec<_> = [
+                ("1000", "Cash", AccountType::ASSET),
+                ("1200", "Receivables", AccountType::ASSET),
+                ("3000", "Capital", AccountType::EQUITY),
+                ("4000", "Revenue", AccountType::REVENUE),
+                ("6000", "Expense", AccountType::EXPENSE),
+                ("7100", "IC FX Difference", AccountType::EXPENSE),
+            ]
+            .into_iter()
+            .map(|(code, name, kind)| AccountSpec {
+                code: code.into(),
+                name: name.into(),
+                account_type: kind.0,
+                normal_balance: u8::from(matches!(
+                    kind,
+                    AccountType::LIABILITY | AccountType::EQUITY | AccountType::REVENUE
+                )),
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: None,
+                limit: None,
+            })
+            .collect();
+            book.install_chart(
+                &accounts,
+                PRINCIPAL,
+                DateDay::from_ymd(2026, 3, 1).unwrap(),
+                b"fx-ic-chart",
+                &schema,
+            )
+            .unwrap()
+            .unwrap();
+            book.record_account_role(
+                &crate::account_role::AccountRoleSpec {
+                    account: account_vid(book_id, "7100"),
+                    role: "intercompany_difference".into(),
+                    assigned: true,
+                },
+                PRINCIPAL,
+                b"role-ic-diff",
+                &schema,
+            )
+            .unwrap()
+            .unwrap();
+            book.create_periods(2026, PRINCIPAL, &schema)
+                .unwrap()
+                .unwrap();
+            let closer = cap(&["close"]);
+            for (period, key) in [
+                ("FY2026-P03", b"open-mar".as_slice()),
+                ("FY2026-P04", b"open-apr".as_slice()),
+            ] {
+                book.transition_period(period, PeriodTransition::Open, PRINCIPAL, 1, key, &closer)
+                    .unwrap()
+                    .unwrap();
+            }
+            let poster = cap(&["read", "post"]);
+            let doc = book
+                .upload_document(
+                    &poster,
+                    fa_journal::UploadRequest {
+                        kind: 21,
+                        mime: "text/plain".into(),
+                        bytes: b"Reviewed FX intercompany support".to_vec(),
+                        asserted_grade: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let evidence = EvidenceRef {
+                document_oid: doc.oid,
+                doc_commit: doc.doc_commit,
+                role: 1,
+            };
+            let upload_rate = |book: &mut Book, day: DateDay, label: &str| {
+                let rate = crate::FxRateDocument::new(
+                    crate::FxRateTerms {
+                        base_unit: usd,
+                        quote_unit: eur,
+                        rate_num: 11,
+                        rate_den: 10,
+                        rounding: RoundingLaw::HalfEven,
+                    },
+                    day,
+                    1_772_668_800_000_000_000,
+                    crate::FxRatePurpose::SpotClose,
+                    label,
+                )
+                .unwrap();
+                book.upload_fx_rate(&poster, &rate).unwrap().unwrap().oid
+            };
+            let rate_mar = upload_rate(&mut book, DateDay::from_ymd(2026, 3, 15).unwrap(), "mar");
+            let rate_apr = upload_rate(&mut book, DateDay::from_ymd(2026, 4, 10).unwrap(), "apr");
+            Self {
+                book,
+                usd,
+                eur,
+                evidence,
+                rate_mar,
+                rate_apr,
+            }
+        }
+
+        pub(super) fn leg(
+            &self,
+            side: Side,
+            code: &str,
+            unit: UnitId,
+            mantissa: i128,
+            entity: &str,
+        ) -> LegPayload {
+            let book_id = self.book.context().book_id;
+            let mut leg = LegPayload::simple(
+                side,
+                account_vid(book_id, code),
+                Amount::new(unit, mantissa),
+            );
+            leg.dimension_set = vec![(LEGAL_ENTITY_DIMENSION, entity_value_vid(book_id, entity))];
+            leg
+        }
+
+        pub(super) fn post_entry(
+            &mut self,
+            key: &str,
+            day: DateDay,
+            legs: Vec<LegPayload>,
+            rate: Option<Oid>,
+            pair: Option<IntercompanyPair>,
+        ) -> crate::Outcome<fa_journal::Posted> {
+            let book_id = self.book.context().book_id;
+            let mut proposal = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: day,
+                document_date: None,
+                description: self.book.seal_text(key).unwrap(),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.as_bytes().to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: self.evidence.document_oid,
+                    intent_kind: 1,
+                },
+                principal_ref: PRINCIPAL,
+                session_ref: None,
+                evidence: vec![self.evidence],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            let poster = cap(&["read", "post"]);
+            if let Some(rate_oid) = rate {
+                proposal = self
+                    .book
+                    .value_fx_proposal(&poster, proposal, crate::FxLawId::SpotClose, &[rate_oid])
+                    .unwrap()
+                    .unwrap();
+            }
+            if let Some(pair) = pair {
+                proposal
+                    .set_intercompany_pairs(&IntercompanyPairs { pairs: vec![pair] })
+                    .unwrap();
+            }
+            self.book.post(PostRequest {
+                proposal,
+                capability: poster,
+                approvals: Vec::new(),
+                plan_certificate: None,
+            })
+        }
+
+        pub(super) fn reverse_entry(&mut self, target: EntryRef, key: &str, day: DateDay) {
+            let poster = cap(&["read", "post"]);
+            let reader = cap(&["read"]);
+            let (orig, _) = self
+                .book
+                .read_entry(&reader, target.vid)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut rev_legs = orig.proposal.legs.clone();
+            for leg in &mut rev_legs {
+                leg.side = leg.side.flipped();
+            }
+            let proposal = EntryPayload {
+                schema_minor: orig.proposal.schema_minor,
+                book_id: orig.proposal.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::REVERSAL,
+                effective_date: day,
+                document_date: None,
+                description: self.book.seal_text(key).unwrap(),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&rev_legs).unwrap(),
+                legs: rev_legs,
+                control: None,
+                base_totals: orig.proposal.base_totals.clone(),
+                idempotency_key: key.as_bytes().to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: self.evidence.document_oid,
+                    intent_kind: 1,
+                },
+                principal_ref: PRINCIPAL,
+                session_ref: None,
+                evidence: orig.proposal.evidence.clone(),
+                supersession: vec![Supersession {
+                    target,
+                    kind: SupersessionKind::Reverses,
+                    reason_code: 1,
+                }],
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: orig.proposal.extensions.clone(),
+                tags: Vec::new(),
+            };
+            self.book
+                .post(PostRequest {
+                    proposal,
+                    capability: poster,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                })
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fx_valued_pair_eliminates_at_functional_amounts_with_difference_leg() {
+    use fa_model::{IntercompanyPair, account_vid};
+    use fa_money::Side;
+    use fa_time::DateDay;
+    use fx_intercompany_helpers::{FxGroup, PRINCIPAL, cap};
+
+    let assert_zero_line = |stmt: &fa_statements::Statement, code: &str| {
+        let matched: Vec<_> = stmt.lines.iter().filter(|l| l.code == code).collect();
+        assert!(!matched.is_empty(), "missing statement line `{code}`");
+        assert!(
+            matched.iter().all(|l| l.amounts.iter().all(|&a| a == 0)),
+            "expected zero on `{code}`, got {matched:?}"
+        );
+    };
+
+    let mut g = FxGroup::new(0x41);
+    let mar = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let reader = cap(&["read"]);
+    let ic_diff = account_vid(g.book.context().book_id, "7100").0;
+
+    // Seed capital so both entities carry cash.
+    g.post_entry(
+        "cap-seed",
+        mar,
+        vec![
+            g.leg(Side::Debit, "1000", g.usd, 100_000, "P"),
+            g.leg(Side::Credit, "3000", g.usd, 100_000, "P"),
+            g.leg(Side::Debit, "1000", g.usd, 100_000, "S"),
+            g.leg(Side::Credit, "3000", g.usd, 100_000, "S"),
+        ],
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+
+    // 1. Exact FX match (100.00 EUR @ 1.10 = 110.00 USD vs 110.00 USD, no difference_leg).
+    let exact_ref = g
+        .post_entry(
+            "fx-exact",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 11_000, "S"),
+                g.leg(Side::Credit, "1000", g.usd, 11_000, "S"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-exact".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: None,
+            }),
+        )
+        .unwrap()
+        .unwrap()
+        .entry_ref();
+
+    // Native consolidation refuses with a typed refusal naming the pair and --functional (never Corrupt).
+    let native_err = g
+        .book
+        .consolidation("FY2026-P03", None, &reader)
+        .expect("native consolidation must return typed refusal, never Corrupt")
+        .expect_err("native consolidation must refuse FX pair");
+    assert_eq!(native_err.code, CONSOLIDATION_REFUSED);
+    assert!(native_err.message.contains("fx-exact"), "{native_err:?}");
+    assert!(native_err.fix.contains("--functional"), "{native_err:?}");
+
+    // Functional consolidation eliminates exact FX match cleanly.
+    let fc1 = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P03", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fc1.group.run.matched_pairs.len(), 1);
+    assert_eq!(fc1.group.run.matched_pairs[0].difference_leg, None);
+    assert!(fc1.group.run.eliminations.iter().all(|e| e.is_balanced()));
+    assert_zero_line(&fc1.group.run.balance_sheet, "balance_check");
+    assert_zero_line(&fc1.group.run.income_statement, "net_income");
+
+    // 2. FX match with gain difference_leg (+2.00 USD credit on 7100).
+    let gain_ref = g
+        .post_entry(
+            "fx-gain",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 11_200, "S"),
+                g.leg(Side::Credit, "1000", g.usd, 11_000, "S"),
+                g.leg(Side::Credit, "7100", g.usd, 200, "S"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-gain".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            }),
+        )
+        .unwrap()
+        .unwrap()
+        .entry_ref();
+
+    // 3. FX match with loss difference_leg (+2.00 USD debit on 7100).
+    let loss_ref = g
+        .post_entry(
+            "fx-loss",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 10_800, "S"),
+                g.leg(Side::Debit, "7100", g.usd, 200, "S"),
+                g.leg(Side::Credit, "1000", g.usd, 11_000, "S"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-loss".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(3),
+            }),
+        )
+        .unwrap()
+        .unwrap()
+        .entry_ref();
+
+    let fc3 = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P03", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fc3.group.run.matched_pairs.len(), 3);
+    let by_key: BTreeMap<_, _> = fc3
+        .group
+        .run
+        .matched_pairs
+        .iter()
+        .map(|p| (p.pair_code.as_str(), p))
+        .collect();
+    assert_eq!(by_key["fx-exact"].difference_leg, None);
+    assert_eq!(by_key["fx-gain"].difference_leg, Some((ic_diff, 200)));
+    assert_eq!(by_key["fx-loss"].difference_leg, Some((ic_diff, -200)));
+    assert!(fc3.group.run.eliminations.iter().all(|e| e.is_balanced()));
+    assert!(
+        fc3.group
+            .run
+            .income_eliminations
+            .iter()
+            .all(|e| e.is_balanced())
+    );
+    assert_zero_line(&fc3.group.run.balance_sheet, "balance_check");
+    assert_zero_line(&fc3.group.run.income_statement, "net_income");
+
+    // 4. Planted negatives: 1-cent wrong difference_leg, reused pair key, same entity.
+    let one_cent_wrong = g
+        .post_entry(
+            "fx-one-cent-wrong",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 11_200, "S"),
+                g.leg(Side::Credit, "1000", g.usd, 11_001, "S"),
+                g.leg(Side::Credit, "7100", g.usd, 199, "S"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-bad-diff".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            }),
+        )
+        .unwrap();
+    assert!(
+        one_cent_wrong.is_err(),
+        "1-cent wrong difference_leg must refuse"
+    );
+
+    let reused_key = g
+        .post_entry(
+            "fx-reused-key",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 11_000, "S"),
+                g.leg(Side::Credit, "1000", g.usd, 11_000, "S"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-gain".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: None,
+            }),
+        )
+        .unwrap();
+    assert!(reused_key.is_err(), "reused pair_key must refuse");
+
+    let same_entity = g
+        .post_entry(
+            "fx-same-entity",
+            mar,
+            vec![
+                g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+                g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+                g.leg(Side::Debit, "6000", g.usd, 11_000, "P"),
+                g.leg(Side::Credit, "1000", g.usd, 11_000, "P"),
+            ],
+            Some(g.rate_mar),
+            Some(IntercompanyPair {
+                pair_key: "fx-wrong-entity".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: None,
+            }),
+        )
+        .unwrap();
+    assert!(same_entity.is_err(), "same entity pair must refuse");
+
+    // 5. Reversing each pair cancels all three pairs cleanly to zero.
+    g.reverse_entry(exact_ref, "rev-exact", mar);
+    g.reverse_entry(gain_ref, "rev-gain", mar);
+    g.reverse_entry(loss_ref, "rev-loss", mar);
+    let fc_after_rev = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P03", None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        fc_after_rev.group.run.matched_pairs.is_empty(),
+        "reversed pairs must cancel out: {:?}",
+        fc_after_rev.group.run.matched_pairs
+    );
+    assert!(fc_after_rev.group.run.eliminations.is_empty());
+    assert_zero_line(&fc_after_rev.group.run.balance_sheet, "balance_check");
+}
+
+#[cfg(test)]
+#[test]
+fn future_effective_pair_does_not_affect_earlier_period() {
+    use fa_model::IntercompanyPair;
+    use fa_money::Side;
+    use fa_time::DateDay;
+    use fx_intercompany_helpers::{FxGroup, PRINCIPAL, cap};
+
+    let mut g = FxGroup::new(0x42);
+    let mar = DateDay::from_ymd(2026, 3, 10).unwrap();
+    let apr = DateDay::from_ymd(2026, 4, 10).unwrap();
+    let reader = cap(&["read"]);
+
+    // March USD trade only.
+    g.post_entry(
+        "mar-usd",
+        mar,
+        vec![
+            g.leg(Side::Debit, "1000", g.usd, 50_000, "P"),
+            g.leg(Side::Credit, "3000", g.usd, 50_000, "P"),
+            g.leg(Side::Debit, "1000", g.usd, 25_000, "S"),
+            g.leg(Side::Credit, "3000", g.usd, 25_000, "S"),
+        ],
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mar_native_before = g
+        .book
+        .consolidation("FY2026-P03", None, &reader)
+        .unwrap()
+        .unwrap();
+    let mar_func_before = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P03", None)
+        .unwrap()
+        .unwrap();
+
+    // Post an April FX-valued intercompany pair with a difference_leg.
+    g.post_entry(
+        "apr-fx-pair",
+        apr,
+        vec![
+            g.leg(Side::Debit, "1200", g.eur, 10_000, "P"),
+            g.leg(Side::Credit, "4000", g.eur, 10_000, "P"),
+            g.leg(Side::Debit, "6000", g.usd, 11_200, "S"),
+            g.leg(Side::Credit, "1000", g.usd, 11_000, "S"),
+            g.leg(Side::Credit, "7100", g.usd, 200, "S"),
+        ],
+        Some(g.rate_apr),
+        Some(IntercompanyPair {
+            pair_key: "apr-fx-ic".into(),
+            left_leg: 1,
+            right_leg: 2,
+            difference_leg: Some(4),
+        }),
+    )
+    .unwrap()
+    .unwrap();
+
+    // Earlier period FY2026-P03 stays consolidatable in BOTH native and functional modes
+    // with identical statements and zero eliminations.
+    let mar_native_after = g
+        .book
+        .consolidation("FY2026-P03", None, &reader)
+        .unwrap()
+        .unwrap();
+    let mar_func_after = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P03", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mar_native_after.run.matched_pairs,
+        mar_native_before.run.matched_pairs
+    );
+    assert_eq!(
+        mar_native_after.run.eliminations,
+        mar_native_before.run.eliminations
+    );
+    assert_eq!(
+        mar_native_after.run.balance_sheet.lines,
+        mar_native_before.run.balance_sheet.lines
+    );
+    assert_eq!(
+        mar_func_after.group.run.matched_pairs,
+        mar_func_before.group.run.matched_pairs
+    );
+    assert_eq!(
+        mar_func_after.group.run.balance_sheet.lines,
+        mar_func_before.group.run.balance_sheet.lines
+    );
+
+    // April functional consolidates cleanly; April native refuses with --functional hint.
+    let apr_func = g
+        .book
+        .functional_consolidation(PRINCIPAL, &reader, "FY2026-P04", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(apr_func.group.run.matched_pairs.len(), 1);
+    assert_eq!(apr_func.group.run.matched_pairs[0].pair_code, "apr-fx-ic");
+    assert!(
+        apr_func
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|e| e.is_balanced())
+    );
+
+    let apr_native = g
+        .book
+        .consolidation("FY2026-P04", None, &reader)
+        .expect("native consolidation must refuse cleanly, not return Corrupt")
+        .expect_err("native April consolidation must refuse FX pair");
+    assert_eq!(apr_native.code, CONSOLIDATION_REFUSED);
+    assert!(apr_native.message.contains("apr-fx-ic"));
+    assert!(apr_native.fix.contains("--functional"));
 }

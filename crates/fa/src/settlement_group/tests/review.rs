@@ -3,7 +3,7 @@ use super::*;
 fn approve(h: &mut Harness, digest: [u8; 32]) -> ApprovalRef {
     let cx = h.cx();
     h.runtime
-        .block_on(h.book.approve(
+        .block_on(h.book.approve_with_key(
             &cx,
             Capability::embedded(VId(8), &["approve"]).unwrap(),
             digest,

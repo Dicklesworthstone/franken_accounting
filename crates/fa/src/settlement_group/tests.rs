@@ -12,6 +12,7 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{BookKeys, Entropy, FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms};
 use fa_money::RoundingLaw;
 use fa_money::rate::{ArithmeticBudget, BudgetLimits};
