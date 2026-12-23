@@ -223,6 +223,12 @@ python3 tools/public-data/run_live.py \
   --stage-group-size 64 --batch-approvals
 ```
 
+Dual control refuses an approval that its approver's registered signing key did
+not sign. The runner therefore creates one key file for each fixture reviewer
+in the execution directory, registers it with `fa principal key add`, and
+passes `--sign-key` with every approval. One harness holds both keys: they
+separate two automated test roles and do not show that two people approved.
+
 Each staging group needs two native approval calls: one per separately issued
 reviewer token. Both receive the identical ordered digest array through stdin;
 each retains its exact bytes and native response in the transcript. The runner
@@ -239,9 +245,11 @@ retained. It does not stage the incomplete group, manufacture approvals, reissue
 tokens or use owner authority to continue. Separate finalization approval and
 activation are unchanged. `result.json` records the chosen mode and the actual
 number of approval-group requests, including the explicit first-group retry.
-The ordinary per-proposal path remains the default and supports existing
-binaries. Batch approval also works with `--fad` through the same bounded stdin
-contract, where the execution environment permits native daemon sockets.
+The ordinary per-proposal path remains the default and needs only a binary
+that has `fa principal key`. With `--fad`, the client signs each digest with its own
+`approve --proposal --sign-key` request, because the daemon never reads a
+reviewer's key. The same receipt checks then cover the whole group, and
+`approval_group_requests` counts only direct group requests.
 
 ### Attach complete source evidence in bounded native groups
 
@@ -388,8 +396,8 @@ daemon after staging, verifies that a direct reopen has the same recorded
 frontier, and performs finalization, export, certification and outsider
 verification through direct invocations. Source-document readback and preparation
 also use direct reopens. The retained result records which transport was used
-and the SHA-256 of every executable. Daemon logs and limited fixture token files
-remain in the new execution directory alongside the book. Daemon commands run
+and the SHA-256 of every executable. Daemon logs, limited fixture token files and
+signing-key files remain in the new execution directory alongside the book. Daemon commands run
 from that directory with `--book book`, which keeps the socket address short
 even when the execution directory is deeply nested. The transcript records the
 working directory for those commands. `fa` and `fad` should come from the same

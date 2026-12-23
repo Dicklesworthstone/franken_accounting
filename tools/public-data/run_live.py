@@ -761,6 +761,7 @@ class Native:
         self.daemon_streams: list[Any] = []
         self.daemon_record: dict[str, Any] | None = None
         self.reviewer_tokens: list[Path] = []
+        self.reviewer_keys: dict[str, Path] = {}
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("FA_")}
         self.env.update(NO_COLOR="1", TERM="dumb")
         paths = {"fa": self.fa, "fa_verify": self.verifier}
@@ -875,16 +876,39 @@ class Native:
         # A separate fixture principal exercises the actual native review law.
         # This is automated test-role separation, not independent human review;
         # the original AgentUpload/Generated custody remains unchanged.
+        # Once that principal has a registered key, its attestations need it too.
+        key = self.reviewer_keys.get(REVIEWERS[0])
         self.one(["document", "attest", "review", "--document", oid,
-                  "--as", "public-data-fixture-reviewer-a", "--grant", "approve"])
+                  "--as", REVIEWERS[0], "--grant", "approve",
+                  *(["--sign-key", str(key)] if key is not None else [])])
         return oid
+
+    def register_reviewer_keys(self) -> None:
+        """Create and register one signing key for each fixture reviewer.
+
+        Native dual control refuses an approval that its approver's registered
+        key did not sign. This harness holds both keys, so they separate two
+        automated test roles; they do not show that two people approved.
+        """
+        if self.reviewer_keys:
+            return
+        keys = {}
+        for who in REVIEWERS:
+            key = (self.out / f"{who}.key").absolute()
+            self.one(["principal", "key", "new", "--out", str(key)])
+            self.one(["principal", "key", "add", "--sign-key", str(key), "--as", who])
+            keys[who] = key
+        self.reviewer_keys = keys
 
     def approvals(self, proposal: str) -> list[str]:
         # Fixture role separation only: this is NOT independent human review.
+        self.register_reviewer_keys()
         if self.reviewer_tokens:
-            return [body(self.one(["approve", "--proposal", proposal], token=token))["approval_vid"]
-                    for token in self.reviewer_tokens]
-        return [body(self.one(["approve", "--proposal", proposal, "--as", who]))["approval_vid"]
+            return [body(self.one(["approve", "--proposal", proposal, "--sign-key", str(self.reviewer_keys[who])],
+                                  token=token))["approval_vid"]
+                    for who, token in zip(REVIEWERS, self.reviewer_tokens, strict=True)]
+        return [body(self.one(["approve", "--proposal", proposal, "--as", who,
+                               "--sign-key", str(self.reviewer_keys[who])]))["approval_vid"]
                 for who in REVIEWERS]
 
     def approval_group(self, proposals: list[str]) -> list[list[str]]:
@@ -898,11 +922,19 @@ class Native:
                 "approval group has no independently observed native book identity")
         require(len(self.reviewer_tokens) == 2 and self.reviewer_tokens[0] != self.reviewer_tokens[1],
                 "approval group needs two separately issued reviewer tokens")
+        require(set(self.reviewer_keys) == set(REVIEWERS), "approval group needs both reviewers' registered signing keys")
         request = json_bytes(proposals)
         by_reviewer = []
         for principal, token in zip(REVIEWERS, self.reviewer_tokens, strict=True):
-            self.approval_group_requests += 1
-            events = self.execute(["approve", "--proposals", "-"], token=token, request_bytes=request)
+            signing = ["--sign-key", str(self.reviewer_keys[principal])]
+            if self.daemon is None:
+                self.approval_group_requests += 1
+                events = self.execute(["approve", "--proposals", "-", *signing], token=token, request_bytes=request)
+            else:
+                # The daemon never reads a client key, so `approve --proposals`
+                # cannot be signed through it. The client signs each digest.
+                events = [event for proposal in proposals
+                          for event in self.execute(["approve", "--proposal", proposal, *signing], token=token)]
             receipts = check_approval_group(events, proposals, principal=principal, book_id=self.book_id,
                                             previous=self.approval_receipts)
             self.approval_receipts.update({(principal, proposal): receipt
@@ -944,14 +976,16 @@ class Native:
         enters the ordinary native migration admission path. Only the thousands
         of redundant file-store reopens inside the bulk loop are amortized.
         """
-        if self.fad is None and not self.batch_approvals:
-            return
         require(self.daemon is None, "native daemon is already running")
         require(not self.reviewer_tokens, "bulk reviewer tokens have already been issued")
+        # Keys are registered directly: the daemon holds the writer lease later.
+        self.register_reviewer_keys()
+        if self.fad is None and not self.batch_approvals:
+            return
         for who in REVIEWERS:
             token = self.out / f"{who}.token"
             self.one(["capability", "issue", "--holder", who, "--profile", "human",
-                      "--op", "read", "--op", "approve", "--out", str(token),
+                      "--op", "read", "--op", "approve", "--book-scope", "--out", str(token),
                       "--grant", "issue_capability", "--grant", "read", "--grant", "approve"])
             self.reviewer_tokens.append(token)
         if self.fad is None:

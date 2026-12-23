@@ -34,6 +34,11 @@ def report() -> dict:
     ]}}
 
 
+def reviewer_keys(out: Path) -> dict[str, Path]:
+    """The key files that start_bulk registers for the two fixture reviewers."""
+    return {who: out / f"{who}.key" for who in run_live.REVIEWERS}
+
+
 def approval_events(principal: str, *, retry: bool = False) -> list[dict]:
     """Explicit unit fixtures, never reported as native execution evidence."""
     offset = run_live.REVIEWERS.index(principal) * 2
@@ -517,6 +522,7 @@ class LiveOracleControls(unittest.TestCase):
             native = self.native_fixture(Path(directory))
             native.batch_approvals, native.book_id = True, "c" * 32
             native.reviewer_tokens = [native.out / f"{principal}.token" for principal in run_live.REVIEWERS]
+            native.reviewer_keys = reviewer_keys(native.out)
             proposals = ["a" * 64, "b" * 64]
             expected = [[f"{1:032x}", f"{3:032x}"], [f"{2:032x}", f"{4:032x}"]]
             observations = []
@@ -534,8 +540,10 @@ class LiveOracleControls(unittest.TestCase):
             self.assertEqual(native.approval_group_requests, 4)
             self.assertEqual(len(native.approval_receipts), 4)
             request = run_live.json_bytes(proposals)
-            for command, forwarded in observations:
+            for index, (command, forwarded) in enumerate(observations):
                 self.assertEqual(forwarded, request)
+                self.assertEqual(command[command.index("--sign-key") + 1],
+                                 str(native.reviewer_keys[run_live.REVIEWERS[index % 2]]))
                 self.assertIn("--proposals", command)
                 self.assertEqual(command[command.index("--proposals") + 1], "-")
                 self.assertNotIn("--as", command)
@@ -552,6 +560,7 @@ class LiveOracleControls(unittest.TestCase):
             native = self.native_fixture(Path(directory))
             native.batch_approvals, native.book_id = True, "c" * 32
             native.reviewer_tokens = [native.out / f"{principal}.token" for principal in run_live.REVIEWERS]
+            native.reviewer_keys = reviewer_keys(native.out)
             prefix = json.dumps(approval_events(run_live.REVIEWERS[0])[0]).encode() + b"\n"
             stdout = prefix + b'{"event":"error","data":{"message":"capability expired"}}\n'
             completed = run_live.subprocess.CompletedProcess([], 6, stdout, b"authority refusal\n")
@@ -572,6 +581,7 @@ class LiveOracleControls(unittest.TestCase):
                 native = self.native_fixture(Path(directory))
                 native.batch_approvals, native.book_id = True, "c" * 32
                 native.reviewer_tokens = [native.out / f"{principal}.token" for principal in run_live.REVIEWERS]
+                native.reviewer_keys = reviewer_keys(native.out)
                 calls = []
                 def execute(command, **kwargs):
                     calls.append(command)
@@ -629,6 +639,7 @@ class LiveOracleControls(unittest.TestCase):
                     return {"data": {}}
                 def start_bulk():
                     native.reviewer_tokens = [native.out / f"{principal}.token" for principal in run_live.REVIEWERS]
+                    native.reviewer_keys = reviewer_keys(native.out)
                     if via_daemon:
                         native.daemon = mock.Mock()
                         native.daemon.poll.return_value = None
@@ -640,6 +651,12 @@ class LiveOracleControls(unittest.TestCase):
                         events = approval_events(run_live.REVIEWERS[index], retry=len(observed) > 2)
                         stdout = ("".join(json.dumps(event) + "\n" for event in events)).encode()
                         return run_live.subprocess.CompletedProcess(command, 0, stdout, b"")
+                    if "--proposal" in command:
+                        index = native.reviewer_tokens.index(Path(command[command.index("--token") + 1]))
+                        events = approval_events(run_live.REVIEWERS[index], retry=len(observed) > 4)
+                        event = next(event for event in events if event["data"]["approved_digest"]
+                                     == command[command.index("--proposal") + 1])
+                        return run_live.subprocess.CompletedProcess(command, 0, json.dumps(event).encode() + b"\n", b"")
                     # Stop at the actual stage transport after its exact request
                     # has been written. This remains a constructed unit case.
                     return run_live.subprocess.CompletedProcess(command, 6, b'{"event":"error"}\n', b"stage boundary\n")
@@ -652,11 +669,23 @@ class LiveOracleControls(unittest.TestCase):
                     self.assertRaisesRegex(run_live.CheckError, "exited 6"),
                 ):
                     run_live.run(native, prepared, "fixture", expected)
-                self.assertEqual(len(observed), 5)  # A/B, exact A/B retry, stage.
-                for command, request in observed[:4]:
-                    self.assertEqual(request, run_live.json_bytes(["a" * 64, "b" * 64]))
+                keys = [str(native.reviewer_keys[who]) for who in run_live.REVIEWERS]
+                signed = [command[command.index("--sign-key") + 1] for command, _ in observed[:-1]]
+                if via_daemon:
+                    # A daemon reads no client key, so each digest is signed
+                    # by the client: A/A, B/B, the exact retry, stage.
+                    self.assertEqual(len(observed), 9)
+                    self.assertEqual(signed, [keys[0], keys[0], keys[1], keys[1]] * 2)
+                    self.assertEqual([command[command.index("--proposal") + 1] for command, _ in observed[:-1]],
+                                     ["a" * 64, "b" * 64] * 4)
+                else:
+                    self.assertEqual(len(observed), 5)  # A/B, exact A/B retry, stage.
+                    self.assertEqual(signed, keys * 2)
+                    for command, request in observed[:-1]:
+                        self.assertEqual(request, run_live.json_bytes(["a" * 64, "b" * 64]))
+                        self.assertEqual(command[command.index("--proposals") + 1], "-")
+                for command, _ in observed[:-1]:
                     self.assertEqual("--via" in command, via_daemon)
-                    self.assertEqual(command[command.index("--proposals") + 1], "-")
                     self.assertNotIn("--as", command)
                 selection = {"chunks": [{"index": 0, "approvals": [f"{1:032x}", f"{3:032x}"]},
                                          {"index": 1, "approvals": [f"{2:032x}", f"{4:032x}"]}]}
@@ -677,20 +706,49 @@ class LiveOracleControls(unittest.TestCase):
                 native.reviewer_tokens = [native.out / "first.token"] * 2
                 with self.assertRaisesRegex(run_live.CheckError, "separately issued"):
                     native.approval_group(["a" * 64])
+                native.reviewer_tokens = [native.out / "first.token", native.out / "second.token"]
+                with self.assertRaisesRegex(run_live.CheckError, "registered signing keys"):
+                    native.approval_group(["a" * 64])
                 execute.assert_not_called()
             self.assertEqual(native.calls, 0)
+
+    def test_single_approvals_and_later_attestations_use_each_reviewers_registered_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            native = self.native_fixture(Path(directory))
+            keys = reviewer_keys(native.out.absolute())
+            first, second = run_live.REVIEWERS
+            answer = {"data": {"oid": "d" * 64, "approval_vid": "1" * 32}}
+            with mock.patch.object(native, "one", return_value=answer) as one:
+                native.document(Path("before.csv"), "Spreadsheet", "text/csv")
+                native.approvals("a" * 64)
+                native.document(Path("after.csv"), "Spreadsheet", "text/csv")
+            calls = [call.args[0] for call in one.call_args_list]
+            self.assertNotIn("--sign-key", calls[1])
+            self.assertEqual(calls[2:6], [command for who in run_live.REVIEWERS for command in (
+                ["principal", "key", "new", "--out", str(keys[who])],
+                ["principal", "key", "add", "--sign-key", str(keys[who]), "--as", who])])
+            self.assertEqual(calls[6:8], [["approve", "--proposal", "a" * 64, "--as", who, "--sign-key", str(keys[who])]
+                                          for who in (first, second)])
+            self.assertEqual(calls[9][-2:], ["--sign-key", str(keys[first])])
+            self.assertEqual(len(calls), 10)
 
     def test_direct_batch_mode_issues_two_restricted_native_tokens_without_starting_daemon(self):
         with tempfile.TemporaryDirectory() as directory:
             native = self.native_fixture(Path(directory))
             native.batch_approvals = True
-            with mock.patch.object(native, "one", return_value={}) as issue:
+            with mock.patch.object(native, "one", return_value={}) as one:
                 native.start_bulk()
-            self.assertEqual(issue.call_count, 2)
+            calls = [call.args[0] for call in one.call_args_list]
+            keys = [str(native.reviewer_keys[who]) for who in run_live.REVIEWERS]
+            self.assertEqual(len(set(keys)), 2)
+            self.assertEqual(calls[:4], [command for who, key in zip(run_live.REVIEWERS, keys, strict=True)
+                                         for command in (["principal", "key", "new", "--out", key],
+                                                         ["principal", "key", "add", "--sign-key", key, "--as", who])])
+            self.assertEqual(len(calls[4:]), 2)
             self.assertIsNone(native.daemon)
             self.assertEqual(len(set(native.reviewer_tokens)), 2)
-            for principal, call in zip(run_live.REVIEWERS, issue.call_args_list, strict=True):
-                args = call.args[0]
+            for principal, args in zip(run_live.REVIEWERS, calls[4:], strict=True):
+                self.assertIn("--book-scope", args)
                 self.assertEqual(args[:2], ["capability", "issue"])
                 self.assertEqual(args[args.index("--holder") + 1], principal)
                 self.assertEqual([args[index + 1] for index, value in enumerate(args) if value == "--op"],
