@@ -463,6 +463,37 @@ if scan_complete and not violations:
         f"metered-substrate-scans — 0 uninstrumented substrate scans across {len(metered_files)} metered production files"
     )
 
+# 8. no-reader-closure-wildcard: reader support matches over EntryShape must
+# list every variant explicitly without `_ =>` wildcard arms (bead fa-r8zg.21).
+rc_path = root / "crates" / "fa-model" / "src" / "reader_closure.rs"
+rc_hits = []
+if rc_path.is_file():
+    wildcard_re = re.compile(r"^\s*_\s*(?:\||=>)")
+    in_support_fn = False
+    seen_open = False
+    brace_depth = 0
+    for lineno, raw in enumerate(rc_path.read_text(encoding="utf-8").splitlines(), 1):
+        code = strip_line_comment(raw)
+        if re.search(r"\bfn\s+support\w*\s*\(.*\bEntryShape\b", code):
+            in_support_fn = True
+            seen_open = False
+            brace_depth = 0
+        if in_support_fn:
+            if wildcard_re.search(code):
+                rc_hits.append(
+                    f"crates/fa-model/src/reader_closure.rs:{lineno}: forbidden wildcard arm `_ =>` in EntryShape reader support match"
+                )
+            if "{" in code:
+                seen_open = True
+            brace_depth += code.count("{") - code.count("}")
+            if seen_open and brace_depth <= 0:
+                in_support_fn = False
+if rc_hits:
+    for hit in rc_hits:
+        fails.append(f"no-reader-closure-wildcard — {hit}")
+else:
+    passes.append("no-reader-closure-wildcard — 0 wildcard arms in EntryShape reader-closure support matches")
+
 for u in unruns:
     print(f"UNRUN::{u}")
 for p in passes:

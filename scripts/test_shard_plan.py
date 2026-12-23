@@ -232,10 +232,11 @@ def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
 
 MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.M)
 PATH_ATTR_RE = re.compile(r'^\s*#\[path\s*=\s*"([^"]+)"\]\s*$')
+INCLUDE_MACRO_RE = re.compile(r'^\s*include!\s*\(\s*"([^"]+)"\s*\)\s*;?\s*$')
 
 
 def count_test_attrs_in_file(path: Path, visited: set[Path] | None = None) -> int:
-    """Count `#[test]` attributes in `path` and any `#[path]` / `mod name;` submodules."""
+    """Count `#[test]` attributes in `path` and any `#[path]` / `mod name;` / literal `include!()` files."""
     resolved = path.resolve()
     seen = visited if visited is not None else set()
     if resolved in seen:
@@ -253,6 +254,13 @@ def count_test_attrs_in_file(path: Path, visited: set[Path] | None = None) -> in
         pm = PATH_ATTR_RE.match(line)
         if pm:
             pending_path = pm.group(1)
+            continue
+        im = INCLUDE_MACRO_RE.match(line)
+        if im:
+            pending_path = None
+            cand = parent / im.group(1)
+            if cand.is_file():
+                total += count_test_attrs_in_file(cand, seen)
             continue
         mm = MOD_DECL_RE.match(line)
         if mm:

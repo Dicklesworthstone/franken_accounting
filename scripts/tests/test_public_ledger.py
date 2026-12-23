@@ -2246,6 +2246,8 @@ class ReplayRecoveryTests(unittest.TestCase):
 
     def test_lost_approval_acknowledgement_retries_the_same_native_principals_and_digest(self):
         native = replay.Native(self.binary, self.binary, self.root)
+        native.signing_keys = {f"public-data-chunk-reviewer-{reviewer}": self.root / f"{reviewer}.key"
+                               for reviewer in ("a", "b")}
         digest = "c" * 64
         with mock.patch.object(native, "call", side_effect=replay.subprocess.TimeoutExpired("fa approve", 600)) as first:
             with self.assertRaises(replay.subprocess.TimeoutExpired):
@@ -2257,7 +2259,42 @@ class ReplayRecoveryTests(unittest.TestCase):
             self.assertEqual(native.approve(digest, "chunk-reviewer"), ["1" * 32, "2" * 32])
         self.assertEqual(retried.call_args_list[0], original_request)
         self.assertEqual(retried.call_args_list[1], mock.call(
-            "approve", "--proposal", digest, "--as", "public-data-chunk-reviewer-b"))
+            "approve", "--proposal", digest, "--as", "public-data-chunk-reviewer-b",
+            "--sign-key", self.root / "b.key"))
+
+    def test_each_approver_signs_with_its_own_registered_key_and_a_resumed_run_keeps_it(self):
+        principals = ["public-data-chunk-reviewer-a", "public-data-chunk-reviewer-b"]
+        keys = [self.root / f"{principal}.key" for principal in principals]
+        issued = iter(f"{index:032x}" for index in range(1, 9))
+
+        def respond(*args, **_kwargs):
+            if args[:3] == ("principal", "key", "new"):
+                args[4].write_bytes(b"unit test key file")
+            return {"data": {"approval_vid": next(issued)} if args[0] == "approve" else {}}
+
+        def approvals(digest):
+            return [("approve", "--proposal", digest, "--as", principal, "--sign-key", key)
+                    for principal, key in zip(principals, keys, strict=True)]
+
+        native = replay.Native(self.binary, self.binary, self.root)
+        with mock.patch.object(native, "call", side_effect=respond) as call:
+            native.approve("c" * 64, "chunk-reviewer")
+            native.approve("d" * 64, "chunk-reviewer")
+        requests = [request.args for request in call.call_args_list]
+        self.assertEqual([request for request in requests if request[0] == "approve"],
+                         approvals("c" * 64) + approvals("d" * 64))
+        registrations = [("principal", "key", "add", "--sign-key", key, "--as", principal)
+                         for principal, key in zip(principals, keys, strict=True)]
+        for principal_requests, key, registration in zip((requests[:2], requests[3:5]), keys, registrations, strict=True):
+            self.assertEqual(principal_requests, [("principal", "key", "new", "--out", key), registration])
+        self.assertEqual(len(requests), 8)
+
+        resumed = replay.Native(self.binary, self.binary, self.root)
+        with mock.patch.object(resumed, "call", side_effect=respond) as call:
+            resumed.approve("c" * 64, "chunk-reviewer")
+        first, second = approvals("c" * 64)
+        self.assertEqual([request.args for request in call.call_args_list],
+                         [registrations[0], first, registrations[1], second])
 
     def test_recorded_stage_selection_reuses_exact_approval_identities_without_reapproving(self):
         recovery = self.new_recovery()

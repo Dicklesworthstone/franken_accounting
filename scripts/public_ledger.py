@@ -665,6 +665,7 @@ class Native:
         self.book = output / "book"
         self.commands = 0
         self.document_custody: list[dict] = []
+        self.signing_keys: dict[str, Path] = {}
         self.log_path: Path | None = output / "commands.jsonl"
         self.environment = dict(os.environ)
         self.environment.pop("FA_BOOK", None)
@@ -769,9 +770,27 @@ class Native:
     def head(self) -> int:
         return self.call("book", "info")["coordinate"]["known_at"]
 
+    def signing_key(self, principal: str) -> Path:
+        """The registered key this fixture principal signs its approvals with.
+
+        Native dual control refuses an unsigned approval. This harness holds
+        every key, so two keys separate two automated test roles; they do not
+        show that two people approved.
+        """
+        if principal not in self.signing_keys:
+            key = self.output / f"{principal}.key"
+            # A resumed run keeps the key file of its first attempt, and
+            # registering that same key again returns its original record.
+            if not key.exists():
+                self.call("principal", "key", "new", "--out", key)
+            self.call("principal", "key", "add", "--sign-key", key, "--as", principal)
+            self.signing_keys[principal] = key
+        return self.signing_keys[principal]
+
     def approve(self, digest: str, label: str) -> list[str]:
-        return [self.call("approve", "--proposal", digest, "--as", f"public-data-{label}-{reviewer}")
-                ["data"]["approval_vid"] for reviewer in ("a", "b")]
+        return [self.call("approve", "--proposal", digest, "--as", principal,
+                          "--sign-key", self.signing_key(principal))["data"]["approval_vid"]
+                for principal in (f"public-data-{label}-a", f"public-data-{label}-b")]
 
     def register_departments(self, specifications: list[dict]) -> dict[str, dict]:
         return self.register_dimension("department", specifications)

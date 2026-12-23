@@ -52,8 +52,11 @@ class ReplayDaemonTransport(unittest.TestCase):
 
             self.assertEqual(start.call_args.args[0], [str(fad), "serve", "--book", "book", "--json"])
             self.assertEqual(start.call_args.kwargs["cwd"], out)
-            first_issue, second_issue, token_call, stop, verify = run.call_args_list
-            for issue in (first_issue, second_issue):
+            *setup, token_call, stop, verify = run.call_args_list
+            self.assertEqual([issue.args[0][3:6] for issue in setup],
+                             [["principal", "key", "new"], ["principal", "key", "add"]] * 2
+                             + [["capability", "issue", "--holder"]] * 2)
+            for issue in setup:
                 self.assertEqual(issue.args[0][:3], [str(fa), "--book", str(out / "book")])
                 self.assertIsNone(issue.kwargs["cwd"])
             self.assertEqual(token_call.args[0], [str(fa), "--book", "book", "--via", "fad",
@@ -65,7 +68,7 @@ class ReplayDaemonTransport(unittest.TestCase):
             starts = [record for line in (out / "commands.jsonl").read_text().splitlines()
                       if (record := json.loads(line))["state"] == "started"]
             self.assertEqual([record.get("cwd") for record in starts],
-                             [None, None, str(out), str(out), str(out), None])
+                             [None] * 6 + [str(out), str(out), str(out), None])
 
 
 class SignedHouseAudit(unittest.TestCase):

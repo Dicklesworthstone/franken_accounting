@@ -290,13 +290,20 @@ class TestShardPlanTest(unittest.TestCase):
         )
 
         # Nested src/lib.rs -> mod a; -> mod b; must never double-count tests across rglob.
+        # Literal `include!("...")` files are followed too, while unreferenced orphans stay excluded.
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src"
             (src / "a").mkdir(parents=True)
-            (src / "lib.rs").write_text("pub mod a;\n", encoding="utf-8")
+            (src / "lib.rs").write_text('pub mod a;\ninclude!("inc.rs");\n', encoding="utf-8")
             (src / "a.rs").write_text("pub mod b;\n", encoding="utf-8")
             (src / "a" / "b.rs").write_text("#[test]\nfn only_once() {}\n", encoding="utf-8")
-            self.assertEqual(tsp.count_test_attrs(src), 1)
+            (src / "inc.rs").write_text("#[test]\nfn via_include() {}\n", encoding="utf-8")
+            (src / "orphan.rs").write_text("#[test]\nfn unreferenced() {}\n", encoding="utf-8")
+            reached: set[Path] = set()
+            self.assertEqual(tsp.count_test_attrs_in_file(src / "lib.rs", reached), 2)
+            self.assertIn((src / "inc.rs").resolve(), reached)
+            self.assertNotIn((src / "orphan.rs").resolve(), reached)
+            self.assertEqual(tsp.count_test_attrs(src), 3)
 
         # scripts/check.sh must fail closed when only one of FA_TEST_SHARD_PLAN / INDEX is set.
         env = os.environ.copy()
