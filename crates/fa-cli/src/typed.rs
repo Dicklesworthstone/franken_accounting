@@ -27,11 +27,26 @@
 //! (`bill:[<entity>:]<party>:<number>`), and every key names the legal
 //! entity when one is given. Oversized keys encode a digest of these
 //! fields. Keys are per principal (the kernel's idempotency law), so a
-//! retry by the same principal is the recorded entry.
+//! retry by the same principal is the recorded entry. The same scope makes
+//! the document itself, which the kernel lets into the book once, whoever
+//! enters it (bead fa-r8zg.38): `--in-addition-to` and `--after-reversal`
+//! say when a second entry of it is meant.
+//!
+//! `--entity` and `--dimension <dimension>=<value>` tag every leg a command
+//! builds, and a line's `dimensions` its own legs (bead fa-9dlv). An account
+//! may require a fund or a cost center, and an open item is settled only
+//! with the values it was opened with. No value is chosen for the caller.
+
+use std::collections::BTreeMap;
+
+use fa_journal::Refusal;
+use fa_journal::refusal::{Locus, code};
+use fa_model::DocumentKind;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, post_document, usage};
+use crate::cli::{Ctx, Fail, document_claim, post_document, usage};
 use crate::json::{Json, obj, s};
+use crate::verbs::Verb;
 
 mod differences;
 mod inventory;
@@ -45,12 +60,6 @@ enum Kind {
 }
 
 impl Kind {
-    /// A bill's number is the vendor's, unique only to that vendor; an
-    /// invoice's number is the book's own.
-    const fn party_numbered(self) -> bool {
-        matches!(self, Self::Bill)
-    }
-
     const fn verb(self) -> &'static str {
         match self {
             Self::Invoice => "invoice",
@@ -129,11 +138,11 @@ enum Settle {
 }
 
 impl Settle {
-    /// A receipt's reference is the customer's (its cheque or wire
-    /// reference), unique only to that customer; a payment's is the
-    /// book's own.
-    const fn party_numbered(self) -> bool {
-        matches!(self, Self::Receipt)
+    const fn document(self) -> DocumentKind {
+        match self {
+            Self::Receipt => DocumentKind::Receipt,
+            Self::Payment => DocumentKind::Payment,
+        }
     }
 
     const fn verb(self) -> &'static str {
@@ -180,6 +189,10 @@ fn party_and_entity<'a>(args: &'a Args, example: &str) -> Result<(&'a str, Optio
     if party.is_empty() {
         return Err(usage("--party needs a party code", example.to_string()));
     }
+    Ok((party, named_entity(args)?))
+}
+
+fn named_entity(args: &Args) -> Result<Option<&str>, Fail> {
     let entity = args.flag("--entity");
     if entity.is_some_and(str::is_empty) {
         return Err(usage(
@@ -187,7 +200,111 @@ fn party_and_entity<'a>(args: &'a Args, example: &str) -> Result<(&'a str, Optio
             "fa entity list names them",
         ));
     }
-    Ok((party, entity))
+    Ok(entity)
+}
+
+/// What every leg of a typed document names beside its account: the legal
+/// entity, and one value of each dimension the caller gave.
+#[derive(Clone)]
+struct Tags<'a> {
+    entity: Option<&'a str>,
+    dimensions: BTreeMap<&'static str, String>,
+}
+
+impl<'a> Tags<'a> {
+    fn of(args: &Args, entity: Option<&'a str>) -> Result<Self, Fail> {
+        let mut dimensions = BTreeMap::new();
+        for raw in args.flag_all("--dimension") {
+            name_value(&mut dimensions, raw, "--dimension")?;
+        }
+        Ok(Self { entity, dimensions })
+    }
+
+    /// The tags of one line: the values it names itself, and the document's
+    /// for every other dimension.
+    fn with_line(&self, named: Option<&str>, what: &str) -> Result<Self, Fail> {
+        let mut own = BTreeMap::new();
+        for raw in named.into_iter().flat_map(|text| text.split(',')) {
+            name_value(&mut own, raw.trim(), &format!("{what}: dimensions"))?;
+        }
+        let mut tags = self.clone();
+        tags.dimensions.extend(own);
+        Ok(tags)
+    }
+}
+
+/// Add one `<dimension>=<value>`; a leg carries one value of a dimension.
+fn name_value(
+    named: &mut BTreeMap<&'static str, String>,
+    raw: &str,
+    what: &str,
+) -> Result<(), Fail> {
+    const EXAMPLE: &str = "--dimension fund=SCHOLARSHIPS, once for each dimension; on one line, dimensions=\"fund=SCHOLARSHIPS,project=P-7\"";
+    let Some((dimension, value)) = raw
+        .split_once('=')
+        .filter(|(dimension, value)| !dimension.is_empty() && !value.is_empty())
+    else {
+        return Err(usage(
+            format!("{what} `{raw}` names <dimension>=<value>"),
+            EXAMPLE,
+        ));
+    };
+    let Some(kind) = fa_model::dimension_kind(dimension) else {
+        let fix = match dimension {
+            fa_model::LEGAL_ENTITY_DIMENSION_CODE | "entity" => {
+                "name the legal entity with --entity <code>".to_string()
+            }
+            fa_model::PARTY_DIMENSION_CODE => {
+                "name the customer or vendor with --party <code>".to_string()
+            }
+            _ => format!(
+                "the dimensions are {}",
+                fa_journal::dimension::kinds_listing()
+            ),
+        };
+        return Err(usage(
+            format!("{what}: `{dimension}` is not a dimension to name here"),
+            fix,
+        ));
+    };
+    if named.insert(kind.code, value.to_string()).is_some() {
+        return Err(usage(
+            format!("{what} names `{dimension}` twice"),
+            "a leg carries one value of each dimension",
+        ));
+    }
+    Ok(())
+}
+
+/// Tell the caller of a typed command which flag names the value that a leg
+/// lacks. The kernel can only name the field of an entry file.
+pub(crate) fn name_the_flag(verb: &Verb, args: &Args, mut refusal: Refusal) -> Refusal {
+    if refusal.code != code::DIMENSION_MISSING
+        || !verb.flags.iter().any(|flag| flag == "--dimension")
+        || args.flag("--intent").is_some()
+    {
+        return refusal;
+    }
+    let missing = refusal
+        .location()
+        .iter()
+        .find_map(|(key, value)| match value {
+            Locus::Text(code) if *key == "dimension" => Some(code.clone()),
+            _ => None,
+        });
+    refusal.fix = match missing.as_deref() {
+        None => return refusal,
+        Some(fa_model::LEGAL_ENTITY_DIMENSION_CODE) => {
+            "add --entity <code>; `fa entity list` shows the book's legal entities".to_string()
+        }
+        Some(fa_model::PARTY_DIMENSION_CODE) => {
+            "this command cannot name a party on that leg; `fa post --intent <entry.json>` can name one on every leg".to_string()
+        }
+        Some(dimension) => format!(
+            "add --dimension {dimension}=<code>; `fa dimension list {dimension}` shows the values and when each is effective"
+        ),
+    };
+    refusal
 }
 
 /// One leg of a typed document's intent.
@@ -196,7 +313,7 @@ fn leg_json(
     account: &str,
     amount: &str,
     memo: Option<String>,
-    entity: Option<&str>,
+    tags: &Tags<'_>,
     party: Option<&str>,
     settles: Option<Json>,
 ) -> Json {
@@ -208,8 +325,15 @@ fn leg_json(
     if let Some(memo) = memo {
         fields.push(("memo", s(memo)));
     }
-    if let Some(entity) = entity {
+    if let Some(entity) = tags.entity {
         fields.push(("entity", s(entity)));
+    }
+    if !tags.dimensions.is_empty() {
+        let named = tags
+            .dimensions
+            .iter()
+            .map(|(code, value)| (*code, s(value)));
+        fields.push(("dimensions", obj(named.collect())));
     }
     if let Some(party) = party {
         fields.push(("party", s(party)));
@@ -296,6 +420,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
     for flag in [
         "--party",
         "--number",
+        "--no-number",
         "--date",
         "--key",
         "--description",
@@ -316,6 +441,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
         }
     }
     let (party, entity) = party_and_entity(args, &example)?;
+    let tags = Tags::of(args, entity)?;
     let date = args.require("--date", "YYYY-MM-DD")?;
     fa_time::DateDay::parse(date)
         .map_err(|e| usage(format!("--date: {e}"), "--date YYYY-MM-DD"))?;
@@ -331,24 +457,16 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
         ));
     }
     let number = args.flag("--number");
-    let key = match (args.flag("--key"), number) {
-        (Some(key), _) => key.to_string(),
-        (None, Some(number)) => default_key(
-            kind.verb(),
-            entity,
-            kind.party_numbered().then_some(party),
-            number,
-        ),
-        (None, None) => {
-            return Err(usage(
-                format!(
-                    "{} needs its reference (--number) or an idempotency key (--key): a retry must find the recorded entry",
-                    kind.verb()
-                ),
-                example,
-            ));
-        }
-    };
+    if number.is_none() && args.flag("--key").is_none() {
+        return Err(usage(
+            format!(
+                "{} needs its reference (--number) or an idempotency key (--key): a retry must find the recorded entry",
+                kind.verb()
+            ),
+            example,
+        ));
+    }
+    let (key, document) = named_document(args, kind.document(), kind.verb(), party, entity)?;
     let fx_route = ["--fx-rate", "--conversion", "--realized-fx"];
     let uses_fx =
         fx_route.iter().any(|flag| args.flag(flag).is_some()) || args.flag("--fx-law").is_some();
@@ -377,7 +495,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
             ));
         }
     }
-    let differences = differences::prepare(args, kind, &amount, cash, control, entity, uses_fx)?;
+    let differences = differences::prepare(args, kind, &amount, cash, control, &tags, uses_fx)?;
     let settles = applications(args, "--applies", &amount, &example)?;
     let control_amount = if uses_fx {
         settles
@@ -404,7 +522,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
             cash,
             &amount,
             number.map(str::to_string),
-            entity,
+            &tags,
             (uses_fx && differences.is_some()).then_some(party),
             None,
         ),
@@ -413,7 +531,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
             control,
             &control_amount,
             None,
-            entity,
+            &tags,
             Some(party),
             settles,
         ),
@@ -434,6 +552,9 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
         ("idempotency_key", s(key)),
         ("legs", Json::Arr(legs)),
     ];
+    if let Some(document) = document {
+        fields.push(("document", document));
+    }
     if !uses_fx && let Some(differences) = &differences {
         fields.push(("application", differences.declaration.clone()));
     }
@@ -623,6 +744,26 @@ fn default_key(verb: &str, entity: Option<&str>, party: Option<&str>, number: &s
     crate::cli::hex(&digest)
 }
 
+/// The document a typed command enters, and the key that finds its entry
+/// again: the caller's `--key`, or one made from the number. When a flag
+/// names a place, the open book makes that place part of the key
+/// (`document_claim::request_key`). The caller has a number or a key.
+fn named_document(
+    args: &Args,
+    kind: DocumentKind,
+    key_verb: &str,
+    party: &str,
+    entity: Option<&str>,
+) -> Result<(String, Option<Json>), Fail> {
+    let document = document_claim::object(args, kind, party, entity)?;
+    if let Some(key) = args.flag("--key") {
+        return Ok((key.to_string(), document));
+    }
+    let party = kind.party_counts().then_some(party);
+    let number = args.flag("--number").unwrap_or_default();
+    Ok((default_key(key_verb, entity, party, number), document))
+}
+
 fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     let example = kind.example();
     if args.positional.len() != 1 {
@@ -634,6 +775,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     for flag in [
         "--party",
         "--number",
+        "--no-number",
         "--date",
         "--due-date",
         "--fx-rate",
@@ -652,6 +794,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         }
     }
     let (party, entity) = party_and_entity(args, &example)?;
+    let tags = Tags::of(args, entity)?;
     let date = args.require("--date", "YYYY-MM-DD")?;
     fa_time::DateDay::parse(date)
         .map_err(|e| usage(format!("--date: {e}"), "--date YYYY-MM-DD"))?;
@@ -689,34 +832,48 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     }
     let control = args.require(kind.control_flag(), "<account code>")?;
     let default_account = args.flag(kind.line_flag());
-    let (document_kind, control_side, line_side) = if is_credit {
-        let document_kind = match kind {
-            Kind::Invoice => "customer-credit",
-            Kind::Bill => "vendor-credit",
+    let (document_kind, claimed_kind, control_side, line_side) = if is_credit {
+        let (document_kind, claimed_kind) = match kind {
+            Kind::Invoice => ("customer-credit", DocumentKind::CustomerCredit),
+            Kind::Bill => ("vendor-credit", DocumentKind::VendorCredit),
         };
-        (document_kind, kind.line_side(), kind.control_side())
+        (
+            document_kind,
+            claimed_kind,
+            kind.line_side(),
+            kind.control_side(),
+        )
     } else {
-        (kind.verb(), kind.control_side(), kind.line_side())
+        let claimed_kind = match kind {
+            Kind::Invoice => DocumentKind::Invoice,
+            Kind::Bill => DocumentKind::Bill,
+        };
+        (
+            kind.verb(),
+            claimed_kind,
+            kind.control_side(),
+            kind.line_side(),
+        )
     };
     let number = args.flag("--number");
-    let key = match (args.flag("--key"), number) {
-        (Some(key), _) => key.to_string(),
-        (None, Some(number)) => default_key(
-            document_kind,
-            entity,
-            kind.party_numbered().then_some(party),
-            number,
-        ),
-        (None, None) => {
-            return Err(usage(
-                format!(
-                    "{} needs its document number (--number) or an idempotency key (--key): a retry must find the recorded entry",
-                    kind.verb()
-                ),
-                example,
-            ));
-        }
-    };
+    if number.is_none() && args.flag("--no-number").is_none() {
+        return Err(usage(
+            format!(
+                "{} needs its document number (--number): the number is what keeps one document from being entered twice, and a key does not replace it",
+                kind.verb()
+            ),
+            format!(
+                "{example}; for a document that has no number: --no-number <reason> --key <your own key>"
+            ),
+        ));
+    }
+    if number.is_none() && args.flag("--key").is_none() {
+        return Err(usage(
+            "--no-number needs --key: without a number only the key can find the recorded entry again",
+            "add --key <your own key>",
+        ));
+    }
+    let (key, document) = named_document(args, claimed_kind, document_kind, party, entity)?;
     let raw_lines = args.flag_all("--line");
     if raw_lines.is_empty() {
         return Err(usage(
@@ -740,7 +897,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.as_str())
         };
-        const FIELDS: [&str; 9] = [
+        const FIELDS: [&str; 10] = [
             "qty",
             "unit_price",
             "amount",
@@ -748,6 +905,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
             "item",
             "product",
             "description",
+            "dimensions",
             "tax_amount",
             "tax_account",
         ];
@@ -812,8 +970,9 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
             memo.push(&pricing);
         }
         let memo = (!memo.is_empty()).then(|| memo.join(" "));
+        let tags = tags.with_line(field("dimensions"), &what)?;
         line_legs.push(leg_json(
-            line_side, account, &amount, memo, entity, None, None,
+            line_side, account, &amount, memo, &tags, None, None,
         ));
         amounts.push(amount);
         match (field("tax_amount"), field("tax_account")) {
@@ -838,7 +997,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
                     tax_account,
                     &tax,
                     Some(format!("Declared tax for line {}", i + 1)),
-                    entity,
+                    &tags,
                     None,
                     None,
                 ));
@@ -858,7 +1017,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         control,
         &total,
         None,
-        entity,
+        &tags,
         Some(party),
         applications(args, "--credit-against", &total, &example)?,
     )];
@@ -877,6 +1036,9 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         ("idempotency_key", s(key)),
         ("legs", Json::Arr(legs)),
     ];
+    if let Some(document) = document {
+        fields.push(("document", document));
+    }
     if let Some(rate) = fx_rate {
         fields.push((
             "fx",
@@ -903,16 +1065,6 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         ));
     }
     let doc = obj(fields);
-    // Only the ordinary post and draft paths check a single-entry duplicate.
-    // Never accept a reason on a path that would silently discard it.
-    if args.flag("--allow-duplicate").is_some()
-        && (!relief.is_empty() || args.flag("--scenario").is_some())
-    {
-        return Err(usage(
-            "--allow-duplicate applies only to single-entry invoices and bills outside scenarios",
-            "omit --allow-duplicate for inventory batches and scenario runs",
-        ));
-    }
     if relief.is_empty() {
         post_document(ctx, args, None, doc)
     } else {
@@ -998,6 +1150,18 @@ fn post_inventory_invoice(
         let run = book.run_batch_in_scenario(capability, name, batch.clone())??;
         return crate::cli::emit_scenario_batch(&ctx.out, &book, name, &batch, &run);
     }
+    if !args.switch("--dry-run") {
+        // The cost entries follow from the invoice; only it can be a
+        // document entered twice.
+        crate::cli::check_similar_entries(
+            &ctx.out,
+            &book,
+            args,
+            invoice.proposal(),
+            &capability,
+            &[],
+        )?;
+    }
     let batch = inventory::prepare(&mut book, &capability, draft, &invoice, relief)?;
     let classes = vec!["Original".to_string(); batch.members().len()];
     crate::cli::submit_post_batch(
@@ -1053,11 +1217,21 @@ fn adjusting(ctx: &mut Ctx<'_>, args: &Args, verb: &str) -> Result<(), Fail> {
             format!("fa {verb} --rule <ir_digest> --event <code|vid> --input <name>=<value>"),
         ));
     }
-    const LEG_FLAGS: [&str; 6] = [
+    if document_claim::place_flag(args)?.is_some() {
+        return Err(usage(
+            "--in-addition-to and --after-reversal name the place of a rule's entry for an event",
+            format!(
+                "fa {verb} --rule <ir_digest> --event <code|vid> --after-reversal <reversal vid>"
+            ),
+        ));
+    }
+    const LEG_FLAGS: [&str; 8] = [
         "--date",
         "--debit",
         "--credit",
         "--amount",
+        "--entity",
+        "--dimension",
         "--description",
         "--key",
     ];
@@ -1066,7 +1240,7 @@ fn adjusting(ctx: &mut Ctx<'_>, args: &Args, verb: &str) -> Result<(), Fail> {
         .copied()
         .chain(["--intent", "--reverse-on"])
     {
-        if args.flag_all(flag).len() > 1 {
+        if flag != "--dimension" && args.flag_all(flag).len() > 1 {
             return Err(usage(format!("{verb} takes only one {flag}"), example));
         }
     }
@@ -1109,8 +1283,21 @@ fn adjusting(ctx: &mut Ctx<'_>, args: &Args, verb: &str) -> Result<(), Fail> {
             example,
         ));
     }
+    let tags = Tags::of(args, named_entity(args)?)?;
     let key = args.flag("--key").map_or_else(
-        || format!("{verb}:{date}:{debit}:{credit}:{amount}"),
+        || {
+            // The same amount for two funds on one day is two accruals.
+            let mut key = format!("{verb}:{date}:{debit}:{credit}:{amount}");
+            for named in tags.entity.map(str::to_string).into_iter().chain(
+                tags.dimensions
+                    .iter()
+                    .map(|(dimension, value)| format!("{dimension}={value}")),
+            ) {
+                key.push(':');
+                key.push_str(&named);
+            }
+            key
+        },
         str::to_string,
     );
     let mut fields = vec![
@@ -1119,16 +1306,8 @@ fn adjusting(ctx: &mut Ctx<'_>, args: &Args, verb: &str) -> Result<(), Fail> {
         (
             "legs",
             Json::Arr(vec![
-                obj(vec![
-                    ("side", s("debit")),
-                    ("account", s(debit)),
-                    ("amount", s(amount)),
-                ]),
-                obj(vec![
-                    ("side", s("credit")),
-                    ("account", s(credit)),
-                    ("amount", s(amount)),
-                ]),
+                leg_json("debit", debit, amount, None, &tags, None, None),
+                leg_json("credit", credit, amount, None, &tags, None, None),
             ]),
         ),
     ];

@@ -351,7 +351,7 @@ pub(crate) fn issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (false, None) => Err(usage(
             "statement issue needs --dry-run (to plan an issuance) or --plan (to commit an approved one)",
             format!(
-                "{PLAN_EXAMPLE}; then `fa approve --proposal <proposal_digest> --as <approver>`; then {COMMIT_EXAMPLE}"
+                "{PLAN_EXAMPLE}; then `fa approve --proposal <proposal_digest> --sign-key <key file> --as <approver>`; then {COMMIT_EXAMPLE}"
             ),
         )),
     }
@@ -441,7 +441,7 @@ fn plan(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("scope", s("statement-issuance-proposal")),
         ],
         &format!(
-            "planned {}; nothing was written. An approver who is not the planner approves proposal {} (`fa approve --proposal {}`); commit with `fa statement issue --plan <file|-> --approval <vid>`.\nCanonical issuance plan bytes (hex):\n{encoded}",
+            "planned {}; nothing was written. An approver who is not the planner approves proposal {} (`fa approve --proposal {} --sign-key <key file>`); commit with `fa statement issue --plan <file|-> --approval <vid>`.\nCanonical issuance plan bytes (hex):\n{encoded}",
             line(&plan.issuance),
             hex(&digest),
             hex(&digest)

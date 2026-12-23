@@ -34,6 +34,7 @@ use fa_oracles::cases::intent_json;
 use fa_oracles::json::Json;
 
 use super::run::{BookRun, Call, reproduce, s};
+use super::signing_key::attesting_key;
 
 /// A certified scenario diff (a `scenario_diff` step): the scenario, the
 /// file its certificate was written to, and the call, whose `scenario_diff`
@@ -836,7 +837,7 @@ impl<'c> BookRun<'c> {
             return;
         };
         if let Some(reviewer) = doc.reviewed_by.as_deref().filter(|r| !r.is_empty()) {
-            let args = vec![
+            let mut args = vec![
                 s("document"),
                 s("attest"),
                 s("review"),
@@ -845,6 +846,7 @@ impl<'c> BookRun<'c> {
                 reviewer.to_string(),
                 s("--json"),
             ];
+            args.extend(attesting_key(&self.dir, reviewer));
             let review = self.call(step.seq, &doc.id, "document", args);
             if review.exit != 0 {
                 self.lines.push(reproduce(&review));

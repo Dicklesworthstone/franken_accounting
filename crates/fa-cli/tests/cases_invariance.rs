@@ -31,6 +31,8 @@ mod outsider;
 mod reads;
 #[path = "cases/run.rs"]
 mod run;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 
 use fa_oracles::cases::harness_verbs::HARNESS_VERBS;
 use run::run_files;

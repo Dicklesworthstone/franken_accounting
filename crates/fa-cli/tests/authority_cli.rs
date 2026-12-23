@@ -11,6 +11,10 @@ use fa_cli::cli::{Books, Captured, Files, Stdin, run_with_authority};
 use fa_cli::json::{self, Json};
 use fa_cli::verbs::registry;
 
+#[path = "../../fa/tests/support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
     let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     book.head(&read_cap).unwrap().unwrap()
@@ -1105,12 +1109,12 @@ fn case_equity_request_paths_respect_launch_and_daemon_files_roots() {
     let approver_b =
         Capability::embedded(principal_vid("equity-path-approver-2"), &["approve"]).unwrap();
     let a = book
-        .approve(approver_a, plan.proposal_digest)
+        .approve_with_key(approver_a, plan.proposal_digest)
         .unwrap()
         .unwrap()
         .approval();
     let b = book
-        .approve(approver_b, plan.proposal_digest)
+        .approve_with_key(approver_b, plan.proposal_digest)
         .unwrap()
         .unwrap()
         .approval();
@@ -1385,6 +1389,26 @@ mod source_draft_tests {
             );
             assert_eq!(exit, 0, "owner argv={argv:?}\n{out:?}");
             result_event(&out)
+        }
+
+        /// Make and register `principal`'s signing key; its file.
+        fn register_key(&mut self, principal: &str) -> String {
+            let key = self.dir.with_extension(format!("{principal}.signing-key"));
+            let key = key.to_str().unwrap().to_string();
+            self.owner(&["principal", "key", "new", "--out", &key], None);
+            self.owner(
+                &[
+                    "principal",
+                    "key",
+                    "add",
+                    "--sign-key",
+                    &key,
+                    "--as",
+                    principal,
+                ],
+                None,
+            );
+            key
         }
 
         fn agent(&mut self, holder: &str, draft: Option<&str>) -> (Capability, LaunchAuthority) {
@@ -2825,8 +2849,23 @@ mod source_draft_tests {
         let name = "new-invoice-and-payment";
         let (cap, authority) = f.agent("dependent-fx-agent", Some(name));
         f.open(&authority, name);
+        f.owner(
+            &["party", "add", "-"],
+            Some(r#"{"code":"VENDOR","kind":"Vendor","name":"Draft Vendor"}"#),
+        );
         let before = f.owner(&["tb", "--period", "FY2026-P03"], None);
-        let purchase = f.fx_intent("new-draft-foreign-invoice");
+        // Both entries name their documents, as `fa bill` and `fa payment` do.
+        let purchase = f
+            .fx_intent("new-draft-foreign-invoice")
+            .replacen(
+                '{',
+                r#"{"document":{"kind":"bill","number":"B-1","party":"VENDOR"},"#,
+                1,
+            )
+            .replace(
+                r#""account":"2100""#,
+                r#""account":"2100","party":"VENDOR""#,
+            );
         let (exit, invoice) = f.bound(
             &authority,
             &["post", "--intent", "-", "--draft", name],
@@ -2851,7 +2890,7 @@ mod source_draft_tests {
         );
 
         let payment = format!(
-            r#"{{"effective_date":"{DATE}","idempotency_key":"new-draft-fx-payment","evidence":["{}"],"legs":[{{"side":"debit","account":"2100","amount":"100.00 EUR","settles":[{{"entry":"{target}","ordinal":1,"amount":"100.00 EUR"}}]}},{{"side":"credit","account":"1000","amount":"120.00 USD"}}],"fx":{{"law":"SettlementCarryingBasis","rates":["D:{rate}"],"conversion_account":"3900","realized_fx_account":"4900"}}}}"#,
+            r#"{{"effective_date":"{DATE}","idempotency_key":"new-draft-fx-payment","evidence":["{}"],"document":{{"kind":"payment","number":"PAY-1"}},"legs":[{{"side":"debit","account":"2100","party":"VENDOR","amount":"100.00 EUR","settles":[{{"entry":"{target}","ordinal":1,"amount":"100.00 EUR"}}]}},{{"side":"credit","account":"1000","amount":"120.00 USD"}}],"fx":{{"law":"SettlementCarryingBasis","rates":["D:{rate}"],"conversion_account":"3900","realized_fx_account":"4900"}}}}"#,
             f.evidence,
         );
         let (exit, planned) = f.bound(
@@ -2910,7 +2949,9 @@ mod source_draft_tests {
             text(field(&planned, "data"), "control_entry")
         );
         let retained = f.book.draft(&read_cap, name).unwrap().unwrap().unwrap();
-        let duplicate = payment.replace("new-draft-fx-payment", "second-relief-of-new-invoice");
+        let duplicate = payment
+            .replace("new-draft-fx-payment", "second-relief-of-new-invoice")
+            .replace("PAY-1", "PAY-2");
         let (exit, refused) = f.bound(
             &authority,
             &["post", "--intent", "-", "--draft", name],
@@ -3576,6 +3617,8 @@ mod source_draft_tests {
             Some(rules),
         );
         let proposal = text(field(&reviewed, "data"), "proposal_digest");
+        let first_key = f.register_key("cash-reviewer-one");
+        let second_key = f.register_key("cash-reviewer-two");
         let first = f.owner(
             &[
                 "approve",
@@ -3583,6 +3626,8 @@ mod source_draft_tests {
                 proposal,
                 "--as",
                 "cash-reviewer-one",
+                "--sign-key",
+                &first_key,
             ],
             None,
         );
@@ -3593,6 +3638,8 @@ mod source_draft_tests {
                 proposal,
                 "--as",
                 "cash-reviewer-two",
+                "--sign-key",
+                &second_key,
             ],
             None,
         );

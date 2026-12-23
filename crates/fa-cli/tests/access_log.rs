@@ -11,6 +11,10 @@ use fa_cli::cli::{Files, Stdin};
 use fa_cli::entry::fa_with_authority;
 use fa_cli::json::{self, Json};
 
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn temporary() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -155,6 +159,8 @@ impl Fixture {
                 &digest,
                 "--as",
                 "approver-1",
+                "--sign-key",
+                &signing_key(&self.dir.join("book"), "approver-1"),
                 "--grant",
                 "approve",
             ]);
@@ -164,6 +170,8 @@ impl Fixture {
                 &digest,
                 "--as",
                 "approver-2",
+                "--sign-key",
+                &signing_key(&self.dir.join("book"), "approver-2"),
                 "--grant",
                 "approve",
             ]);

@@ -2189,3 +2189,1045 @@ fn whole_book_schedule_reads_admit_the_prefix_before_disclosing_book_coordinates
     );
     assert_eq!(integer(data(&admitted), "known_at").to_string(), allowed);
 }
+
+#[test]
+fn depreciation_runs_on_every_shipped_chart_with_its_own_accounts() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let specs: &[(&str, &str, &str, &str, &str)] = &[
+        ("us-gaap-smb", "1010", "1510", "6700", "1590"),
+        ("ifrs-sme", "2500", "1100", "7500", "1190"),
+        ("us-bank-call-report", "1110", "1600", "5720", "1690"),
+    ];
+    for &(template, cash, asset, expense, accumulated) in specs {
+        let dir = loop {
+            let path = std::env::temp_dir().join(format!(
+                "fa-shipped-chart-depr-{template}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            if std::fs::create_dir(&path).is_ok() {
+                break path;
+            }
+        };
+        let book = dir.join("book");
+        ok(
+            &book,
+            "create book",
+            &["book", "create", "--name", template],
+        );
+        ok(
+            &book,
+            "import shipped chart",
+            &["chart", "import", "--template", template],
+        );
+        ok(
+            &book,
+            "create periods",
+            &["period", "create", "--fiscal-year", "2026"],
+        );
+        for period in ["FY2026-P01", "FY2026-P02", "FY2026-P03"] {
+            ok(&book, "open period", &["period", "open", period]);
+        }
+        let doc_path = dir.join("van-invoice.txt");
+        std::fs::write(&doc_path, "Equipment purchase invoice for 1,200.00 USD.").unwrap();
+        let doc = ok(
+            &book,
+            "add invoice",
+            &[
+                "document",
+                "add",
+                doc_path.to_str().unwrap(),
+                "--kind",
+                "Invoice",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let ev = format!("D:{}", text(data(&doc), "oid"));
+        let acq_intent = dir.join("acq.json");
+        std::fs::write(
+            &acq_intent,
+            format!(
+                r#"{{"effective_date":"2026-01-05","idempotency_key":"acq-{template}","legs":[
+                    {{"side":"debit","account":"{asset}","amount":"1200.00 USD"}},
+                    {{"side":"credit","account":"{cash}","amount":"1200.00 USD"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        let acq = ok(
+            &book,
+            "post acquisition",
+            &[
+                "post",
+                "--intent",
+                acq_intent.to_str().unwrap(),
+                "--evidence",
+                &ev,
+            ],
+        );
+        let acq_vid = text(data(&acq), "vid").to_string();
+
+        // Create schedule using the chart's own asset, depreciation expense,
+        // and contra accumulated-depreciation accounts.
+        ok(
+            &book,
+            "create schedule on shipped chart",
+            &[
+                "schedule",
+                "asset",
+                "create",
+                "equip-1",
+                "--kind",
+                "depreciation",
+                "--acquisition",
+                &acq_vid,
+                "--leg",
+                "0",
+                "--first-period",
+                "FY2026-P01",
+                "--periods",
+                "12",
+                "--salvage",
+                "0.00 USD",
+                "--expense",
+                expense,
+                "--accumulated",
+                accumulated,
+                "--rounding-law",
+                "HalfEven",
+                "--date",
+                "2026-01-05",
+                "--key",
+                "sched-equip-1",
+            ],
+        );
+
+        // Depreciate three periods (100.00 USD per month = 300.00 USD total).
+        for (i, period) in ["FY2026-P01", "FY2026-P02", "FY2026-P03"]
+            .iter()
+            .enumerate()
+        {
+            let key = format!("depr-{template}-{}", i + 1);
+            ok(
+                &book,
+                "depreciate period",
+                &[
+                    "depreciate",
+                    "--schedule",
+                    "equip-1",
+                    "--period",
+                    period,
+                    "--key",
+                    &key,
+                    "--evidence",
+                    &ev,
+                ],
+            );
+        }
+
+        // Check register, balance sheet, and income statement all succeed cleanly.
+        let reg = ok(&book, "asset register", &["schedule", "asset", "register"]);
+        let row = &rows(data(&reg), "rows")[0];
+        assert_eq!(
+            integer(row.get("recognized").unwrap(), "mantissa"),
+            30_000,
+            "{template}"
+        );
+        assert_eq!(
+            integer(row.get("carrying_amount").unwrap(), "mantissa"),
+            90_000,
+            "{template}"
+        );
+        ok(
+            &book,
+            "balance sheet",
+            &["statement", "balance-sheet", "--for", "FY2026-P03"],
+        );
+        ok(
+            &book,
+            "income statement",
+            &["statement", "income-statement", "--for", "FY2026-P03"],
+        );
+    }
+}
+
+#[test]
+fn printed_schedule_examples_use_the_right_accounts_of_the_shipped_chart() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let path = std::env::temp_dir().join(format!(
+            "fa-schedule-example-check-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        if std::fs::create_dir(&path).is_ok() {
+            break path;
+        }
+    };
+    let book = dir.join("book");
+    ok(
+        &book,
+        "create book",
+        &["book", "create", "--name", "Example Co"],
+    );
+    ok(
+        &book,
+        "import us-gaap-smb",
+        &["chart", "import", "--template", "us-gaap-smb"],
+    );
+
+    // Trigger the printed schedule usage/example text via a missing-flag call.
+    let usage_ev = call(
+        &book,
+        "capture printed schedule example",
+        &["schedule", "asset", "create", "demo-van"],
+        2,
+    );
+    let fix = text(data(&usage_ev), "fix");
+    let tokens: Vec<&str> = fix.split_whitespace().collect();
+    let flag_val = |flag: &str| -> String {
+        tokens
+            .windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].trim_matches(|c| c == ',' || c == ';').to_string())
+            .unwrap_or_else(|| panic!("printed example missing {flag}: {fix}"))
+    };
+    let example_expense = flag_val("--expense");
+    let example_accum = flag_val("--accumulated");
+
+    // Check by account NAME in the shipped us-gaap-smb chart (not just code!):
+    // --expense must be Depreciation expense (6700), never Salaries and wages (6100),
+    // and --accumulated must be Accumulated depreciation (1590, credit-normal contra-asset).
+    let chart = ok(&book, "list chart", &["chart", "list"]);
+    let accounts = rows(data(&chart), "accounts");
+    let find_acct = |code: &str| {
+        accounts
+            .iter()
+            .find(|a| a.get("code").and_then(Json::as_str) == Some(code))
+            .unwrap_or_else(|| panic!("account `{code}` missing from us-gaap-smb"))
+    };
+    let exp_acct = find_acct(&example_expense);
+    let acc_acct = find_acct(&example_accum);
+    let exp_name = text(exp_acct, "name").to_ascii_lowercase();
+    let acc_name = text(acc_acct, "name").to_ascii_lowercase();
+    assert!(
+        exp_name.contains("depreciation"),
+        "printed --expense `{example_expense}` resolved to `{exp_name}` instead of depreciation expense"
+    );
+    assert!(
+        !exp_name.contains("salar"),
+        "printed --expense must not point to salaries: `{exp_name}`"
+    );
+    assert!(
+        acc_name.contains("accumulated depreciation"),
+        "printed --accumulated `{example_accum}` resolved to `{acc_name}`"
+    );
+}
+
+#[test]
+fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let path = std::env::temp_dir().join(format!(
+            "fa-old-template-depr-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        if std::fs::create_dir(&path).is_ok() {
+            break path;
+        }
+    };
+    let book = dir.join("book");
+    ok(
+        &book,
+        "create book",
+        &["book", "create", "--name", "Legacy Template Co"],
+    );
+    // Simulate a book imported from the old v2 template where 1590 lacked `normal_balance`.
+    let old_chart = dir.join("old-v2-chart.json");
+    std::fs::write(
+        &old_chart,
+        r#"{"accounts":[
+            {"code":"1010","name":"Operating checking","type":"Asset","unit":"base"},
+            {"code":"1510","name":"Equipment","type":"Asset","unit":"base"},
+            {"code":"1590","name":"Accumulated depreciation (contra-asset)","type":"Asset","unit":"base"},
+            {"code":"6700","name":"Depreciation expense","type":"Expense","unit":"base"}
+        ]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "import old v2 chart",
+        &["chart", "import", old_chart.to_str().unwrap()],
+    );
+    ok(
+        &book,
+        "create periods",
+        &["period", "create", "--fiscal-year", "2026"],
+    );
+    ok(&book, "open P01", &["period", "open", "FY2026-P01"]);
+    let doc_path = dir.join("inv.txt");
+    std::fs::write(&doc_path, "Equipment invoice 600.00 USD.").unwrap();
+    let doc = ok(
+        &book,
+        "add invoice",
+        &[
+            "document",
+            "add",
+            doc_path.to_str().unwrap(),
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let ev = format!("D:{}", text(data(&doc), "oid"));
+    let acq_path = dir.join("acq.json");
+    std::fs::write(
+        &acq_path,
+        r#"{"effective_date":"2026-01-05","idempotency_key":"legacy-acq","legs":[
+            {"side":"debit","account":"1510","amount":"600.00 USD"},
+            {"side":"credit","account":"1010","amount":"600.00 USD"}
+        ]}"#,
+    )
+    .unwrap();
+    let acq = ok(
+        &book,
+        "post acquisition",
+        &[
+            "post",
+            "--intent",
+            acq_path.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+    let acq_vid = text(data(&acq), "vid").to_string();
+
+    // Step 1: attempting schedule creation against old debit-side 1590 refuses,
+    // naming account 1590, its declared side (debit), the needed side (credit),
+    // and the working `fa chart open` route.
+    let refused = call(
+        &book,
+        "refuse old debit-side 1590",
+        &[
+            "schedule",
+            "asset",
+            "create",
+            "van-1",
+            "--kind",
+            "depreciation",
+            "--acquisition",
+            &acq_vid,
+            "--leg",
+            "0",
+            "--first-period",
+            "FY2026-P01",
+            "--periods",
+            "6",
+            "--salvage",
+            "0.00 USD",
+            "--expense",
+            "6700",
+            "--accumulated",
+            "1590",
+            "--rounding-law",
+            "HalfEven",
+            "--date",
+            "2026-01-05",
+            "--key",
+            "sched-van-fail",
+        ],
+        2,
+    );
+    let msg = text(data(&refused), "message");
+    let fix = text(data(&refused), "fix");
+    assert!(msg.contains("1590"), "refusal must name 1590: {msg}");
+    assert!(
+        msg.contains("debit") && msg.contains("credit"),
+        "refusal must name declared and needed sides: {msg}"
+    );
+    assert!(
+        fix.contains("fa chart open") && fix.contains("credit"),
+        "fix must guide opening credit-normal contra leaf: {fix}"
+    );
+
+    // Step 2: follow the refusal's route — open a credit-normal contra-asset leaf
+    // 1595 via `fa chart open`, create the schedule, and depreciate cleanly.
+    let contra_file = dir.join("1595.json");
+    std::fs::write(
+        &contra_file,
+        r#"{"code":"1595","name":"Accumulated depreciation (credit contra)","type":"Asset","normal_balance":"credit","unit":"base"}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "open credit-normal contra account",
+        &[
+            "chart",
+            "open",
+            contra_file.to_str().unwrap(),
+            "--opened",
+            "2026-01-01",
+            "--key",
+            "open-1595",
+        ],
+    );
+    ok(
+        &book,
+        "create schedule on new contra account",
+        &[
+            "schedule",
+            "asset",
+            "create",
+            "van-1",
+            "--kind",
+            "depreciation",
+            "--acquisition",
+            &acq_vid,
+            "--leg",
+            "0",
+            "--first-period",
+            "FY2026-P01",
+            "--periods",
+            "6",
+            "--salvage",
+            "0.00 USD",
+            "--expense",
+            "6700",
+            "--accumulated",
+            "1595",
+            "--rounding-law",
+            "HalfEven",
+            "--date",
+            "2026-01-05",
+            "--key",
+            "sched-van-ok",
+        ],
+    );
+    ok(
+        &book,
+        "depreciate P01",
+        &[
+            "depreciate",
+            "--schedule",
+            "van-1",
+            "--period",
+            "FY2026-P01",
+            "--key",
+            "depr-van-p01",
+            "--evidence",
+            &ev,
+        ],
+    );
+    let reg = ok(&book, "check register", &["schedule", "asset", "register"]);
+    let row = &rows(data(&reg), "rows")[0];
+    assert_eq!(integer(row.get("recognized").unwrap(), "mantissa"), 10_000);
+    assert_eq!(
+        integer(row.get("carrying_amount").unwrap(), "mantissa"),
+        50_000
+    );
+}
+
+fn setup_asset_disposal_book(tag: &str) -> (PathBuf, PathBuf, String, String) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let path = std::env::temp_dir().join(format!(
+            "fa-asset-disposal-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        if std::fs::create_dir(&path).is_ok() {
+            break path;
+        }
+    };
+    let book = dir.join("book");
+    ok(&book, "create book", &["book", "create", "--name", tag]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"1500","name":"Land","type":"Asset","unit":"USD"},
+            {"code":"1510","name":"Vehicles","type":"Asset","unit":"USD"},
+            {"code":"1590","name":"Accumulated depreciation","type":"Asset","unit":"USD","normal_balance":"credit"},
+            {"code":"3000","name":"Equity","type":"Equity","unit":"USD"},
+            {"code":"4900","name":"Gain or loss on disposal","type":"Revenue","unit":"USD"},
+            {"code":"6700","name":"Depreciation expense","type":"Expense","unit":"USD"},
+            {"code":"6800","name":"Impairment loss","type":"Expense","unit":"USD"}
+        ]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "import chart",
+        &["chart", "import", chart.to_str().unwrap()],
+    );
+    ok(
+        &book,
+        "create periods",
+        &["period", "create", "--fiscal-year", "2026"],
+    );
+    for p in ["FY2026-P01", "FY2026-P02", "FY2026-P03", "FY2026-P04"] {
+        ok(&book, "open period", &["period", "open", p]);
+    }
+    let doc = dir.join("van-invoice.txt");
+    std::fs::write(&doc, "Delivery van acquisition and sale contract.").unwrap();
+    let doc_ev = ok(
+        &book,
+        "add document",
+        &[
+            "document",
+            "add",
+            doc.to_str().unwrap(),
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let ev = format!("D:{}", text(data(&doc_ev), "oid"));
+    // Fund cash and buy a 1,200.00 USD delivery van on 2026-01-05 (12-month life, 0 salvage => 100/mo).
+    let fund = dir.join("fund.json");
+    std::fs::write(
+        &fund,
+        r#"{"effective_date":"2026-01-02","idempotency_key":"fund-1","legs":[{"side":"debit","account":"1000","amount":"5000.00 USD"},{"side":"credit","account":"3000","amount":"5000.00 USD"}]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "fund cash",
+        &[
+            "post",
+            "--intent",
+            fund.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+    let acq_file = dir.join("acq.json");
+    std::fs::write(
+        &acq_file,
+        r#"{"effective_date":"2026-01-05","idempotency_key":"buy-van","legs":[{"side":"debit","account":"1510","amount":"1200.00 USD"},{"side":"credit","account":"1000","amount":"1200.00 USD"}]}"#,
+    )
+    .unwrap();
+    let acq = ok(
+        &book,
+        "buy van",
+        &[
+            "post",
+            "--intent",
+            acq_file.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+    let acq_vid = text(data(&acq), "vid").to_string();
+    ok(
+        &book,
+        "create van schedule",
+        &[
+            "schedule",
+            "asset",
+            "create",
+            "VAN",
+            "--kind",
+            "depreciation",
+            "--acquisition",
+            &acq_vid,
+            "--leg",
+            "0",
+            "--first-period",
+            "FY2026-P01",
+            "--periods",
+            "12",
+            "--salvage",
+            "0.00 USD",
+            "--expense",
+            "6700",
+            "--accumulated",
+            "1590",
+            "--rounding-law",
+            "HalfEven",
+            "--date",
+            "2026-01-05",
+            "--key",
+            "sched-van",
+        ],
+    );
+    (dir, book, ev, acq_vid)
+}
+
+fn run_raw_json(book: &Path, args: &[&str]) -> (i32, Json) {
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(book)
+        .args(["--via", "direct"])
+        .args(args)
+        .arg("--json")
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_KEYS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fa");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.lines().next().expect("NDJSON line");
+    (
+        output.status.code().unwrap_or(-1),
+        json::parse(line).expect("parse robot JSON"),
+    )
+}
+
+#[test]
+fn a_sold_asset_stops_depreciating_and_the_gain_is_exact() {
+    let (_dir, book, ev, _acq_vid) = setup_asset_disposal_book("sold-van");
+    // Depreciate Jan & Feb (200.00 USD total).
+    for p in ["FY2026-P01", "FY2026-P02"] {
+        ok(
+            &book,
+            "depreciate van",
+            &[
+                "depreciate",
+                "--schedule",
+                "VAN",
+                "--period",
+                p,
+                "--key",
+                &format!("depr-{p}"),
+                "--evidence",
+                &ev,
+            ],
+        );
+    }
+
+    // Dry-run disposal in March with `--final-period half` (50.00 USD final depr ->
+    // 250.00 USD total accum -> 950.00 USD carrying) for 1,100.00 USD proceeds ->
+    // exact 150.00 USD gain on 4900!
+    ok(
+        &book,
+        "dry-run disposal",
+        &[
+            "asset",
+            "dispose",
+            "--schedule",
+            "VAN",
+            "--date",
+            "2026-03-15",
+            "--proceeds",
+            "1100.00 USD",
+            "--proceeds-account",
+            "1000",
+            "--gain-loss",
+            "4900",
+            "--final-period",
+            "half",
+            "--key",
+            "sell-van-1",
+            "--evidence",
+            &ev,
+            "--dry-run",
+        ],
+    );
+
+    // Commit disposal.
+    let disposed = ok(
+        &book,
+        "dispose van",
+        &[
+            "asset",
+            "dispose",
+            "--schedule",
+            "VAN",
+            "--date",
+            "2026-03-15",
+            "--proceeds",
+            "1100.00 USD",
+            "--proceeds-account",
+            "1000",
+            "--gain-loss",
+            "4900",
+            "--final-period",
+            "half",
+            "--key",
+            "sell-van-1",
+            "--evidence",
+            &ev,
+        ],
+    );
+    let disposal_vid = text(data(&disposed), "vid").to_string();
+
+    // Check trial balance through P03: Vehicles (1510) = 0, Accum (1590) = 0,
+    // Depr expense (6700) = 250.00 USD debit, Gain on disposal (4900) = 150.00 USD credit!
+    let tb = ok(
+        &book,
+        "tb after disposal",
+        &["tb", "--period", "FY2026-P03"],
+    );
+    let tb_rows = rows(data(&tb), "rows");
+    let row_of = |code: &str| {
+        tb_rows
+            .iter()
+            .find(|r| r.get("code").and_then(Json::as_str) == Some(code))
+            .expect("account row in tb")
+    };
+    assert_eq!(text(row_of("1510"), "net"), "0.00 USD");
+    assert_eq!(text(row_of("1590"), "net"), "0.00 USD");
+    assert_eq!(text(row_of("6700"), "debits"), "250.00 USD");
+    assert_eq!(text(row_of("4900"), "credits"), "150.00 USD");
+
+    // Later depreciation in April MUST be refused and name the disposal entry!
+    let refused = call(
+        &book,
+        "depreciation after disposal refused",
+        &[
+            "depreciate",
+            "--schedule",
+            "VAN",
+            "--period",
+            "FY2026-P04",
+            "--key",
+            "depr-apr-after-sale",
+            "--evidence",
+            &ev,
+        ],
+        3,
+    );
+    assert_eq!(text(data(&refused), "refusal_id"), code::ASSET_LIFECYCLE);
+    assert!(
+        text(data(&refused), "message").contains(&disposal_vid),
+        "refusal must name disposal entry {disposal_vid}: {refused:?}"
+    );
+
+    // `fa verify assets` ties cleanly with zero differences.
+    let (vcode, verified) = run_raw_json(&book, &["verify", "assets"]);
+    assert_eq!(
+        vcode, 0,
+        "verify assets must tie after disposal: {verified:?}"
+    );
+    assert_eq!(data(&verified).get("tied"), Some(&Json::Bool(true)));
+
+    // The sale fell through. Reversing the disposal puts the van back at its
+    // two months of depreciation, and the schedule takes charges again.
+    ok(
+        &book,
+        "reverse the disposal",
+        &[
+            "reverse",
+            &disposal_vid,
+            "--reason",
+            "DataEntryError",
+            "--grant",
+            "read",
+        ],
+    );
+    ok(
+        &book,
+        "depreciate the van again",
+        &[
+            "depreciate",
+            "--schedule",
+            "VAN",
+            "--period",
+            "FY2026-P03",
+            "--key",
+            "depr-mar-after-reversal",
+            "--evidence",
+            &ev,
+        ],
+    );
+    let register = ok(&book, "register", &["schedule", "asset", "register"]);
+    let row = &rows(data(&register), "rows")[0];
+    assert_eq!(integer(row.get("recognized").unwrap(), "mantissa"), 30_000);
+    assert_eq!(
+        integer(row.get("carrying_amount").unwrap(), "mantissa"),
+        90_000
+    );
+    let (vcode, verified) = run_raw_json(&book, &["verify", "assets"]);
+    assert_eq!(vcode, 0, "assets must tie after the reversal: {verified:?}");
+    assert_eq!(data(&verified).get("tied"), Some(&Json::Bool(true)));
+}
+
+/// Half of the van is sold and the rest is impaired and restored, all through
+/// `fa`: the kernel tests cover the arithmetic, this covers the commands, their
+/// registration and their output shapes.
+#[test]
+fn a_partly_sold_van_is_impaired_and_restored_only_as_its_framework_allows() {
+    let (_dir, book, ev, _acq_vid) = setup_asset_disposal_book("impaired-van");
+    let depreciate = |period: &str| {
+        ok(
+            &book,
+            "depreciate the van",
+            &[
+                "depreciate",
+                "--schedule",
+                "VAN",
+                "--period",
+                period,
+                "--key",
+                &format!("depr-{period}"),
+                "--evidence",
+                &ev,
+            ],
+        );
+    };
+    // `ok` also checks the event against its registered shape.
+    let carrying = |want: &str| {
+        let verified = ok(&book, "the register ties", &["verify", "assets"]);
+        assert_eq!(data(&verified).get("tied"), Some(&Json::Bool(true)));
+        let row = &rows(data(&verified), "schedules")[0];
+        assert_eq!(text(row, "carrying_amount"), want, "{verified:?}");
+        row.clone()
+    };
+    let impairment = |date: &str, amount: &str, framework: &str, key: &str| {
+        [
+            "asset",
+            "impair",
+            "--schedule",
+            "VAN",
+            "--date",
+            date,
+            "--carrying",
+            amount,
+            "--loss",
+            "6800",
+            "--framework",
+            framework,
+            "--key",
+            key,
+            "--evidence",
+            &ev,
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+    let run = |step: &str, args: &[String]| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(&book, step, &args)
+    };
+
+    // One month in, half of the 1,200.00 van goes for 500.00. Its share is
+    // 600.00 less 50.00 depreciation, so the sale loses 50.00.
+    depreciate("FY2026-P01");
+    ok(
+        &book,
+        "sell half of the van",
+        &[
+            "asset",
+            "dispose",
+            "--schedule",
+            "VAN",
+            "--date",
+            "2026-02-10",
+            "--fraction",
+            "1/2",
+            "--final-period",
+            "none",
+            "--proceeds",
+            "500.00 USD",
+            "--proceeds-account",
+            "1000",
+            "--gain-loss",
+            "4900",
+            "--key",
+            "sell-half",
+            "--evidence",
+            &ev,
+        ],
+    );
+    let row = carrying("550.00 USD");
+    assert_eq!(text(&row, "active_cost"), "600.00 USD");
+    assert_eq!(row.get("retired_by"), Some(&Json::Null));
+    let tb = ok(
+        &book,
+        "tb after the sale",
+        &["tb", "--period", "FY2026-P02"],
+    );
+    let loss = rows(data(&tb), "rows")
+        .iter()
+        .find(|r| r.get("code").and_then(Json::as_str) == Some("4900"))
+        .expect("the disposal account");
+    assert_eq!(text(loss, "debits"), "50.00 USD");
+
+    // The remaining 550.00 spreads over eleven months.
+    depreciate("FY2026-P02");
+    carrying("500.00 USD");
+
+    // A dry run plans the write-down and changes nothing.
+    let impair = impairment("2026-03-02", "300.00 USD", "ifrs", "impair-van");
+    let before = head(&book);
+    let mut rehearsal = impair.clone();
+    rehearsal.push("--dry-run".into());
+    run("rehearse the impairment", &rehearsal);
+    assert_eq!(head(&book), before);
+    run("impair the van", &impair);
+    let row = carrying("300.00 USD");
+    assert_eq!(text(&row, "net_impairment"), "200.00 USD");
+
+    // 300.00 over the ten months left.
+    depreciate("FY2026-P03");
+    carrying("270.00 USD");
+
+    // US GAAP never restores value; IFRS restores it only up to what the van
+    // would carry without the impairment: 600.00 less three times 50.00.
+    let before = head(&book);
+    let mut us_gaap = impairment("2026-04-02", "400.00 USD", "us-gaap", "restore-us-gaap");
+    us_gaap.push("--reversal".into());
+    let args: Vec<&str> = us_gaap.iter().map(String::as_str).collect();
+    let (code, refused) = run_raw_json(&book, &args);
+    assert_eq!(code, 3, "{refused:?}");
+    assert_eq!(text(data(&refused), "refusal_id"), code::ASSET_LIFECYCLE);
+    assert!(
+        text(data(&refused), "message").contains("US GAAP"),
+        "{refused:?}"
+    );
+    assert_eq!(head(&book), before, "a refusal records nothing");
+    let mut ifrs = impairment("2026-04-02", "10000.00 USD", "ifrs", "restore-ifrs");
+    ifrs.push("--reversal".into());
+    let restored = run("restore the van's value", &ifrs);
+    carrying("450.00 USD");
+
+    // The memo was wrong. Reversing the restoration returns the earlier amount.
+    ok(
+        &book,
+        "reverse the restoration",
+        &[
+            "reverse",
+            text(data(&restored), "vid"),
+            "--reason",
+            "DataEntryError",
+            "--grant",
+            "read",
+        ],
+    );
+    carrying("270.00 USD");
+}
+
+#[test]
+fn a_hand_posted_sale_is_reported_as_a_register_difference() {
+    let (dir, book, ev, _acq_vid) = setup_asset_disposal_book("hand-sale");
+    ok(
+        &book,
+        "depreciate jan",
+        &[
+            "depreciate",
+            "--schedule",
+            "VAN",
+            "--period",
+            "FY2026-P01",
+            "--key",
+            "depr-jan",
+            "--evidence",
+            &ev,
+        ],
+    );
+
+    // Hand-post a sale crediting 1510 and debiting 1590 without `fa asset dispose`.
+    let hand_sale = dir.join("hand-sale.json");
+    std::fs::write(
+        &hand_sale,
+        r#"{"effective_date":"2026-02-10","idempotency_key":"hand-sale-1","legs":[
+            {"side":"debit","account":"1000","amount":"1000.00 USD"},
+            {"side":"debit","account":"1590","amount":"100.00 USD"},
+            {"side":"credit","account":"1510","amount":"1200.00 USD"},
+            {"side":"debit","account":"4900","amount":"100.00 USD"}
+        ]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "hand-posted sale",
+        &[
+            "post",
+            "--intent",
+            hand_sale.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+
+    // `fa verify assets` MUST exit 8 (Verification) and name the register differences on 1510 & 1590!
+    let (vcode, err_ev) = run_raw_json(&book, &["verify", "assets"]);
+    assert_eq!(
+        vcode, 8,
+        "hand-posted sale must fail verify assets: {err_ev:?}"
+    );
+    let msg = text(data(&err_ev), "message");
+    assert!(msg.contains("1510") || msg.contains("1590"), "{msg}");
+
+    // `fa triage` MUST also surface the failing `"assets"` check!
+    let triage = ok(&book, "triage catches hand-posted sale", &["triage"]);
+    let derived = rows(data(&triage), "derived");
+    let assets_check = derived
+        .iter()
+        .find(|c| c.get("name").and_then(Json::as_str) == Some("assets"))
+        .expect("triage derived must include assets check");
+    assert_eq!(text(assets_check, "status"), "fail");
+}
+
+#[test]
+fn land_without_a_schedule_is_listed_and_does_not_break_the_tie() {
+    let (dir, book, ev, _acq_vid) = setup_asset_disposal_book("land-unscheduled");
+    // Buy 250,000.00 USD of Land on 1500 (no depreciation schedule!).
+    let fund_land = dir.join("fund-land.json");
+    std::fs::write(
+        &fund_land,
+        r#"{"effective_date":"2026-01-03","idempotency_key":"fund-land","legs":[{"side":"debit","account":"1000","amount":"250000.00 USD"},{"side":"credit","account":"3000","amount":"250000.00 USD"}]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "fund land",
+        &[
+            "post",
+            "--intent",
+            fund_land.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+    let buy_land = dir.join("buy-land.json");
+    std::fs::write(
+        &buy_land,
+        r#"{"effective_date":"2026-01-06","idempotency_key":"buy-land","legs":[{"side":"debit","account":"1500","amount":"250000.00 USD"},{"side":"credit","account":"1000","amount":"250000.00 USD"}]}"#,
+    )
+    .unwrap();
+    ok(
+        &book,
+        "buy land",
+        &[
+            "post",
+            "--intent",
+            buy_land.to_str().unwrap(),
+            "--evidence",
+            &ev,
+        ],
+    );
+
+    // `fa verify assets` MUST exit 0 (tied == true), list Land (1500) as "not scheduled",
+    // and keep scheduled assets tied to 1510/1590 with zero differences.
+    let (vcode, verified) = run_raw_json(&book, &["verify", "assets"]);
+    assert_eq!(
+        vcode, 0,
+        "unscheduled Land must not break verify assets: {verified:?}"
+    );
+    let vdata = data(&verified);
+    assert_eq!(vdata.get("tied"), Some(&Json::Bool(true)));
+    assert!(rows(vdata, "differences").is_empty());
+    let unscheduled = rows(vdata, "unscheduled_assets");
+    let land = unscheduled
+        .iter()
+        .find(|u| u.get("account").and_then(Json::as_str) == Some("1500"))
+        .expect("Land 1500 must be listed in unscheduled_assets");
+    assert_eq!(text(land, "status"), "not scheduled");
+    assert_eq!(text(land, "ledger_balance"), "250000.00 USD");
+
+    // `fa triage` also reports the assets check as `ok` (no false alarm).
+    let triage = ok(&book, "triage with unscheduled land", &["triage"]);
+    let assets_check = rows(data(&triage), "derived")
+        .iter()
+        .find(|c| c.get("name").and_then(Json::as_str) == Some("assets"))
+        .expect("triage assets check");
+    assert_eq!(text(assets_check, "status"), "ok");
+}

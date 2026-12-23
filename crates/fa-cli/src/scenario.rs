@@ -21,37 +21,15 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const FORK_EXAMPLE: &str = "fa scenario fork but-for-breach --from 2025-07-01 [--at HEAD|<seq>] [--evidence <oid>]... --json";
+const FORK_EXAMPLE: &str = "fa scenario fork but-for-breach --from 2025-07-01 [--periods as-recorded|open-for-scenario] [--at HEAD|<seq>] [--evidence <oid>]... --json";
+const RUN_REVIEW_EXAMPLE: &str =
+    "fa scenario run <name> --review <file> --digest <hex> --approval <vid> --json";
 const DIFF_EXAMPLE: &str = "fa scenario diff but-for-breach --period FY2025-P12 [--activity] [--certify --request-out <new-file>] --json";
 
 pub(crate) fn scenario_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match args.positional.get(1).map(String::as_str) {
         Some("fork") => fork(ctx, args),
-        Some("run") => {
-            let name = scenario_name(args, "run")?.to_string();
-            let path = args.require("--intent", "entry.json (or - for stdin)")?;
-            let capability = ctx.capability(args, &["post"])?;
-            fa_policy::require(
-                &capability,
-                fa_policy::Op::Post,
-                "running an intent in a scenario",
-            )
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            if let Some(classes) = capability.classes()
-                && !classes.contains(&fa_model::EntryClass::SCENARIO_CONTROL)
-            {
-                return Err(Fail::Refusal(fa_journal::policy::refusal(
-                    &fa_policy::Denial::OutOfScope {
-                        caveat: "classes",
-                        value: "ScenarioControl".into(),
-                    },
-                )));
-            }
-            ctx.books.admit_current_before_input(args, &capability)?;
-            let text = ctx.files.read_text(path)?;
-            let doc = parse_json(path, &text)?;
-            plan_document_into_scenario(ctx, args, &name, None, &doc)
-        }
+        Some("run") => run_cmd(ctx, args),
         Some("list") => list(ctx, args),
         Some("show") => show(ctx, args),
         Some("diff") => diff(ctx, args),
@@ -61,6 +39,112 @@ pub(crate) fn scenario_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             FORK_EXAMPLE,
         )),
     }
+}
+
+fn run_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let name = scenario_name(args, "run")?.to_string();
+    let capability = ctx.capability(args, &["post"])?;
+    fa_policy::require(
+        &capability,
+        fa_policy::Op::Post,
+        "running an intent in a scenario",
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if let Some(classes) = capability.classes()
+        && !classes.contains(&fa_model::EntryClass::SCENARIO_CONTROL)
+    {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::OutOfScope {
+                caveat: "classes",
+                value: "ScenarioControl".into(),
+            },
+        )));
+    }
+    if args.flag("--review").is_some() {
+        if args.flag("--intent").is_some() {
+            return Err(usage(
+                "pass either --review or --intent to `fa scenario run`, not both",
+                RUN_REVIEW_EXAMPLE,
+            ));
+        }
+        ctx.books.admit_current_before_input(args, &capability)?;
+        let review = crate::cli::restore_post_review(ctx, args)?;
+        let digest = review
+            .proposal()
+            .proposal_digest()
+            .map_err(|e| Fail::Internal(format!("scenario review proposal digest: {e}")))?;
+        let mut seen = std::collections::BTreeSet::new();
+        let approvals = args
+            .flag_all("--approval")
+            .iter()
+            .map(|raw| {
+                let approval_vid = crate::cli::parse_vid(raw, "--approval")?;
+                if !seen.insert(approval_vid) {
+                    return Err(usage(
+                        "the same --approval is supplied more than once",
+                        RUN_REVIEW_EXAMPLE,
+                    ));
+                }
+                Ok(fa_model::ApprovalRef {
+                    approval_vid,
+                    approved_digest: digest,
+                })
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        let intent = fa::PostIntent::new(review.proposal().clone(), approvals).map_err(|e| {
+            usage(
+                format!("cannot run this reviewed entry in a scenario: {e}"),
+                RUN_REVIEW_EXAMPLE,
+            )
+        })?;
+        let entry = fa_model::entry_vid(
+            intent.proposal().book_id,
+            &intent.proposal().principal_ref.0.to_le_bytes(),
+            &intent.proposal().idempotency_key,
+        );
+        let mut book = ctx.books.open_admitted(args, |book| {
+            book.admit_scenario_plan(&capability)??;
+            Ok(())
+        })?;
+        let run = book.run_in_scenario(capability, &name, intent)??;
+        ctx.out.at_book(&book)?;
+        let recorded = &run.recorded;
+        ctx.out.event(
+            "scenario_run",
+            vec![
+                ("scenario", vid_hex(recorded.scenario)),
+                ("name", s(&name)),
+                ("control_entry", vid_hex(recorded.control_entry)),
+                ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+                ("already_recorded", Json::Bool(recorded.already_recorded)),
+                ("ordinal", Json::Int(run.ordinal as i128)),
+                ("entry", vid_hex(entry)),
+                ("rehearsed", Json::Bool(run.rehearsed.is_some())),
+            ],
+            &format!(
+                "ran reviewed intent in scenario {name} as intent #{} (entry {:032x} in the scenario; trunk unchanged){}",
+                run.ordinal,
+                entry.0,
+                if recorded.already_recorded {
+                    "; already recorded"
+                } else {
+                    ""
+                }
+            ),
+        );
+        return Ok(());
+    }
+    if args.flag("--digest").is_some() || !args.flag_all("--approval").is_empty() {
+        return Err(usage(
+            "--digest and --approval require a sealed --review file (re-reading --intent reseals the description and changes the approved digest)",
+            RUN_REVIEW_EXAMPLE,
+        ));
+    }
+    let path = args.require("--intent", "entry.json (or - for stdin)")?;
+    ctx.books.admit_current_before_input(args, &capability)?;
+    let text = ctx.files.read_text(path)?;
+    let doc = parse_json(path, &text)?;
+    plan_document_into_scenario(ctx, args, &name, None, &doc)
 }
 
 fn scenario_name<'a>(args: &'a Args, sub: &str) -> Result<&'a str, Fail> {
@@ -115,6 +199,7 @@ fn scenario_json(view: &fa_journal::ScenarioView) -> Json {
         ("opened_at", Json::Int(i128::from(view.opened_at.0))),
         ("fork_at", Json::Int(i128::from(view.body.fork_at.0))),
         ("from", view.body.from.map_or(Json::Null, |d| s(d.render()))),
+        ("period_rule", s(view.body.period_rule.name())),
         (
             "assumptions",
             Json::Arr(view.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
@@ -161,6 +246,18 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|e| usage(format!("--from: {e}"), "--from YYYY-MM-DD"))
         })
         .transpose()?;
+    if args.flag_all("--periods").len() > 1 {
+        return Err(usage("scenario fork takes one --periods", FORK_EXAMPLE));
+    }
+    let period_rule = match args.flag("--periods") {
+        None => fa_journal::scenario::ScenarioPeriodRule::AsRecorded,
+        Some(raw) => fa_journal::scenario::ScenarioPeriodRule::from_name(raw).ok_or_else(|| {
+            usage(
+                format!("--periods `{raw}` is neither `as-recorded` nor `open-for-scenario`"),
+                FORK_EXAMPLE,
+            )
+        })?,
+    };
     let mut assumptions = Vec::new();
     for text in args.flag_all("--evidence") {
         assumptions.push(Oid(crate::document::hex32(text, "--evidence")?));
@@ -172,7 +269,16 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let date = control_date(args, &book, &capability)?;
     let default_desc = format!("scenario {name}");
     let description = args.flag("--description").unwrap_or(&default_desc);
-    let recorded = book.open_scenario(
+    // The notice below names recorded period states, which is a read. A bound
+    // session reads them with its own token or not at all; a local operator
+    // holds the book's keys.
+    let reader = if ctx.out.is_bound() {
+        capability.clone()
+    } else {
+        fa_journal::Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?
+    };
+    let recorded = book.open_scenario_with_rule(
         capability,
         &name,
         fa_journal::ScenarioFork {
@@ -180,25 +286,44 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             from,
             assumptions,
         },
+        period_rule,
         date,
         description,
     )??;
     let fork_at = recorded.fork_at.ok_or_else(|| {
         Fail::Internal("open_scenario did not return its recorded fork sequence".into())
     })?;
+    let notice = if recorded.period_rule.opens_periods()
+        && let Some(from_day) = recorded.from
+    {
+        // Without read authority the notice states the rule alone.
+        let states = book
+            .recorded_period_states_at(&reader, fork_at, from_day)?
+            .unwrap_or_default();
+        Some(fa_journal::scenario::format_period_rule_notice(
+            from_day, &states,
+        ))
+    } else {
+        None
+    };
     ctx.out.at_book(&book)?;
     let mut fields = recorded_fields(&name, &recorded);
     fields.push(("fork_at", Json::Int(i128::from(fork_at.0))));
     fields.push(("from", recorded.from.map_or(Json::Null, |d| s(d.render()))));
+    fields.push(("period_rule", s(recorded.period_rule.name())));
+    fields.push(("period_rule_notice", notice.as_ref().map_or(Json::Null, s)));
     fields.push((
         "assumptions",
         Json::Arr(recorded.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
     ));
+    let notice_suffix = notice
+        .as_ref()
+        .map_or_else(String::new, |n| format!("\n{n}"));
     ctx.out.event(
         "scenario_forked",
         fields,
         &format!(
-            "scenario {name} {} at trunk sequence {}{} (record {})",
+            "scenario {name} {} at trunk sequence {}{} (record {}){notice_suffix}",
             if recorded.already_recorded {
                 "was already forked"
             } else {
@@ -441,20 +566,35 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let view = book.scenario(&cap, &name)??.ok_or_else(|| unknown(&name))?;
+    let notice = if view.body.period_rule.opens_periods()
+        && let Some(from_day) = view.body.from
+    {
+        let states = book.recorded_period_states_at(&cap, view.body.fork_at, from_day)??;
+        Some(fa_journal::scenario::format_period_rule_notice(
+            from_day, &states,
+        ))
+    } else {
+        None
+    };
     ctx.out.at_book(&book)?;
     let intents: Vec<Json> = view
         .intents
         .iter()
         .map(|i| draft_intent_json(&book, i, show_evidence))
         .collect();
+    let detail_fields = vec![
+        ("scenario", scenario_json(&view)),
+        ("intents", Json::Arr(intents)),
+        ("period_rule_notice", notice.as_ref().map_or(Json::Null, s)),
+    ];
+    let notice_suffix = notice
+        .as_ref()
+        .map_or_else(String::new, |n| format!("\n{n}"));
     ctx.out.event(
         "scenario_detail",
-        vec![
-            ("scenario", scenario_json(&view)),
-            ("intents", Json::Arr(intents)),
-        ],
+        detail_fields,
         &format!(
-            "scenario {name}: {}, forked at trunk sequence {}, {} intent(s)",
+            "scenario {name}: {}, forked at trunk sequence {}, {} intent(s){notice_suffix}",
             view.state.name(),
             view.body.fork_at.0,
             view.intents.len()
@@ -606,6 +746,10 @@ pub(crate) fn render_scenario_diff(
         if activity { " (activity)" } else { "" },
         diff.rows.len()
     )];
+    let period_notice = diff.period_rule_notice();
+    if let Some(notice) = &period_notice {
+        human.push(notice.clone());
+    }
     for row in &diff.rows {
         let delta = money(row.unit_id, row.delta)?;
         let pending_delta = money(row.unit_id, row.pending_delta)?;
@@ -652,32 +796,46 @@ pub(crate) fn render_scenario_diff(
             ("pending_delta", s(pending_delta)),
         ]));
     }
-    out.event_with_certificate(
-        "scenario_diff",
-        vec![
-            ("scenario", vid_hex(diff.scenario)),
-            ("name", s(&diff.name)),
-            ("fork_at", Json::Int(i128::from(diff.fork_at.0))),
-            ("from", diff.from.map_or(Json::Null, |d| s(d.render()))),
-            (
-                "assumptions",
-                Json::Arr(diff.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
-            ),
-            ("periods", Json::Arr(diff.periods.iter().map(s).collect())),
-            ("activity", Json::Bool(diff.activity)),
-            ("intents", Json::Int(diff.intents as i128)),
-            ("body_digest", s(hex(&diff.body_digest))),
-            ("intents_digest", s(hex(&diff.intents_digest))),
-            ("seq_map_digest", s(hex(&diff.seq_map_digest))),
-            (
-                "scenario_known_at",
-                Json::Int(i128::from(diff.scenario_known_at.0)),
-            ),
-            ("rows", Json::Arr(rows)),
-        ],
-        &human.join("\n"),
-        certificate,
-    );
+    let diff_fields = vec![
+        ("scenario", vid_hex(diff.scenario)),
+        ("name", s(&diff.name)),
+        ("fork_at", Json::Int(i128::from(diff.fork_at.0))),
+        ("from", diff.from.map_or(Json::Null, |d| s(d.render()))),
+        ("period_rule", s(diff.period_rule.name())),
+        (
+            "period_rule_notice",
+            period_notice.as_ref().map_or(Json::Null, s),
+        ),
+        (
+            "recorded_period_states",
+            period_notice.as_ref().map_or(Json::Null, |_| {
+                Json::Arr(
+                    diff.recorded_period_states
+                        .iter()
+                        .map(|(code, state)| {
+                            obj(vec![("period", s(code)), ("state", s(state.name()))])
+                        })
+                        .collect(),
+                )
+            }),
+        ),
+        (
+            "assumptions",
+            Json::Arr(diff.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
+        ),
+        ("periods", Json::Arr(diff.periods.iter().map(s).collect())),
+        ("activity", Json::Bool(diff.activity)),
+        ("intents", Json::Int(diff.intents as i128)),
+        ("body_digest", s(hex(&diff.body_digest))),
+        ("intents_digest", s(hex(&diff.intents_digest))),
+        ("seq_map_digest", s(hex(&diff.seq_map_digest))),
+        (
+            "scenario_known_at",
+            Json::Int(i128::from(diff.scenario_known_at.0)),
+        ),
+        ("rows", Json::Arr(rows)),
+    ];
+    out.event_with_certificate("scenario_diff", diff_fields, &human.join("\n"), certificate);
     Ok(())
 }
 

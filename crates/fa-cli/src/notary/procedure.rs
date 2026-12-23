@@ -9,5 +9,5 @@ pub(super) fn render(out: &Out, run: &ProcedureRun, detail: &ProcedureDetail, di
             .effective_through
             .map_or_else(|| "all".into(), |d| format!("through:{}", d.render())),
     );
-    emit_procedure_run(out, run, detail, Some(digest));
+    emit_procedure_run(out, run, detail, Some(digest), None);
 }

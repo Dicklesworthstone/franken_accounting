@@ -31,6 +31,7 @@ use fa_oracles::json::Json;
 
 use super::evaluate::project;
 use super::run::{BookRun, Call, assertion_statement, reproduce, tmp};
+use super::signing_key::{attesting_key, signing_key};
 
 fn s(x: &str) -> String {
     x.to_string()
@@ -315,6 +316,8 @@ impl Sweeper<'_, '_> {
         // The asserted route records the assertion over the sealed proposal
         // and plans it; a second `fa post` would reseal it, and the
         // assertion would no longer cover it.
+        // An earlier cell's approval may have registered the principal's key.
+        let attesting = attesting_key(&self.run.dir, &intent.principal);
         let attest_args = |code: &str, plan_out: bool| {
             let mut args = vec![
                 s("document"),
@@ -331,6 +334,7 @@ impl Sweeper<'_, '_> {
                 args.extend([s("--plan-out"), plan.display().to_string()]);
             }
             args.extend([s("--as"), intent.principal.clone(), s("--json")]);
+            args.extend(attesting.iter().cloned());
             args
         };
         let reference = format!("{}/{}", cell.target, row.cell);
@@ -615,22 +619,27 @@ impl Sweeper<'_, '_> {
             .zip(sealed.str_field("allocation_reviewed", "proposal_digest"));
         let decided = match digests {
             None => sealed,
-            Some((digest, _)) if review_route => self.run.call(
-                0,
-                &reference,
-                "allocate",
-                vec![
-                    s("allocate"),
-                    s("approve"),
-                    s("--review"),
-                    review,
-                    s("--digest"),
-                    digest,
-                    s("--as"),
-                    approver,
-                    s("--json"),
-                ],
-            ),
+            Some((digest, _)) if review_route => {
+                let key = signing_key(&self.run.dir, &approver);
+                self.run.call(
+                    0,
+                    &reference,
+                    "allocate",
+                    vec![
+                        s("allocate"),
+                        s("approve"),
+                        s("--review"),
+                        review,
+                        s("--digest"),
+                        digest,
+                        s("--as"),
+                        approver,
+                        s("--sign-key"),
+                        key,
+                        s("--json"),
+                    ],
+                )
+            }
             Some((digest, proposal)) => {
                 let Some(vid) = self.run.approve_as(0, &approver, &proposal) else {
                     row.verdict = RowVerdict::Fail;

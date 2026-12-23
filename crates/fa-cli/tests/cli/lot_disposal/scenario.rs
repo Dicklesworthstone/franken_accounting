@@ -90,6 +90,8 @@ fn scenario_lot_disposal_keeps_fork_policy_and_certified_history_isolated() -> s
                 text(&policy_review, "proposal_digest"),
                 "--as",
                 principal,
+                "--sign-key",
+                &signing_key(&book, principal),
                 "--json",
             ],
         ));

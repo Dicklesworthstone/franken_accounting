@@ -8,6 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
 
+// `consolidated_suite` loads this file beside others that use the fixture.
+#[allow(clippy::duplicate_mod)]
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn run(book: &Path, args: &[&str]) -> (i32, Json) {
     let result = Command::new(env!("CARGO_BIN_EXE_fa"))
         .arg("--book")
@@ -164,7 +170,15 @@ impl Fixture {
         text(
             &ok(
                 &self.book,
-                &["approve", "--proposal", digest, "--as", principal],
+                &[
+                    "approve",
+                    "--proposal",
+                    digest,
+                    "--as",
+                    principal,
+                    "--sign-key",
+                    &signing_key(&self.book, principal),
+                ],
             ),
             "approval_vid",
         )

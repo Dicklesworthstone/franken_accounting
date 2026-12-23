@@ -210,7 +210,7 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(&certificate.digest));
-    render_statement(&ctx.out, &book, &statement, digest.as_deref())?;
+    render_statement(&ctx.out, &book, &capability, &statement, digest.as_deref())?;
     let (fields, human) = edits;
     ctx.out.event("regulatory_schedule", fields, &human);
     if let (Some(certificate), Some((bytes, retained))) = (certificate.as_ref(), retained) {
@@ -224,12 +224,13 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
 pub(crate) fn render_regulatory_schedule(
     out: &Out,
     book: &Book,
+    capability: &fa_policy::Capability,
     schedule: &RegulatoryScheduleDefinition,
     statement: &Statement,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
     let (fields, human) = edits_event(book, schedule, statement, &[])?;
-    render_statement(out, book, statement, certificate)?;
+    render_statement(out, book, capability, statement, certificate)?;
     out.event("regulatory_schedule", fields, &human);
     Ok(())
 }

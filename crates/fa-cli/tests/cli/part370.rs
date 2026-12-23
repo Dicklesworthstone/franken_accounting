@@ -374,6 +374,62 @@ fn part370_export_of_a_real_book_equals_the_profile_goldens() -> std::io::Result
     Ok(())
 }
 
+/// A deposit profile is an ordinary schema control, so a report over a
+/// bank's book verifies without the book like any other.
+#[test]
+fn a_report_over_a_book_with_deposit_profiles_verifies_offline() -> std::io::Result<()> {
+    let (dir, book, _) = bank()?;
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (certificate, bundle, receipt) = (path("tb.cert"), path("tb.fab"), path("tb.receipt"));
+    ok(
+        &book,
+        "certify",
+        &[
+            "tb",
+            "--period",
+            "FY2026-P04",
+            "--certify",
+            "--certificate-out",
+            &certificate,
+            "--json",
+        ],
+    );
+    ok(
+        &book,
+        "checkpoint",
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let produced = ok(
+        &book,
+        "bundle",
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &certificate,
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+            "--json",
+        ],
+    );
+    let key = field(&produced, "checkpoint_public_key").expect("public key");
+    let argv = [
+        "report",
+        &bundle,
+        "--key",
+        key,
+        "--receipt",
+        &receipt,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
+    Ok(())
+}
+
 #[test]
 fn part370_package_verifies_at_its_own_coordinate_and_refuses_an_edit() -> std::io::Result<()> {
     let (dir, book, evidence) = bank()?;

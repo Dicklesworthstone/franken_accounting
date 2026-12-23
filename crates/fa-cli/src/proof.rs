@@ -972,6 +972,59 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa bundle produce --certificate C:<report-oid> --expect '<JSON>'",
         ));
     }
+    let totals_only = args.switch("--totals-only");
+    let with_movements = args.switch("--with-movements");
+    if with_movements && !totals_only {
+        return Err(usage(
+            "--with-movements applies only with --totals-only",
+            "fa bundle produce --totals-only --balance <account>:<UNIT>:<YYYY-MM-DD> [--with-movements]",
+        ));
+    }
+    if totals_only
+        && (report_source.is_some()
+            || args.switch("--inline-documents")
+            || args.switch("--with-closures")
+            || args.flag("--account").is_some()
+            || !args.flag_all("--entry").is_empty())
+    {
+        return Err(usage(
+            "--totals-only proves one account balance via --balance <account>:<UNIT>:<YYYY-MM-DD> and cannot be combined with --certificate, --account, --entry, --inline-documents or --with-closures",
+            "fa bundle produce --totals-only --balance <account>:<UNIT>:<YYYY-MM-DD> [--state <oid|latest>]",
+        ));
+    }
+    let totals_spec = if totals_only {
+        let specs = args.flag_all("--balance");
+        if specs.len() != 1 {
+            return Err(usage(
+                "--totals-only requires exactly one --balance <account>:<UNIT>:<YYYY-MM-DD>",
+                "fa bundle produce --totals-only --balance 1000:USD:2026-01-31 [--state <oid|latest>]",
+            ));
+        }
+        let mut parts = specs[0].split(':');
+        let (Some(code), Some(unit_code), Some(date_text)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(usage(
+                "--totals-only --balance requires <account>:<UNIT>:<YYYY-MM-DD>",
+                "fa bundle produce --totals-only --balance 1000:USD:2026-01-31",
+            ));
+        };
+        if parts.next().is_some() || code.is_empty() || unit_code.is_empty() {
+            return Err(usage(
+                "--totals-only --balance requires <account>:<UNIT>:<YYYY-MM-DD>",
+                "fa bundle produce --totals-only --balance 1000:USD:2026-01-31",
+            ));
+        }
+        let day = DateDay::parse(date_text).map_err(|e| {
+            usage(
+                format!("--balance date: {e}"),
+                "pass an inclusive civil date YYYY-MM-DD",
+            )
+        })?;
+        Some((code.to_string(), unit_code.to_string(), day.0))
+    } else {
+        None
+    };
     if report_source.is_some()
         && (["--account", "--from", "--to", "--entry", "--balance"]
             .iter()
@@ -1043,6 +1096,9 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut native_subledger_request = None;
     let mut external_feed_request = None;
     let mut scenario_math = false;
+    let totals_verify_spec = totals_spec
+        .as_ref()
+        .map(|(code, unit_code, day)| format!("{code}:{unit_code}:{}", DateDay(*day).render()));
     let produced = if let Some(source) = report_source {
         let bytes = crate::notary::read_certificate_bytes(
             &book,
@@ -1338,6 +1394,17 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ).into());
             }
         }
+    } else if let Some((code, unit_code, day)) = totals_spec {
+        scope_name = "totals_only";
+        book.produce_totals_only_bundle(
+            principal,
+            &capability,
+            state,
+            &code,
+            &unit_code,
+            day,
+            with_movements,
+        )??
     } else if args.switch("--with-closures") {
         book.produce_bundle_with_closures(principal, &capability, state, &request)??
     } else {
@@ -1415,6 +1482,12 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     if let Some(digest) = report_digest {
         verify.push_str(&format!(" --expect {digest}"));
+    }
+    if let Some(balance_spec) = totals_verify_spec {
+        verify.push_str(&format!(
+            " --balance {}",
+            fa_journal::refusal::command_word(&balance_spec)
+        ));
     }
     if equity_diff_request {
         verify.push_str(" --equity-diff-request <independently-retained-request-file>");

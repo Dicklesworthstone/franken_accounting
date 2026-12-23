@@ -3396,6 +3396,8 @@ fn closed_adjustment_scenarios_keep_post_closed_and_independent_approvals() {
             text(data(&planned), "proposal_digest"),
             "--as",
             "independent-close-reviewer",
+            "--sign-key",
+            &cli_support::signing_key(&f.book, "independent-close-reviewer"),
         ],
     );
     let approval_ref = fa_model::ApprovalRef {

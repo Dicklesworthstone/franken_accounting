@@ -2,8 +2,10 @@
 //! (plan §13.5, `FA-INV-14.witnessed`, `FA-THR-05`, bead `fa-qtfd`).
 
 use fa::{ActiveWitnessPolicy, WitnessAnchor, WitnessPolicyRecord};
+use fa_journal::witness_policy::KeyPurpose;
 use fa_model::{ApprovalRef, Entry, EntryClass, EntryPayload, Oid, Reader, Writer};
 use fa_policy::{Capability, Intent, Observes, Op, Reach};
+use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
@@ -17,7 +19,7 @@ use crate::json::{Json, obj, s};
 const PLAN_DOMAIN: &[u8; 25] = b"fa:witness-policy-plan:v1";
 const PLAN_VERSION: u16 = 1;
 
-const SET_EXAMPLE: &str = "fa checkpoint policy-set --witness <64-hex-pubkey>:<label>... --quorum <N> --reason <text> [--overlap-through <seq>] [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --grant read --book <dir> --json | fa checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --book <dir> --json";
+const SET_EXAMPLE: &str = "fa checkpoint policy-set --witness <64-hex-pubkey>:<label>[|purposes=<checkpoint_witness,document_signer,connector>[|kinds=<Kind,...>][|party=<party>]]... --quorum <N> --reason <text> [--overlap-through <seq>] [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --grant read --book <dir> --json | fa checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --book <dir> --json";
 const SHOW_EXAMPLE: &str =
     "fa checkpoint policy-show [--as-known-at HEAD|<seq>] [--out <new-file>] --book <dir> --json";
 
@@ -73,20 +75,163 @@ fn parse_vid_arg(text: &str, what: &str) -> Result<VId, Fail> {
 }
 
 fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
-    let Some((pk_hex, label)) = spec.split_once(':') else {
+    let Some((pk_hex, rest)) = spec.split_once(':') else {
         return Err(usage(
-            format!("--witness `{spec}` must use `<64-hex-public-key>:<label>`"),
+            format!(
+                "--witness `{spec}` must use `<64-hex-public-key>:<label>[|purposes=<p,...>[|kinds=<Kind,...>][|party=<party>]]`"
+            ),
             SET_EXAMPLE,
         ));
     };
     let public_key = hex32(pk_hex, "--witness")?;
+    let mut parts = rest.split('|');
+    let label = parts.next().unwrap_or("");
     if label.is_empty() || label.trim() != label {
         return Err(usage(
             format!("--witness `{spec}` requires a non-empty trimmed label after `:`"),
             SET_EXAMPLE,
         ));
     }
-    Ok(WitnessAnchor::new(public_key, label))
+    let attrs: Vec<&str> = parts.collect();
+    if attrs.is_empty() {
+        return Ok(WitnessAnchor::new(public_key, label));
+    }
+    let evidence_policy = EvidencePolicy::embedded()
+        .map_err(|e| Fail::Internal(format!("embedded evidence policy: {e}")))?;
+    let mut purposes: Option<u8> = None;
+    let mut document_kinds: Vec<u8> = Vec::new();
+    let mut signer_party: Option<String> = None;
+    for attr in attrs {
+        let Some((k, v)) = attr.split_once('=') else {
+            return Err(usage(
+                format!("--witness `{spec}` attribute `{attr}` must be `key=value`"),
+                SET_EXAMPLE,
+            ));
+        };
+        match k {
+            "purposes" => {
+                if purposes.is_some() {
+                    return Err(usage(
+                        format!("--witness `{spec}` repeats `purposes=`"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                let mut bits = 0u8;
+                for raw in v.split(',') {
+                    let Some(p) = KeyPurpose::parse(raw) else {
+                        return Err(usage(
+                            format!(
+                                "--witness `{spec}` has unknown purpose `{raw}`; expected checkpoint_witness, document_signer, or connector"
+                            ),
+                            SET_EXAMPLE,
+                        ));
+                    };
+                    if (bits & p.bit()) != 0 {
+                        return Err(usage(
+                            format!("--witness `{spec}` duplicates purpose `{raw}`"),
+                            SET_EXAMPLE,
+                        ));
+                    }
+                    bits |= p.bit();
+                }
+                if bits == 0 {
+                    return Err(usage(
+                        format!("--witness `{spec}` requires at least one purpose"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                purposes = Some(bits);
+            }
+            "kinds" => {
+                if !document_kinds.is_empty() {
+                    return Err(usage(
+                        format!("--witness `{spec}` repeats `kinds=`"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                for raw in v.split(',') {
+                    let Some(kind) = evidence_policy.kind_by_name(raw) else {
+                        return Err(usage(
+                            format!(
+                                "--witness `{spec}` names unknown document kind `{raw}` in `kinds=`"
+                            ),
+                            SET_EXAMPLE,
+                        ));
+                    };
+                    document_kinds.push(kind.tag);
+                }
+            }
+            "party" => {
+                if signer_party.is_some() {
+                    return Err(usage(
+                        format!("--witness `{spec}` repeats `party=`"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                if v.is_empty() || v.trim() != v {
+                    return Err(usage(
+                        format!("--witness `{spec}` requires a trimmed non-empty `party=` value"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                signer_party = Some(v.to_string());
+            }
+            other => {
+                return Err(usage(
+                    format!(
+                        "--witness `{spec}` has unknown attribute `{other}`; expected purposes, kinds, or party"
+                    ),
+                    SET_EXAMPLE,
+                ));
+            }
+        }
+    }
+    let Some(bits) = purposes else {
+        return Err(usage(
+            format!("--witness `{spec}` specifies attributes without `purposes=...`"),
+            SET_EXAMPLE,
+        ));
+    };
+    Ok(WitnessAnchor::with_purposes(
+        public_key,
+        label,
+        bits,
+        document_kinds,
+        signer_party,
+    ))
+}
+
+fn format_anchors_human(record: &WitnessPolicyRecord) -> String {
+    let evidence_policy = EvidencePolicy::embedded().ok();
+    record
+        .anchors
+        .iter()
+        .map(|a| {
+            let key_short = &hex(&a.key_id())[..16];
+            let purposes = KeyPurpose::names_from_bits(a.purposes).join(",");
+            let mut extra = String::new();
+            if !a.document_kinds.is_empty() {
+                let kind_names: Vec<String> = a
+                    .document_kinds
+                    .iter()
+                    .map(|&tag| {
+                        evidence_policy
+                            .as_ref()
+                            .and_then(|p| p.kind_by_tag(tag))
+                            .map_or_else(|| tag.to_string(), |k| k.name.clone())
+                    })
+                    .collect();
+                extra.push_str(&format!(" kinds=[{}]", kind_names.join(",")));
+            }
+            if let Some(party) = &a.signer_party {
+                extra.push_str(&format!(" party={party}"));
+            }
+            format!(
+                "\n  - {} ({key_short}…): purposes=[{purposes}]{extra}",
+                a.label
+            )
+        })
+        .collect()
 }
 
 fn encode_plan(record: &WitnessPolicyRecord, proposal: &EntryPayload) -> Result<Vec<u8>, Fail> {
@@ -312,10 +457,13 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
             for spec in witness_specs {
                 anchors.push(parse_witness_spec(spec)?);
             }
-            let quorum_raw = args.require("--quorum", "required distinct witness count (1..=63)")?;
+            let quorum_raw = args.require(
+                "--quorum",
+                "required distinct checkpoint_witness count (0 when no checkpoint_witness anchors, else 1..=63)",
+            )?;
             let quorum = quorum_raw.parse::<u16>().map_err(|_| {
                 usage(
-                    format!("--quorum `{quorum_raw}` is not a positive integer"),
+                    format!("--quorum `{quorum_raw}` is not an unsigned integer"),
                     SET_EXAMPLE,
                 )
             })?;
@@ -398,9 +546,11 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
                 .flag("--key")
                 .map_or_else(|| default_key.into_bytes(), |k| k.as_bytes().to_vec());
             let default_desc = format!(
-                "activate witness policy generation {generation} ({}-of-{})",
+                "activate witness policy generation {generation} (quorum {}-of-{} checkpoint witnesses; {} total anchors){}",
                 record.quorum,
-                record.anchors.len()
+                record.checkpoint_witness_count(),
+                record.anchors.len(),
+                format_anchors_human(&record).replace('\n', "; ")
             );
             let desc_text = args.flag("--description").unwrap_or(&default_desc);
             let description = book.seal_text(desc_text)?;
@@ -456,11 +606,14 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
                 ("plan", plan_out.map_or(Json::Null, s)),
             ],
             &format!(
-                "Planned witness policy generation {} ({}-of-{}, policy {}); two independent Human approvers bind proposal {digest_hex}.",
+                "Planned witness policy generation {} (v{}, quorum {}-of-{} checkpoint witnesses, {} total anchor(s), policy {}); two independent Human approvers bind proposal {digest_hex}.{}",
                 record.generation,
+                record.wire_version(),
                 record.quorum,
+                record.checkpoint_witness_count(),
                 record.anchors.len(),
                 policy_hex,
+                format_anchors_human(&record),
             ),
         );
         return Ok(());
@@ -513,9 +666,11 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
             ("already_recorded", Json::Bool(activated.already_recorded)),
         ],
         &format!(
-            "Witness policy generation {} ({}-of-{}, policy {policy_hex}) {} at sequence {} (entry {entry_hex}).",
+            "Witness policy generation {} (v{}, quorum {}-of-{} checkpoint witnesses, {} total anchor(s), policy {policy_hex}) {} at sequence {} (entry {entry_hex}).{}",
             activated.generation,
+            record.wire_version(),
             activated.quorum,
+            record.checkpoint_witness_count(),
             activated.anchor_count,
             if activated.already_recorded {
                 "already recorded"
@@ -523,6 +678,7 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
                 "activated"
             },
             activated.recorded_at.0,
+            format_anchors_human(&record),
         ),
     );
     Ok(())
@@ -685,12 +841,15 @@ pub(super) fn checkpoint_policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(
                     ("out", out_path.map_or(Json::Null, s)),
                 ],
                 &format!(
-                    "Witness policy generation {} ({}-of-{}, policy {policy_hex}, recorded at {}){}.",
+                    "Witness policy generation {} (v{}, quorum {}-of-{} checkpoint witnesses, {} total anchor(s), policy {policy_hex}, recorded at {}){}.{}",
                     policy.record.generation,
+                    policy.record.wire_version(),
                     policy.record.quorum,
+                    policy.record.checkpoint_witness_count(),
                     policy.record.anchors.len(),
                     policy.recorded_at.0,
                     out_path.map_or_else(String::new, |p| format!(" written to {p}")),
+                    format_anchors_human(&policy.record),
                 ),
             );
         }

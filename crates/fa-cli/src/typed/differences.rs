@@ -9,7 +9,7 @@ use crate::args::Args;
 use crate::cli::{Fail, usage};
 use crate::json::{Json, obj, s};
 
-use super::{Settle, exact, is_zero, leg_json, line_words, render, sum};
+use super::{Settle, Tags, exact, is_zero, leg_json, line_words, render, sum};
 
 struct Difference {
     kind: ApplicationDifferenceKind,
@@ -68,7 +68,7 @@ pub(super) fn prepare(
     cash: &str,
     cash_account: &str,
     control_account: &str,
-    entity: Option<&str>,
+    tags: &Tags<'_>,
     uses_fx: bool,
 ) -> Result<Option<PreparedDifferences>, Fail> {
     let raw = args.flag_all("--difference");
@@ -196,7 +196,7 @@ pub(super) fn prepare(
             } else {
                 kind.cash_side()
             };
-            leg_json(side, &row.account, &row.amount, None, entity, None, None)
+            leg_json(side, &row.account, &row.amount, None, tags, None, None)
         })
         .collect();
     let declaration = obj(vec![

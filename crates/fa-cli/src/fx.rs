@@ -41,6 +41,28 @@ pub(crate) fn posting_ops(doc: &Json) -> &'static [&'static str] {
     }
 }
 
+/// [`posting_ops`], and for an entry that enters a document or takes one back
+/// the read with which a refusal says which entry holds it. Neither needs that
+/// read, and a plan binds its operations: a dry run goes without it, so that a
+/// plain `fa commit --plan` commits what it planned
+/// (`document_claim::explained` then asks for the reason).
+pub(crate) fn request_ops(args: &Args, doc: &Json) -> &'static [&'static str] {
+    if !args.switch("--dry-run") && touches_document(doc) {
+        &["read", "post"]
+    } else {
+        posting_ops(doc)
+    }
+}
+
+fn touches_document(doc: &Json) -> bool {
+    doc.get("document").is_some()
+        || doc.get("reverses").is_some()
+        || doc
+            .get("intents")
+            .and_then(Json::as_arr)
+            .is_some_and(|members| members.iter().any(touches_document))
+}
+
 fn needs_source_read(doc: &Json) -> bool {
     doc.get("fx").is_some()
         || doc.get("external_subledger").is_some()
@@ -49,6 +71,38 @@ fn needs_source_read(doc: &Json) -> bool {
             .get("intents")
             .and_then(Json::as_arr)
             .is_some_and(|members| members.iter().any(needs_source_read))
+}
+
+/// Whether `doc`, or a member of the batch it holds, reclassifies a currency
+/// other than the book's own. That moves the source leg's carrying value, which
+/// is read from the item's history, so an embedded owner acquires Read for it.
+/// Which currency is foreign is known only once the book is open, unlike the
+/// sources [`posting_ops`] sees. A domestic Reclassification keeps Post alone:
+/// its dry-run plan binds the operations it was made under.
+pub(crate) fn transfers_carrying_value(book: &Book, doc: &Json) -> bool {
+    if let Some(members) = doc.get("intents").and_then(Json::as_arr) {
+        return members
+            .iter()
+            .any(|member| transfers_carrying_value(book, member));
+    }
+    doc.get("reclassifies").is_some()
+        && ["moves", "legs"]
+            .into_iter()
+            .filter_map(|field| doc.get(field).and_then(Json::as_arr))
+            .flatten()
+            .filter_map(|leg| leg.get("amount").and_then(Json::as_str))
+            .filter_map(|amount| amount.split_whitespace().last())
+            .filter_map(|code| book.context().units.lookup(code))
+            .any(|unit| is_foreign_currency(book, unit))
+}
+
+fn is_foreign_currency(book: &Book, unit: fa_money::UnitId) -> bool {
+    unit != book.base_unit()
+        && book
+            .context()
+            .units
+            .get(unit)
+            .is_some_and(|unit| matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
 }
 
 /// An evidence-backed intent observes retained sources. Admit that read before
@@ -315,8 +369,18 @@ fn parse_rate(doc: &Json, units: &UnitRegistry) -> Result<FxRateDocument, Fail> 
     )?)
 }
 
+/// Whether the entry moves a currency other than the book's own. Shares,
+/// commodities and time move by their lot laws, not by a carrying transfer.
+fn moves_foreign_currency(book: &Book, proposal: &EntryPayload) -> bool {
+    proposal
+        .legs
+        .iter()
+        .any(|leg| is_foreign_currency(book, leg.amount.unit))
+}
+
 /// Add only source-derived valuation. A reversal retains the target's exact
-/// valuation and rate citations; a caller cannot select a replacement rate.
+/// valuation and rate citations; a caller cannot select a replacement rate. A
+/// foreign Reclassification takes its source leg's carrying value.
 pub(crate) fn value_intent(
     book: &mut Book,
     capability: &Capability,
@@ -324,6 +388,15 @@ pub(crate) fn value_intent(
     proposal: EntryPayload,
     draft: Option<&str>,
 ) -> Result<EntryPayload, Fail> {
+    if proposal.class == EntryClass::RECLASSIFICATION && moves_foreign_currency(book, &proposal) {
+        if doc.get("fx").is_some() {
+            return Err(usage(
+                "a foreign Reclassification moves its source leg's carrying value and reads no rate; do not supply fx",
+                "fa reclass <vid> --from <account> --to <account> --amount \"<foreign amount>\" --reason <name>",
+            ));
+        }
+        return Ok(book.prepare_foreign_reclassification(capability, draft, proposal)??);
+    }
     let Some(fx) = doc.get("fx") else {
         return Ok(proposal);
     };
@@ -618,8 +691,8 @@ fn settlement_intent(
             || applying.settles != derived.settles
         {
             return Err(usage(
-                "the declared applying account, side or dimensions disagree with the retained open item",
-                FIX,
+                "the declared applying account, side, party or dimensions disagree with the retained open item",
+                "name the item's own values: --party and --dimension <dimension>=<value> on receipt and payment, \"party\" and \"dimensions\" in an entry file (fa entry show <vid> shows them on the item's leg)",
             ));
         }
         for leg in &mut result.legs[pair[0]..pair[1]] {
@@ -947,7 +1020,17 @@ fn functional_presentation(
     };
     let (rows, totals, balanced) = column("posted", &report.cells)?;
     let (pending_rows, pending_totals, pending_balanced) = column("pending", &report.pending)?;
+    let quantities: Vec<_> = report
+        .excluded_quantity_units
+        .iter()
+        .map(|(unit, legs)| (None, unit.as_str(), *legs))
+        .collect();
+    human.extend(crate::cli::excluded_quantities_note(&quantities, &base));
     fields.extend([
+        (
+            crate::cli::EXCLUDED_QUANTITY_UNITS,
+            crate::cli::excluded_quantities_json(&quantities),
+        ),
         ("base_unit", s(base)),
         ("known_at", Json::Int(i128::from(report.known_at.0))),
         (

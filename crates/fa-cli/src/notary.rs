@@ -1376,7 +1376,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )?;
         }
         let digest = hex(artifact.digest());
-        crate::closing::render_close_run_rehearsal(&ctx.out, &book, &report, Some(&digest))?;
+        crate::closing::render_close_run_rehearsal(&ctx.out, &book, &report, Some(&digest), None)?;
         if let Some(path) = args.flag("--output") {
             ctx.out.event_with_certificate("report_replayed", vec![
                 ("family", s(artifact.family().name())),
@@ -1672,12 +1672,18 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 render_open_items(&ctx.out, &book, report, Some(&digest))?
             }
             (ReportOutput::Statement(report), ReportSelection::Statement(_)) => {
-                crate::cli::render_statement(&ctx.out, &book, report, Some(&digest))?
+                crate::cli::render_statement(&ctx.out, &book, &capability, report, Some(&digest))?
             }
             (
                 ReportOutput::FunctionalStatement(report),
                 ReportSelection::FunctionalStatement(_),
-            ) => crate::cli::render_functional_statement(&ctx.out, &book, report, Some(&digest))?,
+            ) => crate::cli::render_functional_statement(
+                &ctx.out,
+                &book,
+                &capability,
+                report,
+                Some(&digest),
+            )?,
             (
                 ReportOutput::FunctionalTrialBalance(report),
                 ReportSelection::FunctionalTrialBalance(_),
@@ -1729,6 +1735,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ) => crate::regulatory::render_regulatory_schedule(
                 &ctx.out,
                 &book,
+                &capability,
                 &selection.schedule,
                 report,
                 Some(&digest),
@@ -1800,9 +1807,14 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::external_subledger::render_feed(&ctx.out, &book, &report, Some(&digest))?;
         true
     } else if let Some(certificate) = procedure {
+        // The certificate does not record what the run covered. The replay
+        // that reproduced its bytes does, so that run is shown.
         procedure::render(
             &ctx.out,
-            certificate.report(),
+            replayed
+                .procedure_run
+                .as_ref()
+                .unwrap_or_else(|| certificate.report()),
             &replayed.procedure_detail,
             &digest,
         );

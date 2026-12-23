@@ -1,8 +1,10 @@
 //! `fa principal key new|add|retire` (plan §14.5 non-repudiation): a
 //! principal's Ed25519 signing key, made and held by the client, and its
-//! registration as the next generation of the principal's key chain. Once a
-//! principal has a key, `fa approve --proposal <digest> --sign-key <file>`
-//! signs its approvals; the kernel refuses its unsigned ones.
+//! registration as the next generation of the principal's key chain. A
+//! principal needs a key to approve: `fa approve --proposal <digest>
+//! --sign-key <file>` signs, and the kernel refuses an unsigned approval or
+//! one by a principal with no key (fa-z46b). Distinct keys do not prove
+//! distinct people: one person can register two.
 //!
 //! Key creation and registration read or write a secret on the host and
 //! remain direct-only. Single proposal and native entry approvals can use a detached signature

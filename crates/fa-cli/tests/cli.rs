@@ -202,7 +202,15 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     prepare_file.extend(["--plan-out", plan]);
     let reviewed = ok(&prepare_file);
     let digest = field(&reviewed, "proposal_digest").expect("reopen proposal digest");
-    let approval = ok(&["approve", "--proposal", digest, "--as", "reopen-reviewer"]);
+    let approval = ok(&[
+        "approve",
+        "--proposal",
+        digest,
+        "--as",
+        "reopen-reviewer",
+        "--sign-key",
+        &signing_key(&book, "reopen-reviewer"),
+    ]);
     let approval = field(&approval, "approval_vid").expect("independent approval");
 
     // Publishing the approval moves the journal frontier but not the period
@@ -722,6 +730,8 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
                 .any(|(vid, ordinal)| { format!("{:032x}", vid.0) == targets[2] && *ordinal == 0 })
         );
         // A reviewer with no Post grant approves the complete expanded effects.
+        let controller_key = signing_key(&book, "controller");
+        before = book_head(&open());
         let approved = doc(&ok(&[
             "settle",
             "approve",
@@ -731,6 +741,8 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
             &review_digest,
             "--as",
             "controller",
+            "--sign-key",
+            &controller_key,
             "--grant",
             "read",
             "--grant",
@@ -916,6 +928,8 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
                 &review_digest,
                 "--as",
                 "controller",
+                "--sign-key",
+                &signing_key(&book, "controller"),
                 "--grant",
                 "read",
                 "--grant",
@@ -1899,7 +1913,17 @@ fn a_lock_commits_from_its_plan_with_a_second_principals_approval() -> std::io::
     );
     assert_eq!(code, 2, "{out}");
     // The preparer's own approval is recorded, and refused as self-approval.
-    let (code, out, _) = fa(Some(&book), &["approve", "--proposal", &digest, "--json"]);
+    let (code, out, _) = fa(
+        Some(&book),
+        &[
+            "approve",
+            "--proposal",
+            &digest,
+            "--sign-key",
+            &signing_key(&book, "operator"),
+            "--json",
+        ],
+    );
     assert_eq!(code, 0, "{out}");
     let own = field(&out, "approval_vid").unwrap_or_default().to_string();
     let (code, out, _) = fa(
@@ -1926,6 +1950,8 @@ fn a_lock_commits_from_its_plan_with_a_second_principals_approval() -> std::io::
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -1941,6 +1967,8 @@ fn a_lock_commits_from_its_plan_with_a_second_principals_approval() -> std::io::
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -4713,6 +4741,8 @@ fn tb_as_originally_reported_pins_the_first_lock_never_the_close() -> std::io::R
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -4944,6 +4974,8 @@ fn statement_issue_pins_as_originally_reported_to_the_issued_certificate() -> st
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -5094,7 +5126,17 @@ fn statement_issue_pins_as_originally_reported_to_the_issued_certificate() -> st
     );
     assert_eq!(code, 7, "{out}");
     assert_eq!(field(&out, "refusal_id"), Some("FA-REF-012"), "{out}");
-    let (code, out, _) = fa(Some(&book), &["approve", "--proposal", &digest, "--json"]);
+    let (code, out, _) = fa(
+        Some(&book),
+        &[
+            "approve",
+            "--proposal",
+            &digest,
+            "--sign-key",
+            &signing_key(&book, "operator"),
+            "--json",
+        ],
+    );
     assert_eq!(code, 0, "{out}");
     let own = field(&out, "approval_vid").unwrap_or_default().to_string();
     let (code, out, _) = fa(
@@ -5119,6 +5161,8 @@ fn statement_issue_pins_as_originally_reported_to_the_issued_certificate() -> st
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -5200,6 +5244,8 @@ fn statement_issue_pins_as_originally_reported_to_the_issued_certificate() -> st
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -5784,10 +5830,11 @@ fn verify_book_passes_unmaterialized_periods_and_names_only_drifting_ones() -> s
 }
 
 /// Cryptographic SoD and `fa doctor` book.keys agent-isolation warning (fa-z46b):
-/// 1. Same process with `--as` cannot manufacture a second approver without that
-///    principal's Ed25519 key (unsigned or wrong key fails FA-REF-205; two `--as`
-///    aliases sharing one signing key fail FA-REF-008); two distinct key files
-///    admit the dual-control Lock cleanly.
+/// 1. One process typing two `--as` names cannot manufacture a second approver:
+///    a name with no registered key, without its key or with another name's key
+///    is refused FA-REF-205, and two names on one signing key are refused
+///    FA-REF-008. Two distinct key files admit the dual-control Lock. That
+///    shows two keys, not two people: this very process holds both.
 /// 2. `fa doctor` under an Agent-profile token warns on `keys` when the invoking
 ///    Agent process can directly read `book.keys`, while Human embedded-owner
 ///    `fa doctor` on the same private book remains `ok`.
@@ -5828,39 +5875,6 @@ fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
     ]);
     ok(&["principal", "key", "new", "--out", &reviewer_key, "--json"]);
 
-    // Register distinct keys for controller and reviewer, plus a second alias
-    // `shadow` backed by controller's exact same key.
-    ok(&[
-        "principal",
-        "key",
-        "add",
-        "--sign-key",
-        &controller_key,
-        "--as",
-        "controller",
-        "--json",
-    ]);
-    ok(&[
-        "principal",
-        "key",
-        "add",
-        "--sign-key",
-        &reviewer_key,
-        "--as",
-        "reviewer",
-        "--json",
-    ]);
-    ok(&[
-        "principal",
-        "key",
-        "add",
-        "--sign-key",
-        &controller_key,
-        "--as",
-        "shadow",
-        "--json",
-    ]);
-
     // Controller prepares a Lock plan for FY2026-P01.
     let plan = dir.join("lock.plan").display().to_string();
     let planned = ok(&[
@@ -5877,7 +5891,67 @@ fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
     ]);
     let lock_digest = field(&planned, "proposal_digest").expect("lock proposal_digest");
 
-    // 1. Passing `--as reviewer` without reviewer's key cannot approve (FA-REF-205).
+    // 1. Nobody has a key yet. The process that prepared the Lock types a
+    //    second name: nothing is recorded, with or without a key file, and
+    //    the refusal names the commands that register a key.
+    let known_at = |step: &str| {
+        let info = ok(&["book", "info", "--json"]);
+        field(&info, "known_at").expect(step).to_owned()
+    };
+    let before = known_at("head before the unkeyed approvals");
+    for who in ["reviewer", "shadow"] {
+        for key in [None, Some(reviewer_key.as_str())] {
+            let mut args = vec!["approve", "--proposal", lock_digest, "--as", who, "--json"];
+            args.extend(key.into_iter().flat_map(|path| ["--sign-key", path]));
+            let (code, out, err) = fa(Some(&book), &args);
+            assert_eq!(code, 7, "{who}: {out}{err}");
+            for named in [
+                "FA-REF-205",
+                "fa principal key new --out",
+                "fa principal key add --sign-key",
+            ] {
+                assert!(out.contains(named), "{who}: expected {named}: {out}");
+            }
+        }
+    }
+    assert_eq!(known_at("head after the unkeyed approvals"), before);
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "period",
+            "lock",
+            "FY2026-P01",
+            "--as",
+            "controller",
+            "--plan",
+            &plan,
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.contains("FA-REF-012"), "{out}");
+
+    // Register distinct keys for controller and reviewer, plus a second alias
+    // `shadow` backed by controller's exact same key.
+    for (key, who) in [
+        (&controller_key, "controller"),
+        (&reviewer_key, "reviewer"),
+        (&controller_key, "shadow"),
+    ] {
+        ok(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            key,
+            "--as",
+            who,
+            "--json",
+        ]);
+    }
+
+    // Passing `--as reviewer` without reviewer's key cannot approve (FA-REF-205).
     let (code, out, err) = fa(
         Some(&book),
         &[

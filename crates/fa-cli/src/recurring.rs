@@ -1,6 +1,7 @@
 //! Approved recurring fixed entries. Time is supplied only by committed ticks.
 
 mod recognize;
+pub(crate) mod scheduled;
 
 use std::fmt::Write;
 use std::num::NonZeroU32;
@@ -17,6 +18,7 @@ use crate::cli::{
 use crate::json::{Json, obj, s};
 
 const HELP: &str = "fa schedule recurring create <name> --template <entry.json|-> --every-months N --month-end PreserveDay|ClampToMonthEnd|LastDayStaysLast [--end YYYY-MM-DD] --dry-run [--plan-out <new-file>]; then create <name> --plan <file|hex|-> --approval <vid>; or list [--as-known-at HEAD|<seq>]; or cancel <name> --reason <text>";
+const SWEEP_USAGE: &str = "fa sweep now --book <dir> [--no-tick] [--json]   (records this host's clock in the book, then releases due holds, mints due reversals and posts due recurring entries; --no-tick sweeps under the latest recorded clock time and records none)";
 const FLAGS: &[&str] = &[
     "--account",
     "--source",
@@ -99,6 +101,9 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             HELP,
         ));
     }
+    if args.switch("--no-tick") && args.positional.get(1).map(String::as_str) != Some("sweep") {
+        return Err(usage("--no-tick applies only to the sweep", SWEEP_USAGE));
+    }
     match args.positional.get(1).map(String::as_str) {
         Some("recognize") => recognize::forecast(ctx, args),
         Some("asset") => crate::asset::schedule_cmd(ctx, args),
@@ -108,9 +113,10 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Some("cancel") => cancel(ctx, args),
             _ => Err(usage("recurring needs create, list or cancel", HELP)),
         },
+        Some("list") => scheduled::list(ctx, args),
         Some("sweep") => sweep(ctx, args),
         _ => Err(usage(
-            "schedule needs asset, recurring, recognize or sweep",
+            "schedule needs list, asset, recurring, recognize or sweep",
             HELP,
         )),
     }
@@ -120,13 +126,22 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 2 {
         return Err(usage(
             "sweep takes no extra positional arguments",
-            "fa sweep now --book <dir> [--json]",
+            SWEEP_USAGE,
         ));
     }
     options(args, &[], false)?;
+    // A daemon has journaled its own clock for this command already. Any
+    // other host records its clock here, or the book would have no time to
+    // sweep under (plan 7.1a).
+    let records_time = !args.switch("--no-tick") && !ctx.time_already_recorded();
     let user_cap =
         if ctx.authority().is_some() || args.flag("--as").is_some_and(|who| who != "system") {
-            Some(ctx.capability(args, &["post", "read"])?)
+            let ops: &[&str] = if records_time {
+                &["post", "read", "witness"]
+            } else {
+                &["post", "read"]
+            };
+            Some(ctx.capability(args, ops)?)
         } else {
             None
         };
@@ -147,6 +162,14 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "run the sweep from the daemon (its System capability); a person releases a hold with Resolution(Voids) or reverses an entry by hand",
                 )));
             }
+            if records_time && !cap.holds(fa_policy::Op::Witness) {
+                let mut refusal = fa_journal::policy::refusal(&fa_policy::Denial::MissingOp {
+                    op: fa_policy::Op::Witness,
+                    what: "recording this host's clock before the sweep".into(),
+                });
+                refusal.fix = "run fa sweep now --no-tick to sweep under the book's latest recorded clock time, or use a System capability that also holds witness".into();
+                return Err(Fail::Refusal(refusal));
+            }
             book.admit_current(cap)??;
         }
         Ok(())
@@ -158,17 +181,28 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_policy::Capability::new(
                 system,
                 fa_policy::Profile::System,
-                &[fa_policy::Op::Post, fa_policy::Op::Read],
+                &[
+                    fa_policy::Op::Post,
+                    fa_policy::Op::Read,
+                    fa_policy::Op::Witness,
+                ],
                 system,
             )
             .map_err(|e| Fail::Internal(e.to_string()))?
         }
     };
+    if records_time {
+        book.record_command_tick(&capability)??;
+    }
     let (swept, index_through) =
         book.sweep_now_with_index_watermark(&capability, fa_model::limits::MAX_BATCH_ENTRIES)??;
     let index_through = index_through.unwrap_or(CommitSeq::ORIGIN).0;
     let head = book.head(&capability)??;
     let tick = book.corroborated_tick_at(&capability, head)??;
+    let tick_source = match &tick {
+        Some(tick) => tick_source(&book, &capability, tick.entry)?,
+        None => None,
+    };
     let due_holds_remaining = book.due_holds(&capability)??.len();
     let due_reversals_remaining = book
         .due_reversals(&capability)??
@@ -186,6 +220,17 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         swept.reversals.len(),
         swept.recurring.len()
     );
+    if let Some(tick) = &tick {
+        let _ = write!(
+            human,
+            "\n  under the book's clock at {} ({})",
+            fa_time::UtcInstant::from_unix_ns(tick.observed_utc_ns),
+            match tick_source {
+                Some("command_clock") => "read by a command on its host",
+                _ => "read by the daemon",
+            }
+        );
+    }
     let mut blocked_recurring = Vec::with_capacity(recurring_blocked);
     for blocked in swept.recurring.iter().flat_map(|batch| &batch.blocked) {
         let date = blocked.date.map(|date| date.to_string());
@@ -224,6 +269,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 tick.as_ref()
                     .map_or(Json::Null, |t| Json::Int(i128::from(t.observed_utc_ns))),
             ),
+            ("tick_source", tick_source.map_or(Json::Null, s)),
             ("expiry_batches", Json::Int(swept.expiry.len() as i128)),
             ("expired", Json::Int(expired as i128)),
             ("reversal_batches", Json::Int(swept.reversals.len() as i128)),
@@ -252,6 +298,24 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &human,
     );
     Ok(())
+}
+
+/// Who read the clock that a tick records.
+fn tick_source(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    entry: fgdb_types::VId,
+) -> Result<Option<&'static str>, Fail> {
+    let Some((entry, _)) = book.read_entry(capability, entry)?? else {
+        return Ok(None);
+    };
+    Ok(match entry.proposal.control {
+        Some(fa_model::ControlPayload::TimeTick { source, .. }) => Some(match source {
+            fa_journal::sweep::SOURCE_COMMAND_CLOCK => "command_clock",
+            _ => "daemon_clock",
+        }),
+        _ => None,
+    })
 }
 
 fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {

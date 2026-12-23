@@ -23,6 +23,7 @@ use crate::args::Args;
 use crate::cli::{Ctx, Fail};
 use crate::json::{Json, obj, s};
 use crate::lease::Lease;
+use crate::recurring::scheduled::{self, Item as Scheduled, Stage};
 use crate::verbs;
 use fa::Book;
 use fa_time::PeriodState;
@@ -321,7 +322,7 @@ impl RegisterLag {
 /// watermark lag of every materialized period's register cache (read in the
 /// same pass).
 fn derived_state(
-    book: &Book,
+    book: &mut Book,
     capability: &fa_policy::Capability,
 ) -> (Vec<Check>, Vec<RegisterLag>) {
     let mut checks = Vec::new();
@@ -468,6 +469,52 @@ fn derived_state(
             Status::Fail,
             e.to_string(),
             "fa verify projections --json",
+        ),
+    });
+    // Fixed-asset register-to-ledger tie-out (`fa-r8zg.40`): catch hand-posted
+    // asset sales or retirements that leave the schedule and ledger out of sync.
+    checks.push(match book.reconcile_asset_register(None, capability) {
+        Ok(Ok(rec)) if rec.tied() => Check::ok(
+            "assets",
+            Class::Verification,
+            format!(
+                "{} scheduled asset(s) tie to ledger ({} unscheduled asset account(s))",
+                rec.schedules.len(),
+                rec.unscheduled_assets.len()
+            ),
+        ),
+        Ok(Ok(rec)) => {
+            let summary = rec
+                .differences
+                .iter()
+                .map(|d| d.detail.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Check::not_ok(
+                "assets",
+                Class::Verification,
+                Status::Fail,
+                format!(
+                    "{} fixed-asset register difference(s) vs ledger: {summary}",
+                    rec.differences.len()
+                ),
+                "fa verify assets --json shows each scheduled-vs-ledger difference",
+            )
+            .with_command("fa verify assets --json")
+        }
+        Ok(Err(r)) => Check::not_ok(
+            "assets",
+            Class::Verification,
+            Status::Fail,
+            format!("{}: {}", r.code, r.message),
+            "fa verify assets --json",
+        ),
+        Err(e) => Check::not_ok(
+            "assets",
+            Class::Verification,
+            Status::Fail,
+            e.to_string(),
+            "fa verify assets --json",
         ),
     });
     checks.push(match book.verify_availability(capability) {
@@ -619,7 +666,13 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         describe(&fail),
                         "check --book and --keys; `fa book info --json` repeats the error",
                     ));
-                    for name in ["registers", "projections", "availability", "accumulator"] {
+                    for name in [
+                        "registers",
+                        "projections",
+                        "assets",
+                        "availability",
+                        "accumulator",
+                    ] {
                         checks.push(Check::skipped(
                             name,
                             Class::Verification,
@@ -627,7 +680,7 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ));
                     }
                 }
-                Ok(book) => {
+                Ok(mut book) => {
                     let head = book
                         .head(&capability)
                         .ok()
@@ -654,7 +707,41 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             book.context().book_id.to_hex()
                         ),
                     ));
-                    checks.extend(derived_state(&book, &capability).0);
+                    checks.extend(derived_state(&mut book, &capability).0);
+                    match book.audit_unsupported_unit_cutovers(&capability) {
+                        Ok(Ok(findings)) if !findings.is_empty() => {
+                            let summary = findings
+                                .iter()
+                                .map(|f| format!("{} [{}]: {}", f.unit_code, f.condition, f.detail))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            checks.push(Check::not_ok(
+                                "unit_evolution",
+                                Class::Verification,
+                                Status::Fail,
+                                format!(
+                                    "book has {} unsupported unit precision cutover finding(s): {summary}",
+                                    findings.len()
+                                ),
+                                "this book ran an unsupported unit cutover before unit-lineage support landed; inspect with `fa unit list --json`",
+                            ));
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(r)) => checks.push(Check::not_ok(
+                            "unit_evolution",
+                            Class::Verification,
+                            Status::Fail,
+                            format!("{}: {}", r.code, r.message),
+                            "fa unit list --json",
+                        )),
+                        Err(e) => checks.push(Check::not_ok(
+                            "unit_evolution",
+                            Class::Verification,
+                            Status::Fail,
+                            e.to_string(),
+                            "fa unit list --json",
+                        )),
+                    }
                 }
             }
         }
@@ -734,6 +821,8 @@ struct Survey {
     pending_cells: usize,
     due_holds: usize,
     due_reversals: usize,
+    /// Scheduled reversals that only wait for the book's clock.
+    waiting_reversals: usize,
     blocked_reversals: usize,
     derived: Vec<Check>,
     register_lag: Vec<RegisterLag>,
@@ -831,16 +920,20 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
     // FA-CFG-02: a due-but-unswept hold is still pending; it is reported
     // as due until the sweep expires it.
     let due_holds = book.due_holds(&capability)??.len();
-    let reversals = book.due_reversals(&capability)??;
-    let due_reversals = reversals
-        .iter()
-        .filter(|r| r.status == fa_journal::ReversalStatus::Due)
-        .count();
-    let blocked_reversals = reversals
-        .iter()
-        .filter(|r| matches!(r.status, fa_journal::ReversalStatus::Blocked { .. }))
-        .count();
-    let (derived, register_lag) = derived_state(&book, &capability);
+    // Scheduled work the journal does not hold yet (fa-r8zg.33). A reversal
+    // that waits only for the book's clock is counted apart from one whose
+    // period has not opened: nobody opens a period to release it.
+    let scheduled = scheduled::automatic(&book, &capability)?;
+    let reversals = |wanted: fn(&Scheduled) -> bool| {
+        scheduled
+            .iter()
+            .filter(|item| item.kind == "reversal" && wanted(item))
+            .count()
+    };
+    let due_reversals = reversals(|item| item.stage == Stage::Due);
+    let waiting_reversals = reversals(Scheduled::waits_for_clock);
+    let blocked_reversals = reversals(|item| item.stage == Stage::Blocked);
+    let (derived, register_lag) = derived_state(&mut book, &capability);
     // Drafts: a draft never holds an intent the kernel refused, so an open
     // draft with planned intents is work awaiting promotion by an approver
     // who is not its owner (plan §15.2). No other approval is persisted
@@ -963,6 +1056,25 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             });
         }
     }
+    let to_sweep = due_holds + scheduled.iter().filter(|item| item.wants_sweep()).count();
+    if to_sweep > 0 {
+        steps.push(write_step(
+            "fa sweep now --json",
+            format!(
+                "{to_sweep} hold(s), scheduled reversal(s) or recurring entr(ies) wait for the book's clock or a sweep; this records the clock, then releases and posts what is due"
+            ),
+        ));
+    }
+    let blocked = scheduled
+        .iter()
+        .filter(|item| item.stage == Stage::Blocked)
+        .count();
+    if blocked > 0 {
+        steps.push(step(
+            "fa schedule list --json",
+            format!("{blocked} scheduled reversal(s) or recurring entr(ies) are blocked; each names its reason and the command that resolves it"),
+        ));
+    }
     if let Some((rank, certificate)) = most_severe {
         let open: usize = open_findings.iter().map(|(_, n)| n).sum();
         steps.push(step(
@@ -1052,6 +1164,20 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             "the trial balance of the latest open period",
         ));
     }
+    // A date after the latest clock record may simply not have come, so this
+    // never outranks work that can be done now.
+    if blocked == 0
+        && let Some(next) = scheduled
+            .iter()
+            .filter(|item| item.waits_for_clock() && !item.wants_sweep())
+            .filter_map(|item| item.date)
+            .min()
+    {
+        steps.push(step(
+            "fa schedule list --json",
+            format!("scheduled entries are dated after the book's latest clock record; run fa sweep now on or after {next}"),
+        ));
+    }
     let (steps, eligible) = rank_for(bound, &capability, steps);
     Ok(Survey {
         book_id: book.context().book_id.to_hex(),
@@ -1063,6 +1189,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         pending_cells,
         due_holds,
         due_reversals,
+        waiting_reversals,
         blocked_reversals,
         derived,
         register_lag,
@@ -1181,7 +1308,7 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
     let health = if sv.healthy() { "ok" } else { "failing" };
     let mut text = format!(
-        "book {} · {} periods ({}) · open: {} · {} accounts · {} pending cell(s) · due: {} hold(s), {} reversal(s) ({} blocked) · derived state {} · daemon {}",
+        "book {} · {} periods ({}) · open: {} · {} accounts · {} pending cell(s) · due: {} hold(s), {} reversal(s) ({} waiting for the clock, {} blocked) · derived state {} · daemon {}",
         sv.book_id,
         sv.periods,
         sv.by_state
@@ -1198,6 +1325,7 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         sv.pending_cells,
         sv.due_holds,
         sv.due_reversals,
+        sv.waiting_reversals,
         sv.blocked_reversals,
         health,
         sv.daemon
@@ -1250,6 +1378,7 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("pending_cells", Json::Int(sv.pending_cells as i128)),
             ("due_holds", Json::Int(sv.due_holds as i128)),
             ("due_reversals", Json::Int(sv.due_reversals as i128)),
+            ("waiting_reversals", Json::Int(sv.waiting_reversals as i128)),
             ("blocked_reversals", Json::Int(sv.blocked_reversals as i128)),
             (
                 "derived",

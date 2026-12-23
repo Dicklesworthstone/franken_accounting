@@ -6,9 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fa::{Book, LotDisposalPostRequest, PostBatch, PostIntent};
 use fa_model::lot_disposal::LotDisposalBasis;
-use fa_model::{Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef, Id128, Oid, account_vid};
+use fa_model::{
+    DocumentPlaceAction, Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef, Id128, Oid,
+    account_vid,
+};
 use fa_money::{LotLaw, UnitKind};
 use fa_policy::{Capability, Op, Reach};
+use fa_registry::reason_codes::ReasonCodes;
 use fgdb_types::VId;
 
 use crate::cli::{Fail, hex, parse_vid, usage};
@@ -312,6 +316,92 @@ fn template(invoice: &EntryPayload, account: VId) -> EntryPayload {
     }
 }
 
+/// An invoice entered again after a reversal takes its goods out of stock
+/// again, so every cost entry of an earlier entry of the same document must
+/// be taken back first (bead fa-r8zg.38). Reversing the invoice leaves them
+/// standing: they are entries of their own.
+fn check_earlier_costs(
+    book: &Book,
+    capability: &Capability,
+    invoice: &EntryPayload,
+) -> Result<(), Fail> {
+    let claim = invoice
+        .document_claim()
+        .map_err(|error| Fail::Internal(format!("invoice document: {error}")))?;
+    let Some(DocumentPlaceAction::AfterReversal { reversal }) = claim.map(|claim| claim.action)
+    else {
+        return Ok(());
+    };
+    let scope = book.read_scope(capability.holder(), capability)??;
+    let own = |invoice: &EntryPayload, key: &[u8]| {
+        fa_model::entry_vid(invoice.book_id, &invoice.principal_ref.0.to_le_bytes(), key)
+    };
+    // A repeated command finds its own entry, whose costs stand rightly.
+    if scope
+        .read_entry(own(invoice, &invoice.idempotency_key), None)??
+        .is_some()
+    {
+        return Ok(());
+    }
+    let accounts = scope.accounts()??;
+    let mut costs = Vec::new();
+    for holder in scope.document_holders(reversal.vid)?? {
+        let Some((entry, _)) = scope.read_entry(holder.vid, None)?? else {
+            continue;
+        };
+        costs.extend(
+            accounts
+                .iter()
+                .filter(|account| account.is_leaf)
+                .map(|account| {
+                    own(
+                        &entry.proposal,
+                        &derived_key(&entry.proposal, Some(account.vid)),
+                    )
+                }),
+        );
+    }
+    let standing = scope.standing_entries(&costs)??;
+    if standing.is_empty() {
+        return Ok(());
+    }
+    let reason = scope
+        .read_entry(reversal.vid, None)??
+        .and_then(|(entry, _)| Some(entry.proposal.supersession.first()?.reason_code));
+    let reasons = ReasonCodes::embedded()
+        .map_err(|error| Fail::Internal(format!("reason codes: {error}")))?;
+    let reason = reason
+        .and_then(|code| reasons.get("supersession", code))
+        .map_or("WrongAmount", |reason| reason.name.as_str());
+    let commands: Vec<String> = standing
+        .iter()
+        .map(|vid| format!("`fa reverse {:032x} --reason {reason}`", vid.0))
+        .collect();
+    Err(Fail::Refusal(fa_journal::Refusal::new(
+        fa_journal::refusal::code::IDEMPOTENCY_CONFLICT,
+        fa_journal::exit::CONFLICT,
+        format!(
+            "{} cost {} of the earlier invoice still {}; entering the invoice again would take the same goods out of stock twice",
+            standing.len(),
+            if standing.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+            if standing.len() == 1 {
+                "stands"
+            } else {
+                "stand"
+            },
+        ),
+        "fa-r8zg.38 (an inventory invoice and its cost entries are entered again together)",
+        format!(
+            "take the goods back into stock first: {}; then repeat this command",
+            commands.join(", ")
+        ),
+    )))
+}
+
 fn retry_conflict() -> Fail {
     fa_journal::Refusal::new(
         fa_journal::refusal::code::IDEMPOTENCY_CONFLICT,
@@ -413,6 +503,7 @@ pub(super) fn prepare(
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(capability.holder(), capability)??
             .admit_whole_book(None)??;
+        check_earlier_costs(book, capability, original)?;
     }
     let groups = group_lines(book, original, relief)?;
     let mut members = Vec::with_capacity(groups.len() + 1);
@@ -545,6 +636,7 @@ pub(super) fn prepare_in_scenario(
     book.read_scope(capability.holder(), capability)??
         .admit_whole_book(None)??;
     let proposal = invoice.proposal();
+    check_earlier_costs(book, capability, proposal)?;
     let groups = group_lines(book, proposal, relief)?;
     let key = derived_key(proposal, None);
     let mut members = vec![invoice.clone()];

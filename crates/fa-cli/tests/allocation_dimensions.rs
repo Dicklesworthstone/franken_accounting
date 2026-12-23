@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
 
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn get<'a>(value: &'a Json, key: &str) -> &'a Json {
     value
         .get("data")
@@ -379,6 +383,8 @@ fn allocation_dry_run_does_not_publish_the_driver_and_commit_reuses_the_exact_pl
                 digest,
                 "--as",
                 "controller",
+                "--sign-key",
+                &signing_key(&f.book, "controller"),
             ],
         );
         let before = f.head();
@@ -494,6 +500,8 @@ fn two_key_allocation_preserves_exact_values_through_review_approval_and_posting
             text(&review, "review_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
     let plan_path = f.dir.join("two-key.plan").display().to_string();
@@ -620,6 +628,8 @@ fn tiered_allocation_reviews_posts_and_retries_the_exact_progressive_schedule() 
             text(&review, "review_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
     let plan_path = f.dir.join("tiered.plan").display().to_string();
@@ -765,6 +775,8 @@ fn dimensional_allocation_review_approval_plan_and_exact_retry_preserve_destinat
             text(&review, "review_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
 
@@ -1152,6 +1164,8 @@ fn balance_derived_allocation_keeps_source_and_target_dimension_cells_separate()
             text(&review, "review_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
     ok(
@@ -1283,6 +1297,8 @@ fn zero_share_destinations_still_require_existing_and_mandatory_dimension_values
                 text(&review, "review_digest"),
                 "--as",
                 "controller",
+                "--sign-key",
+                &signing_key(&f.book, "controller"),
             ],
         );
         f.import_driver(&path, key);
@@ -1307,9 +1323,9 @@ fn zero_share_destinations_still_require_existing_and_mandatory_dimension_values
     }
 }
 
-/// fa-kae: once the reviewing controller registers a signing key, its review
-/// approval must be signed (FA-REF-205 otherwise), and the signed approval
-/// plans the reviewed allocation exactly as an unsigned one did.
+/// fa-kae, fa-z46b: an unsigned review approval is refused (FA-REF-205)
+/// before the reviewing controller has a signing key and after, and the
+/// signed approval plans the reviewed allocation.
 #[test]
 fn a_keyed_controllers_review_approval_is_signed_and_plans_the_allocation() {
     let f = Fixture::new();
@@ -1321,6 +1337,25 @@ fn a_keyed_controllers_review_approval_is_signed_and_plans_the_allocation() {
     );
     let (review, path) = f.review("signed", &intent);
     let digest = text(&review, "review_digest").to_string();
+    let before = f.head();
+    let (code, refusal) = run(
+        &f.book,
+        &[
+            "allocate",
+            "approve",
+            "--review",
+            &path,
+            "--digest",
+            &digest,
+            "--as",
+            "controller",
+        ],
+    );
+    assert_eq!(code, 7, "{}", refusal.render());
+    let refusal = refusal.render();
+    assert!(refusal.contains("FA-REF-205"), "{refusal}");
+    assert!(refusal.contains("fa principal key new"), "{refusal}");
+    assert_eq!(f.head(), before, "a refused approval writes nothing");
     let key = f.dir.join("controller.key").display().to_string();
     ok(&f.book, &["principal", "key", "new", "--out", &key]);
     let registered = ok(

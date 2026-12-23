@@ -36,6 +36,7 @@ use super::budget::Budget;
 use super::cells;
 use super::evaluate;
 use super::invariance;
+use super::signing_key::{attesting_key, signing_key};
 
 /// A planted edit of a case file in a test copy: `old` must occur exactly
 /// once in the file as it then stands.
@@ -1143,27 +1144,24 @@ impl<'c> BookRun<'c> {
         code: &str,
     ) {
         let plan = self.work.join(format!("{}.plan", it.id));
-        let attest = self.call(
-            seq,
-            &it.id,
-            "document",
-            vec![
-                s("document"),
-                s("attest"),
-                s("manual"),
-                s("--intent"),
-                file,
-                s("--reason"),
-                code.to_string(),
-                s("--statement"),
-                assertion_statement(&it.fact),
-                s("--plan-out"),
-                plan.display().to_string(),
-                s("--as"),
-                it.principal.clone(),
-                s("--json"),
-            ],
-        );
+        let mut args = vec![
+            s("document"),
+            s("attest"),
+            s("manual"),
+            s("--intent"),
+            file,
+            s("--reason"),
+            code.to_string(),
+            s("--statement"),
+            assertion_statement(&it.fact),
+            s("--plan-out"),
+            plan.display().to_string(),
+            s("--as"),
+            it.principal.clone(),
+            s("--json"),
+        ];
+        args.extend(attesting_key(&self.dir, &it.principal));
+        let attest = self.call(seq, &it.id, "document", args);
         if attest.exit != 0 {
             self.lines.push(reproduce(&attest));
             self.posts.insert(it.id.clone(), attest);
@@ -1206,10 +1204,11 @@ impl<'c> BookRun<'c> {
             .and_then(|p| self.periods.get(&p.code).cloned())
     }
 
-    /// One approval of `digest` by `label`: the only place the runner
-    /// produces an approval (A7a; fa-z46b will change what a second
-    /// principal is). Returns the approval vid.
+    /// One approval of `digest` by `label`, signed with the key `label`
+    /// registers for it (A7a; fa-z46b). The other approval the runner
+    /// produces is a sweep's `fa allocate approve`. Returns the approval vid.
     pub(crate) fn approve_as(&mut self, seq: i128, label: &str, digest: &str) -> Option<String> {
+        let key = signing_key(&self.dir, label);
         let call = self.call(
             seq,
             label,
@@ -1220,6 +1219,8 @@ impl<'c> BookRun<'c> {
                 digest.to_string(),
                 s("--as"),
                 label.to_string(),
+                s("--sign-key"),
+                key,
                 s("--json"),
             ],
         );
