@@ -440,17 +440,35 @@ fn prepare_and_replay_procedure(
             None => open_items.items.clone(),
         });
     }
+    let calibration_receipts = if request.is_output_v2() {
+        Some(procedure::calibration::ReceiptIndex::from_source(
+            cert.book,
+            cert.known_at,
+            envelopes,
+            records,
+        )?)
+    } else {
+        None
+    };
     if let Some(context) = &intercompany {
-        procedure::replay_intercompany(
+        procedure::replay_intercompany_with_receipts(
             request,
             cert.book,
             cert.known_at,
             entries,
             definitions,
             context,
+            calibration_receipts.as_ref(),
         )
     } else {
-        procedure::replay(request, cert.book, cert.known_at, entries, definitions)
+        procedure::replay_with_receipts(
+            request,
+            cert.book,
+            cert.known_at,
+            entries,
+            definitions,
+            calibration_receipts.as_ref(),
+        )
     }
 }
 

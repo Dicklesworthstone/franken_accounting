@@ -121,6 +121,12 @@ pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec
         ("parameters_digest", h(&report.parameters_digest)),
         ("inputs_digest", h(&report.inputs_digest)),
         ("findings_digest", h(&report.findings_digest)),
+        (
+            "decision_card_version",
+            report
+                .decision_card_version()
+                .map_or(Json::Null, |v| n(u64::from(v))),
+        ),
         ("decision_card_digest", h(&report.decision_card_digest)),
         ("policy_oid", h(&report.policy_oid)),
         (
@@ -130,11 +136,66 @@ pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec
             ),
         ),
     ]);
+    summary.push((
+        "calibration",
+        s(match &report.calibration {
+            crate::report::VerifiedProcedureCalibration::LegacyV1 => "legacy_v1_uncalibrated",
+            crate::report::VerifiedProcedureCalibration::Uncalibrated
+            | crate::report::VerifiedProcedureCalibration::SplitConformal {
+                chosen_calibrated: false,
+                ..
+            } => "uncalibrated",
+            crate::report::VerifiedProcedureCalibration::SplitConformal {
+                chosen_calibrated: true,
+                ..
+            } => "split_conformal",
+        }),
+    ));
+    if let Some(warning) = report.legacy_v1_calibration_warning() {
+        summary.push(("calibration_warning", s(warning)));
+    }
     let mut checks = vec![Check::pass(
         "procedure_summary",
         "statistical_replay",
         summary,
     )];
+    if let crate::report::VerifiedProcedureCalibration::SplitConformal {
+        alpha_bps,
+        sample_size,
+        card_digest,
+        document_oid,
+        exchangeability,
+        chosen_calibrated,
+    } = &report.calibration
+    {
+        checks.push(Check::pass(
+            "procedure_calibration",
+            if *chosen_calibrated {
+                "split_conformal"
+            } else {
+                "fallback_uncalibrated"
+            },
+            vec![
+                ("alpha_bps", n(u64::from(*alpha_bps))),
+                ("sample_size", n(*sample_size)),
+                ("card_digest", h(card_digest)),
+                ("document_oid", h(document_oid)),
+                ("chosen_calibrated", Json::Bool(*chosen_calibrated)),
+                ("exchangeability", s(exchangeability)),
+            ],
+        ));
+    }
+    if let Some(warning) = report.legacy_v1_calibration_warning() {
+        checks.push(Check::pass(
+            "procedure_decision_card",
+            "legacy_v1_uncalibrated",
+            vec![
+                ("decision_card_version", n(1)),
+                ("decision_card_digest", h(&report.decision_card_digest)),
+                ("warning", s(warning)),
+            ],
+        ));
+    }
     for finding in &report.findings {
         let value = finding.statistic.value();
         let rendered_value = if matches!(
@@ -777,4 +838,136 @@ pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec
         ));
     }
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{
+        LEGACY_V1_DECISION_CARD_WARNING, VerifiedProcedure, VerifiedProcedureParameters,
+    };
+
+    fn sample_report(card: Vec<u8>) -> VerifiedProcedure {
+        VerifiedProcedure {
+            procedure: "jet.round_amounts".into(),
+            version: 2,
+            book_id: [1; 16],
+            known_at: 5,
+            effective_through: None,
+            parameters: VerifiedProcedureParameters::RoundAmounts { round_power: 2 },
+            population: 150,
+            live_entries: 150,
+            live_legs: 300,
+            comparisons: 150,
+            findings: Vec::new(),
+            liquidity_envelopes: None,
+            parameters_digest: [2; 32],
+            inputs_digest: [3; 32],
+            findings_digest: [4; 32],
+            policy_oid: [5; 32],
+            decision_card: card.clone(),
+            decision_card_digest: [6; 32],
+            calibration: if card.len() >= 6 && &card[..6] == b"FADC\x01\x00" {
+                crate::report::VerifiedProcedureCalibration::LegacyV1
+            } else {
+                crate::report::VerifiedProcedureCalibration::Uncalibrated
+            },
+        }
+    }
+
+    #[test]
+    fn procedure_checks_reports_decision_card_version_and_warns_on_legacy_v1() {
+        let mut v1_card = b"FADC".to_vec();
+        v1_card.extend_from_slice(&1u16.to_le_bytes());
+        let mut v1_json = String::new();
+        Json::List(
+            procedure_checks(&sample_report(v1_card))
+                .iter()
+                .map(Check::json)
+                .collect(),
+        )
+        .write(&mut v1_json);
+        assert!(v1_json.contains("\"decision_card_version\":1"), "{v1_json}");
+        assert!(
+            v1_json.contains(LEGACY_V1_DECISION_CARD_WARNING),
+            "v1 card must print the legacy calibration warning: {v1_json}"
+        );
+        assert!(
+            v1_json.contains("\"procedure_decision_card\"")
+                && v1_json.contains("\"legacy_v1_uncalibrated\""),
+            "{v1_json}"
+        );
+
+        let mut v2_card = b"FADC".to_vec();
+        v2_card.extend_from_slice(&2u16.to_le_bytes());
+        let mut v2_json = String::new();
+        Json::List(
+            procedure_checks(&sample_report(v2_card))
+                .iter()
+                .map(Check::json)
+                .collect(),
+        )
+        .write(&mut v2_json);
+        assert!(v2_json.contains("\"decision_card_version\":2"), "{v2_json}");
+        assert!(
+            !v2_json.contains(LEGACY_V1_DECISION_CARD_WARNING),
+            "v2 card must not emit the legacy v1 warning: {v2_json}"
+        );
+    }
+
+    #[test]
+    fn procedure_checks_distinguishes_chosen_split_conformal_from_fallback() {
+        let mut v2_card = b"FADC".to_vec();
+        v2_card.extend_from_slice(&2u16.to_le_bytes());
+        let mut chosen = sample_report(v2_card.clone());
+        chosen.calibration = crate::report::VerifiedProcedureCalibration::SplitConformal {
+            alpha_bps: 500,
+            sample_size: 200,
+            card_digest: [0x11; 32],
+            document_oid: [0x22; 32],
+            exchangeability: "exchangeable".into(),
+            chosen_calibrated: true,
+        };
+        let mut chosen_json = String::new();
+        Json::List(procedure_checks(&chosen).iter().map(Check::json).collect())
+            .write(&mut chosen_json);
+        assert!(
+            chosen_json.contains("\"calibration\":\"split_conformal\""),
+            "{chosen_json}"
+        );
+        assert!(
+            chosen_json.contains("\"chosen_calibrated\":true"),
+            "{chosen_json}"
+        );
+
+        let mut fallback = sample_report(v2_card);
+        fallback.calibration = crate::report::VerifiedProcedureCalibration::SplitConformal {
+            alpha_bps: 500,
+            sample_size: 200,
+            card_digest: [0x11; 32],
+            document_oid: [0x22; 32],
+            exchangeability: "exchangeable".into(),
+            chosen_calibrated: false,
+        };
+        let mut fallback_json = String::new();
+        Json::List(
+            procedure_checks(&fallback)
+                .iter()
+                .map(Check::json)
+                .collect(),
+        )
+        .write(&mut fallback_json);
+        assert!(
+            fallback_json.contains("\"calibration\":\"uncalibrated\""),
+            "{fallback_json}"
+        );
+        assert!(
+            fallback_json.contains("\"fallback_uncalibrated\""),
+            "{fallback_json}"
+        );
+        assert!(
+            fallback_json.contains("\"chosen_calibrated\":false"),
+            "{fallback_json}"
+        );
+    }
 }

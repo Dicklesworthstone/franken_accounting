@@ -15,6 +15,17 @@ pub(in crate::report) enum AccountSet {
     Prefixes(Vec<String>),
     Union(Vec<Self>),
     Difference(Box<Self>, Box<Self>),
+    /// Accounts listed by exact code together with the type each must have.
+    Typed(Vec<TypedCode>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::report) struct TypedCode {
+    pub code: String,
+    pub account_type: u8,
+    /// Whether a chart may lack the account: it was added to the chart
+    /// template at a later version than an older book imported.
+    pub optional: bool,
 }
 
 fn invalid(detail: impl Into<String>) -> ReportError {
@@ -109,6 +120,42 @@ impl AccountSet {
                 Box::new(Self::read(r, activity, depth + 1)?),
                 Box::new(Self::read(r, activity, depth + 1)?),
             ),
+            // The certificate does not carry the roles accounts held at its
+            // sequence, so a set chosen by role cannot be recomputed from it.
+            6 => {
+                return Err(invalid(
+                    "this statement places accounts by role, which its certificate does not pin; it cannot be verified offline",
+                ));
+            }
+            7 => {
+                let count = r.count(1024, 6, "custom.typed_codes")?;
+                let mut entries: Vec<TypedCode> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let code = text(r, 64, "custom.typed_code")?.to_string();
+                    let account_type = r.u8("custom.typed_code.account_type")?;
+                    let optional = r.present("custom.typed_code.optional_from")?;
+                    if optional && r.u32("custom.typed_code.optional_from_version")? == 0 {
+                        return Err(invalid("a chart template version starts at one"));
+                    }
+                    if code.is_empty()
+                        || !covered(activity, account_type)
+                        || entries.last().is_some_and(|last| last.code >= code)
+                    {
+                        return Err(invalid(
+                            "listed accounts must be sorted, unique and of a covered type",
+                        ));
+                    }
+                    entries.push(TypedCode {
+                        code,
+                        account_type,
+                        optional,
+                    });
+                }
+                if entries.is_empty() {
+                    return Err(invalid("a list of accounts requires a nonempty set"));
+                }
+                Self::Typed(entries)
+            }
             _ => return Err(invalid("unknown account-set expression")),
         })
     }
@@ -125,7 +172,23 @@ impl AccountSet {
                 include.explicit_codes(out);
                 exclude.explicit_codes(out);
             }
-            Self::Types(_) | Self::Prefixes(_) => {}
+            Self::Types(_) | Self::Prefixes(_) | Self::Typed(_) => {}
+        }
+    }
+
+    fn typed_codes<'a>(&'a self, out: &mut Vec<&'a TypedCode>) {
+        match self {
+            Self::Typed(entries) => out.extend(entries),
+            Self::Union(children) => {
+                for child in children {
+                    child.typed_codes(out);
+                }
+            }
+            Self::Difference(include, exclude) => {
+                include.typed_codes(out);
+                exclude.typed_codes(out);
+            }
+            Self::Types(_) | Self::Codes(_) | Self::Prefixes(_) => {}
         }
     }
 
@@ -151,6 +214,12 @@ impl AccountSet {
                 // budget while using logarithmic lookup rather than a scan.
                 spend(remaining, 64 * (codes.len().ilog2() as usize + 1))?;
                 codes.binary_search(&account.code).is_ok()
+            }
+            Self::Typed(entries) => {
+                spend(remaining, 64 * (entries.len().ilog2() as usize + 1))?;
+                entries
+                    .binary_search_by(|entry| entry.code.as_str().cmp(account.code.as_str()))
+                    .is_ok()
             }
             Self::Prefixes(prefixes) => {
                 let mut matched = false;
@@ -317,6 +386,36 @@ pub(in crate::report) fn mappings(
             return Err(failed(
                 "statement_partition",
                 format!("custom definition explicitly names summary or uncovered account {code}"),
+            ));
+        }
+    }
+    // Every listed account is there with the type the definition states, on
+    // whichever line it stands; only one added to the template later may be
+    // missing.
+    let mut listed = Vec::new();
+    for line in &definition.lines {
+        if let Source::CustomAccounts { set, .. } = &line.source {
+            set.typed_codes(&mut listed);
+        }
+    }
+    for entry in listed {
+        let code = &entry.code;
+        let Some((_, account)) = by_code.get(code.as_str()) else {
+            if entry.optional {
+                continue;
+            }
+            return Err(failed(
+                "statement_partition",
+                format!("the definition lists account {code}, which the chart does not have"),
+            ));
+        };
+        if !account.is_leaf || account.account_type != entry.account_type {
+            return Err(failed(
+                "statement_partition",
+                format!(
+                    "the definition lists account {code} as a posting account of type {}, which it is not in the chart",
+                    entry.account_type
+                ),
             ));
         }
     }

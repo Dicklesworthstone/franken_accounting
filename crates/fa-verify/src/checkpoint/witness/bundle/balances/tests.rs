@@ -105,6 +105,7 @@ fn bundle(cp: &[u8], proofs: &[Vec<u8>], prefix: bool) -> Vec<u8> {
         balances: vec![(FOLD_DOMAIN.to_vec(), FOLD_VERSION); proofs.len()],
         approvals: None,
         closures: None,
+        connector_proofs: None,
     };
     let mut w = Writer::default();
     w.bytes(BUNDLE_FORMAT)

@@ -45,8 +45,14 @@
 //! - a signed approval's signature is its named generation's Ed25519
 //!   signature of the approval's digest.
 //!
+//! An unsigned approval is history an older kernel admitted: the current one
+//! neither records nor accepts one (fa-z46b). Its check is reported as
+//! `provenance` with a subject ending `: unsigned`, never as `signature`: the
+//! record is the cited one, and nothing here shows who made it.
+//!
 //! No claim:
-//! - A signature proves possession of the key, not that a person pressed it.
+//! - A signature proves possession of the key, not that a person pressed it,
+//!   and two keys do not prove two people.
 //! - The approval's own recorded sequence is not authenticated here. So the
 //!   bundle cannot show which generation was current when the kernel
 //!   admitted the approval (the kernel checks that at commit), that an
@@ -345,12 +351,15 @@ pub(super) fn approval_checks(
             approval.vid(),
             approval.principal
         );
-        let (subject, grade) = match &approval.signature {
-            None => (format!("{subject}: unsigned"), Grade::Pass),
+        let (scope, subject, grade) = match &approval.signature {
+            // An older kernel admitted it. It stays verifiable history, but
+            // there is no signature here to have passed.
+            None => ("provenance", format!("{subject}: unsigned"), Grade::Pass),
             Some(signature) => {
                 let chain = current.get(&approval.principal).copied();
                 let grade = signature_grade(approval, signature, chain, keys_verified, &chains);
                 (
+                    "signature",
                     format!(
                         "{subject}: signed by key generation {}",
                         signature.generation
@@ -359,7 +368,7 @@ pub(super) fn approval_checks(
                 )
             }
         };
-        checks.push(check("approval", "signature", subject, grade));
+        checks.push(check("approval", scope, subject, grade));
     }
     checks
 }

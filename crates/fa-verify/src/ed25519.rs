@@ -495,6 +495,57 @@ pub fn verify(
     }
 }
 
+/// RFC 8032 §5.1.6 test signer using this crate's own field/group/SHA-512
+/// arithmetic, so CLI tests can construct genuine signed checkpoints without
+/// any external dependency (`fa-r8zg.31`).
+#[cfg(test)]
+pub(crate) fn sign_for_test(seed: &[u8; 32], message: &[u8]) -> ([u8; 32], [u8; 64]) {
+    let h = sha512(&[seed]);
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&h[..32]);
+    a[0] &= 248;
+    a[31] &= 127;
+    a[31] |= 64;
+    let public_key = curve().base.mul(&a).encode();
+
+    let r = reduce_wide(&sha512(&[&h[32..], message]));
+    let r_enc = curve().base.mul(&r).encode();
+    let k = reduce_wide(&sha512(&[&r_enc, &public_key, message]));
+
+    // S = (r + k * a) mod L in exact 512-bit little-endian arithmetic.
+    let k_limbs = limbs(&k);
+    let a_limbs = limbs(&a);
+    let r_limbs = limbs(&r);
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let acc =
+                u128::from(prod[i + j]) + u128::from(k_limbs[i]) * u128::from(a_limbs[j]) + carry;
+            prod[i + j] = acc as u64;
+            carry = acc >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    let mut carry = 0u128;
+    for i in 0..8 {
+        let addend = if i < 4 { u128::from(r_limbs[i]) } else { 0 };
+        let acc = u128::from(prod[i]) + addend + carry;
+        prod[i] = acc as u64;
+        carry = acc >> 64;
+    }
+    let mut wide = [0u8; 64];
+    for (chunk, word) in wide.as_chunks_mut::<8>().0.iter_mut().zip(prod) {
+        *chunk = word.to_le_bytes();
+    }
+    let s = reduce_wide(&wide);
+
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_enc);
+    sig[32..].copy_from_slice(&s);
+    (public_key, sig)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -598,6 +649,18 @@ pub(crate) mod tests {
     /// for a point P, [L]P is P's torsion component (L·P_main = O, and L is
     /// odd so the order is kept); one of order 8 generates the whole
     /// subgroup.
+    #[test]
+    fn sign_for_test_matches_rfc8032_test_vector_one() {
+        let seed: [u8; 32] =
+            unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let (pk, sig) = sign_for_test(&seed, b"");
+        let expected_pk: [u8; 32] = unhex(RFC8032[0].0);
+        let expected_sig: [u8; 64] = unhex(RFC8032[0].2);
+        assert_eq!(pk, expected_pk);
+        assert_eq!(sig, expected_sig);
+        verify(&pk, b"", &sig).unwrap();
+    }
+
     pub(crate) fn torsion_encodings() -> Vec<[u8; 32]> {
         let mut l_bytes = [0u8; 32];
         for (chunk, w) in l_bytes.as_chunks_mut::<8>().0.iter_mut().zip(L) {

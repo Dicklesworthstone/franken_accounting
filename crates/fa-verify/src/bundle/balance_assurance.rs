@@ -71,6 +71,7 @@ fn filtered_format(
             key_records: 0,
         }),
         closures: None,
+        connector_proofs: None,
     };
     let mut w = Writer::default();
     w.bytes(BUNDLE_FORMAT)
@@ -121,6 +122,7 @@ fn prefix_with_records(p: &Parsed<'_>, indexes: &[usize], corrupt: Option<usize>
             .collect(),
         approvals: None,
         closures: None,
+        connector_proofs: None,
     };
     let mut w = Writer::default();
     w.bytes(BUNDLE_FORMAT)

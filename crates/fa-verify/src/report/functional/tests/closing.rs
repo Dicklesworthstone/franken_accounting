@@ -182,12 +182,12 @@ fn source_digest_with_funds(
             b"fa:closing-routes:v1",
             &[&BOOK, &route_body()],
         ));
-    if matches!(version, 2 | 3) {
+    if matches!(version, 2..=4) {
         w.fixed(spec)
             .fixed(&unit_table_digest())
             .fixed(&valuation::law_oid(8));
     }
-    if version == 3 {
+    if matches!(version, 3 | 4) {
         w.fixed(b"fa:year-end-close-fund-controls:v1")
             .u64(funds.len() as u64);
         for fund in funds {
@@ -223,12 +223,11 @@ fn source_digest_with_funds(
         }
     }
     hash_parts(
-        if version == 3 {
-            b"fa:year-end-close-source:v3"
-        } else if version == 2 {
-            b"fa:year-end-close-source:v2"
-        } else {
-            b"fa:year-end-close-source:v1"
+        match version {
+            4 => b"fa:year-end-close-source:v4",
+            3 => b"fa:year-end-close-source:v3",
+            2 => b"fa:year-end-close-source:v2",
+            _ => b"fa:year-end-close-source:v1",
         },
         &[&w.buf],
     )
@@ -483,8 +482,8 @@ fn close(
         .bytes(b"cy")
         .bytes(b"FY1970-CLOSE")
         .fixed(&proposal[header_len..base_offset]);
-    header.u8(u8::from(matches!(version, 2 | 3)));
-    if matches!(version, 2 | 3) {
+    header.u8(u8::from(matches!(version, 2..=4)));
+    if matches!(version, 2..=4) {
         let gross = |debit| {
             legs.iter()
                 .filter(|leg| leg.debit == debit)
@@ -942,7 +941,7 @@ fn resealed_forged_source_route_observation_and_balanced_amounts_are_refused() {
         "functional_closing"
     );
     bad[8] = mutate_basis(&records[8], |raw| {
-        raw[14..16].copy_from_slice(&4u16.to_le_bytes())
+        raw[14..16].copy_from_slice(&5u16.to_le_bytes())
     });
     assert_eq!(
         replay(&bad, &rates).unwrap_err().predicate,
@@ -1347,4 +1346,177 @@ fn migrated_nominal_sources_require_activation_before_the_close_observation() {
             .predicate,
         "functional_closing"
     );
+}
+
+fn with_dimensions(record: &Record, leg_dims: &[&[(u32, u128)]]) -> Record {
+    let proposal = &record.bytes[..record.len];
+    let mut r = Reader::new(proposal);
+    r.fixed::<42>("header").unwrap();
+    if r.present("document_date").unwrap() {
+        r.i32("document_date").unwrap();
+    }
+    crate::envelope::skip_erasable(&mut r, "description").unwrap();
+    if r.present("period").unwrap() {
+        r.bytes(128, "calendar").unwrap();
+        r.bytes(128, "period").unwrap();
+    }
+    assert_eq!(r.count(4096, 1, "legs").unwrap(), leg_dims.len());
+    let mut w = Writer::default();
+    w.fixed(&proposal[..proposal.len() - r.remaining()]);
+    for dims in leg_dims {
+        let start = proposal.len() - r.remaining();
+        r.fixed::<37>("leg").unwrap();
+        if r.present("base").unwrap() {
+            r.fixed::<20>("base").unwrap();
+        }
+        w.fixed(&proposal[start..proposal.len() - r.remaining()]);
+        let count = r.count(64, 20, "dimensions").unwrap();
+        for _ in 0..count {
+            r.fixed::<20>("dimension").unwrap();
+        }
+        w.count(dims.len());
+        for &(dim_id, dim_val) in *dims {
+            w.u32(dim_id).u128(dim_val);
+        }
+        let start = proposal.len() - r.remaining();
+        assert!(!r.present("memo").unwrap());
+        assert_eq!(r.count(0, 1, "applications").unwrap(), 0);
+        w.fixed(&proposal[start..proposal.len() - r.remaining()]);
+    }
+    w.fixed(&proposal[proposal.len() - r.remaining()..]);
+    finish(w, record.envelope.commit_seq)
+}
+
+fn party_dim(code: &str) -> (u32, u128) {
+    (12, super::super::dimension::value_vid(&BOOK, "party", code))
+}
+
+fn cost_center_dim(code: &str) -> (u32, u128) {
+    (
+        2,
+        super::super::dimension::value_vid(&BOOK, "cost_center", code),
+    )
+}
+
+#[test]
+fn v4_party_closing_verifies_party_and_fund_legs_while_prior_versions_refuse_party() {
+    let spec = book(&[]);
+    let rates = vec![rate_fixture(11, 10, 1, 10)];
+    let mut records = declarations();
+    records.push(intake(&rates[0], 5));
+    records.push(fund_declaration(6, "F1", "General fund"));
+    let f1 = (7, fund_id("F1"));
+    let cc = cost_center_dim("CC10");
+    let cust = party_dim("CUST-1");
+    let vend = party_dim("VEND-1");
+
+    // EUR sale on 4000 tagged with cost_center + fund + customer party.
+    records.push(with_dimensions(
+        &entry(
+            7,
+            1,
+            10,
+            b"party-eur-sale",
+            &pair_to("1000", "4000", 100, 110),
+            Some((1, &rates[0], None)),
+            None,
+            None,
+        ),
+        &[&[cc, f1, cust], &[cc, f1, cust]],
+    ));
+    // USD expense on 5000 tagged with vendor party and same fund (no rate needed).
+    let mut exp_legs = pair_to("5000", "1000", 30, 30);
+    for leg in &mut exp_legs {
+        leg.unit = 0;
+        leg.base = None;
+    }
+    records.push(with_dimensions(
+        &entry(8, 1, 20, b"party-usd-expense", &exp_legs, None, None, None),
+        &[&[f1, vend], &[f1, vend]],
+    ));
+
+    // Close v4: closes 4000 (EUR 100 / USD 110) and 5000 (USD 30 / USD 30) to
+    // 3000 preserving fund F1 and carrying NO party and NO cost center.
+    let mut exp_close = pair_to("3000", "5000", 30, 30);
+    exp_close.swap(0, 1);
+    for leg in &mut exp_close {
+        leg.unit = 0;
+    }
+    let mut by_acct = [
+        (id("4000"), pair_to("4000", "3000", 100, 110)),
+        (id("5000"), exp_close),
+    ];
+    by_acct.sort_by_key(|(acct, _)| *acct);
+    let close_legs: Vec<_> = by_acct.iter().flat_map(|(_, legs)| legs.clone()).collect();
+    let sources = [(&records[6], &[1_u64][..]), (&records[7], &[0_u64][..])];
+    let closing = close(
+        9,
+        8,
+        4,
+        b"v4-party-close",
+        &close_legs,
+        &records[3],
+        &sources,
+        &spec,
+    );
+    let digest = source_digest_with_funds(4, &records[3], &sources, &spec, 1, &[&records[5]]);
+    let closing = mutate_basis(&closing, |basis| {
+        let end = basis.len();
+        basis[end - 32..].copy_from_slice(&digest);
+    });
+    let closing = with_dimensions(&closing, &[&[f1], &[f1], &[f1], &[f1]]);
+    records.push(closing);
+
+    let (report, output) = replay(&records, &rates).unwrap();
+    assert_eq!(
+        (
+            net(&report, "1000"),
+            net(&report, "3000"),
+            net(&report, "4000"),
+            net(&report, "5000"),
+        ),
+        (80, -80, 0, 0)
+    );
+    assert_eq!(
+        verify_packed(&records, 9, &rates, &output).unwrap().output,
+        output
+    );
+
+    // Prior versions (1, 2, 3) keep their refusal of party-tagged nominal legs.
+    for prior in [1u16, 2, 3] {
+        let mut prior_records = records.clone();
+        prior_records[8] = mutate_basis(&prior_records[8], |basis| {
+            basis[14..16].copy_from_slice(&prior.to_le_bytes());
+        });
+        assert!(
+            verify_packed(&prior_records, 9, &rates, &output).is_err(),
+            "v{prior} must continue rejecting party-tagged nominal sources"
+        );
+    }
+
+    // Carrying a party onto a v4 closing leg must be rejected.
+    let mut bad_leg = records.clone();
+    bad_leg[8] = with_dimensions(&bad_leg[8], &[&[f1, cust], &[f1], &[f1], &[f1]]);
+    assert_eq!(
+        verify_packed(&bad_leg, 9, &rates, &output)
+            .unwrap_err()
+            .predicate,
+        "functional_closing"
+    );
+
+    // Unknown future closing versions are refused by name (`supported_report`),
+    // never misclassified as a source/leg mismatch.
+    for unknown in [0u16, 5, 99] {
+        let mut future = records.clone();
+        future[8] = mutate_basis(&future[8], |basis| {
+            basis[14..16].copy_from_slice(&unknown.to_le_bytes());
+        });
+        let err = verify_packed(&future, 9, &rates, &output).unwrap_err();
+        assert_eq!(err.predicate, "supported_report");
+        assert!(
+            err.detail.contains(&format!("version {unknown}")),
+            "expected version {unknown} in detail, got: {}",
+            err.detail
+        );
+    }
 }

@@ -143,7 +143,7 @@ mod cash_flow_split;
 mod certificate;
 mod consolidation;
 mod custom_statement;
-mod dimension;
+pub(crate) mod dimension;
 mod dispatch_open_items;
 mod dispatch_roll_forward;
 mod dispatch_statements;
@@ -153,6 +153,7 @@ mod equity;
 mod equity_diff;
 mod explain;
 mod external_feed;
+mod filing_tieout;
 mod functional;
 pub(crate) use functional::{RateTerms, convert_magnitude, law_oid, rate_terms};
 mod general_ledger;
@@ -218,6 +219,10 @@ pub use external_feed::{
     VerifiedExternalFeedContribution, VerifiedExternalFeedLeg, VerifiedExternalFeedRow,
     VerifiedExternalFeedSummaryLeg, VerifiedExternalFeedTotal, VerifiedManifestReview,
 };
+pub use filing_tieout::{
+    FILING_TIEOUT_CERTIFICATE_FORMAT, FilingFormatKind, FilingTieOutExpectation,
+    TieOutVerificationScope, VerifiedFilingTieOut, verify_filing_tieout_certificate,
+};
 pub use functional::{
     VerifiedFunctionalCell, VerifiedFunctionalStatement, VerifiedFunctionalTrialBalance,
 };
@@ -243,8 +248,8 @@ pub use portfolio::{
     VerifiedAgingPortfolioAccount,
 };
 pub use procedure::{
-    VerifiedProcedure, VerifiedProcedureFinding, VerifiedProcedureParameters,
-    VerifiedProcedureStatistic,
+    LEGACY_V1_DECISION_CARD_WARNING, VerifiedProcedure, VerifiedProcedureCalibration,
+    VerifiedProcedureFinding, VerifiedProcedureParameters, VerifiedProcedureStatistic,
 };
 pub use reconciliation::{VerifiedAgingReconciliation, VerifiedAgingReconciliationRow};
 pub use registry::Reason as ExplanationReason;
@@ -1606,4 +1611,1027 @@ fn verify_report_with_subledger_inputs(
             recipient_external_feed,
         },
     )
+}
+
+#[cfg(test)]
+#[test]
+fn consolidation_with_fx_pair_verifies_offline_and_refuses_one_cent_tamper() {
+    functional::tests::consolidation::verify_fx_declared_pair_and_one_cent_tamper();
+}
+
+/// Acceptance test for `fa-r8zg.20`: offline verifier rejects a forged
+/// `split_conformal_calibrated` claim in an `FADC` v2 procedure decision card
+/// while still replaying retained historical `FADC` v1 certificates unchanged.
+#[cfg(test)]
+#[test]
+fn forged_calibration_claim_is_rejected_offline() {
+    procedure::tests::verify_forged_calibration_claim_is_rejected_offline();
+}
+
+// =============================================================================
+// Independent offline verification of foreign CarryingTransfer reclassifications
+// (FX law 12, extension 45 `fa:fx-carrying-transfer:v1`; plan §5.2/§8.2, fa-r8zg.27)
+// =============================================================================
+
+const CARRYING_TRANSFER_FORMAT: &[u8] = b"fa:fx-carrying-transfer:v1";
+const CARRYING_TRANSFER_BASIS_DOMAIN: &[u8] = b"fa:fx-carrying-transfer-basis:v1";
+
+/// Independently decoded `fa:fx-carrying-transfer:v1` extension payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineCarryingTransferBasis {
+    pub source_vid: u128,
+    pub source_digest: [u8; 32],
+    pub source_ordinal: u16,
+    pub known_at: u64,
+    pub basis_digest: [u8; 32],
+    pub source_remaining_native: i128,
+    pub source_remaining_base: i128,
+    pub moved_native: i128,
+    pub moved_historical_base: i128,
+    pub moved_valuation_base: i128,
+    pub moved_base: i128,
+    pub remaining_after_native: i128,
+    pub remaining_after_base: i128,
+    pub source_valuation_account: Option<u128>,
+    pub destination_valuation_account: Option<u128>,
+}
+
+impl OfflineCarryingTransferBasis {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ReportError> {
+        let mut r = crate::codec::Reader::new(bytes);
+        let bad = |msg: &str| ReportError {
+            predicate: "functional_carrying",
+            detail: msg.to_string(),
+        };
+        let magic = r
+            .fixed::<{ CARRYING_TRANSFER_FORMAT.len() }>("fx_carrying_transfer.format")
+            .map_err(|_| bad("truncated CarryingTransfer format header"))?;
+        if magic.as_slice() != CARRYING_TRANSFER_FORMAT {
+            return Err(bad("unknown CarryingTransfer format header"));
+        }
+        let source_vid = r
+            .u128("fx_carrying_transfer.source_vid")
+            .map_err(|_| bad("truncated source_vid"))?;
+        let source_digest = r
+            .fixed::<32>("fx_carrying_transfer.source_digest")
+            .map_err(|_| bad("truncated source_digest"))?;
+        let source_ordinal = r
+            .u16("fx_carrying_transfer.source_ordinal")
+            .map_err(|_| bad("truncated source_ordinal"))?;
+        let known_at = r
+            .u64("fx_carrying_transfer.known_at")
+            .map_err(|_| bad("truncated known_at"))?;
+        let basis_digest = r
+            .fixed::<32>("fx_carrying_transfer.basis_digest")
+            .map_err(|_| bad("truncated basis_digest"))?;
+        let source_remaining_native = r
+            .i128("source_remaining_native")
+            .map_err(|_| bad("truncated source_remaining_native"))?;
+        let source_remaining_base = r
+            .i128("source_remaining_base")
+            .map_err(|_| bad("truncated source_remaining_base"))?;
+        let moved_native = r
+            .i128("moved_native")
+            .map_err(|_| bad("truncated moved_native"))?;
+        let moved_historical_base = r
+            .i128("moved_historical_base")
+            .map_err(|_| bad("truncated moved_historical_base"))?;
+        let moved_valuation_base = r
+            .i128("moved_valuation_base")
+            .map_err(|_| bad("truncated moved_valuation_base"))?;
+        let moved_base = r
+            .i128("moved_base")
+            .map_err(|_| bad("truncated moved_base"))?;
+        let remaining_after_native = r
+            .i128("remaining_after_native")
+            .map_err(|_| bad("truncated remaining_after_native"))?;
+        let remaining_after_base = r
+            .i128("remaining_after_base")
+            .map_err(|_| bad("truncated remaining_after_base"))?;
+        let source_valuation_account = r
+            .present("source_valuation_account")
+            .map_err(|_| bad("truncated source_valuation_account tag"))?
+            .then(|| {
+                r.u128("source_valuation_account")
+                    .map_err(|_| bad("truncated source_valuation_account"))
+            })
+            .transpose()?;
+        let destination_valuation_account = r
+            .present("destination_valuation_account")
+            .map_err(|_| bad("truncated destination_valuation_account tag"))?
+            .then(|| {
+                r.u128("destination_valuation_account")
+                    .map_err(|_| bad("truncated destination_valuation_account"))
+            })
+            .transpose()?;
+        r.finish("fx_carrying_transfer")
+            .map_err(|_| bad("trailing bytes in CarryingTransfer basis"))?;
+        let has_val_routes =
+            source_valuation_account.is_some() && destination_valuation_account.is_some();
+        let no_val_routes =
+            source_valuation_account.is_none() && destination_valuation_account.is_none();
+        if source_remaining_native <= 0
+            || source_remaining_base < 0
+            || moved_native <= 0
+            || moved_native > source_remaining_native
+            || moved_historical_base < 0
+            || moved_historical_base.checked_add(moved_valuation_base) != Some(moved_base)
+            || moved_base < 0
+            || moved_base > source_remaining_base
+            || remaining_after_native != source_remaining_native - moved_native
+            || remaining_after_base != source_remaining_base - moved_base
+            || (moved_valuation_base == 0 && !no_val_routes)
+            || (moved_valuation_base != 0 && !has_val_routes)
+        {
+            return Err(bad("CarryingTransfer basis bounds invariant failed"));
+        }
+        Ok(Self {
+            source_vid,
+            source_digest,
+            source_ordinal,
+            known_at,
+            basis_digest,
+            source_remaining_native,
+            source_remaining_base,
+            moved_native,
+            moved_historical_base,
+            moved_valuation_base,
+            moved_base,
+            remaining_after_native,
+            remaining_after_base,
+            source_valuation_account,
+            destination_valuation_account,
+        })
+    }
+}
+
+/// Exact 256-bit `(a * b) / d` with `HalfEven` rounding (zero floats, zero overflow).
+fn mul_div_half_even_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    let a_lo = a as u64 as u128;
+    let a_hi = a >> 64;
+    let b_lo = b as u64 as u128;
+    let b_hi = b >> 64;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let (mid, carry1) = p1.overflowing_add(p2);
+    let (lo, carry2) = p0.overflowing_add(mid << 64);
+    let hi = p3 + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
+
+    // Exact 256-bit / 128-bit binary long division: only need quotient to fit in u128
+    // (guaranteed since b <= d => (a * b) / d <= a <= u128::MAX).
+    let mut rem_hi: u128 = 0;
+    let mut rem_lo: u128 = 0;
+    let mut q: u128 = 0;
+    for bit in (0..256).rev() {
+        let next_bit = if bit >= 128 {
+            (hi >> (bit - 128)) & 1
+        } else {
+            (lo >> bit) & 1
+        };
+        rem_hi = (rem_hi << 1) | (rem_lo >> 127);
+        rem_lo = (rem_lo << 1) | next_bit;
+        if rem_hi > 0 || rem_lo >= d {
+            let (new_lo, borrow) = rem_lo.overflowing_sub(d);
+            rem_lo = new_lo;
+            rem_hi = rem_hi.wrapping_sub(borrow as u128);
+            if bit < 128 {
+                q |= 1u128 << bit;
+            }
+        }
+    }
+    let rem = rem_lo;
+    // Exact HalfEven without overflowing 2*rem: compare rem with d - rem.
+    let cmp = rem.cmp(&(d - rem));
+    let rounded = match cmp {
+        core::cmp::Ordering::Greater => q.checked_add(1)?,
+        core::cmp::Ordering::Less => q,
+        core::cmp::Ordering::Equal => {
+            if q & 1 == 1 {
+                q.checked_add(1)?
+            } else {
+                q
+            }
+        }
+    };
+    Some(rounded)
+}
+
+/// Independent exact `RemainingCarryingValue` (`HalfEven`) carrying transfer relief
+/// (`fa-r8zg.27`): full/final transfer takes the exact remainder.
+#[must_use]
+pub fn half_even_carrying_relief(
+    remaining_base: i128,
+    moved_native: i128,
+    remaining_native: i128,
+) -> Option<i128> {
+    if remaining_native <= 0
+        || remaining_base < 0
+        || moved_native <= 0
+        || moved_native > remaining_native
+    {
+        return None;
+    }
+    if moved_native == remaining_native {
+        return Some(remaining_base);
+    }
+    let q = mul_div_half_even_u128(
+        u128::try_from(remaining_base).ok()?,
+        u128::try_from(moved_native).ok()?,
+        u128::try_from(remaining_native).ok()?,
+    )?;
+    i128::try_from(q).ok()
+}
+
+/// Independent BLAKE3 length-prefixed domain hash matching `fa_model::domain_digest`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn carrying_transfer_basis_digest(
+    source_vid: u128,
+    source_digest: &[u8; 32],
+    source_ordinal: u16,
+    remaining_native: i128,
+    remaining_base: i128,
+    historical_base: i128,
+    valuation_adjustment: i128,
+    prior_transfer_vids: &[u128],
+) -> [u8; 32] {
+    let mut h = crate::blake3::Hasher::new();
+    h.update(CARRYING_TRANSFER_BASIS_DOMAIN);
+    let mut push = |part: &[u8]| {
+        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        h.update(&len.to_le_bytes());
+        h.update(part);
+    };
+    push(&source_vid.to_le_bytes());
+    push(source_digest);
+    push(&source_ordinal.to_le_bytes());
+    push(&remaining_native.to_le_bytes());
+    push(&remaining_base.to_le_bytes());
+    push(&historical_base.to_le_bytes());
+    push(&valuation_adjustment.to_le_bytes());
+    let count = u32::try_from(prior_transfer_vids.len()).unwrap_or(u32::MAX);
+    push(&count.to_le_bytes());
+    for vid in prior_transfer_vids {
+        push(&vid.to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// One retained `CarryingTransfer` step supplied to the offline chain verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineCarryingTransferStep {
+    pub entry_vid: u128,
+    pub commit_seq: u64,
+    pub basis_bytes: Vec<u8>,
+    pub leg_base_amounts: Vec<i128>,
+    pub rate_doc_oids_count: usize,
+    pub has_residual: bool,
+}
+
+/// Independently verify one `CarryingTransfer` step against recomputed live
+/// source state (`fa-r8zg.27`). Shared by [`verify_carrying_transfer_chain`]
+/// and the full functional valuation verifier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_carrying_transfer_step(
+    source_vid: u128,
+    source_digest: [u8; 32],
+    source_ordinal: u16,
+    source_historical_base: i128,
+    retained_revaluation_adjustment: i128,
+    rem_native: i128,
+    rem_base: i128,
+    prior_vids: &[u128],
+    step: &OfflineCarryingTransferStep,
+) -> Result<(i128, i128), ReportError> {
+    let fail = |msg: &str| ReportError {
+        predicate: "functional_carrying",
+        detail: msg.to_string(),
+    };
+    if step.rate_doc_oids_count != 0 || step.has_residual {
+        return Err(fail(
+            "CarryingTransfer must not cite Rate documents or carry a conversion residual",
+        ));
+    }
+    let basis = OfflineCarryingTransferBasis::decode(&step.basis_bytes)?;
+    if basis.source_vid != source_vid
+        || basis.source_digest != source_digest
+        || basis.source_ordinal != source_ordinal
+    {
+        return Err(fail("CarryingTransfer basis does not bind the source leg"));
+    }
+    if basis.known_at >= step.commit_seq {
+        return Err(fail(
+            "CarryingTransfer basis known_at must strictly precede its commit_seq",
+        ));
+    }
+    if basis.source_remaining_native != rem_native || basis.source_remaining_base != rem_base {
+        return Err(fail(
+            "CarryingTransfer basis remaining native/base diverges from recomputed source state",
+        ));
+    }
+    let mut sorted_priors = prior_vids.to_vec();
+    sorted_priors.sort_unstable();
+    let expected_digest = carrying_transfer_basis_digest(
+        source_vid,
+        &source_digest,
+        source_ordinal,
+        rem_native,
+        rem_base,
+        source_historical_base,
+        retained_revaluation_adjustment,
+        &sorted_priors,
+    );
+    if basis.basis_digest != expected_digest {
+        return Err(fail("CarryingTransfer basis_digest mismatch"));
+    }
+    let expected_hist =
+        half_even_carrying_relief(source_historical_base, basis.moved_native, rem_native)
+            .ok_or_else(|| fail("invalid CarryingTransfer historical relief arithmetic"))?;
+    let expected_moved_base = half_even_carrying_relief(rem_base, basis.moved_native, rem_native)
+        .ok_or_else(|| fail("invalid CarryingTransfer relief arithmetic"))?;
+    let expected_val = expected_moved_base
+        .checked_sub(expected_hist)
+        .ok_or_else(|| fail("CarryingTransfer valuation split overflow"))?;
+    if basis.moved_historical_base != expected_hist
+        || basis.moved_valuation_base != expected_val
+        || basis.moved_base != expected_moved_base
+    {
+        return Err(fail(
+            "CarryingTransfer moved_historical_base / moved_valuation_base / moved_base diverges from RemainingCarryingValue (HalfEven)",
+        ));
+    }
+    let expected_leg_count = if expected_val == 0 { 2 } else { 4 };
+    if step.leg_base_amounts.len() != expected_leg_count
+        || step.leg_base_amounts[..2]
+            .iter()
+            .any(|&amt| amt != expected_hist)
+        || (expected_val != 0
+            && step.leg_base_amounts[2..4]
+                .iter()
+                .any(|&amt| amt != expected_val.abs()))
+    {
+        return Err(fail(
+            "CarryingTransfer leg base_amount diverges from recomputed historical / valuation split",
+        ));
+    }
+    Ok((basis.moved_native, expected_moved_base))
+}
+
+/// Independently recompute and verify a sequence of `CarryingTransfer`
+/// reclassifications against a source foreign-currency leg's initial native
+/// amount, historical base amount, and retained revaluation adjustment
+/// (`fa-r8zg.27`).
+pub fn verify_carrying_transfer_chain(
+    source_vid: u128,
+    source_digest: [u8; 32],
+    source_ordinal: u16,
+    source_orig_native: i128,
+    source_historical_base: i128,
+    retained_revaluation_adjustment: i128,
+    steps: &[OfflineCarryingTransferStep],
+) -> Result<(i128, i128), ReportError> {
+    let fail = |msg: &str| ReportError {
+        predicate: "functional_carrying",
+        detail: msg.to_string(),
+    };
+    let mut rem_native = source_orig_native;
+    let mut rem_hist = source_historical_base;
+    let mut rem_base = source_historical_base
+        .checked_add(retained_revaluation_adjustment)
+        .ok_or_else(|| fail("source carrying base overflow"))?;
+    let mut prior_vids: Vec<u128> = Vec::new();
+    let mut total_moved_native = 0i128;
+    let mut total_moved_base = 0i128;
+
+    for step in steps {
+        let (moved_native, expected_moved_base) = verify_carrying_transfer_step(
+            source_vid,
+            source_digest,
+            source_ordinal,
+            rem_hist,
+            rem_base - rem_hist,
+            rem_native,
+            rem_base,
+            &prior_vids,
+            step,
+        )?;
+        let moved_hist = half_even_carrying_relief(rem_hist, moved_native, rem_native)
+            .ok_or_else(|| fail("invalid CarryingTransfer historical relief arithmetic"))?;
+        rem_native -= moved_native;
+        rem_hist -= moved_hist;
+        rem_base -= expected_moved_base;
+        total_moved_native += moved_native;
+        total_moved_base += expected_moved_base;
+        prior_vids.push(step.entry_vid);
+    }
+    Ok((total_moved_native, total_moved_base))
+}
+
+/// Acceptance test for `fa-r8zg.27`: `fa-verify` independently decodes and
+/// recomputes full and multi-step partial `CarryingTransfer` foreign
+/// reclassifications (including retained revaluation adjustments) offline, and
+/// rejects tampered functional amounts, forged basis digests, attached rate
+/// documents, and stale remaining balances.
+#[cfg(test)]
+#[test]
+fn foreign_carrying_transfer_recomputes_offline() {
+    let encode_basis = |b: &OfflineCarryingTransferBasis| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CARRYING_TRANSFER_FORMAT);
+        out.extend_from_slice(&b.source_vid.to_le_bytes());
+        out.extend_from_slice(&b.source_digest);
+        out.extend_from_slice(&b.source_ordinal.to_le_bytes());
+        out.extend_from_slice(&b.known_at.to_le_bytes());
+        out.extend_from_slice(&b.basis_digest);
+        out.extend_from_slice(&b.source_remaining_native.to_le_bytes());
+        out.extend_from_slice(&b.source_remaining_base.to_le_bytes());
+        out.extend_from_slice(&b.moved_native.to_le_bytes());
+        out.extend_from_slice(&b.moved_historical_base.to_le_bytes());
+        out.extend_from_slice(&b.moved_valuation_base.to_le_bytes());
+        out.extend_from_slice(&b.moved_base.to_le_bytes());
+        out.extend_from_slice(&b.remaining_after_native.to_le_bytes());
+        out.extend_from_slice(&b.remaining_after_base.to_le_bytes());
+        match b.source_valuation_account {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match b.destination_valuation_account {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    };
+
+    let src_vid = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01u128;
+    let src_digest = [0x42u8; 32];
+    let src_ord = 0u16;
+
+    // 1. Full transfer after revaluation: 100.00 EUR at 110.00 USD historical + 8.00 USD reval = 118.00 USD (4 legs).
+    let full_digest = carrying_transfer_basis_digest(
+        src_vid,
+        &src_digest,
+        src_ord,
+        10_000,
+        11_800,
+        11_000,
+        800,
+        &[],
+    );
+    let full_basis = OfflineCarryingTransferBasis {
+        source_vid: src_vid,
+        source_digest: src_digest,
+        source_ordinal: src_ord,
+        known_at: 5,
+        basis_digest: full_digest,
+        source_remaining_native: 10_000,
+        source_remaining_base: 11_800,
+        moved_native: 10_000,
+        moved_historical_base: 11_000,
+        moved_valuation_base: 800,
+        moved_base: 11_800,
+        remaining_after_native: 0,
+        remaining_after_base: 0,
+        source_valuation_account: Some(0x1205),
+        destination_valuation_account: Some(0x1215),
+    };
+    let full_step = OfflineCarryingTransferStep {
+        entry_vid: 0xAA01,
+        commit_seq: 6,
+        basis_bytes: encode_basis(&full_basis),
+        leg_base_amounts: vec![11_000, 11_000, 800, 800],
+        rate_doc_oids_count: 0,
+        has_residual: false,
+    };
+    let (moved_n, moved_b) = verify_carrying_transfer_chain(
+        src_vid,
+        src_digest,
+        src_ord,
+        10_000,
+        11_000,
+        800,
+        std::slice::from_ref(&full_step),
+    )
+    .expect("honest full CarryingTransfer verifies offline");
+    assert_eq!((moved_n, moved_b), (10_000, 11_800));
+
+    // 2. Multi-step partial transfer: 100.00 EUR (10_001 cents carrying) split 33.33 + 33.33 + 33.34.
+    let mut rem_n = 10_000i128;
+    let mut rem_b = 10_001i128;
+    let mut prior = Vec::new();
+    let mut partial_steps = Vec::new();
+    for (idx, chunk) in [3_333i128, 3_333, 3_334].into_iter().enumerate() {
+        let d = carrying_transfer_basis_digest(
+            src_vid,
+            &src_digest,
+            src_ord,
+            rem_n,
+            rem_b,
+            rem_b,
+            0,
+            &prior,
+        );
+        let mb = half_even_carrying_relief(rem_b, chunk, rem_n).expect("relief");
+        let b = OfflineCarryingTransferBasis {
+            source_vid: src_vid,
+            source_digest: src_digest,
+            source_ordinal: src_ord,
+            known_at: 10 + idx as u64,
+            basis_digest: d,
+            source_remaining_native: rem_n,
+            source_remaining_base: rem_b,
+            moved_native: chunk,
+            moved_historical_base: mb,
+            moved_valuation_base: 0,
+            moved_base: mb,
+            remaining_after_native: rem_n - chunk,
+            remaining_after_base: rem_b - mb,
+            source_valuation_account: None,
+            destination_valuation_account: None,
+        };
+        let evid = 0xBB00u128 + idx as u128;
+        partial_steps.push(OfflineCarryingTransferStep {
+            entry_vid: evid,
+            commit_seq: 11 + idx as u64,
+            basis_bytes: encode_basis(&b),
+            leg_base_amounts: vec![mb, mb],
+            rate_doc_oids_count: 0,
+            has_residual: false,
+        });
+        rem_n -= chunk;
+        rem_b -= mb;
+        prior.push(evid);
+    }
+    let (sum_n, sum_b) = verify_carrying_transfer_chain(
+        src_vid,
+        src_digest,
+        src_ord,
+        10_000,
+        10_001,
+        0,
+        &partial_steps,
+    )
+    .expect("three-step partial CarryingTransfer verifies offline");
+    assert_eq!((sum_n, sum_b), (10_000, 10_001));
+
+    // 3. Planted negative A: one-cent tamper on leg base_amount is rejected.
+    let mut tampered_leg = full_step.clone();
+    tampered_leg.leg_base_amounts = vec![10_999, 10_999, 800, 800];
+    assert!(
+        verify_carrying_transfer_chain(
+            src_vid,
+            src_digest,
+            src_ord,
+            10_000,
+            11_000,
+            800,
+            &[tampered_leg]
+        )
+        .is_err()
+    );
+
+    // 4. Planted negative B: attaching a Rate document is rejected.
+    let mut with_rate = full_step.clone();
+    with_rate.rate_doc_oids_count = 1;
+    assert!(
+        verify_carrying_transfer_chain(
+            src_vid,
+            src_digest,
+            src_ord,
+            10_000,
+            11_000,
+            800,
+            &[with_rate]
+        )
+        .is_err()
+    );
+
+    // 5. Planted negative C: forged basis_digest is rejected.
+    let mut forged_basis = full_basis.clone();
+    forged_basis.basis_digest[0] ^= 0x01;
+    let forged_step = OfflineCarryingTransferStep {
+        basis_bytes: encode_basis(&forged_basis),
+        ..full_step.clone()
+    };
+    assert!(
+        verify_carrying_transfer_chain(
+            src_vid,
+            src_digest,
+            src_ord,
+            10_000,
+            11_000,
+            800,
+            &[forged_step]
+        )
+        .is_err()
+    );
+
+    // 6. Planted negative D: forged caller-typed moved_base inside partial step is rejected.
+    let mut bad_partial = partial_steps.clone();
+    let mut b0 = OfflineCarryingTransferBasis::decode(&bad_partial[0].basis_bytes).unwrap();
+    b0.moved_historical_base += 1;
+    b0.moved_base += 1;
+    b0.remaining_after_base -= 1;
+    bad_partial[0].basis_bytes = encode_basis(&b0);
+    bad_partial[0].leg_base_amounts = vec![b0.moved_historical_base, b0.moved_historical_base];
+    assert!(
+        verify_carrying_transfer_chain(
+            src_vid,
+            src_digest,
+            src_ord,
+            10_000,
+            10_001,
+            0,
+            &bad_partial
+        )
+        .is_err()
+    );
+}
+
+/// Offline portability classification of a FrankenAccounting certificate family (`fa-oimc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificatePortability {
+    /// Independently verifiable offline by `fa-verify` from a self-contained bundle.
+    Portable { verifier: &'static str },
+    /// Explicitly book-only: must be replayed against its retained book via `fa replay`.
+    BookOnly { reason: &'static str },
+}
+
+/// Canonical entry in the certificate-family portability catalog (`fa-oimc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertificateFamilySpec {
+    pub family: &'static str,
+    pub format_prefixes: &'static [&'static [u8]],
+    pub portability: CertificatePortability,
+}
+
+/// Complete catalog of all 25 FrankenAccounting certificate families (`fa-oimc`):
+/// every family is either independently verifiable offline by `fa-verify` or
+/// explicitly named as book-only with a concrete reason.
+pub const CERTIFICATE_FAMILIES: &[CertificateFamilySpec] = &[
+    CertificateFamilySpec {
+        family: "native",
+        format_prefixes: &[b"fa:report-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_report_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "summary",
+        format_prefixes: &[b"fa:summary-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_summary_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "effective-date-aging",
+        format_prefixes: &[b"fa:aging-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_aging_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "lots",
+        format_prefixes: &[b"fa:lots-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_lots_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "due-date-aging",
+        format_prefixes: &[b"fa:due-date-aging-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_due_date_aging_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "roll-forward",
+        format_prefixes: &[b"fa:roll-forward-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_roll_forward_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "equity-roll-forward",
+        format_prefixes: &[b"fa:equity-roll-forward-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_equity_roll_forward_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "equity-roll-forward-diff",
+        format_prefixes: &[b"fa:equity-roll-forward-diff-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_equity_roll_forward_diff_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "external-feed-reconciliation",
+        format_prefixes: &[b"fa:external-feed-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_external_feed_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "native-subledger-reconciliation",
+        format_prefixes: &[b"fa:native-subledger-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_native_subledger_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "cash-flow",
+        format_prefixes: &[b"fa:cash-flow-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_cash_flow_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "indirect-cash-flow",
+        format_prefixes: &[b"fa:indirect-cash-flow-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_indirect_cash_flow_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "aging-reconciliation",
+        format_prefixes: &[b"fa:aging-reconciliation-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_aging_reconciliation_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "due-date-aging-reconciliation",
+        format_prefixes: &[b"fa:due-date-aging-reconciliation-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_due_date_aging_reconciliation_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "procedure",
+        format_prefixes: &[b"fa:procedure-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_procedure_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "statement-diff",
+        format_prefixes: &[
+            b"fa:statement-diff-certificate:v",
+            b"fa:functional-statement-diff-certificate:v",
+            b"fa:custom-statement-diff-certificate:v",
+            b"fa:functional-custom-statement-diff-certificate:v",
+        ],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_statement_diff_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "statement-trace",
+        format_prefixes: &[
+            b"fa:statement-trace-certificate:v",
+            b"fa:functional-statement-trace-certificate:v",
+            b"fa:custom-statement-trace-certificate:v",
+            b"fa:functional-custom-statement-trace-certificate:v",
+        ],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_statement_trace_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "aging-portfolio",
+        format_prefixes: &[b"fa:aging-portfolio-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_aging_portfolio_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "split-cash-flow",
+        format_prefixes: &[b"fa:cash-flow-split-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_cash_flow_split_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "policy-cash-flow",
+        format_prefixes: &[b"fa:cash-flow-policy-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::verify_cash_flow_policy_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "scenario-diff",
+        format_prefixes: &[b"fa:scenario-diff-certificate:v"],
+        portability: CertificatePortability::Portable {
+            verifier: "fa_verify::report::scenario::verify_scenario_diff_bundle",
+        },
+    },
+    CertificateFamilySpec {
+        family: "draft-diff",
+        format_prefixes: &[b"fa:draft-diff-certificate:v"],
+        portability: CertificatePortability::BookOnly {
+            reason: "replays an unpromoted draft rehearsal against the live book's draft store; no standalone portable bundle producer exists",
+        },
+    },
+    CertificateFamilySpec {
+        family: "close-run-rehearsal",
+        format_prefixes: &[b"fa:close-run-rehearsal-certificate:v"],
+        portability: CertificatePortability::BookOnly {
+            reason: "rehearses a reviewed close-run task graph against the live book; replay against the retained book via `fa replay`",
+        },
+    },
+    CertificateFamilySpec {
+        family: "query",
+        format_prefixes: &[b"fa:query-certificate:v"],
+        portability: CertificatePortability::BookOnly {
+            reason: "replays a GQL profile query against the retained book's graph store; no standalone portable bundle producer exists",
+        },
+    },
+    CertificateFamilySpec {
+        family: "access-log",
+        format_prefixes: &[b"fa:access-log-certificate:v"],
+        portability: CertificatePortability::BookOnly {
+            reason: "replays a private access-log selection against the retained book's access stream; never exported as a public portable report bundle",
+        },
+    },
+];
+
+/// Look up a certificate family's offline portability specification by canonical family name.
+#[must_use]
+pub fn certificate_family_portability(family: &str) -> Option<&'static CertificateFamilySpec> {
+    CERTIFICATE_FAMILIES
+        .iter()
+        .find(|spec| spec.family == family)
+}
+
+/// Classify a certificate format tag into its canonical [`CertificateFamilySpec`].
+#[must_use]
+pub fn classify_certificate_tag(tag: &[u8]) -> Option<&'static CertificateFamilySpec> {
+    CERTIFICATE_FAMILIES.iter().find(|spec| {
+        spec.format_prefixes
+            .iter()
+            .any(|prefix| tag.starts_with(prefix))
+    })
+}
+
+/// Check whether `tag` belongs to an offline-portable certificate family; refuses
+/// explicitly named book-only families with their reason and refuses unknown tags.
+pub fn require_portable_certificate_tag(
+    tag: &[u8],
+) -> Result<&'static CertificateFamilySpec, ReportError> {
+    let Some(spec) = classify_certificate_tag(tag) else {
+        return Err(ReportError {
+            predicate: "certificate_portability",
+            detail: format!(
+                "unregistered certificate format tag: {}",
+                String::from_utf8_lossy(tag)
+            ),
+        });
+    };
+    match spec.portability {
+        CertificatePortability::Portable { .. } => Ok(spec),
+        CertificatePortability::BookOnly { reason } => Err(ReportError {
+            predicate: "certificate_portability",
+            detail: format!(
+                "certificate family `{}` is book-only and has no offline portable verifier: {reason}",
+                spec.family
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_certificate_family_is_portable_or_named_as_book_only() {
+    use std::collections::BTreeSet;
+
+    // Exact canonical roster of all 25 ReportArtifactFamily names.
+    const ALL_FAMILIES: &[&str] = &[
+        "native",
+        "summary",
+        "effective-date-aging",
+        "lots",
+        "due-date-aging",
+        "roll-forward",
+        "equity-roll-forward",
+        "equity-roll-forward-diff",
+        "external-feed-reconciliation",
+        "native-subledger-reconciliation",
+        "cash-flow",
+        "indirect-cash-flow",
+        "aging-reconciliation",
+        "due-date-aging-reconciliation",
+        "procedure",
+        "statement-diff",
+        "statement-trace",
+        "aging-portfolio",
+        "split-cash-flow",
+        "policy-cash-flow",
+        "scenario-diff",
+        "draft-diff",
+        "close-run-rehearsal",
+        "query",
+        "access-log",
+    ];
+
+    assert_eq!(CERTIFICATE_FAMILIES.len(), ALL_FAMILIES.len());
+    let mut seen_names = BTreeSet::new();
+    let mut seen_prefixes = BTreeSet::new();
+    let mut portable_count = 0usize;
+    let mut book_only_count = 0usize;
+
+    for &family in ALL_FAMILIES {
+        assert!(seen_names.insert(family), "duplicate family {family}");
+        let spec = certificate_family_portability(family)
+            .unwrap_or_else(|| panic!("family `{family}` missing from CERTIFICATE_FAMILIES"));
+        assert!(!spec.format_prefixes.is_empty(), "{family}");
+        for &prefix in spec.format_prefixes {
+            assert!(
+                seen_prefixes.insert(prefix),
+                "duplicate format prefix {:?}",
+                String::from_utf8_lossy(prefix)
+            );
+            let mut sample_tag = prefix.to_vec();
+            sample_tag.push(b'1');
+            assert_eq!(
+                classify_certificate_tag(&sample_tag),
+                Some(spec),
+                "tag {:?} did not classify to {family}",
+                String::from_utf8_lossy(&sample_tag)
+            );
+            match spec.portability {
+                CertificatePortability::Portable { verifier } => {
+                    assert!(
+                        verifier.starts_with("fa_verify::report::"),
+                        "{family}: invalid verifier `{verifier}`"
+                    );
+                    assert_eq!(
+                        require_portable_certificate_tag(&sample_tag).expect("portable"),
+                        spec
+                    );
+                }
+                CertificatePortability::BookOnly { reason } => {
+                    assert!(
+                        !reason.trim().is_empty(),
+                        "{family}: empty book-only reason"
+                    );
+                    let err = require_portable_certificate_tag(&sample_tag)
+                        .expect_err("book-only family must not pass portable check");
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("book-only") && msg.contains(family),
+                        "{family}: unexpected book-only error: {msg}"
+                    );
+                }
+            }
+        }
+        match spec.portability {
+            CertificatePortability::Portable { .. } => portable_count += 1,
+            CertificatePortability::BookOnly { .. } => book_only_count += 1,
+        }
+    }
+    assert_eq!(portable_count, 21);
+    assert_eq!(book_only_count, 4);
+
+    // Real compiled wire constants in fa-verify classify to their expected Portable families.
+    for (tag, expected_family) in [
+        (certificate::CERTIFICATE_FORMAT.as_slice(), "native"),
+        (
+            certificate::FUNCTIONAL_CERTIFICATE_FORMAT.as_slice(),
+            "native",
+        ),
+        (summary::CERTIFICATE_FORMAT, "summary"),
+        (due_date::CERTIFICATE_FORMAT, "due-date-aging"),
+        (lots::CERTIFICATE_FORMAT, "lots"),
+        (lots::CERTIFICATE_FORMAT_V2, "lots"),
+        (roll_forward::CERTIFICATE_FORMAT, "roll-forward"),
+        (equity::CERTIFICATE_FORMAT, "equity-roll-forward"),
+        (cash_flow::FORMAT, "cash-flow"),
+        (reconciliation::CERTIFICATE_FORMAT, "aging-reconciliation"),
+        (
+            due_date_reconciliation::CERTIFICATE_FORMAT,
+            "due-date-aging-reconciliation",
+        ),
+    ] {
+        let spec = require_portable_certificate_tag(tag).expect("compiled tag must be portable");
+        assert_eq!(spec.family, expected_family);
+    }
+
+    // Planted negative: an unknown/unregistered certificate tag is refused rather than defaulted.
+    assert!(classify_certificate_tag(b"fa:unknown-certificate:v1").is_none());
+    let err = require_portable_certificate_tag(b"fa:unknown-certificate:v1")
+        .expect_err("unknown certificate tag must be refused");
+    assert!(err.to_string().contains("unregistered"), "{err}");
 }

@@ -244,7 +244,7 @@ impl BookParameters {
     fn entity(&self, dimensions: &[(u32, u128)]) -> Result<Option<String>, ReportError> {
         if dimensions
             .iter()
-            .any(|(kind, _)| !matches!(kind, 1..=9 | 12))
+            .any(|(kind, _)| super::dimension::dimension_closing_treatment(*kind).is_none())
         {
             return Err(failed(
                 "supported_report",
@@ -339,6 +339,9 @@ fn add_cells(
         if selected.is_some_and(|mask| !mask[ordinal]) {
             continue;
         }
+        let Some(amount) = amount else {
+            continue;
+        };
         let key = (leg.account, base, entity.clone());
         let cell = cells
             .entry(key.clone())
@@ -413,6 +416,9 @@ fn contribution(
         if selected.is_some_and(|mask| !mask[ordinal]) {
             continue;
         }
+        let Some(amount) = amount else {
+            continue;
+        };
         let mut w = Writer::default();
         w.fixed(&previous)
             .u64(seq)
@@ -524,7 +530,7 @@ pub(super) fn consolidation_amounts(
     legs: &[Vec<Leg>],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
-) -> Result<BTreeMap<usize, Vec<i128>>, ReportError> {
+) -> Result<BTreeMap<usize, Vec<Option<i128>>>, ReportError> {
     let (_, checked) = sources(
         cert,
         registry,
@@ -545,8 +551,9 @@ pub(super) fn consolidation_amounts(
 
 /// Reproduce every retained valuation before a statement selects its columns.
 /// Preserve entry positions and lineage while replacing native amounts only
-/// with independently checked functional amounts. Both fixed and company
-/// definitions use this boundary, including the same complete Rate closure.
+/// with independently checked functional amounts. A quantity leg has none and
+/// is left out. Both fixed and company definitions use this boundary,
+/// including the same complete Rate closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn statement_legs(
     cert: &Certificate<'_>,
@@ -592,11 +599,13 @@ pub(super) fn statement_legs(
         valued_legs[index] = native
             .iter()
             .zip(entry.amounts)
-            .map(|(leg, amount)| Leg {
-                debit: leg.debit,
-                account: leg.account,
-                unit: spec.base,
-                mantissa: amount,
+            .filter_map(|(leg, amount)| {
+                Some(Leg {
+                    debit: leg.debit,
+                    account: leg.account,
+                    unit: spec.base,
+                    mantissa: amount?,
+                })
             })
             .collect();
     }
@@ -1036,4 +1045,4 @@ fn output(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

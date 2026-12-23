@@ -116,13 +116,16 @@ pub const BUNDLE_FORMAT: &[u8] = b"fa:bundle:v1";
 pub const BUNDLE_DIGEST_DOMAIN: &[u8] = b"fa:bundle:v1";
 /// The fa-verify formats this verifier implements: 1.0, 1.1 (cited
 /// approvals), 1.2 (scoped balances' whole-prefix payload disclosure, with
-/// approval/key sections whether or not the selected entries cite any), and
-/// 1.3 (per-entry `fa:closure:v1` provenance closures; bead `fa-ge0y`).
+/// approval/key sections whether or not the selected entries cite any), 1.3
+/// (per-entry `fa:closure:v1` provenance closures; bead `fa-ge0y`), and 1.4
+/// (signed connector transcript proofs on document stubs + WitnessPolicy
+/// inclusion leaves; bead `fa-r8zg.25`).
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MINOR: u16 = 0;
 pub const FORMAT_MINOR_APPROVALS: u16 = 1;
 pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
 pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
+pub const FORMAT_MINOR_CONNECTOR_PROOFS: u16 = 4;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -224,11 +227,13 @@ pub struct Summary {
     pub balances: Vec<(Vec<u8>, u16)>,
     /// Format 1.1/1.2/1.3's approval section; `None` in 1.0.
     pub approvals: Option<ApprovalSummary>,
-    /// Format 1.3's provenance-closure section (`fa:closure:v1`); `None` in 1.0–1.2.
+    /// Format 1.3/1.4's provenance-closure section (`fa:closure:v1`); `None` in 1.0–1.2.
     pub closures: Option<ClosureSummary>,
+    /// Format 1.4's signed connector provenance section (`fa:connector-attestation:v1`).
+    pub connector_proofs: Option<ConnectorProofSummary>,
 }
 
-/// What a 1.1/1.2/1.3 bundle carries for its cited approvals.
+/// What a 1.1/1.2/1.3/1.4 bundle carries for its cited approvals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApprovalSummary {
     pub records: u64,
@@ -237,12 +242,19 @@ pub struct ApprovalSummary {
     pub key_records: u64,
 }
 
-/// What a 1.3 bundle carries for per-entry `fa:closure:v1` provenance closures.
+/// What a 1.3/1.4 bundle carries for per-entry `fa:closure:v1` provenance closures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClosureSummary {
     pub entries: u64,
     pub members: u64,
     pub supplements: u64,
+}
+
+/// What a 1.4 bundle carries for signed connector transcript proofs (`fa-r8zg.25`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorProofSummary {
+    pub stubs: u64,
+    pub policy_records: u64,
 }
 
 /// The civil date of a day count since 1970-01-01 (proleptic Gregorian).
@@ -302,7 +314,10 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
     });
     let scoped_balances = !matches!(m.scope, BundleScope::Prefix) && !summary.balances.is_empty();
     let disclosure = if summary.format.1 == FORMAT_MINOR_DISCLOSURE
-        || (summary.format.1 == FORMAT_MINOR_PROVENANCE && scoped_balances)
+        || (matches!(
+            summary.format.1,
+            FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS
+        ) && scoped_balances)
     {
         format!(
             "- Payload disclosure: whole_checkpoint_prefix; all {} distinct checkpoint journal record payloads, including records outside the entry selection, evidence and access records. Each balance proof also carries any required migration witnesses.\n",
@@ -315,6 +330,12 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
         format!(
             "- Provenance closures: {} entries, {} members, {} supplements (fa:closure:v1)\n",
             c.entries, c.members, c.supplements
+        )
+    });
+    let connector_proofs = summary.connector_proofs.map_or_else(String::new, |c| {
+        format!(
+            "- Connector proofs: {} stubs authenticated against {} witness policy records (fa:connector-attestation:v1)\n",
+            c.stubs, c.policy_records
         )
     });
     format!(
@@ -333,6 +354,7 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
          {disclosure}\
          {approvals}\
          {provenance}\
+         {connector_proofs}\
          \n\
          Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
          \n\
@@ -385,7 +407,7 @@ impl fmt::Display for BundleError {
             Self::Format => write!(f, "not an `fa:bundle:v1` evidence bundle"),
             Self::Version { major, minor } => write!(
                 f,
-                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS}, {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE} and {FORMAT_MAJOR}.{FORMAT_MINOR_PROVENANCE} only — use a verifier that implements {major}.{minor}"
+                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS}, {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE}, {FORMAT_MAJOR}.{FORMAT_MINOR_PROVENANCE} and {FORMAT_MAJOR}.{FORMAT_MINOR_CONNECTOR_PROOFS} only — use a verifier that implements {major}.{minor}"
             ),
             Self::Decode(e) => write!(f, "{e}"),
             Self::TrustedKey {
@@ -461,6 +483,7 @@ struct Stub<'a> {
     length: u64,
     chunk_root: Digest,
     inline: Option<&'a [u8]>,
+    connector_proof: Option<&'a [u8]>,
 }
 
 struct Item<'a> {
@@ -493,8 +516,10 @@ struct Parsed<'a> {
     approvals: Vec<&'a [u8]>,
     /// Format 1.1/1.2/1.3: their signers' key generations.
     key_leaves: Vec<approvals::KeyLeaf<'a>>,
-    /// Format 1.3: per-entry provenance closures (`fa:closure:v1`).
+    /// Format 1.3/1.4: per-entry provenance closures (`fa:closure:v1`).
     closures: Vec<closures::ClosureItem>,
+    /// Format 1.4: checkpoint-included WitnessPolicy leaves (`TrustAnchorSet`).
+    witness_policy_leaves: Vec<connector::WitnessPolicyLeaf<'a>>,
     manifest_md: &'a [u8],
 }
 
@@ -544,8 +569,9 @@ fn read_manifest(r: &mut Reader<'_>) -> Result<Manifest, DecodeError> {
     })
 }
 
-fn read_stubs<'a>(r: &mut Reader<'a>) -> Result<Vec<Stub<'a>>, DecodeError> {
-    let n = r.count(MAX_STUBS, 32 + 1 + 8 + 32 + 1, "entry.stubs")?;
+fn read_stubs<'a>(r: &mut Reader<'a>, minor: u16) -> Result<Vec<Stub<'a>>, DecodeError> {
+    let min_stub = 32 + 1 + 8 + 32 + 1 + usize::from(minor == FORMAT_MINOR_CONNECTOR_PROOFS);
+    let n = r.count(MAX_STUBS, min_stub, "entry.stubs")?;
     let mut stubs: Vec<Stub<'a>> = Vec::with_capacity(n);
     for _ in 0..n {
         let doc_commit = r.fixed("stub.doc_commit")?;
@@ -557,6 +583,15 @@ fn read_stubs<'a>(r: &mut Reader<'a>) -> Result<Vec<Stub<'a>>, DecodeError> {
         } else {
             None
         };
+        let connector_proof =
+            if minor == FORMAT_MINOR_CONNECTOR_PROOFS && r.present("stub.connector_proof")? {
+                Some(r.bytes(
+                    connector::MAX_CONNECTOR_ATTESTATION_BYTES,
+                    "stub.connector_proof",
+                )?)
+            } else {
+                None
+            };
         if stubs.last().is_some_and(|s| s.doc_commit >= doc_commit) {
             return Err(r.error("entry.stubs", Reason::Unsorted));
         }
@@ -566,6 +601,7 @@ fn read_stubs<'a>(r: &mut Reader<'a>) -> Result<Vec<Stub<'a>>, DecodeError> {
             length,
             chunk_root,
             inline,
+            connector_proof,
         });
     }
     Ok(stubs)
@@ -585,6 +621,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
                 | FORMAT_MINOR_APPROVALS
                 | FORMAT_MINOR_DISCLOSURE
                 | FORMAT_MINOR_PROVENANCE
+                | FORMAT_MINOR_CONNECTOR_PROOFS
         )
     {
         return Err(BundleError::Version { major, minor });
@@ -610,7 +647,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
         let leaf_index = r.u64("entry.leaf_index")?;
         let proposal_len = usize::try_from(r.u32("entry.proposal_len")?).unwrap_or(usize::MAX);
         let record = r.bytes(crate::envelope::MAX_RECORD_BYTES, "entry.record")?;
-        let stubs = read_stubs(&mut r)?;
+        let stubs = read_stubs(&mut r, minor)?;
         if entries.last().is_some_and(|e| e.leaf_index >= leaf_index) {
             return Err(r.error("bundle.entries", Reason::Unsorted).into());
         }
@@ -638,8 +675,16 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
     } else {
         (Vec::new(), Vec::new())
     };
-    let closures = if minor == FORMAT_MINOR_PROVENANCE {
+    let closures = if matches!(
+        minor,
+        FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS
+    ) {
         closures::read_closures(&mut r)?
+    } else {
+        Vec::new()
+    };
+    let witness_policy_leaves = if minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+        connector::read_witness_policy_leaves(&mut r)?
     } else {
         Vec::new()
     };
@@ -655,6 +700,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
         approvals,
         key_leaves,
         closures,
+        witness_policy_leaves,
         manifest_md,
     })
 }
@@ -1003,7 +1049,9 @@ pub(crate) fn verify_bundle_observing(
                 .count() as u64,
             key_records: p.key_leaves.len() as u64,
         }),
-        closures: (p.format.1 == FORMAT_MINOR_PROVENANCE).then(|| ClosureSummary {
+        closures: (p.format.1 == FORMAT_MINOR_PROVENANCE
+            || (p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS && !p.closures.is_empty()))
+        .then(|| ClosureSummary {
             entries: p.closures.len() as u64,
             members: p.closures.iter().map(|c| c.members.len() as u64).sum(),
             supplements: p
@@ -1012,6 +1060,17 @@ pub(crate) fn verify_bundle_observing(
                 .flat_map(|c| &c.members)
                 .filter(|m| m.kind == closures::KIND_SUPPLEMENT)
                 .count() as u64,
+        }),
+        connector_proofs: (p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS).then(|| {
+            ConnectorProofSummary {
+                stubs: p
+                    .entries
+                    .iter()
+                    .flat_map(|e| &e.stubs)
+                    .filter(|s| s.connector_proof.is_some())
+                    .count() as u64,
+                policy_records: p.witness_policy_leaves.len() as u64,
+            }
         }),
     };
     let mut checks = Vec::new();
@@ -1209,7 +1268,10 @@ pub(crate) fn verify_bundle_observing(
     let scoped_balances =
         !matches!(p.manifest.scope, BundleScope::Prefix) && !p.balances.is_empty();
     if p.format.1 == FORMAT_MINOR_DISCLOSURE
-        || (p.format.1 == FORMAT_MINOR_PROVENANCE && scoped_balances)
+        || (matches!(
+            p.format.1,
+            FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS
+        ) && scoped_balances)
     {
         let grade = if !manifest_authenticated {
             Grade::Unrun("the disclosure manifest did not verify".to_string())
@@ -1236,7 +1298,9 @@ pub(crate) fn verify_bundle_observing(
     // Format 1.3 carries per-entry provenance closures in addition to approvals
     // and (when scoped_balances is true) whole-prefix payload disclosure.
     if citations_authenticated {
-        let expected = if p.format.1 == FORMAT_MINOR_PROVENANCE {
+        let expected = if p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS {
+            FORMAT_MINOR_CONNECTOR_PROOFS
+        } else if p.format.1 == FORMAT_MINOR_PROVENANCE {
             FORMAT_MINOR_PROVENANCE
         } else if scoped_balances {
             FORMAT_MINOR_DISCLOSURE
@@ -1281,7 +1345,9 @@ pub(crate) fn verify_bundle_observing(
         ));
     }
 
-    if p.format.1 == FORMAT_MINOR_PROVENANCE {
+    if p.format.1 == FORMAT_MINOR_PROVENANCE
+        || (p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS && !p.closures.is_empty())
+    {
         checks.extend(closures::closure_checks(
             &p.manifest.book_id,
             p.manifest.through_seq,
@@ -1290,6 +1356,16 @@ pub(crate) fn verify_bundle_observing(
             &record_passed,
             &p.approvals,
             &p.closures,
+        ));
+    }
+
+    if p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS {
+        checks.extend(connector::connector_checks(
+            &p.manifest.book_id,
+            signed.as_ref(),
+            scoped.as_ref(),
+            &p.entries,
+            &p.witness_policy_leaves,
         ));
     }
 
@@ -1361,16 +1437,16 @@ mod tests {
         assert_eq!(e, BundleError::Version { major: 2, minor: 0 });
         assert!(
             e.to_string()
-                .contains("implements 1.0, 1.1, 1.2 and 1.3 only"),
+                .contains("implements 1.0, 1.1, 1.2, 1.3 and 1.4 only"),
             "{e}"
         );
-        let mut v1_4 = v2.clone();
-        v1_4.truncate(v1_4.len() - 4);
-        v1_4.extend_from_slice(&1u16.to_le_bytes());
-        v1_4.extend_from_slice(&4u16.to_le_bytes());
+        let mut v1_5 = v2.clone();
+        v1_5.truncate(v1_5.len() - 4);
+        v1_5.extend_from_slice(&1u16.to_le_bytes());
+        v1_5.extend_from_slice(&5u16.to_le_bytes());
         assert_eq!(
-            verify_bundle(&v1_4, &[], None).unwrap_err(),
-            BundleError::Version { major: 1, minor: 4 }
+            verify_bundle(&v1_5, &[], None).unwrap_err(),
+            BundleError::Version { major: 1, minor: 5 }
         );
     }
 
@@ -1386,8 +1462,676 @@ mod tests {
     }
 }
 
+/// Acceptance test (`fa-r8zg.25`): `fa-verify` independently checks a format
+/// 1.4 bundle's signed `Connector` provenance proof on `DocumentStub` against
+/// the checkpoint-included `WitnessPolicy` (`TrustAnchorSet`) offline without
+/// the book — accepting a valid scoped connector proof and rejecting wrong key,
+/// wrong key purpose, another book's signature, 1-byte transcript alteration,
+/// out-of-scope kind/party/account, and replayed sequence numbers.
+#[cfg(test)]
+#[test]
+fn connector_grade_is_checked_offline() {
+    use crate::checkpoint::witness::{
+        KEY_PURPOSE_CHECKPOINT_WITNESS, KEY_PURPOSE_CONNECTOR, KEY_PURPOSE_DOCUMENT_SIGNER,
+        WITNESS_POLICY_DOMAIN, WITNESS_POLICY_VERSION_V3,
+    };
+    use crate::checkpoint::{
+        CHECKPOINT_BODY_DOMAIN, CHECKPOINT_OID_DOMAIN, CHECKPOINT_SIGNATURE_DOMAIN,
+    };
+    use crate::codec::Writer;
+    use crate::ed25519::sign_for_test;
+    use crate::envelope::{ENTRY_DIGEST_DOMAIN, KIND_ENTRY, PROPOSAL_DIGEST_DOMAIN};
+    use crate::principal_keys::framed;
+    use crate::tree::{leaf_hash, node_hash};
+
+    let book_id = [0x44u8; 16];
+    let branch_id = [0u8; 16];
+    let doc_kind_bank: u8 = 3; // BankStatement
+    let doc_kind_invoice: u8 = 1; // Invoice
+
+    let pub_seed = [0x11u8; 32];
+    let wit_seed = [0x22u8; 32];
+    let doc_seed = [0x33u8; 32];
+    let conn_seed = [0x44u8; 32];
+    let rogue_seed = [0x55u8; 32];
+    let (pub_pk, _) = sign_for_test(&pub_seed, b"init");
+    let (wit_pk, _) = sign_for_test(&wit_seed, b"init");
+    let (doc_pk, _) = sign_for_test(&doc_seed, b"init");
+    let (conn_pk, _) = sign_for_test(&conn_seed, b"init");
+    let (_rogue_pk, _) = sign_for_test(&rogue_seed, b"init");
+
+    // 1. Build canonical v3 WitnessPolicy (TrustAnchorSet) with separate
+    //    checkpoint_witness, document_signer, and scoped connector anchors.
+    let mut anchors = vec![
+        (
+            signer_key_id(&wit_pk),
+            wit_pk,
+            "audit-witness",
+            KEY_PURPOSE_CHECKPOINT_WITNESS,
+            Vec::<u8>::new(),
+            None::<&str>,
+            None::<(&str, Vec<u8>, Vec<&str>, Vec<&str>)>,
+        ),
+        (
+            signer_key_id(&doc_pk),
+            doc_pk,
+            "bank-doc-signer",
+            KEY_PURPOSE_DOCUMENT_SIGNER,
+            vec![doc_kind_bank],
+            Some("acme-bank"),
+            None,
+        ),
+        (
+            signer_key_id(&conn_pk),
+            conn_pk,
+            "acme-connector",
+            KEY_PURPOSE_CONNECTOR,
+            Vec::new(),
+            None,
+            Some((
+                "fa-import",
+                vec![doc_kind_bank],
+                vec!["acme-bank"],
+                vec!["1010"],
+            )),
+        ),
+    ];
+    anchors.sort_by_key(|a| a.0);
+
+    let mut wp = Writer::default();
+    wp.u16(WITNESS_POLICY_VERSION_V3)
+        .fixed(&book_id)
+        .fixed(&branch_id)
+        .u32(0)
+        .u8(0) // previous_policy_oid = None
+        .u16(1) // quorum = 1
+        .count(anchors.len());
+    for (_, pk, label, purposes, dkinds, party, scope) in &anchors {
+        wp.fixed(pk)
+            .bytes(label.as_bytes())
+            .u8(*purposes)
+            .count(dkinds.len());
+        for &k in dkinds {
+            wp.u8(k);
+        }
+        match party {
+            Some(p) => {
+                wp.u8(1).bytes(p.as_bytes());
+            }
+            None => {
+                wp.u8(0);
+            }
+        }
+        match scope {
+            Some((cname, ckinds, parties, accts)) => {
+                wp.u8(1).bytes(cname.as_bytes()).count(ckinds.len());
+                for &k in ckinds {
+                    wp.u8(k);
+                }
+                wp.count(parties.len());
+                for p in parties {
+                    wp.bytes(p.as_bytes());
+                }
+                wp.count(accts.len());
+                for a in accts {
+                    wp.bytes(a.as_bytes());
+                }
+            }
+            None => {
+                wp.u8(0);
+            }
+        }
+    }
+    wp.u8(0) // overlap_through_seq = None
+        .bytes(b"Enroll scoped connector key");
+    let wp_bytes = wp.buf;
+    let wp_oid = framed(WITNESS_POLICY_DOMAIN, &[&wp_bytes]);
+
+    // Helper: wrap proposal bytes into a complete fa:entry:v1 record + LeafEnvelope.
+    let make_entry_leaf = |proposal: &[u8],
+                           commit_seq: u64,
+                           class: u16,
+                           eff_day: Option<i32>,
+                           accounts: &[u128],
+                           units: &[u32]|
+     -> (Vec<u8>, usize, Vec<u8>) {
+        let proposal_digest = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[proposal]);
+        let mut env_w = Writer::default();
+        env_w.u8(0).count(0); // envelope: plan_certificate=None, approvals=[]
+        let envelope_part = env_w.buf;
+        let entry_digest = hash_parts(ENTRY_DIGEST_DOMAIN, &[&proposal_digest, &envelope_part]);
+        let mut record = Vec::with_capacity(proposal.len() + envelope_part.len() + 64);
+        record.extend_from_slice(proposal);
+        record.extend_from_slice(&envelope_part);
+        record.extend_from_slice(&proposal_digest);
+        record.extend_from_slice(&entry_digest);
+
+        let mut leaf_w = Writer::default();
+        leaf_w
+            .u8(KIND_ENTRY)
+            .fixed(&book_id)
+            .fixed(&branch_id)
+            .u64(commit_seq)
+            .u32(0)
+            .fixed(&entry_digest)
+            .u16(class);
+        match eff_day {
+            Some(day) => {
+                leaf_w.u8(1).i32(day);
+            }
+            None => {
+                leaf_w.u8(0);
+            }
+        }
+        leaf_w.count(accounts.len());
+        for a in accounts {
+            leaf_w.u128(*a);
+        }
+        leaf_w.count(units.len());
+        for u in units {
+            leaf_w.u32(*u);
+        }
+        (record, proposal.len(), leaf_w.buf)
+    };
+
+    // Helper: write a plain fa:entry:v1 Erasable field (digest + opt subject + nonce + bytes).
+    let write_erasable = |w: &mut Writer, text: &[u8]| {
+        w.fixed(&[0u8; 32]).u8(0).fixed(&[0u8; 24]).bytes(text);
+    };
+
+    // Leaf 0: PolicyControl (class 18) activating WitnessPolicy (SchemaChange kind 31).
+    let mut wp_prop = Writer::default();
+    wp_prop
+        .u16(1) // schema_major
+        .u16(1) // schema_minor (EXTENSIONS_MINOR)
+        .fixed(&book_id)
+        .fixed(&branch_id)
+        .u16(18) // EntryClass::POLICY_CONTROL
+        .i32(20_513) // effective_date 2026-03-01
+        .u8(0); // document_date = None
+    write_erasable(&mut wp_prop, b"Activate witness policy");
+    wp_prop
+        .u8(0) // effective_period = None
+        .count(0) // legs = []
+        .u8(1) // control = Some
+        .u8(1) // ControlPayload::SchemaChange
+        .u16(31) // SCHEMA_CHANGE_WITNESS_POLICY
+        .bytes(&wp_bytes)
+        .count(0) // unit_totals = []
+        .u8(0) // base_totals = None
+        .bytes(b"wp-0") // idempotency_key
+        .u8(3) // EntryOrigin::Control
+        .u16(3) // ControlKind::POLICY_ACTIVATION
+        .fixed(&wp_oid)
+        .u128(101) // principal_ref
+        .u8(0) // session_ref = None
+        .count(0) // evidence = []
+        .count(0) // supersession = []
+        .u8(0) // pending = None
+        .count(0) // external_ids = []
+        .count(0) // tags = []
+        .count(0); // extensions = []
+    let (wp_record, wp_prop_len, wp_env) = make_entry_leaf(&wp_prop.buf, 1, 18, None, &[], &[]);
+
+    // Helper: build an Original entry leaf citing 1 or 2 bank statements,
+    // sign a 2-leaf checkpoint over [wp_leaf, entry_leaf], and assemble a
+    // canonical format 1.4 bundle.
+    type DocCite<'a> = ([u8; 32], [u8; 32], u8, &'a [u8], Vec<u8>);
+    let build_v14_bundle = |docs: &[(&[u8], u8, Vec<u8>)]| -> Vec<u8> {
+        // Build citations sorted by (oid, commit, role).
+        let mut cites: Vec<DocCite<'_>> = docs
+            .iter()
+            .map(|(bytes, kind, proof_bytes)| {
+                let c = commit_of(*kind, bytes.len() as u64, &chunk_root(bytes));
+                let oid = framed(b"fa:oid:document:v1", &[&book_id, &c]);
+                (oid, c, *kind, *bytes, proof_bytes.clone())
+            })
+            .collect();
+        cites.sort_by_key(|x| (x.0, x.1));
+
+        let mut ep = Writer::default();
+        ep.u16(1)
+            .u16(1)
+            .fixed(&book_id)
+            .fixed(&branch_id)
+            .u16(1) // EntryClass::ORIGINAL
+            .i32(20_527) // 2026-03-15
+            .u8(0); // document_date = None
+        write_erasable(&mut ep, b"Connector bank statement entry");
+        ep.u8(1).bytes(b"cal").bytes(b"2026-03").count(2);
+        // Leg 0: Debit 1010 USD 100.00 (side, account, amount, base_amount, dims, memo, settles)
+        ep.u8(0)
+            .u128(1010)
+            .u32(1)
+            .i128(10_000)
+            .u8(0) // base_amount = None
+            .count(0) // dimension_set = []
+            .u8(0) // memo = None
+            .count(0); // settles = []
+        // Leg 1: Credit 4000 USD 100.00
+        ep.u8(1)
+            .u128(4000)
+            .u32(1)
+            .i128(10_000)
+            .u8(0)
+            .count(0)
+            .u8(0)
+            .count(0);
+        ep.u8(0) // control = None
+            .count(1) // unit_totals
+            .u32(1)
+            .i128(10_000)
+            .i128(10_000)
+            .u8(0) // base_totals = None
+            .bytes(b"entry-conn-1")
+            .u8(0) // EntryOrigin::Intent
+            .fixed(&[0u8; 32])
+            .u16(1)
+            .u128(202)
+            .u8(0)
+            .count(cites.len());
+        for (oid, commit, _, _, _) in &cites {
+            ep.fixed(oid).fixed(commit).u8(1); // role = Source (1)
+        }
+        ep.count(0).u8(0).count(0).count(0).count(0);
+
+        let (entry_record, entry_prop_len, entry_env) =
+            make_entry_leaf(&ep.buf, 2, 1, Some(20_527), &[1010, 4000], &[1]);
+
+        let h0 = leaf_hash(&wp_env);
+        let h1 = leaf_hash(&entry_env);
+        let root = node_hash(&h0, &h1);
+
+        // Sign TransparencyCheckpoint over the 2-leaf tree.
+        let mut cp_body = Writer::default();
+        cp_body
+            .u16(1) // schema_major
+            .u16(0) // schema_minor
+            .fixed(&book_id)
+            .fixed(&branch_id)
+            .u64(2) // through_seq
+            .u64(2) // leaf_count
+            .fixed(&root)
+            .fixed(&[0u8; 32]) // state_oid
+            .fixed(&[0u8; 32]) // scope_index_root
+            .fixed(&[0u8; 32]) // substrate_chain_commitment
+            .u8(1)
+            .fixed(&wp_oid) // witness_policy_oid = Some(wp_oid)
+            .u8(0); // time_evidence_oid = None
+        let body_digest = hash_parts(CHECKPOINT_BODY_DOMAIN, &[&cp_body.buf]);
+        let mut sig_msg = CHECKPOINT_SIGNATURE_DOMAIN.to_vec();
+        sig_msg.extend_from_slice(&body_digest);
+        let (_, cp_sig) = sign_for_test(&pub_seed, &sig_msg);
+        let mut cp_bytes = cp_body.buf;
+        cp_bytes.extend_from_slice(&1u32.to_le_bytes());
+        cp_bytes.extend_from_slice(&signer_key_id(&pub_pk));
+        cp_bytes.extend_from_slice(&SCHEME_ED25519.to_le_bytes());
+        cp_bytes.extend_from_slice(&64u32.to_le_bytes());
+        cp_bytes.extend_from_slice(&cp_sig);
+        let cp_oid = hash_parts(CHECKPOINT_OID_DOMAIN, &[&cp_bytes]);
+
+        let mut stubs_sorted = cites;
+        stubs_sorted.sort_by_key(|x| x.1);
+
+        let manifest = Manifest {
+            book_id,
+            branch_id,
+            through_seq: 2,
+            leaf_count: 2,
+            checkpoint_oid: cp_oid,
+            scope: BundleScope::Entries(vec![1]),
+            completeness: Completeness::FilterAttested,
+        };
+        let summary = Summary {
+            format: (FORMAT_MAJOR, FORMAT_MINOR_CONNECTOR_PROOFS),
+            entries: 1,
+            documents: stubs_sorted.len() as u64,
+            inline: stubs_sorted.len() as u64,
+            balances: Vec::new(),
+            approvals: Some(ApprovalSummary {
+                records: 0,
+                signed: 0,
+                key_records: 0,
+            }),
+            closures: None,
+            connector_proofs: Some(ConnectorProofSummary {
+                stubs: stubs_sorted.len() as u64,
+                policy_records: 1,
+            }),
+        };
+
+        let mut b = Writer::default();
+        b.bytes(BUNDLE_FORMAT)
+            .u16(FORMAT_MAJOR)
+            .u16(FORMAT_MINOR_CONNECTOR_PROOFS)
+            .fixed(&book_id)
+            .fixed(&branch_id)
+            .u64(2)
+            .u64(2)
+            .fixed(&cp_oid)
+            .u8(SCOPE_ENTRIES)
+            .count(1)
+            .u64(1)
+            .u8(COMPLETENESS_FILTER_ATTESTED)
+            .bytes(&cp_bytes)
+            // ProofSection::Members (1 member: leaf 1, sibling h0)
+            .count(1)
+            .bytes(&entry_env)
+            .count(1)
+            .fixed(&h0)
+            // Entries (1 entry: leaf 1)
+            .count(1)
+            .u64(1)
+            .u32(u32::try_from(entry_prop_len).unwrap())
+            .bytes(&entry_record)
+            .count(stubs_sorted.len());
+        for (_, commit, kind, raw_doc, proof_bytes) in &stubs_sorted {
+            let root = chunk_root(raw_doc);
+            b.fixed(commit)
+                .u8(*kind)
+                .u64(raw_doc.len() as u64)
+                .fixed(&root)
+                .u8(1)
+                .bytes(raw_doc)
+                .u8(1)
+                .bytes(proof_bytes);
+        }
+        b.count(0) // balances = []
+            .count(0) // approvals = []
+            .count(0) // key_leaves = []
+            .count(0) // closures = []
+            // witness_policy_leaves (1 leaf: leaf 0, sibling h1)
+            .count(1)
+            .u64(0)
+            .bytes(&wp_env)
+            .count(1)
+            .fixed(&h1)
+            .u32(u32::try_from(wp_prop_len).unwrap())
+            .bytes(&wp_record)
+            .bytes(manifest_md(&manifest, &summary).as_bytes());
+        b.buf
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let make_att = |att_book: [u8; 16],
+                    sign_book: [u8; 16],
+                    seed: &[u8; 32],
+                    cname: &str,
+                    cver: &str,
+                    kind: u8,
+                    party: &str,
+                    acct: &str,
+                    doc: &[u8],
+                    transcript: &[u8],
+                    ts: i64,
+                    seq: u64|
+     -> Vec<u8> {
+        let commit = commit_of(kind, doc.len() as u64, &chunk_root(doc));
+        let td = framed(
+            b"fa:connector-transcript:v1",
+            &[cname.as_bytes(), cver.as_bytes(), &commit, transcript],
+        );
+        let msg = framed(
+            connector::CONNECTOR_SIGNATURE_DOMAIN,
+            &[
+                &sign_book,
+                cname.as_bytes(),
+                cver.as_bytes(),
+                &[kind],
+                party.as_bytes(),
+                acct.as_bytes(),
+                &commit,
+                &td,
+                &ts.to_le_bytes(),
+                &seq.to_le_bytes(),
+            ],
+        );
+        let (pk, sig) = sign_for_test(seed, &msg);
+        let mut w = Writer::default();
+        w.u16(connector::CONNECTOR_ATTESTATION_VERSION)
+            .fixed(&att_book)
+            .bytes(cname.as_bytes())
+            .bytes(cver.as_bytes())
+            .fixed(&pk)
+            .u8(kind)
+            .bytes(party.as_bytes())
+            .bytes(acct.as_bytes())
+            .fixed(&commit)
+            .fixed(&td)
+            .fixed(&ts.to_le_bytes())
+            .u64(seq)
+            .fixed(&sig);
+        w.buf
+    };
+
+    let doc_a = b"date,amount\n2026-03-15,100.00\n";
+    let doc_b = b"date,amount\n2026-03-16,200.00\n";
+
+    // Positive: valid scoped connector signature verifies completely offline!
+    let ok_att = make_att(
+        book_id,
+        book_id,
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "acme-bank",
+        "1010",
+        doc_a,
+        b"GET /bank/2026-03 -> 200 OK",
+        1_773_576_000,
+        1,
+    );
+    let ok_bundle = build_v14_bundle(&[(doc_a, doc_kind_bank, ok_att.clone())]);
+    let report = verify_bundle(&ok_bundle, &[pub_pk], None).expect("parse ok 1.4 bundle");
+    assert!(
+        report.verified(),
+        "valid format 1.4 connector bundle must verify offline: {:?}",
+        report.checks
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.check == "connector_provenance" && matches!(c.grade, Grade::Pass))
+    );
+
+    // Negative 1: wrong key (rogue key not in WitnessPolicy).
+    let rogue_att = make_att(
+        book_id,
+        book_id,
+        &rogue_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "acme-bank",
+        "1010",
+        doc_a,
+        b"tr-rogue",
+        1_773_576_000,
+        2,
+    );
+    let rogue_report = verify_bundle(
+        &build_v14_bundle(&[(doc_a, doc_kind_bank, rogue_att)]),
+        &[pub_pk],
+        None,
+    )
+    .unwrap();
+    assert!(!rogue_report.verified());
+
+    // Negative 2: wrong purpose (checkpoint_witness and document_signer keys).
+    for wrong_seed in [&wit_seed, &doc_seed] {
+        let wp_att = make_att(
+            book_id,
+            book_id,
+            wrong_seed,
+            "fa-import",
+            "1",
+            doc_kind_bank,
+            "acme-bank",
+            "1010",
+            doc_a,
+            b"tr-wrong-purpose",
+            1_773_576_000,
+            3,
+        );
+        let r = verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_bank, wp_att)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap();
+        assert!(!r.verified());
+        assert!(r.checks.iter().any(|c| {
+            c.check == "connector_provenance"
+                && matches!(&c.grade, Grade::Fail(m) if m.contains("connector purpose"))
+        }));
+    }
+
+    // Negative 3: another book's signature.
+    let other_book_att = make_att(
+        book_id,
+        [0x99u8; 16],
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "acme-bank",
+        "1010",
+        doc_a,
+        b"tr-other-book",
+        1_773_576_000,
+        4,
+    );
+    assert!(
+        !verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_bank, other_book_att)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap()
+        .verified()
+    );
+
+    // Negative 4: 1-byte tamper in signature / transcript digest.
+    let mut tampered_att = ok_att.clone();
+    let last = tampered_att.len() - 1;
+    tampered_att[last] ^= 0x01;
+    assert!(
+        !verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_bank, tampered_att)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap()
+        .verified()
+    );
+
+    // Negative 5: out-of-scope document kind, party, or account.
+    let bad_kind = make_att(
+        book_id,
+        book_id,
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_invoice,
+        "acme-bank",
+        "1010",
+        doc_a,
+        b"tr-bad-kind",
+        1_773_576_000,
+        5,
+    );
+    assert!(
+        !verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_invoice, bad_kind)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap()
+        .verified()
+    );
+    let bad_party = make_att(
+        book_id,
+        book_id,
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "other-bank",
+        "1010",
+        doc_a,
+        b"tr-bad-party",
+        1_773_576_000,
+        6,
+    );
+    assert!(
+        !verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_bank, bad_party)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap()
+        .verified()
+    );
+    let bad_acct = make_att(
+        book_id,
+        book_id,
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "acme-bank",
+        "9999",
+        doc_a,
+        b"tr-bad-acct",
+        1_773_576_000,
+        7,
+    );
+    assert!(
+        !verify_bundle(
+            &build_v14_bundle(&[(doc_a, doc_kind_bank, bad_acct)]),
+            &[pub_pk],
+            None,
+        )
+        .unwrap()
+        .verified()
+    );
+
+    // Negative 6: replayed sequence number across two distinct documents in one bundle.
+    let replay_b = make_att(
+        book_id,
+        book_id,
+        &conn_seed,
+        "fa-import",
+        "1",
+        doc_kind_bank,
+        "acme-bank",
+        "1010",
+        doc_b,
+        b"GET /bank/2026-03-16 -> 200 OK",
+        1_773_576_060,
+        1, // reuses sequence 1!
+    );
+    let replay_report = verify_bundle(
+        &build_v14_bundle(&[
+            (doc_a, doc_kind_bank, ok_att),
+            (doc_b, doc_kind_bank, replay_b),
+        ]),
+        &[pub_pk],
+        None,
+    )
+    .unwrap();
+    assert!(!replay_report.verified());
+    assert!(replay_report.checks.iter().any(|c| {
+        c.check == "connector_provenance"
+            && matches!(&c.grade, Grade::Fail(m) if m.contains("replay"))
+    }));
+}
+
 pub(crate) mod approvals;
 pub(crate) mod closures;
+pub(crate) mod connector;
 
 #[cfg(test)]
 mod balance_assurance;

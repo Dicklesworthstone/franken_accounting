@@ -22,7 +22,7 @@ use fa_verify::cli::{EXIT_IO, MAX_INPUT_BYTES};
 const PLACEHOLDER: &str = "\u{0}non-UTF-8 argument #";
 
 /// Commands only the library verifies.
-const LIBRARY_COMMANDS: [&str; 13] = [
+const LIBRARY_COMMANDS: [&str; 14] = [
     "access-log",
     "state",
     "checkpoint",
@@ -35,6 +35,7 @@ const LIBRARY_COMMANDS: [&str; 13] = [
     "saft",
     "multi-book",
     "solvency",
+    "filing-tieout",
     "witness",
 ];
 /// Commands both grammars verify; the raw grammar always names `--proof`.

@@ -839,6 +839,7 @@ impl<'a> Sources<'a> {
                 entity_b: b,
                 account_b: right.source,
                 entity_b_net: right.nominal,
+                difference_leg: None,
             };
             if left.activity.checked_add(right.activity) != Some(0)
                 || (!attributed && left.nominal.checked_add(right.nominal) != Some(0))

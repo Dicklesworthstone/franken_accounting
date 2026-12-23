@@ -38,6 +38,7 @@ pub struct ConsolidationPair {
     pub entity_b: Entity,
     pub account_b: u128,
     pub entity_b_net: i128,
+    pub difference_leg: Option<(u128, i128)>,
 }
 
 #[derive(Default)]
@@ -77,6 +78,20 @@ fn merge(
         }
         pair.entity_a_net = add(pair.entity_a_net, contribution.entity_a_net)?;
         pair.entity_b_net = add(pair.entity_b_net, contribution.entity_b_net)?;
+        pair.difference_leg = match (pair.difference_leg, contribution.difference_leg) {
+            (None, None) => None,
+            (None, Some((acct, delta))) => (delta != 0).then_some((acct, delta)),
+            (Some(existing), None) => Some(existing),
+            (Some((a_acct, a_delta)), Some((b_acct, b_delta))) => {
+                if a_acct != b_acct {
+                    return Err(invalid(
+                        "an intercompany key changes its original difference account",
+                    ));
+                }
+                let sum = add(a_delta, b_delta)?;
+                (sum != 0).then_some((a_acct, sum))
+            }
+        };
     } else {
         if totals.len() >= MAX_DECLARED_PAIRS {
             return Err(super::failed(
@@ -120,6 +135,7 @@ pub(super) fn fold(
     schema: &metadata::Schema,
     period: &str,
     through: i32,
+    functional_amounts: Option<&BTreeMap<usize, Vec<Option<i128>>>>,
     envelopes: &[LeafEnvelope],
     records: &[(usize, &[u8])],
     legs: &[Vec<Leg>],
@@ -137,13 +153,6 @@ pub(super) fn fold(
             .ok_or_else(|| invalid("declared intercompany legs are absent"))?;
         let details = dimensions(index, records)?;
         let pairs = metadata::intercompany::validate_pairs(bytes, source, &details)?;
-        if source.iter().any(|leg| leg.unit != spec.base)
-            || pairs.iter().any(|pair| pair.difference.is_some())
-        {
-            return Err(invalid(
-                "native declared intercompany pairs require the book's base unit",
-            ));
-        }
         for detail in &details {
             entity(detail, spec, members)?;
         }
@@ -230,10 +239,28 @@ pub(super) fn fold(
         if day > through {
             continue;
         }
+        let source = &legs[index];
+        let valued = functional_amounts
+            .map(|amounts| {
+                amounts
+                    .get(&index)
+                    .filter(|values| values.len() == source.len())
+                    .ok_or_else(|| invalid("independently checked functional source is absent"))
+            })
+            .transpose()?;
+        if valued.is_none()
+            && (source.iter().any(|leg| leg.unit != spec.base)
+                || details.iter().any(|d| d.base_amount.is_some())
+                || pairs.iter().any(|pair| pair.difference.is_some()))
+        {
+            return Err(invalid(
+                "native declared intercompany pairs require the book's base unit; use functional consolidation",
+            ));
+        }
         let in_period = schema.entry_period(&infos[&index], day)? == period;
         for pair in pairs {
-            let left = &legs[index][pair.left];
-            let right = &legs[index][pair.right];
+            let left = &source[pair.left];
+            let right = &source[pair.right];
             let left_type = schema
                 .accounts
                 .get(&left.account)
@@ -253,24 +280,89 @@ pub(super) fn fold(
                     ));
                 }
             };
+            let entity_a = entity(&details[pair.left], spec, members)?;
+            let entity_b = entity(&details[pair.right], spec, members)?;
+            let (unit_id, left_amt, right_amt) = if let Some(values) = valued {
+                let (Some(left), Some(right)) = (values[pair.left], values[pair.right]) else {
+                    return Err(invalid(
+                        "a declared intercompany pair must be money, not a quantity",
+                    ));
+                };
+                (spec.base, left, right)
+            } else {
+                (left.unit, left.mantissa, right.mantissa)
+            };
+            let entity_a_net = if left.debit {
+                left_amt
+            } else {
+                negate(left_amt)?
+            };
+            let entity_b_net = if right.debit {
+                right_amt
+            } else {
+                negate(right_amt)?
+            };
+            let difference_leg = if let Some(diff_idx) = pair.difference {
+                let values = valued.ok_or_else(|| {
+                    invalid("intercompany difference_leg requires functional consolidation")
+                })?;
+                let diff = &source[diff_idx];
+                let diff_entity = entity(&details[diff_idx], spec, members)?;
+                if diff_entity != entity_a && diff_entity != entity_b {
+                    return Err(invalid(
+                        "intercompany difference_leg entity must be one of the pair's entities",
+                    ));
+                }
+                if diff.account == left.account
+                    || diff.account == right.account
+                    || schema
+                        .accounts
+                        .get(&diff.account)
+                        .is_none_or(|account| !account.is_leaf)
+                {
+                    return Err(invalid(
+                        "intercompany difference_leg requires a distinct leaf account",
+                    ));
+                }
+                if diff.unit != spec.base
+                    || diff.mantissa <= 0
+                    || values[diff_idx] != Some(diff.mantissa)
+                {
+                    return Err(invalid(
+                        "intercompany difference_leg must be a positive base-unit leg at par",
+                    ));
+                }
+                let diff_signed = if diff.debit {
+                    diff.mantissa
+                } else {
+                    negate(diff.mantissa)?
+                };
+                let diff_delta = add(entity_a_net, entity_b_net)?;
+                if diff_delta == 0 || add(diff_delta, diff_signed)? != 0 {
+                    return Err(invalid(
+                        "intercompany difference_leg does not absorb the exact functional difference",
+                    ));
+                }
+                Some((diff.account, diff_delta))
+            } else {
+                if add(entity_a_net, entity_b_net)? != 0 {
+                    return Err(invalid(
+                        "declared intercompany pair without difference_leg must sum to zero",
+                    ));
+                }
+                None
+            };
             let contribution = ConsolidationPair {
                 pair_key: pair.key,
                 kind,
-                unit_id: left.unit,
-                entity_a: entity(&details[pair.left], spec, members)?,
+                unit_id,
+                entity_a,
                 account_a: left.account,
-                entity_a_net: if left.debit {
-                    left.mantissa
-                } else {
-                    negate(left.mantissa)?
-                },
-                entity_b: entity(&details[pair.right], spec, members)?,
+                entity_a_net,
+                entity_b,
                 account_b: right.account,
-                entity_b_net: if right.debit {
-                    right.mantissa
-                } else {
-                    negate(right.mantissa)?
-                },
+                entity_b_net,
+                difference_leg,
             };
             if in_period && kind == ConsolidationPairKind::RevenueExpense {
                 merge(&mut income, contribution.clone())?;
@@ -281,11 +373,15 @@ pub(super) fn fold(
     Ok(Population {
         stock: stock
             .into_values()
-            .filter(|pair| pair.entity_a_net != 0)
+            .filter(|pair| {
+                pair.entity_a_net != 0 || pair.entity_b_net != 0 || pair.difference_leg.is_some()
+            })
             .collect(),
         income: income
             .into_values()
-            .filter(|pair| pair.entity_a_net != 0)
+            .filter(|pair| {
+                pair.entity_a_net != 0 || pair.entity_b_net != 0 || pair.difference_leg.is_some()
+            })
             .collect(),
     })
 }

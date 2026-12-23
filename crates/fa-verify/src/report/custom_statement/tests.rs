@@ -332,6 +332,111 @@ fn mappings_refuse_unmapped_duplicate_unknown_summary_and_outside_codes() {
     }
 }
 
+/// `definition_bytes` with the account set of its line `other` replaced.
+fn with_other_set(set: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(definition::FORMAT)
+        .bytes(b"company-income")
+        .bytes(b"Company income")
+        .u32(7)
+        .u8(1)
+        .count(2);
+    w.bytes(b"first")
+        .bytes(b"First revenue")
+        .u8(0)
+        .u8(2)
+        .count(1)
+        .bytes(b"A")
+        .u8(1);
+    w.bytes(b"other").bytes(b"Other revenue").u8(0);
+    set(&mut w);
+    w.u8(1).count(0);
+    w.buf
+}
+
+/// A set of listed accounts: each code, its type, and the chart version that
+/// added it when an older chart may lack it.
+fn typed(entries: &[(&str, u8, Option<u32>)]) -> Vec<u8> {
+    with_other_set(|w| {
+        w.u8(7).count(entries.len());
+        for (code, account_type, since) in entries {
+            w.bytes(code.as_bytes()).u8(*account_type);
+            match since {
+                None => w.u8(0),
+                Some(version) => w.u8(1).u32(*version),
+            };
+        }
+    })
+}
+
+#[test]
+fn listed_accounts_must_exist_with_their_type_unless_a_later_chart_added_them() {
+    let complete = definition::decode(&typed(&[("B", 4, None), ("C", 4, None)])).unwrap();
+    let mapped: Vec<_> = definition::mappings(&complete, &schema())
+        .unwrap()
+        .into_iter()
+        .map(|mapping| (mapping.code, mapping.line_code))
+        .collect();
+    assert_eq!(
+        mapped,
+        [("A", "first"), ("B", "other"), ("C", "other")]
+            .map(|(code, line)| (code.to_string(), line.to_string()))
+    );
+    // `D` came with version 3 of the chart; this chart is older.
+    let later =
+        definition::decode(&typed(&[("B", 4, None), ("C", 4, None), ("D", 4, Some(3))])).unwrap();
+    assert_eq!(definition::mappings(&later, &schema()).unwrap().len(), 3);
+
+    for (entries, why) in [
+        (
+            &[("B", 4, None), ("C", 4, None), ("D", 4, None)][..],
+            "D, which the chart does not have",
+        ),
+        (
+            &[("B", 4, None), ("C", 5, None)][..],
+            "C as a posting account",
+        ),
+        (
+            &[("B", 4, None), ("C", 5, Some(3))][..],
+            "C as a posting account",
+        ),
+        (
+            &[("B", 4, None), ("C", 4, None), ("S", 4, None)][..],
+            "S as a posting account",
+        ),
+        (&[("B", 4, None)][..], "C has no mapping"),
+    ] {
+        let refused = definition::decode(&typed(entries))
+            .and_then(|definition| definition::mappings(&definition, &schema()))
+            .unwrap_err();
+        assert_eq!(refused.predicate, "statement_partition", "{entries:?}");
+        assert!(refused.to_string().contains(why), "{entries:?}: {refused}");
+    }
+}
+
+#[test]
+fn malformed_account_lists_and_sets_by_role_are_refused_while_decoding() {
+    for entries in [
+        &[][..],
+        &[("C", 4, None), ("B", 4, None)][..],
+        &[("B", 4, None), ("B", 4, None)][..],
+        &[("", 4, None)][..],
+        &[("B", 1, None)][..],
+        &[("B", 4, Some(0))][..],
+    ] {
+        assert!(definition::decode(&typed(entries)).is_err(), "{entries:?}");
+    }
+    let by_role = with_other_set(|w| {
+        w.u8(6).count(1).bytes(b"other_income");
+    });
+    let refused = definition::decode(&by_role).unwrap_err();
+    assert_eq!(refused.predicate, "custom_statement_definition");
+    assert!(
+        refused.to_string().contains("places accounts by role"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn union_and_prefix_sets_keep_zero_balance_partition_complete() {
     let mut definition = source().definition;

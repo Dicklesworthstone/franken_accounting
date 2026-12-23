@@ -72,6 +72,7 @@ pub mod evidence;
 pub mod migration_balance;
 pub mod multi_book;
 pub(crate) mod principal_keys;
+pub mod production;
 pub mod proof;
 pub mod report;
 pub use report::scenario as scenario_report;
@@ -81,6 +82,7 @@ pub mod scope;
 pub mod sha512;
 pub mod solvency;
 pub mod state;
+pub mod totals;
 pub mod tree;
 
 pub use access_log::{
@@ -742,7 +744,63 @@ mod tests {
                 "{name}: expected approval check fail: {:#?}",
                 failed.checks
             );
+
+            // The same approval as an older kernel recorded it from an
+            // approver with no key: its body alone, and no key to carry. The
+            // history still verifies, and nothing calls it signed.
+            let unsigned = without_approval_signature(&bundle, pos, &approval_record, key);
+            let report = verify_bundle(&unsigned, &[key], None).unwrap();
+            assert!(report.verified(), "{name}: {:#?}", report.checks);
+            let approvals = report.summary.approvals.as_ref().expect("1.1 approvals");
+            assert_eq!(
+                (approvals.records, approvals.signed, approvals.key_records),
+                (1, 0, 0)
+            );
+            let labels: Vec<_> = report
+                .checks
+                .iter()
+                .filter(|c| c.check == "approval")
+                .collect();
+            assert_eq!(labels.len(), 1, "{name}: {:#?}", report.checks);
+            assert_eq!(
+                (labels[0].scope, &labels[0].grade),
+                ("provenance", &Grade::Pass),
+                "{name}: an unsigned approval passes no signature check"
+            );
+            assert!(
+                labels[0].subject.ends_with(": unsigned"),
+                "{name}: {}",
+                labels[0].subject
+            );
         }
+    }
+
+    /// `bundle` with its one approval record, at `at`, replaced by that
+    /// record's unsigned version-1 body and its key leaf dropped. The
+    /// approval's identity does not cover the signature, so every citation of
+    /// it still resolves.
+    fn without_approval_signature(
+        bundle: &[u8],
+        at: usize,
+        signed_record: &[u8],
+        key: [u8; 32],
+    ) -> Vec<u8> {
+        // `u16 2 ‖ u32 body_len ‖ body ‖ signature trailer`.
+        let body_len = u32::from_le_bytes(signed_record[2..6].try_into().unwrap()) as usize;
+        let body = &signed_record[6..6 + body_len];
+        let with_text = |text: &str| {
+            // `at` follows the list count and the record's own length.
+            let mut bytes = bundle[..at - 8].to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // key leaves
+            bytes.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+            bytes
+        };
+        let draft = verify_bundle(&with_text(""), &[key], None).unwrap();
+        with_text(&bundle::manifest_md(&draft.manifest, &draft.summary))
     }
 
     fn pinned_approval_vector(name: &str) -> Vec<u8> {

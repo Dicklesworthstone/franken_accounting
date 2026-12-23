@@ -58,6 +58,7 @@ mod access_log;
 mod aging_open_items;
 mod bundle_ads;
 mod external_feed;
+mod filing_tieout;
 mod multi_book;
 mod native_subledger;
 mod procedure_checks;
@@ -146,8 +147,9 @@ commands:
                                                 the claimed checkpoint extends the trusted one
   doc-commit   <document> --kind N [--expect H] a document's public commitment from its bytes
   bundle       <bundle> --key K... [--receipt R] [--account A --from D --to D]
-               [--expect-checkpoint HEX64]
-                                                an evidence bundle (.fab), every predicate graded
+               [--balance ACCOUNT:UNIT:YYYY-MM-DD] [--expect-checkpoint HEX64]
+                                                an evidence bundle (.fab) or totals-only bundle
+                                                (`fa:totals-bundle:v1`), every predicate graded;
                                                 optional account and days require an exact match
                                                 against the checkpoint's signed scope index
   scenario     <bundle> --key K... (--scenario-request Q | --package-request Q [--expect-request H]) [--receipt R] [--expect H]
@@ -225,6 +227,12 @@ commands:
                [--pin-credit OID:MANTISSA ...]
                                                 independently replay a min-plus cash-flow liquidity
                                                 envelope offline (legal insolvency is not judged)
+  filing-tieout <certificate> [--filing FILE] [--expect H] [--require-filing-bytes]
+                                                independently verify a filing tie-out certificate
+                                                against embedded or supplied XBRL/iXBRL/CSV bytes
+                                                and recompute every exact/decimals-rounded fact
+                                                and missing certified row (reports arithmetic_only
+                                                when filing bytes are absent)
 
 ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its own):
   --key K...             C is a signed TransparencyCheckpoint; its signature by one of
@@ -321,7 +329,7 @@ expectations) and the document and redacted-view commands: fa-verify --help.
 exit codes: 0 verified · 2 usage · 5 file I/O · 8 verification failed
 ";
 
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 17] = [
     "access-log",
     "state",
     "checkpoint",
@@ -338,10 +346,11 @@ const COMMANDS: [&str; 16] = [
     "saft",
     "multi-book",
     "solvency",
+    "filing-tieout",
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 49] = [
+pub const VALUE_FLAGS: [&str; 51] = [
     "--state",
     "--book",
     "--branch",
@@ -391,14 +400,17 @@ pub const VALUE_FLAGS: [&str; 49] = [
     "--pin-maturity",
     "--pin-installment",
     "--pin-credit",
+    "--balance",
+    "--filing",
 ];
-const SWITCHES: [&str; 6] = [
+const SWITCHES: [&str; 7] = [
     "--json",
     "--hex",
     "--unsigned-checkpoint",
     "--require-entry-ids",
     "--require-plan",
     "--require-sources",
+    "--require-filing-bytes",
 ];
 
 /// The flags each command admits beyond `--json` and `--hex`. Anything else
@@ -452,6 +464,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--from",
             "--to",
             "--expect-checkpoint",
+            "--balance",
         ],
         "ads" => &[
             "--expect-turnover",
@@ -512,6 +525,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--ownership",
         ],
         "solvency" => &["--expect", "--pin-maturity", "--pin-credit"],
+        "filing-tieout" => &["--expect", "--filing", "--require-filing-bytes"],
         _ => &[],
     }
 }
@@ -1031,6 +1045,83 @@ fn account(text: &str) -> Result<u128, Usage> {
     })
 }
 
+fn is_totals_bundle(bytes: &[u8]) -> bool {
+    let header = crate::totals::TOTALS_BUNDLE_FORMAT;
+    if bytes.len() < 4 + header.len() {
+        return false;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    len == header.len() && &bytes[4..4 + header.len()] == header
+}
+
+fn parse_totals_balance_spec(raw: &str) -> Result<crate::totals::TotalsBundleExpectation, Usage> {
+    let mut parts = raw.splitn(3, ':');
+    let account = parts.next().unwrap_or("").trim();
+    let unit = parts.next().unwrap_or("").trim();
+    let date = parts.next().unwrap_or("").trim();
+    if account.is_empty() || unit.is_empty() || date.is_empty() {
+        return Err(usage(
+            format!("invalid --balance `{raw}`: expected <account>:<UNIT>:<YYYY-MM-DD>"),
+            "pass --balance 1000:USD:2026-03-31",
+        ));
+    }
+    let day = parse_civil_ymd(date)?;
+    Ok(crate::totals::TotalsBundleExpectation {
+        account_code: account.to_string(),
+        unit_code: unit.to_string(),
+        day,
+        utc_offset_seconds: None,
+    })
+}
+
+fn parse_civil_ymd(s: &str) -> Result<i32, Usage> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(usage(
+            format!("invalid date `{s}`: expected YYYY-MM-DD"),
+            "pass an ISO calendar date like 2026-03-31",
+        ));
+    }
+    let y: i32 = s[0..4]
+        .parse()
+        .map_err(|_| usage(format!("invalid year in `{s}`"), "use YYYY-MM-DD"))?;
+    let m: u32 = s[5..7]
+        .parse()
+        .map_err(|_| usage(format!("invalid month in `{s}`"), "use YYYY-MM-DD"))?;
+    let d: u32 = s[8..10]
+        .parse()
+        .map_err(|_| usage(format!("invalid day in `{s}`"), "use YYYY-MM-DD"))?;
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => {
+            return Err(usage(
+                format!("month out of range in `{s}`"),
+                "use YYYY-MM-DD with month 01..12",
+            ));
+        }
+    };
+    if d == 0 || d > max_day {
+        return Err(usage(
+            format!("day out of range in `{s}`"),
+            "use a valid calendar date YYYY-MM-DD",
+        ));
+    }
+    // Howard Hinnant civil-from-days inverse, exact days since 1970-01-01.
+    let y_adj = i64::from(y) - i64::from(m <= 2);
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    i32::try_from(days)
+        .map_err(|_| usage(format!("date `{s}` out of i32 day range"), "use YYYY-MM-DD"))
+}
+
 fn account_interval(args: &Args) -> Result<ScopeClaim, Usage> {
     let command = format!("`{}`", args.command);
     let vid = args.one("--account").ok_or_else(|| {
@@ -1381,6 +1472,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         "scenario" => scenario::run(args, read),
         "multi-book" => multi_book::run(args, read),
         "solvency" => solvency::run(args, read),
+        "filing-tieout" => filing_tieout::run(args, read),
         "state" => {
             let bytes = load(read, subject(args, "a state file")?, args.hex)?;
             Ok(vec![match verify_state(&bytes) {
@@ -1715,6 +1807,133 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => Some(load(read, p, args.hex)?),
                 None => None,
             };
+            if is_totals_bundle(&bytes) || args.one("--balance").is_some() {
+                if interval.is_some() {
+                    return Err(usage(
+                        "a totals-only bundle takes --balance <account>:<UNIT>:<YYYY-MM-DD>, not --account/--from/--to",
+                        "pass --balance <account>:<UNIT>:<YYYY-MM-DD> for a totals-only bundle",
+                    ));
+                }
+                let raw_spec = args.one("--balance").ok_or_else(|| {
+                    usage(
+                        "a totals-only bundle requires your independently expected --balance <account>:<UNIT>:<YYYY-MM-DD>",
+                        "pass --balance <account>:<UNIT>:<YYYY-MM-DD> naming the balance you are verifying",
+                    )
+                })?;
+                let expect = parse_totals_balance_spec(raw_spec)?;
+                let mut checks = Vec::new();
+                match crate::totals::verify_totals_bundle(&bytes, &keys, &expect) {
+                    Err(e) => {
+                        checks.push(Check {
+                            name: "totals_bundle",
+                            scope: "totals",
+                            verdict: Verdict::Fail,
+                            detail: vec![("predicate", Json::Str(e.predicate.to_string()))],
+                            reason: Some(e.reason),
+                        });
+                    }
+                    Ok(verified) => {
+                        let b = &verified.balance;
+                        let mut detail = vec![
+                            ("account", Json::Str(b.account_code.clone())),
+                            ("unit", Json::Str(b.unit_code.clone())),
+                            ("scale", Json::Int(i64::from(b.scale))),
+                            ("day", Json::Int(i64::from(b.day))),
+                            ("net", Json::Str(b.net.to_string())),
+                            ("through_seq", Json::Int(b.through_seq as i64)),
+                            (
+                                "index_derivation",
+                                Json::Str(match &b.index_derivation {
+                                    crate::totals::TotalsIndexDerivation::Signed { .. } => {
+                                        "signed".to_string()
+                                    }
+                                    crate::totals::TotalsIndexDerivation::Recomputed => {
+                                        "recomputed".to_string()
+                                    }
+                                }),
+                            ),
+                            ("after_seq_notice", Json::Str(b.after_seq_notice.clone())),
+                        ];
+                        if let (Some(d), Some(c)) = (b.debits, b.credits) {
+                            detail.push(("debits", Json::Str(d.to_string())));
+                            detail.push(("credits", Json::Str(c.to_string())));
+                        }
+                        checks.push(Check {
+                            name: "totals_bundle",
+                            scope: "totals",
+                            verdict: Verdict::Pass,
+                            detail,
+                            reason: None,
+                        });
+                        match &b.day_over {
+                            crate::totals::DayOverStatus::Over { message, .. } => {
+                                checks.push(Check {
+                                    name: "day_over",
+                                    scope: "totals",
+                                    verdict: Verdict::Pass,
+                                    detail: vec![("status", Json::Str(message.clone()))],
+                                    reason: None,
+                                });
+                            }
+                            crate::totals::DayOverStatus::NotShown { message, .. } => {
+                                checks.push(Check {
+                                    name: "day_over",
+                                    scope: "totals",
+                                    verdict: Verdict::Fail,
+                                    detail: Vec::new(),
+                                    reason: Some(message.clone()),
+                                });
+                            }
+                        }
+                        if let Some(rcpt) = receipt.as_deref() {
+                            let digest = crate::bundle::bundle_digest(&bytes);
+                            match crate::bundle::receipt_grade(rcpt, &digest, &keys) {
+                                Ok(_) => checks.push(Check {
+                                    name: "receipt",
+                                    scope: "totals",
+                                    verdict: Verdict::Pass,
+                                    detail: vec![("bundle_digest", Json::Str(hex(&digest)))],
+                                    reason: None,
+                                }),
+                                Err(why) => checks.push(Check {
+                                    name: "receipt",
+                                    scope: "totals",
+                                    verdict: Verdict::Fail,
+                                    detail: Vec::new(),
+                                    reason: Some(why),
+                                }),
+                            }
+                        }
+                        if let Some(expected_cp) = expected_checkpoint {
+                            if verified.checkpoint.oid == expected_cp {
+                                checks.push(Check {
+                                    name: "expected_checkpoint",
+                                    scope: "totals",
+                                    verdict: Verdict::Pass,
+                                    detail: vec![(
+                                        "checkpoint_oid",
+                                        Json::Str(hex(&verified.checkpoint.oid)),
+                                    )],
+                                    reason: None,
+                                });
+                            } else {
+                                checks.push(Check {
+                                    name: "expected_checkpoint",
+                                    scope: "totals",
+                                    verdict: Verdict::Fail,
+                                    detail: Vec::new(),
+                                    reason: Some(format!(
+                                        "totals bundle checkpoint {} does not match expected {}",
+                                        hex(&verified.checkpoint.oid),
+                                        hex(&expected_cp),
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+                return Ok(checks);
+            }
             let verified = verify_bundle(&bytes, &keys, receipt.as_deref());
             let mut checks = match &verified {
                 Err(e) => vec![Check {
@@ -2459,5 +2678,2114 @@ pub fn run(args: &[String], read: Read<'_>) -> Output {
     match run_command(&parsed, read) {
         Ok(checks) => report(&parsed.command, parsed.json, &checks),
         Err(u) => usage_output(&parsed.command, parsed.json, &u),
+    }
+}
+
+/// Complete registered leg-dimension closing table used by `fa-verify`
+/// (`(id, code, closing_treatment)`), exposed so workspace tests can assert
+/// exact 1-to-1 parity with `fa_model::ids::ALL_DIMENSION_CLOSING_RULES`
+/// without adding any crate dependency to `fa-verify` (`fa-r8zg.31`).
+#[must_use]
+pub fn registered_dimension_closing_rules() -> Vec<(u32, &'static str, &'static str)> {
+    crate::report::scenario::registered_dimension_closing_rules()
+}
+
+/// `fa-r8zg.31`: an unknown `YearEndClose` computation version in a signed
+/// report bundle is refused by name (`supported_report`), never misclassified
+/// as a source/leg mismatch.
+#[cfg(test)]
+#[test]
+fn an_unknown_closing_version_is_refused_by_name() {
+    use std::collections::BTreeMap;
+
+    use crate::blake3::{hash_parts, hex};
+    use crate::checkpoint::{
+        CHECKPOINT_BODY_DOMAIN, CHECKPOINT_SCHEMA_MAJOR, CHECKPOINT_SCHEMA_MINOR,
+        CHECKPOINT_SIGNATURE_DOMAIN, SCHEME_ED25519, signer_key_id,
+    };
+    use crate::codec::{Reader, Writer};
+    use crate::ed25519::sign_for_test;
+    use crate::envelope::{
+        ENTRY_DIGEST_DOMAIN, KIND_ENTRY, PROPOSAL_DIGEST_DOMAIN, envelope_of_entry,
+    };
+    use crate::proof::{Checkpoint, PREFIX_FORMAT};
+    use crate::report::REPORT_BUNDLE_FORMAT;
+    use crate::tree::{leaf_hash, root_of};
+
+    const BOOK: [u8; 16] = [3; 16];
+    const PRINCIPAL: u128 = 7;
+
+    let unhex_str = |src: &str| -> Vec<u8> {
+        let cleaned: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..cleaned.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).unwrap())
+            .collect()
+    };
+
+    let mut docs = Vec::new();
+    for source in [
+        include_str!("report/tests/registries.hex"),
+        include_str!("report/functional/registries.hex"),
+    ] {
+        let bytes = unhex_str(source);
+        let mut r = Reader::new(&bytes);
+        let count = r.count(6, 8, "registries").unwrap();
+        for _ in 0..count {
+            let name = std::str::from_utf8(r.bytes(64, "registry.name").unwrap())
+                .unwrap()
+                .to_string();
+            let body = r.bytes(1024 * 1024, "registry.bytes").unwrap().to_vec();
+            docs.push((name, body));
+        }
+        r.finish("registries").unwrap();
+    }
+    let mut closure_bytes = Vec::new();
+    for (name, doc) in &docs {
+        closure_bytes.extend_from_slice(name.as_bytes());
+        closure_bytes.push(0);
+        closure_bytes.extend_from_slice(&hash_parts(b"fa:registry-canonical-digest:v1", &[doc]));
+    }
+    let registry_closure = hash_parts(b"fa:report-registry-closure:v2", &[&closure_bytes]);
+
+    let account_id = |code: &str| crate::ads::account_vid(&BOOK, code);
+    let framed = |domain: &[u8], parts: &[&[u8]]| -> [u8; 32] {
+        let mut w = Writer::default();
+        for part in parts {
+            w.bytes(part);
+        }
+        hash_parts(domain, &[&w.buf])
+    };
+    let finish = |mut w: Writer, seq: u64| -> (Vec<u8>, usize, LeafEnvelope) {
+        let len = w.buf.len();
+        let proposal = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[&w.buf]);
+        let digest = hash_parts(ENTRY_DIGEST_DOMAIN, &[&proposal, &[]]);
+        w.fixed(&proposal).fixed(&digest);
+        let envelope = envelope_of_entry(&w.buf, len, seq, 0).unwrap();
+        (w.buf, len, envelope)
+    };
+    let erasable = |w: &mut Writer| {
+        w.fixed(&[0; 32]).u8(0).fixed(&[0; 24]).bytes(&[]);
+    };
+    let header = |minor: u16, class: u16, day: i32, period: Option<&str>| -> Writer {
+        let mut w = Writer::default();
+        w.u16(1)
+            .u16(minor)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u16(class)
+            .i32(day)
+            .u8(0);
+        erasable(&mut w);
+        match period {
+            Some(code) => {
+                w.u8(1).bytes(b"cy").bytes(code.as_bytes());
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        w
+    };
+    let schema_entry = |seq: u64, kind: u16, body: &[u8], key: &[u8]| {
+        let mut w = header(0, 17, 0, None);
+        w.count(0)
+            .u8(1)
+            .u8(1)
+            .u16(kind)
+            .bytes(body)
+            .count(0)
+            .u8(0)
+            .bytes(key)
+            .u8(3)
+            .u16(if kind == 13 { 13 } else { 1 })
+            .fixed(&[0; 32])
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        finish(w, seq)
+    };
+
+    let mut chart_bytes = Writer::default();
+    chart_bytes.count(3);
+    for (code, kind) in [("1000", 1u8), ("3000", 3), ("4000", 4)] {
+        chart_bytes
+            .bytes(code.as_bytes())
+            .bytes(code.as_bytes())
+            .u8(kind)
+            .u8(u8::from(matches!(kind, 2..=4)))
+            .u8(1)
+            .fixed(&(-1i64).to_le_bytes())
+            .u8(0);
+    }
+    let mut periods = Writer::default();
+    periods
+        .fixed(b"fa:period-creation:v1")
+        .bytes(b"cy")
+        .i32(1970)
+        .count(2);
+    for (code, start, end, ordinal, kind) in [
+        ("P1", 0i32, 31i32, 1u16, 0u8),
+        ("FY1970-CLOSE", 364, 365, 2, 3),
+    ] {
+        periods
+            .bytes(code.as_bytes())
+            .i32(1970)
+            .u16(ordinal)
+            .u8(kind)
+            .i32(start)
+            .i32(end)
+            .u8(0);
+    }
+    let mut open_close = header(0, 16, 364, Some("FY1970-CLOSE"));
+    open_close
+        .count(0)
+        .u8(1)
+        .u8(0)
+        .bytes(b"cy")
+        .bytes(b"FY1970-CLOSE")
+        .u8(0)
+        .u8(1)
+        .u16(1)
+        .u8(0)
+        .count(0)
+        .u8(0)
+        .bytes(&3u64.to_le_bytes())
+        .u8(3)
+        .u16(1)
+        .fixed(&[0; 32])
+        .u128(PRINCIPAL)
+        .u8(0)
+        .count(0)
+        .count(0)
+        .u8(0)
+        .count(0)
+        .count(0);
+    let mut route_body = Writer::default();
+    route_body
+        .fixed(b"FA-CLOSING-ROUTES")
+        .u16(1)
+        .i32(0)
+        .count(1)
+        .u128(account_id("4000"))
+        .u128(account_id("3000"));
+    let routes_rec = schema_entry(4, 12, &route_body.buf, b"routes");
+    let routes_vid = {
+        let d = framed(
+            b"fa:vid:entry:v1",
+            &[&BOOK, &PRINCIPAL.to_le_bytes(), b"routes"],
+        );
+        u128::from_le_bytes(d[..16].try_into().unwrap())
+    };
+    let routes_digest = framed(b"fa:closing-routes:v1", &[&BOOK, &route_body.buf]);
+
+    let mut sale = header(0, 1, 10, None);
+    sale.count(2);
+    for (side, code) in [(0u8, "1000"), (1u8, "4000")] {
+        sale.u8(side)
+            .u128(account_id(code))
+            .u32(0)
+            .fixed(&100i128.to_le_bytes())
+            .u8(0)
+            .count(0)
+            .u8(0)
+            .count(0);
+    }
+    sale.u8(0)
+        .count(1)
+        .u32(0)
+        .fixed(&100i128.to_le_bytes())
+        .fixed(&100i128.to_le_bytes())
+        .u8(0)
+        .bytes(b"sale")
+        .u8(0)
+        .fixed(&[0; 32])
+        .u16(1)
+        .u128(PRINCIPAL)
+        .u8(0)
+        .count(0)
+        .count(0)
+        .u8(0)
+        .count(0)
+        .count(0);
+
+    let mut book_spec = Writer::default();
+    book_spec
+        .u16(2)
+        .fixed(&BOOK)
+        .bytes(b"Closing version CLI fixture")
+        .u32(0)
+        .bytes(b"cy")
+        .u8(0)
+        .u8(0)
+        .u8(1);
+
+    let build_bundle = |closing_version: u16| -> (Vec<u8>, String, String) {
+        let mut basis = Writer::default();
+        basis
+            .fixed(b"FA-YEAR-CLOSE\0")
+            .u16(closing_version)
+            .i32(1970)
+            .bytes(b"FY1970-CLOSE")
+            .i32(364)
+            .u64(5)
+            .u128(routes_vid)
+            .fixed(&routes_digest)
+            .fixed(&[0x55; 32]);
+        let mut close_entry = header(1, 8, 364, Some("FY1970-CLOSE"));
+        close_entry.count(2);
+        for (side, code) in [(0u8, "4000"), (1u8, "3000")] {
+            close_entry
+                .u8(side)
+                .u128(account_id(code))
+                .u32(0)
+                .fixed(&100i128.to_le_bytes())
+                .u8(0)
+                .count(0)
+                .u8(0)
+                .count(0);
+        }
+        close_entry
+            .u8(0)
+            .count(1)
+            .u32(0)
+            .fixed(&100i128.to_le_bytes())
+            .fixed(&100i128.to_le_bytes())
+            .u8(0)
+            .bytes(b"close-1970")
+            .u8(0)
+            .fixed(&[0; 32])
+            .u16(1)
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .count(1)
+            .u16(12)
+            .bytes(&basis.buf);
+
+        let records = vec![
+            schema_entry(1, 1, &chart_bytes.buf, b"chart"),
+            schema_entry(2, 13, &periods.buf, b"periods"),
+            finish(open_close.clone(), 3),
+            routes_rec.clone(),
+            finish(sale.clone(), 5),
+            finish(close_entry, 6),
+        ];
+
+        let all_envelopes: Vec<Vec<u8>> = records.iter().map(|(_, _, e)| e.encode()).collect();
+        let all_leaves: Vec<[u8; 32]> = all_envelopes.iter().map(|e| leaf_hash(e)).collect();
+        let root = root_of(&all_leaves);
+        let entry_leaves: Vec<[u8; 32]> = records
+            .iter()
+            .filter(|(_, _, e)| e.kind == KIND_ENTRY)
+            .map(|(_, _, e)| leaf_hash(&e.encode()))
+            .collect();
+        let checkpoint = Checkpoint {
+            book_id: BOOK,
+            branch_id: [0; 16],
+            through_seq: 6,
+            leaf_count: all_leaves.len() as u64,
+            root,
+        };
+        let mut ck_body = Writer::default();
+        ck_body
+            .u16(CHECKPOINT_SCHEMA_MAJOR)
+            .u16(CHECKPOINT_SCHEMA_MINOR)
+            .fixed(&checkpoint.encode())
+            .fixed(&[0; 32])
+            .fixed(&[0; 32])
+            .fixed(&[0; 32])
+            .u8(0)
+            .u8(0);
+        let body_digest = hash_parts(CHECKPOINT_BODY_DOMAIN, &[&ck_body.buf]);
+        let mut sign_msg = Vec::with_capacity(CHECKPOINT_SIGNATURE_DOMAIN.len() + 32);
+        sign_msg.extend_from_slice(CHECKPOINT_SIGNATURE_DOMAIN);
+        sign_msg.extend_from_slice(&body_digest);
+        let seed = [0x42u8; 32];
+        let (public_key, signature) = sign_for_test(&seed, &sign_msg);
+        let mut signed_ck = Writer::default();
+        signed_ck
+            .fixed(&ck_body.buf)
+            .count(1)
+            .fixed(&signer_key_id(&public_key))
+            .u16(SCHEME_ED25519)
+            .bytes(&signature);
+
+        let mut prefix = Writer::default();
+        prefix
+            .bytes(PREFIX_FORMAT)
+            .fixed(&checkpoint.encode())
+            .count(all_envelopes.len());
+        for env in &all_envelopes {
+            prefix.bytes(env);
+        }
+
+        let dummy_output = b"fa:functional-trial-balance:v1-placeholder";
+        let mut cert = Writer::default();
+        cert.fixed(b"fa:report-certificate:v10")
+            .bytes(b"fa-fold-over-prefix")
+            .bytes(b"embedded-owner")
+            .bytes(b"fa:functional-trial-balance:v1")
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(6)
+            .u8(8)
+            .u8(1)
+            .i32(364)
+            .fixed(&registry_closure)
+            .fixed(&root_of(&entry_leaves))
+            .u64(entry_leaves.len() as u64)
+            .count(8);
+        for _ in 0..8 {
+            cert.bytes(b"native read witnesses are opaque");
+        }
+        cert.bytes(dummy_output)
+            .fixed(&hash_parts(b"fa:report-output:v1", &[dummy_output]))
+            .u8(0);
+        let pin = hash_parts(b"fa:report-certificate:v10", &[&cert.buf]);
+        cert.fixed(&pin);
+
+        let mut bundle = Writer::default();
+        bundle
+            .bytes(REPORT_BUNDLE_FORMAT)
+            .u16(3)
+            .u16(0)
+            .bytes(&cert.buf)
+            .bytes(&signed_ck.buf)
+            .bytes(&prefix.buf)
+            .count(records.len());
+        for (bytes, len, _) in &records {
+            bundle.u32(*len as u32).bytes(bytes);
+        }
+        bundle.count(0).count(docs.len());
+        for (name, body) in &docs {
+            bundle.bytes(name.as_bytes()).bytes(body);
+        }
+        bundle.bytes(&book_spec.buf).count(0);
+        (bundle.buf, hex(&public_key), hex(&pin))
+    };
+
+    for unknown in [0u16, 5, 99] {
+        let (bundle, key_hex, pin_hex) = build_bundle(unknown);
+        let fs = BTreeMap::from([("bundle.far".to_string(), bundle)]);
+        let read = |p: &str| {
+            fs.get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+        };
+        let json_out = run(
+            &[
+                "report".into(),
+                "bundle.far".into(),
+                "--key".into(),
+                key_hex.clone(),
+                "--expect".into(),
+                pin_hex.clone(),
+                "--json".into(),
+            ],
+            &read,
+        );
+        assert_eq!(json_out.exit, EXIT_FAILED, "{}", json_out.stdout);
+        assert!(
+            json_out.stdout.contains("\"check\":\"supported_report\""),
+            "unknown version {unknown} must refuse via supported_report: {}",
+            json_out.stdout
+        );
+        assert!(
+            json_out.stdout.contains(&format!(
+                "unsupported YearEndClose computation version {unknown}"
+            )),
+            "unknown version {unknown} must be named in JSON output: {}",
+            json_out.stdout
+        );
+        assert!(
+            !json_out.stdout.contains("\"check\":\"functional_closing\""),
+            "unknown version {unknown} must not report as a mismatch: {}",
+            json_out.stdout
+        );
+
+        let human_out = run(
+            &[
+                "report".into(),
+                "bundle.far".into(),
+                "--key".into(),
+                key_hex,
+                "--expect".into(),
+                pin_hex,
+            ],
+            &read,
+        );
+        assert_eq!(human_out.exit, EXIT_FAILED, "{}", human_out.stdout);
+        assert!(
+            human_out.stdout.contains("FAIL supported_report")
+                && human_out.stdout.contains(&format!(
+                    "unsupported YearEndClose computation version {unknown}"
+                )),
+            "human output must name version {unknown}: {}",
+            human_out.stdout
+        );
+    }
+
+    // Positive control: a known closing version (1) advances past Basis::read
+    // and never triggers `supported_report`.
+    let (known_bundle, key_hex, pin_hex) = build_bundle(1);
+    let fs = BTreeMap::from([("bundle.far".to_string(), known_bundle)]);
+    let read = |p: &str| {
+        fs.get(p)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+    };
+    let known_out = run(
+        &[
+            "report".into(),
+            "bundle.far".into(),
+            "--key".into(),
+            key_hex,
+            "--expect".into(),
+            pin_hex,
+            "--json".into(),
+        ],
+        &read,
+    );
+    assert!(
+        !known_out.stdout.contains("\"name\":\"supported_report\""),
+        "known version 1 must pass Basis::read: {}",
+        known_out.stdout
+    );
+}
+
+/// `fa-r8zg.31`: one closed year per registered dimension kind (driven from
+/// `REGISTERED_DIMENSIONS`, mirroring `fa_model::DIMENSION_KINDS` plus
+/// `legal_entity` and `party`), each verified offline through `fa-verify::cli::run`.
+#[cfg(test)]
+#[test]
+fn a_close_with_any_registered_dimension_kind_verifies_offline() {
+    use std::collections::BTreeMap;
+
+    use crate::blake3::{hash_parts, hex};
+    use crate::checkpoint::{
+        CHECKPOINT_BODY_DOMAIN, CHECKPOINT_SCHEMA_MAJOR, CHECKPOINT_SCHEMA_MINOR,
+        CHECKPOINT_SIGNATURE_DOMAIN, SCHEME_ED25519, signer_key_id,
+    };
+    use crate::codec::{Reader, Writer};
+    use crate::ed25519::sign_for_test;
+    use crate::envelope::{
+        ENTRY_DIGEST_DOMAIN, KIND_ENTRY, PROPOSAL_DIGEST_DOMAIN, envelope_of_entry,
+    };
+    use crate::proof::{Checkpoint, PREFIX_FORMAT};
+    use crate::report::REPORT_BUNDLE_FORMAT;
+    use crate::report::dimension::{DimensionClosingTreatment, REGISTERED_DIMENSIONS};
+    use crate::tree::{leaf_hash, root_of};
+
+    const BOOK: [u8; 16] = [3; 16];
+    const PRINCIPAL: u128 = 7;
+
+    let unhex_str = |src: &str| -> Vec<u8> {
+        let cleaned: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..cleaned.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).unwrap())
+            .collect()
+    };
+
+    let mut docs = Vec::new();
+    for source in [
+        include_str!("report/tests/registries.hex"),
+        include_str!("report/functional/registries.hex"),
+    ] {
+        let bytes = unhex_str(source);
+        let mut r = Reader::new(&bytes);
+        let count = r.count(6, 8, "registries").unwrap();
+        for _ in 0..count {
+            let name = std::str::from_utf8(r.bytes(64, "registry.name").unwrap())
+                .unwrap()
+                .to_string();
+            let body = r.bytes(1024 * 1024, "registry.bytes").unwrap().to_vec();
+            docs.push((name, body));
+        }
+        r.finish("registries").unwrap();
+    }
+    let mut closure_bytes = Vec::new();
+    for (name, doc) in &docs {
+        closure_bytes.extend_from_slice(name.as_bytes());
+        closure_bytes.push(0);
+        closure_bytes.extend_from_slice(&hash_parts(b"fa:registry-canonical-digest:v1", &[doc]));
+    }
+    let registry_closure = hash_parts(b"fa:report-registry-closure:v2", &[&closure_bytes]);
+
+    let account_id = |code: &str| crate::ads::account_vid(&BOOK, code);
+    let framed = |domain: &[u8], parts: &[&[u8]]| -> [u8; 32] {
+        let mut w = Writer::default();
+        for part in parts {
+            w.bytes(part);
+        }
+        hash_parts(domain, &[&w.buf])
+    };
+    let vid_of = |domain: &[u8], parts: &[&[u8]]| -> u128 {
+        let d = framed(domain, parts);
+        u128::from_le_bytes(d[..16].try_into().unwrap())
+    };
+    let entry_id = |key: &[u8]| vid_of(b"fa:vid:entry:v1", &[&BOOK, &PRINCIPAL.to_le_bytes(), key]);
+    let dim_val_vid = |dim_code: &str, val_code: &str| {
+        vid_of(
+            b"fa:vid:dimension-value:v1",
+            &[&BOOK, dim_code.as_bytes(), val_code.as_bytes()],
+        )
+    };
+    let law_oid_8 = framed(b"fa:fx-law:v1", &[&8u16.to_le_bytes(), &1u16.to_le_bytes()]);
+
+    let unit_table_digest = {
+        let rows = [
+            ("USD", 2u8, 1u8, Some(840u16)),
+            ("EUR", 2, 1, Some(978)),
+            ("GBP", 2, 1, Some(826)),
+            ("JPY", 0, 1, Some(392)),
+            ("CHF", 2, 1, Some(756)),
+            ("CAD", 2, 1, Some(124)),
+            ("AUD", 2, 1, Some(36)),
+            ("KWD", 3, 1, Some(414)),
+            ("BTC", 8, 2, None),
+            ("ETH", 18, 2, None),
+            ("SHARE", 6, 3, None),
+            ("HOUR", 2, 4, None),
+            ("EACH", 0, 5, None),
+        ];
+        let mut table = Writer::default();
+        table.count(rows.len());
+        for (id, (code, scale, kind, iso)) in rows.into_iter().enumerate() {
+            let mut def = Writer::default();
+            def.fixed(b"FAU\0")
+                .u16(1)
+                .u16(0)
+                .u32(id as u32)
+                .bytes(code.as_bytes())
+                .u16(0)
+                .u8(scale)
+                .u8(kind)
+                .u8(u8::from(iso.is_some()));
+            if let Some(iso) = iso {
+                def.u16(iso);
+            }
+            def.u16(3);
+            table.bytes(&def.buf);
+        }
+        framed(b"fa:unit-table:v1", &[&table.buf])
+    };
+
+    let finish = |mut w: Writer, seq: u64| -> (Vec<u8>, usize, LeafEnvelope) {
+        let len = w.buf.len();
+        let proposal = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[&w.buf]);
+        let digest = hash_parts(ENTRY_DIGEST_DOMAIN, &[&proposal, &[]]);
+        w.fixed(&proposal).fixed(&digest);
+        let envelope = envelope_of_entry(&w.buf, len, seq, 0).unwrap();
+        (w.buf, len, envelope)
+    };
+    let erasable = |w: &mut Writer| {
+        w.fixed(&[0; 32]).u8(0).fixed(&[0; 24]).bytes(&[]);
+    };
+    let header = |minor: u16, class: u16, day: i32, period: Option<&str>| -> Writer {
+        let mut w = Writer::default();
+        w.u16(1)
+            .u16(minor)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u16(class)
+            .i32(day)
+            .u8(0);
+        erasable(&mut w);
+        match period {
+            Some(code) => {
+                w.u8(1).bytes(b"cy").bytes(code.as_bytes());
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        w
+    };
+    let schema_entry = |seq: u64, kind: u16, body: &[u8], key: &[u8]| {
+        let mut w = header(0, 17, 0, None);
+        w.count(0)
+            .u8(1)
+            .u8(1)
+            .u16(kind)
+            .bytes(body)
+            .count(0)
+            .u8(0)
+            .bytes(key)
+            .u8(3)
+            .u16(if kind == 13 { 13 } else { 1 })
+            .fixed(&[0; 32])
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        finish(w, seq)
+    };
+
+    let chart_rows: [(&str, u8, u8); 3] = [("1000", 1, 0), ("3000", 3, 1), ("4000", 4, 1)];
+    let mut chart_bytes = Writer::default();
+    chart_bytes.count(chart_rows.len());
+    for (code, typ, normal) in chart_rows {
+        chart_bytes
+            .bytes(code.as_bytes())
+            .bytes(code.as_bytes())
+            .u8(typ)
+            .u8(normal)
+            .u8(1)
+            .fixed(&(-1i64).to_le_bytes())
+            .u8(0);
+    }
+    let mut periods = Writer::default();
+    periods
+        .fixed(b"fa:period-creation:v1")
+        .bytes(b"cy")
+        .i32(1970)
+        .count(2);
+    for (code, start, end, ordinal, kind) in [
+        ("P1", 0i32, 31i32, 1u16, 0u8),
+        ("FY1970-CLOSE", 364, 365, 2, 3),
+    ] {
+        periods
+            .bytes(code.as_bytes())
+            .i32(1970)
+            .u16(ordinal)
+            .u8(kind)
+            .i32(start)
+            .i32(end)
+            .u8(0);
+    }
+    let mut open_close = header(0, 16, 364, Some("FY1970-CLOSE"));
+    open_close
+        .count(0)
+        .u8(1)
+        .u8(0)
+        .bytes(b"cy")
+        .bytes(b"FY1970-CLOSE")
+        .u8(0)
+        .u8(1)
+        .u16(1)
+        .u8(0)
+        .count(0)
+        .u8(0)
+        .bytes(&3u64.to_le_bytes())
+        .u8(3)
+        .u16(1)
+        .fixed(&[0; 32])
+        .u128(PRINCIPAL)
+        .u8(0)
+        .count(0)
+        .count(0)
+        .u8(0)
+        .count(0)
+        .count(0);
+    let mut route_body = Writer::default();
+    route_body
+        .fixed(b"FA-CLOSING-ROUTES")
+        .u16(1)
+        .i32(0)
+        .count(1)
+        .u128(account_id("4000"))
+        .u128(account_id("3000"));
+    let routes_vid = entry_id(b"routes");
+    let routes_digest = framed(b"fa:closing-routes:v1", &[&BOOK, &route_body.buf]);
+
+    let verify_case = |dim_id: u32, dim_code: &str, version: u16| {
+        let valued = matches!(version, 2..=4);
+        let preserves_fund = matches!(version, 3 | 4);
+        let with_entity = dim_id == 1;
+        let entity_code = with_entity.then_some("E1");
+
+        let mut book_spec = Writer::default();
+        book_spec
+            .u16(2)
+            .fixed(&BOOK)
+            .bytes(b"Dimension closing CLI fixture")
+            .u32(0)
+            .bytes(b"cy")
+            .u8(0)
+            .u8(0)
+            .u8(1);
+        if let Some(code) = entity_code {
+            book_spec
+                .u8(0)
+                .count(1)
+                .bytes(code.as_bytes())
+                .bytes(code.as_bytes())
+                .u32(0);
+        }
+
+        let mut records = vec![
+            schema_entry(1, 1, &chart_bytes.buf, b"chart"),
+            schema_entry(2, 13, &periods.buf, b"periods"),
+            finish(open_close.clone(), 3),
+            schema_entry(4, 12, &route_body.buf, b"routes"),
+        ];
+        let mut next_seq = 5u64;
+        let mut fund_controls: Vec<(u128, u64, [u8; 32])> = Vec::new();
+        let val_code = if with_entity { "E1" } else { "V1" };
+        let val_vid = dim_val_vid(dim_code, val_code);
+
+        if dim_id != 1 && dim_id != 12 {
+            let mut decl = Writer::default();
+            decl.fixed(b"fa:dimension-value:v1")
+                .bytes(dim_code.as_bytes())
+                .bytes(val_code.as_bytes())
+                .bytes(b"Fixture value")
+                .u8(0)
+                .u8(0)
+                .u8(0);
+            let key = format!("dim-{dim_code}-{val_code}");
+            let rec = schema_entry(next_seq, 17, &decl.buf, key.as_bytes());
+            if dim_id == 7 {
+                fund_controls.push((entry_id(key.as_bytes()), next_seq, rec.2.record_digest));
+            }
+            records.push(rec);
+            next_seq += 1;
+        }
+
+        let sale_seq = next_seq;
+        next_seq += 1;
+        let sale_key = format!("sale-{dim_code}-v{version}");
+        let sale_vid = entry_id(sale_key.as_bytes());
+        let sale_dims: &[(u32, u128)] = &[(dim_id, val_vid)];
+        let mut sale = header(0, 1, 10, None);
+        sale.count(2);
+        for (side, code) in [(0u8, "1000"), (1u8, "4000")] {
+            sale.u8(side)
+                .u128(account_id(code))
+                .u32(0)
+                .fixed(&100i128.to_le_bytes())
+                .u8(0)
+                .count(sale_dims.len());
+            for &(d, v) in sale_dims {
+                sale.u32(d).u128(v);
+            }
+            sale.u8(0).count(0);
+        }
+        sale.u8(0)
+            .count(1)
+            .u32(0)
+            .fixed(&100i128.to_le_bytes())
+            .fixed(&100i128.to_le_bytes())
+            .u8(0)
+            .bytes(sale_key.as_bytes())
+            .u8(0)
+            .fixed(&[0; 32])
+            .u16(1)
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        let sale_rec = finish(sale, sale_seq);
+
+        let mut src = Writer::default();
+        src.fixed(&BOOK)
+            .i32(1970)
+            .i32(0)
+            .i32(364)
+            .u8(1)
+            .u128(routes_vid)
+            .fixed(&routes_digest);
+        if valued {
+            src.fixed(&book_spec.buf)
+                .fixed(&unit_table_digest)
+                .fixed(&law_oid_8);
+        }
+        if preserves_fund {
+            src.fixed(b"fa:year-end-close-fund-controls:v1")
+                .u64(fund_controls.len() as u64);
+            for (vid, seq, digest) in &fund_controls {
+                src.u128(*vid).u64(*seq).fixed(digest);
+            }
+        }
+        for code in ["4000", "3000"] {
+            let (_, typ, normal) = chart_rows.into_iter().find(|(c, _, _)| *c == code).unwrap();
+            src.u128(account_id(code))
+                .bytes(code.as_bytes())
+                .bytes(code.as_bytes())
+                .u8(typ)
+                .u8(normal)
+                .u8(1)
+                .u64(1)
+                .u8(1)
+                .bytes(&[]);
+        }
+        src.u128(sale_vid)
+            .u64(sale_seq)
+            .fixed(&sale_rec.2.record_digest)
+            .u64(1);
+        let source_domain: &[u8] = match version {
+            4 => b"fa:year-end-close-source:v4",
+            3 => b"fa:year-end-close-source:v3",
+            2 => b"fa:year-end-close-source:v2",
+            _ => b"fa:year-end-close-source:v1",
+        };
+        let source_digest = hash_parts(source_domain, &[&src.buf]);
+
+        let close_seq = next_seq;
+        let close_key = format!("close-{dim_code}-v{version}");
+        let close_vid = entry_id(close_key.as_bytes());
+        let close_dims: Vec<(u32, u128)> = if with_entity || dim_id == 7 {
+            vec![(dim_id, val_vid)]
+        } else {
+            Vec::new()
+        };
+        let mut basis = Writer::default();
+        basis
+            .fixed(b"FA-YEAR-CLOSE\0")
+            .u16(version)
+            .i32(1970)
+            .bytes(b"FY1970-CLOSE")
+            .i32(364)
+            .u64(sale_seq)
+            .u128(routes_vid)
+            .fixed(&routes_digest)
+            .fixed(&source_digest);
+        let mut close_entry = header(1, 8, 364, Some("FY1970-CLOSE"));
+        close_entry.count(2);
+        for (side, code) in [(0u8, "4000"), (1u8, "3000")] {
+            close_entry
+                .u8(side)
+                .u128(account_id(code))
+                .u32(0)
+                .fixed(&100i128.to_le_bytes());
+            if valued {
+                close_entry.u8(1).u32(0).fixed(&100i128.to_le_bytes());
+            } else {
+                close_entry.u8(0);
+            }
+            close_entry.count(close_dims.len());
+            for &(d, v) in &close_dims {
+                close_entry.u32(d).u128(v);
+            }
+            close_entry.u8(0).count(0);
+        }
+        close_entry
+            .u8(0)
+            .count(1)
+            .u32(0)
+            .fixed(&100i128.to_le_bytes())
+            .fixed(&100i128.to_le_bytes());
+        if valued {
+            close_entry
+                .u8(1)
+                .u32(0)
+                .fixed(&100i128.to_le_bytes())
+                .fixed(&100i128.to_le_bytes())
+                .fixed(&law_oid_8)
+                .count(0)
+                .u8(0);
+        } else {
+            close_entry.u8(0);
+        }
+        close_entry
+            .bytes(close_key.as_bytes())
+            .u8(0)
+            .fixed(&[0; 32])
+            .u16(1)
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .count(1)
+            .u16(12)
+            .bytes(&basis.buf);
+        let close_rec = finish(close_entry, close_seq);
+
+        records.push(sale_rec.clone());
+        records.push(close_rec.clone());
+
+        // Compute exact fa:functional-trial-balance:v1 output bytes.
+        let mut stock_sources = Writer::default();
+        for (seq, vid, digest) in [
+            (sale_seq, sale_vid, sale_rec.2.record_digest),
+            (close_seq, close_vid, close_rec.2.record_digest),
+        ] {
+            stock_sources
+                .u64(seq)
+                .u128(vid)
+                .fixed(&digest)
+                .u64(seq)
+                .u8(0)
+                .u8(0);
+        }
+        let mut cells = [
+            (account_id("1000"), 100i128, 0i128, 1u64),
+            (account_id("3000"), 0i128, 100i128, 1u64),
+            (account_id("4000"), 100i128, 100i128, 2u64),
+        ];
+        cells.sort_by_key(|(acct, _, _, _)| *acct);
+        let write_cells = |w: &mut Writer| {
+            w.count(cells.len());
+            for (acct, dr, cr, count) in cells {
+                w.u128(acct).u32(0);
+                if let Some(code) = entity_code {
+                    w.u8(1).bytes(code.as_bytes());
+                } else {
+                    w.u8(0);
+                }
+                w.i128(dr).i128(cr).u64(count);
+            }
+        };
+        let mut fold_w = Writer::default();
+        fold_w
+            .bytes(&book_spec.buf)
+            .i32(364)
+            .u32(0)
+            .u64(2)
+            .u8(1)
+            .u64(close_seq)
+            .fixed(&hash_parts(
+                b"fa:register-functional-stock-sources:v1",
+                &[&stock_sources.buf],
+            ));
+        write_cells(&mut fold_w);
+        fold_w.count(0);
+        let fold_digest = hash_parts(b"fa:register-functional-stock:v1", &[&fold_w.buf]);
+
+        let mut out_w = Writer::default();
+        out_w
+            .fixed(b"fa:functional-trial-balance:v1")
+            .bytes(b"retained-base-amounts")
+            .u8(1)
+            .i32(364)
+            .u8(1)
+            .i32(364)
+            .u32(0)
+            .u64(close_seq)
+            .u8(1)
+            .u64(close_seq)
+            .u64(2)
+            .fixed(&fold_digest);
+        write_cells(&mut out_w);
+        out_w.count(0);
+        let mut sorted_accounts: Vec<(u128, &str, u8, u8)> = chart_rows
+            .into_iter()
+            .map(|(code, typ, normal)| (account_id(code), code, typ, normal))
+            .collect();
+        sorted_accounts.sort_by_key(|(acct, _, _, _)| *acct);
+        out_w.count(sorted_accounts.len());
+        for (acct, code, typ, normal) in sorted_accounts {
+            out_w
+                .u128(acct)
+                .u128(acct)
+                .bytes(code.as_bytes())
+                .bytes(code.as_bytes())
+                .u8(typ)
+                .u8(normal)
+                .u8(1)
+                .u8(1)
+                .u8(0)
+                .u64(1);
+        }
+
+        let all_envelopes: Vec<Vec<u8>> = records.iter().map(|(_, _, e)| e.encode()).collect();
+        let all_leaves: Vec<[u8; 32]> = all_envelopes.iter().map(|e| leaf_hash(e)).collect();
+        let root = root_of(&all_leaves);
+        let entry_leaves: Vec<[u8; 32]> = records
+            .iter()
+            .filter(|(_, _, e)| e.kind == KIND_ENTRY)
+            .map(|(_, _, e)| leaf_hash(&e.encode()))
+            .collect();
+        let checkpoint = Checkpoint {
+            book_id: BOOK,
+            branch_id: [0; 16],
+            through_seq: close_seq,
+            leaf_count: all_leaves.len() as u64,
+            root,
+        };
+        let mut ck_body = Writer::default();
+        ck_body
+            .u16(CHECKPOINT_SCHEMA_MAJOR)
+            .u16(CHECKPOINT_SCHEMA_MINOR)
+            .fixed(&checkpoint.encode())
+            .fixed(&[0; 32])
+            .fixed(&[0; 32])
+            .fixed(&[0; 32])
+            .u8(0)
+            .u8(0);
+        let body_digest = hash_parts(CHECKPOINT_BODY_DOMAIN, &[&ck_body.buf]);
+        let mut sign_msg = Vec::with_capacity(CHECKPOINT_SIGNATURE_DOMAIN.len() + 32);
+        sign_msg.extend_from_slice(CHECKPOINT_SIGNATURE_DOMAIN);
+        sign_msg.extend_from_slice(&body_digest);
+        let seed = [0x43u8; 32];
+        let (public_key, signature) = sign_for_test(&seed, &sign_msg);
+        let mut signed_ck = Writer::default();
+        signed_ck
+            .fixed(&ck_body.buf)
+            .count(1)
+            .fixed(&signer_key_id(&public_key))
+            .u16(SCHEME_ED25519)
+            .bytes(&signature);
+
+        let mut prefix = Writer::default();
+        prefix
+            .bytes(PREFIX_FORMAT)
+            .fixed(&checkpoint.encode())
+            .count(all_envelopes.len());
+        for env in &all_envelopes {
+            prefix.bytes(env);
+        }
+
+        let mut cert = Writer::default();
+        cert.fixed(b"fa:report-certificate:v10")
+            .bytes(b"fa-fold-over-prefix")
+            .bytes(b"embedded-owner")
+            .bytes(b"fa:functional-trial-balance:v1")
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(close_seq)
+            .u8(8)
+            .u8(1)
+            .i32(364)
+            .fixed(&registry_closure)
+            .fixed(&root_of(&entry_leaves))
+            .u64(entry_leaves.len() as u64)
+            .count(8);
+        for _ in 0..8 {
+            cert.bytes(b"native read witnesses are opaque");
+        }
+        cert.bytes(&out_w.buf)
+            .fixed(&hash_parts(b"fa:report-output:v1", &[&out_w.buf]))
+            .u8(0);
+        let pin = hash_parts(b"fa:report-certificate:v10", &[&cert.buf]);
+        cert.fixed(&pin);
+
+        let mut bundle = Writer::default();
+        bundle
+            .bytes(REPORT_BUNDLE_FORMAT)
+            .u16(3)
+            .u16(0)
+            .bytes(&cert.buf)
+            .bytes(&signed_ck.buf)
+            .bytes(&prefix.buf)
+            .count(records.len());
+        for (bytes, len, _) in &records {
+            bundle.u32(*len as u32).bytes(bytes);
+        }
+        bundle.count(0).count(docs.len());
+        for (name, body) in &docs {
+            bundle.bytes(name.as_bytes()).bytes(body);
+        }
+        bundle.bytes(&book_spec.buf).count(0);
+
+        let key_hex = hex(&public_key);
+        let pin_hex = hex(&pin);
+        let fs = BTreeMap::from([("bundle.far".to_string(), bundle.buf)]);
+        let read = |p: &str| {
+            fs.get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+        };
+        let out = run(
+            &[
+                "report".into(),
+                "bundle.far".into(),
+                "--key".into(),
+                key_hex,
+                "--expect".into(),
+                pin_hex,
+                "--json".into(),
+            ],
+            &read,
+        );
+        assert_eq!(
+            out.exit, EXIT_VERIFIED,
+            "dimension `{dim_code}` (id {dim_id}) under YearEndClose v{version} must verify offline: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("\"verdict\":\"verified\""),
+            "dimension `{dim_code}` (id {dim_id}) v{version} JSON must report verdict=verified: {}",
+            out.stdout
+        );
+    };
+
+    for row in REGISTERED_DIMENSIONS {
+        let versions: &[u16] = match row.closing_treatment {
+            DimensionClosingTreatment::BalancingScope => &[1, 2, 3, 4],
+            DimensionClosingTreatment::ClosesWithAccount => {
+                if row.id >= 13 {
+                    &[1, 2, 3, 4]
+                } else {
+                    &[1, 4]
+                }
+            }
+            DimensionClosingTreatment::PreservedFromVersion3 => &[3, 4],
+            DimensionClosingTreatment::ClosesWithAccountFromVersion4 => &[4],
+        };
+        for &version in versions {
+            verify_case(row.id, row.code, version);
+        }
+    }
+}
+
+#[test]
+fn cli_bundle_verifies_totals_only_bundle_and_refuses_unended_day() {
+    use std::collections::BTreeMap;
+
+    use crate::totals::{
+        GrossOpening, TOTALS_BUNDLE_FORMAT, TOTALS_FOLD_VERSION, TotalsBalanceProof,
+        dates_part_hash, gross_part_hash, leaf_hash as totals_leaf_hash, net_part_hash,
+        tag_part_hash, totals_root, unit_table_digest,
+    };
+
+    let seed = [0x42u8; 32];
+    let (pub_key, _) = crate::ed25519::sign_for_test(&seed, b"");
+    let key_id = crate::checkpoint::signer_key_id(&pub_key);
+    let book_id = [0x7bu8; 16];
+    let day = parse_civil_ymd("2026-03-31").unwrap();
+    let acct_vid = crate::ads::account_vid(&book_id, "1000");
+
+    let tag_salt = [1u8; 32];
+    let dates_salt = [2u8; 32];
+    let net_salt = [3u8; 32];
+    let gross_h = gross_part_hash(&[4u8; 32], 50_000, 10_000);
+    let th = tag_part_hash(&tag_salt, acct_vid, "1000", "USD", 2);
+    let dh = dates_part_hash(&dates_salt, day, day + 30);
+    let nh = net_part_hash(&net_salt, 40_000);
+    let leaf_h = totals_leaf_hash(&th, &dh, &nh, &gross_h);
+    let units_digest = unit_table_digest(&BTreeMap::from([("USD".to_string(), 2)]));
+    let troot = totals_root(TOTALS_FOLD_VERSION, 1, &units_digest, &leaf_h);
+
+    // Build a minor-1 checkpoint with totals_index_root and no time tick (day NOT shown over).
+    let mut cp_body = crate::codec::Writer::default();
+    cp_body
+        .u16(1)
+        .u16(1) // minor 1 (totals index)
+        .fixed(&book_id)
+        .fixed(&[0u8; 16])
+        .u64(5) // through_seq
+        .u64(1) // leaf_count
+        .fixed(&[0x99u8; 32]) // acc root
+        .fixed(&[0x11u8; 32]) // state_oid
+        .fixed(&[0x22u8; 32]) // scope_index_root
+        .fixed(&[0x33u8; 32]) // substrate_chain_commitment
+        .u8(0) // witness_policy_oid = None
+        .u8(0) // time_evidence_oid = None
+        .fixed(&troot);
+    let body_digest = crate::blake3::hash_parts(b"fa:checkpoint:v1", &[&cp_body.buf]);
+    let mut sig_msg = crate::checkpoint::CHECKPOINT_SIGNATURE_DOMAIN.to_vec();
+    sig_msg.extend_from_slice(&body_digest);
+    let (_, sig) = crate::ed25519::sign_for_test(&seed, &sig_msg);
+    let mut cp_bytes = cp_body;
+    cp_bytes.count(1).fixed(&key_id).u16(1).bytes(&sig);
+
+    let proof = TotalsBalanceProof {
+        fold_version: TOTALS_FOLD_VERSION,
+        leaf_count: 1,
+        leaf_index: 0,
+        unit_table_digest: units_digest,
+        account_code: "1000".into(),
+        unit_code: "USD".into(),
+        scale: 2,
+        from: day,
+        until: day + 30,
+        net: 40_000,
+        tag_salt,
+        dates_salt,
+        net_salt,
+        gross: GrossOpening::Hidden(gross_h),
+        path: Vec::new(),
+    };
+    let proof_bytes = proof.encode();
+
+    let mut bw = crate::codec::Writer::default();
+    bw.bytes(TOTALS_BUNDLE_FORMAT)
+        .bytes(&cp_bytes.buf)
+        .u8(0) // no time evidence -> day_over = NotShown
+        .bytes(&proof_bytes)
+        .bytes(b"totals-only manifest");
+
+    let fs = BTreeMap::from([("totals.fab".to_string(), bw.buf)]);
+    let read = |p: &str| {
+        fs.get(p)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+    };
+    let out = run(
+        &[
+            "bundle".into(),
+            "totals.fab".into(),
+            "--key".into(),
+            hex(&pub_key),
+            "--balance".into(),
+            "1000:USD:2026-03-31".into(),
+            "--json".into(),
+        ],
+        &read,
+    );
+    // Must read the totals bundle cleanly, verify the totals proof, and STILL exit non-zero
+    // because day_over is NotShown (fa-r8zg.55).
+    assert_ne!(
+        out.exit, EXIT_VERIFIED,
+        "unended day must not exit 0: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"check\":\"totals_bundle\"")
+            && out.stdout.contains("\"predicate\":\"day_not_over\"")
+            && out.stdout.contains("not shown"),
+        "expected totals_bundle fail with predicate day_not_over: {}",
+        out.stdout
+    );
+}
+
+/// `fa-r8zg.35`: an annual income statement (`FY2026` current with `FY2025`
+/// comparative, each covering 12 monthly periods plus an adjustment period)
+/// and matching annual balance sheet verify completely offline through
+/// `fa-verify::cli::run`, with FY2025 already closed by a `Closing` entry
+/// (left out of the annual income statement and included on the balance sheet),
+/// and refuse one-cent tampering, dropped adjustment periods, and closing
+/// leakage.
+#[cfg(test)]
+#[test]
+fn annual_statement_certificate_verifies_offline() {
+    use std::collections::BTreeMap;
+
+    use crate::blake3::{hash_parts, hex};
+    use crate::checkpoint::{
+        CHECKPOINT_BODY_DOMAIN, CHECKPOINT_SCHEMA_MAJOR, CHECKPOINT_SCHEMA_MINOR,
+        CHECKPOINT_SIGNATURE_DOMAIN, SCHEME_ED25519, signer_key_id,
+    };
+    use crate::codec::{Reader, Writer};
+    use crate::ed25519::sign_for_test;
+    use crate::envelope::{ENTRY_DIGEST_DOMAIN, PROPOSAL_DIGEST_DOMAIN, envelope_of_entry};
+    use crate::proof::{Checkpoint, PREFIX_FORMAT};
+    use crate::report::{
+        REPORT_BUNDLE_FORMAT, StatementColumn, StatementLine, StatementMapping, VerifiedStatement,
+    };
+    use crate::tree::{leaf_hash, root_of};
+
+    const STATEMENT_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v4";
+    const BOOK: [u8; 16] = [0x35; 16];
+    const PRINCIPAL: u128 = 7;
+
+    let unhex_str = |src: &str| -> Vec<u8> {
+        let cleaned: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..cleaned.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).unwrap())
+            .collect()
+    };
+
+    let docs = {
+        let raw = unhex_str(include_str!("report/tests/registries.hex"));
+        let mut r = Reader::new(&raw);
+        let n = r.count(4, 8, "registries").unwrap();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let name = std::str::from_utf8(r.bytes(64, "registry.name").unwrap())
+                .unwrap()
+                .to_string();
+            let body = r.bytes(1024 * 1024, "registry.bytes").unwrap().to_vec();
+            out.push((name, body));
+        }
+        r.finish("registries").unwrap();
+        out
+    };
+    let registry_closure = {
+        let mut bytes = Vec::new();
+        for (name, body) in &docs {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&hash_parts(b"fa:registry-canonical-digest:v1", &[body]));
+        }
+        hash_parts(b"fa:report-registry-closure:v2", &[&bytes])
+    };
+
+    let is_def = unhex_str(include_str!("report/tests/income-statement.hex"));
+    let bs_def = unhex_str(include_str!("report/tests/balance-sheet.hex"));
+    let is_def_digest = hash_parts(
+        b"fa:statement-definition:v1",
+        &[&(is_def.len() as u32).to_le_bytes(), &is_def],
+    );
+    let bs_def_digest = hash_parts(
+        b"fa:statement-definition:v1",
+        &[&(bs_def.len() as u32).to_le_bytes(), &bs_def],
+    );
+
+    let account_id = |code: &str| crate::ads::account_vid(&BOOK, code);
+    let chart_rows: [(&str, &str, u8, bool); 4] = [
+        ("1000", "Cash", 1, true),
+        ("3000", "Retained Earnings", 3, true),
+        ("4000", "Revenue", 4, true),
+        ("5000", "Expenses", 5, true),
+    ];
+
+    let erasable = |w: &mut Writer| {
+        w.fixed(&[0; 32]).u8(0).fixed(&[0; 24]).bytes(&[]);
+    };
+    let finish_entry =
+        |mut w: Writer, seq: u64| -> (Vec<u8>, usize, crate::envelope::LeafEnvelope) {
+            let len = w.buf.len();
+            let proposal = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[&w.buf]);
+            let digest = hash_parts(ENTRY_DIGEST_DOMAIN, &[&proposal, &[]]);
+            w.fixed(&proposal).fixed(&digest);
+            let env = envelope_of_entry(&w.buf, len, seq, 0).unwrap();
+            (w.buf, len, env)
+        };
+    let schema_entry = |seq: u64, kind: u16, body: &[u8], key: &[u8]| {
+        let mut w = Writer::default();
+        w.u16(1)
+            .u16(0)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u16(17)
+            .i32(0)
+            .u8(0);
+        erasable(&mut w);
+        w.u8(0)
+            .count(0)
+            .u8(1)
+            .u8(1)
+            .u16(kind)
+            .bytes(body)
+            .count(0)
+            .u8(0)
+            .bytes(key)
+            .u8(3)
+            .u16(if kind == 13 { 13 } else { 1 })
+            .fixed(&[0; 32])
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        finish_entry(w, seq)
+    };
+    let post_entry = |seq: u64,
+                      class: u16,
+                      day: i32,
+                      period: Option<&str>,
+                      key: &[u8],
+                      legs: &[(&str, bool, i128)]| {
+        let mut w = Writer::default();
+        w.u16(1)
+            .u16(0)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u16(class)
+            .i32(day)
+            .u8(0);
+        erasable(&mut w);
+        match period {
+            Some(code) => {
+                w.u8(1).bytes(b"cy").bytes(code.as_bytes());
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        w.count(legs.len());
+        for (code, debit, amount) in legs {
+            w.u8(u8::from(!debit))
+                .u128(account_id(code))
+                .u32(0) // USD
+                .i128(*amount)
+                .u8(0)
+                .count(0)
+                .u8(0)
+                .count(0);
+        }
+        w.u8(0)
+            .count(0)
+            .u8(0)
+            .bytes(key)
+            .u8(0)
+            .fixed(&[0; 32])
+            .u16(1)
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        finish_entry(w, seq)
+    };
+
+    // Build chart + FY2025 (12 normal + 1 adjustment + 1 closing) + FY2026 (12 normal + 1 adjustment).
+    let mut chart_buf = Writer::default();
+    chart_buf.count(chart_rows.len());
+    for (code, name, typ, leaf) in chart_rows {
+        chart_buf
+            .bytes(code.as_bytes())
+            .bytes(name.as_bytes())
+            .u8(typ)
+            .u8(u8::from(matches!(typ, 2..=4)))
+            .u8(u8::from(leaf))
+            .fixed(&0i64.to_le_bytes())
+            .u8(0);
+    }
+
+    let encode_year_periods =
+        |year: i32, include_closing: bool| -> (Vec<u8>, Vec<String>, i32, i32) {
+            let month_starts = |y: i32| -> [(i32, i32); 12] {
+                let mut out = [(0i32, 0i32); 12];
+                for m in 1..=12u8 {
+                    let s = parse_civil_ymd(&format!("{y:04}-{m:02}-01")).unwrap();
+                    let e = if m == 12 {
+                        parse_civil_ymd(&format!("{:04}-01-01", y + 1)).unwrap()
+                    } else {
+                        parse_civil_ymd(&format!("{y:04}-{:02}-01", m + 1)).unwrap()
+                    };
+                    out[(m - 1) as usize] = (s, e);
+                }
+                out
+            };
+            let months = month_starts(year);
+            let year_start = months[0].0;
+            let dec_last = months[11].1 - 1;
+            let year_end = months[11].1;
+            let mut p = Writer::default();
+            let count = 13 + usize::from(include_closing);
+            p.fixed(b"fa:period-creation:v1")
+                .bytes(b"cy")
+                .i32(year)
+                .count(count);
+            let mut annual_codes = Vec::with_capacity(13);
+            for (i, &(s, e)) in months.iter().enumerate() {
+                let code = format!("FY{year}-P{:02}", i + 1);
+                annual_codes.push(code.clone());
+                p.bytes(code.as_bytes())
+                    .i32(year)
+                    .u16((i + 1) as u16)
+                    .u8(0) // Normal
+                    .i32(s)
+                    .i32(e)
+                    .u8(0);
+            }
+            let adj = format!("FY{year}-ADJ1");
+            annual_codes.push(adj.clone());
+            p.bytes(adj.as_bytes())
+                .i32(year)
+                .u16(13)
+                .u8(2) // Adjustment
+                .i32(dec_last)
+                .i32(year_end)
+                .u8(0);
+            if include_closing {
+                let close = format!("FY{year}-CLOSE");
+                p.bytes(close.as_bytes())
+                    .i32(year)
+                    .u16(14)
+                    .u8(3) // Closing
+                    .i32(dec_last)
+                    .i32(year_end)
+                    .u8(0);
+            }
+            annual_codes.sort();
+            (p.buf, annual_codes, year_start, year_end - 1)
+        };
+
+    let (fy25_buf, fy25_periods, fy25_start, fy25_last) = encode_year_periods(2025, true);
+    let (fy26_buf, fy26_periods, fy26_start, fy26_last) = encode_year_periods(2026, false);
+
+    let mut records = vec![
+        schema_entry(1, 1, &chart_buf.buf, b"chart-annual"),
+        schema_entry(2, 13, &fy25_buf, b"periods-2025"),
+        schema_entry(3, 13, &fy26_buf, b"periods-2026"),
+    ];
+    let mut seq = 4u64;
+    // Initial capital on 2025-01-01: Cash 50_000 / Retained Earnings 50_000.
+    records.push(post_entry(
+        seq,
+        1,
+        parse_civil_ymd("2025-01-01").unwrap(),
+        None,
+        b"cap-2025",
+        &[("1000", true, 50_000), ("3000", false, 50_000)],
+    ));
+    seq += 1;
+
+    // FY2025 monthly postings (12 months): 800 revenue & 200 expense each month
+    // => 9_600 revenue, 2_400 expense; plus FY2025-ADJ1: 1_400 revenue & 600 expense
+    // => FY2025 hand total: Revenue = 11_000, Expenses = 3_000, Net income = 8_000.
+    for m in 1..=12u8 {
+        let day = parse_civil_ymd(&format!("2025-{m:02}-15")).unwrap();
+        records.push(post_entry(
+            seq,
+            1,
+            day,
+            None,
+            format!("fy25-rev-{m}").as_bytes(),
+            &[("1000", true, 800), ("4000", false, 800)],
+        ));
+        seq += 1;
+        records.push(post_entry(
+            seq,
+            1,
+            day,
+            None,
+            format!("fy25-exp-{m}").as_bytes(),
+            &[("5000", true, 200), ("1000", false, 200)],
+        ));
+        seq += 1;
+    }
+    let fy25_dec31 = parse_civil_ymd("2025-12-31").unwrap();
+    records.push(post_entry(
+        seq,
+        1,
+        fy25_dec31,
+        Some("FY2025-ADJ1"),
+        b"fy25-adj1",
+        &[
+            ("1000", true, 1_400),
+            ("4000", false, 1_400),
+            ("5000", true, 600),
+            ("1000", false, 600),
+        ],
+    ));
+    seq += 1;
+    // FY2025 Closing entry (class = 8) placed INSIDE FY2025-P12 (one of the
+    // 13 periods in the comparative annual range): moves 8_000 net income to
+    // Retained Earnings. An annual income statement MUST leave Closing entries
+    // out even when inside the selected period range, while the balance sheet
+    // includes them.
+    records.push(post_entry(
+        seq,
+        8,
+        fy25_dec31,
+        Some("FY2025-P12"),
+        b"fy25-close",
+        &[
+            ("4000", true, 11_000),
+            ("5000", false, 3_000),
+            ("3000", false, 8_000),
+        ],
+    ));
+    seq += 1;
+
+    // FY2026 monthly postings (12 months): 1_000 revenue & 300 expense each month
+    // => 12_000 revenue, 3_600 expense; plus FY2026-ADJ1: 2_500 revenue & 900 expense
+    // => FY2026 hand total: Revenue = 14_500, Expenses = 4_500, Net income = 10_000.
+    for m in 1..=12u8 {
+        let day = parse_civil_ymd(&format!("2026-{m:02}-15")).unwrap();
+        records.push(post_entry(
+            seq,
+            1,
+            day,
+            None,
+            format!("fy26-rev-{m}").as_bytes(),
+            &[("1000", true, 1_000), ("4000", false, 1_000)],
+        ));
+        seq += 1;
+        records.push(post_entry(
+            seq,
+            1,
+            day,
+            None,
+            format!("fy26-exp-{m}").as_bytes(),
+            &[("5000", true, 300), ("1000", false, 300)],
+        ));
+        seq += 1;
+    }
+    let fy26_dec31 = parse_civil_ymd("2026-12-31").unwrap();
+    records.push(post_entry(
+        seq,
+        1,
+        fy26_dec31,
+        Some("FY2026-ADJ1"),
+        b"fy26-adj1",
+        &[
+            ("1000", true, 2_500),
+            ("4000", false, 2_500),
+            ("5000", true, 900),
+            ("1000", false, 900),
+        ],
+    ));
+    let known_at = seq;
+
+    let seed = [0x35u8; 32];
+    let (pub_key, _) = sign_for_test(&seed, b"");
+    let key_id = signer_key_id(&pub_key);
+    let all_envs: Vec<Vec<u8>> = records.iter().map(|(_, _, e)| e.encode()).collect();
+    let root = root_of(&all_envs.iter().map(|e| leaf_hash(e)).collect::<Vec<_>>());
+    let checkpoint = Checkpoint {
+        book_id: BOOK,
+        branch_id: [0; 16],
+        through_seq: known_at,
+        leaf_count: all_envs.len() as u64,
+        root,
+    };
+    let mut prefix = Writer::default();
+    prefix
+        .bytes(PREFIX_FORMAT)
+        .fixed(&checkpoint.encode())
+        .count(all_envs.len());
+    for env in &all_envs {
+        prefix.bytes(env);
+    }
+
+    let signed_cp_bytes = {
+        let mut body = Writer::default();
+        body.u16(CHECKPOINT_SCHEMA_MAJOR)
+            .u16(CHECKPOINT_SCHEMA_MINOR)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(known_at)
+            .u64(all_envs.len() as u64)
+            .fixed(&root)
+            .fixed(&[0x11; 32])
+            .fixed(&[0x22; 32])
+            .fixed(&[0x33; 32])
+            .u8(0)
+            .u8(0);
+        let body_digest = hash_parts(CHECKPOINT_BODY_DOMAIN, &[&body.buf]);
+        let mut sig_msg = CHECKPOINT_SIGNATURE_DOMAIN.to_vec();
+        sig_msg.extend_from_slice(&body_digest);
+        let (_, sig) = sign_for_test(&seed, &sig_msg);
+        body.count(1).fixed(&key_id).u16(SCHEME_ED25519).bytes(&sig);
+        body.buf
+    };
+
+    let build_statement_bundle = |def: &[u8],
+                                  def_digest: [u8; 32],
+                                  stmt: &VerifiedStatement,
+                                  cur_periods: &[String],
+                                  cmp_periods: &[String]|
+     -> (Vec<u8>, [u8; 32]) {
+        let mut out = Writer::default();
+        out.fixed(b"FA-STATEMENT\0")
+            .u16(1)
+            .u16(0)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(known_at)
+            .bytes(stmt.definition_name.as_bytes())
+            .u32(stmt.definition_version)
+            .fixed(&def_digest)
+            .bytes(def)
+            .count(stmt.columns.len());
+        for col in &stmt.columns {
+            out.bytes(col.label.as_bytes()).count(col.periods.len());
+            for p in &col.periods {
+                out.bytes(p.as_bytes());
+            }
+            out.u8(u8::from(col.effective_from.is_some()));
+            if let Some(d) = col.effective_from {
+                out.i32(d);
+            }
+            out.i32(col.effective_through);
+        }
+        out.count(stmt.lines.len());
+        for line in &stmt.lines {
+            out.bytes(line.code.as_bytes())
+                .bytes(line.label.as_bytes())
+                .u32(line.unit)
+                .count(line.amounts.len());
+            for amt in &line.amounts {
+                out.i128(*amt);
+            }
+        }
+        out.count(stmt.mappings.len());
+        for m in &stmt.mappings {
+            out.u128(m.account)
+                .bytes(m.code.as_bytes())
+                .bytes(m.name.as_bytes())
+                .u8(m.account_type)
+                .u8(u8::from(m.is_leaf))
+                .bytes(m.line_code.as_bytes());
+        }
+        let output = out.buf;
+
+        let mut cert = Writer::default();
+        cert.fixed(STATEMENT_CERTIFICATE_FORMAT)
+            .bytes(b"fa-fold-over-prefix")
+            .bytes(b"embedded-owner")
+            .bytes(b"fa:statement:v1")
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(known_at)
+            .u8(2)
+            .bytes(def)
+            .count(cur_periods.len());
+        for p in cur_periods {
+            cert.bytes(p.as_bytes());
+        }
+        cert.count(cmp_periods.len());
+        for p in cmp_periods {
+            cert.bytes(p.as_bytes());
+        }
+        cert.fixed(&registry_closure)
+            .fixed(&root)
+            .u64(all_envs.len() as u64)
+            .count(7);
+        for _ in 0..7 {
+            cert.bytes(b"opaque");
+        }
+        cert.bytes(&output)
+            .fixed(&hash_parts(b"fa:report-output:v1", &[&output]))
+            .u8(0);
+        let cert_digest = hash_parts(STATEMENT_CERTIFICATE_FORMAT, &[&cert.buf]);
+        cert.fixed(&cert_digest);
+
+        let mut bundle = Writer::default();
+        bundle
+            .bytes(REPORT_BUNDLE_FORMAT)
+            .u16(2)
+            .u16(0)
+            .bytes(&cert.buf)
+            .bytes(&signed_cp_bytes)
+            .bytes(&prefix.buf)
+            .count(records.len());
+        for (bytes, len, _) in &records {
+            bundle.u32(*len as u32).bytes(bytes);
+        }
+        bundle.count(0).count(docs.len());
+        for (name, bytes) in &docs {
+            bundle.bytes(name.as_bytes()).bytes(bytes);
+        }
+        (bundle.buf, cert_digest)
+    };
+
+    // 1. Annual Income Statement: FY2026 (13 periods) vs FY2025 (13 periods, after year-end close).
+    let make_is = |rev26: i128, exp26: i128, rev25: i128, exp25: i128| VerifiedStatement {
+        definition_name: "income-statement".into(),
+        definition_version: 1,
+        definition_digest: is_def_digest,
+        kind: "IncomeStatement",
+        units: (0..13).collect(),
+        columns: vec![
+            StatementColumn {
+                label: "current".into(),
+                periods: fy26_periods.clone(),
+                effective_from: Some(fy26_start),
+                effective_through: fy26_last,
+            },
+            StatementColumn {
+                label: "comparative".into(),
+                periods: fy25_periods.clone(),
+                effective_from: Some(fy25_start),
+                effective_through: fy25_last,
+            },
+        ],
+        lines: [
+            ("revenue", "Revenue", rev26, rev25),
+            ("expense", "Expenses", exp26, exp25),
+            ("net_income", "Net income", rev26 - exp26, rev25 - exp25),
+        ]
+        .into_iter()
+        .flat_map(|(code, label, c26, c25)| {
+            (0..13u32).map(move |unit| StatementLine {
+                code: code.into(),
+                label: label.into(),
+                unit,
+                amounts: if unit == 0 {
+                    vec![c26, c25]
+                } else {
+                    vec![0, 0]
+                },
+            })
+        })
+        .collect(),
+        mappings: vec![
+            StatementMapping {
+                account: account_id("4000"),
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: 4,
+                is_leaf: true,
+                line_code: "revenue".into(),
+            },
+            StatementMapping {
+                account: account_id("5000"),
+                code: "5000".into(),
+                name: "Expenses".into(),
+                account_type: 5,
+                is_leaf: true,
+                line_code: "expense".into(),
+            },
+        ],
+    };
+
+    let expected_is = make_is(14_500, 4_500, 11_000, 3_000);
+    let (is_bundle, is_cert_digest) = build_statement_bundle(
+        &is_def,
+        is_def_digest,
+        &expected_is,
+        &fy26_periods,
+        &fy25_periods,
+    );
+
+    // 2. Annual Balance Sheet at the same frontier: includes FY2025 Closing entry!
+    // FY2025 end: Cash = 50_000 + 8_000 = 58_000; Equity = 50_000 + 8_000 = 58_000; unclosed = 0.
+    // FY2026 end: Cash = 58_000 + 10_000 = 68_000; Equity = 58_000; unclosed rev = 14_500, exp = 4_500, earnings = 10_000; total equity = 68_000.
+    let expected_bs = VerifiedStatement {
+        definition_name: "balance-sheet".into(),
+        definition_version: 1,
+        definition_digest: bs_def_digest,
+        kind: "BalanceSheet",
+        units: (0..13).collect(),
+        columns: vec![
+            StatementColumn {
+                label: "current".into(),
+                periods: fy26_periods.clone(),
+                effective_from: None,
+                effective_through: fy26_last,
+            },
+            StatementColumn {
+                label: "comparative".into(),
+                periods: fy25_periods.clone(),
+                effective_from: None,
+                effective_through: fy25_last,
+            },
+        ],
+        lines: [
+            ("assets", "Assets", 68_000, 58_000),
+            ("liabilities", "Liabilities", 0, 0),
+            ("equity", "Posted equity", 58_000, 58_000),
+            ("unclosed_revenue", "Unclosed revenue, all years", 14_500, 0),
+            ("unclosed_expense", "Unclosed expenses, all years", 4_500, 0),
+            (
+                "unclosed_earnings",
+                "Unclosed earnings, all years",
+                10_000,
+                0,
+            ),
+            (
+                "total_equity",
+                "Equity including unclosed earnings",
+                68_000,
+                58_000,
+            ),
+            (
+                "liabilities_and_equity",
+                "Liabilities and equity including unclosed earnings",
+                68_000,
+                58_000,
+            ),
+            (
+                "balance_check",
+                "Assets less liabilities and equity (must equal zero)",
+                0,
+                0,
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(code, label, c26, c25)| {
+            (0..13u32).map(move |unit| StatementLine {
+                code: code.into(),
+                label: label.into(),
+                unit,
+                amounts: if unit == 0 {
+                    vec![c26, c25]
+                } else {
+                    vec![0, 0]
+                },
+            })
+        })
+        .collect(),
+        mappings: vec![
+            StatementMapping {
+                account: account_id("1000"),
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: 1,
+                is_leaf: true,
+                line_code: "assets".into(),
+            },
+            StatementMapping {
+                account: account_id("3000"),
+                code: "3000".into(),
+                name: "Retained Earnings".into(),
+                account_type: 3,
+                is_leaf: true,
+                line_code: "equity".into(),
+            },
+            StatementMapping {
+                account: account_id("4000"),
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: 4,
+                is_leaf: true,
+                line_code: "unclosed_revenue".into(),
+            },
+            StatementMapping {
+                account: account_id("5000"),
+                code: "5000".into(),
+                name: "Expenses".into(),
+                account_type: 5,
+                is_leaf: true,
+                line_code: "unclosed_expense".into(),
+            },
+        ],
+    };
+    let (bs_bundle, bs_cert_digest) = build_statement_bundle(
+        &bs_def,
+        bs_def_digest,
+        &expected_bs,
+        &fy26_periods,
+        &fy25_periods,
+    );
+
+    // Planted negative 1: 1-cent tamper on FY2026 annual revenue.
+    let (tampered_cent, tampered_cent_digest) = build_statement_bundle(
+        &is_def,
+        is_def_digest,
+        &make_is(14_501, 4_500, 11_000, 3_000),
+        &fy26_periods,
+        &fy25_periods,
+    );
+    // Planted negative 2: closing leakage (FY2025 comparative zeroed as if Closing were folded).
+    let (closing_leak, closing_leak_digest) = build_statement_bundle(
+        &is_def,
+        is_def_digest,
+        &make_is(14_500, 4_500, 0, 0),
+        &fy26_periods,
+        &fy25_periods,
+    );
+    // Planted negative 3: dropping FY2025-ADJ1 from comparative selector while claiming full totals.
+    let fy25_no_adj: Vec<String> = fy25_periods
+        .iter()
+        .filter(|p| p.as_str() != "FY2025-ADJ1")
+        .cloned()
+        .collect();
+    let mut is_missing_adj = expected_is;
+    is_missing_adj.columns[1].periods = fy25_no_adj.clone();
+    let (missing_adj, missing_adj_digest) = build_statement_bundle(
+        &is_def,
+        is_def_digest,
+        &is_missing_adj,
+        &fy26_periods,
+        &fy25_no_adj,
+    );
+
+    let fs = BTreeMap::from([
+        ("annual-is.farb".to_string(), is_bundle),
+        ("annual-bs.farb".to_string(), bs_bundle),
+        ("tampered-cent.farb".to_string(), tampered_cent),
+        ("closing-leak.farb".to_string(), closing_leak),
+        ("missing-adj.farb".to_string(), missing_adj),
+    ]);
+    let read = |p: &str| {
+        fs.get(p)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+    };
+
+    // Verify annual income statement (JSON + human) with exact certificate pin.
+    let is_json = run(
+        &[
+            "report".into(),
+            "annual-is.farb".into(),
+            "--key".into(),
+            hex(&pub_key),
+            "--expect".into(),
+            hex(&is_cert_digest),
+            "--json".into(),
+        ],
+        &read,
+    );
+    assert_eq!(
+        is_json.exit, EXIT_VERIFIED,
+        "annual income statement must verify offline: {}",
+        is_json.stdout
+    );
+    assert!(
+        is_json.stdout.contains("\"verdict\":\"verified\"")
+            && is_json.stdout.contains("FY2026-ADJ1")
+            && is_json.stdout.contains("FY2025-ADJ1")
+            && is_json.stdout.contains("14500")
+            && is_json.stdout.contains("11000"),
+        "annual income statement JSON missing expected totals/periods: {}",
+        is_json.stdout
+    );
+    let is_human = run(
+        &[
+            "report".into(),
+            "annual-is.farb".into(),
+            "--key".into(),
+            hex(&pub_key),
+            "--expect".into(),
+            hex(&is_cert_digest),
+        ],
+        &read,
+    );
+    assert_eq!(is_human.exit, EXIT_VERIFIED, "{}", is_human.stdout);
+    assert!(
+        is_human.stdout.contains("VERIFIED"),
+        "expected VERIFIED in human output: {}",
+        is_human.stdout
+    );
+
+    // Verify annual balance sheet at the same frontier (confirming Closing is included).
+    let bs_json = run(
+        &[
+            "report".into(),
+            "annual-bs.farb".into(),
+            "--key".into(),
+            hex(&pub_key),
+            "--expect".into(),
+            hex(&bs_cert_digest),
+            "--json".into(),
+        ],
+        &read,
+    );
+    assert_eq!(
+        bs_json.exit, EXIT_VERIFIED,
+        "annual balance sheet must verify offline: {}",
+        bs_json.stdout
+    );
+    assert!(
+        bs_json.stdout.contains("\"verdict\":\"verified\"")
+            && bs_json.stdout.contains("68000")
+            && bs_json.stdout.contains("58000"),
+        "{}",
+        bs_json.stdout
+    );
+
+    // All three planted negatives must fail with EXIT_FAILED (8).
+    for (file, digest, label) in [
+        (
+            "tampered-cent.farb",
+            tampered_cent_digest,
+            "one-cent tamper",
+        ),
+        ("closing-leak.farb", closing_leak_digest, "closing leakage"),
+        (
+            "missing-adj.farb",
+            missing_adj_digest,
+            "dropped adjustment period",
+        ),
+    ] {
+        let neg = run(
+            &[
+                "report".into(),
+                file.into(),
+                "--key".into(),
+                hex(&pub_key),
+                "--expect".into(),
+                hex(&digest),
+                "--json".into(),
+            ],
+            &read,
+        );
+        assert_eq!(
+            neg.exit, EXIT_FAILED,
+            "{label} must fail offline verification with exit 8: {}",
+            neg.stdout
+        );
     }
 }

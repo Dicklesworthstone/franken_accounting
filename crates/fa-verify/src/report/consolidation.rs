@@ -563,7 +563,7 @@ pub(super) fn replay(
     units: &[u32],
     role_types: &BTreeMap<String, Vec<u8>>,
     book_bytes: &[u8],
-    functional_amounts: Option<&BTreeMap<usize, Vec<i128>>>,
+    functional_amounts: Option<&BTreeMap<usize, Vec<Option<i128>>>>,
     schema: &metadata::Schema,
     envelopes: &[LeafEnvelope],
     records: &[(usize, &[u8])],
@@ -646,6 +646,7 @@ pub(super) fn replay(
             schema,
             period,
             through,
+            functional_amounts,
             envelopes,
             records,
             legs,
@@ -735,10 +736,12 @@ pub(super) fn replay(
                 .get(value)
                 .ok_or_else(|| invalid("source names an undeclared legal entity"))?;
             let entity = members[code];
-            let (unit, amount) = if let Some(values) = valued {
-                (spec.base, values[ordinal])
-            } else {
-                (leg.unit, leg.mantissa)
+            let (unit, amount) = match valued.map(|values| values[ordinal]) {
+                Some(Some(amount)) => (spec.base, amount),
+                // Hours or shares are not money: a functional group report
+                // leaves them out.
+                Some(None) => continue,
+                None => (leg.unit, leg.mantissa),
             };
             if amount < 0 {
                 return Err(invalid("source has a negative amount"));
@@ -954,8 +957,12 @@ fn run_bytes(
             .i128(pair.entity_a_net)
             .fixed(&pair.entity_b)
             .u128(pair.account_b)
-            .i128(pair.entity_b_net)
-            .u8(0); // Native declarations cannot infer an FX difference.
+            .i128(pair.entity_b_net);
+        if let Some((diff_acct, diff_delta)) = pair.difference_leg {
+            w.u8(1).u128(diff_acct).i128(diff_delta);
+        } else {
+            w.u8(0);
+        }
     }
     for entries in [&calculated.eliminations, &calculated.income_eliminations] {
         w.count(entries.len());

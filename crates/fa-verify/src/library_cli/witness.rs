@@ -256,7 +256,7 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
             expected_oid,
         )
         .map_err(|error| Failure::usage(error.to_string()))?;
-        (policy, decoded.anchors.len())
+        (policy, decoded.checkpoint_witness_count())
     } else {
         let policy_id = fixed::<32>(required(policy, "--expect-policy")?, "--expect-policy")?;
         let threshold = quorum(required(threshold, "--quorum")?)?;

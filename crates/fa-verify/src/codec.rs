@@ -169,7 +169,7 @@ impl<'a> Reader<'a> {
 /// recompute an envelope from a payload. Public so tests and embedders
 /// build proof vectors with exactly the framing the reader checks instead
 /// of re-implementing it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Writer {
     pub buf: Vec<u8>,
 }

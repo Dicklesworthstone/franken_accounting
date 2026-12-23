@@ -67,39 +67,153 @@ pub(super) struct History {
     identities: BTreeMap<u128, u32>,
 }
 
-/// The registered dimension identifiers, independently encoded from the model
-/// contract. Legal entity (1) and party (12) are separate report selectors.
-pub(super) fn dimension_id(code: &str) -> Option<u32> {
-    match code {
-        "cost_center" => Some(2),
-        "department" => Some(3),
-        "project" => Some(4),
-        "product" => Some(5),
-        "region" => Some(6),
-        "fund" => Some(7),
-        "grant" => Some(8),
-        "segment" => Some(9),
-        "site" => Some(13),
-        "cell" => Some(14),
-        "route" => Some(15),
-        "contract" => Some(16),
-        "vintage" => Some(17),
-        _ => None,
+/// How a leg dimension behaves when nominal (revenue/expense) accounts close
+/// at year-end (plan §7.5, bead `fa-r8zg.31`).
+///
+/// Mirrors `fa_model::ids::DimensionClosingTreatment` without adding any
+/// dependency to `fa-verify`. Every registered dimension explicitly declares
+/// its treatment (no default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DimensionClosingTreatment {
+    BalancingScope,
+    ClosesWithAccount,
+    PreservedFromVersion3,
+    ClosesWithAccountFromVersion4,
+}
+
+impl DimensionClosingTreatment {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::BalancingScope => "balancing_scope",
+            Self::ClosesWithAccount => "closes_with_account",
+            Self::PreservedFromVersion3 => "preserved_from_v3",
+            Self::ClosesWithAccountFromVersion4 => "closes_with_account_from_v4",
+        }
     }
 }
 
-pub(super) fn dimension_code(id: u32) -> Option<&'static str> {
-    match id {
-        2 => Some("cost_center"),
-        3 => Some("department"),
-        4 => Some("project"),
-        5 => Some("product"),
-        6 => Some("region"),
-        7 => Some("fund"),
-        8 => Some("grant"),
-        9 => Some("segment"),
-        _ => None,
+/// One row of the single registered dimension table for offline verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredDimension {
+    pub id: u32,
+    pub code: &'static str,
+    pub closing_treatment: DimensionClosingTreatment,
+}
+
+/// Complete registered leg-dimension table, matching `fa_model::DIMENSION_KINDS`
+/// plus `legal_entity` (id 1) and `party` (id 12), in strictly ascending id order.
+pub(crate) const REGISTERED_DIMENSIONS: [RegisteredDimension; 15] = [
+    RegisteredDimension {
+        id: 1,
+        code: "legal_entity",
+        closing_treatment: DimensionClosingTreatment::BalancingScope,
+    },
+    RegisteredDimension {
+        id: 2,
+        code: "cost_center",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 3,
+        code: "department",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 4,
+        code: "project",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 5,
+        code: "product",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 6,
+        code: "region",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 7,
+        code: "fund",
+        closing_treatment: DimensionClosingTreatment::PreservedFromVersion3,
+    },
+    RegisteredDimension {
+        id: 8,
+        code: "grant",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 9,
+        code: "segment",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 12,
+        code: "party",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccountFromVersion4,
+    },
+    RegisteredDimension {
+        id: 13,
+        code: "site",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 14,
+        code: "cell",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 15,
+        code: "route",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 16,
+        code: "contract",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+    RegisteredDimension {
+        id: 17,
+        code: "vintage",
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
+    },
+];
+
+pub(crate) const fn dimension_closing_treatment(id: u32) -> Option<DimensionClosingTreatment> {
+    let mut index = 0;
+    while index < REGISTERED_DIMENSIONS.len() {
+        let row = REGISTERED_DIMENSIONS[index];
+        if row.id == id {
+            return Some(row.closing_treatment);
+        }
+        index += 1;
     }
+    None
+}
+
+/// The registered dimension identifiers (`DIMENSION_KINDS`), independently
+/// derived from `REGISTERED_DIMENSIONS`. Legal entity (1) and party (12) are
+/// separate report selectors.
+pub(super) fn dimension_id(code: &str) -> Option<u32> {
+    REGISTERED_DIMENSIONS
+        .iter()
+        .find(|row| row.id != 1 && row.id != 12 && row.code == code)
+        .map(|row| row.id)
+}
+
+pub(super) fn dimension_code(id: u32) -> Option<&'static str> {
+    REGISTERED_DIMENSIONS
+        .iter()
+        .find(|row| row.id != 1 && row.id != 12 && row.id == id)
+        .map(|row| row.code)
+}
+
+pub(super) fn selector_dimension_id(code: &str) -> Option<u32> {
+    REGISTERED_DIMENSIONS
+        .iter()
+        .find(|row| row.id != 1 && row.code == code)
+        .map(|row| row.id)
 }
 
 fn code<'a>(r: &mut Reader<'a>, field: &'static str) -> Result<&'a str, ReportError> {
@@ -114,15 +228,16 @@ fn code<'a>(r: &mut Reader<'a>, field: &'static str) -> Result<&'a str, ReportEr
 }
 
 impl History {
-    /// Apply a journaled declaration (17) or close (19). Other schema controls
-    /// do not define hierarchy membership and are left to their own verifier.
+    /// Apply a journaled declaration (17), close (19), or party declaration (5).
+    /// Other schema controls do not define hierarchy/party membership and are
+    /// left to their own verifier.
     pub(super) fn apply(
         &mut self,
         kind: u16,
         body: &[u8],
         book: &[u8; 16],
     ) -> Result<(), ReportError> {
-        if !matches!(kind, 17 | 19) {
+        if !matches!(kind, 5 | 17 | 19) {
             return Ok(());
         }
         if self.book.is_some_and(|known| known != *book) {
@@ -130,6 +245,27 @@ impl History {
                 "dimension_history",
                 "dimension controls cross book namespaces",
             ));
+        }
+        if kind == 5 {
+            let party_code = super::native_subledger::party_code(body)?;
+            let identity = value_vid(book, "party", &party_code);
+            if self.identities.insert(identity, 12).is_some() {
+                return Err(failed(
+                    "dimension_history",
+                    "party declarations share a derived dimension identity",
+                ));
+            }
+            self.values.entry("party".to_string()).or_default().insert(
+                party_code,
+                Value {
+                    name: String::new(),
+                    parent: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+            );
+            self.book = Some(*book);
+            return Ok(());
         }
         let mut r = Reader::new(body);
         if kind == 17 {
@@ -345,7 +481,7 @@ impl<'a> LegFilter<'a> {
         selection: &VerifiedDimensionSelection,
         history: &'a History,
     ) -> Result<Self, ReportError> {
-        let dimension = dimension_id(&selection.dimension)
+        let dimension = selector_dimension_id(&selection.dimension)
             .ok_or_else(|| failed("dimension_history", "unknown selected dimension"))?;
         let values = selection
             .values
@@ -433,7 +569,7 @@ pub(super) fn selected_legs(
             // selected subtree. Otherwise a forged tag could disappear into
             // an apparently empty filtered report. Entity and party tags
             // belong to their separate metadata profiles.
-            if matches!(kind, 2..=9 | 13..=17) {
+            if matches!(kind, 2..=9 | 13..=17) || (kind == 12 && filter.dimension == 12) {
                 if filter.declared.get(&value) != Some(&kind) {
                     return Err(failed(
                         "dimension_tags",

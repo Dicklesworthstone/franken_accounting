@@ -1,7 +1,7 @@
 //! Independent amount vectors and hostile complete-bundle fixtures.
 
 mod closing;
-mod consolidation;
+pub(crate) mod consolidation;
 mod custom_statement;
 mod dimension;
 mod migration;
@@ -66,10 +66,10 @@ fn finish(mut w: Writer, seq: u64) -> Record {
         envelope,
     }
 }
-fn prefix(class: u16, day: i32) -> Writer {
+fn prefix_minor(minor: u16, class: u16, day: i32) -> Writer {
     let mut w = Writer::default();
     w.u16(1)
-        .u16(0)
+        .u16(minor)
         .fixed(&BOOK)
         .fixed(&[0; 16])
         .u16(class)
@@ -78,6 +78,9 @@ fn prefix(class: u16, day: i32) -> Writer {
     erasable(&mut w);
     w.u8(0);
     w
+}
+fn prefix(class: u16, day: i32) -> Writer {
+    prefix_minor(0, class, day)
 }
 fn schema_record(seq: u64, kind: u16, body: &[u8]) -> Record {
     let mut w = prefix(17, 0);
@@ -243,6 +246,95 @@ fn handle(record: &Record) -> (u128, [u8; 32]) {
     let info = metadata::entry_info(&record.bytes[..record.len], &record.envelope).unwrap();
     (info.identity, record.envelope.record_digest)
 }
+#[allow(clippy::too_many_arguments)]
+fn entry_with_pairs(
+    seq: u64,
+    class: u16,
+    day: i32,
+    key: &[u8],
+    legs: &[TestLeg],
+    claim: Option<ValuationClaim<'_>>,
+    reverses: Option<&Record>,
+    intercompany_pairs: &[u8],
+) -> Record {
+    let mut w = prefix_minor(12, class, day);
+    w.count(legs.len());
+    let mut native: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
+    let mut base = (0, 0);
+    for leg in legs {
+        w.u8(u8::from(!leg.debit))
+            .u128(id(leg.code))
+            .u32(leg.unit)
+            .i128(leg.native)
+            .u8(u8::from(leg.base.is_some()));
+        if let Some(amount) = leg.base {
+            w.u32(0).i128(amount);
+            if leg.debit {
+                base.0 += amount;
+            } else {
+                base.1 += amount;
+            }
+        }
+        w.count(usize::from(leg.entity.is_some()));
+        if let Some(entity) = leg.entity {
+            let digest = framed_hash(
+                b"fa:vid:dimension-value:v1",
+                &[&BOOK, b"legal_entity", entity.as_bytes()],
+            );
+            w.u32(1)
+                .u128(u128::from_le_bytes(digest[..16].try_into().unwrap()));
+        }
+        w.u8(0).count(0);
+        let sum = native.entry(leg.unit).or_default();
+        if leg.debit {
+            sum.0 += leg.native;
+        } else {
+            sum.1 += leg.native;
+        }
+    }
+    w.u8(0).count(native.len());
+    for (unit, (debits, credits)) in native {
+        w.u32(unit).i128(debits).i128(credits);
+    }
+    w.u8(u8::from(claim.is_some()));
+    if let Some((law, rate, residual)) = claim {
+        w.u32(0)
+            .i128(base.0)
+            .i128(base.1)
+            .fixed(&valuation::law_oid(law))
+            .count(1)
+            .fixed(&rate.oid)
+            .u8(u8::from(residual.is_some()));
+        if let Some((ordinal, amount)) = residual {
+            w.u16(ordinal).u32(0).i128(amount);
+        }
+    }
+    w.bytes(key);
+    if let Some(target) = reverses {
+        let (identity, _) = handle(target);
+        w.u8(1).u16(1).u128(identity);
+    } else {
+        w.u8(0).fixed(&[0; 32]).u16(1);
+    }
+    w.u128(PRINCIPAL).u8(0).count(usize::from(claim.is_some()));
+    if let Some((_, rate, _)) = claim {
+        w.fixed(&rate.oid).fixed(&rate.commitment).u8(3);
+    }
+    w.count(usize::from(reverses.is_some()));
+    if let Some(target) = reverses {
+        let (identity, digest) = handle(target);
+        w.u128(identity).fixed(&digest).u8(1).u16(0);
+    }
+    w.u8(0);
+    // external_ids, tags, extensions (tag 44 = intercompany_pairs)
+    w.count(0)
+        .count(0)
+        .count(1)
+        .u16(44)
+        .bytes(intercompany_pairs);
+    finish(w, seq)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn entry(
     seq: u64,
@@ -660,6 +752,120 @@ fn direct_conversion_residual_and_pending_cells_replay_in_all_three_selectors() 
         );
         assert_eq!((result.entries, result.watermark), (1, Some(5)));
         assert_eq!(result.accounts.len(), 2);
+    }
+}
+/// fa-r8zg.32: hours and shares have no value in the book's currency. They
+/// stay out of every money total, and only the shapes the journal can post are
+/// accepted: one-sided hours on a Statistical account, balanced shares.
+#[test]
+fn quantities_stay_out_of_money_totals_and_only_postable_shapes_are_accepted() {
+    const EUR: u32 = 1;
+    const SHARE: u32 = 10;
+    const HOUR: u32 = 11;
+    const STATISTICAL: u8 = 7;
+    let leg = |code, debit, unit, native| TestLeg {
+        code,
+        debit,
+        unit,
+        native,
+        base: None,
+        entity: None,
+    };
+    let (mut records, rate) = basic();
+    let mut hours_account = Writer::default();
+    hours_account
+        .count(1)
+        .bytes(b"9010")
+        .bytes(b"Hours worked")
+        .u8(STATISTICAL)
+        .u8(0)
+        .u8(1)
+        .fixed(&(-1i64).to_le_bytes())
+        .u8(0);
+    records.push(schema_record(6, 1, &hours_account.buf));
+    let replayed = |records: &[Record], known_at| {
+        replay_fixture(
+            records,
+            Selection::AsOf(20),
+            known_at,
+            &book(&[]),
+            std::slice::from_ref(&rate),
+        )
+    };
+    let (money, _) = replayed(&records, 6).unwrap();
+    let quantity = |class, key: &[u8], legs: &[TestLeg]| {
+        let mut all = records.clone();
+        all.push(entry(7, class, 10, key, legs, None, None, None));
+        replayed(&all, 7)
+    };
+    for (key, legs) in [
+        (&b"hours"[..], vec![leg("9010", true, HOUR, 8_000)]),
+        (
+            b"shares",
+            vec![leg("1000", true, SHARE, 50), leg("3000", false, SHARE, 50)],
+        ),
+        (
+            b"fee-and-hours",
+            vec![
+                leg("9010", true, HOUR, 8_000),
+                leg("1000", true, 0, 500),
+                leg("3000", false, 0, 500),
+            ],
+        ),
+    ] {
+        let (result, _) = quantity(1, key, &legs).unwrap();
+        let dollars: i128 = legs
+            .iter()
+            .filter(|leg| leg.unit == 0 && leg.debit)
+            .map(|leg| leg.native)
+            .sum();
+        for (code, sign) in [("1000", 1), ("3000", -1)] {
+            let net = |report: &VerifiedFunctionalTrialBalance| {
+                let cell = report
+                    .cells
+                    .iter()
+                    .find(|cell| cell.account == id(code))
+                    .unwrap();
+                cell.debits - cell.credits
+            };
+            assert_eq!(net(&result), net(&money) + sign * dollars, "{key:?} {code}");
+        }
+        assert!(result.cells.iter().all(|cell| cell.account != id("9010")));
+    }
+    for (name, class, legs, predicate) in [
+        (
+            "one-sided hours on an asset account",
+            1,
+            vec![leg("1000", true, HOUR, 8_000)],
+            "functional_footing",
+        ),
+        (
+            "one-sided hours in a class that may not post them",
+            8,
+            vec![leg("9010", true, HOUR, 8_000)],
+            "functional_footing",
+        ),
+        (
+            "one-sided shares, also on a Statistical account",
+            1,
+            vec![leg("9010", true, SHARE, 50)],
+            "functional_footing",
+        ),
+        (
+            "unbalanced shares",
+            1,
+            vec![leg("1000", true, SHARE, 50), leg("3000", false, SHARE, 49)],
+            "functional_footing",
+        ),
+        (
+            "foreign money without a rate",
+            1,
+            vec![leg("1000", true, EUR, 50), leg("3000", false, EUR, 50)],
+            "functional_valuation",
+        ),
+    ] {
+        let error = quantity(class, name.as_bytes(), &legs).unwrap_err();
+        assert_eq!(error.predicate, predicate, "{name}: {error}");
     }
 }
 #[test]
@@ -1137,6 +1343,7 @@ fn pack_profile_with_migrations(
         substrate_chain_commitment: [0; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
         body_digest: [0; 32],
         oid: [0; 32],
         signed_by: Vec::new(),

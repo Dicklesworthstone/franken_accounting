@@ -177,10 +177,8 @@ pub(super) fn balanced(
 }
 
 fn pair_elimination(pair: &ConsolidationPair) -> Result<ConsolidationElimination, ReportError> {
-    if pair.entity_a_net == 0 || add(pair.entity_a_net, pair.entity_b_net)? != 0 {
-        return Err(invalid("declared pair is not nonzero and reciprocal"));
-    }
-    let mut legs = Vec::with_capacity(2);
+    let net_sum = add(pair.entity_a_net, pair.entity_b_net)?;
+    let mut legs = Vec::with_capacity(if pair.difference_leg.is_some() { 3 } else { 2 });
     reversing(
         &mut legs,
         pair.entity_a,
@@ -195,6 +193,27 @@ fn pair_elimination(pair: &ConsolidationPair) -> Result<ConsolidationElimination
         pair.unit_id,
         pair.entity_b_net,
     )?;
+    match pair.difference_leg {
+        None => {
+            if pair.entity_a_net == 0 || net_sum != 0 {
+                return Err(invalid("declared pair is not nonzero and reciprocal"));
+            }
+        }
+        Some((diff_acct, diff_delta)) => {
+            if diff_delta == 0 || net_sum != diff_delta {
+                return Err(invalid(
+                    "declared pair difference leg does not match endpoint residual",
+                ));
+            }
+            reversing(
+                &mut legs,
+                pair.entity_a,
+                diff_acct,
+                pair.unit_id,
+                negate(diff_delta)?,
+            )?;
+        }
+    }
     balanced(ConsolidationElimination {
         code: format!("ELIM-IC-DECLARED-{}-U{}", pair.pair_key, pair.unit_id),
         description: format!(
@@ -885,6 +904,7 @@ mod tests {
             entity_b: [2; 16],
             account_b: 6,
             entity_b_net: amount,
+            difference_leg: None,
         }
     }
 

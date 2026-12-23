@@ -44,6 +44,20 @@ pub(crate) fn framed(domain: &[u8], parts: &[&[u8]]) -> Digest {
     hash_parts(domain, &[&framed])
 }
 
+/// The entry vertex of a key control. The kernel finds a generation by a
+/// point read, so its entry lives at a slot derived from the book, principal
+/// and generation, not at its idempotency key's identity:
+/// the low 16 bytes of `BLAKE3(domain ‖ book ‖ principal ‖ generation)`.
+fn key_slot(domain: &[u8], book: &[u8; 16], principal: u128, generation: u32) -> u128 {
+    let digest = hash_parts(
+        domain,
+        &[book, &principal.to_le_bytes(), &generation.to_le_bytes()],
+    );
+    let mut low = [0; 16];
+    low.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(low)
+}
+
 /// Digest equality without an early exit. Key ids are public, so this only
 /// keeps one comparison shape for everything a signature names.
 pub(crate) fn same_digest(a: &Digest, b: &Digest) -> bool {
@@ -108,6 +122,16 @@ impl KeyGeneration {
 
     pub(crate) fn key_id(&self) -> Digest {
         framed(KEY_ID_DOMAIN, &[&self.public_key])
+    }
+
+    /// The vertex of the entry that registered this generation.
+    pub(crate) fn entry_vid(&self) -> u128 {
+        key_slot(
+            b"fa:vid:principal-key:v1",
+            &self.book_id,
+            self.principal,
+            self.generation,
+        )
     }
 
     /// The statement this generation's possession proof and endorsement
@@ -213,6 +237,16 @@ impl KeyRetirement {
             key_id,
             signature,
         })
+    }
+
+    /// The vertex of the entry that retired this generation.
+    pub(crate) fn entry_vid(&self) -> u128 {
+        key_slot(
+            b"fa:vid:principal-key-retirement:v1",
+            &self.book_id,
+            self.principal,
+            self.generation,
+        )
     }
 
     pub(crate) fn admit(&self, current: &KeyGeneration) -> Result<(), String> {

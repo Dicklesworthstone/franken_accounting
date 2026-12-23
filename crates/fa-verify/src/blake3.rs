@@ -32,6 +32,15 @@ const CHUNK_START: u32 = 1 << 0;
 const CHUNK_END: u32 = 1 << 1;
 const PARENT: u32 = 1 << 2;
 const ROOT: u32 = 1 << 3;
+const KEYED_HASH: u32 = 1 << 4;
+
+fn key_words(key: &[u8; 32]) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    for (dst, chunk) in out.iter_mut().zip(key.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
+    }
+    out
+}
 
 fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
     s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
@@ -141,16 +150,16 @@ impl Output {
     }
 }
 
-fn parent_output(left: &[u32; 8], right: &[u32; 8]) -> Output {
+fn parent_output(left: &[u32; 8], right: &[u32; 8], key_cv: [u32; 8], flags: u32) -> Output {
     let mut block = [0u32; 16];
     block[..8].copy_from_slice(left);
     block[8..].copy_from_slice(right);
     Output {
-        input_cv: IV,
+        input_cv: key_cv,
         block,
         counter: 0,
         block_len: BLOCK_LEN as u32,
-        flags: PARENT,
+        flags: PARENT | flags,
     }
 }
 
@@ -160,16 +169,18 @@ struct ChunkState {
     block: [u8; BLOCK_LEN],
     block_len: usize,
     blocks_compressed: usize,
+    flags: u32,
 }
 
 impl ChunkState {
-    fn new(chunk_counter: u64) -> Self {
+    fn new(key_cv: [u32; 8], chunk_counter: u64, flags: u32) -> Self {
         Self {
-            cv: IV,
+            cv: key_cv,
             chunk_counter,
             block: [0; BLOCK_LEN],
             block_len: 0,
             blocks_compressed: 0,
+            flags,
         }
     }
 
@@ -195,7 +206,7 @@ impl ChunkState {
                     &words(&self.block),
                     self.chunk_counter,
                     BLOCK_LEN as u32,
-                    self.start_flag(),
+                    self.flags | self.start_flag(),
                 ));
                 self.blocks_compressed += 1;
                 self.block = [0; BLOCK_LEN];
@@ -214,13 +225,15 @@ impl ChunkState {
             block: words(&self.block),
             counter: self.chunk_counter,
             block_len: self.block_len as u32,
-            flags: self.start_flag() | CHUNK_END,
+            flags: self.flags | self.start_flag() | CHUNK_END,
         }
     }
 }
 
-/// An incremental BLAKE3 hasher (hash mode, 32-byte output).
+/// An incremental BLAKE3 hasher (plain hash or keyed MAC mode, 32-byte output).
 pub struct Hasher {
+    key_cv: [u32; 8],
+    flags: u32,
     chunk: ChunkState,
     /// Chaining values of completed subtrees, smallest on top.
     cv_stack: Vec<[u32; 8]>,
@@ -236,7 +249,20 @@ impl Hasher {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            chunk: ChunkState::new(0),
+            key_cv: IV,
+            flags: 0,
+            chunk: ChunkState::new(IV, 0, 0),
+            cv_stack: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn new_keyed(key: &[u8; 32]) -> Self {
+        let key_cv = key_words(key);
+        Self {
+            key_cv,
+            flags: KEYED_HASH,
+            chunk: ChunkState::new(key_cv, 0, KEYED_HASH),
             cv_stack: Vec::new(),
         }
     }
@@ -248,7 +274,7 @@ impl Hasher {
             let Some(left) = self.cv_stack.pop() else {
                 break;
             };
-            cv = parent_output(&left, &cv).chaining_value();
+            cv = parent_output(&left, &cv, self.key_cv, self.flags).chaining_value();
             total_chunks >>= 1;
         }
         self.cv_stack.push(cv);
@@ -262,7 +288,7 @@ impl Hasher {
                 let cv = self.chunk.output().chaining_value();
                 let total_chunks = self.chunk.chunk_counter + 1;
                 self.push_chunk_cv(cv, total_chunks);
-                self.chunk = ChunkState::new(total_chunks);
+                self.chunk = ChunkState::new(self.key_cv, total_chunks, self.flags);
             }
             let take = (CHUNK_LEN - self.chunk.len()).min(input.len());
             self.chunk.update(&input[..take]);
@@ -275,7 +301,7 @@ impl Hasher {
     pub fn finalize(&self) -> [u8; 32] {
         let mut output = self.chunk.output();
         for left in self.cv_stack.iter().rev() {
-            output = parent_output(left, &output.chaining_value());
+            output = parent_output(left, &output.chaining_value(), self.key_cv, self.flags);
         }
         output.root_hash()
     }
@@ -294,6 +320,25 @@ pub fn hash(input: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Hasher::new();
+    h.update(domain);
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
+}
+
+/// `BLAKE3-keyed(key, input)`.
+#[must_use]
+pub fn keyed_hash(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let mut h = Hasher::new_keyed(key);
+    h.update(input);
+    h.finalize()
+}
+
+/// `BLAKE3-keyed(key, domain ‖ parts…)`.
+#[must_use]
+pub fn keyed_hash_parts(key: &[u8; 32], domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Hasher::new_keyed(key);
     h.update(domain);
     for p in parts {
         h.update(p);
@@ -492,5 +537,44 @@ mod tests {
             hash(b"fa:acc-leaf")
         );
         assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    #[test]
+    fn keyed_hash_matches_official_blake3_vectors() {
+        const KEY: &[u8; 32] = b"whats the Elephant doing tonight";
+        const KEYED_VECTORS: &[(usize, &str)] = &[
+            (
+                0,
+                "200218fd1a80c38d356e72e1dceae57650c1de03c88157bd1891235fe08e99c0",
+            ),
+            (
+                1,
+                "5a03b1a36c2368672a9ab719ac39e10becf868c3b473e953e01c13872ff93d89",
+            ),
+            (
+                64,
+                "92563409532e8269b525b2488efd8c48c1a0fa42671a442e7da0f5d644bbcee5",
+            ),
+            (
+                1024,
+                "a635e7aa8cd2faf3594c51212916231caa1078f49e0b5e0967bae896811f01ca",
+            ),
+            (
+                1025,
+                "7977d206ba67db4c37971b9a7ef8b03ca4a4d3387bd0e64af45096255c3acf6b",
+            ),
+            (
+                2048,
+                "fafb69250d89696b3a0b722928dcc5d590866120dc0c747adad28a1e11201860",
+            ),
+            (
+                4097,
+                "743568c8352c8a2e2460f768fc14dd9cf162b9e2959581a010cff917465581b9",
+            ),
+        ];
+        for &(len, want) in KEYED_VECTORS {
+            let data = input(len);
+            assert_eq!(hex(&keyed_hash(KEY, &data)), want, "keyed len={len}");
+        }
     }
 }

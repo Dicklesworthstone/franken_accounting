@@ -702,9 +702,11 @@ fn skip_to_principal(r: &mut Reader<'_>) -> Result<u128, DecodeError> {
 const CLASS_POLICY_CONTROL: u16 = 18;
 const CONTROL_SCHEMA_CHANGE: u8 = 1;
 const ORIGIN_CONTROL: u8 = 3;
+const CONTROL_KIND_POLICY_ACTIVATION: u16 = 3;
 const CONTROL_KIND_PRINCIPAL_KEY: u16 = 20;
 const SCHEMA_CHANGE_PRINCIPAL_KEY: u16 = 24;
 const SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT: u16 = 27;
+const SCHEMA_CHANGE_WITNESS_POLICY: u16 = 31;
 /// An entry cites at most this many approvals.
 const MAX_ENTRY_APPROVALS: usize = 256;
 
@@ -795,6 +797,65 @@ pub(crate) fn principal_key_lifecycle_control(
             && prefix.legs.is_empty()
             && !has_totals,
         origin_key_id,
+    }))
+}
+
+/// A witness-policy (`TrustAnchorSet`) activation control extracted from an
+/// `fa:entry:v1` proposal (`PolicyControl`, `SchemaChange` kind 31).
+pub(crate) struct WitnessPolicyControl<'a> {
+    pub canonical: &'a [u8],
+    book_id: [u8; 16],
+    nonmonetary_trunk_policy: bool,
+    origin_policy_oid: Option<[u8; 32]>,
+}
+
+impl WitnessPolicyControl<'_> {
+    pub(crate) fn binds(&self, book_id: &[u8; 16], policy_oid: &[u8; 32]) -> bool {
+        self.nonmonetary_trunk_policy
+            && self.book_id == *book_id
+            && self.origin_policy_oid == Some(*policy_oid)
+    }
+}
+
+/// Extract a `WitnessPolicy` (`TrustAnchorSet`) activation control from an
+/// `fa:entry:v1` proposal (`fa-r8zg.25`).
+pub(crate) fn witness_policy_control(
+    proposal: &[u8],
+) -> Result<Option<WitnessPolicyControl<'_>>, DecodeError> {
+    let mut r = Reader::new(proposal);
+    let prefix = read_proposal_prefix(&mut r)?;
+    if !r.present("entry.control")? {
+        return Ok(None);
+    }
+    if r.u8("control.tag")? != CONTROL_SCHEMA_CHANGE {
+        return Ok(None);
+    }
+    let schema_kind = r.u16("control.kind")?;
+    let canonical = r.bytes(MAX_FIELD_BYTES, "control.canonical_bytes")?;
+    if schema_kind != SCHEMA_CHANGE_WITNESS_POLICY {
+        return Ok(None);
+    }
+    let has_totals = skip_totals(&mut r)?;
+    r.bytes(MAX_FIELD_BYTES, "entry.idempotency_key")?;
+    let mut origin = Reader::new(&proposal[proposal.len() - r.remaining()..]);
+    let origin_policy_oid = if origin.u8("origin.tag")? == ORIGIN_CONTROL
+        && origin.u16("origin.control_kind")? == CONTROL_KIND_POLICY_ACTIVATION
+    {
+        Some(origin.fixed("origin.spec_body_digest")?)
+    } else {
+        None
+    };
+    skip_origin(&mut r)?;
+    let _principal_ref = r.u128("entry.principal_ref")?;
+    Ok(Some(WitnessPolicyControl {
+        canonical,
+        book_id: prefix.book_id,
+        nonmonetary_trunk_policy: prefix.class == CLASS_POLICY_CONTROL
+            && prefix.branch_id == [0; 16]
+            && !prefix.has_effective_period
+            && prefix.legs.is_empty()
+            && !has_totals,
+        origin_policy_oid,
     }))
 }
 

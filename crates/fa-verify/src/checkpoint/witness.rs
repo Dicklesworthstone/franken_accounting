@@ -47,9 +47,54 @@ use crate::tree::Digest;
 /// Domain string for canonical `fa:witness-policy:v1` policy commitments.
 pub const WITNESS_POLICY_DOMAIN: &[u8] = b"fa:witness-policy:v1";
 
-/// Maximum encoded size of a canonical `fa:witness-policy:v1` policy document
-/// (63 anchors × (32 + 4 + 128) + header + 512-byte justification < 16 KiB).
-pub const MAX_WITNESS_POLICY_BYTES: usize = 16 * 1024;
+/// Legacy wire format version 1 (checkpoint-witness-only anchors).
+pub const WITNESS_POLICY_VERSION_V1: u16 = 1;
+
+/// Wire format version 2 carrying per-anchor key purposes, document kinds,
+/// and signer party (bead `fa-r8zg.22`).
+pub const WITNESS_POLICY_VERSION_V2: u16 = 2;
+
+/// Wire format version 3 carrying per-anchor connector scope limiting connector
+/// name, document kinds, parties, and account codes (bead `fa-r8zg.25`).
+pub const WITNESS_POLICY_VERSION_V3: u16 = 3;
+
+/// Maximum entries in a `DecodedConnectorKeyScope` list.
+pub const MAX_CONNECTOR_SCOPE_ITEMS: usize = 64;
+
+/// Maximum UTF-8 byte length of a connector scope text field.
+pub const MAX_CONNECTOR_SCOPE_TEXT_BYTES: usize = 128;
+
+/// Key purpose bit: external checkpoint cosigner (`fa checkpoint witness` / quorum).
+pub const KEY_PURPOSE_CHECKPOINT_WITNESS: u8 = 0b001;
+
+/// Key purpose bit: external document signer (`ThirdPartySigned` provenance).
+pub const KEY_PURPOSE_DOCUMENT_SIGNER: u8 = 0b010;
+
+/// Key purpose bit: authenticated external intake connector (`Connector` provenance).
+pub const KEY_PURPOSE_CONNECTOR: u8 = 0b100;
+
+/// Mask of all registered key-purpose bits.
+pub const KEY_PURPOSE_ALL_MASK: u8 =
+    KEY_PURPOSE_CHECKPOINT_WITNESS | KEY_PURPOSE_DOCUMENT_SIGNER | KEY_PURPOSE_CONNECTOR;
+
+/// Maximum distinct document kind tags scoped on one `document_signer` anchor.
+pub const MAX_SIGNER_DOCUMENT_KINDS: usize = 64;
+
+/// Maximum UTF-8 byte length of a `document_signer` anchor's party scope.
+pub const MAX_SIGNER_PARTY_BYTES: usize = 128;
+
+/// Maximum encoded size of a canonical `fa:witness-policy:v1` (v1 or v2) policy document.
+pub const MAX_WITNESS_POLICY_BYTES: usize = 32 * 1024;
+
+/// Decoded connector scope limiting what an authenticated external `connector`
+/// key may sign (`fa-r8zg.25`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedConnectorKeyScope {
+    pub connector_name: String,
+    pub document_kinds: Vec<u8>,
+    pub parties: Vec<String>,
+    pub account_codes: Vec<String>,
+}
 
 /// One decoded trust anchor from a canonical `fa:witness-policy:v1` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,11 +102,31 @@ pub struct DecodedWitnessAnchor {
     pub public_key: [u8; 32],
     pub key_id: Digest,
     pub label: String,
+    pub purposes: u8,
+    pub document_kinds: Vec<u8>,
+    pub signer_party: Option<String>,
+    pub connector_scope: Option<DecodedConnectorKeyScope>,
 }
 
-/// Decoded canonical `fa:witness-policy:v1` witness policy record.
+impl DecodedWitnessAnchor {
+    #[must_use]
+    pub fn has_purpose(&self, purpose_bit: u8) -> bool {
+        (self.purposes & purpose_bit) != 0
+    }
+
+    #[must_use]
+    pub fn is_v1_checkpoint_only(&self) -> bool {
+        self.purposes == KEY_PURPOSE_CHECKPOINT_WITNESS
+            && self.document_kinds.is_empty()
+            && self.signer_party.is_none()
+            && self.connector_scope.is_none()
+    }
+}
+
+/// Decoded canonical `fa:witness-policy:v1` (wire v1 or v2) trust-anchor policy record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedWitnessPolicy {
+    pub version: u16,
     pub book_id: [u8; 16],
     pub branch_id: [u8; 16],
     pub generation: u32,
@@ -73,9 +138,121 @@ pub struct DecodedWitnessPolicy {
     pub policy_oid: Digest,
 }
 
-/// Decode and structurally validate a canonical `fa:witness-policy:v1` byte
-/// payload, verifying every anchor's Ed25519 curve point and strict ascending
-/// key-id ordering.
+impl DecodedWitnessPolicy {
+    /// Iterator over anchors carrying [`KEY_PURPOSE_CHECKPOINT_WITNESS`].
+    pub fn checkpoint_witness_anchors(&self) -> impl Iterator<Item = &DecodedWitnessAnchor> {
+        self.anchors
+            .iter()
+            .filter(|a| a.has_purpose(KEY_PURPOSE_CHECKPOINT_WITNESS))
+    }
+
+    /// Number of anchors authorized as checkpoint witnesses.
+    #[must_use]
+    pub fn checkpoint_witness_count(&self) -> usize {
+        self.checkpoint_witness_anchors().count()
+    }
+
+    #[must_use]
+    pub fn anchor_by_key_id(&self, key_id: &Digest) -> Option<&DecodedWitnessAnchor> {
+        self.anchors
+            .binary_search_by_key(key_id, |a| a.key_id)
+            .ok()
+            .and_then(|idx| self.anchors.get(idx))
+    }
+
+    #[must_use]
+    pub fn allows_checkpoint_witness(&self, key_id: &Digest) -> bool {
+        self.anchor_by_key_id(key_id)
+            .is_some_and(|a| a.has_purpose(KEY_PURPOSE_CHECKPOINT_WITNESS))
+    }
+
+    #[must_use]
+    pub fn allows_document_signer(
+        &self,
+        key_id: &Digest,
+        document_kind: u8,
+        signer_party: Option<&str>,
+    ) -> bool {
+        self.anchor_by_key_id(key_id).is_some_and(|a| {
+            a.has_purpose(KEY_PURPOSE_DOCUMENT_SIGNER)
+                && a.document_kinds.binary_search(&document_kind).is_ok()
+                && a.signer_party.as_deref().is_some()
+                && a.signer_party.as_deref() == signer_party
+        })
+    }
+
+    #[must_use]
+    pub fn allows_connector(&self, key_id: &Digest) -> bool {
+        self.anchor_by_key_id(key_id)
+            .is_some_and(|a| a.has_purpose(KEY_PURPOSE_CONNECTOR))
+    }
+
+    /// Check whether `key_id` is authorized in this policy as a scoped
+    /// `connector`-purpose key for `(connector_name, document_kind, party,
+    /// account_code)` (`fa-r8zg.25`).
+    pub fn allows_connector_transcript(
+        &self,
+        key_id: &Digest,
+        connector_name: &str,
+        document_kind: u8,
+        party: &str,
+        account_code: &str,
+    ) -> Result<(), String> {
+        let Some(anchor) = self.anchor_by_key_id(key_id) else {
+            return Err("connector key is not present in the authenticated TrustAnchorSet".into());
+        };
+        if !anchor.has_purpose(KEY_PURPOSE_CONNECTOR) {
+            return Err(format!(
+                "anchor `{}` does not carry connector purpose",
+                anchor.label
+            ));
+        }
+        let Some(scope) = &anchor.connector_scope else {
+            return Err(format!(
+                "connector anchor `{}` has no declared connector_scope limiting connector, kinds, parties, and accounts",
+                anchor.label
+            ));
+        };
+        if scope.connector_name != connector_name {
+            return Err(format!(
+                "connector anchor `{}` is registered for `{}`, not `{connector_name}`",
+                anchor.label, scope.connector_name
+            ));
+        }
+        if scope.document_kinds.binary_search(&document_kind).is_err() {
+            return Err(format!(
+                "connector anchor `{}` is not scoped for document kind tag {document_kind}",
+                anchor.label
+            ));
+        }
+        if scope
+            .parties
+            .binary_search_by(|p| p.as_str().cmp(party))
+            .is_err()
+        {
+            return Err(format!(
+                "connector anchor `{}` is not scoped for party `{party}`",
+                anchor.label
+            ));
+        }
+        if scope
+            .account_codes
+            .binary_search_by(|a| a.as_str().cmp(account_code))
+            .is_err()
+        {
+            return Err(format!(
+                "connector anchor `{}` is not scoped for account `{account_code}`",
+                anchor.label
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Decode and structurally validate a canonical `fa:witness-policy:v1` (wire v1
+/// or v2) byte payload, verifying every anchor's Ed25519 curve point, key
+/// purposes, document-signer scope, quorum bounds against `checkpoint_witness`
+/// anchors only, and strict ascending key-id ordering.
 pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy, WitnessError> {
     if bytes.len() > MAX_WITNESS_POLICY_BYTES {
         return Err(WitnessError::InputLimit("witness policy"));
@@ -84,7 +261,10 @@ pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy
     let version = r
         .u16("witness_policy.version")
         .map_err(VerifyError::Decode)?;
-    if version != 1 {
+    if version != WITNESS_POLICY_VERSION_V1
+        && version != WITNESS_POLICY_VERSION_V2
+        && version != WITNESS_POLICY_VERSION_V3
+    {
         return Err(WitnessError::Policy("unsupported witness policy version"));
     }
     let book_id = r
@@ -117,12 +297,17 @@ pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy
         r.u16("witness_policy.quorum")
             .map_err(VerifyError::Decode)?,
     );
+    let min_anchor_len = if version >= WITNESS_POLICY_VERSION_V2 {
+        32 + 4 + 1 + 4 + 1
+    } else {
+        36
+    };
     let anchor_count = r
-        .count(63, 36, "witness_policy.anchors")
+        .count(63, min_anchor_len, "witness_policy.anchors")
         .map_err(VerifyError::Decode)?;
-    if anchor_count == 0 || quorum == 0 || quorum > anchor_count {
+    if anchor_count == 0 {
         return Err(WitnessError::Policy(
-            "witness policy requires 1..=63 anchors and 1 <= quorum <= anchors",
+            "witness policy requires 1..=63 trust anchors",
         ));
     }
     let mut anchors = Vec::with_capacity(anchor_count);
@@ -142,6 +327,183 @@ pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy
                 "witness anchor label must be trimmed non-empty non-control UTF-8",
             ));
         }
+        let (purposes, document_kinds, signer_party, connector_scope) = if version
+            >= WITNESS_POLICY_VERSION_V2
+        {
+            let purposes = r
+                .u8("witness_anchor.purposes")
+                .map_err(VerifyError::Decode)?;
+            if purposes == 0 || (purposes & !KEY_PURPOSE_ALL_MASK) != 0 {
+                return Err(WitnessError::Policy(
+                    "trust anchor purposes must be a non-empty subset of checkpoint_witness, document_signer, connector",
+                ));
+            }
+            let kind_count = r
+                .count(
+                    MAX_SIGNER_DOCUMENT_KINDS,
+                    1,
+                    "witness_anchor.document_kinds",
+                )
+                .map_err(VerifyError::Decode)?;
+            let mut document_kinds = Vec::with_capacity(kind_count);
+            for _ in 0..kind_count {
+                document_kinds.push(
+                    r.u8("witness_anchor.document_kind")
+                        .map_err(VerifyError::Decode)?,
+                );
+            }
+            let signer_party = if r
+                .present("witness_anchor.signer_party")
+                .map_err(VerifyError::Decode)?
+            {
+                let party_bytes = r
+                    .bytes(MAX_SIGNER_PARTY_BYTES, "witness_anchor.signer_party")
+                    .map_err(VerifyError::Decode)?;
+                let party = std::str::from_utf8(party_bytes)
+                    .map_err(|_| WitnessError::Policy("signer_party is not valid UTF-8"))?
+                    .to_string();
+                if party.is_empty() || party.trim() != party || party.chars().any(char::is_control)
+                {
+                    return Err(WitnessError::Policy(
+                        "signer_party must be trimmed non-empty non-control UTF-8",
+                    ));
+                }
+                Some(party)
+            } else {
+                None
+            };
+            if (purposes & KEY_PURPOSE_DOCUMENT_SIGNER) != 0 {
+                if document_kinds.is_empty()
+                    || !document_kinds.windows(2).all(|w| w[0] < w[1])
+                    || signer_party.is_none()
+                {
+                    return Err(WitnessError::Policy(
+                        "document_signer anchor requires strictly ascending non-empty document_kinds and signer_party",
+                    ));
+                }
+            } else if !document_kinds.is_empty() || signer_party.is_some() {
+                return Err(WitnessError::Policy(
+                    "non-document_signer anchor cannot declare document_kinds or signer_party",
+                ));
+            }
+            let connector_scope = if version == WITNESS_POLICY_VERSION_V3
+                && r.present("witness_anchor.connector_scope")
+                    .map_err(VerifyError::Decode)?
+            {
+                if (purposes & KEY_PURPOSE_CONNECTOR) == 0 {
+                    return Err(WitnessError::Policy(
+                        "non-connector anchor cannot declare connector_scope",
+                    ));
+                }
+                let valid_text = |s: &str| {
+                    !s.is_empty()
+                        && s.len() <= MAX_CONNECTOR_SCOPE_TEXT_BYTES
+                        && s.trim() == s
+                        && !s.chars().any(char::is_control)
+                };
+                let cname_bytes = r
+                    .bytes(
+                        MAX_CONNECTOR_SCOPE_TEXT_BYTES,
+                        "connector_scope.connector_name",
+                    )
+                    .map_err(VerifyError::Decode)?;
+                let connector_name = std::str::from_utf8(cname_bytes)
+                    .map_err(|_| WitnessError::Policy("connector_name is not valid UTF-8"))?
+                    .to_string();
+                if !valid_text(&connector_name) {
+                    return Err(WitnessError::Policy(
+                        "connector_scope.connector_name must be trimmed non-empty non-control UTF-8",
+                    ));
+                }
+                let ck_count = r
+                    .count(
+                        MAX_CONNECTOR_SCOPE_ITEMS,
+                        1,
+                        "connector_scope.document_kinds",
+                    )
+                    .map_err(VerifyError::Decode)?;
+                let mut c_kinds = Vec::with_capacity(ck_count);
+                for _ in 0..ck_count {
+                    c_kinds.push(
+                        r.u8("connector_scope.document_kind")
+                            .map_err(VerifyError::Decode)?,
+                    );
+                }
+                if c_kinds.is_empty() || !c_kinds.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(WitnessError::Policy(
+                        "connector_scope.document_kinds must be non-empty and strictly ascending",
+                    ));
+                }
+                let p_count = r
+                    .count(MAX_CONNECTOR_SCOPE_ITEMS, 4, "connector_scope.parties")
+                    .map_err(VerifyError::Decode)?;
+                let mut parties = Vec::with_capacity(p_count);
+                for _ in 0..p_count {
+                    let pb = r
+                        .bytes(MAX_CONNECTOR_SCOPE_TEXT_BYTES, "connector_scope.party")
+                        .map_err(VerifyError::Decode)?;
+                    let p = std::str::from_utf8(pb)
+                        .map_err(|_| {
+                            WitnessError::Policy("connector_scope.party is not valid UTF-8")
+                        })?
+                        .to_string();
+                    if !valid_text(&p) {
+                        return Err(WitnessError::Policy(
+                            "connector_scope.party must be trimmed non-empty non-control UTF-8",
+                        ));
+                    }
+                    parties.push(p);
+                }
+                if parties.is_empty() || !parties.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(WitnessError::Policy(
+                        "connector_scope.parties must be non-empty and strictly ascending",
+                    ));
+                }
+                let a_count = r
+                    .count(
+                        MAX_CONNECTOR_SCOPE_ITEMS,
+                        4,
+                        "connector_scope.account_codes",
+                    )
+                    .map_err(VerifyError::Decode)?;
+                let mut account_codes = Vec::with_capacity(a_count);
+                for _ in 0..a_count {
+                    let ab = r
+                        .bytes(
+                            MAX_CONNECTOR_SCOPE_TEXT_BYTES,
+                            "connector_scope.account_code",
+                        )
+                        .map_err(VerifyError::Decode)?;
+                    let a = std::str::from_utf8(ab)
+                        .map_err(|_| {
+                            WitnessError::Policy("connector_scope.account_code is not valid UTF-8")
+                        })?
+                        .to_string();
+                    if !valid_text(&a) {
+                        return Err(WitnessError::Policy(
+                            "connector_scope.account_code must be trimmed non-empty non-control UTF-8",
+                        ));
+                    }
+                    account_codes.push(a);
+                }
+                if account_codes.is_empty() || !account_codes.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(WitnessError::Policy(
+                        "connector_scope.account_codes must be non-empty and strictly ascending",
+                    ));
+                }
+                Some(DecodedConnectorKeyScope {
+                    connector_name,
+                    document_kinds: c_kinds,
+                    parties,
+                    account_codes,
+                })
+            } else {
+                None
+            };
+            (purposes, document_kinds, signer_party, connector_scope)
+        } else {
+            (KEY_PURPOSE_CHECKPOINT_WITNESS, Vec::new(), None, None)
+        };
         let key_id = signer_key_id(&public_key);
         ed25519::check_public_key(&public_key).map_err(|reason| {
             WitnessError::Verification(VerifyError::Checkpoint(CheckpointError::TrustedKey {
@@ -161,7 +523,42 @@ pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy
             public_key,
             key_id,
             label,
+            purposes,
+            document_kinds,
+            signer_party,
+            connector_scope,
         });
+    }
+    let has_connector_scope = anchors.iter().any(|a| a.connector_scope.is_some());
+    if version == WITNESS_POLICY_VERSION_V3 && !has_connector_scope {
+        return Err(WitnessError::Policy(
+            "v3 witness policy must carry at least one anchor with connector_scope",
+        ));
+    }
+    if version == WITNESS_POLICY_VERSION_V2
+        && (has_connector_scope
+            || anchors
+                .iter()
+                .all(DecodedWitnessAnchor::is_v1_checkpoint_only))
+    {
+        return Err(WitnessError::Policy(
+            "v2 witness policy must carry at least one non-default key purpose or scope without connector_scope",
+        ));
+    }
+    let cw_count = anchors
+        .iter()
+        .filter(|a| a.has_purpose(KEY_PURPOSE_CHECKPOINT_WITNESS))
+        .count();
+    if cw_count == 0 {
+        if quorum != 0 {
+            return Err(WitnessError::Policy(
+                "quorum must be 0 when no anchor carries checkpoint_witness purpose",
+            ));
+        }
+    } else if quorum == 0 || quorum > cw_count {
+        return Err(WitnessError::Policy(
+            "quorum must be between 1 and checkpoint_witness anchor count",
+        ));
     }
     let overlap_through_seq = if r
         .present("witness_policy.overlap_through_seq")
@@ -205,6 +602,7 @@ pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy
         .to_le_bytes();
     let policy_oid = hash_parts(WITNESS_POLICY_DOMAIN, &[&body_len, bytes]);
     Ok(DecodedWitnessPolicy {
+        version,
         book_id,
         branch_id,
         generation,
@@ -315,7 +713,15 @@ impl RecipientWitnessPolicy {
         {
             return Err(WitnessError::PolicyIdentity);
         }
-        let witness_keys: Vec<[u8; 32]> = decoded.anchors.iter().map(|a| a.public_key).collect();
+        let witness_keys: Vec<[u8; 32]> = decoded
+            .checkpoint_witness_anchors()
+            .map(|a| a.public_key)
+            .collect();
+        if witness_keys.is_empty() || decoded.quorum == 0 {
+            return Err(WitnessError::Policy(
+                "witness policy configures no checkpoint_witness anchors",
+            ));
+        }
         let policy = Self::new(
             decoded.book_id,
             decoded.branch_id,
