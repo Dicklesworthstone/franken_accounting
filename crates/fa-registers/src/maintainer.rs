@@ -801,7 +801,7 @@ pub async fn prepare_advance<V: asupersync::fs::Vfs + Clone>(
 ) -> Result<PreparedAdvance, RegisterError> {
     let basis = db.frontier()?;
     crate::period_at(db, book, period, basis)?;
-    let (from, mut fold, expected_state, recovered_from, fast_loaded) =
+    let (mut from, mut fold, expected_state, mut recovered_from, mut fast_loaded) =
         match load_for_advance(db, &ctx.query(), book, period)? {
             Some((through, fold, payload, fast)) => (through, fold, Some(payload), None, fast),
             None => match checkpoint::load_latest(db, &ctx.query(), book, period, basis)? {
@@ -825,13 +825,30 @@ pub async fn prepare_advance<V: asupersync::fs::Vfs + Clone>(
         BTreeSet::new()
     };
     if let Err(error) = db.ensure_delta_window(&ctx.commit(), from).await {
-        return match error {
+        match error {
             fgdb::RebuildError::Index {
                 error: IndexError::CursorRetired { .. },
                 ..
-            } => prepare_rebuild(db, book, period, false),
-            other => Err(fgdb::WriteError::from(other).into()),
-        };
+            } => {
+                // Before scanning the whole journal, check whether a newer
+                // immutable RegisterCheckpoint has a retained delta suffix.
+                if let Some(cp) = checkpoint::load_latest(db, &ctx.query(), book, period, basis)?
+                    && cp.through > from
+                    && db
+                        .ensure_delta_window(&ctx.commit(), cp.through)
+                        .await
+                        .is_ok()
+                {
+                    from = cp.through;
+                    fold = cp.fold;
+                    recovered_from = Some(cp.through);
+                    fast_loaded = false;
+                } else {
+                    return prepare_rebuild(db, book, period, false);
+                }
+            }
+            other => return Err(fgdb::WriteError::from(other).into()),
+        }
     }
     let (entries_decoded, legs_folded) = match apply_tail(db, book, period, basis, from, &mut fold)?
     {
@@ -1249,8 +1266,26 @@ pub fn fold_at_with_context<V: asupersync::fs::Vfs + Clone>(
         return Ok(Some(fold));
     }
     let basis = crate::resolve_known_at(db, Some(known_at))?;
+    // First observe checkpoints visible at `basis` itself so later cache
+    // corruption never enters earlier visibility; if none is visible yet
+    // (because a checkpoint covering `through <= basis` was published at a
+    // later commit `created_at > basis`), walk the immutable checkpoint chain
+    // visible at the frontier for the nearest checkpoint with `through <= basis`.
     let checkpoint = match checkpoint::latest_before(db, cx, book, period, basis, basis) {
-        Ok(checkpoint) => checkpoint,
+        Ok(Some(checkpoint)) => Some(checkpoint),
+        Ok(None) => {
+            let frontier = db.frontier()?;
+            if frontier > basis {
+                match checkpoint::latest_before(db, cx, book, period, frontier, basis) {
+                    Ok(checkpoint) => checkpoint,
+                    Err(RegisterError::ProjectionDrift(_))
+                    | Err(RegisterError::Kernel(KernelError::Corrupt(_))) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            }
+        }
         Err(RegisterError::ProjectionDrift(_))
         | Err(RegisterError::Kernel(KernelError::Corrupt(_))) => return Ok(None),
         Err(error) => return Err(error),

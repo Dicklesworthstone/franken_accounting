@@ -28,6 +28,7 @@ fn sample() -> Snapshot {
             watermark: Some(CommitSeq(7)),
             entries: 3,
             fold_digest: [0; 32],
+            excluded_quantity_units: BTreeMap::new(),
         },
         posted_legs_digest: [0x72; 32],
         pending_holds: BTreeMap::from([((CommitSeq(4), VId(88)), [0x34; 32])]),
@@ -94,6 +95,70 @@ fn complete_functional_state_round_trips_entities_columns_and_continuation() {
         body_digest(&other_book_definition.encode().unwrap()),
         reference.body_digest
     );
+}
+
+/// fa-r8zg.32: hours and shares have no value in the book's currency, so they
+/// stay out of the cells. The snapshot has to say which ones, or a month read
+/// from the cache would claim that nothing was left out.
+#[test]
+fn a_snapshot_keeps_the_quantity_units_it_left_out() {
+    let plain = sample();
+    let plain_bytes = plain.encode().unwrap();
+    let mut snapshot = plain;
+    snapshot.state.fold.excluded_quantity_units =
+        BTreeMap::from([("HOUR".into(), 2), ("SHARE".into(), 1)]);
+    let bytes = snapshot.encode().unwrap();
+    assert_eq!(Snapshot::decode(&bytes, BOOK, PERIOD).unwrap(), snapshot);
+    assert!(
+        bytes.starts_with(&plain_bytes),
+        "the list follows the body that a month without quantities has"
+    );
+    assert_ne!(body_digest(&bytes), body_digest(&plain_bytes));
+
+    let encoded = |units: &[(&str, u64)]| {
+        let mut writer = Writer::new();
+        writer
+            .fixed(&plain_bytes)
+            .u8(QUANTITY_COLUMN)
+            .list(units, |writer, (unit, legs)| {
+                writer.str(unit).u64(*legs);
+            });
+        writer.finish().unwrap()
+    };
+    assert_eq!(encoded(&[("HOUR", 2), ("SHARE", 1)]), bytes);
+    let invalid: [&[(&str, u64)]; 5] = [
+        &[],
+        &[("HOUR", 0)],
+        &[("", 1)],
+        &[("SHARE", 1), ("HOUR", 2)],
+        &[("HOUR", 1), ("HOUR", 1)],
+    ];
+    for invalid in invalid {
+        assert!(
+            matches!(
+                Snapshot::decode(&encoded(invalid), BOOK, PERIOD),
+                Err(RegisterError::ProjectionDrift(_))
+            ),
+            "{invalid:?} was accepted"
+        );
+    }
+
+    // A time sheet and nothing else: entries, but no money and so no cells.
+    snapshot.state.fold.cells.clear();
+    snapshot.state.fold.pending.clear();
+    snapshot.state.pending_holds.clear();
+    snapshot.state.posted_legs_digest = [0; 32];
+    refresh(&mut snapshot.state).unwrap();
+    let bytes = snapshot.encode().unwrap();
+    assert_eq!(Snapshot::decode(&bytes, BOOK, PERIOD).unwrap(), snapshot);
+    let mut money_without_cells = snapshot.clone();
+    money_without_cells.state.posted_legs_digest = [0x72; 32];
+    refresh(&mut money_without_cells.state).unwrap();
+    assert!(money_without_cells.encode().is_err());
+    let mut quantities_without_an_entry = snapshot;
+    quantities_without_an_entry.state.fold.entries = 0;
+    refresh(&mut quantities_without_an_entry.state).unwrap();
+    assert!(quantities_without_an_entry.encode().is_err());
 }
 
 #[test]

@@ -761,3 +761,611 @@ pub fn stage<V: Vfs + Clone>(
 #[cfg(test)]
 #[path = "checkpoint/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod acceptance_helpers {
+    use asupersync::Budget;
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use fa_journal::evidence::{Document, add_document};
+    use fa_journal::genesis::{
+        AccountSpec, BookContext, BookSpec, TimeZonePolicy, UnitPolicy, create_book,
+        create_periods, install_chart,
+    };
+    use fa_journal::{Capability, PostRequest, post, transition_period};
+    use fa_model::{
+        AccountType, EntryClass, EntryOrigin, EntryPayload, Erasable, EvidenceRef, Id128,
+        LegPayload, Oid, SealKey, SymbolTable, account_vid,
+    };
+    use fa_money::{Amount, Side, UnitRegistry};
+    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fgdb::{Database, DatabaseKeys, MemVfs};
+    use fgdb_types::VId;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    pub(super) const PRINCIPAL: VId = VId(7);
+    pub(super) const PERIOD: &str = "FY2026-P03";
+
+    pub(super) fn db_keys() -> DatabaseKeys {
+        DatabaseKeys::new(
+            [0x61; 32],
+            DatabaseSecurityNamespaceId([0x62; 32]),
+            [0x63; 32],
+        )
+    }
+
+    pub(super) struct Fixture {
+        pub(super) runtime: Runtime,
+        pub(super) root: asupersync::Cx,
+        pub(super) db: Database<MemVfs>,
+        pub(super) vfs: MemVfs,
+        pub(super) book: BookContext,
+        pub(super) evidence: EvidenceRef,
+        pub(super) seq: u8,
+    }
+
+    impl Fixture {
+        pub(super) fn new() -> Self {
+            let runtime = RuntimeBuilder::new().build().expect("runtime");
+            let root = runtime.request_cx_with_budget(Budget::INFINITE);
+            let ctx = PurposeContexts::narrow_runtime_root(&root);
+            let vfs = MemVfs::new().expect("mem vfs");
+            let dir = vfs.database_dir();
+            let mut db = runtime
+                .block_on(Database::create_with_vfs(
+                    &ctx.commit(),
+                    vfs.clone(),
+                    dir,
+                    db_keys(),
+                ))
+                .expect("create_with_vfs");
+            let units = UnitRegistry::with_defaults();
+            let usd = units.lookup("USD").expect("USD");
+            let calendar = FiscalCalendar::monthly("cal", 1, 1).expect("calendar");
+            let book_id = Id128([0x49; 16]);
+            let spec = BookSpec {
+                book_id,
+                name: "Checkpoint Co".into(),
+                base_unit: usd,
+                calendar: calendar.clone(),
+                time_zone_policy: Some(TimeZonePolicy::Utc),
+                entities: Vec::new(),
+                opening_date: None,
+            };
+            let symbols = SymbolTable::compiled();
+            runtime
+                .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+                .expect("create_book");
+            let book = BookContext {
+                book_id,
+                calendar,
+                units,
+                seal_key: SealKey([0x21; 32]),
+                symbols,
+            };
+            let jan1 = DateDay::from_ymd(2026, 1, 1).expect("jan1");
+            let chart = vec![
+                AccountSpec {
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "6000".into(),
+                    name: "Expense".into(),
+                    account_type: AccountType::EXPENSE.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                },
+            ];
+            let chart_desc =
+                Erasable::seal(&"chart".to_string(), None, &book.seal_key, [1; 32], [1; 24]);
+            runtime
+                .block_on(install_chart(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    &chart,
+                    PRINCIPAL,
+                    jan1,
+                    b"chart",
+                    chart_desc,
+                    &Capability::embedded(PRINCIPAL, &["schema_change"]).expect("cap"),
+                ))
+                .expect("install_chart")
+                .expect("chart admitted");
+            let periods_desc = Erasable::seal(
+                &"periods".to_string(),
+                None,
+                &book.seal_key,
+                [2; 32],
+                [2; 24],
+            );
+            runtime
+                .block_on(create_periods(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    2026,
+                    PRINCIPAL,
+                    periods_desc,
+                    &Capability::embedded(PRINCIPAL, &["schema_change"]).expect("cap"),
+                ))
+                .expect("create_periods")
+                .expect("periods admitted");
+            let open_desc =
+                Erasable::seal(&"open".to_string(), None, &book.seal_key, [3; 32], [3; 24]);
+            runtime
+                .block_on(transition_period(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    PERIOD,
+                    PeriodTransition::Open,
+                    PRINCIPAL,
+                    1,
+                    b"open-p03",
+                    open_desc,
+                    &Capability::embedded(PRINCIPAL, &["close"]).expect("cap"),
+                    &[],
+                ))
+                .expect("transition_period")
+                .expect("period opened");
+            let doc = Document {
+                book_id,
+                kind: 1,
+                mime: "text/plain".into(),
+                grade: 3,
+                retrieved_by: PRINCIPAL,
+                bytes: b"checkpoint-voucher".to_vec(),
+            };
+            runtime
+                .block_on(add_document(&mut db, &ctx, &book, &doc))
+                .expect("add_document")
+                .expect("doc admitted");
+            let evidence = doc.evidence_ref(1);
+            Self {
+                runtime,
+                root,
+                db,
+                vfs,
+                book,
+                evidence,
+                seq: 10,
+            }
+        }
+
+        pub(super) fn ctx(&self) -> PurposeContexts {
+            PurposeContexts::narrow_runtime_root(&self.root)
+        }
+
+        pub(super) fn post_expense(&mut self, cents: i128, key: &str) {
+            self.seq = self.seq.wrapping_add(1);
+            let usd = self.book.units.lookup("USD").expect("USD");
+            let legs = vec![
+                LegPayload::simple(
+                    Side::Debit,
+                    account_vid(self.book.book_id, "6000"),
+                    Amount::new(usd, cents),
+                ),
+                LegPayload::simple(
+                    Side::Credit,
+                    account_vid(self.book.book_id, "1000"),
+                    Amount::new(usd, cents),
+                ),
+            ];
+            let proposal = EntryPayload {
+                schema_minor: 0,
+                book_id: self.book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: DateDay::from_ymd(2026, 3, 10).expect("date"),
+                document_date: Some(DateDay::from_ymd(2026, 3, 10).expect("date")),
+                description: Erasable::seal(
+                    &key.to_string(),
+                    None,
+                    &self.book.seal_key,
+                    [self.seq; 32],
+                    [self.seq; 24],
+                ),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).expect("balanced"),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.as_bytes().to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([self.seq; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: PRINCIPAL,
+                session_ref: None,
+                evidence: vec![self.evidence.clone()],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            let ctx = self.ctx();
+            let req = PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: Capability::embedded(PRINCIPAL, &["post"]).expect("cap"),
+            };
+            self.runtime
+                .block_on(post(&mut self.db, &ctx, &self.book, req))
+                .expect("post")
+                .expect("post admitted");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn known_at_read_folds_from_nearest_checkpoint() {
+    use acceptance_helpers::{Fixture, PERIOD};
+    use fa_model::symbols::relation;
+
+    let mut f = Fixture::new();
+    for i in 0..12 {
+        f.post_expense(1_000 + i, &format!("cp1-entry-{i}"));
+    }
+    let ctx = f.ctx();
+    let adv1 = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("first advance");
+    let cp1 = adv1
+        .checkpoint
+        .expect("first advance publishes checkpoint 1");
+    assert_eq!(adv1.fold.entries, 12);
+
+    // Post 3 more entries and record our target historical known-at coordinate.
+    for i in 0..3 {
+        f.post_expense(2_000 + i, &format!("mid-tail-{i}"));
+    }
+    let target_seq = f.db.frontier().expect("target frontier");
+
+    // Post 5 more entries and publish a second checkpoint after target_seq so
+    // latest_before must walk back from cp2 to cp1.
+    for i in 0..5 {
+        f.post_expense(3_000 + i, &format!("after-target-{i}"));
+    }
+    let adv2 = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("second advance");
+    let cp2_through = adv2.through;
+    let mut cp2_batch = WriteBatch::new(relation::IN_PERIOD);
+    let cp2 = stage(
+        &f.db,
+        &ctx.query(),
+        &f.book,
+        &mut cp2_batch,
+        cp2_through,
+        &adv2.fold,
+        false,
+    )
+    .expect("stage cp2");
+    assert_eq!(cp2.previous, Some(cp1));
+    f.runtime
+        .block_on(f.db.write(&ctx.commit(), cp2_batch))
+        .expect("publish cp2");
+
+    // Remove mutable register state so historical known-at reads MUST serve
+    // directly from the immutable checkpoint chain plus exact delta tail.
+    let mut drop_state = WriteBatch::new(relation::IN_PERIOD);
+    drop_state.delete_vertex(crate::maintainer::state_vid(f.book.book_id, PERIOD));
+    f.runtime
+        .block_on(f.db.write(&ctx.commit(), drop_state))
+        .expect("drop mutable state");
+
+    let accounts = fa_journal::genesis::list_accounts(&f.db).expect("accounts");
+    // 1. Mid-history known-at read folds ONLY the 3 tail entries after cp1 (not all 15).
+    let served = crate::maintainer::fold_at_with_context(
+        &f.db,
+        &ctx.query(),
+        &f.book,
+        PERIOD,
+        &accounts,
+        target_seq,
+    )
+    .expect("fold_at_with_context")
+    .expect("served from cp1 + 3-entry tail");
+    assert_eq!(served.checkpoint, Some(cp1));
+    assert_eq!(served.served_at, cp1.through);
+    assert_eq!(served.tail_entries, 3);
+    assert_eq!(
+        served.fold,
+        crate::fold_period_at(&f.db, &f.book, PERIOD, Some(target_seq)).expect("literal fold")
+    );
+
+    // 2. Exact checkpoint-frontier read (where cp1 was published at created_at > cp1.through)
+    //    also resolves cp1 with 0 tail entries decoded.
+    let at_cp1 = crate::maintainer::fold_at_with_context(
+        &f.db,
+        &ctx.query(),
+        &f.book,
+        PERIOD,
+        &accounts,
+        cp1.through,
+    )
+    .expect("fold at cp1")
+    .expect("served from cp1 with zero tail");
+    assert_eq!(at_cp1.checkpoint, Some(cp1));
+    assert_eq!(at_cp1.served_at, cp1.through);
+    assert_eq!(at_cp1.tail_entries, 0);
+    assert_eq!(at_cp1.fold, adv1.fold);
+}
+
+#[cfg(test)]
+#[test]
+fn retired_cursor_rebuilds_from_checkpoint() {
+    use acceptance_helpers::{Fixture, PERIOD};
+    use fa_model::symbols::relation;
+
+    let mut f = Fixture::new();
+    for i in 0..6 {
+        f.post_expense(1_500 + i, &format!("retire-base-{i}"));
+    }
+    let ctx = f.ctx();
+    let first = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("initial advance");
+    let cp1 = first.checkpoint.expect("initial checkpoint");
+
+    for i in 0..2 {
+        f.post_expense(4_000 + i, &format!("retire-tail-{i}"));
+    }
+
+    // Retire/lose the mutable RegisterState cursor while keeping the immutable checkpoint.
+    let mut lose_cursor = WriteBatch::new(relation::IN_PERIOD);
+    lose_cursor.delete_vertex(crate::maintainer::state_vid(f.book.book_id, PERIOD));
+    f.runtime
+        .block_on(f.db.write(&ctx.commit(), lose_cursor))
+        .expect("retire mutable cursor");
+
+    let recovered = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("recover from checkpoint");
+    assert_eq!(recovered.recovered_from, Some(cp1.through));
+    assert_eq!(recovered.from, cp1.through);
+    assert_eq!(
+        recovered.entries_decoded, 2,
+        "must fold only the 2 tail entries after the checkpoint, not all 8"
+    );
+    assert!(
+        !recovered.rebuilt,
+        "checkpoint recovery avoids full journal refold"
+    );
+    assert_eq!(
+        recovered.fold,
+        crate::fold_period(&f.db, &f.book, PERIOD).expect("literal truth")
+    );
+    let verified = crate::verify_period_with_context(&f.db, &ctx.query(), &f.book, PERIOD)
+        .expect("verify_period_with_context");
+    assert!(verified.is_green(), "{verified:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn tampered_checkpoint_fails_verify() {
+    use acceptance_helpers::{Fixture, PERIOD};
+    use fa_model::symbols::relation;
+
+    // Case 1: direct byte/cells_root corruption on an immutable checkpoint root fails verify.
+    let mut f = Fixture::new();
+    for i in 0..3 {
+        f.post_expense(5_000 + i, &format!("tamper-raw-{i}"));
+    }
+    let ctx = f.ctx();
+    let adv = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("advance");
+    let cp = adv.checkpoint.expect("checkpoint");
+    assert!(
+        crate::verify_period_with_context(&f.db, &ctx.query(), &f.book, PERIOD)
+            .expect("verify clean")
+            .is_green()
+    );
+
+    let root_vid = vid(f.book.book_id, PERIOD, cp);
+    let row =
+        f.db.vertex(root_vid)
+            .expect("read root")
+            .expect("root exists");
+    let Some(CanonicalScalar::Bytes(tampered_payload)) = prop(&row, property::FA_PAYLOAD).cloned()
+    else {
+        panic!("checkpoint root lacks FA_PAYLOAD bytes");
+    };
+    let mut tampered_payload = tampered_payload.as_slice().to_vec();
+    let mid = tampered_payload.len() / 2;
+    tampered_payload[mid] ^= 0xFF;
+    let mut corrupt = WriteBatch::new(relation::IN_PERIOD);
+    corrupt.set_vertex_property(
+        root_vid,
+        property::FA_PAYLOAD,
+        Some(scalar_bytes("tampered checkpoint", tampered_payload).expect("scalar")),
+    );
+    f.runtime
+        .block_on(f.db.write(&ctx.commit(), corrupt))
+        .expect("write tamper");
+
+    let verified = crate::verify_period_with_context(&f.db, &ctx.query(), &f.book, PERIOD)
+        .expect("verify tampered");
+    assert!(
+        !verified.is_green(),
+        "tampered checkpoint must fail verification"
+    );
+    assert_eq!(verified.cache_status, crate::CacheStatus::Corrupt);
+    assert!(verified.verified_through.is_none());
+    assert!(!verified.projection_errors.is_empty());
+
+    // Case 2: coherently resealed checkpoint claiming an old fold at a newer frontier fails refold.
+    let mut f2 = Fixture::new();
+    f2.post_expense(10_000, "forged-base");
+    let ctx2 = f2.ctx();
+    let old = f2
+        .runtime
+        .block_on(crate::maintainer::advance(
+            &mut f2.db, &ctx2, &f2.book, PERIOD,
+        ))
+        .expect("old advance");
+    f2.post_expense(2_500, "forged-truth");
+    let current = f2
+        .runtime
+        .block_on(crate::maintainer::advance(
+            &mut f2.db, &ctx2, &f2.book, PERIOD,
+        ))
+        .expect("current advance");
+    assert_ne!(old.fold, current.fold);
+    let frontier = f2.db.frontier().expect("frontier");
+    let mut forged_batch = WriteBatch::new(relation::IN_PERIOD);
+    let _forged = stage(
+        &f2.db,
+        &ctx2.query(),
+        &f2.book,
+        &mut forged_batch,
+        frontier,
+        &old.fold,
+        false,
+    )
+    .expect("stage forged checkpoint");
+    f2.runtime
+        .block_on(f2.db.write(&ctx2.commit(), forged_batch))
+        .expect("publish forged checkpoint");
+
+    let verified2 = crate::verify_period_with_context(&f2.db, &ctx2.query(), &f2.book, PERIOD)
+        .expect("verify forged");
+    assert!(!verified2.is_green());
+    assert_eq!(verified2.cache_status, crate::CacheStatus::Corrupt);
+    assert!(
+        verified2
+            .projection_errors
+            .iter()
+            .any(|e| e.contains("disagrees with its independently refolded journal prefix")),
+        "{:?}",
+        verified2.projection_errors
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn crash_before_publication_keeps_previous() {
+    use acceptance_helpers::{Fixture, PERIOD, db_keys};
+
+    let mut f = Fixture::new();
+    for i in 0..3 {
+        f.post_expense(2_500 + i, &format!("crash-base-{i}"));
+    }
+    let ctx = f.ctx();
+    let first = f
+        .runtime
+        .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
+        .expect("first advance");
+    let cp1 = first.checkpoint.expect("first checkpoint");
+    let expected_cp1 = load_latest(&f.db, &ctx.query(), &f.book, PERIOD, first.published_at)
+        .expect("load_latest")
+        .expect("cp1 exists");
+    assert_eq!(expected_cp1.reference(), cp1);
+
+    // Post 2 more entries and crash right before publishing the next checkpoint.
+    for i in 0..2 {
+        f.post_expense(3_100 + i, &format!("crash-tail-{i}"));
+    }
+    let before_crash = f.db.frontier().expect("frontier before crash");
+    let prepared = f
+        .runtime
+        .block_on(crate::maintainer::prepare_advance(
+            &mut f.db, &ctx, &f.book, PERIOD,
+        ))
+        .expect("prepare_advance");
+    assert!(
+        f.runtime
+            .block_on(crate::maintainer::publish_advance_with_crash(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                prepared,
+                Some(fgdb::CrashPoint::BeforeCapsule),
+            ))
+            .is_err(),
+        "injected CrashPoint::BeforeCapsule must abort publication"
+    );
+
+    // Drop the crashed handle and reopen from the exact MemVfs store.
+    let Fixture {
+        runtime,
+        root,
+        db,
+        vfs,
+        book,
+        ..
+    } = f;
+    drop(db);
+    let ctx2 = fgdb_types::context::PurposeContexts::narrow_runtime_root(&root);
+    let mut reopened = runtime
+        .block_on(Database::open_with_vfs(
+            &ctx2.commit(),
+            vfs.clone(),
+            vfs.database_dir(),
+            db_keys(),
+        ))
+        .expect("reopen after crash");
+    assert_eq!(
+        reopened.frontier().expect("reopened frontier"),
+        before_crash
+    );
+
+    // The previous checkpoint remains authoritative and uncorrupted.
+    let latest_after_crash = load_latest(&reopened, &ctx2.query(), &book, PERIOD, before_crash)
+        .expect("load_latest after crash")
+        .expect("previous checkpoint still authoritative");
+    assert_eq!(latest_after_crash, expected_cp1);
+
+    let accounts = fa_journal::genesis::list_accounts(&reopened).expect("accounts");
+    let served = crate::maintainer::fold_at_with_context(
+        &reopened,
+        &ctx2.query(),
+        &book,
+        PERIOD,
+        &accounts,
+        before_crash,
+    )
+    .expect("fold_at_with_context after crash")
+    .expect("served from previous checkpoint + tail");
+    assert_eq!(
+        served.fold,
+        crate::fold_period(&reopened, &book, PERIOD).expect("truth")
+    );
+
+    // Clean advance after recovery succeeds and verifies green.
+    let recovered = runtime
+        .block_on(crate::maintainer::advance(
+            &mut reopened,
+            &ctx2,
+            &book,
+            PERIOD,
+        ))
+        .expect("clean advance after crash");
+    assert_eq!(
+        recovered.fold,
+        crate::fold_period(&reopened, &book, PERIOD).expect("truth")
+    );
+    let verified = crate::verify_period_with_context(&reopened, &ctx2.query(), &book, PERIOD)
+        .expect("verify after recovery");
+    assert!(verified.is_green(), "{verified:?}");
+}

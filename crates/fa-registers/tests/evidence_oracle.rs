@@ -46,6 +46,9 @@ use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
+#[path = "../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
+
 const KINDS: [&str; 6] = [
     "Invoice",
     "Rate",
@@ -1452,7 +1455,7 @@ impl Book {
             let (db, book) = (&mut self.db, &self.book);
             let approved = self
                 .runtime
-                .block_on(async move { record_approval(db, &ctx, book, req).await })
+                .block_on(signed_approval::approve(db, &ctx, book, req, None))
                 .expect("kernel")
                 .expect("an approval");
             approvals.push(approved.approval());

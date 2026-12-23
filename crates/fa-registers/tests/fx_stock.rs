@@ -11,8 +11,7 @@ use fa_journal::migration::{
 };
 use fa_journal::{
     AccountSpec, ApprovalRequest, BookContext, BookSpec, Capability, PostRequest, Posted,
-    UnitPolicy, create_book, create_periods, install_chart, post, record_approval,
-    transition_period,
+    UnitPolicy, create_book, create_periods, install_chart, post, transition_period,
 };
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
@@ -33,6 +32,9 @@ use fgdb::{Database, DatabaseKeys, MemVfs, WriteBatch};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
+
+#[path = "../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
 
 const PRINCIPAL: VId = VId(7);
 
@@ -194,6 +196,94 @@ impl Fixture {
         PurposeContexts::narrow_runtime_root(&self.root)
     }
 
+    /// Open one account that holds quantities such as shares or hours.
+    fn open_quantity_account(&mut self, code: &str, kind: AccountType) {
+        let ctx = self.ctx();
+        let text = self.sealed(code);
+        self.runtime
+            .block_on(install_chart(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                &[AccountSpec {
+                    code: code.into(),
+                    name: code.into(),
+                    account_type: kind.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::AnyUnit,
+                    parent_code: None,
+                    limit: None,
+                }],
+                PRINCIPAL,
+                day(2025, 1, 1),
+                format!("open-{code}").as_bytes(),
+                text,
+                &cap(&["schema_change"]),
+            ))
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A transfer of one share lot between two securities accounts.
+    fn share_transfer(&self, key: &str, date: DateDay, amount: i128) -> EntryPayload {
+        let share = self.book.units.lookup("SHARE").unwrap();
+        let mut transfer = self.proposal(key, date, share, amount);
+        for (leg, code) in transfer.legs.iter_mut().zip(["1300", "1310"]) {
+            leg.account_ref = account_vid(self.book.book_id, code);
+        }
+        transfer
+    }
+
+    fn hours(&self, amount: i128) -> LegPayload {
+        LegPayload::simple(
+            Side::Debit,
+            account_vid(self.book.book_id, "9010"),
+            Amount::new(self.book.units.lookup("HOUR").unwrap(), amount),
+        )
+    }
+
+    /// The month as the maintained cache serves it, with the number of entries
+    /// it had to read after its snapshot.
+    fn served(&self, period: &str) -> (fa_registers::FunctionalFold, usize) {
+        let head = fa_registers::functional_maintainer::fold_at_with_context(
+            &self.db,
+            &self.ctx().query(),
+            &self.book,
+            period,
+            self.db.frontier().unwrap(),
+        )
+        .unwrap()
+        .expect("the maintained month is served, not folded again");
+        (head.fold, head.tail_entries)
+    }
+
+    fn advance(&mut self, period: &str) -> fa_registers::functional_maintainer::Advance {
+        let ctx = self.ctx();
+        let advance = self
+            .runtime
+            .block_on(fa_registers::functional_maintainer::advance(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                period,
+            ))
+            .unwrap();
+        let verified = fa_registers::functional_maintainer::verify(
+            &self.db,
+            &ctx.query(),
+            &self.book,
+            period,
+            None,
+        )
+        .unwrap();
+        assert!(
+            verified.available && !verified.stale && verified.drift.is_empty(),
+            "{verified:?}"
+        );
+        advance
+    }
+
     fn sealed(&self, text: &str) -> Erasable<String> {
         Erasable::seal(
             &text.to_string(),
@@ -301,7 +391,7 @@ impl Fixture {
             .into_iter()
             .map(|who| {
                 self.runtime
-                    .block_on(record_approval(
+                    .block_on(signed_approval::approve(
                         &mut self.db,
                         &ctx,
                         &self.book,
@@ -310,6 +400,7 @@ impl Fixture {
                             approved_proposal_digest: digest,
                             role: 0,
                         },
+                        None,
                     ))
                     .unwrap()
                     .unwrap()
@@ -1221,6 +1312,115 @@ fn maintained_cross_period_overflow_refolds_to_identify_the_retained_source() {
     assert!(diagnosis.periods.is_empty());
     assert_eq!(f.db.frontier().unwrap(), head);
     assert_eq!(f.db.vertices().unwrap(), before);
+}
+
+/// fa-r8zg.32: shares and hours have no value in the book's currency. They stay
+/// out of the functional amounts, every fold says which ones it left out, and
+/// the maintained month says the same without starting over at each time sheet.
+#[test]
+fn share_and_hour_legs_are_excluded_and_listed_not_refused() {
+    let listed = |hours: u64, shares: u64| {
+        std::collections::BTreeMap::from([("HOUR".to_string(), hours), ("SHARE".into(), shares)])
+    };
+    let mut f = Fixture::new();
+    for (code, kind) in [
+        ("1300", AccountType::ASSET),
+        ("1310", AccountType::ASSET),
+        ("9010", AccountType::STATISTICAL),
+    ] {
+        f.open_quantity_account(code, kind);
+    }
+    let january = day(2026, 1, 5);
+    let rate = f.rate(january, 11, "January fee rate");
+    f.post(f.valued(f.proposal("fee", january, f.eur, 1_000), &rate));
+    f.post(f.share_transfer("share-lot", day(2026, 1, 6), 50_000_000));
+    // One entry with a fee and the hours behind it, which need no counterpart.
+    let mut sheet = f.proposal("time-sheet", day(2026, 1, 7), f.usd, 300);
+    sheet.legs.push(f.hours(8_000));
+    sheet.unit_totals = EntryPayload::fold_unit_totals(&sheet.legs).unwrap();
+    f.post(sheet);
+
+    let stock = f.stock(day(2026, 1, 31), None);
+    assert_eq!(
+        (
+            stock.entries,
+            stock.total_debits().unwrap(),
+            stock.total_credits().unwrap()
+        ),
+        (3, 1_400, 1_400)
+    );
+    assert_eq!(stock.cells.len(), 2, "only the accounts that hold money");
+    assert!(stock.cells.iter().all(|cell| cell.key.unit_id == f.usd.0));
+    assert_eq!(stock.excluded_quantity_units, listed(1, 2));
+    let literal =
+        |f: &Fixture, period: &str| fold_period_functional(&f.db, &f.book, period, None).unwrap();
+    let month = literal(&f, "FY2026-P01");
+    assert_eq!(month.excluded_quantity_units, listed(1, 2));
+    let together = fold_periods_functional_excluding_classes(
+        &f.db,
+        &f.book,
+        &["FY2025-P12", "FY2026-P01"],
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(together[0].excluded_quantity_units.is_empty());
+    assert_eq!(together[1], month);
+    // The native books still hold every quantity.
+    let native = balance_as_of(&f.db, &f.book, day(2026, 1, 31), None).unwrap();
+    let hour = f.book.units.lookup("HOUR").unwrap();
+    let share = f.book.units.lookup("SHARE").unwrap();
+    assert_eq!(native.unit_totals.get(&hour.0), Some(&(8_000, 0)));
+    assert_eq!(
+        native.unit_totals.get(&share.0),
+        Some(&(50_000_000, 50_000_000))
+    );
+
+    let mut hold = f.share_transfer("share-hold", day(2026, 1, 8), 1_000_000);
+    hold.class = EntryClass::PENDING;
+    hold.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: None,
+        disposition: None,
+    });
+    let hold = f.post(hold);
+    f.advance("FY2026-P01");
+    let (served, tail) = f.served("FY2026-P01");
+    assert_eq!((&served, tail), (&literal(&f, "FY2026-P01"), 0));
+    assert_eq!(served.excluded_quantity_units, listed(1, 4));
+
+    let mut void = f.proposal("release-share-hold", day(2026, 1, 9), f.usd, 1);
+    void.class = EntryClass::RESOLUTION;
+    void.legs.clear();
+    void.unit_totals.clear();
+    void.control = Some(ControlPayload::ReservationRelease);
+    void.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: Some(hold.entry_ref()),
+        disposition: Some(Disposition::Voids),
+    });
+    f.post(void);
+    let mut more = f.proposal("more-hours", day(2026, 1, 10), f.usd, 1);
+    more.legs = vec![f.hours(400)];
+    more.unit_totals = EntryPayload::fold_unit_totals(&more.legs).unwrap();
+    f.post(more);
+    let (served, tail) = f.served("FY2026-P01");
+    assert_eq!((&served, tail), (&literal(&f, "FY2026-P01"), 2));
+    assert_eq!(served.excluded_quantity_units, listed(2, 2));
+    assert_eq!(served.total_debits().unwrap(), 1_400);
+    let advance = f.advance("FY2026-P01");
+    assert!(!advance.rebuilt, "a time sheet continues the month");
+
+    // A month of hours alone has entries and no money.
+    let mut only = f.proposal("march-hours", day(2026, 3, 5), f.usd, 1);
+    only.legs = vec![f.hours(600)];
+    only.unit_totals = EntryPayload::fold_unit_totals(&only.legs).unwrap();
+    f.post(only);
+    f.advance("FY2026-P03");
+    let (march, _) = f.served("FY2026-P03");
+    assert_eq!((march.entries, march.cells.len()), (1, 0));
+    assert_eq!(march, literal(&f, "FY2026-P03"));
+    assert_eq!(march.excluded_quantity_units.get("HOUR"), Some(&1));
 }
 
 /// fa-bgsy: period activity over two periods whose maintained cells are each

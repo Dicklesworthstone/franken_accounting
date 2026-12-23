@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "../../../fa-journal/tests/support/signed_approval.rs"]
+pub(super) mod signed_approval;
+
 pub(super) fn maintain(k: &mut Kernel, period: &str) -> fa_registers::Advance {
     let ctx = k.ctx();
     let result = k
@@ -600,7 +603,7 @@ pub(super) fn kernel_approve_as(
         role: 0,
     };
     k.runtime
-        .block_on(async move { record_approval(db, &ctx, book, req).await })
+        .block_on(signed_approval::approve(db, &ctx, book, req, None))
         .expect("kernel")
         .expect("approval recorded")
         .approval()

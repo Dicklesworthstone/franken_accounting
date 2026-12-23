@@ -912,7 +912,13 @@ fn an_approval_recorded_in_a_scratch_book_binds_nothing_on_trunk() {
     };
     let drafted_approval = k
         .runtime
-        .block_on(async { record_approval(&mut scratch, &ctx, book, req).await })
+        .block_on(signed_approval::approve(
+            &mut scratch,
+            &ctx,
+            book,
+            req,
+            None,
+        ))
         .expect("kernel")
         .expect("recorded in the scratch book")
         .approval();

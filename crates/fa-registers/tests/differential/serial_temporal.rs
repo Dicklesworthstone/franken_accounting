@@ -68,6 +68,14 @@ fn decode_journal(
                 decoded.push((seq, Decoded::Transition(period_ref.code.clone(), t, moved)));
                 continue;
             }
+            // An approver registering its signing key moves no register, item
+            // or period, and the reference models no principals.
+            Some(ControlPayload::SchemaChange { kind, .. })
+                if *kind == fa_journal::principal_key::SCHEMA_CHANGE_PRINCIPAL_KEY =>
+            {
+                assert!(p.legs.is_empty(), "serial replay: a key entry with legs");
+                continue;
+            }
             None | Some(ControlPayload::ReservationRelease) => {}
             Some(other) => panic!(
                 "serial replay: no reference form for control {other:?} at {}",

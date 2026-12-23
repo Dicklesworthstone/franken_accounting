@@ -47,6 +47,13 @@ const POINTER_FORMAT: &[u8] = b"fa:register-functional-period-pointer:v1";
 const MAX_ENTITY_CODE_BYTES: usize = 32;
 const MIN_CELL_BYTES: usize = 16 + 1 + 16 + 16 + 8;
 const HOLD_BYTES: usize = 8 + 16 + 32;
+// The bounds of the unit registry: 4096 units, each spelled with a code of at
+// most 64 bytes and a version of at most 7 (`@v65535`).
+const MAX_QUANTITY_UNITS: usize = 4096;
+const MAX_UNIT_CODE_BYTES: usize = 72;
+const MIN_QUANTITY_BYTES: usize = 4 + 1 + 8;
+/// Opens the optional last section: quantity units left out of the cells.
+const QUANTITY_COLUMN: u8 = 2;
 
 /// Content-addressed complete functional state at an input frontier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,10 +274,29 @@ fn validate(snapshot: &Snapshot) -> Result<(), RegisterError> {
         return Err(drift("invalid definition, frontier or contribution state"));
     }
     let held = u64::try_from(state.pending_holds.len()).map_err(|_| RegisterError::Overflow)?;
-    for (cells, entries) in [(&fold.cells, fold.entries), (&fold.pending, held)] {
+    let quantities = &fold.excluded_quantity_units;
+    if quantities.len() > MAX_QUANTITY_UNITS
+        || (!quantities.is_empty() && fold.entries == 0 && held == 0)
+        || quantities
+            .iter()
+            .any(|(unit, legs)| unit.is_empty() || unit.len() > MAX_UNIT_CODE_BYTES || *legs == 0)
+    {
+        return Err(drift("invalid quantity units left out of the money cells"));
+    }
+    // An entry of quantities alone folds no money: its contribution chain
+    // never leaves its start, and then there are no cells either.
+    let no_posted_money = state.posted_legs_digest == [0; 32];
+    let no_held_money = state
+        .pending_holds
+        .values()
+        .all(|contribution| *contribution == [0; 32]);
+    for (cells, entries, no_money) in [
+        (&fold.cells, fold.entries, no_posted_money),
+        (&fold.pending, held, no_held_money),
+    ] {
         if cells.len() > MAX_REGISTER_CHECKPOINT_CELLS
             || !cells.windows(2).all(|pair| pair[0].key < pair[1].key)
-            || cells.is_empty() != (entries == 0)
+            || cells.is_empty() != no_money
             || cells.iter().any(|cell| {
                 cell.key.period != fold.period
                     || cell.key.unit_id != fold.base_unit.0
@@ -355,6 +381,33 @@ fn read_cells(
     Ok(cells)
 }
 
+/// Quantity units and how many legs in each stay out of the money cells. An
+/// empty section is refused: a snapshot without quantities has none.
+fn read_quantities(
+    reader: &mut Reader<'_>,
+) -> Result<BTreeMap<String, u64>, fa_model::DecodeError> {
+    if reader.u8("functional quantity column")? != QUANTITY_COLUMN {
+        return Err(reader.invalid("functional quantity column"));
+    }
+    let count = reader.count(MAX_QUANTITY_UNITS, "functional quantity units")?;
+    if count == 0 || count > reader.remaining() / MIN_QUANTITY_BYTES {
+        return Err(reader.invalid("functional quantity unit count"));
+    }
+    let mut quantities: BTreeMap<String, u64> = BTreeMap::new();
+    for _ in 0..count {
+        let unit = reader.str(MAX_UNIT_CODE_BYTES, "functional quantity unit")?;
+        if quantities
+            .last_key_value()
+            .is_some_and(|(previous, _)| previous.as_str() >= unit)
+        {
+            return Err(reader.unsorted("functional quantity units"));
+        }
+        let unit = unit.to_owned();
+        quantities.insert(unit, reader.u64("functional quantity legs")?);
+    }
+    Ok(quantities)
+}
+
 impl Snapshot {
     fn encode(&self) -> Result<Vec<u8>, RegisterError> {
         if self.state.pending_holds.len() > MAX_BATCH_ENTRIES {
@@ -390,6 +443,14 @@ impl Snapshot {
         write_cells(&mut writer, &fold.cells);
         writer.u8(1);
         write_cells(&mut writer, &fold.pending);
+        if !fold.excluded_quantity_units.is_empty() {
+            let quantities: Vec<_> = fold.excluded_quantity_units.iter().collect();
+            writer
+                .u8(QUANTITY_COLUMN)
+                .list(&quantities, |writer, (unit, legs)| {
+                    writer.str(unit).u64(**legs);
+                });
+        }
         let encoded = writer.finish().map_err(RegisterError::Encoding)?;
         if encoded.len() > MAX_REGISTER_CHECKPOINT_BYTES {
             return Err(drift("complete snapshot exceeds the registered byte bound"));
@@ -446,6 +507,11 @@ impl Snapshot {
                 return Err(reader.invalid("functional pending column"));
             }
             let pending = read_cells(&mut reader, period, base_unit)?;
+            let excluded_quantity_units = if reader.remaining() == 0 {
+                BTreeMap::new()
+            } else {
+                read_quantities(&mut reader)?
+            };
             reader.finish()?;
             Ok(Self {
                 book,
@@ -462,6 +528,7 @@ impl Snapshot {
                         watermark,
                         entries,
                         fold_digest,
+                        excluded_quantity_units,
                     },
                     posted_legs_digest,
                     pending_holds,
@@ -665,17 +732,42 @@ fn release<V: Vfs + Clone>(
     // Derive the release from the immutable original amount/entity payload.
     // One temporary entry fold also reuses the source entity-balance law.
     let mut released = BTreeMap::new();
+    let empty_cancelled = std::collections::BTreeSet::new();
+    let mut released_quantities = BTreeMap::new();
     add_functional_entry(
         &mut released,
         spec,
+        &book.units,
         target.vid,
         &hold,
         period,
         (held_at, at),
         None,
+        &empty_cancelled,
+        &mut released_quantities,
     )?;
-    let expected =
-        fold_functional_entry_contributions([0; 32], spec, held_at, target.vid, &hold, None)?;
+    for (unit, released) in released_quantities {
+        let quantities = &mut state.fold.excluded_quantity_units;
+        let left = quantities
+            .get(&unit)
+            .and_then(|legs| legs.checked_sub(released))
+            .ok_or_else(|| drift("released hold is missing from the functional quantity units"))?;
+        if left == 0 {
+            quantities.remove(&unit);
+        } else {
+            quantities.insert(unit, left);
+        }
+    }
+    let expected = fold_functional_entry_contributions(
+        [0; 32],
+        spec,
+        &book.units,
+        held_at,
+        target.vid,
+        &hold,
+        None,
+        &empty_cancelled,
+    )?;
     if state.pending_holds.remove(&(held_at, target.vid)) != Some(expected) {
         return Err(drift(
             "released hold differs from the complete pending contribution state",
@@ -821,15 +913,19 @@ fn apply_tail<V: Vfs + Clone>(
                 continue;
             }
             state.fold.watermark = Some(state.fold.watermark.map_or(at, |prior| prior.max(at)));
+            let empty_cancelled = std::collections::BTreeSet::new();
             if entry.proposal.class == EntryClass::PENDING {
                 match add_functional_entry(
                     &mut pending,
                     spec,
+                    &book.units,
                     vid,
                     &entry,
                     &state.fold.period,
                     (at, through),
                     None,
+                    &empty_cancelled,
+                    &mut state.fold.excluded_quantity_units,
                 ) {
                     Ok(()) => {}
                     // The literal law removes every resolved hold before
@@ -838,34 +934,52 @@ fn apply_tail<V: Vfs + Clone>(
                     Err(
                         RegisterError::Overflow
                         | RegisterError::Capacity(_)
-                        | RegisterError::ProjectionDrift(_),
+                        | RegisterError::ProjectionDrift(_)
+                        | RegisterError::InvalidSelection(_),
                     ) => return Ok(Tail::Rebuild),
                     Err(error) => return Err(error),
                 }
-                let digest =
-                    fold_functional_entry_contributions([0; 32], spec, at, vid, &entry, None)?;
+                let digest = fold_functional_entry_contributions(
+                    [0; 32],
+                    spec,
+                    &book.units,
+                    at,
+                    vid,
+                    &entry,
+                    None,
+                    &empty_cancelled,
+                )?;
                 if state.pending_holds.insert((at, vid), digest).is_some() {
                     return Err(
                         KernelError::Corrupt("duplicate pending hold identity".into()).into(),
                     );
                 }
             } else {
-                add_functional_entry(
+                match add_functional_entry(
                     &mut cells,
                     spec,
+                    &book.units,
                     vid,
                     &entry,
                     &state.fold.period,
                     (at, through),
                     None,
-                )?;
+                    &empty_cancelled,
+                    &mut state.fold.excluded_quantity_units,
+                ) {
+                    Ok(()) => {}
+                    Err(RegisterError::InvalidSelection(_)) => return Ok(Tail::Rebuild),
+                    Err(error) => return Err(error),
+                }
                 state.posted_legs_digest = fold_functional_entry_contributions(
                     state.posted_legs_digest,
                     spec,
+                    &book.units,
                     at,
                     vid,
                     &entry,
                     None,
+                    &empty_cancelled,
                 )?;
                 state.fold.entries = state
                     .fold

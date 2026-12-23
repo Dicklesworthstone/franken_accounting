@@ -19,9 +19,11 @@ use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::rows::{book_root, bytes};
 use fa_journal::{FxLawId, FxRateDocument, FxRatePurpose, KernelError};
 use fa_model::symbols::{label, property};
-use fa_model::{AccountType, BaseTotals, Entry, EntryClass, EntryPayload, LegPayload, Writer};
+use fa_model::{
+    AccountType, BaseTotals, Entry, EntryClass, EntryPayload, LegPayload, SupersessionKind, Writer,
+};
 use fa_money::rate::ArithmeticBudget;
-use fa_money::{Amount, AmountError, Side, UnitId, UnitRegistry};
+use fa_money::{Amount, AmountError, Side, UnitId, UnitKind, UnitRegistry};
 use fa_time::DateDay;
 use fgdb::Database;
 use fgdb_crypto::Hasher;
@@ -81,6 +83,9 @@ pub struct FunctionalFold {
     pub watermark: Option<CommitSeq>,
     pub entries: u64,
     pub fold_digest: [u8; 32],
+    /// Non-monetary quantity units (`Share`, `Time`, `Count`, `Commodity`)
+    /// excluded from functional money totals, mapped from unit code to leg count (`fa-r8zg.32`).
+    pub excluded_quantity_units: BTreeMap<String, u64>,
 }
 
 impl FunctionalFold {
@@ -150,6 +155,9 @@ pub struct FunctionalStockFold {
     pub watermark: Option<CommitSeq>,
     pub entries: u64,
     pub fold_digest: [u8; 32],
+    /// Non-monetary quantity units (`Share`, `Time`, `Count`, `Commodity`)
+    /// excluded from functional money totals, mapped from unit code to leg count (`fa-r8zg.32`).
+    pub excluded_quantity_units: BTreeMap<String, u64>,
 }
 
 impl FunctionalStockFold {
@@ -178,12 +186,112 @@ fn entity_of(spec: &BookSpec, leg: &LegPayload) -> Option<String> {
     })
 }
 
-fn functional_mantissa(
+/// How a registered unit kind participates in functional-currency reports
+/// (`fa-r8zg.32`). Exhaustive with no default arm so any new `UnitKind` forces
+/// an explicit accounting decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionalUnitRole {
+    /// ISO 4217 currency (`Currency`): must either be the book's base currency
+    /// or carry a retained functional `base_amount` (unless cancelled by its
+    /// exact reversal inside the range).
+    Monetary,
+    /// Non-currency quantity (`Share`, `Time`, `Count`, `Commodity`, `Custom`,
+    /// including BTC/ETH registered as `commodity`): excluded from functional
+    /// money totals and listed under `excluded_quantity_units`.
+    Quantity,
+}
+
+/// Exhaustive classification of `UnitKind` for functional reporting (`fa-r8zg.32`).
+#[must_use]
+pub const fn unit_functional_role(kind: UnitKind) -> FunctionalUnitRole {
+    match kind {
+        UnitKind::Currency { .. } => FunctionalUnitRole::Monetary,
+        UnitKind::Share
+        | UnitKind::Time
+        | UnitKind::Count
+        | UnitKind::Commodity
+        | UnitKind::Custom => FunctionalUnitRole::Quantity,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LegFunctionalOutcome {
+    Money(i128),
+    ExcludedQuantity(String),
+    CancelledUnvaluedPair,
+}
+
+fn is_exact_leg_negation(orig: &[LegPayload], rev: &[LegPayload]) -> bool {
+    orig.len() == rev.len()
+        && orig.iter().zip(rev.iter()).all(|(a, b)| {
+            a.account_ref == b.account_ref
+                && a.side == b.side.flipped()
+                && a.amount == b.amount
+                && a.base_amount == b.base_amount
+                && a.dimension_set == b.dimension_set
+        })
+}
+
+fn entry_has_unvalued_foreign_monetary(
     spec: &BookSpec,
+    units: &UnitRegistry,
+    entry: &Entry,
+) -> bool {
+    entry.proposal.legs.iter().any(|leg| {
+        leg.base_amount.is_none()
+            && leg.amount.unit != spec.base_unit
+            && units
+                .get(leg.amount.unit)
+                .is_some_and(|u| unit_functional_role(u.kind) == FunctionalUnitRole::Monetary)
+    })
+}
+
+/// Collect entry VIDs belonging to an unvalued foreign monetary entry and its
+/// exact `EntryClass::REVERSAL` when BOTH are present inside `selected` (`fa-r8zg.32`).
+/// Under any exchange rate an entry and its exact opposite cancel to zero, so a
+/// report covering both treats them as zero; a report covering only one refuses.
+fn collect_cancelled_unvalued_pairs(
+    spec: &BookSpec,
+    units: &UnitRegistry,
+    selected: &[(VId, &Entry)],
+) -> BTreeSet<VId> {
+    let by_vid: BTreeMap<VId, &Entry> = selected.iter().copied().collect();
+    let mut cancelled = BTreeSet::new();
+    for &(rev_vid, rev_entry) in selected {
+        if rev_entry.proposal.class != EntryClass::REVERSAL {
+            continue;
+        }
+        let [sup] = rev_entry.proposal.supersession.as_slice() else {
+            continue;
+        };
+        if sup.kind != SupersessionKind::Reverses {
+            continue;
+        }
+        let Some(&orig_entry) = by_vid.get(&sup.target.vid) else {
+            continue;
+        };
+        if orig_entry.entry_digest != sup.target.entry_digest {
+            continue;
+        }
+        if !entry_has_unvalued_foreign_monetary(spec, units, orig_entry) {
+            continue;
+        }
+        if is_exact_leg_negation(&orig_entry.proposal.legs, &rev_entry.proposal.legs) {
+            cancelled.insert(sup.target.vid);
+            cancelled.insert(rev_vid);
+        }
+    }
+    cancelled
+}
+
+fn functional_leg_outcome(
+    spec: &BookSpec,
+    units: &UnitRegistry,
     entry_vid: VId,
     ordinal: usize,
     leg: &LegPayload,
-) -> Result<i128, RegisterError> {
+    cancelled_unvalued: &BTreeSet<VId>,
+) -> Result<LegFunctionalOutcome, RegisterError> {
     match leg.base_amount {
         Some(base) => {
             if base.unit != spec.base_unit || base.mantissa < 0 {
@@ -198,34 +306,66 @@ fn functional_mantissa(
                     entry_vid.0, spec.base_unit.0, base.mantissa, leg.amount.mantissa
                 )));
             }
-            Ok(base.mantissa)
+            Ok(LegFunctionalOutcome::Money(base.mantissa))
         }
         None => {
             if leg.amount.unit == spec.base_unit {
-                Ok(leg.amount.mantissa)
-            } else {
-                Err(RegisterError::ProjectionDrift(format!(
-                    "entry {:032x} leg {ordinal} is in foreign unit {} without a functional base_amount",
+                return Ok(LegFunctionalOutcome::Money(leg.amount.mantissa));
+            }
+            let Some(unit) = units.get(leg.amount.unit) else {
+                return Err(RegisterError::ProjectionDrift(format!(
+                    "entry {:032x} leg {ordinal} uses unregistered unit {} without a functional base_amount",
                     entry_vid.0, leg.amount.unit.0
-                )))
+                )));
+            };
+            match unit_functional_role(unit.kind) {
+                FunctionalUnitRole::Quantity => {
+                    Ok(LegFunctionalOutcome::ExcludedQuantity(unit.spelling()))
+                }
+                FunctionalUnitRole::Monetary => {
+                    if cancelled_unvalued.contains(&entry_vid) {
+                        Ok(LegFunctionalOutcome::CancelledUnvaluedPair)
+                    } else {
+                        Err(RegisterError::InvalidSelection(format!(
+                            "entry {:032x} leg {ordinal} is in foreign monetary unit `{}` (id {}) without a functional base_amount; reverse entry {:032x} in its original period and repost with a registered FX rate (--fx-rate <rate_oid>)",
+                            entry_vid.0, unit.code, leg.amount.unit.0, entry_vid.0
+                        )))
+                    }
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_functional_entry(
     cells: &mut BTreeMap<FunctionalCellKey, FunctionalCell>,
     spec: &BookSpec,
+    units: &UnitRegistry,
     entry_vid: VId,
     entry: &Entry,
     period: &str,
     (recorded_at, known_at): (CommitSeq, CommitSeq),
     filter: Option<&DimensionFilter>,
+    cancelled_unvalued: &BTreeSet<VId>,
+    excluded_quantity_units: &mut BTreeMap<String, u64>,
 ) -> Result<(), RegisterError> {
     let mut touched = BTreeSet::new();
     let mut by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
-        let mantissa = functional_mantissa(spec, entry_vid, ordinal, leg)?;
+        let mantissa =
+            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
+            {
+                LegFunctionalOutcome::Money(m) => m,
+                LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
+                    if filter.is_none_or(|f| f.admits(leg)) {
+                        let count = excluded_quantity_units.entry(unit_code).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
+                    continue;
+                }
+                LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+            };
         let entity = entity_of(spec, leg);
         // Entry-level entity equality remains a source law. A dimension
         // projection may select only one side, so validate before filtering.
@@ -323,13 +463,16 @@ fn fold_functional_leg_contribution(
     Ok(h.finalize().0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fold_functional_entry_contributions(
     mut acc: [u8; 32],
     spec: &BookSpec,
+    units: &UnitRegistry,
     commit_seq: CommitSeq,
     entry_vid: VId,
     entry: &Entry,
     filter: Option<&DimensionFilter>,
+    cancelled_unvalued: &BTreeSet<VId>,
 ) -> Result<[u8; 32], RegisterError> {
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
         if filter.is_some_and(|filter| !filter.admits(leg)) {
@@ -337,7 +480,13 @@ fn fold_functional_entry_contributions(
         }
         let ord_u16 = u16::try_from(ordinal)
             .map_err(|_| KernelError::Corrupt("leg ordinal exceeds u16".into()))?;
-        let mantissa = functional_mantissa(spec, entry_vid, ordinal, leg)?;
+        let mantissa =
+            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
+            {
+                LegFunctionalOutcome::Money(m) => m,
+                LegFunctionalOutcome::ExcludedQuantity(_)
+                | LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+            };
         let entity = entity_of(spec, leg);
         acc = fold_functional_leg_contribution(
             acc,
@@ -535,6 +684,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
     }
     let mut cells: BTreeMap<FunctionalCellKey, FunctionalCell> = BTreeMap::new();
     let mut pending: BTreeMap<FunctionalCellKey, FunctionalCell> = BTreeMap::new();
+    let mut excluded_quantity_units: BTreeMap<String, u64> = BTreeMap::new();
     let mut watermark: Option<CommitSeq> = None;
     let mut entries_count: u64 = 0;
     let mut posted_legs_digest = [0u8; 32];
@@ -552,6 +702,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
             .collect()
     };
 
+    let mut selected_entries: Vec<(VId, &Entry, CommitSeq)> = Vec::new();
     for (vid, entry, created_at) in &entries {
         if entry.proposal.legs.is_empty()
             || entry_period(book, entry)? != period_code
@@ -563,54 +714,76 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
         if !accounting_class_included(db, book, seq, (*vid, entry), &by_id, excluded_classes)? {
             continue;
         }
-        let contribution = contribution_seq(entry, *created_at, &activated)?;
+        selected_entries.push((*vid, entry, *created_at));
+    }
+    let selected_pairs: Vec<(VId, &Entry)> = selected_entries
+        .iter()
+        .filter(|(vid, entry, _)| {
+            entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid)
+        })
+        .map(|(vid, entry, _)| (*vid, *entry))
+        .collect();
+    let cancelled_unvalued = collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_pairs);
+
+    for (vid, entry, created_at) in selected_entries {
+        let contribution = contribution_seq(entry, created_at, &activated)?;
         watermark = Some(watermark.map_or(contribution, |w| w.max(contribution)));
         if entry.proposal.class == EntryClass::PENDING {
-            if let Some(release) = resolved.get(vid) {
+            if let Some(release) = resolved.get(&vid) {
                 watermark = Some(watermark.map_or(*release, |w| w.max(*release)));
             } else {
                 add_functional_entry(
                     &mut pending,
                     &spec,
-                    *vid,
+                    &book.units,
+                    vid,
                     entry,
                     period_code,
-                    (*created_at, seq),
+                    (created_at, seq),
                     filter,
+                    &cancelled_unvalued,
+                    &mut excluded_quantity_units,
                 )?;
                 let hold_digest = fold_functional_entry_contributions(
                     [0u8; 32],
                     &spec,
-                    *created_at,
-                    *vid,
+                    &book.units,
+                    created_at,
+                    vid,
                     entry,
                     filter,
+                    &cancelled_unvalued,
                 )?;
-                pending_holds.insert((*created_at, *vid), hold_digest);
+                pending_holds.insert((created_at, vid), hold_digest);
             }
         } else {
             add_functional_entry(
                 &mut cells,
                 &spec,
-                *vid,
+                &book.units,
+                vid,
                 entry,
                 period_code,
-                (*created_at, seq),
+                (created_at, seq),
                 filter,
+                &cancelled_unvalued,
+                &mut excluded_quantity_units,
             )?;
             posted_legs_digest = fold_functional_entry_contributions(
                 posted_legs_digest,
                 &spec,
-                *created_at,
-                *vid,
+                &book.units,
+                created_at,
+                vid,
                 entry,
                 filter,
+                &cancelled_unvalued,
             )?;
             entries_count = entries_count
                 .checked_add(1)
                 .ok_or(RegisterError::Overflow)?;
         }
-        if entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid) {
+        if entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(&vid) {
             let legs = entry
                 .proposal
                 .legs
@@ -661,6 +834,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
             watermark,
             entries: entries_count,
             fold_digest: dimension_digest(fold_digest, filter)?,
+            excluded_quantity_units,
         },
         posted_legs_digest,
         pending_holds,
@@ -703,6 +877,7 @@ fn functional_entries<V: asupersync::fs::Vfs + Clone>(
 struct FunctionalPeriod {
     cells: BTreeMap<FunctionalCellKey, FunctionalCell>,
     pending: BTreeMap<FunctionalCellKey, FunctionalCell>,
+    excluded_quantity_units: BTreeMap<String, u64>,
     watermark: Option<CommitSeq>,
     entries: u64,
     posted_legs_digest: [u8; 32],
@@ -813,12 +988,13 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
             .map(|period| (*period, FunctionalPeriod::default()))
             .collect();
         let mut period_of = PeriodOf::new(book);
+        let mut selected: Vec<(&str, VId, &Entry, CommitSeq)> = Vec::new();
         for (vid, entry, created_at) in &entries {
             if entry.proposal.legs.is_empty() {
                 continue;
             }
             let period = period_of.period(entry)?;
-            let Some(fold) = folds.get_mut(period) else {
+            let Some(&period_key) = folds.get_key_value(period).map(|(k, _)| k) else {
                 continue;
             };
             if filter
@@ -829,52 +1005,78 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
             if !accounting_class_included(db, book, seq, (*vid, entry), &by_id, excluded_classes)? {
                 continue;
             }
-            let contribution = contribution_seq(entry, *created_at, &activated)?;
+            selected.push((period_key, *vid, entry, *created_at));
+        }
+        let selected_pairs: Vec<(VId, &Entry)> = selected
+            .iter()
+            .filter(|(_, vid, entry, _)| {
+                entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid)
+            })
+            .map(|(_, vid, entry, _)| (*vid, *entry))
+            .collect();
+        let cancelled_unvalued =
+            collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_pairs);
+
+        for (period, vid, entry, created_at) in selected {
+            let Some(fold) = folds.get_mut(period) else {
+                continue;
+            };
+            let contribution = contribution_seq(entry, created_at, &activated)?;
             fold.watermark = Some(fold.watermark.map_or(contribution, |w| w.max(contribution)));
             if entry.proposal.class == EntryClass::PENDING {
-                if let Some(release) = resolved.get(vid) {
+                if let Some(release) = resolved.get(&vid) {
                     fold.watermark = Some(fold.watermark.map_or(*release, |w| w.max(*release)));
                 } else {
                     add_functional_entry(
                         &mut fold.pending,
                         &spec,
-                        *vid,
+                        &book.units,
+                        vid,
                         entry,
                         period,
-                        (*created_at, seq),
+                        (created_at, seq),
                         filter,
+                        &cancelled_unvalued,
+                        &mut fold.excluded_quantity_units,
                     )?;
                     let hold_digest = fold_functional_entry_contributions(
                         [0u8; 32],
                         &spec,
-                        *created_at,
-                        *vid,
+                        &book.units,
+                        created_at,
+                        vid,
                         entry,
                         filter,
+                        &cancelled_unvalued,
                     )?;
-                    fold.pending_holds.insert((*created_at, *vid), hold_digest);
+                    fold.pending_holds.insert((created_at, vid), hold_digest);
                 }
             } else {
                 add_functional_entry(
                     &mut fold.cells,
                     &spec,
-                    *vid,
+                    &book.units,
+                    vid,
                     entry,
                     period,
-                    (*created_at, seq),
+                    (created_at, seq),
                     filter,
+                    &cancelled_unvalued,
+                    &mut fold.excluded_quantity_units,
                 )?;
                 fold.posted_legs_digest = fold_functional_entry_contributions(
                     fold.posted_legs_digest,
                     &spec,
-                    *created_at,
-                    *vid,
+                    &book.units,
+                    created_at,
+                    vid,
                     entry,
                     filter,
+                    &cancelled_unvalued,
                 )?;
                 fold.entries = fold.entries.checked_add(1).ok_or(RegisterError::Overflow)?;
             }
-            if entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid) {
+            if entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(&vid) {
                 let legs = entry
                     .proposal
                     .legs
@@ -925,6 +1127,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                         watermark: fold.watermark,
                         entries: fold.entries,
                         fold_digest: dimension_digest(fold_digest, filter)?,
+                        excluded_quantity_units: fold.excluded_quantity_units,
                     },
                 ))
             })
@@ -995,18 +1198,34 @@ pub fn verify_functional_fold_excluding_classes<V: asupersync::fs::Vfs + Clone>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_functional_stock_entry(
     cells: &mut BTreeMap<FunctionalStockCellKey, FunctionalStockCell>,
     spec: &BookSpec,
+    units: &UnitRegistry,
     entry_vid: VId,
     entry: &Entry,
     (recorded_at, known_at, through): (CommitSeq, CommitSeq, DateDay),
     filter: Option<&DimensionFilter>,
+    cancelled_unvalued: &BTreeSet<VId>,
+    excluded_quantity_units: &mut BTreeMap<String, u64>,
 ) -> Result<(), RegisterError> {
     let mut touched = BTreeSet::new();
     let mut by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
-        let mantissa = functional_mantissa(spec, entry_vid, ordinal, leg)?;
+        let mantissa =
+            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
+            {
+                LegFunctionalOutcome::Money(m) => m,
+                LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
+                    if filter.is_none_or(|f| f.admits(leg)) {
+                        let count = excluded_quantity_units.entry(unit_code).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
+                    continue;
+                }
+                LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+            };
         let entity = entity_of(spec, leg);
         let totals = by_entity.entry(entity.clone()).or_insert((0i128, 0i128));
         let total = match leg.side {
@@ -1163,19 +1382,32 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
 
     let mut cells = BTreeMap::new();
     let mut pending = BTreeMap::new();
+    let mut excluded_quantity_units: BTreeMap<String, u64> = BTreeMap::new();
     let mut watermark: Option<CommitSeq> = None;
     let mut entries_count = 0u64;
     let mut source = Hasher::new();
     source.update(b"fa:register-functional-stock-sources:v1");
-    for (vid, entry, created_at) in &entries {
-        if entry.proposal.legs.is_empty()
-            || entry.proposal.effective_date > effective_through
-            || filter
-                .is_some_and(|filter| !entry.proposal.legs.iter().any(|leg| filter.admits(leg)))
-        {
-            continue;
-        }
-        let contribution = contribution_seq(entry, *created_at, &activated)?;
+    let selected_stock: Vec<(VId, &Entry, CommitSeq)> = entries
+        .iter()
+        .filter(|(_, entry, _)| {
+            !entry.proposal.legs.is_empty()
+                && entry.proposal.effective_date <= effective_through
+                && filter.is_none_or(|f| entry.proposal.legs.iter().any(|leg| f.admits(leg)))
+        })
+        .map(|(vid, entry, created_at)| (*vid, entry, *created_at))
+        .collect();
+    let selected_stock_pairs: Vec<(VId, &Entry)> = selected_stock
+        .iter()
+        .filter(|(vid, entry, _)| {
+            entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid)
+        })
+        .map(|(vid, entry, _)| (*vid, *entry))
+        .collect();
+    let cancelled_unvalued =
+        collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_stock_pairs);
+
+    for (vid, entry, created_at) in selected_stock {
+        let contribution = contribution_seq(entry, created_at, &activated)?;
         watermark = Some(watermark.map_or(contribution, |prior| prior.max(contribution)));
         source.update(&created_at.0.to_le_bytes());
         source.update(&vid.0.to_le_bytes());
@@ -1190,7 +1422,7 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
             _ => None,
         };
         let release = if entry.proposal.class == EntryClass::PENDING {
-            release_sources.get(vid)
+            release_sources.get(&vid)
         } else {
             None
         };
@@ -1208,26 +1440,32 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
             }
         }
         if entry.proposal.class == EntryClass::PENDING {
-            if let Some(release_at) = resolved.get(vid) {
+            if let Some(release_at) = resolved.get(&vid) {
                 watermark = Some(watermark.map_or(*release_at, |prior| prior.max(*release_at)));
             } else {
                 add_functional_stock_entry(
                     &mut pending,
                     &spec,
-                    *vid,
+                    &book.units,
+                    vid,
                     entry,
-                    (*created_at, seq, effective_through),
+                    (created_at, seq, effective_through),
                     filter,
+                    &cancelled_unvalued,
+                    &mut excluded_quantity_units,
                 )?;
             }
         } else {
             add_functional_stock_entry(
                 &mut cells,
                 &spec,
-                *vid,
+                &book.units,
+                vid,
                 entry,
-                (*created_at, seq, effective_through),
+                (created_at, seq, effective_through),
                 filter,
+                &cancelled_unvalued,
+                &mut excluded_quantity_units,
             )?;
             entries_count = entries_count
                 .checked_add(1)
@@ -1269,6 +1507,7 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
         watermark,
         entries: entries_count,
         fold_digest: dimension_digest(digest.finalize().0, filter)?,
+        excluded_quantity_units,
     })
 }
 
@@ -2629,6 +2868,534 @@ pub fn plan_remeasurement_entry(
 }
 
 #[cfg(test)]
+#[test]
+fn cross_currency_settlement_matches_plan_example() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_journal::evidence::{Document, add_document};
+    use fa_journal::genesis::{
+        AccountSpec, BookContext, BookSpec, TimeZonePolicy, UnitPolicy, create_book,
+        create_periods, install_chart,
+    };
+    use fa_journal::{
+        Capability, FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, PostRequest,
+        plan_realized_fx_settlement, post, transition_period, value_proposal,
+    };
+    use fa_model::{
+        AccountType, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, LegPayload, Oid,
+        SealKey, Settlement, Supersession, SupersessionKind, SymbolTable, account_vid,
+    };
+    use fa_money::{Amount, ArithmeticBudget, BudgetLimits, RoundingLaw, Side, UnitRegistry};
+    use fa_reference::fx::{OracleRealizedLeg, verify_realized_fx};
+    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fgdb::{Database, DatabaseKeys};
+    use fgdb_types::VId;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    const PRINCIPAL: VId = VId(7);
+    const PERIOD: &str = "FY2026-P03";
+
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x51; 32],
+        DatabaseSecurityNamespaceId([0x52; 32]),
+        [0x53; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .expect("open_memory");
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").expect("USD");
+    let eur = units.lookup("EUR").expect("EUR");
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).expect("calendar");
+    let book_id = Id128([0x54; 16]);
+    let spec = BookSpec {
+        book_id,
+        name: "Plan 5.2 FX Co".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: Some(TimeZonePolicy::Utc),
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = SymbolTable::compiled();
+    runtime
+        .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .expect("create_book");
+    let book = BookContext {
+        book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0x55; 32]),
+        symbols,
+    };
+    let jan1 = DateDay::from_ymd(2026, 1, 1).expect("jan1");
+    let mar10 = DateDay::from_ymd(2026, 3, 10).expect("mar10");
+    let mar25 = DateDay::from_ymd(2026, 3, 25).expect("mar25");
+    let chart = vec![
+        AccountSpec {
+            code: "1000".into(),
+            name: "Cash USD".into(),
+            account_type: AccountType::ASSET.0,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "1200".into(),
+            name: "Accounts Receivable".into(),
+            account_type: AccountType::ASSET.0,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::AnyCurrency,
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "3900".into(),
+            name: "FX Conversion".into(),
+            account_type: AccountType::EQUITY.0,
+            normal_balance: 1,
+            is_leaf: true,
+            unit_policy: UnitPolicy::AnyCurrency,
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "4000".into(),
+            name: "Revenue".into(),
+            account_type: AccountType::REVENUE.0,
+            normal_balance: 1,
+            is_leaf: true,
+            unit_policy: UnitPolicy::AnyCurrency,
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "7100".into(),
+            name: "Realized FX Gain/Loss".into(),
+            account_type: AccountType::REVENUE.0,
+            normal_balance: 1,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+    ];
+    let cap_schema = Capability::embedded(PRINCIPAL, &["schema_change"]).expect("schema cap");
+    let cap_post = Capability::embedded(PRINCIPAL, &["read", "post"]).expect("post cap");
+    let cap_close = Capability::embedded(PRINCIPAL, &["close"]).expect("close cap");
+    runtime
+        .block_on(install_chart(
+            &mut db,
+            &ctx,
+            &book,
+            &chart,
+            PRINCIPAL,
+            jan1,
+            b"plan52-chart",
+            Erasable::seal(&"chart".to_string(), None, &book.seal_key, [1; 32], [1; 24]),
+            &cap_schema,
+        ))
+        .expect("install_chart")
+        .expect("admitted");
+    runtime
+        .block_on(create_periods(
+            &mut db,
+            &ctx,
+            &book,
+            2026,
+            PRINCIPAL,
+            Erasable::seal(
+                &"periods".to_string(),
+                None,
+                &book.seal_key,
+                [2; 32],
+                [2; 24],
+            ),
+            &cap_schema,
+        ))
+        .expect("create_periods")
+        .expect("admitted");
+    runtime
+        .block_on(transition_period(
+            &mut db,
+            &ctx,
+            &book,
+            PERIOD,
+            PeriodTransition::Open,
+            PRINCIPAL,
+            1,
+            b"open-p03",
+            Erasable::seal(&"open".to_string(), None, &book.seal_key, [3; 32], [3; 24]),
+            &cap_close,
+            &[],
+        ))
+        .expect("open period")
+        .expect("admitted");
+    let voucher = Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: PRINCIPAL,
+        bytes: b"plan-5.2-invoice-and-receipt".to_vec(),
+    };
+    runtime
+        .block_on(add_document(&mut db, &ctx, &book, &voucher))
+        .expect("add voucher")
+        .expect("admitted");
+    let voucher_ref = voucher.evidence_ref(1);
+
+    let cash = account_vid(book_id, "1000");
+    let ar = account_vid(book_id, "1200");
+    let conv = account_vid(book_id, "3900");
+    let rev = account_vid(book_id, "4000");
+    let fx_gain = account_vid(book_id, "7100");
+
+    // 1. Plan §5.2 invoice: EUR 1,000.00 valued at 1.05 USD/EUR -> USD 1,050.00 carrying basis.
+    let rate_inv = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: usd,
+            quote_unit: eur,
+            rate_num: 105,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        mar10,
+        1_700_100_000_000_000_000,
+        FxRatePurpose::SpotClose,
+        "ECB",
+    )
+    .expect("rate_inv");
+    let rate_inv_doc = rate_inv
+        .document(book_id, PRINCIPAL, 3)
+        .expect("inv rate doc");
+    runtime
+        .block_on(add_document(&mut db, &ctx, &book, &rate_inv_doc))
+        .expect("add inv rate")
+        .expect("admitted");
+
+    let mut budget = ArithmeticBudget::new(&root, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let make_template =
+        |day: DateDay, legs: Vec<LegPayload>, key: &[u8], class: EntryClass| EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class,
+            effective_date: day,
+            document_date: Some(day),
+            description: Erasable::seal(
+                &String::from_utf8_lossy(key).into_owned(),
+                None,
+                &book.seal_key,
+                [9; 32],
+                [9; 24],
+            ),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap_or_default(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([8; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![voucher_ref.clone()],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+
+    let inv_prop = value_proposal(
+        &mut budget,
+        make_template(
+            mar10,
+            vec![
+                LegPayload::simple(Side::Debit, ar, Amount::new(eur, 100_000)),
+                LegPayload::simple(Side::Credit, rev, Amount::new(eur, 100_000)),
+            ],
+            b"plan52-eur-invoice",
+            EntryClass::ORIGINAL,
+        ),
+        &spec,
+        &book.units,
+        FxLawId::SpotClose,
+        std::slice::from_ref(&rate_inv),
+    )
+    .expect("value invoice");
+    assert_eq!(
+        inv_prop.legs[0].base_amount,
+        Some(Amount::new(usd, 105_000))
+    );
+    let inv_posted = runtime
+        .block_on(post(
+            &mut db,
+            &ctx,
+            &book,
+            PostRequest {
+                proposal: inv_prop,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: cap_post.clone(),
+            },
+        ))
+        .expect("post inv")
+        .expect("inv admitted");
+    let inv_ref = inv_posted.entry_ref();
+
+    // 2. Plan §5.2 six-leg settlement: USD 1,100.00 receipt at 1.10 USD/EUR settles EUR 1,000.00 AR
+    //    carrying USD 1,050.00 -> Realized FX Gain USD 50.00 via Conversion account.
+    let rate_settle = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: usd,
+            quote_unit: eur,
+            rate_num: 110,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        mar25,
+        1_700_200_000_000_000_000,
+        FxRatePurpose::Settlement,
+        "ECB",
+    )
+    .expect("rate_settle");
+    let rate_settle_doc = rate_settle
+        .document(book_id, PRINCIPAL, 3)
+        .expect("settle rate doc");
+    runtime
+        .block_on(add_document(&mut db, &ctx, &book, &rate_settle_doc))
+        .expect("add settle rate")
+        .expect("admitted");
+
+    let mut settle_prop = plan_realized_fx_settlement(
+        &mut budget,
+        make_template(
+            mar25,
+            Vec::new(),
+            b"plan52-usd-receipt",
+            EntryClass::ORIGINAL,
+        ),
+        ar,
+        Side::Credit,
+        Amount::new(eur, 100_000),
+        Amount::new(usd, 105_000),
+        cash,
+        conv,
+        fx_gain,
+        &rate_settle,
+        Vec::new(),
+        &book.units,
+    )
+    .expect("plan six-leg realized FX settlement");
+    settle_prop.legs[0].settles = vec![Settlement {
+        target: inv_ref,
+        ordinal: 0,
+        amount: Amount::new(eur, 100_000),
+    }];
+
+    // Verify exact six-leg shape from plan §5.2:
+    // Cr AR EUR 1,000 (USD 1,050), Dr Conv EUR 1,000 (USD 1,050),
+    // Dr Cash USD 1,100, Cr Conv USD 1,100, Dr Conv USD 50, Cr RealizedFxGain USD 50.
+    assert_eq!(settle_prop.legs.len(), 6);
+    let leg_tuples: Vec<(Side, VId, u32, i128, i128)> = settle_prop
+        .legs
+        .iter()
+        .map(|l| {
+            (
+                l.side,
+                l.account_ref,
+                l.amount.unit.0,
+                l.amount.mantissa,
+                l.base_amount.expect("base_amount").mantissa,
+            )
+        })
+        .collect();
+    for expected in [
+        (Side::Credit, ar, eur.0, 100_000, 105_000),
+        (Side::Debit, conv, eur.0, 100_000, 105_000),
+        (Side::Debit, cash, usd.0, 110_000, 110_000),
+        (Side::Credit, conv, usd.0, 110_000, 110_000),
+        (Side::Debit, conv, usd.0, 5_000, 5_000),
+        (Side::Credit, fx_gain, usd.0, 5_000, 5_000),
+    ] {
+        assert!(
+            leg_tuples.contains(&expected),
+            "missing plan §5.2 leg {expected:?} in {leg_tuples:?}"
+        );
+    }
+
+    // Independent reference oracle verification (`FA-INV-01.realized-fx`).
+    let oracle_legs: Vec<OracleRealizedLeg> = settle_prop
+        .legs
+        .iter()
+        .map(|l| OracleRealizedLeg {
+            side: match l.side {
+                Side::Debit => fa_reference::Side::Debit,
+                Side::Credit => fa_reference::Side::Credit,
+            },
+            account: l.account_ref.0,
+            unit: l.amount.unit.0,
+            mantissa: l.amount.mantissa,
+            base_unit: l.base_amount.expect("base").unit.0,
+            base_mantissa: l.base_amount.expect("base").mantissa,
+            entity: None,
+        })
+        .collect();
+    verify_realized_fx(&oracle_legs, usd.0, 2, eur.0, 2, 110, 100, "HalfEven")
+        .expect("reference oracle verifies plan §5.2 six-leg settlement");
+
+    // Planted negative: a supplied base_amount disagreeing with the journal-derived carrying basis
+    // (105,001 instead of 105,000) is refused at commit.
+    let mut forged = plan_realized_fx_settlement(
+        &mut budget,
+        make_template(
+            mar25,
+            Vec::new(),
+            b"plan52-forged-basis",
+            EntryClass::ORIGINAL,
+        ),
+        ar,
+        Side::Credit,
+        Amount::new(eur, 100_000),
+        Amount::new(usd, 105_001),
+        cash,
+        conv,
+        fx_gain,
+        &rate_settle,
+        Vec::new(),
+        &book.units,
+    )
+    .expect("plan forged");
+    forged.legs[0].settles = vec![Settlement {
+        target: inv_ref,
+        ordinal: 0,
+        amount: Amount::new(eur, 100_000),
+    }];
+    let refused = runtime
+        .block_on(post(
+            &mut db,
+            &ctx,
+            &book,
+            PostRequest {
+                proposal: forged,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: cap_post.clone(),
+            },
+        ))
+        .expect("forged post transport");
+    assert!(
+        refused.is_err(),
+        "forged carrying basis disagreeing with open item must be refused"
+    );
+
+    // Commit the exact six-leg settlement and verify functional balances.
+    let settle_posted = runtime
+        .block_on(post(
+            &mut db,
+            &ctx,
+            &book,
+            PostRequest {
+                proposal: settle_prop.clone(),
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: cap_post.clone(),
+            },
+        ))
+        .expect("post settle")
+        .expect("settle admitted");
+    let settle_ref = settle_posted.entry_ref();
+
+    let f_fold = fold_period_functional(&db, &book, PERIOD, None).expect("functional fold");
+    verify_functional_fold(&db, &book, PERIOD, &f_fold).expect("verify functional fold");
+    assert_eq!(
+        f_fold.total_debits().expect("debits"),
+        f_fold.total_credits().expect("credits")
+    );
+    let cell_net = |acct: VId| {
+        f_fold
+            .cell(&FunctionalCellKey {
+                account: acct,
+                unit_id: usd.0,
+                period: PERIOD.into(),
+                entity: None,
+            })
+            .and_then(FunctionalCell::net)
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        cell_net(conv),
+        0,
+        "conversion account functional balance must be zero"
+    );
+    assert_eq!(cell_net(cash), 110_000);
+    assert_eq!(cell_net(ar), 0);
+    assert_eq!(cell_net(rev), -105_000);
+    assert_eq!(cell_net(fx_gain), -5_000);
+
+    // 3. Reversing the settlement restores the open EUR 1,000 / USD 1,050 AR item and zeroes gain.
+    let mut rev_legs = settle_prop.legs.clone();
+    for leg in &mut rev_legs {
+        leg.side = leg.side.flipped();
+        leg.settles.clear();
+    }
+    let mut rev_prop = make_template(
+        mar25,
+        rev_legs,
+        b"plan52-reverse-receipt",
+        EntryClass::REVERSAL,
+    );
+    rev_prop.base_totals = settle_prop.base_totals.clone();
+    rev_prop.supersession = vec![Supersession {
+        kind: SupersessionKind::Reverses,
+        target: settle_ref,
+        reason_code: 1,
+    }];
+    runtime
+        .block_on(post(
+            &mut db,
+            &ctx,
+            &book,
+            PostRequest {
+                proposal: rev_prop,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: cap_post,
+            },
+        ))
+        .expect("post reversal")
+        .expect("reversal admitted");
+
+    let after_rev = fold_period_functional(&db, &book, PERIOD, None).expect("fold after reversal");
+    let rev_net = |acct: VId| {
+        after_rev
+            .cell(&FunctionalCellKey {
+                account: acct,
+                unit_id: usd.0,
+                period: PERIOD.into(),
+                entity: None,
+            })
+            .and_then(FunctionalCell::net)
+            .unwrap_or(0)
+    };
+    assert_eq!(rev_net(ar), 105_000, "AR carrying basis restored exactly");
+    assert_eq!(rev_net(cash), 0);
+    assert_eq!(rev_net(conv), 0);
+    assert_eq!(rev_net(fx_gain), 0);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fa_journal::FxRateTerms;
@@ -3231,5 +3998,216 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn quantity_units_are_excluded_and_unvalued_pairs_cancel_only_together() {
+        use fa_model::{EntryOrigin, EntryRef, Erasable, Id128, Oid, SealKey, Supersession};
+        use fa_time::FiscalCalendar;
+
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let eur = units.lookup("EUR").unwrap();
+        let btc = units.lookup("BTC").unwrap();
+        let share = units.lookup("SHARE").unwrap();
+        let hour = units.lookup("HOUR").unwrap();
+        let each = units.lookup("EACH").unwrap();
+
+        assert_eq!(
+            unit_functional_role(units.get(usd).unwrap().kind),
+            FunctionalUnitRole::Monetary
+        );
+        assert_eq!(
+            unit_functional_role(units.get(eur).unwrap().kind),
+            FunctionalUnitRole::Monetary
+        );
+        assert_eq!(
+            unit_functional_role(units.get(btc).unwrap().kind),
+            FunctionalUnitRole::Quantity
+        );
+        assert_eq!(
+            unit_functional_role(units.get(share).unwrap().kind),
+            FunctionalUnitRole::Quantity
+        );
+        assert_eq!(
+            unit_functional_role(units.get(hour).unwrap().kind),
+            FunctionalUnitRole::Quantity
+        );
+        assert_eq!(
+            unit_functional_role(units.get(each).unwrap().kind),
+            FunctionalUnitRole::Quantity
+        );
+
+        let spec = BookSpec {
+            book_id: Id128([9; 16]),
+            name: "Fx32".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("cy", 1, 1).unwrap(),
+            time_zone_policy: None,
+            opening_date: None,
+            entities: Vec::new(),
+        };
+        let seal_key = SealKey([0x44; 32]);
+        let mk_entry = |key: &[u8],
+                        class: EntryClass,
+                        legs: Vec<LegPayload>,
+                        sup: Option<Supersession>| {
+            let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+            let proposal = EntryPayload {
+                schema_minor: 0,
+                book_id: spec.book_id,
+                branch_id: Id128::TRUNK,
+                class,
+                effective_date: DateDay::from_ymd(2026, 3, 10).unwrap(),
+                document_date: None,
+                description: Erasable::seal(&"test".to_string(), None, &seal_key, [1; 32], [2; 24]),
+                effective_period: None,
+                legs,
+                control: None,
+                unit_totals,
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([1; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: VId(1),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: sup.into_iter().collect(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            };
+            proposal.seal(Vec::new(), None).unwrap()
+        };
+        let leg = |acct: u128, side: Side, unit: UnitId, mantissa: i128| {
+            LegPayload::simple(side, VId(acct), Amount::new(unit, mantissa))
+        };
+
+        // 1. Share lot + hour legs are excluded and counted, not refused as ProjectionDrift.
+        let lot_entry = mk_entry(
+            b"lot",
+            EntryClass::ORIGINAL,
+            vec![
+                leg(1400, Side::Debit, share, 10_000_000),
+                leg(1401, Side::Credit, share, 10_000_000),
+                leg(6200, Side::Debit, hour, 400),
+                leg(2200, Side::Credit, hour, 400),
+                leg(1402, Side::Debit, usd, 100_000),
+                leg(1000, Side::Credit, usd, 100_000),
+            ],
+            None,
+        );
+        let mut cells = BTreeMap::new();
+        let mut excluded = BTreeMap::new();
+        let empty = BTreeSet::new();
+        add_functional_entry(
+            &mut cells,
+            &spec,
+            &units,
+            VId(101),
+            &lot_entry,
+            "FY2026-P03",
+            (CommitSeq(1), CommitSeq(1)),
+            None,
+            &empty,
+            &mut excluded,
+        )
+        .unwrap();
+        assert_eq!(excluded.get("SHARE"), Some(&2));
+        assert_eq!(excluded.get("HOUR"), Some(&2));
+        assert_eq!(cells.len(), 2);
+
+        // 2. Unvalued EUR entry + its exact reversal cancel ONLY when both are present.
+        let unvalued = mk_entry(
+            b"eur1",
+            EntryClass::ORIGINAL,
+            vec![
+                leg(1200, Side::Debit, eur, 10_001),
+                leg(4000, Side::Credit, eur, 10_001),
+            ],
+            None,
+        );
+        let rev = mk_entry(
+            b"eur2",
+            EntryClass::REVERSAL,
+            vec![
+                leg(1200, Side::Credit, eur, 10_001),
+                leg(4000, Side::Debit, eur, 10_001),
+            ],
+            Some(Supersession {
+                kind: SupersessionKind::Reverses,
+                target: EntryRef {
+                    vid: VId(201),
+                    entry_digest: unvalued.entry_digest,
+                },
+                reason_code: 1,
+            }),
+        );
+
+        // Alone -> refused via InvalidSelection naming entry and EUR (never ProjectionDrift).
+        let alone_cancelled =
+            collect_cancelled_unvalued_pairs(&spec, &units, &[(VId(201), &unvalued)]);
+        assert!(alone_cancelled.is_empty());
+        let err = add_functional_entry(
+            &mut BTreeMap::new(),
+            &spec,
+            &units,
+            VId(201),
+            &unvalued,
+            "FY2026-P03",
+            (CommitSeq(2), CommitSeq(2)),
+            None,
+            &alone_cancelled,
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RegisterError::InvalidSelection(ref m) if m.contains("EUR") && m.contains("reverse entry")),
+            "expected named InvalidSelection refusal, got {err:?}"
+        );
+
+        // Reversal alone -> refused via InvalidSelection.
+        let rev_alone = collect_cancelled_unvalued_pairs(&spec, &units, &[(VId(202), &rev)]);
+        assert!(rev_alone.is_empty());
+
+        // Together -> both cancelled, fold to zero cleanly!
+        let both_cancelled = collect_cancelled_unvalued_pairs(
+            &spec,
+            &units,
+            &[(VId(201), &unvalued), (VId(202), &rev)],
+        );
+        assert!(both_cancelled.contains(&VId(201)));
+        assert!(both_cancelled.contains(&VId(202)));
+        let mut pair_cells = BTreeMap::new();
+        add_functional_entry(
+            &mut pair_cells,
+            &spec,
+            &units,
+            VId(201),
+            &unvalued,
+            "FY2026-P03",
+            (CommitSeq(2), CommitSeq(3)),
+            None,
+            &both_cancelled,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        add_functional_entry(
+            &mut pair_cells,
+            &spec,
+            &units,
+            VId(202),
+            &rev,
+            "FY2026-P03",
+            (CommitSeq(3), CommitSeq(3)),
+            None,
+            &both_cancelled,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(pair_cells.is_empty());
     }
 }

@@ -25,6 +25,9 @@ pub use fgdb_types::context::PurposeContexts;
 pub use fgdb_types::ids::DatabaseSecurityNamespaceId;
 pub use fgdb_types::{CommitSeq, VId};
 
+#[path = "../../../fa-journal/tests/support/signed_approval.rs"]
+pub mod signed_approval;
+
 pub const PRINCIPAL: VId = VId(7);
 pub const BOB: VId = VId(8);
 pub const CAROL: VId = VId(9);
@@ -490,7 +493,7 @@ pub fn approve_by(k: &mut Kernel, digest: [u8; 32], approvers: &[VId]) -> Vec<Ap
         };
         let approved = k
             .runtime
-            .block_on(async move { record_approval(db, &ctx, book, req).await })
+            .block_on(signed_approval::approve(db, &ctx, book, req, None))
             .expect("kernel")
             .expect("approval recorded");
         out.push(approved.approval());

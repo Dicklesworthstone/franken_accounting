@@ -1580,8 +1580,12 @@ fn kernel_reached(k: &Kernel, refs: &[EntryRef]) -> Vec<(usize, fa_reference::Re
                 index_of(refs, &d.schedule.target),
                 match d.status {
                     ReversalStatus::Due => fa_reference::Reached::Due,
-                    ReversalStatus::Waiting { .. } => fa_reference::Reached::Waiting,
-                    ReversalStatus::Blocked { .. } => fa_reference::Reached::Blocked,
+                    ReversalStatus::Waiting { .. } | ReversalStatus::WaitingForClock { .. } => {
+                        fa_reference::Reached::Waiting
+                    }
+                    ReversalStatus::Blocked { .. } | ReversalStatus::Undone { .. } => {
+                        fa_reference::Reached::Blocked
+                    }
                 },
             )
         })
@@ -1614,7 +1618,20 @@ fn reversal_sweep_both(
                 "step {step}: blocked"
             );
             assert_eq!(b.minted.len(), m.minted.len(), "step {step}: minted");
-            assert!(b.minted.len() + b.blocked.len() <= max_batch);
+            assert!(
+                b.minted.len() <= max_batch,
+                "step {step}: minted batch bound"
+            );
+            assert_eq!(
+                b.cursor_entry.is_some(),
+                !b.minted.is_empty(),
+                "step {step}: cursor written only when a reversal minted"
+            );
+            assert_eq!(
+                b.recorded_at.is_some(),
+                !b.minted.is_empty(),
+                "step {step}: recorded_at present only when a reversal minted"
+            );
             for ((target, reversal), (t, index)) in b.minted.iter().zip(&m.minted) {
                 assert_eq!(*target, refs[*t], "step {step}: minted target");
                 assert_eq!(*index, refs.len(), "step {step}: journal index");
@@ -2184,4 +2201,89 @@ pub(super) fn a_manual_reversal_and_the_reversal_sweep_race_by_identity() {
     assert_eq!(rest.minted.len(), 1);
     let v = verify_schedules(&k.db, &k.book).unwrap();
     assert!(v.is_green() && v.executed == 2 && v.cancelled == 0, "{v:?}");
+
+    // fa-r8zg.33 item 4: blocked reversals never write cursor entries on
+    // repeated ticks and more blocked reversals than max_batch never hold up a
+    // later runnable reversal.
+    open_period(&mut k, &mut oracle, &periods[0], 9901);
+    let jan = |d: u8| DateDay::from_ymd(2026, 1, d).unwrap();
+    for i in 0..4u8 {
+        let intent = Intent {
+            class: "Adjusting".into(),
+            date: jan(5),
+            discriminator: None,
+            legs: vec![
+                leg(fa_reference::Side::Debit, "6000", 10 + i128::from(i)),
+                leg(fa_reference::Side::Credit, "3000", 10 + i128::from(i)),
+            ],
+            key: format!("blocked-{i}").into_bytes(),
+            ops: vec!["post".into()],
+            approvals: 0,
+            reverses: None,
+            supersession_reason: 1,
+            resolves: None,
+            settles: Vec::new(),
+        };
+        refs.push(
+            kernel_post_scheduled(&mut k, &intent, usd, &refs, jan(15))
+                .expect("scheduled in P01")
+                .entry_ref(),
+        );
+        assert!(matches!(
+            oracle.post_scheduled(&intent, jan(15)),
+            Verdict::Posted { .. }
+        ));
+    }
+    // Close P01 so all 4 reversals become Blocked (Closed period).
+    kernel_transition(&mut k, &periods[0], PeriodTransition::SoftClose, 9902).unwrap();
+    oracle
+        .transition(&periods[0], PeriodTransition::SoftClose)
+        .unwrap();
+    kernel_transition(&mut k, &periods[0], PeriodTransition::Close, 9903).unwrap();
+    oracle
+        .transition(&periods[0], PeriodTransition::Close)
+        .unwrap();
+
+    // Sweeping across multiple new ticks with ONLY blocked reversals must write
+    // zero cursor entries (frontier changes only from the ticks themselves).
+    for extra in 1..=3u64 {
+        kernel_tick(
+            &mut k,
+            noon(march(10)) + extra * 1_000_000_000,
+            &format!("noop-tick-{extra}"),
+        )
+        .unwrap();
+        oracle
+            .record_tick(noon(march(10)) + extra * 1_000_000_000)
+            .unwrap();
+        let before = k.db.frontier().unwrap();
+        let b = reversal_sweep_both(&mut k, &mut oracle, &mut refs, 2, 100 + extra)
+            .expect("reports blocked");
+        assert!(b.minted.is_empty());
+        assert_eq!(b.blocked.len(), 4);
+        assert_eq!(b.remaining, 0);
+        assert_eq!(
+            k.db.frontier().unwrap(),
+            before,
+            "blocked sweep writes nothing"
+        );
+    }
+
+    // Add 1 runnable reversal in Open P03 AFTER the 4 blocked ones, and sweep
+    // with max_batch = 2 (< 4 blocked): the runnable reversal STILL mints!
+    let runnable = accrual("runnable-after-blocked");
+    refs.push(
+        kernel_post_scheduled(&mut k, &runnable, usd, &refs, march(10))
+            .expect("runnable")
+            .entry_ref(),
+    );
+    assert!(matches!(
+        oracle.post_scheduled(&runnable, march(10)),
+        Verdict::Posted { .. }
+    ));
+    let minted_after_blocked =
+        reversal_sweep_both(&mut k, &mut oracle, &mut refs, 2, 200).expect("mints runnable");
+    assert_eq!(minted_after_blocked.minted.len(), 1);
+    assert_eq!(minted_after_blocked.blocked.len(), 4);
+    assert_eq!(minted_after_blocked.remaining, 0);
 }

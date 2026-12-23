@@ -1362,3 +1362,489 @@ pub(super) fn kernel_and_oracle_agree_on_budget_caps_and_balancing() {
         Ok(Posted::Committed { .. })
     ));
 }
+
+/// fa-r8zg.26 (#55514): verify_availability stays 100% green across:
+/// 1. Closed P03 behind Open P02 (reopen P03 and post under its preserved bound);
+/// 2. Clear a limit, post entries while unlimited, then set it again;
+/// 3. Tampering a pinned bound property on a LimitCell is caught as drift!
+#[test]
+fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set() {
+    use fa_journal::limit::{
+        AccountLimitChangeRequest, AccountLimitChangeSpec, BalanceLimit, CellLimitState,
+        LimitScope, limit_change_digest, limit_change_proposal, record_account_limit_change,
+    };
+    use fa_model::{
+        AccountType, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, LegPayload, Oid,
+        SealKey, SymbolTable, account_vid,
+    };
+    use fa_money::{Amount, Side, UnitRegistry};
+    use fa_policy::Capability;
+    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    let runtime = asupersync::runtime::RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let ctx = fgdb_types::context::PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new([81; 32], DatabaseSecurityNamespaceId([82; 32]), [83; 32]);
+    let mut db = runtime
+        .block_on(fgdb::Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").unwrap();
+    let book_id = Id128([84; 16]);
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let spec = fa_journal::genesis::BookSpec {
+        book_id,
+        name: "Account Limit Availability Verification".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = SymbolTable::compiled();
+    runtime
+        .block_on(fa_journal::genesis::create_book(
+            &mut db, &ctx, &spec, &units, &symbols,
+        ))
+        .unwrap();
+    let book = fa_journal::genesis::BookContext {
+        book_id,
+        calendar,
+        units,
+        seal_key: SealKey([85; 32]),
+        symbols,
+    };
+    let author = VId(701);
+    let approver = VId(702);
+    let cap_author = Capability::embedded(
+        author,
+        &[
+            "read",
+            "post",
+            "post_closed",
+            "schema_change",
+            "close",
+            "reopen",
+        ],
+    )
+    .unwrap();
+    let cap_approver = Capability::embedded(approver, &["approve"]).unwrap();
+    let seal =
+        |s: &str, n: u8| Erasable::seal(&s.to_string(), None, &book.seal_key, [n; 32], [n; 24]);
+    let day0 = DateDay::from_ymd(2026, 1, 1).unwrap();
+
+    let life_cap = BalanceLimit {
+        lower: Some(0),
+        upper: Some(100_000),
+        scope: LimitScope::Lifetime,
+    };
+    let chart = vec![
+        fa_journal::genesis::AccountSpec {
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: AccountType::ASSET.0,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: fa_journal::genesis::UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: Some(life_cap),
+        },
+        fa_journal::genesis::AccountSpec {
+            code: "4000".into(),
+            name: "Revenue".into(),
+            account_type: AccountType::REVENUE.0,
+            normal_balance: 1,
+            is_leaf: true,
+            unit_policy: fa_journal::genesis::UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+        fa_journal::genesis::AccountSpec {
+            code: "5100".into(),
+            name: "Travel".into(),
+            account_type: AccountType::EXPENSE.0,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: fa_journal::genesis::UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+    ];
+    runtime
+        .block_on(fa_journal::genesis::install_chart(
+            &mut db,
+            &ctx,
+            &book,
+            &chart,
+            author,
+            day0,
+            b"av-chart",
+            seal("chart", 1),
+            &cap_author,
+        ))
+        .unwrap()
+        .unwrap();
+    runtime
+        .block_on(fa_journal::period_creation::create_periods(
+            &mut db,
+            &ctx,
+            &book,
+            2026,
+            author,
+            seal("periods", 2),
+            &cap_author,
+        ))
+        .unwrap()
+        .unwrap();
+    for p in ["FY2026-P01", "FY2026-P02", "FY2026-P03"] {
+        runtime
+            .block_on(fa_journal::period::transition_period(
+                &mut db,
+                &ctx,
+                &book,
+                p,
+                PeriodTransition::Open,
+                author,
+                1,
+                format!("open:{p}").as_bytes(),
+                seal("open", 3),
+                &cap_author,
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+    }
+    let doc = fa_journal::evidence::Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: author,
+        bytes: b"av-limit-doc".to_vec(),
+    };
+    runtime
+        .block_on(fa_journal::evidence::add_document(
+            &mut db, &ctx, &book, &doc,
+        ))
+        .unwrap()
+        .unwrap();
+    let doc_ref = doc.evidence_ref(1);
+
+    let cash = account_vid(book_id, "1000");
+    let rev = account_vid(book_id, "4000");
+    let travel = account_vid(book_id, "5100");
+
+    let post_pair = |db: &mut fgdb::Database<_>,
+                     debit: VId,
+                     credit: VId,
+                     amt: i128,
+                     d: DateDay,
+                     key: &[u8],
+                     n: u8| {
+        let legs = vec![
+            LegPayload::simple(Side::Debit, debit, Amount::new(usd, amt)),
+            LegPayload::simple(Side::Credit, credit, Amount::new(usd, amt)),
+        ];
+        let prop = EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: d,
+            document_date: Some(d),
+            description: seal("post", n),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([n; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: author,
+            session_ref: None,
+            evidence: vec![doc_ref.clone()],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        runtime
+            .block_on(fa_journal::post::post(
+                db,
+                &ctx,
+                &book,
+                fa_journal::post::PostRequest {
+                    proposal: prop,
+                    approvals: Vec::new(),
+                    capability: cap_author.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+    };
+
+    let apply_limit =
+        |db: &mut fgdb::Database<_>, spec: AccountLimitChangeSpec, key: &[u8], n: u8| {
+            let prop = limit_change_proposal(
+                &book,
+                &spec,
+                author,
+                key,
+                vec![doc_ref.clone()],
+                seal("lim", n),
+            )
+            .unwrap();
+            let digest = limit_change_digest(&prop).unwrap();
+            let appr = runtime
+                .block_on(crate::harness::signed_approval::approve(
+                    db,
+                    &ctx,
+                    &book,
+                    fa_journal::policy::ApprovalRequest {
+                        capability: cap_approver.clone(),
+                        approved_proposal_digest: digest,
+                        role: 1,
+                    },
+                    None,
+                ))
+                .unwrap()
+                .unwrap()
+                .approval();
+            runtime
+                .block_on(record_account_limit_change(
+                    db,
+                    &ctx,
+                    &book,
+                    AccountLimitChangeRequest {
+                        spec,
+                        principal: author,
+                        key,
+                        description: seal("lim", n),
+                        evidence: vec![doc_ref.clone()],
+                        approvals: vec![appr],
+                        capability: cap_author.clone(),
+                    },
+                ))
+                .unwrap()
+                .unwrap()
+        };
+
+    // Scenario A (ProudPond #55514 item 2): g=2 posts -> clear -> n=3 posts -> set again!
+    let jan10 = DateDay::from_ymd(2026, 1, 10).unwrap();
+    post_pair(&mut db, cash, rev, 10_000, jan10, b"cps:1", 10);
+    post_pair(&mut db, cash, rev, 10_000, jan10, b"cps:2", 11);
+    apply_limit(
+        &mut db,
+        AccountLimitChangeSpec {
+            account: cash,
+            old_limit: Some(life_cap),
+            new_limit: None,
+            effective_from_period: None,
+            allow_existing_breach: false,
+            reason: "temporarily clear cash limit".into(),
+        },
+        b"cps:clear",
+        12,
+    );
+    post_pair(&mut db, cash, rev, 5_000, jan10, b"cps:3", 13);
+    post_pair(&mut db, cash, rev, 5_000, jan10, b"cps:4", 14);
+    post_pair(&mut db, cash, rev, 5_000, jan10, b"cps:5", 15);
+    apply_limit(
+        &mut db,
+        AccountLimitChangeSpec {
+            account: cash,
+            old_limit: None,
+            new_limit: Some(life_cap),
+            effective_from_period: None,
+            allow_existing_breach: false,
+            reason: "re-attach cash limit after unlimited posts".into(),
+        },
+        b"cps:reattach",
+        16,
+    );
+    let v_after_cps = verify_availability(&db, &book, None).unwrap();
+    assert!(
+        v_after_cps.is_green(),
+        "clear -> post -> set again must have ZERO availability drift: {:?}",
+        v_after_cps.drift
+    );
+
+    // Scenario B (ProudPond #55514 item 1 + 7): Close P03 behind open P02, attach Period cap
+    // from P02, then raise cap from P04, reopen P03 and post -> ZERO drift & accurate limits!
+    for tr in [PeriodTransition::SoftClose, PeriodTransition::Close] {
+        runtime
+            .block_on(fa_journal::period::transition_period(
+                &mut db,
+                &ctx,
+                &book,
+                "FY2026-P03",
+                tr,
+                author,
+                1,
+                format!("close-p03:{tr:?}").as_bytes(),
+                seal("close p03", 20),
+                &cap_author,
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+    }
+    let lim_p = BalanceLimit {
+        lower: None,
+        upper: Some(20_000),
+        scope: LimitScope::Period,
+    };
+    apply_limit(
+        &mut db,
+        AccountLimitChangeSpec {
+            account: travel,
+            old_limit: None,
+            new_limit: Some(lim_p),
+            effective_from_period: Some("FY2026-P02".into()),
+            allow_existing_breach: false,
+            reason: "cap travel from P02 while P03 closed".into(),
+        },
+        b"p03:set-from-p02",
+        21,
+    );
+    // Post an approved Adjusting entry of $350 (> P02's $200 cap) directly into
+    // Closed P03: P03 stayed Unbounded when the P02 cap was attached, so the
+    // entry commits cleanly and availability verification stays green.
+    let mar15 = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let p03_legs = vec![
+        LegPayload::simple(Side::Debit, travel, Amount::new(usd, 35_000)),
+        LegPayload::simple(Side::Credit, rev, Amount::new(usd, 35_000)),
+    ];
+    let p03_prop = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ADJUSTING,
+        effective_date: mar15,
+        document_date: Some(mar15),
+        description: seal("closed p03 adjusting post", 23),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&p03_legs).unwrap(),
+        legs: p03_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"p03:post-350".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([23; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: author,
+        session_ref: None,
+        evidence: vec![doc_ref.clone()],
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let p03_digest = p03_prop.proposal_digest().unwrap();
+    let p03_appr = runtime
+        .block_on(crate::harness::signed_approval::approve(
+            &mut db,
+            &ctx,
+            &book,
+            fa_journal::policy::ApprovalRequest {
+                capability: cap_approver.clone(),
+                approved_proposal_digest: p03_digest,
+                role: 1,
+            },
+            None,
+        ))
+        .unwrap()
+        .unwrap()
+        .approval();
+    runtime
+        .block_on(fa_journal::post::post(
+            &mut db,
+            &ctx,
+            &book,
+            fa_journal::post::PostRequest {
+                proposal: p03_prop,
+                approvals: vec![p03_appr],
+                capability: cap_author.clone(),
+                plan_certificate: None,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+
+    let v_after_reopen = verify_availability(&db, &book, None).unwrap();
+    assert!(
+        v_after_reopen.is_green(),
+        "closed P03 behind open P02 with approved adjusting post must have ZERO drift: {:?}",
+        v_after_reopen.drift
+    );
+    let p03_row = v_after_reopen
+        .accounts
+        .iter()
+        .find(|a| a.code == "5100" && a.period.as_deref() == Some("FY2026-P03"))
+        .expect("P03 row");
+    assert_eq!(p03_row.limit_state, CellLimitState::Unbounded);
+    assert_eq!(
+        p03_row.limit.upper, None,
+        "unbounded P03 must not report P02's cap"
+    );
+
+    // Now raise travel cap from P02 -> P02 gets new cap, while P03 stays Unbounded and P01 stays Unbounded!
+    // Also pin P02 by raising again from P04, then tamper P02's pinned UPPER_BOUND and prove drift is caught!
+    let lim_p2 = BalanceLimit {
+        lower: None,
+        upper: Some(40_000),
+        scope: LimitScope::Period,
+    };
+    apply_limit(
+        &mut db,
+        AccountLimitChangeSpec {
+            account: travel,
+            old_limit: Some(lim_p),
+            new_limit: Some(lim_p2),
+            effective_from_period: Some("FY2026-P04".into()),
+            allow_existing_breach: false,
+            reason: "raise travel cap to 400 USD from P04".into(),
+        },
+        b"p04:raise",
+        24,
+    );
+    let v_pinned = verify_availability(&db, &book, None).unwrap();
+    assert!(v_pinned.is_green(), "{:?}", v_pinned.drift);
+    let p02_row = v_pinned
+        .accounts
+        .iter()
+        .find(|a| a.code == "5100" && a.period.as_deref() == Some("FY2026-P02"))
+        .expect("P02 row");
+    assert_eq!(p02_row.limit_state, CellLimitState::Pinned(lim_p));
+    assert_eq!(p02_row.limit, lim_p);
+
+    // Tamper P02's pinned UPPER_BOUND from 20_000 to 99_999 -> verify_availability MUST catch drift!
+    let p02_cell = fa_journal::limit::period_cell_vid(travel, "FY2026-P02");
+    let mut tamper = WriteBatch::new(fa_model::symbols::relation::HAS_LEG);
+    tamper.set_vertex_property(
+        p02_cell,
+        fa_model::symbols::property::UPPER_BOUND,
+        Some(fgdb_types::CanonicalScalar::bytes(99_999i128.to_le_bytes().to_vec()).unwrap()),
+    );
+    runtime
+        .block_on(db.write(&ctx.commit(), tamper))
+        .expect("plant tampered pinned bound");
+    let v_tampered = verify_availability(&db, &book, None).unwrap();
+    assert!(
+        v_tampered
+            .drift
+            .iter()
+            .any(|d| d.code == "5100" && d.period.as_deref() == Some("FY2026-P02")),
+        "verify_availability must catch tampered pinned bound on P02: {:?}",
+        v_tampered.drift
+    );
+}

@@ -1157,3 +1157,151 @@ fn kernel_and_oracle_agree_on_the_dimension_law_across_seeds() {
 fn zset_projection_rebuild_equals_maintained() {
     batches_drafts_dimensions::zset_projection_rebuild_equals_maintained();
 }
+
+/// `fa-pvt7` acceptance test: production `RemainingCarryingValue` application
+/// relief (`fa_journal::remaining_carrying_relief`) agrees bit-for-bit with the
+/// independent `fa_reference::fx::remaining_carrying_relief` oracle across
+/// partial applications, exact HalfEven ties, final-application remainder
+/// relief, reversal restoration, and invalid-input refusals.
+#[test]
+fn application_relief_agrees_with_reference() {
+    use fa_money::{ArithmeticBudget, BudgetLimits};
+
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let mut budget = ArithmeticBudget::new(&root, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").expect("USD");
+    let eur = units.lookup("EUR").expect("EUR");
+
+    // 1. Exact HalfEven tie sequence: open_native = 3, open_base = 100 -> 33 + 34 + 33 = 100.
+    //    Plus multi-step partial schedules covering non-exact ratios and final exact relief.
+    let schedules: &[(i128, i128, &[i128])] = &[
+        (3, 100, &[1, 1, 1]),
+        (100_000, 105_000, &[33_333, 33_333, 33_334]),
+        (10_000, 10_833, &[2_500, 2_500, 2_500, 2_500]),
+        (7, 10_001, &[1, 2, 1, 3]),
+        (1_000_000, 1_173_459, &[123_456, 376_544, 500_000]),
+        (2, 1, &[1, 1]),
+        (4, 2, &[1, 1, 2]),
+        (10_000, 0, &[4_000, 6_000]),
+    ];
+
+    for &(initial_native, initial_base, steps) in schedules {
+        let mut rem_native = initial_native;
+        let mut rem_base = initial_base;
+        let mut total_relief = 0i128;
+        let mut recorded_steps: Vec<(i128, i128)> = Vec::new();
+
+        for &applied in steps {
+            let prod = fa_journal::remaining_carrying_relief(
+                &mut budget,
+                Amount::new(eur, rem_native),
+                Amount::new(usd, rem_base),
+                Amount::new(eur, applied),
+            )
+            .expect("production remaining_carrying_relief");
+            let oracle = fa_reference::fx::remaining_carrying_relief(rem_native, rem_base, applied)
+                .expect("reference remaining_carrying_relief");
+            assert_eq!(
+                prod.mantissa, oracle,
+                "mismatch for open=({rem_native}, {rem_base}), applied={applied}"
+            );
+            assert_eq!(prod.unit, usd);
+            rem_native -= applied;
+            rem_base -= prod.mantissa;
+            total_relief += prod.mantissa;
+            recorded_steps.push((applied, prod.mantissa));
+        }
+
+        assert_eq!(rem_native, 0);
+        assert_eq!(rem_base, 0);
+        assert_eq!(
+            total_relief, initial_base,
+            "final relief must conserve exact initial carrying base"
+        );
+
+        // Reversal restores the exact recorded native and base relief in LIFO order
+        // without recomputing proportions at a later date.
+        for &(applied, relieved) in recorded_steps.iter().rev() {
+            rem_native += applied;
+            rem_base += relieved;
+        }
+        assert_eq!(rem_native, initial_native);
+        assert_eq!(rem_base, initial_base);
+    }
+
+    // 2. Deterministic seeded differential grid (64 pseudo-random multi-step items).
+    let mut rng = 0x5EED_F00D_1234_5678u64;
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for case in 0..64 {
+        let mut rem_native = i128::from((next_u64() % 500_000) + 10);
+        let initial_base = i128::from(next_u64() % 1_000_000);
+        let mut rem_base = initial_base;
+        let mut summed_base = 0i128;
+        let parts = usize::try_from((next_u64() % 5) + 2).unwrap();
+        for step in 0..parts {
+            if rem_native == 0 {
+                break;
+            }
+            let applied = if step + 1 == parts || rem_native == 1 {
+                rem_native
+            } else {
+                i128::from((next_u64() % u64::try_from(rem_native - 1).unwrap()) + 1)
+            };
+            let prod = fa_journal::remaining_carrying_relief(
+                &mut budget,
+                Amount::new(eur, rem_native),
+                Amount::new(usd, rem_base),
+                Amount::new(eur, applied),
+            )
+            .unwrap_or_else(|e| panic!("case {case} step {step}: {e}"));
+            let oracle = fa_reference::fx::remaining_carrying_relief(rem_native, rem_base, applied)
+                .unwrap_or_else(|e| panic!("oracle case {case} step {step}: {e}"));
+            assert_eq!(prod.mantissa, oracle, "case {case} step {step}");
+            rem_native -= applied;
+            rem_base -= prod.mantissa;
+            summed_base += prod.mantissa;
+        }
+        assert_eq!(rem_native, 0);
+        assert_eq!(rem_base, 0);
+        assert_eq!(summed_base, initial_base);
+    }
+
+    // 3. Planted negatives: over-application, zero/negative amounts, and unit mismatch refuse
+    //    in both production and reference oracle.
+    for (open_n, open_b, app) in [
+        (100, 105, 0),
+        (100, 105, -1),
+        (100, 105, 101),
+        (0, 0, 1),
+        (100, -1, 50),
+    ] {
+        assert!(
+            fa_journal::remaining_carrying_relief(
+                &mut budget,
+                Amount::new(eur, open_n),
+                Amount::new(usd, open_b),
+                Amount::new(eur, app),
+            )
+            .is_err()
+        );
+        assert!(fa_reference::fx::remaining_carrying_relief(open_n, open_b, app).is_err());
+    }
+    assert!(
+        fa_journal::remaining_carrying_relief(
+            &mut budget,
+            Amount::new(eur, 100),
+            Amount::new(usd, 105),
+            Amount::new(usd, 50),
+        )
+        .is_err(),
+        "unit mismatch between open_native and application must be refused"
+    );
+}
