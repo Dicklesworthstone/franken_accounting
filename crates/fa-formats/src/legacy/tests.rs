@@ -5,7 +5,7 @@ use fa_journal::evidence::{Document, add_document};
 use fa_journal::{
     AccountSpec, ApprovalRequest, BookSpec, Capability, PostRequest, RunControlRequest, UnitPolicy,
     create_book, create_periods, install_chart, open_proposal, open_run, plan_run_transition, post,
-    record_approval, transition_period, transition_run,
+    transition_period, transition_run,
 };
 use fa_model::{SealKey, SymbolTable};
 use fa_money::UnitRegistry;
@@ -14,6 +14,9 @@ use fa_time::{FiscalCalendar, PeriodTransition};
 use fgdb::{Database, DatabaseKeys, MemVfs};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+#[path = "../../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
 
 const PRINCIPAL: VId = VId(7);
 const APPROVER_A: VId = VId(8);
@@ -2191,7 +2194,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
             .expect("digest");
             let app = runtime
                 .block_on(async {
-                    record_approval(
+                    signed_approval::approve(
                         &mut db,
                         &ctx,
                         &book,
@@ -2201,6 +2204,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
                             approved_proposal_digest: digest,
                             role: 0,
                         },
+                        None,
                     )
                     .await
                 })
@@ -2362,7 +2366,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
             for who in [APPROVER_A, APPROVER_B] {
                 let app = runtime
                     .block_on(async {
-                        record_approval(
+                        signed_approval::approve(
                             &mut db,
                             &ctx,
                             &book,
@@ -2372,6 +2376,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
                                 approved_proposal_digest: chunk_digest,
                                 role: 0,
                             },
+                            None,
                         )
                         .await
                     })
@@ -2424,7 +2429,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
         for who in [APPROVER_A, APPROVER_B] {
             let app = runtime
                 .block_on(async {
-                    record_approval(
+                    signed_approval::approve(
                         &mut db,
                         &ctx,
                         &book,
@@ -2433,6 +2438,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
                             approved_proposal_digest: fin_digest,
                             role: 0,
                         },
+                        None,
                     )
                     .await
                 })

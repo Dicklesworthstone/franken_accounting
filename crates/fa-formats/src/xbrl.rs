@@ -2231,6 +2231,2773 @@ impl XbrlFact {
     }
 }
 
+// =============================================================================
+// Real-filing XBRL 2.1 & Inline XBRL (iXBRL) reader and decimals-aware tie-out
+// (plan §12.1 `tieout.filing`, bead `fa-r8zg.47`)
+// =============================================================================
+
+/// Maximum filing size accepted by [`read_xbrl_filing`] (32 MiB).
+pub const MAX_FILING_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum contexts accepted in a single filing.
+pub const MAX_FILING_CONTEXTS: usize = 65_536;
+/// Maximum units accepted in a single filing.
+pub const MAX_FILING_UNITS: usize = 4_096;
+/// Maximum facts (readable + unreadable) accepted in a single filing.
+pub const MAX_FILING_FACTS: usize = 262_144;
+/// Maximum explicit/typed dimensions per context.
+pub const MAX_FILING_DIMENSIONS_PER_CONTEXT: usize = 32;
+
+/// Whether a parsed filing was an XBRL 2.1 instance XML, Inline XBRL (XHTML),
+/// or CSV with a declared layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilingFormat {
+    Xbrl21Instance,
+    InlineXbrl,
+    CsvDeclared,
+}
+
+impl FilingFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xbrl21Instance => "xbrl_2_1",
+            Self::InlineXbrl => "inline_xbrl",
+            Self::CsvDeclared => "csv_declared",
+        }
+    }
+}
+
+/// 1-indexed source location of a fact or unreadable fact inside the filing text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FilingLocation {
+    pub line: usize,
+    pub column: usize,
+    pub byte_offset: usize,
+}
+
+/// XBRL 2.1 `decimals` attribute: either `"INF"` (exact) or a signed integer
+/// (e.g. `-6` for millions, `-3` for thousands, `0` for whole units, `2` for cents).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilingDecimals {
+    Finite(i32),
+    Inf,
+}
+
+/// Context period in a real XBRL/iXBRL/CSV filing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FilingPeriod {
+    Instant {
+        date: String,
+    },
+    Duration {
+        start_date: String,
+        end_date: String,
+    },
+    Forever,
+}
+
+impl FilingPeriod {
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Instant { date } => date.clone(),
+            Self::Duration {
+                start_date,
+                end_date,
+            } => format!("{start_date}..{end_date}"),
+            Self::Forever => "forever".to_owned(),
+        }
+    }
+}
+
+/// One explicit or typed XBRL dimension member on a context.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FilingDimension {
+    pub axis: String,
+    pub member: String,
+    pub typed_value: Option<String>,
+}
+
+/// Parsed `<xbrli:context>` (or unprefixed `<context>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingContext {
+    pub id: String,
+    pub entity_scheme: String,
+    pub entity_identifier: String,
+    pub period: FilingPeriod,
+    pub dimensions: Vec<FilingDimension>,
+}
+
+/// Parsed `<xbrli:unit>` (or unprefixed `<unit>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingUnit {
+    pub id: String,
+    pub measures: Vec<String>,
+    pub numerator: Vec<String>,
+    pub denominator: Vec<String>,
+}
+
+impl FilingUnit {
+    /// Canonical short display code (e.g. `USD`, `shares`, `USD/shares`).
+    #[must_use]
+    pub fn display_code(&self) -> String {
+        fn strip(m: &str) -> &str {
+            m.rsplit_once(':').map_or(m, |(_, local)| local)
+        }
+        if !self.measures.is_empty() {
+            self.measures
+                .iter()
+                .map(|m| strip(m))
+                .collect::<Vec<_>>()
+                .join("*")
+        } else if !self.numerator.is_empty() && !self.denominator.is_empty() {
+            let num = self
+                .numerator
+                .iter()
+                .map(|m| strip(m))
+                .collect::<Vec<_>>()
+                .join("*");
+            let den = self
+                .denominator
+                .iter()
+                .map(|m| strip(m))
+                .collect::<Vec<_>>()
+                .join("*");
+            format!("{num}/{den}")
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+/// Exact fixed-scale decimal value after applying `scale` and `sign` attributes.
+/// Value is `mantissa * 10^(-scale)` with zero floating-point conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilingValue {
+    pub mantissa: i128,
+    pub scale: u8,
+}
+
+impl FilingValue {
+    #[must_use]
+    pub fn format_exact(self) -> String {
+        format_exact_decimal(self.mantissa, self.scale)
+    }
+
+    /// Exact numerical equality across different scales (e.g. `100.00 == 100`).
+    pub fn numerically_equal(self, other: Self) -> Result<bool, FormatError> {
+        let (a, b, _) = align_filing_values(self, other)?;
+        Ok(a == b)
+    }
+}
+
+/// One readable fact from a real XBRL 2.1 or Inline XBRL filing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingFact {
+    pub concept: String,
+    pub namespace_prefix: String,
+    pub local_name: String,
+    pub context_ref: String,
+    pub unit_ref: Option<String>,
+    pub unit_code: Option<String>,
+    pub decimals: Option<FilingDecimals>,
+    pub scale_attr: Option<i32>,
+    pub sign_attr: Option<String>,
+    pub is_nil: bool,
+    pub value: Option<FilingValue>,
+    pub raw_text: String,
+    pub location: FilingLocation,
+}
+
+/// A fact encountered in the filing that could not be parsed cleanly. Reported
+/// with its exact 1-indexed line/column location — never silently skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableFact {
+    pub concept: String,
+    pub context_ref: Option<String>,
+    pub raw_snippet: String,
+    pub reason: String,
+    pub location: FilingLocation,
+}
+
+/// Two facts in the same filing for the same `(concept, context_ref, unit_ref)`
+/// that state numerically conflicting values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictingRepeat {
+    pub concept: String,
+    pub context_ref: String,
+    pub unit_ref: Option<String>,
+    pub first_location: FilingLocation,
+    pub first_value: FilingValue,
+    pub second_location: FilingLocation,
+    pub second_value: FilingValue,
+}
+
+/// Full parsed real-world XBRL 2.1 or Inline XBRL filing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingDocument {
+    pub format: FilingFormat,
+    pub contexts: BTreeMap<String, FilingContext>,
+    pub units: BTreeMap<String, FilingUnit>,
+    pub facts: Vec<FilingFact>,
+    pub unreadable_facts: Vec<UnreadableFact>,
+    pub conflicting_repeats: Vec<ConflictingRepeat>,
+}
+
+/// Outcome of comparing one filed numeric fact against an exact certified book
+/// amount using the filing's own `decimals` rounding (never an arbitrary tolerance).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilingValueComparison {
+    /// Exact numeric equality (`filed == book`).
+    Agrees,
+    /// Exact book value rounds to the filed value under the filing's own
+    /// `decimals` quantum (`|book - filed| <= 0.5 * 10^(-decimals)`).
+    AgreesAfterStatedRounding {
+        decimals: i32,
+        delta_mantissa: i128,
+        delta_scale: u8,
+    },
+    /// Filed value disagrees with the certified book value beyond the filing's
+    /// stated rounding quantum (or `decimals = INF`).
+    Differs {
+        filed: FilingValue,
+        book: FilingValue,
+        delta_mantissa: i128,
+        delta_scale: u8,
+    },
+}
+
+fn align_filing_values(a: FilingValue, b: FilingValue) -> Result<(i128, i128, u8), FormatError> {
+    let scale = a.scale.max(b.scale);
+    let scale_up = |v: FilingValue| -> Result<i128, FormatError> {
+        let diff = u32::from(scale.saturating_sub(v.scale));
+        if diff == 0 || v.mantissa == 0 {
+            return Ok(v.mantissa);
+        }
+        10i128
+            .checked_pow(diff)
+            .and_then(|f| v.mantissa.checked_mul(f))
+            .ok_or_else(|| FormatError::Overflow {
+                format: "xbrl_filing_v1",
+                detail: "filing value alignment overflowed i128".into(),
+            })
+    };
+    Ok((scale_up(a)?, scale_up(b)?, scale))
+}
+
+/// Compare a filed fact value against an exact book value using ONLY the
+/// filing's own `decimals` attribute (plan §12.1, bead `fa-r8zg.47`).
+pub fn compare_filed_vs_book_value(
+    filed: FilingValue,
+    decimals: FilingDecimals,
+    book: FilingValue,
+) -> Result<FilingValueComparison, FormatError> {
+    let (f_int, b_int, scale) = align_filing_values(filed, book)?;
+    let delta = f_int
+        .checked_sub(b_int)
+        .ok_or_else(|| FormatError::Overflow {
+            format: "xbrl_filing_v1",
+            detail: "filed-vs-book delta overflowed i128".into(),
+        })?;
+    if delta == 0 {
+        return Ok(FilingValueComparison::Agrees);
+    }
+    let FilingDecimals::Finite(d) = decimals else {
+        return Ok(FilingValueComparison::Differs {
+            filed,
+            book,
+            delta_mantissa: delta,
+            delta_scale: scale,
+        });
+    };
+    // Exact half-ulp check in U256:
+    // |delta| * 10^(-scale) <= 0.5 * 10^(-d)
+    // <=> 2 * |delta| * 10^max(0, d - scale) <= 10^max(0, scale - d)
+    let abs_delta = fa_money::wide::U256::from_u128(delta.unsigned_abs());
+    let two_abs = abs_delta
+        .checked_mul_u128(2)
+        .ok_or_else(|| FormatError::Overflow {
+            format: "xbrl_filing_v1",
+            detail: "rounding comparison overflowed U256".into(),
+        })?;
+    let scale_i32 = i32::from(scale);
+    let pow10_u256 = |exp: u32| -> Result<fa_money::wide::U256, FormatError> {
+        let mut acc = fa_money::wide::U256::from_u128(1);
+        for _ in 0..exp {
+            acc = acc
+                .checked_mul_u128(10)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "xbrl_filing_v1",
+                    detail: "decimals power-of-10 overflowed U256".into(),
+                })?;
+        }
+        Ok(acc)
+    };
+    let within_half_ulp = if scale_i32 >= d {
+        let shift = u32::try_from(scale_i32 - d).unwrap_or(0);
+        if shift > 75 {
+            false
+        } else {
+            two_abs <= pow10_u256(shift)?
+        }
+    } else {
+        // Since `delta != 0` and `d > scale`, `|delta| * 10^(-scale) >= 10 * 10^(-d) > 0.5 * 10^(-d)`.
+        false
+    };
+    if within_half_ulp {
+        Ok(FilingValueComparison::AgreesAfterStatedRounding {
+            decimals: d,
+            delta_mantissa: delta,
+            delta_scale: scale,
+        })
+    } else {
+        Ok(FilingValueComparison::Differs {
+            filed,
+            book,
+            delta_mantissa: delta,
+            delta_scale: scale,
+        })
+    }
+}
+
+struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(idx + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn locate(&self, byte_offset: usize) -> FilingLocation {
+        let idx = match self.starts.binary_search(&byte_offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.starts.get(idx).copied().unwrap_or(0);
+        FilingLocation {
+            line: idx + 1,
+            column: byte_offset.saturating_sub(line_start) + 1,
+            byte_offset,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum XmlToken {
+    Start {
+        name: String,
+        attrs: Vec<(String, String)>,
+        self_closing: bool,
+        offset: usize,
+    },
+    End {
+        name: String,
+    },
+    Text {
+        text: String,
+    },
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            out.push_str(rest);
+            return out;
+        };
+        let entity = &rest[..semi];
+        rest = &rest[semi + 1..];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            "nbsp" => out.push(' '),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(cp) = u32::from_str_radix(&entity[2..], 16)
+                    && let Some(ch) = char::from_u32(cp)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(cp) = entity[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(cp)
+                {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tokenize_filing_xml(xml: &str) -> Result<Vec<XmlToken>, FormatError> {
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < len {
+        if bytes[i] != b'<' {
+            let start = i;
+            while i < len && bytes[i] != b'<' {
+                i += 1;
+            }
+            tokens.push(XmlToken::Text {
+                text: unescape_xml_entities(&xml[start..i]),
+            });
+            continue;
+        }
+        let offset = i;
+        if xml[i..].starts_with("<!--") {
+            let Some(end) = xml[i + 4..].find("-->") else {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated XML comment at byte {offset}"),
+                });
+            };
+            i = i + 4 + end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            let Some(end) = xml[i + 9..].find("]]>") else {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated CDATA section at byte {offset}"),
+                });
+            };
+            tokens.push(XmlToken::Text {
+                text: xml[i + 9..i + 9 + end].to_owned(),
+            });
+            i = i + 9 + end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<?") {
+            let Some(end) = xml[i + 2..].find("?>") else {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated processing instruction at byte {offset}"),
+                });
+            };
+            i = i + 2 + end + 2;
+            continue;
+        }
+        if xml[i..].starts_with("<!") {
+            let Some(end) = xml[i + 2..].find('>') else {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated XML declaration at byte {offset}"),
+                });
+            };
+            i = i + 2 + end + 1;
+            continue;
+        }
+        if i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            let name = xml[name_start..i].to_owned();
+            while i < len && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i >= len {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated closing tag </{name} at byte {offset}"),
+                });
+            }
+            i += 1;
+            tokens.push(XmlToken::End { name });
+            continue;
+        }
+        // Opening or self-closing tag.
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = xml[name_start..i].to_owned();
+        if name.is_empty() {
+            return Err(FormatError::Parse {
+                format: "xbrl_filing_v1",
+                detail: format!("empty XML tag name at byte {offset}"),
+            });
+        }
+        let mut attrs = Vec::new();
+        let mut self_closing = false;
+        loop {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("unterminated start tag <{name} at byte {offset}"),
+                });
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'>' {
+                self_closing = true;
+                i += 2;
+                break;
+            }
+            let attr_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let attr_name = xml[attr_start..i].to_owned();
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_val = if i < len && bytes[i] == b'=' {
+                i += 1;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < len && bytes[i] != quote {
+                        i += 1;
+                    }
+                    if i >= len {
+                        return Err(FormatError::Parse {
+                            format: "xbrl_filing_v1",
+                            detail: format!(
+                                "unterminated attribute `{attr_name}` on <{name}> at byte {offset}"
+                            ),
+                        });
+                    }
+                    let v = unescape_xml_entities(&xml[val_start..i]);
+                    i += 1;
+                    v
+                } else {
+                    let val_start = i;
+                    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    unescape_xml_entities(&xml[val_start..i])
+                }
+            } else {
+                String::new()
+            };
+            if !attr_name.is_empty() {
+                attrs.push((attr_name, attr_val));
+            } else if i < len {
+                i += 1;
+            }
+        }
+        tokens.push(XmlToken::Start {
+            name,
+            attrs,
+            self_closing,
+            offset,
+        });
+    }
+    Ok(tokens)
+}
+
+fn split_qname(qname: &str) -> (&str, &str) {
+    qname.split_once(':').unwrap_or(("", qname))
+}
+
+fn find_attr<'a>(attrs: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == wanted)
+        .map(|(_, v)| v.as_str())
+}
+
+fn find_attr_local<'a>(attrs: &'a [(String, String)], wanted_local: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| split_qname(k).1 == wanted_local)
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_filing_decimals(raw: &str) -> Result<FilingDecimals, String> {
+    let trimmed = raw.trim();
+    if trimmed == "INF" {
+        return Ok(FilingDecimals::Inf);
+    }
+    let val: i32 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid decimals attribute `{trimmed}` (expected integer or INF)"))?;
+    if !(-30..=30).contains(&val) {
+        return Err(format!("decimals attribute `{val}` out of bounds -30..=30"));
+    }
+    Ok(FilingDecimals::Finite(val))
+}
+
+fn parse_filing_numeric_value(
+    raw_text: &str,
+    scale_attr: Option<i32>,
+    sign_attr: Option<&str>,
+    format_attr: Option<&str>,
+) -> Result<FilingValue, String> {
+    let scale_shift = scale_attr.unwrap_or(0);
+    if !(-18..=18).contains(&scale_shift) {
+        return Err(format!(
+            "inline XBRL scale attribute `{scale_shift}` out of bounds -18..=18"
+        ));
+    }
+    let negate_from_sign = match sign_attr {
+        None | Some("") => false,
+        Some("-") => true,
+        Some(other) => {
+            return Err(format!(
+                "invalid sign attribute `{other}` (expected `-` or omitted)"
+            ));
+        }
+    };
+    let trimmed = raw_text.trim();
+    let fmt_local = format_attr
+        .map(|f| split_qname(f.trim()).1.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        fmt_local.as_str(),
+        "zerodash" | "numdash" | "fixedzero" | "numdotdecimal" | "numcommadecimal"
+    ) && matches!(trimmed, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}")
+    {
+        return Ok(FilingValue {
+            mantissa: 0,
+            scale: 0,
+        });
+    }
+    if trimmed.is_empty() {
+        return Err("numeric fact has empty text content".into());
+    }
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut text_negative = false;
+    let body = if let Some(rest) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        text_negative = true;
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        text_negative = true;
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix('\u{2212}') {
+        text_negative = true;
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let comma_decimal = fmt_local == "numcommadecimal";
+    for ch in body.chars() {
+        if ch.is_ascii_digit() {
+            cleaned.push(ch);
+        } else if comma_decimal && ch == ',' {
+            cleaned.push('.');
+        } else if comma_decimal && ch == '.' {
+            // Thousands separator under numcommadecimal.
+        } else if !comma_decimal && ch == '.' {
+            cleaned.push('.');
+        } else if !comma_decimal && ch == ',' {
+            // Thousands separator in inline/formatted numbers.
+        } else if ch.is_whitespace() || ch == '\u{00a0}' {
+            // Formatting spaces inside inline XBRL numbers.
+        } else {
+            return Err(format!(
+                "unreadable numeric text `{trimmed}` (unexpected character `{ch}`)"
+            ));
+        }
+    }
+    let mut parts = cleaned.split('.');
+    let whole = parts.next().unwrap_or("");
+    let frac = parts.next().unwrap_or("");
+    if parts.next().is_some() || (whole.is_empty() && frac.is_empty()) {
+        return Err(format!("unreadable numeric text `{trimmed}`"));
+    }
+    let raw_scale = i32::try_from(frac.len()).map_err(|_| "fractional digits too long")?;
+    let combined_digits = format!("{whole}{frac}");
+    let mut mag: i128 = combined_digits
+        .parse()
+        .map_err(|_| format!("numeric value `{trimmed}` exceeds exact i128 bounds"))?;
+    let eff_exp = scale_shift - raw_scale;
+    let final_scale: u8 = if eff_exp >= 0 {
+        let shift = u32::try_from(eff_exp).map_err(|_| "scale exponent overflow")?;
+        if mag != 0 {
+            let factor = 10i128
+                .checked_pow(shift)
+                .ok_or_else(|| format!("scale shift 10^{shift} overflows i128"))?;
+            mag = mag
+                .checked_mul(factor)
+                .ok_or_else(|| format!("scaled value `{trimmed}` * 10^{shift} overflows i128"))?;
+        }
+        0
+    } else {
+        let neg_exp = u32::try_from(-eff_exp).map_err(|_| "negative scale overflow")?;
+        u8::try_from(neg_exp)
+            .ok()
+            .filter(|&s| s <= 30)
+            .ok_or_else(|| format!("effective decimal scale {neg_exp} exceeds maximum 30"))?
+    };
+    let is_neg = text_negative ^ negate_from_sign;
+    let mantissa = if is_neg && mag != 0 {
+        mag.checked_neg()
+            .ok_or_else(|| "negated value overflows i128".to_owned())?
+    } else {
+        mag
+    };
+    Ok(FilingValue {
+        mantissa,
+        scale: final_scale,
+    })
+}
+
+/// Read a real-world XBRL 2.1 instance XML or Inline XBRL (XHTML) filing whole
+/// (plan §12.1, bead `fa-r8zg.47`).
+///
+/// Supports arbitrary namespaces and company extension concepts, explicit and
+/// typed dimensions, negative and `INF` decimals, inline `scale`/`sign`/`format`
+/// attributes, multiple contexts and units, and repeated facts. Unreadable facts
+/// are reported with their exact 1-indexed line and column in
+/// [`FilingDocument::unreadable_facts`] and are never silently skipped.
+pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
+    if xml.len() > MAX_FILING_BYTES {
+        return Err(FormatError::Parse {
+            format: "xbrl_filing_v1",
+            detail: format!(
+                "XBRL filing size {} exceeds maximum {} bytes",
+                xml.len(),
+                MAX_FILING_BYTES
+            ),
+        });
+    }
+    let line_index = LineIndex::new(xml);
+    let tokens = tokenize_filing_xml(xml)?;
+
+    let mut ix_prefixes: BTreeSet<String> = BTreeSet::from(["ix".to_owned()]);
+    let mut is_inline = false;
+    for tok in &tokens {
+        if let XmlToken::Start { name, attrs, .. } = tok {
+            let (prefix, local) = split_qname(name);
+            if local.eq_ignore_ascii_case("html")
+                || local.eq_ignore_ascii_case("nonfraction")
+                || local.eq_ignore_ascii_case("nonnumeric")
+                || local.eq_ignore_ascii_case("header") && prefix == "ix"
+            {
+                is_inline = true;
+            }
+            for (k, v) in attrs {
+                if let Some(p) = k.strip_prefix("xmlns:")
+                    && v.contains("inlineXBRL")
+                {
+                    ix_prefixes.insert(p.to_owned());
+                    is_inline = true;
+                }
+            }
+        }
+    }
+
+    let mut contexts: BTreeMap<String, FilingContext> = BTreeMap::new();
+    let mut units: BTreeMap<String, FilingUnit> = BTreeMap::new();
+
+    // Pass 1: extract every context and unit definition (anywhere in XBRL 2.1
+    // root or inside Inline XBRL `<ix:resources>`).
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let XmlToken::Start {
+            name,
+            attrs,
+            self_closing,
+            offset,
+        } = &tokens[idx]
+        else {
+            idx += 1;
+            continue;
+        };
+        let (_, local) = split_qname(name);
+        if local == "context" && !*self_closing {
+            if contexts.len() >= MAX_FILING_CONTEXTS {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("filing exceeds maximum {MAX_FILING_CONTEXTS} contexts"),
+                });
+            }
+            let ctx_id = find_attr(attrs, "id").unwrap_or("").trim().to_owned();
+            let mut entity_scheme = String::new();
+            let mut entity_identifier = String::new();
+            let mut instant: Option<String> = None;
+            let mut start_date: Option<String> = None;
+            let mut end_date: Option<String> = None;
+            let mut forever = false;
+            let mut dimensions: Vec<FilingDimension> = Vec::new();
+            let mut depth = 1usize;
+            let mut active_leaf: Option<&str> = None;
+            let mut active_explicit_axis: Option<String> = None;
+            let mut active_typed_axis: Option<String> = None;
+            let mut typed_member_tag: Option<String> = None;
+            let mut text_buf = String::new();
+            idx += 1;
+            while idx < tokens.len() && depth > 0 {
+                match &tokens[idx] {
+                    XmlToken::Start {
+                        name: cname,
+                        attrs: cattrs,
+                        self_closing: csc,
+                        ..
+                    } => {
+                        let (_, clocal) = split_qname(cname);
+                        if !*csc {
+                            depth += 1;
+                        }
+                        if clocal == "identifier" {
+                            entity_scheme = find_attr(cattrs, "scheme").unwrap_or("").to_owned();
+                            active_leaf = Some("identifier");
+                            text_buf.clear();
+                        } else if clocal == "instant" {
+                            active_leaf = Some("instant");
+                            text_buf.clear();
+                        } else if clocal == "startDate" {
+                            active_leaf = Some("startDate");
+                            text_buf.clear();
+                        } else if clocal == "endDate" {
+                            active_leaf = Some("endDate");
+                            text_buf.clear();
+                        } else if clocal == "forever" {
+                            forever = true;
+                        } else if clocal == "explicitMember" {
+                            active_explicit_axis =
+                                find_attr(cattrs, "dimension").map(str::to_owned);
+                            text_buf.clear();
+                        } else if clocal == "typedMember" {
+                            active_typed_axis = find_attr(cattrs, "dimension").map(str::to_owned);
+                            typed_member_tag = None;
+                            text_buf.clear();
+                        } else if active_typed_axis.is_some() && typed_member_tag.is_none() {
+                            typed_member_tag = Some(cname.clone());
+                            text_buf.clear();
+                        }
+                    }
+                    XmlToken::Text { text } => {
+                        text_buf.push_str(text);
+                    }
+                    XmlToken::End { name: ename } => {
+                        let (_, elocal) = split_qname(ename);
+                        if elocal == "identifier" && active_leaf == Some("identifier") {
+                            entity_identifier = text_buf.trim().to_owned();
+                            active_leaf = None;
+                        } else if elocal == "instant" && active_leaf == Some("instant") {
+                            instant = Some(text_buf.trim().to_owned());
+                            active_leaf = None;
+                        } else if elocal == "startDate" && active_leaf == Some("startDate") {
+                            start_date = Some(text_buf.trim().to_owned());
+                            active_leaf = None;
+                        } else if elocal == "endDate" && active_leaf == Some("endDate") {
+                            end_date = Some(text_buf.trim().to_owned());
+                            active_leaf = None;
+                        } else if elocal == "explicitMember" {
+                            if let Some(axis) = active_explicit_axis.take()
+                                && dimensions.len() < MAX_FILING_DIMENSIONS_PER_CONTEXT
+                            {
+                                dimensions.push(FilingDimension {
+                                    axis,
+                                    member: text_buf.trim().to_owned(),
+                                    typed_value: None,
+                                });
+                            }
+                            text_buf.clear();
+                        } else if elocal == "typedMember" {
+                            if let Some(axis) = active_typed_axis.take()
+                                && dimensions.len() < MAX_FILING_DIMENSIONS_PER_CONTEXT
+                            {
+                                dimensions.push(FilingDimension {
+                                    axis,
+                                    member: typed_member_tag.take().unwrap_or_default(),
+                                    typed_value: Some(text_buf.trim().to_owned()),
+                                });
+                            }
+                            text_buf.clear();
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+                idx += 1;
+            }
+            if !ctx_id.is_empty() {
+                dimensions.sort();
+                let period = if let Some(date) = instant {
+                    FilingPeriod::Instant { date }
+                } else if let (Some(start_date), Some(end_date)) = (start_date, end_date) {
+                    FilingPeriod::Duration {
+                        start_date,
+                        end_date,
+                    }
+                } else if forever {
+                    FilingPeriod::Forever
+                } else {
+                    let loc = line_index.locate(*offset);
+                    return Err(FormatError::Parse {
+                        format: "xbrl_filing_v1",
+                        detail: format!(
+                            "context `{ctx_id}` at line {}, column {} has no valid period",
+                            loc.line, loc.column
+                        ),
+                    });
+                };
+                contexts.insert(
+                    ctx_id.clone(),
+                    FilingContext {
+                        id: ctx_id,
+                        entity_scheme,
+                        entity_identifier,
+                        period,
+                        dimensions,
+                    },
+                );
+            }
+            continue;
+        }
+        if local == "unit" && !*self_closing {
+            if units.len() >= MAX_FILING_UNITS {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!("filing exceeds maximum {MAX_FILING_UNITS} units"),
+                });
+            }
+            let unit_id = find_attr(attrs, "id").unwrap_or("").trim().to_owned();
+            let mut measures = Vec::new();
+            let mut numerator = Vec::new();
+            let mut denominator = Vec::new();
+            let mut in_num = false;
+            let mut in_den = false;
+            let mut in_measure = false;
+            let mut text_buf = String::new();
+            let mut depth = 1usize;
+            idx += 1;
+            while idx < tokens.len() && depth > 0 {
+                match &tokens[idx] {
+                    XmlToken::Start {
+                        name: cname,
+                        self_closing: csc,
+                        ..
+                    } => {
+                        let (_, clocal) = split_qname(cname);
+                        if !*csc {
+                            depth += 1;
+                        }
+                        if clocal == "unitNumerator" {
+                            in_num = true;
+                        } else if clocal == "unitDenominator" {
+                            in_den = true;
+                        } else if clocal == "measure" {
+                            in_measure = true;
+                            text_buf.clear();
+                        }
+                    }
+                    XmlToken::Text { text } => {
+                        if in_measure {
+                            text_buf.push_str(text);
+                        }
+                    }
+                    XmlToken::End { name: ename } => {
+                        let (_, elocal) = split_qname(ename);
+                        if elocal == "measure" && in_measure {
+                            let val = text_buf.trim().to_owned();
+                            if !val.is_empty() {
+                                if in_num {
+                                    numerator.push(val);
+                                } else if in_den {
+                                    denominator.push(val);
+                                } else {
+                                    measures.push(val);
+                                }
+                            }
+                            in_measure = false;
+                        } else if elocal == "unitNumerator" {
+                            in_num = false;
+                        } else if elocal == "unitDenominator" {
+                            in_den = false;
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+                idx += 1;
+            }
+            if !unit_id.is_empty() {
+                units.insert(
+                    unit_id.clone(),
+                    FilingUnit {
+                        id: unit_id,
+                        measures,
+                        numerator,
+                        denominator,
+                    },
+                );
+            }
+            continue;
+        }
+        idx += 1;
+    }
+
+    // Pass 2: extract facts (never skipping unreadable facts).
+    let mut facts: Vec<FilingFact> = Vec::new();
+    let mut unreadable_facts: Vec<UnreadableFact> = Vec::new();
+    let mut conflicting_repeats: Vec<ConflictingRepeat> = Vec::new();
+    let mut seen_numeric: BTreeMap<
+        (String, String, Option<String>),
+        (FilingLocation, FilingValue),
+    > = BTreeMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    let mut record_fact = |unreadable_facts: &mut Vec<UnreadableFact>,
+                           concept: String,
+                           context_ref_opt: Option<String>,
+                           unit_ref_opt: Option<String>,
+                           decimals_opt: Option<String>,
+                           scale_opt: Option<String>,
+                           sign_opt: Option<String>,
+                           format_opt: Option<String>,
+                           is_nil: bool,
+                           is_numeric_tag: bool,
+                           raw_text: String,
+                           offset: usize|
+     -> Result<(), FormatError> {
+        if facts.len().saturating_add(unreadable_facts.len()) >= MAX_FILING_FACTS {
+            return Err(FormatError::Parse {
+                format: "xbrl_filing_v1",
+                detail: format!("filing exceeds maximum {MAX_FILING_FACTS} facts"),
+            });
+        }
+        let location = line_index.locate(offset);
+        let snippet = if raw_text.len() > 120 {
+            let cut = raw_text.floor_char_boundary(120);
+            format!("{}...", &raw_text[..cut])
+        } else {
+            raw_text.clone()
+        };
+        let push_bad = |unreadable: &mut Vec<UnreadableFact>, reason: String| {
+            unreadable.push(UnreadableFact {
+                concept: concept.clone(),
+                context_ref: context_ref_opt.clone(),
+                raw_snippet: snippet.clone(),
+                reason,
+                location,
+            });
+        };
+
+        if concept.trim().is_empty() {
+            push_bad(unreadable_facts, "fact is missing concept name".into());
+            return Ok(());
+        }
+        let Some(context_ref) = context_ref_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            push_bad(
+                unreadable_facts,
+                format!("fact `{concept}` is missing required contextRef"),
+            );
+            return Ok(());
+        };
+        if !contexts.contains_key(&context_ref) {
+            push_bad(
+                unreadable_facts,
+                format!("fact `{concept}` references unknown contextRef `{context_ref}`"),
+            );
+            return Ok(());
+        }
+        let unit_code = if let Some(ref uref) = unit_ref_opt {
+            let Some(unit) = units.get(uref) else {
+                push_bad(
+                    unreadable_facts,
+                    format!("fact `{concept}` references unknown unitRef `{uref}`"),
+                );
+                return Ok(());
+            };
+            Some(unit.display_code())
+        } else {
+            None
+        };
+        let parsed_scale: Option<i32> = match scale_opt.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => match s.parse::<i32>() {
+                Ok(v) if (-18..=18).contains(&v) => Some(v),
+                Ok(v) => {
+                    push_bad(
+                        unreadable_facts,
+                        format!("fact `{concept}` has out-of-range scale `{v}`"),
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    push_bad(
+                        unreadable_facts,
+                        format!("fact `{concept}` has invalid scale `{s}`"),
+                    );
+                    return Ok(());
+                }
+            },
+        };
+        let parsed_decimals = match decimals_opt.as_deref() {
+            None => None,
+            Some(d) => match parse_filing_decimals(d) {
+                Ok(dec) => Some(dec),
+                Err(reason) => {
+                    push_bad(unreadable_facts, format!("fact `{concept}`: {reason}"));
+                    return Ok(());
+                }
+            },
+        };
+        let expects_numeric = is_numeric_tag || unit_ref_opt.is_some() || decimals_opt.is_some();
+        let value = if is_nil || !expects_numeric {
+            None
+        } else {
+            match parse_filing_numeric_value(
+                &raw_text,
+                parsed_scale,
+                sign_opt.as_deref(),
+                format_opt.as_deref(),
+            ) {
+                Ok(val) => Some(val),
+                Err(reason) => {
+                    push_bad(unreadable_facts, format!("fact `{concept}`: {reason}"));
+                    return Ok(());
+                }
+            }
+        };
+
+        if let Some(val) = value {
+            let key = (concept.clone(), context_ref.clone(), unit_ref_opt.clone());
+            if let Some(&(first_location, first_value)) = seen_numeric.get(&key) {
+                if !first_value.numerically_equal(val)? {
+                    conflicting_repeats.push(ConflictingRepeat {
+                        concept: concept.clone(),
+                        context_ref: context_ref.clone(),
+                        unit_ref: unit_ref_opt.clone(),
+                        first_location,
+                        first_value,
+                        second_location: location,
+                        second_value: val,
+                    });
+                }
+            } else {
+                seen_numeric.insert(key, (location, val));
+            }
+        }
+
+        let (ns_prefix, local_name) = split_qname(&concept);
+        facts.push(FilingFact {
+            concept: concept.clone(),
+            namespace_prefix: ns_prefix.to_owned(),
+            local_name: local_name.to_owned(),
+            context_ref,
+            unit_ref: unit_ref_opt,
+            unit_code,
+            decimals: parsed_decimals,
+            scale_attr: parsed_scale,
+            sign_attr: sign_opt,
+            is_nil,
+            value,
+            raw_text: raw_text.trim().to_owned(),
+            location,
+        });
+        Ok(())
+    };
+
+    if is_inline {
+        // Inline XBRL extraction: support nested HTML tags, `<ix:exclude>`,
+        // `<ix:nonFraction>`, and `<ix:nonNumeric>`.
+        struct OpenInlineFact {
+            concept: String,
+            context_ref: Option<String>,
+            unit_ref: Option<String>,
+            decimals: Option<String>,
+            scale: Option<String>,
+            sign: Option<String>,
+            format: Option<String>,
+            is_nil: bool,
+            is_numeric: bool,
+            offset: usize,
+            tag_name: String,
+            text: String,
+        }
+        let mut stack: Vec<OpenInlineFact> = Vec::new();
+        let mut exclude_depth = 0usize;
+        for tok in &tokens {
+            match tok {
+                XmlToken::Start {
+                    name,
+                    attrs,
+                    self_closing,
+                    offset,
+                } => {
+                    let (prefix, local) = split_qname(name);
+                    if ix_prefixes.contains(prefix) && local.eq_ignore_ascii_case("exclude") {
+                        if !*self_closing {
+                            exclude_depth += 1;
+                        }
+                        continue;
+                    }
+                    if ix_prefixes.contains(prefix)
+                        && (local.eq_ignore_ascii_case("nonfraction")
+                            || local.eq_ignore_ascii_case("nonnumeric"))
+                    {
+                        let is_numeric = local.eq_ignore_ascii_case("nonfraction");
+                        let concept = find_attr(attrs, "name").unwrap_or("").to_owned();
+                        let context_ref = find_attr(attrs, "contextRef").map(str::to_owned);
+                        let unit_ref = find_attr(attrs, "unitRef").map(str::to_owned);
+                        let decimals = find_attr(attrs, "decimals").map(str::to_owned);
+                        let scale = find_attr(attrs, "scale").map(str::to_owned);
+                        let sign = find_attr(attrs, "sign").map(str::to_owned);
+                        let format = find_attr(attrs, "format").map(str::to_owned);
+                        let is_nil =
+                            matches!(find_attr_local(attrs, "nil"), Some("true") | Some("1"));
+                        if *self_closing {
+                            record_fact(
+                                &mut unreadable_facts,
+                                concept,
+                                context_ref,
+                                unit_ref,
+                                decimals,
+                                scale,
+                                sign,
+                                format,
+                                is_nil,
+                                is_numeric,
+                                String::new(),
+                                *offset,
+                            )?;
+                        } else {
+                            stack.push(OpenInlineFact {
+                                concept,
+                                context_ref,
+                                unit_ref,
+                                decimals,
+                                scale,
+                                sign,
+                                format,
+                                is_nil,
+                                is_numeric,
+                                offset: *offset,
+                                tag_name: name.clone(),
+                                text: String::new(),
+                            });
+                        }
+                    }
+                }
+                XmlToken::Text { text } => {
+                    if exclude_depth == 0 {
+                        for open in &mut stack {
+                            open.text.push_str(text);
+                        }
+                    }
+                }
+                XmlToken::End { name } => {
+                    let (prefix, local) = split_qname(name);
+                    if ix_prefixes.contains(prefix) && local.eq_ignore_ascii_case("exclude") {
+                        exclude_depth = exclude_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if let Some(pos) = stack.iter().rposition(|o| o.tag_name == *name) {
+                        let finished = stack.remove(pos);
+                        record_fact(
+                            &mut unreadable_facts,
+                            finished.concept,
+                            finished.context_ref,
+                            finished.unit_ref,
+                            finished.decimals,
+                            finished.scale,
+                            finished.sign,
+                            finished.format,
+                            finished.is_nil,
+                            finished.is_numeric,
+                            finished.text,
+                            finished.offset,
+                        )?;
+                    }
+                }
+            }
+        }
+        // Any unclosed inline fact tag is reported with its location.
+        for unclosed in stack {
+            unreadable_facts.push(UnreadableFact {
+                concept: unclosed.concept,
+                context_ref: unclosed.context_ref,
+                raw_snippet: unclosed.text,
+                reason: format!("unclosed inline XBRL tag <{}>", unclosed.tag_name),
+                location: line_index.locate(unclosed.offset),
+            });
+        }
+    } else {
+        // XBRL 2.1 instance extraction: every direct/nested fact element carrying
+        // `contextRef` (or malformed numeric fact carrying `unitRef`/`decimals`)
+        // across ANY namespace, skipping structural metadata subtrees.
+        let mut skip_depth = 0usize;
+        let mut i = 0usize;
+        while i < tokens.len() {
+            match &tokens[i] {
+                XmlToken::Start {
+                    name,
+                    attrs,
+                    self_closing,
+                    offset,
+                } => {
+                    let (_, local) = split_qname(name);
+                    if skip_depth > 0 {
+                        if !*self_closing {
+                            skip_depth += 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        local,
+                        "context"
+                            | "unit"
+                            | "schemaRef"
+                            | "linkbaseRef"
+                            | "roleRef"
+                            | "arcroleRef"
+                            | "footnoteLink"
+                    ) {
+                        if !*self_closing {
+                            skip_depth = 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    let context_ref = find_attr(attrs, "contextRef").map(str::to_owned);
+                    let unit_ref = find_attr(attrs, "unitRef").map(str::to_owned);
+                    let decimals = find_attr(attrs, "decimals").map(str::to_owned);
+                    let is_nil = matches!(find_attr_local(attrs, "nil"), Some("true") | Some("1"));
+                    let is_fact = context_ref.is_some() || unit_ref.is_some() || decimals.is_some();
+                    if is_fact {
+                        let concept = name.clone();
+                        let fact_offset = *offset;
+                        let mut text_buf = String::new();
+                        if !*self_closing {
+                            let mut depth = 1usize;
+                            i += 1;
+                            while i < tokens.len() && depth > 0 {
+                                match &tokens[i] {
+                                    XmlToken::Start {
+                                        self_closing: csc, ..
+                                    } => {
+                                        if !*csc {
+                                            depth += 1;
+                                        }
+                                    }
+                                    XmlToken::Text { text } => text_buf.push_str(text),
+                                    XmlToken::End { .. } => {
+                                        depth = depth.saturating_sub(1);
+                                    }
+                                }
+                                i += 1;
+                            }
+                            if depth > 0 {
+                                unreadable_facts.push(UnreadableFact {
+                                    concept,
+                                    context_ref,
+                                    raw_snippet: text_buf,
+                                    reason: "unclosed XBRL fact element".into(),
+                                    location: line_index.locate(fact_offset),
+                                });
+                                continue;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                        record_fact(
+                            &mut unreadable_facts,
+                            concept,
+                            context_ref,
+                            unit_ref,
+                            decimals,
+                            None,
+                            None,
+                            None,
+                            is_nil,
+                            false,
+                            text_buf,
+                            fact_offset,
+                        )?;
+                        continue;
+                    }
+                }
+                XmlToken::End { .. } => {
+                    if skip_depth > 0 {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    }
+                }
+                XmlToken::Text { .. } => {}
+            }
+            i += 1;
+        }
+    }
+
+    Ok(FilingDocument {
+        format: if is_inline {
+            FilingFormat::InlineXbrl
+        } else {
+            FilingFormat::Xbrl21Instance
+        },
+        contexts,
+        units,
+        facts,
+        unreadable_facts,
+        conflicting_repeats,
+    })
+}
+
+// =============================================================================
+// Declared-layout CSV filing reader & two-directional filing tie-out engine
+// (plan §12.1 `tieout.filing`, bead `fa-r8zg.47`)
+// =============================================================================
+
+/// Declared column layout for reading a tabular filing exported as CSV
+/// (`fa-r8zg.47` item 7). Every column index is 0-based.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvFilingLayout {
+    pub delimiter: char,
+    pub has_header: bool,
+    pub concept_col: usize,
+    pub period_col: usize,
+    pub unit_col: Option<usize>,
+    pub value_col: usize,
+    pub decimals_col: Option<usize>,
+    pub scale_col: Option<usize>,
+    pub sign_col: Option<usize>,
+    /// Optional explicit dimensions as `(axis_name, column_index)`.
+    pub dimension_cols: Vec<(String, usize)>,
+}
+
+fn parse_csv_period(raw: &str) -> Result<FilingPeriod, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("forever") {
+        return Ok(FilingPeriod::Forever);
+    }
+    if let Some((start, end)) = trimmed.split_once("..") {
+        let s = start.trim();
+        let e = end.trim();
+        let s_day = DateDay::parse(s).map_err(|_| format!("invalid start date `{s}`"))?;
+        let e_day = DateDay::parse(e).map_err(|_| format!("invalid end date `{e}`"))?;
+        if e_day < s_day {
+            return Err(format!("duration end `{e}` precedes start `{s}`"));
+        }
+        return Ok(FilingPeriod::Duration {
+            start_date: s.to_owned(),
+            end_date: e.to_owned(),
+        });
+    }
+    DateDay::parse(trimmed).map_err(|_| format!("invalid instant date `{trimmed}`"))?;
+    Ok(FilingPeriod::Instant {
+        date: trimmed.to_owned(),
+    })
+}
+
+fn split_csv_logical_rows(
+    text: &str,
+    delimiter: char,
+) -> Vec<(usize, Result<Vec<String>, String>)> {
+    let mut rows = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let row_offset = pos;
+        let mut fields = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut field_started_quoted = false;
+        let mut at_field_start = true;
+        let mut row_error: Option<String> = None;
+
+        while pos < bytes.len() {
+            let ch = text[pos..].chars().next().unwrap_or('\0');
+            let ch_len = ch.len_utf8();
+            if in_quotes {
+                if ch == '"' {
+                    let next_pos = pos + ch_len;
+                    if text[next_pos..].starts_with('"') {
+                        field.push('"');
+                        pos = next_pos + 1;
+                    } else {
+                        in_quotes = false;
+                        pos = next_pos;
+                    }
+                } else {
+                    field.push(ch);
+                    pos += ch_len;
+                }
+            } else if ch == '"' && at_field_start {
+                in_quotes = true;
+                field_started_quoted = true;
+                at_field_start = false;
+                pos += ch_len;
+            } else if ch == delimiter {
+                fields.push(core::mem::take(&mut field));
+                at_field_start = true;
+                field_started_quoted = false;
+                pos += ch_len;
+            } else if ch == '\n' {
+                pos += ch_len;
+                break;
+            } else if ch == '\r' {
+                pos += ch_len;
+                if text[pos..].starts_with('\n') {
+                    pos += 1;
+                }
+                break;
+            } else {
+                if field_started_quoted && !ch.is_whitespace() && row_error.is_none() {
+                    row_error = Some("unexpected characters after closing quote".into());
+                }
+                field.push(ch);
+                at_field_start = false;
+                pos += ch_len;
+            }
+        }
+        if in_quotes && row_error.is_none() {
+            row_error = Some("unclosed quoted CSV field".into());
+        }
+        fields.push(field);
+        let is_blank = fields.len() == 1 && fields[0].trim().is_empty() && row_error.is_none();
+        if !is_blank {
+            rows.push((
+                row_offset,
+                match row_error {
+                    Some(err) => Err(err),
+                    None => Ok(fields),
+                },
+            ));
+        }
+    }
+    rows
+}
+
+/// Read a CSV filing under a caller-declared [`CsvFilingLayout`] into the same
+/// [`FilingDocument`] model used by XBRL 2.1 and Inline XBRL (`fa-r8zg.47` item 7).
+/// Every unreadable row is reported with its 1-indexed line/column location —
+/// never silently skipped.
+pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocument, FormatError> {
+    if csv.len() > MAX_FILING_BYTES {
+        return Err(FormatError::Parse {
+            format: "csv_filing_v1",
+            detail: format!("CSV filing exceeds maximum size of {MAX_FILING_BYTES} bytes"),
+        });
+    }
+    if matches!(layout.delimiter, '"' | '\n' | '\r') {
+        return Err(FormatError::Parse {
+            format: "csv_filing_v1",
+            detail: "CSV delimiter cannot be quote or newline".into(),
+        });
+    }
+    if layout.dimension_cols.len() > MAX_FILING_DIMENSIONS_PER_CONTEXT {
+        return Err(FormatError::Parse {
+            format: "csv_filing_v1",
+            detail: format!(
+                "layout exceeds maximum {MAX_FILING_DIMENSIONS_PER_CONTEXT} dimensions per context"
+            ),
+        });
+    }
+
+    let source = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+    let line_index = LineIndex::new(source);
+    let rows = split_csv_logical_rows(source, layout.delimiter);
+
+    let mut contexts: BTreeMap<String, FilingContext> = BTreeMap::new();
+    let mut context_keys: BTreeMap<(FilingPeriod, Vec<FilingDimension>), String> = BTreeMap::new();
+    let mut units: BTreeMap<String, FilingUnit> = BTreeMap::new();
+    let mut facts: Vec<FilingFact> = Vec::new();
+    let mut unreadable_facts: Vec<UnreadableFact> = Vec::new();
+    let mut conflicting_repeats: Vec<ConflictingRepeat> = Vec::new();
+    let mut seen_numeric: BTreeMap<
+        (String, String, Option<String>),
+        (FilingLocation, FilingValue),
+    > = BTreeMap::new();
+
+    for (row_idx, (offset, parsed_row)) in rows.into_iter().enumerate() {
+        if layout.has_header && row_idx == 0 {
+            continue;
+        }
+        if facts.len().saturating_add(unreadable_facts.len()) >= MAX_FILING_FACTS {
+            return Err(FormatError::Parse {
+                format: "csv_filing_v1",
+                detail: format!("CSV filing exceeds maximum {MAX_FILING_FACTS} facts"),
+            });
+        }
+        let location = line_index.locate(offset);
+        let fields = match parsed_row {
+            Ok(f) => f,
+            Err(reason) => {
+                unreadable_facts.push(UnreadableFact {
+                    concept: String::new(),
+                    context_ref: None,
+                    raw_snippet: String::new(),
+                    reason,
+                    location,
+                });
+                continue;
+            }
+        };
+        let get_col = |col: usize| -> Option<&str> { fields.get(col).map(String::as_str) };
+        let concept = get_col(layout.concept_col).unwrap_or("").trim().to_owned();
+        let raw_value = get_col(layout.value_col).unwrap_or("").trim().to_owned();
+        let snippet = if raw_value.len() > 120 {
+            let cut = raw_value.floor_char_boundary(120);
+            format!("{}...", &raw_value[..cut])
+        } else {
+            raw_value.clone()
+        };
+        let push_bad = |unreadable: &mut Vec<UnreadableFact>, reason: String| {
+            unreadable.push(UnreadableFact {
+                concept: concept.clone(),
+                context_ref: None,
+                raw_snippet: snippet.clone(),
+                reason,
+                location,
+            });
+        };
+
+        if concept.is_empty() {
+            push_bad(
+                &mut unreadable_facts,
+                format!("CSV row is missing concept column {}", layout.concept_col),
+            );
+            continue;
+        }
+        let Some(period_raw) = get_col(layout.period_col) else {
+            push_bad(
+                &mut unreadable_facts,
+                format!("CSV row is missing period column {}", layout.period_col),
+            );
+            continue;
+        };
+        let period = match parse_csv_period(period_raw) {
+            Ok(p) => p,
+            Err(reason) => {
+                push_bad(&mut unreadable_facts, format!("fact `{concept}`: {reason}"));
+                continue;
+            }
+        };
+        let Some(value_raw) = get_col(layout.value_col) else {
+            push_bad(
+                &mut unreadable_facts,
+                format!("CSV row is missing value column {}", layout.value_col),
+            );
+            continue;
+        };
+        let mut dimensions = Vec::new();
+        let mut dim_error = false;
+        for (axis, col) in &layout.dimension_cols {
+            let Some(raw) = get_col(*col) else {
+                push_bad(
+                    &mut unreadable_facts,
+                    format!("fact `{concept}`: missing dimension column {col} for `{axis}`"),
+                );
+                dim_error = true;
+                break;
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                dimensions.push(FilingDimension {
+                    axis: axis.clone(),
+                    member: trimmed.to_owned(),
+                    typed_value: None,
+                });
+            }
+        }
+        if dim_error {
+            continue;
+        }
+        dimensions.sort();
+
+        let unit_code = match layout.unit_col {
+            None => None,
+            Some(col) => match get_col(col) {
+                None => {
+                    push_bad(
+                        &mut unreadable_facts,
+                        format!("fact `{concept}`: missing unit column {col}"),
+                    );
+                    continue;
+                }
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                }
+            },
+        };
+        let parsed_decimals = match layout.decimals_col {
+            None => None,
+            Some(col) => match get_col(col).map(str::trim) {
+                None => {
+                    push_bad(
+                        &mut unreadable_facts,
+                        format!("fact `{concept}`: missing decimals column {col}"),
+                    );
+                    continue;
+                }
+                Some("") => None,
+                Some(d) => match parse_filing_decimals(d) {
+                    Ok(dec) => Some(dec),
+                    Err(reason) => {
+                        push_bad(&mut unreadable_facts, format!("fact `{concept}`: {reason}"));
+                        continue;
+                    }
+                },
+            },
+        };
+        let parsed_scale = match layout.scale_col {
+            None => None,
+            Some(col) => match get_col(col).map(str::trim) {
+                None => {
+                    push_bad(
+                        &mut unreadable_facts,
+                        format!("fact `{concept}`: missing scale column {col}"),
+                    );
+                    continue;
+                }
+                Some("") => None,
+                Some(s) => match s.parse::<i32>() {
+                    Ok(v) if (-18..=18).contains(&v) => Some(v),
+                    Ok(v) => {
+                        push_bad(
+                            &mut unreadable_facts,
+                            format!("fact `{concept}`: out-of-range scale `{v}`"),
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        push_bad(
+                            &mut unreadable_facts,
+                            format!("fact `{concept}`: invalid scale `{s}`"),
+                        );
+                        continue;
+                    }
+                },
+            },
+        };
+        let sign_attr = match layout.sign_col {
+            None => None,
+            Some(col) => match get_col(col).map(str::trim) {
+                None => {
+                    push_bad(
+                        &mut unreadable_facts,
+                        format!("fact `{concept}`: missing sign column {col}"),
+                    );
+                    continue;
+                }
+                Some("") => None,
+                Some(s) => Some(s.to_owned()),
+            },
+        };
+
+        let is_nil = value_raw.trim().eq_ignore_ascii_case("nil");
+        let value = if is_nil {
+            None
+        } else {
+            match parse_filing_numeric_value(value_raw, parsed_scale, sign_attr.as_deref(), None) {
+                Ok(val) => Some(val),
+                Err(reason) => {
+                    push_bad(&mut unreadable_facts, format!("fact `{concept}`: {reason}"));
+                    continue;
+                }
+            }
+        };
+
+        let ctx_key = (period.clone(), dimensions.clone());
+        let context_ref = if let Some(existing) = context_keys.get(&ctx_key) {
+            existing.clone()
+        } else {
+            if contexts.len() >= MAX_FILING_CONTEXTS {
+                return Err(FormatError::Parse {
+                    format: "csv_filing_v1",
+                    detail: format!("CSV filing exceeds maximum {MAX_FILING_CONTEXTS} contexts"),
+                });
+            }
+            let id = format!("csv_ctx_{:06}", contexts.len() + 1);
+            contexts.insert(
+                id.clone(),
+                FilingContext {
+                    id: id.clone(),
+                    entity_scheme: "csv".to_owned(),
+                    entity_identifier: "declared".to_owned(),
+                    period,
+                    dimensions,
+                },
+            );
+            context_keys.insert(ctx_key, id.clone());
+            id
+        };
+
+        let unit_ref = if let Some(ref code) = unit_code {
+            if !units.contains_key(code) {
+                if units.len() >= MAX_FILING_UNITS {
+                    return Err(FormatError::Parse {
+                        format: "csv_filing_v1",
+                        detail: format!("CSV filing exceeds maximum {MAX_FILING_UNITS} units"),
+                    });
+                }
+                units.insert(
+                    code.clone(),
+                    FilingUnit {
+                        id: code.clone(),
+                        measures: vec![code.clone()],
+                        numerator: Vec::new(),
+                        denominator: Vec::new(),
+                    },
+                );
+            }
+            Some(code.clone())
+        } else {
+            None
+        };
+
+        if let Some(val) = value {
+            let key = (concept.clone(), context_ref.clone(), unit_ref.clone());
+            if let Some(&(first_location, first_value)) = seen_numeric.get(&key) {
+                if !first_value.numerically_equal(val)? {
+                    conflicting_repeats.push(ConflictingRepeat {
+                        concept: concept.clone(),
+                        context_ref: context_ref.clone(),
+                        unit_ref: unit_ref.clone(),
+                        first_location,
+                        first_value,
+                        second_location: location,
+                        second_value: val,
+                    });
+                }
+            } else {
+                seen_numeric.insert(key, (location, val));
+            }
+        }
+
+        let (namespace_prefix, local_name) = split_qname(&concept);
+        facts.push(FilingFact {
+            concept: concept.clone(),
+            namespace_prefix: namespace_prefix.to_owned(),
+            local_name: local_name.to_owned(),
+            context_ref,
+            unit_ref,
+            unit_code,
+            decimals: parsed_decimals,
+            scale_attr: parsed_scale,
+            sign_attr,
+            is_nil,
+            value,
+            raw_text: value_raw.trim().to_owned(),
+            location,
+        });
+    }
+
+    Ok(FilingDocument {
+        format: FilingFormat::CsvDeclared,
+        contexts,
+        units,
+        facts,
+        unreadable_facts,
+        conflicting_repeats,
+    })
+}
+
+/// One certified row produced by the books (e.g. a line of a certified
+/// statement or regulatory schedule) pinned to its recorded `known_at`
+/// sequence and certificate digest (`fa-r8zg.47` items 2, 4, 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedBookRow {
+    pub row_key: String,
+    pub label: String,
+    pub period: FilingPeriod,
+    pub unit_code: String,
+    pub value: FilingValue,
+    pub known_at: u64,
+    pub certificate_digest: [u8; 32],
+}
+
+/// How a filing fact maps to one or more certified book rows: either a direct
+/// signed row reference or an exact signed linear combination over certified rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilingMappingTarget {
+    Row {
+        row_key: String,
+        /// `+1` or `-1` (explicit presentation sign; never guessed).
+        sign: i8,
+    },
+    Formula {
+        /// Non-empty list of `(sign ∈ {-1, +1}, row_key)` terms summed in exact aligned `i128`.
+        terms: Vec<(i8, String)>,
+    },
+}
+
+/// One mapping rule linking a filing fact `(concept, optional period, optional
+/// unit, exact sorted dimensions)` to a [`FilingMappingTarget`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingMappingRule {
+    pub concept: String,
+    pub period: Option<FilingPeriod>,
+    pub unit_code: Option<String>,
+    pub dimensions: Vec<FilingDimension>,
+    pub target: FilingMappingTarget,
+}
+
+/// Per-fact tie-out outcome (`fa-r8zg.47` item 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilingFactOutcome {
+    Agrees,
+    AgreesAfterStatedRounding {
+        decimals: i32,
+        delta_mantissa: i128,
+        delta_scale: u8,
+    },
+    Differs {
+        filed: FilingValue,
+        book: FilingValue,
+        delta_mantissa: i128,
+        delta_scale: u8,
+    },
+    NotMapped,
+    NoCertifiedRow {
+        missing_row_keys: Vec<String>,
+    },
+    NilFact,
+    NonNumeric,
+}
+
+impl FilingFactOutcome {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Agrees => "agrees",
+            Self::AgreesAfterStatedRounding { .. } => "agrees_after_stated_rounding",
+            Self::Differs { .. } => "differs",
+            Self::NotMapped => "not_mapped",
+            Self::NoCertifiedRow { .. } => "no_certified_row",
+            Self::NilFact => "nil_fact",
+            Self::NonNumeric => "non_numeric",
+        }
+    }
+}
+
+/// One compared filing fact with its full coordinate, values, rounding, and outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingFactTieOut {
+    pub concept: String,
+    pub context_ref: String,
+    pub period: Option<FilingPeriod>,
+    pub unit_code: Option<String>,
+    pub dimensions: Vec<FilingDimension>,
+    pub filed_value: Option<FilingValue>,
+    pub decimals: Option<FilingDecimals>,
+    pub book_value: Option<FilingValue>,
+    pub target_rows: Vec<String>,
+    pub outcome: FilingFactOutcome,
+    pub location: FilingLocation,
+}
+
+/// A certified row from the books that the filing left out (`fa-r8zg.47` item 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingFiledRow {
+    pub row_key: String,
+    pub label: String,
+    pub period: FilingPeriod,
+    pub unit_code: String,
+    pub value: FilingValue,
+    pub known_at: u64,
+    pub certificate_digest: [u8; 32],
+}
+
+/// Complete, deterministic, two-directional filing tie-out report (`fa-r8zg.47`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilingTieOutReport {
+    pub format: FilingFormat,
+    /// Distinct sorted `known_at` sequences pinned across the certified book rows.
+    pub book_known_ats: Vec<u64>,
+    pub total_facts: u64,
+    pub mapped_facts: u64,
+    pub agrees: u64,
+    pub agrees_after_rounding: u64,
+    pub differs: u64,
+    pub not_mapped: u64,
+    pub no_certified_row: u64,
+    pub unreadable_facts: Vec<UnreadableFact>,
+    pub conflicting_repeats: Vec<ConflictingRepeat>,
+    pub fact_results: Vec<FilingFactTieOut>,
+    pub missing_filed_rows: Vec<MissingFiledRow>,
+    pub digest: [u8; 32],
+}
+
+impl FilingTieOutReport {
+    /// Exact integer share of numeric filing facts covered by the mapping, in
+    /// basis points (`0..=10_000`, zero floats).
+    #[must_use]
+    pub fn mapped_share_bps(&self) -> u32 {
+        if self.total_facts == 0 {
+            return 0;
+        }
+        let bps =
+            u128::from(self.mapped_facts).saturating_mul(10_000) / u128::from(self.total_facts);
+        u32::try_from(bps).unwrap_or(10_000)
+    }
+
+    /// True only when there are zero differences, zero missing certified rows,
+    /// zero unreadable facts, zero conflicting repeats, and zero omitted book rows.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.differs == 0
+            && self.no_certified_row == 0
+            && self.unreadable_facts.is_empty()
+            && self.conflicting_repeats.is_empty()
+            && self.missing_filed_rows.is_empty()
+    }
+
+    /// Per-fact audit log lines (`concept`, `context`, `unit`, `filed`, `book`,
+    /// `rounding`, `outcome`) matching `fa-r8zg.47` logging requirements.
+    #[must_use]
+    pub fn log_lines(&self) -> Vec<String> {
+        self.fact_results
+            .iter()
+            .map(|r| {
+                let rounding = match r.decimals {
+                    Some(FilingDecimals::Finite(d)) => format!("decimals={d}"),
+                    Some(FilingDecimals::Inf) => "decimals=INF".to_owned(),
+                    None => "decimals=exact".to_owned(),
+                };
+                format!(
+                    "tieout concept={} context={} unit={} filed={} book={} rounding={} outcome={}",
+                    r.concept,
+                    r.context_ref,
+                    r.unit_code.as_deref().unwrap_or("none"),
+                    r.filed_value
+                        .map_or_else(|| "none".to_owned(), FilingValue::format_exact),
+                    r.book_value
+                        .map_or_else(|| "none".to_owned(), FilingValue::format_exact),
+                    rounding,
+                    r.outcome.label(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn evaluate_target_value(
+    target: &FilingMappingTarget,
+    period: &FilingPeriod,
+    unit_code: &str,
+    row_index: &BTreeMap<(String, FilingPeriod, String), &CertifiedBookRow>,
+) -> Result<Result<(FilingValue, Vec<(String, FilingPeriod, String)>), Vec<String>>, FormatError> {
+    let terms: Vec<(i8, &str)> = match target {
+        FilingMappingTarget::Row { row_key, sign } => vec![(*sign, row_key.as_str())],
+        FilingMappingTarget::Formula { terms } => {
+            terms.iter().map(|(s, k)| (*s, k.as_str())).collect()
+        }
+    };
+    let mut missing = Vec::new();
+    let mut resolved = Vec::with_capacity(terms.len());
+    let mut covered_keys = Vec::with_capacity(terms.len());
+    for (sign, row_key) in terms {
+        let key = (row_key.to_owned(), period.clone(), unit_code.to_owned());
+        match row_index.get(&key) {
+            Some(row) => {
+                resolved.push((sign, row.value));
+                covered_keys.push(key);
+            }
+            None => missing.push(row_key.to_owned()),
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Ok(Err(missing));
+    }
+    let scale = resolved.iter().map(|(_, v)| v.scale).max().unwrap_or(0);
+    let mut acc = 0i128;
+    for (sign, v) in resolved {
+        let diff = u32::from(scale.saturating_sub(v.scale));
+        let scaled = if diff == 0 || v.mantissa == 0 {
+            v.mantissa
+        } else {
+            10i128
+                .checked_pow(diff)
+                .and_then(|f| v.mantissa.checked_mul(f))
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "filing_tieout_v1",
+                    detail: "formula row alignment overflowed i128".into(),
+                })?
+        };
+        let signed = if sign < 0 {
+            scaled.checked_neg().ok_or_else(|| FormatError::Overflow {
+                format: "filing_tieout_v1",
+                detail: "formula sign negation overflowed i128".into(),
+            })?
+        } else {
+            scaled
+        };
+        acc = acc
+            .checked_add(signed)
+            .ok_or_else(|| FormatError::Overflow {
+                format: "filing_tieout_v1",
+                detail: "formula sum overflowed i128".into(),
+            })?;
+    }
+    Ok(Ok((
+        FilingValue {
+            mantissa: acc,
+            scale,
+        },
+        covered_keys,
+    )))
+}
+
+/// Compare every fact of a parsed [`FilingDocument`] against certified book
+/// rows under `mapping` in both directions (`fa-r8zg.47`), using ONLY the
+/// filing's own `decimals` rounding (never an arbitrary tolerance).
+pub fn tie_out_filing(
+    filing: &FilingDocument,
+    mapping: &[FilingMappingRule],
+    certified_rows: &[CertifiedBookRow],
+) -> Result<FilingTieOutReport, FormatError> {
+    for rule in mapping {
+        if rule.concept.trim().is_empty() {
+            return Err(FormatError::Parse {
+                format: "filing_tieout_v1",
+                detail: "mapping rule has empty concept".into(),
+            });
+        }
+        match &rule.target {
+            FilingMappingTarget::Row { row_key, sign } => {
+                if row_key.trim().is_empty() || !matches!(sign, -1 | 1) {
+                    return Err(FormatError::Parse {
+                        format: "filing_tieout_v1",
+                        detail: format!(
+                            "mapping rule for `{}` has invalid row target or sign `{sign}`",
+                            rule.concept
+                        ),
+                    });
+                }
+            }
+            FilingMappingTarget::Formula { terms } => {
+                if terms.is_empty()
+                    || terms
+                        .iter()
+                        .any(|(s, k)| k.trim().is_empty() || !matches!(s, -1 | 1))
+                {
+                    return Err(FormatError::Parse {
+                        format: "filing_tieout_v1",
+                        detail: format!(
+                            "mapping rule for `{}` has empty or invalid formula terms",
+                            rule.concept
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut row_index: BTreeMap<(String, FilingPeriod, String), &CertifiedBookRow> =
+        BTreeMap::new();
+    let mut book_known_ats_set = BTreeSet::new();
+    for row in certified_rows {
+        let key = (
+            row.row_key.clone(),
+            row.period.clone(),
+            row.unit_code.clone(),
+        );
+        if row_index.insert(key, row).is_some() {
+            return Err(FormatError::Parse {
+                format: "filing_tieout_v1",
+                detail: format!(
+                    "duplicate certified book row `{}` for period `{}` unit `{}`",
+                    row.row_key,
+                    row.period.render(),
+                    row.unit_code
+                ),
+            });
+        }
+        book_known_ats_set.insert(row.known_at);
+    }
+    let book_known_ats: Vec<u64> = book_known_ats_set.into_iter().collect();
+
+    let mut covered_rows: BTreeSet<(String, FilingPeriod, String)> = BTreeSet::new();
+    let mut fact_results = Vec::with_capacity(filing.facts.len());
+    let mut total_facts = 0u64;
+    let mut mapped_facts = 0u64;
+    let mut agrees = 0u64;
+    let mut agrees_after_rounding = 0u64;
+    let mut differs = 0u64;
+    let mut not_mapped = 0u64;
+    let mut no_certified_row = 0u64;
+
+    for fact in &filing.facts {
+        let ctx = filing.contexts.get(&fact.context_ref);
+        let period = ctx.map(|c| c.period.clone());
+        let mut fact_dims = ctx.map(|c| c.dimensions.clone()).unwrap_or_default();
+        fact_dims.sort();
+
+        let matched: Vec<&FilingMappingRule> = mapping
+            .iter()
+            .filter(|rule| {
+                if rule.concept != fact.concept {
+                    return false;
+                }
+                if let Some(ref want_period) = rule.period
+                    && period.as_ref() != Some(want_period)
+                {
+                    return false;
+                }
+                if let Some(ref want_unit) = rule.unit_code
+                    && fact.unit_code.as_deref() != Some(want_unit.as_str())
+                {
+                    return false;
+                }
+                let mut rule_dims = rule.dimensions.clone();
+                rule_dims.sort();
+                rule_dims == fact_dims
+            })
+            .collect();
+        if matched.len() > 1 {
+            return Err(FormatError::Parse {
+                format: "filing_tieout_v1",
+                detail: format!(
+                    "ambiguous mapping: {} rules match fact `{}` in context `{}`",
+                    matched.len(),
+                    fact.concept,
+                    fact.context_ref
+                ),
+            });
+        }
+        let rule = matched.first().copied();
+        let target_rows: Vec<String> = match rule.map(|r| &r.target) {
+            Some(FilingMappingTarget::Row { row_key, .. }) => vec![row_key.clone()],
+            Some(FilingMappingTarget::Formula { terms }) => {
+                terms.iter().map(|(_, k)| k.clone()).collect()
+            }
+            None => Vec::new(),
+        };
+
+        if fact.is_nil {
+            fact_results.push(FilingFactTieOut {
+                concept: fact.concept.clone(),
+                context_ref: fact.context_ref.clone(),
+                period,
+                unit_code: fact.unit_code.clone(),
+                dimensions: fact_dims,
+                filed_value: None,
+                decimals: fact.decimals,
+                book_value: None,
+                target_rows,
+                outcome: FilingFactOutcome::NilFact,
+                location: fact.location,
+            });
+            continue;
+        }
+        let Some(filed_value) = fact.value else {
+            fact_results.push(FilingFactTieOut {
+                concept: fact.concept.clone(),
+                context_ref: fact.context_ref.clone(),
+                period,
+                unit_code: fact.unit_code.clone(),
+                dimensions: fact_dims,
+                filed_value: None,
+                decimals: fact.decimals,
+                book_value: None,
+                target_rows,
+                outcome: FilingFactOutcome::NonNumeric,
+                location: fact.location,
+            });
+            continue;
+        };
+
+        total_facts += 1;
+        let Some(rule) = rule else {
+            not_mapped += 1;
+            fact_results.push(FilingFactTieOut {
+                concept: fact.concept.clone(),
+                context_ref: fact.context_ref.clone(),
+                period,
+                unit_code: fact.unit_code.clone(),
+                dimensions: fact_dims,
+                filed_value: Some(filed_value),
+                decimals: fact.decimals,
+                book_value: None,
+                target_rows,
+                outcome: FilingFactOutcome::NotMapped,
+                location: fact.location,
+            });
+            continue;
+        };
+        mapped_facts += 1;
+
+        let (Some(p), Some(u)) = (&period, fact.unit_code.as_deref()) else {
+            no_certified_row += 1;
+            fact_results.push(FilingFactTieOut {
+                concept: fact.concept.clone(),
+                context_ref: fact.context_ref.clone(),
+                period,
+                unit_code: fact.unit_code.clone(),
+                dimensions: fact_dims,
+                filed_value: Some(filed_value),
+                decimals: fact.decimals,
+                book_value: None,
+                target_rows: target_rows.clone(),
+                outcome: FilingFactOutcome::NoCertifiedRow {
+                    missing_row_keys: target_rows,
+                },
+                location: fact.location,
+            });
+            continue;
+        };
+
+        match evaluate_target_value(&rule.target, p, u, &row_index)? {
+            Err(missing_row_keys) => {
+                no_certified_row += 1;
+                fact_results.push(FilingFactTieOut {
+                    concept: fact.concept.clone(),
+                    context_ref: fact.context_ref.clone(),
+                    period,
+                    unit_code: fact.unit_code.clone(),
+                    dimensions: fact_dims,
+                    filed_value: Some(filed_value),
+                    decimals: fact.decimals,
+                    book_value: None,
+                    target_rows,
+                    outcome: FilingFactOutcome::NoCertifiedRow { missing_row_keys },
+                    location: fact.location,
+                });
+            }
+            Ok((book_value, used_keys)) => {
+                for key in used_keys {
+                    covered_rows.insert(key);
+                }
+                // Absent decimals means exact comparison (`Inf`), never an arbitrary tolerance.
+                let decimals = fact.decimals.unwrap_or(FilingDecimals::Inf);
+                let outcome = match compare_filed_vs_book_value(filed_value, decimals, book_value)?
+                {
+                    FilingValueComparison::Agrees => {
+                        agrees += 1;
+                        FilingFactOutcome::Agrees
+                    }
+                    FilingValueComparison::AgreesAfterStatedRounding {
+                        decimals,
+                        delta_mantissa,
+                        delta_scale,
+                    } => {
+                        agrees_after_rounding += 1;
+                        FilingFactOutcome::AgreesAfterStatedRounding {
+                            decimals,
+                            delta_mantissa,
+                            delta_scale,
+                        }
+                    }
+                    FilingValueComparison::Differs {
+                        filed,
+                        book,
+                        delta_mantissa,
+                        delta_scale,
+                    } => {
+                        differs += 1;
+                        FilingFactOutcome::Differs {
+                            filed,
+                            book,
+                            delta_mantissa,
+                            delta_scale,
+                        }
+                    }
+                };
+                fact_results.push(FilingFactTieOut {
+                    concept: fact.concept.clone(),
+                    context_ref: fact.context_ref.clone(),
+                    period,
+                    unit_code: fact.unit_code.clone(),
+                    dimensions: fact_dims,
+                    filed_value: Some(filed_value),
+                    decimals: fact.decimals,
+                    book_value: Some(book_value),
+                    target_rows,
+                    outcome,
+                    location: fact.location,
+                });
+            }
+        }
+    }
+
+    let mut missing_filed_rows = Vec::new();
+    for row in certified_rows {
+        let key = (
+            row.row_key.clone(),
+            row.period.clone(),
+            row.unit_code.clone(),
+        );
+        if !covered_rows.contains(&key) {
+            missing_filed_rows.push(MissingFiledRow {
+                row_key: row.row_key.clone(),
+                label: row.label.clone(),
+                period: row.period.clone(),
+                unit_code: row.unit_code.clone(),
+                value: row.value,
+                known_at: row.known_at,
+                certificate_digest: row.certificate_digest,
+            });
+        }
+    }
+
+    let mut w = Writer::new();
+    w.str(filing.format.as_str());
+    w.list(&book_known_ats, |w, &seq| {
+        w.u64(seq);
+    });
+    w.u64(total_facts)
+        .u64(mapped_facts)
+        .u64(agrees)
+        .u64(agrees_after_rounding)
+        .u64(differs)
+        .u64(not_mapped)
+        .u64(no_certified_row);
+    w.list(&fact_results, |w, r| {
+        w.str(&r.concept)
+            .str(&r.context_ref)
+            .str(r.unit_code.as_deref().unwrap_or(""))
+            .str(r.outcome.label())
+            .u64(r.location.line as u64)
+            .u64(r.location.column as u64);
+        w.opt(r.filed_value.as_ref(), |w, v| {
+            w.i128(v.mantissa).u8(v.scale);
+        });
+        w.opt(r.book_value.as_ref(), |w, v| {
+            w.i128(v.mantissa).u8(v.scale);
+        });
+    });
+    w.list(&missing_filed_rows, |w, m| {
+        w.str(&m.row_key)
+            .str(&m.period.render())
+            .str(&m.unit_code)
+            .i128(m.value.mantissa)
+            .u8(m.value.scale)
+            .u64(m.known_at)
+            .fixed(&m.certificate_digest);
+    });
+    w.list(&filing.unreadable_facts, |w, u| {
+        w.str(&u.concept)
+            .str(&u.reason)
+            .u64(u.location.line as u64)
+            .u64(u.location.column as u64);
+    });
+    w.list(&filing.conflicting_repeats, |w, c| {
+        w.str(&c.concept)
+            .str(&c.context_ref)
+            .i128(c.first_value.mantissa)
+            .u8(c.first_value.scale)
+            .i128(c.second_value.mantissa)
+            .u8(c.second_value.scale);
+    });
+    let canonical = w.finish().map_err(|e| FormatError::Parse {
+        format: "filing_tieout_v1",
+        detail: format!("tie-out digest encoding failed: {e}"),
+    })?;
+    let digest = domain_digest(b"fa:filing-tieout:v1", &[&canonical]);
+
+    Ok(FilingTieOutReport {
+        format: filing.format,
+        book_known_ats,
+        total_facts,
+        mapped_facts,
+        agrees,
+        agrees_after_rounding,
+        differs,
+        not_mapped,
+        no_certified_row,
+        unreadable_facts: filing.unreadable_facts.clone(),
+        conflicting_repeats: filing.conflicting_repeats.clone(),
+        fact_results,
+        missing_filed_rows,
+        digest,
+    })
+}
+
+/// Canonical wire magic for offline-verifiable filing tie-out certificates
+/// (`fa-r8zg.47` item 6, verified independently by `fa-verify filing-tieout`).
+pub const FILING_TIEOUT_CERTIFICATE_FORMAT: &[u8] = b"fa:filing-tieout-certificate:v1";
+const FILING_TIEOUT_CERTIFICATE_DIGEST_DOMAIN: &[u8] = b"fa:filing-tieout-certificate-digest:v1";
+
+/// Inputs needed to emit a canonical `fa:filing-tieout-certificate:v1` artifact.
+#[derive(Clone, Debug)]
+pub struct FilingTieOutCertificateInput<'a> {
+    pub book_id: [u8; 16],
+    pub branch_id: [u8; 16],
+    pub filing_document_oid: [u8; 32],
+    pub filing_doc_kind: u8,
+    pub filing_doc_commit: [u8; 32],
+    /// When `Some`, embeds the filing's raw bytes (`filing_bytes_and_arithmetic`).
+    /// When `None`, marks the certificate `arithmetic_only`.
+    pub embedded_filing_bytes: Option<&'a [u8]>,
+    pub csv_layout: Option<&'a CsvFilingLayout>,
+    pub certified_rows: &'a [CertifiedBookRow],
+    pub mapping: &'a [FilingMappingRule],
+    pub report: &'a FilingTieOutReport,
+}
+
+fn write_period(w: &mut Writer, p: &FilingPeriod) {
+    match p {
+        FilingPeriod::Instant { date } => {
+            w.u8(1).str(date);
+        }
+        FilingPeriod::Duration {
+            start_date,
+            end_date,
+        } => {
+            w.u8(2).str(start_date).str(end_date);
+        }
+        FilingPeriod::Forever => {
+            w.u8(3);
+        }
+    }
+}
+
+fn write_decimals(w: &mut Writer, d: FilingDecimals) {
+    match d {
+        FilingDecimals::Inf => {
+            w.u8(0);
+        }
+        FilingDecimals::Finite(v) => {
+            w.u8(1).i32(v);
+        }
+    }
+}
+
+fn write_dims(w: &mut Writer, dims: &[FilingDimension]) {
+    let mut sorted: Vec<(&str, &str)> = dims
+        .iter()
+        .map(|d| {
+            (
+                d.axis.as_str(),
+                d.typed_value.as_deref().unwrap_or(d.member.as_str()),
+            )
+        })
+        .collect();
+    sorted.sort();
+    w.list(&sorted, |w, (axis, member)| {
+        w.str(axis).str(member);
+    });
+}
+
+/// Encode a canonical `fa:filing-tieout-certificate:v1` and its BLAKE3 digest.
+pub fn encode_filing_tieout_certificate(
+    input: &FilingTieOutCertificateInput<'_>,
+) -> Result<(Vec<u8>, [u8; 32]), FormatError> {
+    let format_tag: u8 = match input.report.format {
+        FilingFormat::Xbrl21Instance => 1,
+        FilingFormat::InlineXbrl => 2,
+        FilingFormat::CsvDeclared => 3,
+    };
+    let scope_tag: u8 = if input.embedded_filing_bytes.is_some() {
+        1
+    } else {
+        2
+    };
+    let mut w = Writer::new();
+    w.fixed(FILING_TIEOUT_CERTIFICATE_FORMAT)
+        .fixed(&input.book_id)
+        .fixed(&input.branch_id);
+    w.list(&input.report.book_known_ats, |w, &seq| {
+        w.u64(seq);
+    });
+    w.fixed(&input.filing_document_oid)
+        .u8(input.filing_doc_kind)
+        .fixed(&input.filing_doc_commit)
+        .u8(format_tag)
+        .u8(scope_tag);
+    w.opt(input.embedded_filing_bytes.as_ref(), |w, bytes| {
+        w.bytes(bytes);
+    });
+    if let Some(layout) = input.csv_layout {
+        let delim_byte = u8::try_from(layout.delimiter).map_err(|_| FormatError::Parse {
+            format: "filing_tieout_certificate_v1",
+            detail: format!("CSV delimiter `{}` must be ASCII", layout.delimiter),
+        })?;
+        w.u8(1)
+            .u8(delim_byte)
+            .u8(u8::from(layout.has_header))
+            .u32(layout.concept_col as u32)
+            .u32(layout.period_col as u32);
+        w.opt(layout.unit_col.as_ref(), |w, &c| {
+            w.u32(c as u32);
+        });
+        w.u32(layout.value_col as u32);
+        w.opt(layout.decimals_col.as_ref(), |w, &c| {
+            w.u32(c as u32);
+        });
+        w.opt(layout.scale_col.as_ref(), |w, &c| {
+            w.u32(c as u32);
+        });
+        w.opt(layout.sign_col.as_ref(), |w, &c| {
+            w.u32(c as u32);
+        });
+        w.list(&layout.dimension_cols, |w, (axis, col)| {
+            w.str(axis).u32(*col as u32);
+        });
+    } else {
+        w.u8(0);
+    }
+    w.list(input.certified_rows, |w, row| {
+        w.str(&row.row_key).str(&row.label);
+        write_period(w, &row.period);
+        w.str(&row.unit_code)
+            .i128(row.value.mantissa)
+            .u8(row.value.scale)
+            .u64(row.known_at)
+            .fixed(&row.certificate_digest);
+    });
+    w.list(input.mapping, |w, rule| {
+        w.str(&rule.concept);
+        w.opt(rule.period.as_ref(), write_period);
+        w.opt(rule.unit_code.as_ref(), |w, u| {
+            w.str(u);
+        });
+        write_dims(w, &rule.dimensions);
+        match &rule.target {
+            FilingMappingTarget::Row { row_key, sign } => {
+                w.u8(1).u8(u8::from(*sign >= 0)).str(row_key);
+            }
+            FilingMappingTarget::Formula { terms } => {
+                w.u8(2);
+                w.list(terms, |w, (sign, key)| {
+                    w.u8(u8::from(*sign >= 0)).str(key);
+                });
+            }
+        }
+    });
+    w.list(&input.report.fact_results, |w, fact| {
+        w.str(&fact.concept).str(&fact.context_ref);
+        w.opt(fact.period.as_ref(), write_period);
+        w.opt(fact.unit_code.as_ref(), |w, u| {
+            w.str(u);
+        });
+        write_dims(w, &fact.dimensions);
+        w.u8(u8::from(matches!(fact.outcome, FilingFactOutcome::NilFact)));
+        w.opt(fact.filed_value.as_ref(), |w, v| {
+            w.i128(v.mantissa).u8(v.scale);
+        });
+        w.opt(fact.decimals.as_ref(), |w, &d| {
+            write_decimals(w, d);
+        });
+        w.opt(fact.book_value.as_ref(), |w, v| {
+            w.i128(v.mantissa).u8(v.scale);
+        });
+        match &fact.outcome {
+            FilingFactOutcome::Agrees => {
+                w.u8(1);
+            }
+            FilingFactOutcome::AgreesAfterStatedRounding {
+                decimals,
+                delta_mantissa,
+                delta_scale,
+            } => {
+                w.u8(2)
+                    .i32(*decimals)
+                    .i128(*delta_mantissa)
+                    .u8(*delta_scale);
+            }
+            FilingFactOutcome::Differs {
+                delta_mantissa,
+                delta_scale,
+                ..
+            } => {
+                w.u8(3).i128(*delta_mantissa).u8(*delta_scale);
+            }
+            FilingFactOutcome::NotMapped => {
+                w.u8(4);
+            }
+            FilingFactOutcome::NoCertifiedRow { missing_row_keys } => {
+                w.u8(5);
+                w.list(missing_row_keys, |w, k| {
+                    w.str(k);
+                });
+            }
+            FilingFactOutcome::NilFact => {
+                w.u8(6);
+            }
+            FilingFactOutcome::NonNumeric => {
+                w.u8(7);
+            }
+        }
+        w.u64(fact.location.line as u64)
+            .u64(fact.location.column as u64);
+    });
+    w.list(&input.report.missing_filed_rows, |w, m| {
+        w.str(&m.row_key).str(&m.label);
+        write_period(w, &m.period);
+        w.str(&m.unit_code)
+            .i128(m.value.mantissa)
+            .u8(m.value.scale)
+            .u64(m.known_at)
+            .fixed(&m.certificate_digest);
+    });
+    w.list(&input.report.unreadable_facts, |w, u| {
+        w.str(&u.concept)
+            .str(&u.reason)
+            .u64(u.location.line as u64)
+            .u64(u.location.column as u64);
+    });
+    w.list(&input.report.conflicting_repeats, |w, c| {
+        w.str(&c.concept)
+            .str(&c.context_ref)
+            .i128(c.first_value.mantissa)
+            .u8(c.first_value.scale)
+            .i128(c.second_value.mantissa)
+            .u8(c.second_value.scale);
+    });
+    w.u64(input.report.total_facts)
+        .u64(input.report.mapped_facts)
+        .u64(input.report.agrees)
+        .u64(input.report.agrees_after_rounding)
+        .u64(input.report.differs)
+        .u64(input.report.not_mapped)
+        .u64(input.report.no_certified_row)
+        .fixed(&input.report.digest);
+    let bytes = w.finish().map_err(|e| FormatError::Parse {
+        format: "filing_tieout_certificate_v1",
+        detail: format!("certificate encoding failed: {e}"),
+    })?;
+    let digest = domain_digest(FILING_TIEOUT_CERTIFICATE_DIGEST_DOMAIN, &[&bytes]);
+    Ok((bytes, digest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3299,5 +6066,548 @@ mod tests {
             write_legacy_format_journal_xbrl_xml(&scoped),
             Err(FormatError::Parse { ref detail, .. }) if detail.contains("whole-book journal")
         ));
+    }
+
+    #[test]
+    fn a_real_filing_with_extensions_negative_decimals_and_inline_facts_is_read_whole() {
+        // 1. Real-world XBRL 2.1 filing with SEC CIK scheme, company extension
+        //    concepts (`acme:*`), IFRS concepts (`ifrs-full:*`), explicit and
+        //    typed dimensions, negative decimals (-6, -3), INF decimals, nil,
+        //    and a conflicting repeat.
+        let xbrl_21 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl
+  xmlns:xbrli="http://www.xbrl.org/2003/instance"
+  xmlns:xbrldi="http://xbrl.org/2006/xbrldi"
+  xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:us-gaap="http://fasb.org/us-gaap/2026"
+  xmlns:ifrs-full="http://xbrl.ifrs.org/taxonomy/2026"
+  xmlns:acme="http://acme.example.com/2026">
+  <xbrli:context id="c_fy2025">
+    <xbrli:entity>
+      <xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier>
+    </xbrli:entity>
+    <xbrli:period>
+      <xbrli:startDate>2025-01-01</xbrli:startDate>
+      <xbrli:endDate>2025-12-31</xbrli:endDate>
+    </xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c_fy2025_emea">
+    <xbrli:entity>
+      <xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier>
+      <xbrli:segment>
+        <xbrldi:explicitMember dimension="us-gaap:StatementGeographicalAxis">acme:EmeaMember</xbrldi:explicitMember>
+        <xbrldi:typedMember dimension="acme:ContractDimensionAxis"><acme:ContractId>C-88</acme:ContractId></xbrldi:typedMember>
+      </xbrli:segment>
+    </xbrli:entity>
+    <xbrli:period>
+      <xbrli:instant>2025-12-31</xbrli:instant>
+    </xbrli:period>
+  </xbrli:context>
+  <xbrli:unit id="u_usd">
+    <xbrli:measure>iso4217:USD</xbrli:measure>
+  </xbrli:unit>
+  <xbrli:unit id="u_eps">
+    <xbrli:divide>
+      <xbrli:unitNumerator><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unitNumerator>
+      <xbrli:unitDenominator><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unitDenominator>
+    </xbrli:divide>
+  </xbrli:unit>
+  <us-gaap:Revenues contextRef="c_fy2025" unitRef="u_usd" decimals="-6">425000000</us-gaap:Revenues>
+  <acme:SubscriptionBacklog contextRef="c_fy2025_emea" unitRef="u_usd" decimals="-3">1250000</acme:SubscriptionBacklog>
+  <ifrs-full:BasicEarningsLossPerShare contextRef="c_fy2025" unitRef="u_eps" decimals="INF">4.125</ifrs-full:BasicEarningsLossPerShare>
+  <acme:OptionalDisclosure contextRef="c_fy2025" unitRef="u_usd" xsi:nil="true"/>
+  <!-- Exact duplicate repeat is accepted; conflicting repeat is reported -->
+  <us-gaap:Revenues contextRef="c_fy2025" unitRef="u_usd" decimals="-6">425000000</us-gaap:Revenues>
+  <acme:SubscriptionBacklog contextRef="c_fy2025_emea" unitRef="u_usd" decimals="-3">1255000</acme:SubscriptionBacklog>
+</xbrli:xbrl>"#;
+        let doc = read_xbrl_filing(xbrl_21).expect("read XBRL 2.1 filing");
+        assert_eq!(doc.format, FilingFormat::Xbrl21Instance);
+        assert!(
+            doc.unreadable_facts.is_empty(),
+            "{:?}",
+            doc.unreadable_facts
+        );
+        assert_eq!(doc.contexts.len(), 2);
+        assert_eq!(doc.contexts["c_fy2025_emea"].dimensions.len(), 2);
+        assert_eq!(doc.units["u_eps"].display_code(), "USD/shares");
+        assert_eq!(doc.facts.len(), 6);
+        assert_eq!(doc.facts[0].concept, "us-gaap:Revenues");
+        assert_eq!(doc.facts[0].decimals, Some(FilingDecimals::Finite(-6)));
+        assert_eq!(
+            doc.facts[0].value,
+            Some(FilingValue {
+                mantissa: 425_000_000,
+                scale: 0
+            })
+        );
+        assert_eq!(doc.facts[1].concept, "acme:SubscriptionBacklog");
+        assert_eq!(doc.facts[1].decimals, Some(FilingDecimals::Finite(-3)));
+        assert_eq!(doc.facts[2].decimals, Some(FilingDecimals::Inf));
+        assert_eq!(
+            doc.facts[2].value,
+            Some(FilingValue {
+                mantissa: 4_125,
+                scale: 3
+            })
+        );
+        assert!(doc.facts[3].is_nil);
+        assert_eq!(doc.conflicting_repeats.len(), 1);
+        assert_eq!(
+            doc.conflicting_repeats[0].concept,
+            "acme:SubscriptionBacklog"
+        );
+
+        // Exact decimals-aware comparison (zero arbitrary tolerance):
+        // 425,499,999.99 agrees with 425,000,000 at decimals=-6, while
+        // 425,500,001.00 differs; INF demands exact equality.
+        assert!(matches!(
+            compare_filed_vs_book_value(
+                FilingValue {
+                    mantissa: 425_000_000,
+                    scale: 0
+                },
+                FilingDecimals::Finite(-6),
+                FilingValue {
+                    mantissa: 42_549_999_999,
+                    scale: 2
+                },
+            )
+            .unwrap(),
+            FilingValueComparison::AgreesAfterStatedRounding { decimals: -6, .. }
+        ));
+        assert!(matches!(
+            compare_filed_vs_book_value(
+                FilingValue {
+                    mantissa: 425_000_000,
+                    scale: 0
+                },
+                FilingDecimals::Finite(-6),
+                FilingValue {
+                    mantissa: 42_550_000_100,
+                    scale: 2
+                },
+            )
+            .unwrap(),
+            FilingValueComparison::Differs { .. }
+        ));
+        assert_eq!(
+            compare_filed_vs_book_value(
+                FilingValue {
+                    mantissa: 4_125,
+                    scale: 3
+                },
+                FilingDecimals::Inf,
+                FilingValue {
+                    mantissa: 4_125,
+                    scale: 3
+                },
+            )
+            .unwrap(),
+            FilingValueComparison::Agrees
+        );
+        assert!(matches!(
+            compare_filed_vs_book_value(
+                FilingValue {
+                    mantissa: 4_125,
+                    scale: 3
+                },
+                FilingDecimals::Inf,
+                FilingValue {
+                    mantissa: 4_126,
+                    scale: 3
+                },
+            )
+            .unwrap(),
+            FilingValueComparison::Differs { .. }
+        ));
+
+        // 2. Real Inline XBRL (XHTML) filing with scale, sign="-", formatting
+        //    commas, nested HTML spans, <ix:exclude>, and extension concepts.
+        let ixbrl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"
+      xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"
+      xmlns:xbrli="http://www.xbrl.org/2003/instance"
+      xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+      xmlns:us-gaap="http://fasb.org/us-gaap/2026"
+      xmlns:acme="http://acme.example.com/2026">
+<head><title>Acme 10-K</title></head>
+<body>
+  <ix:header>
+    <ix:resources>
+      <xbrli:context id="c_2025">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier>
+        </xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2025-01-01</xbrli:startDate>
+          <xbrli:endDate>2025-12-31</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+    </ix:resources>
+  </ix:header>
+  <table>
+    <tr>
+      <td>Adjusted loss (in thousands)</td>
+      <td>(<ix:nonFraction name="acme:AdjustedOperatingLoss" contextRef="c_2025" unitRef="usd" decimals="-3" scale="3" sign="-" format="ixt:numdotdecimal"><span>1,250.5</span><ix:exclude> note 4</ix:exclude></ix:nonFraction>)</td>
+    </tr>
+    <tr>
+      <td>Zero impairment</td>
+      <td><ix:nonFraction name="us-gaap:AssetImpairmentCharges" contextRef="c_2025" unitRef="usd" decimals="-3" scale="3" format="ixt:zerodash">-</ix:nonFraction></td>
+    </tr>
+  </table>
+</body>
+</html>"#;
+        let idoc = read_xbrl_filing(ixbrl).expect("read inline XBRL filing");
+        assert_eq!(idoc.format, FilingFormat::InlineXbrl);
+        assert!(
+            idoc.unreadable_facts.is_empty(),
+            "{:?}",
+            idoc.unreadable_facts
+        );
+        assert_eq!(idoc.facts.len(), 2);
+        assert_eq!(idoc.facts[0].concept, "acme:AdjustedOperatingLoss");
+        assert_eq!(
+            idoc.facts[0].value,
+            Some(FilingValue {
+                mantissa: -1_250_500,
+                scale: 0
+            })
+        );
+        assert_eq!(idoc.facts[0].decimals, Some(FilingDecimals::Finite(-3)));
+        assert_eq!(idoc.facts[0].scale_attr, Some(3));
+        assert_eq!(idoc.facts[0].sign_attr.as_deref(), Some("-"));
+        assert_eq!(
+            idoc.facts[1].value,
+            Some(FilingValue {
+                mantissa: 0,
+                scale: 0
+            })
+        );
+    }
+
+    #[test]
+    fn an_unreadable_fact_is_reported_with_its_location_never_skipped() {
+        let xml_with_errors = "<xbrli:xbrl xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:iso4217=\"http://www.xbrl.org/2003/iso4217\" xmlns:acme=\"http://acme.example.com/2026\">\n\
+  <xbrli:context id=\"c1\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>\n\
+  <xbrli:unit id=\"usd\"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>\n\
+  <acme:GoodFact contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">500</acme:GoodFact>\n\
+  <acme:BadNumber contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">N/A</acme:BadNumber>\n\
+  <acme:BadDecimals contextRef=\"c1\" unitRef=\"usd\" decimals=\"approx\">500</acme:BadDecimals>\n\
+  <acme:MissingContext contextRef=\"c_missing\" unitRef=\"usd\" decimals=\"0\">500</acme:MissingContext>\n\
+</xbrli:xbrl>\n";
+        let doc = read_xbrl_filing(xml_with_errors)
+            .expect("filing parses with unreadable facts reported");
+        assert_eq!(doc.facts.len(), 1);
+        assert_eq!(doc.facts[0].concept, "acme:GoodFact");
+        assert_eq!(doc.unreadable_facts.len(), 3, "{:?}", doc.unreadable_facts);
+        assert_eq!(doc.unreadable_facts[0].concept, "acme:BadNumber");
+        assert_eq!(doc.unreadable_facts[0].location.line, 5);
+        assert_eq!(doc.unreadable_facts[0].location.column, 3);
+        assert_eq!(doc.unreadable_facts[1].concept, "acme:BadDecimals");
+        assert_eq!(doc.unreadable_facts[1].location.line, 6);
+        assert_eq!(doc.unreadable_facts[2].concept, "acme:MissingContext");
+        assert_eq!(doc.unreadable_facts[2].location.line, 7);
+
+        let ixbrl_with_errors = "<html xmlns:ix=\"http://www.xbrl.org/2013/inlineXBRL\" xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:iso4217=\"http://www.xbrl.org/2003/iso4217\" xmlns:acme=\"http://acme.example.com/2026\">\n\
+<body>\n\
+  <ix:header><ix:resources>\n\
+    <xbrli:context id=\"c1\"><xbrli:entity><xbrli:identifier scheme=\"s\">1</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>\n\
+    <xbrli:unit id=\"usd\"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>\n\
+  </ix:resources></ix:header>\n\
+  <ix:nonFraction name=\"acme:BadScale\" contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\" scale=\"999\">10</ix:nonFraction>\n\
+  <ix:nonFraction name=\"acme:BadSign\" contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\" sign=\"+\">10</ix:nonFraction>\n\
+</body></html>\n";
+        let idoc =
+            read_xbrl_filing(ixbrl_with_errors).expect("inline filing reports unreadable facts");
+        assert!(idoc.facts.is_empty());
+        assert_eq!(
+            idoc.unreadable_facts.len(),
+            2,
+            "{:?}",
+            idoc.unreadable_facts
+        );
+        assert_eq!(idoc.unreadable_facts[0].concept, "acme:BadScale");
+        assert_eq!(idoc.unreadable_facts[0].location.line, 7);
+        assert_eq!(idoc.unreadable_facts[1].concept, "acme:BadSign");
+        assert_eq!(idoc.unreadable_facts[1].location.line, 8);
+
+        // Multi-byte UTF-8 unreadable snippet > 120 bytes must truncate cleanly on char boundary.
+        let wide_bad = "€".repeat(60); // 180 UTF-8 bytes
+        let utf8_xml = format!(
+            "<xbrli:xbrl xmlns:xbrli=\"http://www.xbrl.org/2003/instance\" xmlns:iso4217=\"http://www.xbrl.org/2003/iso4217\" xmlns:acme=\"http://acme.example.com/2026\">\n\
+  <xbrli:context id=\"c1\"><xbrli:entity><xbrli:identifier scheme=\"s\">1</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>\n\
+  <xbrli:unit id=\"usd\"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>\n\
+  <acme:WideBad contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">{wide_bad}</acme:WideBad>\n\
+</xbrli:xbrl>\n"
+        );
+        let udoc =
+            read_xbrl_filing(&utf8_xml).expect("multi-byte UTF-8 unreadable fact never panics");
+        assert_eq!(udoc.unreadable_facts.len(), 1);
+        assert!(udoc.unreadable_facts[0].raw_snippet.ends_with("..."));
+    }
+
+    #[test]
+    fn filing_tieout_checks_agree_rounding_differ_not_mapped_no_certified_row_and_missing_both_directions()
+     {
+        let xbrl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl
+  xmlns:xbrli="http://www.xbrl.org/2003/instance"
+  xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+  xmlns:us-gaap="http://fasb.org/us-gaap/2026"
+  xmlns:acme="http://acme.example.com/2026">
+  <xbrli:context id="c_fy2025">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-12-31</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c_end2025">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+  <us-gaap:Revenues contextRef="c_fy2025" unitRef="usd" decimals="-3">1000000</us-gaap:Revenues>
+  <us-gaap:GrossProfit contextRef="c_fy2025" unitRef="usd" decimals="INF">600000.00</us-gaap:GrossProfit>
+  <us-gaap:Assets contextRef="c_end2025" unitRef="usd" decimals="-3">500000</us-gaap:Assets>
+  <acme:CustomMetric contextRef="c_fy2025" unitRef="usd" decimals="0">42</acme:CustomMetric>
+  <us-gaap:Debt contextRef="c_end2025" unitRef="usd" decimals="0">250000</us-gaap:Debt>
+</xbrli:xbrl>"#;
+        let doc = read_xbrl_filing(xbrl).expect("parse XBRL filing");
+        let fy2025 = FilingPeriod::Duration {
+            start_date: "2025-01-01".into(),
+            end_date: "2025-12-31".into(),
+        };
+        let end2025 = FilingPeriod::Instant {
+            date: "2025-12-31".into(),
+        };
+        let mapping = vec![
+            FilingMappingRule {
+                concept: "us-gaap:Revenues".into(),
+                period: None,
+                unit_code: Some("USD".into()),
+                dimensions: Vec::new(),
+                target: FilingMappingTarget::Row {
+                    row_key: "revenue".into(),
+                    sign: 1,
+                },
+            },
+            FilingMappingRule {
+                concept: "us-gaap:GrossProfit".into(),
+                period: None,
+                unit_code: Some("USD".into()),
+                dimensions: Vec::new(),
+                target: FilingMappingTarget::Formula {
+                    terms: vec![(1, "revenue".into()), (-1, "cogs".into())],
+                },
+            },
+            FilingMappingRule {
+                concept: "us-gaap:Assets".into(),
+                period: None,
+                unit_code: Some("USD".into()),
+                dimensions: Vec::new(),
+                target: FilingMappingTarget::Row {
+                    row_key: "total_assets".into(),
+                    sign: 1,
+                },
+            },
+            FilingMappingRule {
+                concept: "us-gaap:Debt".into(),
+                period: None,
+                unit_code: Some("USD".into()),
+                dimensions: Vec::new(),
+                target: FilingMappingTarget::Row {
+                    row_key: "long_term_debt".into(),
+                    sign: 1,
+                },
+            },
+        ];
+        // Certified book rows at known_at = 10:
+        // - revenue = 1,000,400.00 (agrees with 1,000,000 at decimals=-3 after stated rounding)
+        // - cogs    =   400,400.00 (revenue - cogs = 600,000.00 exact match for GrossProfit INF)
+        // - total_assets = 500,600.00 (differs from 500,000 at decimals=-3 by 600 > 500 half-ulp!)
+        // - total_equity = 250,000.00 (omitted from filing -> reported in missing_filed_rows!)
+        // - long_term_debt not present in certified_rows -> NoCertifiedRow!
+        let rows = vec![
+            CertifiedBookRow {
+                row_key: "revenue".into(),
+                label: "Total Revenue".into(),
+                period: fy2025.clone(),
+                unit_code: "USD".into(),
+                value: FilingValue {
+                    mantissa: 100_040_000,
+                    scale: 2,
+                },
+                known_at: 10,
+                certificate_digest: [0x11; 32],
+            },
+            CertifiedBookRow {
+                row_key: "cogs".into(),
+                label: "Cost of Sales".into(),
+                period: fy2025,
+                unit_code: "USD".into(),
+                value: FilingValue {
+                    mantissa: 40_040_000,
+                    scale: 2,
+                },
+                known_at: 10,
+                certificate_digest: [0x11; 32],
+            },
+            CertifiedBookRow {
+                row_key: "total_assets".into(),
+                label: "Total Assets".into(),
+                period: end2025.clone(),
+                unit_code: "USD".into(),
+                value: FilingValue {
+                    mantissa: 50_060_000,
+                    scale: 2,
+                },
+                known_at: 10,
+                certificate_digest: [0x22; 32],
+            },
+            CertifiedBookRow {
+                row_key: "total_equity".into(),
+                label: "Total Equity".into(),
+                period: end2025,
+                unit_code: "USD".into(),
+                value: FilingValue {
+                    mantissa: 25_000_000,
+                    scale: 2,
+                },
+                known_at: 10,
+                certificate_digest: [0x22; 32],
+            },
+        ];
+
+        let report = tie_out_filing(&doc, &mapping, &rows).expect("tie out filing");
+        assert_eq!(report.book_known_ats, vec![10]);
+        assert_eq!(report.total_facts, 5);
+        assert_eq!(report.mapped_facts, 4);
+        assert_eq!(report.mapped_share_bps(), 8_000);
+        assert_eq!(report.agrees, 1);
+        assert_eq!(report.agrees_after_rounding, 1);
+        assert_eq!(report.differs, 1);
+        assert_eq!(report.not_mapped, 1);
+        assert_eq!(report.no_certified_row, 1);
+        assert!(!report.is_clean());
+        assert_eq!(report.missing_filed_rows.len(), 1);
+        assert_eq!(report.missing_filed_rows[0].row_key, "total_equity");
+        assert_eq!(
+            report.fact_results[0].outcome,
+            FilingFactOutcome::AgreesAfterStatedRounding {
+                decimals: -3,
+                delta_mantissa: -40_000,
+                delta_scale: 2,
+            }
+        );
+        assert_eq!(report.fact_results[1].outcome, FilingFactOutcome::Agrees);
+        assert!(matches!(
+            report.fact_results[2].outcome,
+            FilingFactOutcome::Differs {
+                delta_mantissa: -60_000,
+                delta_scale: 2,
+                ..
+            }
+        ));
+        assert_eq!(report.fact_results[3].outcome, FilingFactOutcome::NotMapped);
+        assert_eq!(
+            report.fact_results[4].outcome,
+            FilingFactOutcome::NoCertifiedRow {
+                missing_row_keys: vec!["long_term_debt".into()]
+            }
+        );
+        assert_eq!(report.log_lines().len(), 5);
+
+        // Restatement version pinning: after restatement at known_at = 25 moving
+        // total_assets to 500,000.00, the filing now agrees at known_at = 25.
+        let mut restated = rows.clone();
+        restated[2].value = FilingValue {
+            mantissa: 50_000_000,
+            scale: 2,
+        };
+        restated[2].known_at = 25;
+        let report_v2 = tie_out_filing(&doc, &mapping, &restated).expect("restated tie out");
+        assert_eq!(report_v2.book_known_ats, vec![10, 25]);
+        assert_eq!(report_v2.differs, 0);
+        assert_eq!(report_v2.fact_results[2].outcome, FilingFactOutcome::Agrees);
+    }
+
+    #[test]
+    fn csv_declared_layout_filing_reads_and_reports_unreadable_rows_with_location() {
+        let csv = "\
+concept,period,unit,amount,decimals,scale,sign,segment\n\
+us-gaap:Revenues,2025-01-01..2025-12-31,USD,\"1,250.5\",-3,3,,EMEA\n\
+us-gaap:Assets,2025-12-31,USD,500,-3,3,,\n\
+acme:BadNumber,2025-12-31,USD,TBD,0,0,,\n\
+us-gaap:Assets,2025-12-31,USD,505,-3,3,,\n";
+        let layout = CsvFilingLayout {
+            delimiter: ',',
+            has_header: true,
+            concept_col: 0,
+            period_col: 1,
+            unit_col: Some(2),
+            value_col: 3,
+            decimals_col: Some(4),
+            scale_col: Some(5),
+            sign_col: Some(6),
+            dimension_cols: vec![("us-gaap:StatementGeographicalAxis".into(), 7)],
+        };
+        let doc = read_csv_filing(csv, &layout).expect("read CSV filing");
+        assert_eq!(doc.format, FilingFormat::CsvDeclared);
+        assert_eq!(doc.facts.len(), 3);
+        assert_eq!(
+            doc.facts[0].value,
+            Some(FilingValue {
+                mantissa: 1_250_500,
+                scale: 0,
+            })
+        );
+        assert_eq!(doc.unreadable_facts.len(), 1);
+        assert_eq!(doc.unreadable_facts[0].concept, "acme:BadNumber");
+        assert_eq!(doc.unreadable_facts[0].location.line, 4);
+        assert_eq!(doc.conflicting_repeats.len(), 1);
+        assert_eq!(doc.conflicting_repeats[0].concept, "us-gaap:Assets");
+    }
+
+    #[test]
+    fn public_record_fixture_instance_xml_ties_out_with_honest_mapped_share() {
+        let xml = include_str!("../../../tools/case-fetch/fixtures/docs/instance.xml");
+        let doc = read_xbrl_filing(xml).expect("parse public-record XBRL fixture");
+        assert!(doc.unreadable_facts.is_empty());
+        assert_eq!(doc.facts.len(), 2);
+
+        let end2022 = FilingPeriod::Instant {
+            date: "2022-12-31".into(),
+        };
+        // Mapping only the undimensioned us-gaap:Assets leaves the dimensioned
+        // restatement adjustment unmapped (50.00% mapped share = 5000 bps).
+        let partial_map = vec![FilingMappingRule {
+            concept: "us-gaap:Assets".into(),
+            period: None,
+            unit_code: Some("USD".into()),
+            dimensions: Vec::new(),
+            target: FilingMappingTarget::Row {
+                row_key: "total_assets".into(),
+                sign: 1,
+            },
+        }];
+        let rows = vec![CertifiedBookRow {
+            row_key: "total_assets".into(),
+            label: "Total Assets".into(),
+            period: end2022,
+            unit_code: "USD".into(),
+            value: FilingValue {
+                mantissa: 161_633_410_000,
+                scale: 2,
+            },
+            known_at: 42,
+            certificate_digest: [0x33; 32],
+        }];
+        let report = tie_out_filing(&doc, &partial_map, &rows).expect("tie out public fixture");
+        assert_eq!(report.total_facts, 2);
+        assert_eq!(report.mapped_facts, 1);
+        assert_eq!(report.mapped_share_bps(), 5_000);
+        assert_eq!(report.agrees_after_rounding, 1);
+        assert_eq!(report.not_mapped, 1);
+        assert!(report.is_clean());
     }
 }
