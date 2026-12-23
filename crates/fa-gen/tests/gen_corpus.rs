@@ -13,7 +13,7 @@ use asupersync::Budget;
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use fa_gen::{GenConfig, GeneratedCorpus, ScenarioKind, generate};
 use fa_journal::evidence::{Document, add_document};
-use fa_journal::policy::{ApprovalRequest, Approved, record_approval};
+use fa_journal::policy::{ApprovalRequest, Approved};
 use fa_journal::*;
 use fa_lantern::cutoff::PeriodBoundary;
 use fa_lantern::digits::FirstDigit;
@@ -35,6 +35,9 @@ use fgdb_crypto::Hasher;
 use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+#[path = "../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
 
 const PREPARER: VId = VId(7);
 const REVIEWER: VId = VId(8);
@@ -341,8 +344,8 @@ fn post_corpus(corpus: GeneratedCorpus) -> PostedScenario {
                 role: 0,
             };
             let approved = runtime
-                .block_on(async { record_approval(db, &ctx, &book, req).await })
-                .expect("record_approval")
+                .block_on(signed_approval::approve(db, &ctx, &book, req, None))
+                .expect("signed approval")
                 .expect("self-approval recorded");
             let self_approval = match approved {
                 Approved::Recorded { approval, .. }
@@ -368,8 +371,8 @@ fn post_corpus(corpus: GeneratedCorpus) -> PostedScenario {
                 role: 0,
             };
             let approved = runtime
-                .block_on(async { record_approval(db, &ctx, &book, req).await })
-                .expect("record_approval")
+                .block_on(signed_approval::approve(db, &ctx, &book, req, None))
+                .expect("signed approval")
                 .expect("reviewer approval admitted");
             match approved {
                 Approved::Recorded { approval, .. }

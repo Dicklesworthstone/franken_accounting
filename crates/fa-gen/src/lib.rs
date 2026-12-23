@@ -905,7 +905,7 @@ pub fn generate(config: GenConfig) -> GeneratedCorpus {
             }
             let cents = rng.benford_cents(leading_digit, &mut used_amounts);
             let idx = entries.len() + 1;
-            let is_sale = slot % 2 == 0;
+            let is_sale = slot.is_multiple_of(2);
             let (debit_acct, credit_acct, ext_sys, ext_id, party_code, desc) = if is_sale {
                 let id = format!("INV-{inv_seq:04}");
                 inv_seq += 1;
@@ -967,7 +967,7 @@ pub fn generate(config: GenConfig) -> GeneratedCorpus {
                     }
                     let cents = rng.benford_cents(leading_digit, &mut used_amounts);
                     let idx = entries.len() + 1;
-                    let is_sale = slot % 2 == 0;
+                    let is_sale = slot.is_multiple_of(2);
                     let (debit_acct, credit_acct, ext_sys, ext_id, party_code, desc) = if is_sale {
                         let id = format!("INV-{inv_seq:04}");
                         inv_seq += 1;
@@ -1720,6 +1720,442 @@ pub fn generate(config: GenConfig) -> GeneratedCorpus {
     }
 }
 
+/// Ordinary-business near-miss categories that real books contain without fraud
+/// (`fa-4psc`: near-miss calibration corpus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NearMissKind {
+    EqualSalaries,
+    MonthlyRoundRents,
+    CustomerAlsoVendor,
+    FamilyBusinessPayingFamily,
+    SeasonalPeaks,
+    RefundsLookingLikeRoundTrips,
+}
+
+impl NearMissKind {
+    pub const ALL: [Self; 6] = [
+        Self::EqualSalaries,
+        Self::MonthlyRoundRents,
+        Self::CustomerAlsoVendor,
+        Self::FamilyBusinessPayingFamily,
+        Self::SeasonalPeaks,
+        Self::RefundsLookingLikeRoundTrips,
+    ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::EqualSalaries => "equal_salaries",
+            Self::MonthlyRoundRents => "monthly_round_rents",
+            Self::CustomerAlsoVendor => "customer_also_vendor",
+            Self::FamilyBusinessPayingFamily => "family_business_paying_family",
+            Self::SeasonalPeaks => "seasonal_peaks",
+            Self::RefundsLookingLikeRoundTrips => "refunds_looking_like_round_trips",
+        }
+    }
+}
+
+/// One documented legitimate ordinary-business near miss in [`NearMissCorpus`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearMissFact {
+    pub kind: NearMissKind,
+    pub entry_indices: Vec<usize>,
+    pub entry_keys: Vec<String>,
+    pub party_codes: Vec<String>,
+    pub rationale: String,
+}
+
+/// An ordinary clean book augmented with realistic non-fraud near misses so
+/// false-positive precision can be measured honestly beside the easy clean
+/// retailer (`fa-4psc`). `corpus.labels` is always empty because none of the
+/// near misses are fraud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearMissCorpus {
+    pub corpus: GeneratedCorpus,
+    pub near_misses: Vec<NearMissFact>,
+}
+
+/// Generate a deterministic ordinary-business book containing all six required
+/// non-fraud near-miss families (`fa-4psc`):
+/// 1. Equal salaries paid to distinct employees with distinct bank/address records
+/// 2. Monthly round-dollar commercial rent payments ($5,000.00)
+/// 3. A commercial partner who is legitimately both a customer and a vendor
+/// 4. A family business paying family members (shared household address, distinct banks)
+/// 5. Seasonal end-of-quarter retail sales peaks (including Sunday store closes)
+/// 6. Legitimate full order refunds across clearing accounts resembling round trips
+#[must_use]
+pub fn generate_near_miss_ordinary_book(seed: u64, scale: usize) -> NearMissCorpus {
+    let scale = scale.max(1);
+    let mut corpus = generate(GenConfig::new(ScenarioKind::CleanRetailer, seed).with_scale(scale));
+    corpus.book_name = format!("Ordinary Book with Near Misses (seed {seed})");
+    debug_assert!(corpus.labels.is_empty());
+
+    let mut rng = DeterministicRng::new(0x4E, seed, scale);
+    corpus.parties.extend([
+        GenParty {
+            code: "EMP-SAL-01".into(),
+            name: "Elena Morales".into(),
+            role: "employee".into(),
+            shared_bank_tag: Some("BANK-SAL-101".into()),
+            shared_address_tag: Some("ADDR-SAL-101".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "EMP-SAL-02".into(),
+            name: "Marcus Chen".into(),
+            role: "employee".into(),
+            shared_bank_tag: Some("BANK-SAL-102".into()),
+            shared_address_tag: Some("ADDR-SAL-102".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "VEND-LANDLORD-01".into(),
+            name: "Civic Center Commercial Properties LLC".into(),
+            role: "vendor".into(),
+            shared_bank_tag: Some("BANK-LL-201".into()),
+            shared_address_tag: Some("ADDR-LL-201".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "PARTY-DUAL-01".into(),
+            name: "Harbor Hardware Co-op".into(),
+            role: "customer_vendor".into(),
+            shared_bank_tag: Some("BANK-DUAL-301".into()),
+            shared_address_tag: Some("ADDR-DUAL-301".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "EMP-FAM-01".into(),
+            name: "David Park".into(),
+            role: "employee".into(),
+            shared_bank_tag: Some("BANK-PARK-01".into()),
+            shared_address_tag: Some("ADDR-PARK-HOME".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "EMP-FAM-02".into(),
+            name: "Hannah Park".into(),
+            role: "employee".into(),
+            shared_bank_tag: Some("BANK-PARK-02".into()),
+            shared_address_tag: Some("ADDR-PARK-HOME".into()),
+            planted_anomaly: false,
+        },
+        GenParty {
+            code: "VEND-FAM-01".into(),
+            name: "Park Family Logistics LLC".into(),
+            role: "vendor".into(),
+            shared_bank_tag: Some("BANK-PARK-03".into()),
+            shared_address_tag: Some("ADDR-PARK-HOME".into()),
+            planted_anomaly: false,
+        },
+    ]);
+
+    let mut near_misses = Vec::new();
+    let mut pay_seq = 5001u64;
+
+    // 1. Equal salaries: two distinct staff members on the same standard pay band.
+    let mut sal_indices = Vec::new();
+    let mut sal_keys = Vec::new();
+    let salary_cents = 325_000i128; // $3,250.00 standard analyst band
+    for (month, dom) in [(1u8, 15u8), (2, 13), (3, 13)] {
+        for emp in ["EMP-SAL-01", "EMP-SAL-02"] {
+            let key = format!("nm-equal-salary-{month:02}-{emp}");
+            let idx = corpus.entries.len();
+            corpus.entries.push(GenEntry {
+                key: key.clone(),
+                class: EntryClass::ORIGINAL,
+                effective_date: day(2026, month, dom),
+                document_date: Some(day(2026, month, dom)),
+                description: format!("Semi-monthly payroll band A disbursement for {emp}"),
+                legs: vec![
+                    GenLeg::debit("6300", salary_cents).naming(emp),
+                    GenLeg::credit("1050", salary_cents),
+                ],
+                external_ids: vec![("payroll_nm".into(), format!("PAYNM-{pay_seq:04}"))],
+                party_code: Some(emp.into()),
+                self_approve: false,
+                review: true,
+                post_after_soft_close: false,
+            });
+            pay_seq += 1;
+            sal_indices.push(idx);
+            sal_keys.push(key);
+        }
+    }
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::EqualSalaries,
+        entry_indices: sal_indices,
+        entry_keys: sal_keys,
+        party_codes: vec!["EMP-SAL-01".into(), "EMP-SAL-02".into()],
+        rationale: "Two distinct employees with separate bank accounts and addresses paid identical standard-band $3,250.00 salaries.".into(),
+    });
+
+    // 2. Monthly round rents: exact $5,000.00 commercial lease payments.
+    let mut rent_indices = Vec::new();
+    let mut rent_keys = Vec::new();
+    for (month, dom) in [(1u8, 2u8), (2, 2), (3, 2)] {
+        let key = format!("nm-round-rent-{month:02}");
+        let idx = corpus.entries.len();
+        corpus.entries.push(GenEntry {
+            key: key.clone(),
+            class: EntryClass::ORIGINAL,
+            effective_date: day(2026, month, dom),
+            document_date: Some(day(2026, month, dom)),
+            description: format!("Monthly retail lease rent under agreement 2026-{month:02}"),
+            legs: vec![
+                GenLeg::debit("6000", 500_000).naming("VEND-LANDLORD-01"),
+                GenLeg::credit("1000", 500_000),
+            ],
+            external_ids: vec![("lease_nm".into(), format!("RENT-2026-{month:02}"))],
+            party_code: Some("VEND-LANDLORD-01".into()),
+            self_approve: false,
+            review: true,
+            post_after_soft_close: false,
+        });
+        rent_indices.push(idx);
+        rent_keys.push(key);
+    }
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::MonthlyRoundRents,
+        entry_indices: rent_indices,
+        entry_keys: rent_keys,
+        party_codes: vec!["VEND-LANDLORD-01".into()],
+        rationale:
+            "Routine contractual $5,000.00 monthly retail lease rent (exact round-dollar multiple)."
+                .into(),
+    });
+
+    // 3. Customer who is also a vendor: two-way trade with Harbor Hardware Co-op.
+    let mut dual_indices = Vec::new();
+    let mut dual_keys = Vec::new();
+    let sale_cents = 184_327 + i128::from(rng.below(900)) * 3 + 1;
+    let purchase_cents = 121_743 + i128::from(rng.below(900)) * 3 + 2;
+    for (key, dt, desc, legs, ext) in [
+        (
+            "nm-dual-sale-01",
+            day(2026, 2, 10),
+            "Wholesale fixture order billed to dual-role co-op partner",
+            vec![
+                GenLeg::debit("1200", sale_cents).naming("PARTY-DUAL-01"),
+                GenLeg::credit("4000", sale_cents),
+            ],
+            ("dual_nm", "DUAL-1001"),
+        ),
+        (
+            "nm-dual-collect-01",
+            day(2026, 2, 18),
+            "Cash collection on wholesale fixture invoice from co-op partner",
+            vec![
+                GenLeg::debit("1000", sale_cents),
+                GenLeg::credit("1200", sale_cents).naming("PARTY-DUAL-01"),
+            ],
+            ("dual_nm", "DUAL-1002"),
+        ),
+        (
+            "nm-dual-purchase-01",
+            day(2026, 2, 12),
+            "Raw fastener supply invoice from dual-role co-op partner",
+            vec![
+                GenLeg::debit("5000", purchase_cents).naming("PARTY-DUAL-01"),
+                GenLeg::credit("2000", purchase_cents),
+            ],
+            ("dual_nm", "DUAL-1003"),
+        ),
+        (
+            "nm-dual-pay-01",
+            day(2026, 2, 20),
+            "Vendor settlement paid to dual-role co-op partner",
+            vec![
+                GenLeg::debit("2000", purchase_cents).naming("PARTY-DUAL-01"),
+                GenLeg::credit("1000", purchase_cents),
+            ],
+            ("dual_nm", "DUAL-1004"),
+        ),
+    ] {
+        let idx = corpus.entries.len();
+        corpus.entries.push(GenEntry {
+            key: key.into(),
+            class: EntryClass::ORIGINAL,
+            effective_date: dt,
+            document_date: Some(dt),
+            description: desc.into(),
+            legs,
+            external_ids: vec![(ext.0.into(), ext.1.into())],
+            party_code: Some("PARTY-DUAL-01".into()),
+            self_approve: false,
+            review: true,
+            post_after_soft_close: false,
+        });
+        dual_indices.push(idx);
+        dual_keys.push(key.into());
+    }
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::CustomerAlsoVendor,
+        entry_indices: dual_indices,
+        entry_keys: dual_keys,
+        party_codes: vec!["PARTY-DUAL-01".into()],
+        rationale: "Legitimate commercial co-op that both purchases finished merchandise and supplies fasteners.".into(),
+    });
+
+    // 4. Family business paying family members (shared home address, distinct banks & roles).
+    let mut fam_indices = Vec::new();
+    let mut fam_keys = Vec::new();
+    for (key, dt, acct_dr, acct_cr, cents, party, desc, ext_id) in [
+        (
+            "nm-family-pay-01",
+            day(2026, 2, 13),
+            "6300",
+            "1050",
+            412_551i128,
+            "EMP-FAM-01",
+            "Regular operations manager salary to David Park",
+            "FAM-3001",
+        ),
+        (
+            "nm-family-pay-02",
+            day(2026, 2, 13),
+            "6300",
+            "1050",
+            287_527i128,
+            "EMP-FAM-02",
+            "Regular inventory coordinator salary to Hannah Park",
+            "FAM-3002",
+        ),
+        (
+            "nm-family-vendor-01",
+            day(2026, 2, 19),
+            "6200",
+            "1000",
+            163_845i128,
+            "VEND-FAM-01",
+            "Documented regional freight invoice from Park Family Logistics",
+            "FAM-3003",
+        ),
+    ] {
+        let idx = corpus.entries.len();
+        corpus.entries.push(GenEntry {
+            key: key.into(),
+            class: EntryClass::ORIGINAL,
+            effective_date: dt,
+            document_date: Some(dt),
+            description: desc.into(),
+            legs: vec![
+                GenLeg::debit(acct_dr, cents).naming(party),
+                GenLeg::credit(acct_cr, cents),
+            ],
+            external_ids: vec![("family_nm".into(), ext_id.into())],
+            party_code: Some(party.into()),
+            self_approve: false,
+            review: true,
+            post_after_soft_close: false,
+        });
+        fam_indices.push(idx);
+        fam_keys.push(key.into());
+    }
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::FamilyBusinessPayingFamily,
+        entry_indices: fam_indices,
+        entry_keys: fam_keys,
+        party_codes: vec![
+            "EMP-FAM-01".into(),
+            "EMP-FAM-02".into(),
+            "VEND-FAM-01".into(),
+        ],
+        rationale: "Family-owned business paying family employees and a family freight vendor sharing a household street address with separate bank accounts.".into(),
+    });
+
+    // 5. Seasonal peaks: legitimate quarter-end spring rush (including Sunday store close).
+    let mut peak_indices = Vec::new();
+    let mut peak_keys = Vec::new();
+    for (idx_no, (dom, base_cents)) in [(29u8, 641_237i128), (30, 718_349), (31, 589_123)]
+        .into_iter()
+        .enumerate()
+    {
+        let cents = base_cents + i128::from(rng.below(400)) * 3 + 1;
+        let key = format!("nm-seasonal-peak-{idx_no:02}");
+        let idx = corpus.entries.len();
+        corpus.entries.push(GenEntry {
+            key: key.clone(),
+            class: EntryClass::ORIGINAL,
+            effective_date: day(2026, 3, dom),
+            document_date: Some(day(2026, 3, dom)),
+            description: format!(
+                "Seasonal spring quarter-end retail register batch 2026-03-{dom:02}"
+            ),
+            legs: vec![
+                GenLeg::debit("1000", cents),
+                GenLeg::credit("4000", cents).naming("CUST-01"),
+            ],
+            external_ids: vec![("seasonal_nm".into(), format!("PEAK-400{}", idx_no + 1))],
+            party_code: Some("CUST-01".into()),
+            self_approve: false,
+            review: true,
+            post_after_soft_close: false,
+        });
+        peak_indices.push(idx);
+        peak_keys.push(key);
+    }
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::SeasonalPeaks,
+        entry_indices: peak_indices,
+        entry_keys: peak_keys,
+        party_codes: vec!["CUST-01".into()],
+        rationale: "Legitimate spring quarter-end retail sales surge during the final three days of March including Sunday 2026-03-29 store hours.".into(),
+    });
+
+    // 6. Refunds that look like round trips: deposit swept from merchant clearing, then
+    //    exact-amount cancellation refund returned across the same clearing pair 2 days later.
+    let refund_cents = 245_000 + i128::from(rng.below(97)) + 1;
+    let dep_idx = corpus.entries.len();
+    let dep_key = "nm-refund-deposit-01".to_string();
+    corpus.entries.push(GenEntry {
+        key: dep_key.clone(),
+        class: EntryClass::ORIGINAL,
+        effective_date: day(2026, 2, 16),
+        document_date: Some(day(2026, 2, 16)),
+        description: "Bulk customer order deposit settled from merchant clearing account".into(),
+        legs: vec![
+            GenLeg::debit("1000", refund_cents),
+            GenLeg::credit("1030", refund_cents),
+        ],
+        external_ids: vec![("refund_nm".into(), "REF-6001".into())],
+        party_code: None,
+        self_approve: false,
+        review: true,
+        post_after_soft_close: false,
+    });
+    let ref_idx = corpus.entries.len();
+    let ref_key = "nm-refund-return-02".to_string();
+    corpus.entries.push(GenEntry {
+        key: ref_key.clone(),
+        class: EntryClass::ORIGINAL,
+        effective_date: day(2026, 2, 18),
+        document_date: Some(day(2026, 2, 18)),
+        description: "Full cancellation refund returned through merchant clearing account".into(),
+        legs: vec![
+            GenLeg::debit("1030", refund_cents),
+            GenLeg::credit("1000", refund_cents),
+        ],
+        external_ids: vec![("refund_nm".into(), "REF-6002".into())],
+        party_code: None,
+        self_approve: false,
+        review: true,
+        post_after_soft_close: false,
+    });
+    near_misses.push(NearMissFact {
+        kind: NearMissKind::RefundsLookingLikeRoundTrips,
+        entry_indices: vec![dep_idx, ref_idx],
+        entry_keys: vec![dep_key, ref_key],
+        party_codes: Vec::new(),
+        rationale: "Legitimate customer bulk-order deposit followed 2 days later by an exact-amount cancellation refund through the same clearing account.".into(),
+    });
+
+    NearMissCorpus {
+        corpus,
+        near_misses,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,5 +2302,35 @@ mod tests {
             }
         }
         assert_eq!(escape_json("a\x00\x08\x1fb"), r"a\u0000\u0008\u001fb");
+    }
+
+    #[test]
+    fn near_miss_ordinary_book_covers_all_six_families_and_is_balanced() {
+        let a = generate_near_miss_ordinary_book(7, 1);
+        let b = generate_near_miss_ordinary_book(7, 1);
+        assert_eq!(a, b);
+        assert!(
+            a.corpus.labels.is_empty(),
+            "ordinary near misses are not fraud labels"
+        );
+        let kinds: BTreeSet<NearMissKind> = a.near_misses.iter().map(|f| f.kind).collect();
+        let expected: BTreeSet<NearMissKind> = NearMissKind::ALL.into_iter().collect();
+        assert_eq!(kinds, expected);
+        for fact in &a.near_misses {
+            assert!(!fact.entry_indices.is_empty(), "{:?}", fact.kind);
+            assert_eq!(fact.entry_indices.len(), fact.entry_keys.len());
+            for (&idx, key) in fact.entry_indices.iter().zip(fact.entry_keys.iter()) {
+                assert_eq!(&a.corpus.entries[idx].key, key);
+            }
+        }
+        for entry in &a.corpus.entries {
+            assert_eq!(
+                entry.total_debit_cents(),
+                entry.total_credit_cents(),
+                "{}",
+                entry.key
+            );
+            assert!(entry.total_debit_cents() > 0, "{}", entry.key);
+        }
     }
 }
