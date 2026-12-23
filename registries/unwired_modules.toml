@@ -90,11 +90,6 @@ consumer = "crates/fa/src/book/tests.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa/src/book/tests.rs."
 
 [[verification_item]]
-path = "fa_journal::carrying::open_item_carrying_at"
-consumer = "crates/fa-journal/tests/genesis/carrying.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-journal/tests/genesis/carrying.rs."
-
-[[verification_item]]
 path = "fa_journal::carrying::prepare_fx_settlement_in_draft"
 consumer = "crates/fa-journal/tests/genesis/carrying/drafts.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-journal/tests/genesis/carrying/drafts.rs."
@@ -383,3 +378,377 @@ reason = "Single-request FX settlement-difference draft planner exercised by cra
 path = "fa_journal::import::document_sources"
 consumer = "crates/fa/src/bank/provenance_tests.rs"
 reason = "Document provenance source-OID extractor exercised by crates/fa/src/bank/provenance_tests.rs."
+
+# ---- Verification-harness items for reader closure, calibration, limits, and notary test wrappers ----
+
+[[verification_item]]
+path = "fa_journal::limit::limit_change_digest"
+consumer = "crates/fa-registers/tests/differential/limits_budgets.rs"
+reason = "Test-harness convenience digest wrapper exercised by crates/fa-registers/tests/differential/limits_budgets.rs and crates/fa/tests/statements.rs (fa-r8zg.26)."
+
+[[verification_item]]
+path = "fa_lantern::conformal::NearMissVsEasyRow"
+consumer = "crates/fa-lantern/tests/lantern/calibration.rs"
+reason = "Near-miss vs easy corpus comparison table row exercised by crates/fa-lantern/tests/lantern/calibration.rs (fa-r8zg.20)."
+
+[[verification_item]]
+path = "fa_model::reader_closure::EntryShape"
+consumer = "crates/fa/tests/reader_closure.rs"
+reason = "Exhaustive entry-shape classification enum exercised by the reader-closure campaign in crates/fa/tests/reader_closure.rs (fa-r8zg.21)."
+
+[[verification_item]]
+path = "fa_model::reader_closure::ReaderSupport"
+consumer = "crates/fa/tests/reader_closure.rs"
+reason = "Compile-time reader support declaration enum exercised by crates/fa/tests/reader_closure.rs (fa-r8zg.21)."
+
+[[verification_item]]
+path = "fa_model::reader_closure::RegisteredReader"
+consumer = "crates/fa/tests/reader_closure.rs"
+reason = "Exhaustive registered-reader enum cross-checked against registries/readers.toml in crates/fa/tests/reader_closure.rs (fa-r8zg.21)."
+
+[[verification_item]]
+path = "fa_model::reader_closure::classify_proposal"
+consumer = "crates/fa/tests/reader_closure.rs"
+reason = "Total proposal-to-EntryShape classifier exercised by crates/fa/tests/reader_closure.rs (fa-r8zg.21)."
+
+[[verification_item]]
+path = "fa_model::reader_closure::refusal_unvalued_foreign"
+consumer = "crates/fa/tests/reader_closure.rs"
+reason = "Reader-closure refusal constructor for unvalued foreign entries exercised by crates/fa/tests/reader_closure.rs (fa-r8zg.21)."
+
+[[verification_item]]
+path = "fa_notary::state::bundle_basis"
+consumer = "crates/fa-notary/tests/notary_evidence_and_carry.rs"
+reason = "No-totals-key convenience wrapper around bundle_basis_with_totals exercised by fa-notary integration tests; production facade calls bundle_basis_with_totals (fa-r8zg.55)."
+
+[[verification_item]]
+path = "fa_notary::state::checkpoint_carried"
+consumer = "crates/fa-notary/src/state.rs"
+reason = "No-totals-key convenience wrapper around checkpoint_carried_with_totals exercised by fa-notary unit tests; production facade calls checkpoint_carried_with_totals (fa-r8zg.55)."
+
+[[verification_item]]
+path = "fa_notary::state::checkpoint_carried_counted"
+consumer = "crates/fa-notary/tests/notary_evidence_and_carry.rs"
+reason = "Counted no-totals-key convenience wrapper around checkpoint_carried_with_totals_counted exercised by fa-notary integration tests (fa-r8zg.55)."
+
+[[verification_item]]
+path = "fa_notary::state::checkpoint_with_totals"
+consumer = "crates/fa-notary/tests/notary/access_events.rs"
+reason = "Cold-build checkpoint helper with totals_index_root exercised by fa-notary tests; production facade calls checkpoint_carried_with_totals (fa-r8zg.55)."
+
+[[unwired_item]]
+path = "fa_notary::state::checkpoint_with_totals_counted"
+owner_bead = "fa-r8zg.55"
+reason = "Counted cold-build checkpoint helper called by checkpoint_with_totals; production facade calls checkpoint_carried_with_totals."
+expires = "2027-01-21"
+
+[[verification_item]]
+path = "fa_notary::state::stored_checkpoint"
+consumer = "crates/fa-notary/tests/notary.rs"
+reason = "No-totals-key convenience wrapper around stored_checkpoint_with_totals exercised by fa-notary integration tests; production facade calls stored_checkpoint_with_totals (fa-r8zg.55)."
+
+[[verification_item]]
+path = "fa_notary::state::verify_accumulator"
+consumer = "crates/fa-notary/tests/notary.rs"
+reason = "No-totals-key convenience wrapper around verify_accumulator_with_totals exercised by fa-notary integration tests; production facade calls verify_accumulator_with_totals (fa-r8zg.55)."
+
+[[verification_item]]
+path = "fa_notary::state::verify_accumulator_counted"
+consumer = "crates/fa-notary/tests/notary_evidence_and_carry.rs"
+reason = "Counted no-totals-key convenience wrapper around verify_accumulator_with_totals_counted exercised by fa-notary integration tests (fa-r8zg.55)."
+
+# ---- In-progress library halves awaiting CLI/surface wiring under their open/in_progress beads ----
+
+[[unwired_item]]
+path = "fa_journal::evidence::read_connector_attestation"
+owner_bead = "fa-r8zg.25"
+reason = "Connector attestation reader; surface wiring lands with SilentLeopard's opt-in --with-connector-proofs bundle export."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::ClockBound"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) clock-bound fact struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::CounselReview"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) counsel-review metadata struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::CustodyReceiptFact"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) custody-receipt fact struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::Fre90211Certification"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) business-records certification template generator awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::Fre90211Counts"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) delay and principal counts struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::Fre90211EntryFact"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) per-entry fact struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::Fre90211WeakItem"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) weak-item finding struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::RecordedPrincipalKind"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) recorded principal kind enum awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::SourceDocumentFact"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) source-document fact struct awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_notary::production::WeakItemReason"
+owner_bead = "fa-r8zg.46"
+reason = "FRE 902(11) weak-item reason enum awaiting MatterProductionPackage / fa production surface wiring."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::ConflictingRepeat"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingContext"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingDecimals"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingDimension"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingDocument"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingFact"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingFormat"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingLocation"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingPeriod"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingUnit"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingValue"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::FilingValueComparison"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::UnreadableFact"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out reader type; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::compare_filed_vs_book_value"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out comparison entrypoint; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_formats::xbrl::read_xbrl_filing"
+owner_bead = "fa-r8zg.47"
+reason = "XBRL filing tie-out parser entrypoint; CLI tie-out surface lands under fa-r8zg.47."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::SequentialDrawItem"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::SequentialEvaluation"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::SequentialObservation"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::SequentialStepLog"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::betting_decision_card"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale decision-card builder; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::betting_rejection_threshold"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale threshold helper; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::betting_step_capitals"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale capital transition; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::betting_weighted_average"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale average capital helper; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::collect_understatements"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential sampling understatement collector; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::compute_seed_commitment"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential sampling seed commitment helper; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::derive_effective_seed"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential sampling seed derivation helper; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::evaluate_sequential_sample"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential betting-martingale evaluator; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::sample_sequential_draws"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential sampling draw generator; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_lantern::sample::verify_seed_commitment"
+owner_bead = "fa-r8zg.54"
+reason = "Sequential sampling seed verification helper; CLI engagement surface lands under fa-r8zg.54."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::BankLineSuggestions"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching suggestion type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::CombinationSearchOutcome"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching subset-sum outcome type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::LedgerLegClaimTracker"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching leg-claim tracker; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::NearMissCandidate"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching near-miss type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::PersonSelectedBankLine"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching input type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::PersonSelectedLedgerLeg"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching input type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::PersonSelectedMatch"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching record type; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::PersonSelectedShape"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching shape enum; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"
+
+[[unwired_item]]
+path = "fa_policy::bank_matching::suggest_matches_for_unmatched_line"
+owner_bead = "fa-r8zg.34"
+reason = "Person-selected bank-matching suggestion entrypoint; CLI/journal surface lands under fa-r8zg.34."
+expires = "2027-01-21"

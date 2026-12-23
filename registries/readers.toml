@@ -1,0 +1,234 @@
+# readers.toml — Registered journal readers and their public report entry points
+# (plan §18.2; bead fa-r8zg.21 "Reader closure: every admitted entry shape is
+# supported or refused by name in every reader").
+#
+# Consumer: fa-registry `readers`, `fa-model::reader_closure::RegisteredReader`,
+# and `registry-check` (fails whenever a public report entry point on `Book` or
+# `ReadScope` lacks a row here, or when `RegisteredReader::ALL` drifts from this
+# table).
+
+schema_version = 1
+
+[[reader]]
+id = "tb_native"
+category = "trial_balance"
+owner_crate = "fa-registers"
+entry_points = ["trial_balance", "trial_balance_at", "trial_balance_served", "trial_balance_served_at", "trial_balance_at_coordinate", "balance_as_of", "balance_as_of_served", "certify_trial_balance", "certify_trial_balance_at_instant", "replay_trial_balance"]
+description = "Native per-unit trial balance and as-of balance folds (certified and served)."
+
+[[reader]]
+id = "tb_functional"
+category = "trial_balance"
+owner_crate = "fa-registers"
+entry_points = ["functional_trial_balance", "certify_functional_trial_balance", "certify_functional_trial_balance_at_instant", "certify_functional_dimension_trial_balance", "certify_functional_dimension_trial_balance_at_instant"]
+description = "Functional-currency trial balance folded in the book's base unit."
+
+[[reader]]
+id = "tb_activity"
+category = "trial_balance"
+owner_crate = "fa-registers"
+entry_points = ["period_activity", "period_activity_served", "period_activity_served_at", "activity_range"]
+description = "Period-scoped and date-range native activity folds."
+
+[[reader]]
+id = "tb_summary"
+category = "trial_balance"
+owner_crate = "fa"
+entry_points = ["summary_trial_balance", "certify_summary_trial_balance", "replay_summary_trial_balance", "summary_certificate_status"]
+description = "Chart-hierarchy rolled-up summary trial balance."
+
+[[reader]]
+id = "statement_native"
+category = "statement"
+owner_crate = "fa-statements"
+entry_points = ["statement", "certify_statement", "certify_statement_at_instant", "statement_diff", "certify_statement_diff", "replay_statement_diff", "diff_statement_certificates", "compare_statement_certificates", "statement_trace", "certify_statement_trace", "replay_statement_trace", "certify_statement_trace_from_diff", "statement_trace_jsonl", "statement_diff_workpaper", "originally_reported", "statement_issuances"]
+description = "Native balance sheet and income statement, diffs, traces, and originally-reported views."
+
+[[reader]]
+id = "statement_functional"
+category = "statement"
+owner_crate = "fa-statements"
+entry_points = ["functional_statement", "certify_functional_statement", "certify_functional_statement_at_instant", "functional_statement_diff", "certify_functional_statement_diff", "functional_statement_trace", "certify_functional_statement_trace", "certify_functional_statement_trace_from_diff"]
+description = "Functional-currency balance sheet and income statement, diffs, and traces."
+
+[[reader]]
+id = "statement_custom"
+category = "statement"
+owner_crate = "fa-statements"
+entry_points = ["custom_statement", "certify_custom_statement", "functional_custom_statement", "certify_functional_custom_statement", "custom_statement_trace", "certify_custom_statement_trace", "functional_custom_statement_trace", "certify_functional_custom_statement_trace"]
+description = "User-defined custom financial statements (native and functional) and traces."
+
+[[reader]]
+id = "statement_equity_roll_forward"
+category = "statement"
+owner_crate = "fa-statements"
+entry_points = ["equity_roll_forward", "certify_equity_roll_forward", "replay_equity_roll_forward", "diff_equity_roll_forward_certificates", "compare_equity_roll_forward_certificates", "replay_equity_roll_forward_diff"]
+description = "Statement of changes in equity / equity roll-forward and certificate diffs."
+
+[[reader]]
+id = "statement_cash_flow"
+category = "statement"
+owner_crate = "fa-statements"
+entry_points = ["cash_flow", "certify_cash_flow", "cash_flow_with_policy", "certify_cash_flow_with_policy", "read_split_cash_flow", "split_cash_flow", "certify_cash_flow_split", "indirect_cash_flow", "certify_indirect_cash_flow", "cash_flow_jsonl"]
+description = "Direct, split, policy-governed, and indirect cash flow statements."
+
+[[reader]]
+id = "statement_regulatory_schedule"
+category = "statement"
+owner_crate = "fa-formats"
+entry_points = ["regulatory_schedule", "xbrl_report_inputs", "part370_book"]
+description = "Regulatory schedules, XBRL report inputs, and FDIC Part 370 book exports."
+
+[[reader]]
+id = "consolidate_native"
+category = "consolidation"
+owner_crate = "fa-concordat"
+entry_points = ["consolidation", "consolidation_source", "consolidation_source_selected", "verify_elimination_journal"]
+description = "Native multi-entity and multi-book consolidation with intercompany eliminations and NCI."
+
+[[reader]]
+id = "consolidate_functional"
+category = "consolidation"
+owner_crate = "fa-concordat"
+entry_points = ["functional_consolidation", "certify_functional_consolidation", "certify_functional_consolidation_at_instant", "certify_member_books", "consolidation_source_with_translation"]
+description = "Functional-currency consolidation and ASC 830 / IAS 21 translated consolidation sources."
+
+[[reader]]
+id = "gl_aging"
+category = "gl"
+owner_crate = "fa-registers"
+entry_points = ["effective_date_aging", "certify_effective_date_aging", "certify_effective_date_aging_from_source", "replay_effective_date_aging", "replay_effective_date_aging_for", "effective_date_aging_jsonl", "due_date_aging", "certify_due_date_aging", "certify_due_date_aging_from_source", "replay_due_date_aging", "replay_due_date_aging_for", "due_date_aging_jsonl", "reconcile_effective_date_aging", "certify_effective_date_aging_reconciliation", "certify_effective_date_aging_reconciliation_from_sources", "replay_effective_date_aging_reconciliation", "effective_date_aging_reconciliation_jsonl", "reconcile_due_date_aging", "certify_due_date_aging_reconciliation", "certify_due_date_aging_reconciliation_from_sources", "replay_due_date_aging_reconciliation", "due_date_aging_reconciliation_jsonl", "reconcile_aging_portfolio", "certify_aging_portfolio", "certify_aging_portfolio_from_sources", "aging_portfolio_jsonl"]
+description = "Effective-date and due-date aging reports, reconciliations, and portfolio summaries."
+
+[[reader]]
+id = "gl_open_items"
+category = "gl"
+owner_crate = "fa-registers"
+entry_points = ["open_items", "open_items_report", "open_items_as_of", "lots", "certify_lots", "certify_lots_from_source", "replay_lots", "replay_lots_for", "certify_native_subledger", "replay_native_subledger"]
+description = "Open-item subledger listings, as-of open items, and lot registers."
+
+[[reader]]
+id = "gl_detail"
+category = "gl"
+owner_crate = "fa-registers"
+entry_points = ["general_ledger", "certify_general_ledger", "replay_general_ledger", "general_ledger_jsonl"]
+description = "General ledger transaction detail listings and JSONL exports."
+
+[[reader]]
+id = "gl_roll_forward"
+category = "gl"
+owner_crate = "fa"
+entry_points = ["roll_forward", "certify_roll_forward", "replay_roll_forward", "replay_roll_forward_for", "roll_forward_jsonl"]
+description = "Account opening-plus-activity-equals-closing lead-sheet roll-forwards."
+
+[[reader]]
+id = "explain_balance"
+category = "explain"
+owner_crate = "fa"
+entry_points = ["explain_balance", "explain_balance_at_coordinate", "ledger_diff"]
+description = "Balance provenance explanation and recorded-time ledger diffs."
+
+[[reader]]
+id = "explain_evidence"
+category = "explain"
+owner_crate = "fa-journal"
+entry_points = ["explain_entry_evidence"]
+description = "Entry evidence chain, document provenance grade, and supplement explanations."
+
+[[reader]]
+id = "explain_lineage"
+category = "explain"
+owner_crate = "fa-journal"
+entry_points = ["explain_entry_lineage", "superseded_by", "superseded_by_at"]
+description = "Supersession, reversal, replacement, and reclassification lineage traversal."
+
+[[reader]]
+id = "query_relations"
+category = "query"
+owner_crate = "fa"
+entry_points = ["query_native", "query_native_for", "certify_query", "replay_query", "query_certificate_status", "search", "rea_snapshot"]
+description = "Native GQL/relational queries, full-text search, and REA graph snapshots."
+
+[[reader]]
+id = "registers_materialize"
+category = "registers"
+owner_crate = "fa-registers"
+entry_points = ["materialize_registers", "materialize_registers_each", "advance_registers", "advance_registers_with", "advance_functional_registers", "advance_functional_registers_with", "rebuild_registers", "rebuild_registers_each", "rebuild_functional_registers", "fold_period", "fold_periods"]
+description = "Incremental and full native/functional register materialization and period folds."
+
+[[reader]]
+id = "registers_verify"
+category = "registers"
+owner_crate = "fa-registers"
+entry_points = ["verify_registers", "verify_registers_each", "verify_functional_registers", "verify_functional_registers_each"]
+description = "Native and functional register recomputation verification (FA-INV-04)."
+
+[[reader]]
+id = "verify_book"
+category = "verify"
+owner_crate = "fa-journal"
+entry_points = ["verify_usage", "verify_open_items", "verify_availability", "verify_schedules", "verify_schedules_with_history", "verify_fx_conversions", "verify_fx_conversions_with_history", "verify_periods", "verify_periods_with_history", "verify_entities", "verify_search", "verify_retention_policies", "verify_sweep_index", "verify_external_feed_manifest", "verify_replay", "replay_into_scratch", "verify_document_claims"]
+description = "Authoritative book-wide invariant and subledger verification readers."
+
+[[reader]]
+id = "verify_projections"
+category = "verify"
+owner_crate = "fa"
+entry_points = ["verify_projections", "verify_projection_index", "advance_projection_index", "rebuild_projection_index", "rebuild_projections", "rebuild_outcomes"]
+description = "Derived projection, projection-index, and outcome-claim verifiers."
+
+[[reader]]
+id = "verify_accumulator"
+category = "verify"
+owner_crate = "fa-notary"
+entry_points = ["verify_accumulator", "verify_accumulator_with_history"]
+description = "Journal accumulator Merkle-root and consistency verification."
+
+[[reader]]
+id = "close_plan"
+category = "close"
+owner_crate = "fa-journal"
+entry_points = ["prepare_year_end_close", "prepare_year_end_close_for_draft", "prepare_year_end_close_for_case", "prepare_year_end_close_for_open_scenario", "verify_year_end_close", "verify_year_end_close_checkpoint", "verify_statement_issuance_checkpoint", "prepare_fx_close_at", "prepare_fx_revaluation", "prepare_fx_revaluation_at", "prepare_fx_settlement", "prepare_fx_settlement_in_draft", "prepare_fx_settlement_with_differences", "prepare_fx_settlement_with_differences_in_draft", "prepare_fx_settlement_group", "prepare_fx_settlement_group_in_draft", "prepare_fx_settlement_group_with_differences", "prepare_fx_settlement_group_with_differences_in_draft", "translate_fx_period", "remeasure_fx_period"]
+description = "Year-end nominal close, FX close, revaluation, translation, and remeasurement planners."
+
+[[reader]]
+id = "checkpoint_create"
+category = "notary"
+owner_crate = "fa-notary"
+entry_points = ["checkpoint", "checkpoints", "witness_checkpoint", "export_proof", "export_suffix"]
+description = "Transparency checkpoint issuance, witnessing, and accumulator proof exports."
+
+[[reader]]
+id = "evidence_bundle_and_offline_verify"
+category = "notary"
+owner_crate = "fa-verify"
+entry_points = ["produce_bundle", "produce_bundle_with_closures", "produce_totals_only_bundle", "produce_report_bundle", "produce_summary_bundle", "produce_statement_diff_bundle", "produce_statement_trace_bundle", "produce_aging_bundle", "produce_lots_bundle", "produce_procedure_report_bundle", "produce_due_date_aging_bundle", "produce_roll_forward_bundle", "produce_cash_flow_bundle", "produce_equity_roll_forward_bundle", "produce_equity_roll_forward_diff_bundle", "produce_cash_flow_policy_bundle", "produce_split_cash_flow_bundle", "produce_indirect_cash_flow_bundle", "produce_aging_reconciliation_bundle", "produce_aging_portfolio_bundle", "produce_due_date_aging_reconciliation_bundle", "produce_native_subledger_bundle", "produce_external_feed_bundle", "certify_report", "certify_report_with_history", "certify_report_at_instant", "replay_report", "replay_report_artifact", "replay_report_artifact_for", "replay_report_artifact_for_with_history", "replay_retained_report_artifact", "replay_retained_report_artifact_with_history"]
+description = "Self-contained evidence/report bundle production, replay, and offline fa-verify verification."
+
+[[reader]]
+id = "lantern_snapshot"
+category = "lantern"
+owner_crate = "fa-lantern"
+entry_points = ["run_procedure", "run_procedure_detailed", "run_procedure_with_power", "run_procedure_with_history", "certify_procedure", "certify_procedure_with_history", "replay_procedure_with_history", "procedure_certificate_status", "procedure_certificate_status_with_history", "flow_of_funds_exhibit", "fiscal_receivables", "fiscal_procedures"]
+description = "Lantern forensic procedure execution, flow-of-funds exhibits, and fiscal procedures."
+
+[[reader]]
+id = "gl_export_formats"
+category = "export"
+owner_crate = "fa-formats"
+entry_points = ["format_journal", "export_document_disclosure", "export_evidence_disclosure"]
+description = "GL interchange format exports (ADS, SAF-T, CSV/JSONL) and disclosure packages."
+
+[[reader]]
+id = "scenario_replay"
+category = "scenario"
+owner_crate = "fa"
+entry_points = ["materialize_scenario", "materialize_scenario_intent_source", "materialize_scenario_batch_source", "run_in_scenario", "run_batch_in_scenario", "scenario_diff"]
+description = "Counterfactual scenario materialization, replay, and scenario-vs-trunk ledger diffs."
+
+[[reader]]
+id = "bank_reconciliation"
+category = "bank"
+owner_crate = "fa"
+entry_points = ["match_bank_statement", "match_three_way", "match_three_way_documents", "reconcile_bank_statement", "reconcile_bank_statement_with_outstanding", "bank_reconciliation_status", "bank_confirmation_status", "bank_match_history", "verify_bank_reconciliation_checkpoint", "verify_bank_instrument_coverage_checkpoint"]
+description = "Bank statement matching, confirmation history, three-way matching, and reconciliation readers."

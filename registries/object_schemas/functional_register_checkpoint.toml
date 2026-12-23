@@ -3,7 +3,7 @@ schema_version = 1
 name = "FunctionalRegisterCheckpoint"
 owner = "fa_registers::functional_maintainer"
 major = 1
-minor = 0
+minor = 1
 externally_verifiable = false
 format = "fa:register-functional-period-checkpoint:v1"
 identity_domain = "fa:vid:register-functional-period-checkpoint:v1"
@@ -19,6 +19,8 @@ head_property = "target_ref"
 max_checkpoint_bytes = 8388608
 max_distinct_cells = 100000
 max_entity_code_bytes = 32
+max_quantity_units = 4096
+max_unit_code_bytes = 72
 
 # This is a separate definition, body and identity namespace. It does not
 # reinterpret native FARS state, native register cells or native snapshots.
@@ -30,9 +32,15 @@ max_entity_code_bytes = 32
 # opt(previous: u64 through + digest[32]), opt(u64 contribution_watermark),
 # u64 posted_entries, fold_digest[32], posted_legs_digest[32],
 # list(holds: u64 recorded_sequence + u128 entry + contribution_digest[32]),
-# u8(0) + posted_cells, u8(1) + pending_cells.
+# u8(0) + posted_cells, u8(1) + pending_cells,
+# and, since minor 1 and only when there are any, u8(2) + list(quantity units:
+# str(unit code) + u64 legs), strictly ordered by code, each with a leg.
 # Each strictly ordered cell encodes u128 account, opt(str entity), i128 debits,
 # i128 credits and u64 entry_count. Period and base unit come from the body.
+# Quantity units (hours, shares, counts) have no value in the base unit. Their
+# posted and pending legs stay out of the cells and the fold digest, so the
+# body names them: without the list a cached month would read as if nothing had
+# been left out. A body without quantities is byte for byte the minor 0 body.
 # Cells order by the exact FunctionalCellKey, including optional entity code.
 # Holds order strictly by (recorded_sequence, entry) and use max_batch_entries.
 # Counts are u32 list lengths; integers are little endian; options use u8 tags.

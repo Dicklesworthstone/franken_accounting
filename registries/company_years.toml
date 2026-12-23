@@ -1,0 +1,156 @@
+# registries/company_years.toml — Five Company-Year Pairwise Coverage Registry (fa-r8zg.50)
+#
+# Executable coverage table for the five full-year operability workloads.
+# Every unordered pair of declared [[feature]] rows (15 features -> 105 pairs)
+# must meet in at least one [[company]] row. Adding a routine feature without
+# covering all pairs with existing features fails `registry-check` naming the
+# exact missing pairs.
+
+schema_version = 1
+
+[[feature]]
+id = "foreign_receipts_and_revaluation"
+label = "foreign receipts and revaluation"
+description = "Foreign-currency invoices, receipts, carrying relief, and period-end revaluation."
+
+[[feature]]
+id = "hours_quantity_unit"
+label = "hours, a quantity unit"
+description = "Non-monetary quantity unit (hours) posted alongside currency legs."
+
+[[feature]]
+id = "prepaid_expense_schedule"
+label = "prepaid expense schedule"
+description = "Recurring prepaid amortization schedule recognized across periods."
+
+[[feature]]
+id = "payroll_equal_salaries"
+label = "payroll with equal salaries"
+description = "Payroll postings containing two distinct employees paid the same salary."
+
+[[feature]]
+id = "batched_card_deposits"
+label = "batched card deposits"
+description = "Many-to-one bank reconciliation of batched card settlements net of processing fees."
+
+[[feature]]
+id = "sales_tax"
+label = "sales tax"
+description = "Indirect sales tax liability collection and periodic remittance."
+
+[[feature]]
+id = "inventory_lots"
+label = "inventory lots"
+description = "Lot-tracked inventory purchases, issuances, and cost-of-goods relief."
+
+[[feature]]
+id = "returns_and_write_offs"
+label = "returns and write-offs"
+description = "Customer returns, credit memos, and uncollectible receivable write-offs."
+
+[[feature]]
+id = "asset_bought_depreciated_sold"
+label = "asset bought, depreciated, sold"
+description = "Fixed-asset acquisition, monthly depreciation on shipped charts, and disposal gain/loss."
+
+[[feature]]
+id = "accruals_that_reverse"
+label = "accruals that reverse"
+description = "Period-end accruals paired with scheduled automatic next-period reversals."
+
+[[feature]]
+id = "loan_with_interest"
+label = "loan with interest"
+description = "Debt principal draw, periodic interest accrual, and principal/interest repayments."
+
+[[feature]]
+id = "funds_and_grants"
+label = "funds and grants"
+description = "Restricted and unrestricted fund accounting and grant release tracking."
+
+[[feature]]
+id = "intercompany"
+label = "intercompany"
+description = "Intercompany transactions with matching elimination tracking across entities."
+
+[[feature]]
+id = "foreign_subsidiary_consolidated"
+label = "foreign subsidiary, consolidated"
+description = "Foreign-currency subsidiary translation with cocycle-checked CTA consolidation."
+
+[[feature]]
+id = "rules_that_post_from_events"
+label = "rules that post from events"
+description = "Activated Canon posting rules deriving journal entries from business events."
+
+[[universal_requirement]]
+id = "prior_year_summaries"
+description = "Prior fiscal year loaded as twelve monthly summary entries for comparative reporting."
+
+[[universal_requirement]]
+id = "opening_and_monthly_closes_with_late_entry"
+description = "Opening balances, twelve monthly closes, and one late entry after a close."
+
+[[universal_requirement]]
+id = "agent_draft_and_human_approval"
+description = "An agent proposes a draft and a distinct human reviews and approves from draft show."
+
+[[universal_requirement]]
+id = "duplicate_invoice_two_people"
+description = "The same invoice entered twice by two distinct people is caught by document identity."
+
+[[universal_requirement]]
+id = "closed_month_restatement"
+description = "One authorized restatement case against a closed month."
+
+[[universal_requirement]]
+id = "year_end_close_and_reclose"
+description = "Full year-end closing entry and subsequent reclose after late adjustment."
+
+[[universal_requirement]]
+id = "comparative_annual_statements_issued"
+description = "Comparative annual financial statements issued to a named reader."
+
+[[universal_requirement]]
+id = "audit_procedures_and_offline_bundle"
+description = "Standard audit procedures with coverage status and an offline-verifiable fa-verify bundle."
+
+[[company]]
+id = "consulting"
+name = "Consulting firm"
+summary = "Invoices and receipts in EUR and USD, month-end revaluation, hours, prepaid insurance, and payroll with two equal salaries."
+test_target = "fa-cli::operability::consulting_firm_year_closes_ties_and_verifies_offline"
+lane = "test"
+features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "prepaid_expense_schedule", "payroll_equal_salaries", "sales_tax", "returns_and_write_offs", "asset_bought_depreciated_sold", "accruals_that_reverse", "rules_that_post_from_events"]
+
+[[company]]
+id = "shop"
+name = "Shop"
+summary = "Real-looking bank feed wording, batched card deposits, sales tax, inventory lots, returns, and write-offs."
+test_target = "fa-cli::operability::shop_year_reconciles_a_real_looking_bank_feed"
+lane = "company-years"
+features = ["foreign_receipts_and_revaluation", "batched_card_deposits", "sales_tax", "inventory_lots", "returns_and_write_offs", "asset_bought_depreciated_sold", "accruals_that_reverse", "loan_with_interest", "rules_that_post_from_events"]
+
+[[company]]
+id = "manufacturer"
+name = "Small manufacturer"
+summary = "Equipment bought, depreciated, and one machine sold on the shipped small-company chart; reversing accruals; loan."
+test_target = "fa-cli::operability::manufacturer_year_sells_a_machine_and_closes"
+lane = "company-years"
+features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "prepaid_expense_schedule", "payroll_equal_salaries", "inventory_lots", "asset_bought_depreciated_sold", "accruals_that_reverse", "loan_with_interest", "intercompany"]
+
+[[company]]
+id = "charity"
+name = "Charity"
+summary = "Funds, grants, restricted money, and a board that receives issued comparative statements."
+test_target = "fa-cli::operability::charity_year_preserves_funds_and_issues_statements"
+lane = "company-years"
+features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "payroll_equal_salaries", "batched_card_deposits", "inventory_lots", "accruals_that_reverse", "loan_with_interest", "funds_and_grants", "foreign_subsidiary_consolidated"]
+
+[[company]]
+id = "group"
+name = "Two-entity group"
+summary = "Intercompany sales, a foreign subsidiary, 80% ownership, and consolidated translated statements."
+test_target = "fa-cli::operability::group_year_consolidates_a_foreign_subsidiary"
+lane = "company-years"
+features = ["prepaid_expense_schedule", "batched_card_deposits", "sales_tax", "returns_and_write_offs", "asset_bought_depreciated_sold", "funds_and_grants", "intercompany", "foreign_subsidiary_consolidated", "rules_that_post_from_events"]

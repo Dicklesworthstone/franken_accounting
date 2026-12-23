@@ -1,6 +1,6 @@
 # =============================================================================
 # registries/slo.toml — Section 17 Performance Targets and Capacity SLOs
-# (plan §1.12, §17, §18.2, §20, Appendix G; beads fa-tu58, fa-i5s)
+# (plan §1.12, §17, §18.2, §20, Appendix G; beads fa-tu58, fa-i5s, fa-r8zg.44)
 # =============================================================================
 #
 # Constitutional rules enforced by `fa-registry` and `tools/registry-check`:
@@ -9,18 +9,24 @@
 #    claiming `invariant`, `proof`, `bounded_model`, or `statistical` is a
 #    constitutional violation and fails `registry-check`.
 # 2. Derivability from `operation_costs.toml`: every row names a valid
-#    `operation_class` in `operation_costs.toml` and satisfies
-#    `target_p50_us >= barrier_count * pinned_fsync_p50_us`.
+#    `operation_class` in `operation_costs.toml`, and every `latency_percentile`
+#    target satisfies `max_us >= barrier_count * pinned_fsync_p50_us`.
 # 3. Balance-read disclosure law (§17): every balance-read or trial-balance
 #    row must set `requires_watermark_disclosure = true` so `fa-bench` reports
 #    whether the read was served at the watermark or with a tail fold and the
 #    exact `tail_length`.
-# 4. Activation needs a measurement (fa-e75k): `activated = true` is legal only
-#    when the row's manifest carries a [baseline] produced by running the named
-#    workload; fa-bench refuses an activated row whose manifest has none.
+# 4. Typed targets (fa-r8zg.44): every clause of `provisional_gate` has a
+#    typed `[[target]]` row (`latency_percentile`, `throughput`, `bytes`,
+#    `ratio`, `check`, or `reported_only`). Rows that do not promise a latency
+#    percentile carry no `target_p50_us` or `target_p99_us`.
+# 5. Activation needs recomputed evidence (fa-e75k, fa-r8zg.44): `activated = true`
+#    is legal only when the row cites a retained `benchmark` artifact whose
+#    commit is an ancestor of HEAD, whose manifest hash verifies, whose scale
+#    meets the stated scale, and whose recomputed exact binomial 95% confidence
+#    bounds meet EVERY gating `[[target]]` clause.
 #
-# Status (2026-10-20, fa-e75k): every row is a provisional target, none is
-# measured. Earlier revisions marked all 20 rows activated over hand-entered
+# Status (2026-12-22, fa-e75k / fa-r8zg.44): every row is `unmeasured`; none is
+# activated. Earlier revisions marked all 20 rows activated over hand-entered
 # baselines (e.g. a 10M-leg register rebuild at "2.8 ms") whose benchmarks did
 # not execute the named workloads; that evidence was withdrawn
 # (docs/NEGATIVE_EVIDENCE.md). Real measurement is fa-ykbp.
@@ -51,6 +57,35 @@ derivation = "single_entry_post has barrier_count = 2 (capsule sync + marker syn
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench single_entry_post"
 manifest = "bench/manifests/single_entry_post.toml"
 
+[[target]]
+slo_id = "FA-BENCH-01"
+clause = "p50_warm"
+kind = "latency_percentile"
+percentile_bps = 5000
+max_us = 2000
+unit = "us"
+direction = "le"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-01"
+clause = "p99_warm"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 15000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-01"
+clause = "unbatched_rate_until_rgc"
+kind = "reported_only"
+unit = "entries_per_sec"
+direction = "reported"
+gating = false
+note = "unbatched rate bounded by 1 / (2 * fsync p50) reported until R-GC"
+
 [[slo]]
 id = "FA-BENCH-02"
 name = "batched_post"
@@ -59,14 +94,32 @@ operation_class = "batch_post"
 claim_class = "benchmark"
 counting_unit = "batch_100_entries"
 pinned_fsync_p50_us = 1000
-target_p50_us = 5000
 target_p99_us = 60000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = ">= 20k entries/s sustained at N = 100 on one writer with full durability, encryption, and FEC on; batch p99 < 60 ms"
-derivation = "batch_post amortizes barrier_count = 2 across N = 100 entries in one WriteBatch; target_p50_us (5000) >= 2 * 1000"
+derivation = "batch_post amortizes barrier_count = 2 across N = 100 entries in one WriteBatch; batch p99 (60000 us) >= 2 * 1000"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench batched_post"
 manifest = "bench/manifests/batched_post.toml"
+
+[[target]]
+slo_id = "FA-BENCH-02"
+clause = "sustained_entries_per_sec"
+kind = "throughput"
+min_per_sec = 20000
+unit = "entries_per_sec"
+direction = "ge"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-02"
+clause = "batch_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 60000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-03"
@@ -76,14 +129,31 @@ operation_class = "bulk_migration"
 claim_class = "benchmark"
 counting_unit = "chunk_1000_legs"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000
-target_p99_us = 100000
+required_leg_count = 50000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = ">= 500k legs/s into sealed storage via the substrate bulk protocol; opening-balance attestation computed in the same run"
-derivation = "bulk_migration stages chunks and finalizes in 1 transaction (barrier_count = 2); target_p50_us (2000) >= 2 * 1000"
+derivation = "bulk_migration stages chunks and finalizes in 1 transaction (barrier_count = 2); throughput target >= 500k legs/s with same-run opening-balance attestation"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench bulk_migration"
 manifest = "bench/manifests/bulk_migration.toml"
+
+[[target]]
+slo_id = "FA-BENCH-03"
+clause = "sustained_legs_per_sec"
+kind = "throughput"
+min_per_sec = 500000
+unit = "legs_per_sec"
+direction = "ge"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-03"
+clause = "opening_balance_attestation_same_run"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "opening-balance attestation computed in the same run"
 
 [[slo]]
 id = "FA-BENCH-04"
@@ -93,7 +163,6 @@ operation_class = "balance_read_at_watermark"
 claim_class = "benchmark"
 counting_unit = "balance_read"
 pinned_fsync_p50_us = 1000
-target_p50_us = 10
 target_p99_us = 50
 requires_watermark_disclosure = true
 activated = false
@@ -101,6 +170,35 @@ provisional_gate = "p99 < 50 us warm; tail fold <= 1 us per tail leg, tail lengt
 derivation = "balance_read_at_watermark has barrier_count = 0 (SnapshotQuery cell read + bounded tail fold)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench balance_read_watermark"
 manifest = "bench/manifests/balance_read_watermark.toml"
+
+[[target]]
+slo_id = "FA-BENCH-04"
+clause = "watermark_p99_warm"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 50
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-04"
+clause = "tail_fold_per_leg_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 1
+unit = "us"
+direction = "le"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-04"
+clause = "tail_length_reported"
+kind = "reported_only"
+unit = "none"
+direction = "reported"
+gating = false
+note = "tail length reported alongside every balance-read number"
 
 [[slo]]
 id = "FA-BENCH-05"
@@ -110,14 +208,33 @@ operation_class = "certified_report"
 claim_class = "benchmark"
 counting_unit = "trial_balance"
 pinned_fsync_p50_us = 1000
-target_p50_us = 100000
 target_p99_us = 200000
+required_entry_count = 100000
 requires_watermark_disclosure = true
 activated = false
 provisional_gate = "< 200 ms; certified against fold"
-derivation = "certified_report has barrier_count = 0; pure scan over register cells + tail fold"
+derivation = "certified_report has barrier_count = 0; pure scan over register cells + tail fold (p99 < 200 ms)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench trial_balance_100k"
 manifest = "bench/manifests/trial_balance_100k.toml"
+
+[[target]]
+slo_id = "FA-BENCH-05"
+clause = "trial_balance_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 200000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-05"
+clause = "certified_against_fold"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "trial balance digest certified against reference fold"
 
 [[slo]]
 id = "FA-BENCH-06"
@@ -127,14 +244,33 @@ operation_class = "register_maintenance_flush"
 claim_class = "benchmark"
 counting_unit = "rebuild_run"
 pinned_fsync_p50_us = 1000
-target_p50_us = 5000000
 target_p99_us = 10000000
+required_leg_count = 10000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 10 s on the reference machine; digest-equal to maintained registers"
-derivation = "register_maintenance_flush folds visible journal stream and writes checkpoints (barrier_count = 2)"
+derivation = "register_maintenance_flush folds visible journal stream and writes checkpoints (barrier_count = 2; p99 < 10 s)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench register_rebuild_10m"
 manifest = "bench/manifests/register_rebuild_10m.toml"
+
+[[target]]
+slo_id = "FA-BENCH-06"
+clause = "rebuild_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 10000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-06"
+clause = "digest_equal_to_maintained_registers"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "rebuilt registers are digest-equal to maintained registers"
 
 [[slo]]
 id = "FA-BENCH-07"
@@ -144,14 +280,32 @@ operation_class = "register_maintenance_flush"
 claim_class = "slo"
 counting_unit = "flush_tick"
 pinned_fsync_p50_us = 1000
-target_p50_us = 50000
 target_p99_us = 250000
 requires_watermark_disclosure = true
 activated = false
 provisional_gate = "p99 < 250 ms behind head; lag is a reported slo row, never an invariant"
-derivation = "register_maintenance_flush runs off the write path with barrier_count = 2 per flush tick; target_p50_us (50000) >= 2 * 1000"
+derivation = "register_maintenance_flush runs off the write path with barrier_count = 2 per flush tick; p99 (250000 us) >= 2 * 1000"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench register_watermark_lag"
 manifest = "bench/manifests/register_watermark_lag.toml"
+
+[[target]]
+slo_id = "FA-BENCH-07"
+clause = "watermark_lag_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 250000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-07"
+clause = "lag_reported_not_invariant"
+kind = "reported_only"
+unit = "none"
+direction = "reported"
+gating = false
+note = "lag is a reported slo row, never an invariant"
 
 [[slo]]
 id = "FA-BENCH-08"
@@ -161,14 +315,23 @@ operation_class = "certified_report"
 claim_class = "benchmark"
 counting_unit = "known_at_tb"
 pinned_fsync_p50_us = 1000
-target_p50_us = 250000
-target_p99_us = 500000
 requires_watermark_disclosure = true
 activated = false
 provisional_gate = "< 2.5x the head trial balance for the pinned retention fixture"
-derivation = "certified_report at nearest prior RegisterCheckpoint + bounded delta fold (barrier_count = 0)"
+derivation = "certified_report at nearest prior RegisterCheckpoint + bounded delta fold (barrier_count = 0); ratio < 2.5x head trial balance (FA-BENCH-05)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench known_at_trial_balance"
 manifest = "bench/manifests/known_at_trial_balance.toml"
+
+[[target]]
+slo_id = "FA-BENCH-08"
+clause = "ratio_to_head_trial_balance_p99"
+kind = "ratio"
+reference_slo_id = "FA-BENCH-05"
+percentile_bps = 9900
+max_ratio_bps = 25000
+unit = "ratio_bps"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-09"
@@ -178,14 +341,24 @@ operation_class = "close_run_execute"
 claim_class = "benchmark"
 counting_unit = "close_dry_run"
 pinned_fsync_p50_us = 1000
-target_p50_us = 15000000
 target_p99_us = 30000000
+required_entry_count = 1000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 30 s to statements and diff"
-derivation = "close_run_execute rehearsal over scratch/draft book + statement diff (barrier_count = 4); target_p50_us >= 4 * 1000"
+derivation = "close_run_execute rehearsal over scratch/draft book + statement diff (barrier_count = 4); p99 (30000000 us) >= 4 * 1000"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench close_dry_run"
 manifest = "bench/manifests/close_dry_run.toml"
+
+[[target]]
+slo_id = "FA-BENCH-09"
+clause = "close_dry_run_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 30000000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-10"
@@ -195,14 +368,23 @@ operation_class = "restatement_case_post"
 claim_class = "benchmark"
 counting_unit = "restatement_diff"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000000
 target_p99_us = 5000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 5 s"
-derivation = "restatement_case_post computes dual-coordinate statements and diff Certificate (barrier_count = 2)"
+derivation = "restatement_case_post computes dual-coordinate statements and diff Certificate (barrier_count = 2); p99 < 5 s"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench restatement_diff_certificate"
 manifest = "bench/manifests/restatement_diff_certificate.toml"
+
+[[target]]
+slo_id = "FA-BENCH-10"
+clause = "restatement_diff_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 5000000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-11"
@@ -212,14 +394,44 @@ operation_class = "bundle_production"
 claim_class = "benchmark"
 counting_unit = "bundle_and_verify"
 pinned_fsync_p50_us = 1000
-target_p50_us = 1000000
 target_p99_us = 5000000
+required_entry_count = 10000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 5 s bundle production; fa-verify < 2 s on laptop class machine; per-entry inclusion proof verify < 100 us"
 derivation = "bundle_production has barrier_count = 0; O(N log N) MMR inclusion proofs + BLAKE3/Ed25519 verification"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench bundle_production_and_verify"
 manifest = "bench/manifests/bundle_production_and_verify.toml"
+
+[[target]]
+slo_id = "FA-BENCH-11"
+clause = "bundle_production_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 5000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-11"
+clause = "fa_verify_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 2000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-11"
+clause = "per_entry_inclusion_proof_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 100
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-12"
@@ -229,14 +441,44 @@ operation_class = "certified_report"
 claim_class = "benchmark"
 counting_unit = "jet_suite"
 pinned_fsync_p50_us = 1000
-target_p50_us = 10000000
 target_p99_us = 20000000
+required_leg_count = 10000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 20 s total; Benford first-two-digits < 3 s; duplicates < 10 s"
 derivation = "certified_report read-only scan over visible legs under stripped Cx (barrier_count = 0)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench lantern_jet_benford"
 manifest = "bench/manifests/lantern_jet_benford.toml"
+
+[[target]]
+slo_id = "FA-BENCH-12"
+clause = "jet_suite_total_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 20000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-12"
+clause = "benford_first_two_digits_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 3000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-12"
+clause = "duplicates_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 10000000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-13"
@@ -246,14 +488,43 @@ operation_class = "certified_report"
 claim_class = "benchmark"
 counting_unit = "trace_procedure"
 pinned_fsync_p50_us = 1000
-target_p50_us = 500000
 target_p99_us = 1000000
+required_leg_count = 20000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 60 s with CGSE witness for graph.layering; trace.libr over 1 instrument-year < 1 s"
 derivation = "certified_report bounded hop traversal and LIBR queue trace (barrier_count = 0)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench lantern_graph_trace"
 manifest = "bench/manifests/lantern_graph_trace.toml"
+
+[[target]]
+slo_id = "FA-BENCH-13"
+clause = "graph_layering_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 60000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-13"
+clause = "graph_layering_cgse_witness"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "graph.layering emits valid CGSE determinism witness"
+
+[[target]]
+slo_id = "FA-BENCH-13"
+clause = "trace_libr_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 1000000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-14"
@@ -263,14 +534,33 @@ operation_class = "draft_promotion"
 claim_class = "benchmark"
 counting_unit = "consolidation_run"
 pinned_fsync_p50_us = 1000
-target_p50_us = 60000000
 target_p99_us = 120000000
+required_entry_count = 40000000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "< 2 min to certified consolidated statements"
-derivation = "draft_promotion + multi-entity fold + intercompany elimination (barrier_count = 2)"
+derivation = "draft_promotion + multi-entity fold + intercompany elimination (barrier_count = 2; p99 < 120 s)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench consolidation_branch"
 manifest = "bench/manifests/consolidation_branch.toml"
+
+[[target]]
+slo_id = "FA-BENCH-14"
+clause = "consolidated_statements_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 120000000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-14"
+clause = "consolidated_statements_certified"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "consolidated statements carry verifiable fold certificate"
 
 [[slo]]
 id = "FA-BENCH-15"
@@ -280,14 +570,41 @@ operation_class = "accumulator_checkpoint"
 claim_class = "benchmark"
 counting_unit = "checkpoint"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000
 target_p99_us = 10000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "O(log n) peaks; signing < 10 ms; witness round-trip reported, never gated"
-derivation = "accumulator_checkpoint has barrier_count = 2 + 1 Ed25519 signature (constant-time by construction, timed per host by the fa-cs80 dudect harness: statistical); target_p50_us (2000) >= 2 * 1000"
+derivation = "accumulator_checkpoint has barrier_count = 2 + 1 Ed25519 signature (constant-time by construction, timed per host by the fa-cs80 dudect harness: statistical); signing p99 (10000 us) >= 2 * 1000"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench accumulator_checkpoint"
 manifest = "bench/manifests/accumulator_checkpoint.toml"
+
+[[target]]
+slo_id = "FA-BENCH-15"
+clause = "o_log_n_peaks"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "accumulator peaks remain O(log n)"
+
+[[target]]
+slo_id = "FA-BENCH-15"
+clause = "signing_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 10000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-15"
+clause = "witness_round_trip"
+kind = "reported_only"
+unit = "us"
+direction = "reported"
+gating = false
+note = "witness round-trip reported, never gated"
 
 [[slo]]
 id = "FA-BENCH-16"
@@ -297,7 +614,6 @@ operation_class = "balance_read_at_watermark"
 claim_class = "benchmark"
 counting_unit = "cli_invocation"
 pinned_fsync_p50_us = 1000
-target_p50_us = 25000
 target_p99_us = 100000
 requires_watermark_disclosure = false
 activated = false
@@ -305,6 +621,26 @@ provisional_gate = "< 100 ms warm daemon; bare fa with no book < 50 ms"
 derivation = "balance_read_at_watermark SnapshotQuery read + robot JSON serialization (barrier_count = 0)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench cli_first_try_latency"
 manifest = "bench/manifests/cli_first_try_latency.toml"
+
+[[target]]
+slo_id = "FA-BENCH-16"
+clause = "warm_daemon_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 100000
+unit = "us"
+direction = "lt"
+gating = true
+
+[[target]]
+slo_id = "FA-BENCH-16"
+clause = "bare_fa_no_book_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 50000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-17"
@@ -314,7 +650,6 @@ operation_class = "balance_read_at_watermark"
 claim_class = "benchmark"
 counting_unit = "mcp_call"
 pinned_fsync_p50_us = 1000
-target_p50_us = 5000
 target_p99_us = 20000
 requires_watermark_disclosure = false
 activated = false
@@ -322,6 +657,16 @@ provisional_gate = "< 20 ms over stdio excluding the read itself"
 derivation = "balance_read_at_watermark stdio JSON-RPC dispatch + SnapshotQuery read (barrier_count = 0)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench mcp_tool_round_trip"
 manifest = "bench/manifests/mcp_tool_round_trip.toml"
+
+[[target]]
+slo_id = "FA-BENCH-17"
+clause = "stdio_dispatch_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 20000
+unit = "us"
+direction = "lt"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-18"
@@ -331,8 +676,6 @@ operation_class = "single_entry_post"
 claim_class = "slo"
 counting_unit = "bytes_per_leg"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000
-target_p99_us = 15000
 max_bytes_per_leg = 400
 requires_watermark_disclosure = false
 activated = false
@@ -340,6 +683,24 @@ provisional_gate = "reported with component breakdown; provisional ceiling 400 B
 derivation = "single_entry_post Entry wire payload + Leg projection vertices/edges + Register cell + LeafEnvelope <= 400 B/leg"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench memory_bytes_per_leg"
 manifest = "bench/manifests/memory_bytes_per_leg.toml"
+
+[[target]]
+slo_id = "FA-BENCH-18"
+clause = "component_breakdown"
+kind = "reported_only"
+unit = "bytes_per_leg"
+direction = "reported"
+gating = false
+note = "reported with component breakdown"
+
+[[target]]
+slo_id = "FA-BENCH-18"
+clause = "steady_state_bytes_per_leg"
+kind = "bytes"
+max_bytes = 400
+unit = "bytes_per_leg"
+direction = "le"
+gating = true
 
 [[slo]]
 id = "FA-BENCH-19"
@@ -349,14 +710,39 @@ operation_class = "single_entry_post"
 claim_class = "slo"
 counting_unit = "endurance_window"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000
-target_p99_us = 15000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "no unexplained RSS drift; register lag bounded; compaction debt bounded in the substrate's model terms"
-derivation = "sustained single_entry_post + periodic register_maintenance_flush + accumulator_checkpoint (barrier_count = 2)"
+derivation = "sustained single_entry_post + periodic register_maintenance_flush + accumulator_checkpoint (barrier_count = 2); stability checks over 24 h window"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench endurance_sustained_post"
 manifest = "bench/manifests/endurance_sustained_post.toml"
+
+[[target]]
+slo_id = "FA-BENCH-19"
+clause = "no_unexplained_rss_drift"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "no unexplained RSS drift over 24 h sustained post"
+
+[[target]]
+slo_id = "FA-BENCH-19"
+clause = "register_lag_bounded"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "register lag stays bounded over 24 h sustained post"
+
+[[target]]
+slo_id = "FA-BENCH-19"
+clause = "compaction_debt_bounded"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "compaction debt stays bounded in the substrate's model terms"
 
 [[slo]]
 id = "FA-BENCH-20"
@@ -366,11 +752,18 @@ operation_class = "register_maintenance_flush"
 claim_class = "slo"
 counting_unit = "commits"
 pinned_fsync_p50_us = 1000
-target_p50_us = 2000
-target_p99_us = 250000
 requires_watermark_disclosure = false
 activated = false
 provisional_gate = "checkpoint_cadence <= retention_floor so delta_since never hits DeltaCursorRetired in steady state"
 derivation = "register_maintenance_flush emits RegisterCheckpoint every checkpoint_cadence <= retention_floor commits (barrier_count = 2)"
 measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench register_watermark_lag"
 manifest = "bench/manifests/register_watermark_lag.toml"
+
+[[target]]
+slo_id = "FA-BENCH-20"
+clause = "cadence_within_retention_floor"
+kind = "check"
+unit = "pass_fail"
+direction = "pass"
+gating = true
+predicate = "checkpoint_cadence <= retention_floor so delta_since never hits DeltaCursorRetired in steady state"

@@ -28,7 +28,7 @@ schema_version = 1
 [durable_outcome]
 admitted_exits = ["refusal"]
 admitted_safety_codes = ["FA-REF-008", "FA-REF-010", "FA-REF-012", "FA-REF-015", "FA-REF-016", "FA-REF-017", "FA-REF-021", "FA-REF-040", "FA-REF-111", "FA-REF-117", "FA-REF-166", "FA-REF-199", "FA-REF-205", "FA-REF-206"]
-excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211", "FA-REF-212", "FA-REF-213"]
+excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-147", "FA-REF-148", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211", "FA-REF-212", "FA-REF-213", "FA-REF-216"]
 
 # ---- Folio: balance law, chart, units, entities (001–005) ---------------
 [[refusal]]
@@ -430,7 +430,7 @@ name = "NOT_ORIGINALLY_REPORTED"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §7.4 (AS ORIGINALLY REPORTED pins the first StatementIssuance, else the first Lock; never the first Close)"
-fix = "read the period as currently stated (omit --as-originally-reported); record the statements that left the entity with fa statement issue --certificate C:<oid> --for {period} --issued-to <audience>, or lock the period once it is final: fa period lock {period} --reason AuditComplete --yes"
+fix = "read the period as currently stated (omit --as-originally-reported); record the statements that left the entity with fa statement issue --certificate C:<oid> --for {period} --issued-to <audience> --dry-run, or lock the period once it is final: fa period lock {period} --reason AuditComplete --yes"
 
 [[refusal]]
 code = "FA-REF-162"
@@ -1001,7 +1001,7 @@ name = "TICK_UNCORROBORATED"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §5.4, §7.1a, §7.6 (automatic effects take time only from a corroborated committed tick)"
-fix = "journal a newer TimeEvidence tick that its source's monotonic clock corroborates (Book::record_tick or AsyncBook::record_tick with monotonic_ok true, by the caller that holds the clock), then rerun the sweep under it (Book::sweep or AsyncBook::sweep)"
+fix = "run fa sweep now, which reads this host's clock twice and journals a TimeEvidence tick before it sweeps, or let a fad started with --bootstrap-system do it; a library caller that holds a clock journals a newer tick that its monotonic clock corroborates (Book::record_tick or AsyncBook::record_tick with monotonic_ok true, by the caller that holds the clock), then rerun the sweep under it (Book::sweep or AsyncBook::sweep)"
 
 # ---- Shared daily capability spending (fa-llx, 166–167) ----------------------
 [[refusal]]
@@ -1295,8 +1295,8 @@ code = "FA-REF-205"
 name = "APPROVAL_SIGNATURE"
 owners = ["fa-journal"]
 exit = "safety"
-cite = "plan §14.5 (a principal cannot later deny an approval it signed): once a principal registers a signing key, every approval it records carries that key's Ed25519 signature over the approval digest (bead fa-kae)"
-fix = "approve with --sign-key <the principal's current key file> (fa approve --proposal or --review, fa allocate approve, fa settle approve), never routed through fad; a principal with no registered key approves without --sign-key"
+cite = "plan §14.5 (a principal cannot later deny an approval it signed): every approval that is recorded or cited by a new commit carries its approver's Ed25519 signature over the approval digest, under the key registered to that approver when it was recorded; a principal with no registered key cannot approve (beads fa-kae, fa-z46b)"
+fix = "approve with --sign-key <the principal's current key file> (fa approve --proposal <digest>, --proposals <digests> or --review <review>, fa allocate approve --review <review>, fa settle approve --review <review>); an approver with no key first runs fa principal key new --out <new key file>, then fa principal key add --sign-key <new key file> --as <approver>. Distinct keys do not prove distinct people"
 
 [[refusal]]
 code = "FA-REF-206"
@@ -1386,3 +1386,37 @@ owners = ["fa", "fa-notary"]
 exit = "usage"
 cite = "plan §13.1–§13.3 (bounded complete portable proofs)"
 fix = "choose an earlier checkpoint or an inclusion proof, or export a binary file when only the inline transport is too small; a complete-prefix proof is never truncated"
+
+[[refusal]]
+code = "FA-REF-147"
+name = "CHECKPOINT_NO_TOTALS_INDEX"
+owners = ["fa-notary"]
+exit = "refusal"
+cite = "plan §13.2; fa-r8zg.55 (totals-only balance proof requires a minor-1 checkpoint with totals_index_root)"
+fix = "publish a fresh checkpoint with `fa checkpoint create` so it commits a totals_index_root, then rerun `fa bundle produce --totals-only`"
+
+[[refusal]]
+code = "FA-REF-148"
+name = "TOTALS_OVERFLOW"
+owners = ["fa-notary"]
+exit = "refusal"
+cite = "plan §6.1, §13.2; fa-r8zg.55 (per-account totals index arithmetic and scale lifting must not overflow i128)"
+fix = "inspect the book's unit scale evolution and account balances before retrying checkpoint or totals-only bundle generation"
+
+# ---- Closing over a missing scheduled reversal (fa-r8zg.33, 216) -------------
+[[refusal]]
+code = "FA-REF-216"
+name = "REVERSAL_UNRECORDED"
+owners = ["fa"]
+exit = "refusal"
+cite = "plan §7.5, §7.6 (a period is not ready to close while a reversal scheduled for it is not in the journal)"
+fix = "run fa sweep now, which records the clock and mints every reversal whose date has come (fa schedule list shows each one and what it waits for); reverse a blocked one by hand; or close with --accept-waiting <reason>, which records why the period closes without them"
+
+# ---- Fixed-asset lifecycle and framework rules (fa-r8zg.40, 219; 217–218 reserved for fa-r8zg.56) ----
+[[refusal]]
+code = "FA-REF-219"
+name = "ASSET_LIFECYCLE"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §6.3, §8.5 (fixed-asset disposal, impairment, and depreciation lifecycle)"
+fix = "inspect the schedule with `fa verify assets --json`; catch up prior periods with `fa depreciate --schedule <name> --period <period>`, or reverse the blocking disposal, impairment, or later charge with `fa reverse <vid> --reason DataEntryError`"

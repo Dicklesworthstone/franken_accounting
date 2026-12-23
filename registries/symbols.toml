@@ -592,6 +592,13 @@ name = "EntryFragment"
 id = 67
 name = "DimensionConstraint"
 
+# A Canon rule version that ran over an event and derived no entry (plan
+# §10.3, bead fa-r8zg.37): SchemaChange kind 34, at an address derived from
+# the event and the version.
+[[label]]
+id = 68
+name = "RuleNoEntry"
+
 # CloseTask -> prerequisite CloseTask, within the same CloseRun.
 [[relation]]
 id = 38

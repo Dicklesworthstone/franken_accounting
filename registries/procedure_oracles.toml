@@ -1,0 +1,558 @@
+# =============================================================================
+# registries/procedure_oracles.toml — Independent Naive Oracle Coverage Table
+# (plan §16.2; bead fa-r8zg.45)
+# =============================================================================
+#
+# Every procedure in `registries/procedures.toml` MUST have exactly one
+# `[[oracle]]` row here (keeping `procedures.toml` byte-identical for historical
+# certificate replay):
+#   - `kind = "naive_reference"`: names a live `pub fn` in
+#     `crates/fa-reference/src/lantern.rs`, written independently from
+#     `registries/procedures.toml` without importing `fa-lantern`.
+#     `registry-check` verifies the function exists in `crates/fa-reference/src/lantern.rs`.
+#   - `kind = "property_check"`: used for heuristics (e.g. Louvain communities)
+#     or specialized procedures awaiting a standalone naive form; MUST declare
+#     both a non-empty `reason` and a non-empty `alternative_check`.
+
+schema_version = 1
+
+[[oracle]]
+procedure = "jet.round_amounts"
+kind = "naive_reference"
+function = "fa_reference::lantern::round_amounts"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.period_end_timing"
+kind = "naive_reference"
+function = "fa_reference::lantern::period_end_timing"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.post_closing"
+kind = "naive_reference"
+function = "fa_reference::lantern::post_closing"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.weekend"
+kind = "naive_reference"
+function = "fa_reference::lantern::weekend"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.self_approved"
+kind = "naive_reference"
+function = "fa_reference::lantern::self_approved"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.self_sourced_evidence"
+kind = "property_check"
+reason = "Document provenance grade predicate depends on evidence_policy.toml self_sourced flags and Reviewed attestations rather than numeric aggregation"
+alternative_check = "fa-verify independent offline procedure recomputation + fa-lantern planted self-sourced vs reviewed corpus"
+spec_source = "registries/procedures.toml, plan §9.3"
+
+[[oracle]]
+procedure = "jet.thin_descriptions"
+kind = "naive_reference"
+function = "fa_reference::lantern::thin_descriptions"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "duplicates.same_same_same"
+kind = "naive_reference"
+function = "fa_reference::lantern::same_same_same"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "duplicates.same_same_different"
+kind = "naive_reference"
+function = "fa_reference::lantern::same_same_different"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "duplicates.near"
+kind = "property_check"
+reason = "Character-bigram Dice similarity with 64-candidate lookahead cap is verified directly by exact bigram property tests and offline verifier recomputation"
+alternative_check = "fa-verify independent bigram Dice recomputation + planted near-duplicate differential corpus"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "numbers.sequence_gaps"
+kind = "naive_reference"
+function = "fa_reference::lantern::sequence_gaps"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "benford.first_digit"
+kind = "naive_reference"
+function = "fa_reference::lantern::first_digit_counts_for"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "cutoff.period_boundary"
+kind = "naive_reference"
+function = "fa_reference::lantern::cutoff"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "aging.open_items"
+kind = "property_check"
+reason = "Delegates directly to fa-registers historical open-item fold, which is independently checked against fa-reference::reports::aging"
+alternative_check = "fa-reference::reports open-item aging differential + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "graph.round_trips"
+kind = "naive_reference"
+function = "fa_reference::lantern::round_trips"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.structuring"
+kind = "naive_reference"
+function = "fa_reference::lantern::structuring_for_unit"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "trace.libr"
+kind = "naive_reference"
+function = "fa_reference::lantern::trace"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.fifo"
+kind = "naive_reference"
+function = "fa_reference::lantern::trace"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.lifo"
+kind = "naive_reference"
+function = "fa_reference::lantern::trace"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.pro_rata"
+kind = "naive_reference"
+function = "fa_reference::lantern::trace"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.network_fifo"
+kind = "property_check"
+reason = "Multi-account FIFO fragment conservation and single-account reduction are verified against exact source-partition invariants and single-account trace oracle"
+alternative_check = "Exact conservation (held + spent + overdraft == source), zero duplicated path totals, and single-account reduction to fa_reference::lantern::trace"
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.network_lifo"
+kind = "property_check"
+reason = "Multi-account LIFO fragment conservation and single-account reduction are verified against exact source-partition invariants and single-account trace oracle"
+alternative_check = "Exact conservation (held + spent + overdraft == source), zero duplicated path totals, and single-account reduction to fa_reference::lantern::trace"
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.network_libr"
+kind = "naive_reference"
+function = "fa_reference::lantern::network_libr_min_cut"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.network_pro_rata"
+kind = "naive_reference"
+function = "fa_reference::lantern::network_pro_rata_held"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "trace.restitution_order"
+kind = "property_check"
+reason = "Parameterized dispatcher over the four tracing laws (LIBR, FIFO, LIFO, ProRata) and two scopes (SingleAccount, Network)"
+alternative_check = "Exact equivalence with the selected underlying trace.* procedure and fa_reference::lantern::{trace,network_libr_min_cut,network_pro_rata_held}"
+spec_source = "registries/procedures.toml, plan §11.5"
+
+[[oracle]]
+procedure = "jet.unusual_accounts"
+kind = "naive_reference"
+function = "fa_reference::lantern::unusual_accounts"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.unusual_preparers"
+kind = "property_check"
+reason = "Direct per-(account, preparer) posting count threshold check over live postings"
+alternative_check = "fa-verify independent offline procedure recomputation + planted rare-preparer corpus"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.manual_vs_rule"
+kind = "property_check"
+reason = "Direct per-account share of EntryOrigin::Rule vs manual postings check"
+alternative_check = "fa-verify independent offline procedure recomputation + planted manual-override corpus"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.large_round_reversals"
+kind = "property_check"
+reason = "Composition of round_amounts predicate and next-period reversal window check"
+alternative_check = "fa-reference::lantern::round_amounts + fa-verify independent offline procedure recomputation"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.suspense_aging"
+kind = "property_check"
+reason = "Open-item residual aging on suspense-role accounts checked against fa-reference open-item settlement fold"
+alternative_check = "fa-reference open-item fold + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "jet.intercompany_unmatched"
+kind = "property_check"
+reason = "Direct per-(period, unit) nonzero net balance check on intercompany-role accounts"
+alternative_check = "fa-reference::Oracle trial balance net-zero check + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "benford.second_digit"
+kind = "naive_reference"
+function = "fa_reference::lantern::second_digit_counts_for"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "benford.first_two_digits"
+kind = "naive_reference"
+function = "fa_reference::lantern::first_two_digits_counts_for"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "numbers.relative_size_factor"
+kind = "naive_reference"
+function = "fa_reference::lantern::relative_size_factor_by_account"
+author = "fa-reference initial suite (independent of fa-lantern)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "numbers.round_amount_density"
+kind = "property_check"
+reason = "Proportion of round-amount legs in population checked directly via fa_reference::lantern::round_amounts"
+alternative_check = "fa_reference::lantern::round_amounts ratio check + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "numbers.threshold_splitting"
+kind = "property_check"
+reason = "Sliding-window sum-above-threshold check over same-payee/account postings directly analogous to structuring_for_unit"
+alternative_check = "fa_reference::lantern::structuring_for_unit window property + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.3"
+
+[[oracle]]
+procedure = "graph.circular_flows"
+kind = "property_check"
+reason = "Cycle enumeration on account money-flow projection checked against CGSE determinism witness and exact edge conservation"
+alternative_check = "Cycle validity (every edge present, simple cycle, within window) + CGSE determinism witness + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.party_circular_flows"
+kind = "property_check"
+reason = "Cycle enumeration over party PAID projection checked against fa_reference::lantern::paid_fold and CGSE determinism witness"
+alternative_check = "fa_reference::lantern::paid_fold exact projection check + cycle validity + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.party_communities"
+kind = "property_check"
+reason = "Louvain community detection is a modularity heuristic without a unique exact naive solution"
+alternative_check = "Local optimality (no single-node move strictly improves modularity), exact internal transfer share recomputed over fa_reference::lantern::paid_fold, and CGSE witness"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.ultimate_beneficiary"
+kind = "property_check"
+reason = "Valid-time ownership product along directed OWNS/CONTROLS paths checked against exact path-product bounds and CGSE witness"
+alternative_check = "Exact rational ownership path-product verification + cycle guard + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.party_concentration"
+kind = "property_check"
+reason = "Exact party flow-share ratio over PAID projection directly verifiable from fa_reference::lantern::paid_fold"
+alternative_check = "fa_reference::lantern::paid_fold exact flow-share recomputation + CGSE determinism witness"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.layering"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_layering"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.party_layering"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_layering"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.communities"
+kind = "property_check"
+reason = "Louvain community detection is a modularity heuristic without a unique exact naive solution"
+alternative_check = "Local optimality (no single-node move strictly improves modularity), exact internal transfer share recomputation, and CGSE witness"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.related_party_exposure"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_related_party_exposure"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.shell_signature"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_shell_signature"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.concentration"
+kind = "property_check"
+reason = "Directed flow-share and fnx centrality metrics over account flow graph checked via exact volume-share formula and CGSE witness"
+alternative_check = "Exact basis-point volume-share recomputation + CGSE determinism witness + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "graph.identity_resolution"
+kind = "property_check"
+reason = "Normalized identifier equality and connected-component grouping over Party attributes"
+alternative_check = "Equivalence-relation transitivity and exact shared-identifier membership checks + CGSE witness"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "recon.intercompany"
+kind = "property_check"
+reason = "Native intercompany declaration reciprocal-leg equality and reversal inheritance invariant"
+alternative_check = "fa-reference::consolidation reciprocal pair checks + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §12.3"
+
+[[oracle]]
+procedure = "recon.lapping"
+kind = "property_check"
+reason = "Sequential settlement overlap over receivable/payable role accounts verified against planted lapping sequences and offline recomputation"
+alternative_check = "fa-verify independent offline recomputation + planted lapping positive/negative corpus"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "recon.attested_register_compare"
+kind = "property_check"
+reason = "Invariant comparison of RegisterEquals claims against gross posted period activity"
+alternative_check = "fa-reference::Oracle exact gross period fold + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §9.4"
+
+[[oracle]]
+procedure = "recon.bank_statement_drift"
+kind = "property_check"
+reason = "Invariant comparison of Reconciled bank statement closes against retained cumulative cash and confirmation references"
+alternative_check = "fa-reference::reconciliation exact match fold + native retained-history verification"
+spec_source = "registries/procedures.toml, plan §9.4"
+
+[[oracle]]
+procedure = "recon.assertion_drift"
+kind = "property_check"
+reason = "Invariant comparison of RegisterEquals attestations against gross posted activity at the snapshot coordinate"
+alternative_check = "fa-reference::Oracle exact gross period fold + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §9.4"
+
+[[oracle]]
+procedure = "completeness.unrecorded_liabilities"
+kind = "property_check"
+reason = "Post-period lookahead window check comparing effective_date to document_date's period end"
+alternative_check = "fa-time calendar period-end boundary oracle + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.7"
+
+[[oracle]]
+procedure = "events.subsequent"
+kind = "property_check"
+reason = "Post-closed-period materiality and supersession window check"
+alternative_check = "fa-time period boundary + closed-transition invariant checks + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.7"
+
+[[oracle]]
+procedure = "party.master_changes"
+kind = "property_check"
+reason = "CommitSeq and civil-day proximity check between UpdatePartyIdentifiers controls and subsequent party disbursements"
+alternative_check = "fa-verify independent offline recomputation + planted vendor-change corpus"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "payroll.ghost"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_payroll_ghost"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "expense.capitalization"
+kind = "property_check"
+reason = "Direct leg-role structural check: debit fixed_asset-role account against credit Expense or accrued_expense-role liability"
+alternative_check = "fa-verify independent offline recomputation + WorldCom capitalization oracle corpus"
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "aging.inventory"
+kind = "property_check"
+reason = "Stale-days since last credit relief movement on inventory-role accounts through effective cutoff"
+alternative_check = "fa-reference::Oracle inventory balance fold + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.7"
+
+[[oracle]]
+procedure = "reversal.patterns"
+kind = "property_check"
+reason = "Supersession chain length and cross-period reversal count check over immutable supersession edges"
+alternative_check = "fa-verify independent offline recomputation + planted reversal-chain corpus"
+spec_source = "registries/procedures.toml, plan §11.2"
+
+[[oracle]]
+procedure = "confirm.coverage"
+kind = "property_check"
+reason = "Exact basis-point share of cash/receivable balances covered by RegisterEquals or Reviewed attestations"
+alternative_check = "fa-reference::Oracle balance fold + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.7"
+
+[[oracle]]
+procedure = "solvency.balance_sheet_test"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_solvency_balance_sheet"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "solvency.cash_flow_test"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_solvency_cash_flow"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "lookback.preferences"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_lookback_preferences"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "lookback.fraudulent_transfer"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_lookback_fraudulent_transfer"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "ponzi.net_investment"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_ponzi_net_investment"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "graph.ponzi_motif"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_ponzi_motif"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "distribution.rising_tide"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_distribution_rising_tide"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "distribution.pro_rata"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_distribution_pro_rata"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "damages.attested_baseline"
+kind = "property_check"
+reason = "Direct exact delta from each RegisterEquals baseline to gross posted cell activity"
+alternative_check = "fa-reference::Oracle exact gross period fold + fa-verify independent offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.6"
+
+[[oracle]]
+procedure = "graph.kiting"
+kind = "naive_reference"
+function = "fa_reference::lantern::naive_kiting"
+author = "TanOsprey (from registries/procedures.toml only, fa-r8zg.45)"
+independent_from_engine = true
+spec_source = "registries/procedures.toml, plan §11.4"
+
+[[oracle]]
+procedure = "jet.weekend_holiday"
+kind = "property_check"
+reason = "Holiday-calendar table lookup over registries/holidays.toml combined with TimeEvidence civil-day mapping"
+alternative_check = "fa-reference::lantern::weekend + holidays.toml date-membership oracle + fa-verify offline recomputation"
+spec_source = "registries/procedures.toml, plan §11.2"

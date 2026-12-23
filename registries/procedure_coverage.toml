@@ -1,0 +1,852 @@
+# =============================================================================
+# registries/procedure_coverage.toml — Lantern procedure coverage requirements
+# (bead fa-r8zg.42)
+# =============================================================================
+#
+# Every procedure registered in `registries/procedures.toml` MUST declare here
+# what record kinds and minimum counts it needs before its algorithm can
+# genuinely test a book. Keeping these declarations in a dedicated registry
+# file (separate from `procedures.toml`) preserves byte-for-byte replay of
+# previously issued procedure certificates (`PROCEDURE_REGISTRIES`).
+#
+# When a snapshot lacks a procedure's required records (after required account
+# roles and parameter/authority checks pass), the runner reports
+# `CoverageOutcome::NotTested { missing }` with the exact missing explanation
+# and the `fa` command that records the missing data — never "no findings" or
+# "clean".
+#
+# `mode`: "all" (default) requires every [[requirement]] for the procedure to
+# meet `min_count`; "any" requires at least one [[requirement]] to meet
+# `min_count` (and notes any unmet branch when partly tested).
+#
+# Valid `kind` values:
+#   postings, entries_with_approvals, entries_with_documents,
+#   entries_with_document_date, external_ids, period_transitions,
+#   open_items, parties, party_postings, relationships,
+#   party_master_updates, register_attestations, instruments,
+#   bank_reconciliations, bank_transfers
+
+schema_version = 1
+
+# ---- Journal-entry testing --------------------------------------------------
+
+[[coverage]]
+procedure = "jet.round_amounts"
+
+[[requirement]]
+procedure = "jet.round_amounts"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.period_end_timing"
+
+[[requirement]]
+procedure = "jet.period_end_timing"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.post_closing"
+
+[[requirement]]
+procedure = "jet.post_closing"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "jet.post_closing"
+kind = "period_transitions"
+min_count = 1
+missing = "no SoftClose, Close or Lock period transition is recorded"
+add_command = "fa period soft-close <period>"
+
+[[coverage]]
+procedure = "jet.weekend"
+
+[[requirement]]
+procedure = "jet.weekend"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.weekend_holiday"
+
+[[requirement]]
+procedure = "jet.weekend_holiday"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.self_approved"
+
+[[requirement]]
+procedure = "jet.self_approved"
+kind = "entries_with_approvals"
+min_count = 1
+missing = "no live posted entry carries a recorded approval or legacy approver"
+add_command = "fa approve --proposal <digest> --sign-key <key-file> --as <principal>"
+
+[[coverage]]
+procedure = "jet.self_sourced_evidence"
+
+[[requirement]]
+procedure = "jet.self_sourced_evidence"
+kind = "entries_with_documents"
+min_count = 1
+missing = "no live posted entry cites a source or supplemental document"
+add_command = "fa document attach <entry-vid> --evidence <document-oid>"
+
+[[coverage]]
+procedure = "jet.thin_descriptions"
+
+[[requirement]]
+procedure = "jet.thin_descriptions"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.unusual_accounts"
+
+[[requirement]]
+procedure = "jet.unusual_accounts"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.unusual_preparers"
+
+[[requirement]]
+procedure = "jet.unusual_preparers"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.manual_vs_rule"
+
+[[requirement]]
+procedure = "jet.manual_vs_rule"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.large_round_reversals"
+
+[[requirement]]
+procedure = "jet.large_round_reversals"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.suspense_aging"
+
+[[requirement]]
+procedure = "jet.suspense_aging"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "jet.intercompany_unmatched"
+
+[[requirement]]
+procedure = "jet.intercompany_unmatched"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Duplicate and numbering procedures -------------------------------------
+
+[[coverage]]
+procedure = "duplicates.same_same_same"
+
+[[requirement]]
+procedure = "duplicates.same_same_same"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "duplicates.same_same_different"
+
+[[requirement]]
+procedure = "duplicates.same_same_different"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "duplicates.near"
+
+[[requirement]]
+procedure = "duplicates.near"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "numbers.sequence_gaps"
+
+[[requirement]]
+procedure = "numbers.sequence_gaps"
+kind = "external_ids"
+min_count = 1
+missing = "no live posted entry carries an external identifier with a numeric tail"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "numbers.relative_size_factor"
+
+[[requirement]]
+procedure = "numbers.relative_size_factor"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "numbers.round_amount_density"
+
+[[requirement]]
+procedure = "numbers.round_amount_density"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "numbers.threshold_splitting"
+
+[[requirement]]
+procedure = "numbers.threshold_splitting"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Benford digit analysis -------------------------------------------------
+
+[[coverage]]
+procedure = "benford.first_digit"
+
+[[requirement]]
+procedure = "benford.first_digit"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "benford.second_digit"
+
+[[requirement]]
+procedure = "benford.second_digit"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "benford.first_two_digits"
+
+[[requirement]]
+procedure = "benford.first_two_digits"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Cutoff and aging -------------------------------------------------------
+
+[[coverage]]
+procedure = "cutoff.period_boundary"
+
+[[requirement]]
+procedure = "cutoff.period_boundary"
+kind = "entries_with_document_date"
+min_count = 1
+missing = "no live posted entry carries a document date to compare against its effective period"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "aging.open_items"
+
+[[requirement]]
+procedure = "aging.open_items"
+kind = "open_items"
+min_count = 1
+missing = "no open item is present in the open-item fold through the effective date"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "aging.inventory"
+
+[[requirement]]
+procedure = "aging.inventory"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Tracing procedures -----------------------------------------------------
+
+[[coverage]]
+procedure = "trace.libr"
+
+[[requirement]]
+procedure = "trace.libr"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.fifo"
+
+[[requirement]]
+procedure = "trace.fifo"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.lifo"
+
+[[requirement]]
+procedure = "trace.lifo"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.pro_rata"
+
+[[requirement]]
+procedure = "trace.pro_rata"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.network_fifo"
+
+[[requirement]]
+procedure = "trace.network_fifo"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.network_lifo"
+
+[[requirement]]
+procedure = "trace.network_lifo"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.network_libr"
+
+[[requirement]]
+procedure = "trace.network_libr"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.network_pro_rata"
+
+[[requirement]]
+procedure = "trace.network_pro_rata"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "trace.restitution_order"
+
+[[requirement]]
+procedure = "trace.restitution_order"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Graph procedures -------------------------------------------------------
+
+[[coverage]]
+procedure = "graph.round_trips"
+
+[[requirement]]
+procedure = "graph.round_trips"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.structuring"
+
+[[requirement]]
+procedure = "graph.structuring"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.circular_flows"
+
+[[requirement]]
+procedure = "graph.circular_flows"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.party_circular_flows"
+
+[[requirement]]
+procedure = "graph.party_circular_flows"
+kind = "parties"
+min_count = 1
+missing = "no REA party is recorded"
+add_command = "fa party add <party.json>"
+
+[[requirement]]
+procedure = "graph.party_circular_flows"
+kind = "party_postings"
+min_count = 1
+missing = "no live posted entry carries a party-tagged leg"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.party_communities"
+
+[[requirement]]
+procedure = "graph.party_communities"
+kind = "parties"
+min_count = 1
+missing = "no REA party is recorded"
+add_command = "fa party add <party.json>"
+
+[[requirement]]
+procedure = "graph.party_communities"
+kind = "party_postings"
+min_count = 1
+missing = "no live posted entry carries a party-tagged leg"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.ultimate_beneficiary"
+
+[[requirement]]
+procedure = "graph.ultimate_beneficiary"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.party_concentration"
+
+[[requirement]]
+procedure = "graph.party_concentration"
+kind = "parties"
+min_count = 1
+missing = "no REA party is recorded"
+add_command = "fa party add <party.json>"
+
+[[requirement]]
+procedure = "graph.party_concentration"
+kind = "party_postings"
+min_count = 1
+missing = "no live posted entry carries a party-tagged leg"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.layering"
+
+[[requirement]]
+procedure = "graph.layering"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.party_layering"
+
+[[requirement]]
+procedure = "graph.party_layering"
+kind = "parties"
+min_count = 1
+missing = "no REA party is recorded"
+add_command = "fa party add <party.json>"
+
+[[requirement]]
+procedure = "graph.party_layering"
+kind = "party_postings"
+min_count = 1
+missing = "no live posted entry carries a party-tagged leg"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.communities"
+
+[[requirement]]
+procedure = "graph.communities"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.related_party_exposure"
+
+[[requirement]]
+procedure = "graph.related_party_exposure"
+kind = "relationships"
+min_count = 1
+missing = "no OWNS, CONTROLS or RELATED_TO relationship is recorded"
+add_command = "fa party relate <from> <to> --kind related --basis <code> --valid-from YYYY-MM-DD"
+
+[[requirement]]
+procedure = "graph.related_party_exposure"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.shell_signature"
+
+[[requirement]]
+procedure = "graph.shell_signature"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.concentration"
+
+[[requirement]]
+procedure = "graph.concentration"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "graph.identity_resolution"
+
+[[requirement]]
+procedure = "graph.identity_resolution"
+kind = "parties"
+min_count = 2
+missing = "fewer than two REA parties are recorded to compare identifiers"
+add_command = "fa party add <party.json>"
+
+[[coverage]]
+procedure = "graph.kiting"
+
+[[requirement]]
+procedure = "graph.kiting"
+kind = "bank_transfers"
+min_count = 1
+missing = "no matched bank statement transfer is recorded"
+add_command = "fa bank import <statement> --bank-format <format> --account <code>"
+
+[[coverage]]
+procedure = "graph.ponzi_motif"
+
+[[requirement]]
+procedure = "graph.ponzi_motif"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "graph.ponzi_motif"
+kind = "parties"
+min_count = 1
+missing = "no investor party is recorded"
+add_command = "fa party add <party.json>"
+
+# ---- Reconciliation and attestation procedures ------------------------------
+
+[[coverage]]
+procedure = "recon.intercompany"
+
+[[requirement]]
+procedure = "recon.intercompany"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "recon.lapping"
+
+[[requirement]]
+procedure = "recon.lapping"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "recon.attested_register_compare"
+mode = "any"
+
+[[requirement]]
+procedure = "recon.attested_register_compare"
+kind = "register_attestations"
+min_count = 1
+missing = "no RegisterEquals balance attestation is recorded"
+add_command = "fa assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\""
+
+[[requirement]]
+procedure = "recon.attested_register_compare"
+kind = "instruments"
+min_count = 1
+missing = "no REA instrument mirroring a GL account is recorded"
+add_command = "fa instrument add <instrument.json>"
+
+[[coverage]]
+procedure = "recon.bank_statement_drift"
+
+[[requirement]]
+procedure = "recon.bank_statement_drift"
+kind = "bank_reconciliations"
+min_count = 1
+missing = "no reconciled bank statement close is recorded"
+add_command = "fa bank reconcile --import <manifest_oid> --source-known-at <seq> --grant privileged --yes"
+
+[[coverage]]
+procedure = "recon.assertion_drift"
+
+[[requirement]]
+procedure = "recon.assertion_drift"
+kind = "register_attestations"
+min_count = 1
+missing = "no RegisterEquals balance attestation is recorded"
+add_command = "fa assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\""
+
+# ---- Completeness, events, party master, payroll, expense, confirmations ----
+
+[[coverage]]
+procedure = "completeness.unrecorded_liabilities"
+
+[[requirement]]
+procedure = "completeness.unrecorded_liabilities"
+kind = "entries_with_document_date"
+min_count = 1
+missing = "no live posted entry carries a document date to test unrecorded liabilities"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "events.subsequent"
+
+[[requirement]]
+procedure = "events.subsequent"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "events.subsequent"
+kind = "period_transitions"
+min_count = 1
+missing = "no closed, soft-closed or locked period boundary is recorded"
+add_command = "fa period soft-close <period>"
+
+[[coverage]]
+procedure = "party.master_changes"
+
+[[requirement]]
+procedure = "party.master_changes"
+kind = "party_master_updates"
+min_count = 1
+missing = "no party identifier change (UpdatePartyIdentifiers) is recorded"
+add_command = "fa party identifiers <code> --identifier <name>=<value> --key <change-id>"
+
+[[coverage]]
+procedure = "payroll.ghost"
+
+[[requirement]]
+procedure = "payroll.ghost"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "expense.capitalization"
+
+[[requirement]]
+procedure = "expense.capitalization"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "reversal.patterns"
+
+[[requirement]]
+procedure = "reversal.patterns"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "confirm.coverage"
+
+[[requirement]]
+procedure = "confirm.coverage"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+# ---- Solvency, lookback, Ponzi, receivership and damages --------------------
+
+[[coverage]]
+procedure = "solvency.balance_sheet_test"
+
+[[requirement]]
+procedure = "solvency.balance_sheet_test"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "solvency.cash_flow_test"
+
+[[requirement]]
+procedure = "solvency.cash_flow_test"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "lookback.preferences"
+
+[[requirement]]
+procedure = "lookback.preferences"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "lookback.fraudulent_transfer"
+
+[[requirement]]
+procedure = "lookback.fraudulent_transfer"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[coverage]]
+procedure = "ponzi.net_investment"
+
+[[requirement]]
+procedure = "ponzi.net_investment"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "ponzi.net_investment"
+kind = "parties"
+min_count = 1
+missing = "no investor party is recorded"
+add_command = "fa party add <party.json>"
+
+[[coverage]]
+procedure = "distribution.rising_tide"
+
+[[requirement]]
+procedure = "distribution.rising_tide"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "distribution.rising_tide"
+kind = "parties"
+min_count = 1
+missing = "no investor party is recorded"
+add_command = "fa party add <party.json>"
+
+[[coverage]]
+procedure = "distribution.pro_rata"
+
+[[requirement]]
+procedure = "distribution.pro_rata"
+kind = "postings"
+min_count = 1
+missing = "no live posted entry is recorded"
+add_command = "fa post --intent <entry.json>"
+
+[[requirement]]
+procedure = "distribution.pro_rata"
+kind = "parties"
+min_count = 1
+missing = "no investor party is recorded"
+add_command = "fa party add <party.json>"
+
+[[coverage]]
+procedure = "damages.attested_baseline"
+
+[[requirement]]
+procedure = "damages.attested_baseline"
+kind = "register_attestations"
+min_count = 1
+missing = "no RegisterEquals balance attestation is recorded"
+add_command = "fa assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\""

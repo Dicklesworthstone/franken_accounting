@@ -1530,13 +1530,13 @@ meaning = "Maximum CommitSeq distance between a party identifier update and a su
 
 [[procedure]]
 id = "payroll.ghost"
-version = 2
+version = 3
 claim = "statistical"
 evidence = "FA-EVID-L47"
 tie_break = "entry_vid"
 complexity = "O(legs log legs)"
 calibration = "uncalibrated"
-summary = "Ghost-employee and anomalous payroll detector: payroll postings (an entry with a leg on an account holding the `payroll` account role (registries/account_roles.toml, assigned with fa chart role)) citing parties with shared bank/tax identifiers, missing employee master records, or duplicate payroll disbursements to the same party in one period. Refused when no account holds the role. Version 1 guessed payroll from account codes and names and from `payroll` in an external id's system name."
+summary = "Ghost-employee and anomalous payroll detector: inspects per-employee payroll payment legs (entries crediting cash or settling a payroll liability on accounts holding the `payroll` role; pure accrual entries do not add a payment) grouped by payee, unit and amount. Emits separate statistics for same-day duplicate payments to the same payee (High), same-period repeat amounts on different dates (Low), shared bank/tax identifiers across distinct parties (High), payees without an Employee party record (High), payments after a recorded end_date without a later rehire_date (High), and separate Low hygiene counts for weekend dates and self-approved payroll entries. Signals without their required facts in the book are reported as not tested rather than clean. Refused when no account holds the `payroll` role. Version 2 is superseded (it grouped by period/unit/amount without payee, inspected only one leg and lowest party per entry, counted accruals beside payments, and scored weekends/self-approval as High) and remains retained for certificate replay. Version 1 guessed payroll from account codes and names and from `payroll` in an external id's system name."
 
 [[procedure]]
 id = "expense.capitalization"
@@ -1716,26 +1716,38 @@ meaning = "Investor cohort bucket width in civil days from the earliest investor
 
 [[procedure]]
 id = "graph.ponzi_motif"
-version = 1
+version = 2
 claim = "statistical"
 evidence = "FA-EVID-L65"
 tie_break = "entry_vid"
-complexity = "O(legs log legs)"
+complexity = "O(legs log legs + scan_lengths × (1 + scan_shuffles) × movements)"
 calibration = "uncalibrated"
-summary = "Windows in which new investors' money funds payouts to earlier investors (plan §11.4). Cash is the accounts holding the `cash` account role; a subscription is cash in against an Equity account or one holding the `investor_capital` account role, in an entry naming exactly one party, and an investor's cohort is the window_days window of its first subscription, counted from the unit's first. Per window and unit: new money is what investors in that window's cohort subscribed in it, and redemptions are the cash paid in it to investors of earlier cohorts, whatever the contra account. A window is flagged when new money is at least min_coverage_bps of its redemptions: High when the window's operating cash in (cash in that is not a capital movement) is less than the redemptions, otherwise Medium. The statistic is new money over redemptions in basis points, and the finding cites the redemption entries, then the new-money entries. Refused when no account holds the cash role."
+summary = "Sliding temporal scan statistic (Naus 1965; Kulldorff 1997; plan §11.4, fa-m35p) detecting windows in which new investors' capital inflows fund payouts to earlier investors regardless of scheme start day. Slides two-pointer windows of registered lengths (7, 14, 30, 60, 90 days up to window_days) across every event start date, selects the strongest window per unit with coverage >= min_coverage_bps, and corrects for multiple windows by shuffling payout dates uniformly across the book's calendar scan_shuffles times from scan_seed to report how often chance equals or exceeds the observed scan score. Reports window start, length, new money, payouts, ratio, operating cash in, and scan-correction p-value. Version 1 (fixed end-to-end window_days grid from the unit's first subscription) remains retained for certificate replay. Refused when no account holds the cash role."
 effective_through = "optional"
 
 [[parameter]]
 procedure = "graph.ponzi_motif"
 name = "window_days"
 default = 90
-meaning = "The cohort and comparison window in civil days, counted from the unit's first subscription; at least 1."
+meaning = "Maximum scan window length in civil days (version 2 scans registered lengths up to window_days; version 1 uses a fixed window_days grid from the first subscription); at least 1."
 
 [[parameter]]
 procedure = "graph.ponzi_motif"
 name = "min_coverage_bps"
 default = 10000
 meaning = "The least new money, as basis points of the window's redemptions to earlier investors, that flags it (10000 = new money covers every redemption); at least 1."
+
+[[parameter]]
+procedure = "graph.ponzi_motif"
+name = "scan_shuffles"
+default = 199
+meaning = "Number of deterministic permutation shuffles across the book's calendar used to compute the multiple-window scan-correction p-value (1..=9999)."
+
+[[parameter]]
+procedure = "graph.ponzi_motif"
+name = "scan_seed"
+default = 1
+meaning = "Recorded non-negative integer seed for deterministic SplitMix64 payout-date shuffling during scan correction (0..=4294967295)."
 
 [[procedure]]
 id = "distribution.rising_tide"

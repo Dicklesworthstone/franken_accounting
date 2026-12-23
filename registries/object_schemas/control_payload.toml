@@ -112,6 +112,13 @@ rationale = "One immutable canonical version-1 body (fa:rule-version:v1) carries
 tracking_bead = "fa-c34"
 
 [[decision]]
+field = "SchemaChange.kind=34"
+appendix_a = "A rule run without an entry (plan §10.3, bead fa-r8zg.37)"
+code_type = "fa-journal::rule::RuleNoEntrySpec; SchemaChange subkind 34"
+rationale = "One immutable canonical version-1 body (fa:rule-no-entry:v1) names the event, the rule version by IR digest and the rule's canonical inputs. The kernel re-runs the version over the witnessed event with those inputs inside the commit and records the control only when the version is in force on the derivation's effective date and every leg comes to zero. Its authority is the posting right a derived entry needs, not rule_change: it changes no rule. The same transaction materializes the RuleNoEntry vertex with that body at the address derived from the event and version, so a version is recorded at most once per event and an automatic selection leaves out the versions recorded there. It posts nothing and changes no account; chart replay decodes and skips it, and fa-verify's fold skips it."
+tracking_bead = "fa-r8zg.37"
+
+[[decision]]
 field = "SchemaChange.kind=21"
 appendix_a = "Journaled account lot cost-flow policy (plan §6.5)"
 code_type = "fa-model::lot_disposal::LotPolicy; fa-journal::chart::lots; SchemaChange subkind 21"

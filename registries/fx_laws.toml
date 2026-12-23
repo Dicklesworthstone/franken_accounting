@@ -179,6 +179,20 @@ status = "live"
 standard_ref = "plan §5.2, §5.7; FA-INV-01.base, FA-INV-01.realized-fx"
 meaning = "Same-unit foreign settlement at a retained current Settlement quote, alongside explicit native-unit effects. Each foreign applying leg names one distinct target; its applied native amount may be less than the complete leg. HalfEven conversion of that application under its immutable quote must equal the journal-derived RemainingCarryingValue relief exactly. Every complete leg is independently rate-valued, base-unit legs stay at par, and no residual absorption or inferred realized-FX effect is admitted. A quote/carrying mismatch or allocated revaluation requires the explicit conversion/release path. Undo restores the original quote-derived application relief, never a later rate."
 
+[[law]]
+id = 12
+version = 1
+code = "carrying_transfer"
+name = "CarryingTransfer"
+rate_purpose = "None"
+date_selector = "source_leg_prefix"
+rounding_law = "HalfEven"
+residual_mode = "none"
+admitted_classes = ["Reclassification", "Reversal"]
+status = "live"
+standard_ref = "plan §5.2, §6.4, §8.2; FA-INV-01.base, FA-INV-04.functional-fold"
+meaning = "Foreign-currency reclassification transferring the source leg's exact remaining functional carrying value (including retained revaluation adjustments) to the destination account or dimension. A full move transfers the entire remaining carrying amount; partial moves relieve RemainingCarryingValue (HalfEven(remaining_base * moved_native / remaining_native)) so any split sums exactly to the original and the final step takes the remainder. No new rate is read, no Rate document is cited, and no FX gain or loss arises. Exact reversals restore the transferred carrying value."
+
 [[application_difference_kind]]
 tag = 1
 name = "Discount"

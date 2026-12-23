@@ -139,3 +139,85 @@ account_types = ["Revenue", "Expense"]
 meaning = "An intercompany FX-matching difference account (gain or loss): absorbs the exact base-unit difference between FX-valued reciprocal intercompany legs at commit under a declared pair (plan §12.3, FA-INV-13)."
 consumers = []
 verbs = ["post"]
+
+# The roles below, with cash, receivable, inventory, fixed_asset, payable,
+# accrued_expense, payroll and contributed_capital above, place accounts on
+# the small-company statement lines (fa-statements, fa-r8zg.36). A contra
+# account has its own role: it is presented net of the assets it reduces but
+# never joins the population a procedure selects by their role.
+[[role]]
+name = "receivable_allowance"
+account_types = ["Asset"]
+meaning = "A contra-asset allowance for expected credit losses on receivables, presented net of them."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "accumulated_depreciation"
+account_types = ["Asset"]
+meaning = "A contra-asset holding the accumulated depreciation and impairment of property, plant and equipment, presented net of its cost."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "other_current_asset"
+account_types = ["Asset"]
+meaning = "Another asset the book expects to consume or collect within a year or its operating cycle: prepaid expenses, recoverable taxes."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "tax_payable"
+account_types = ["Liability"]
+meaning = "Tax owed to an authority: sales tax collected, or income tax assessed or accrued, until it is remitted."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "current_debt"
+account_types = ["Liability"]
+meaning = "Borrowings due within a year, including the current portion of longer ones."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "other_current_liability"
+account_types = ["Liability"]
+meaning = "Another obligation due within a year or the operating cycle: credit card balances, customer advances and deferred revenue, current provisions."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "debt"
+account_types = ["Liability"]
+meaning = "Borrowings the book does not present as current: notes, loans and bonds, not trade credit."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "other_income"
+account_types = ["Revenue"]
+meaning = "Income from outside the book's ordinary sales of goods and services: finance income, gains and sundry income."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "cost_of_sales"
+account_types = ["Expense"]
+meaning = "The cost of the goods or services sold in the period, including freight in, deducted from revenue to reach gross profit."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "interest_expense"
+account_types = ["Expense"]
+meaning = "The cost of borrowing, presented after operating income."
+consumers = []
+verbs = ["statement", "engagement"]
+
+[[role]]
+name = "income_tax_expense"
+account_types = ["Expense"]
+meaning = "Tax on the period's income, presented after income before tax."
+consumers = []
+verbs = ["statement", "engagement"]

@@ -1,0 +1,185 @@
+# =============================================================================
+# registries/known_dead_ends.toml — Progress / No-Dead-Ends Registry (fa-r8zg.49)
+# =============================================================================
+#
+# Records:
+# 1. `[[required_task]]`: every required accounting/verification task and its
+#    maximum permitted recovery-step bound when following refusal fixes.
+# 2. `[[final_by_design]]`: terminal states that are intentionally irreversible
+#    under the constitutional plan (never counted as dead ends).
+# 3. `[[known_dead_end]]`: any currently open known dead end awaiting its repair
+#    bead. Every row MUST cite a live (`open` or `in_progress`) `owner_bead` and
+#    an unexpired ISO date `expires_on` (`YYYY-MM-DD`). An unregistered,
+#    ownerless, closed-owner, or expired dead end fails `registry-check`.
+
+schema_version = 1
+
+[[required_task]]
+id = "soft_close_month"
+known_good_steps = 2
+max_steps = 6
+description = "Soft-close an open accounting month"
+
+[[required_task]]
+id = "close_month"
+known_good_steps = 3
+max_steps = 6
+description = "Close an accounting month after clearing blockers"
+
+[[required_task]]
+id = "close_year"
+known_good_steps = 4
+max_steps = 6
+description = "Execute mechanical year-end close and verify nominal accounts zero"
+
+[[required_task]]
+id = "reconcile_bank"
+known_good_steps = 3
+max_steps = 6
+description = "Reconcile a bank account against an imported bank statement"
+
+[[required_task]]
+id = "trial_balance_and_statements"
+known_good_steps = 2
+max_steps = 6
+description = "Produce native and functional trial balance, income statement, and balance sheet"
+
+[[required_task]]
+id = "verify_bundle_offline"
+known_good_steps = 2
+max_steps = 6
+description = "Produce and offline-verify an evidence bundle with fa-verify"
+
+[[required_task]]
+id = "verify_trace_and_procedure_offline"
+known_good_steps = 3
+max_steps = 6
+description = "Offline-verify a statement trace and a forensic procedure certificate with fa-verify"
+
+[[required_task]]
+id = "derive_rule_event"
+known_good_steps = 2
+max_steps = 6
+description = "Derive a journal entry from an event of a kind with an active rule"
+
+[[required_task]]
+id = "withdraw_rule"
+known_good_steps = 2
+max_steps = 6
+description = "Withdraw an active posting rule"
+
+[[required_task]]
+id = "reopen_period_under_case"
+known_good_steps = 10
+max_steps = 14
+description = "Reopen a closed/locked period through an approved RestatementCase workflow"
+
+[[required_task]]
+id = "depreciate_asset"
+known_good_steps = 3
+max_steps = 6
+description = "Register a fixed-asset depreciation schedule on a shipped chart and depreciate"
+
+[[required_task]]
+id = "reenter_reversed_document"
+known_good_steps = 2
+max_steps = 6
+description = "Re-enter a corrected invoice or bill after reversing the prior entry"
+
+[[final_by_design]]
+id = "locked_period_without_case"
+task = "close_month"
+state_description = "A Locked period refuses direct posting or reopening without an approved RestatementCase"
+plan_section = "§7.2, §8.3"
+
+[[final_by_design]]
+id = "erased_text_seal"
+task = "verify_bundle_offline"
+state_description = "An erased PII field whose subject/book seal key was destroyed cannot be unsealed"
+plan_section = "§9.2, FA-INV-13"
+
+[[final_by_design]]
+id = "retired_principal_key"
+task = "reopen_period_under_case"
+state_description = "A retired principal signing key cannot be reactivated or sign new approvals"
+plan_section = "§14.2"
+
+[[known_dead_end]]
+id = "fx_receipt_party_blocks_year_close"
+task = "close_year"
+accepted_state = "Foreign-currency receipt or revaluation copies party onto exchange gain/loss leg"
+owner_bead = "fa-r8zg.31"
+expires_on = "2027-01-31"
+reproduction_summary = "EUR invoice + receipt with realized FX difference -> fa close year-end refused"
+
+[[known_dead_end]]
+id = "unvalued_fx_blocks_functional_statements"
+task = "trial_balance_and_statements"
+accepted_state = "Foreign-currency entry posted without base valuation"
+owner_bead = "fa-r8zg.32"
+expires_on = "2027-01-31"
+reproduction_summary = "Foreign entry without rate -> functional trial balance and statements refused"
+
+[[known_dead_end]]
+id = "quantity_lot_blocks_functional_statements"
+task = "trial_balance_and_statements"
+accepted_state = "Entry with quantity lot (e.g. 10 SHARE beside cost)"
+owner_bead = "fa-r8zg.32"
+expires_on = "2027-01-31"
+reproduction_summary = "Share lot posting -> functional trial balance and statements refused"
+
+[[known_dead_end]]
+id = "bank_wording_mismatch_blocks_reconciliation"
+task = "reconcile_bank"
+accepted_state = "Bank statement line whose wording differs from ledger entry or pays multiple entries"
+owner_bead = "fa-r8zg.34"
+expires_on = "2027-01-31"
+reproduction_summary = "Statement line with different memo or batch deposit -> no matching route"
+
+[[known_dead_end]]
+id = "rule_missing_account_cannot_withdraw"
+task = "withdraw_rule"
+accepted_state = "Active posting rule naming a nonexistent account"
+owner_bead = "fa-r8zg.37"
+expires_on = "2027-01-31"
+reproduction_summary = "Activated rule with invalid account -> derivation fails and rule cannot be withdrawn"
+
+[[known_dead_end]]
+id = "capability_event_breaks_offline_trace_and_procedure"
+task = "verify_trace_and_procedure_offline"
+accepted_state = "Capability issue/revoke or principal key event in traced range"
+owner_bead = "fa-r8zg.29"
+expires_on = "2027-01-31"
+reproduction_summary = "PolicyControl entry in range -> fa-verify report exits 8 on trace and procedure"
+
+[[known_dead_end]]
+id = "early_closed_month_reopen_workflow"
+task = "reopen_period_under_case"
+accepted_state = "Month closed prematurely requiring restatement-case reopen"
+owner_bead = "fa-75j4"
+expires_on = "2027-01-31"
+reproduction_summary = "Closed month -> end-to-end RestatementCase reopen path pending completion"
+
+[[known_dead_end]]
+id = "shipped_chart_contra_blocks_depreciation"
+task = "depreciate_asset"
+accepted_state = "Book imported from shipped chart where contra account lacked credit normal side"
+owner_bead = "fa-r8zg.51"
+expires_on = "2027-01-31"
+reproduction_summary = "us-gaap-smb 1590 imported without credit side -> depreciation schedule refused"
+
+[[known_dead_end]]
+id = "reversed_invoice_blocks_same_person_reentry"
+task = "reenter_reversed_document"
+accepted_state = "Invoice posted and reversed; same principal attempts to re-enter same invoice number"
+owner_bead = "fa-r8zg.38"
+expires_on = "2027-01-31"
+reproduction_summary = "Post invoice, reverse it, re-enter with same number -> blocked by idempotency key"
+
+[[known_dead_end]]
+id = "site_dimension_close_breaks_offline_verify"
+task = "verify_bundle_offline"
+accepted_state = "Year-end close with site, cell, route, contract, or vintage dimension on expense leg"
+owner_bead = "fa-r8zg.31"
+expires_on = "2027-01-31"
+reproduction_summary = "Kernel closes dimension IDs 13..=17; fa-verify lacked them in closing_entity"

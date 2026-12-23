@@ -240,3 +240,312 @@ clean_entries = 1200
 clean_flagged = 0
 clean_rate_bps = 0
 clean_rate_upper_bps = 32
+
+# ---- Procedures where binary fraud-label precision/recall do not apply ----
+# Each row names its exemption category (`invariant_reconciliation`,
+# `certified_computation`, or `deterministic_listing`) and why precision/recall
+# over fraud labels is not defined for it (bead fa-4psc).
+
+[[exempt]]
+id = "aging.inventory"
+category = "deterministic_listing"
+reason = "Deterministic as-of inventory aging bucket schedule; exact date bucketing with no binary anomaly score."
+
+[[exempt]]
+id = "aging.open_items"
+category = "deterministic_listing"
+reason = "Deterministic as-of open-item aging fold from fa-registers; exact schedule rather than a fraud classifier."
+
+[[exempt]]
+id = "confirm.coverage"
+category = "deterministic_listing"
+reason = "Deterministic external confirmation and attestation coverage ratio; reports exact coverage percentages, not fraud labels."
+
+[[exempt]]
+id = "damages.attested_baseline"
+category = "certified_computation"
+reason = "Exact per-claim arithmetic delta between attested RegisterEquals baselines and gross postings."
+
+[[exempt]]
+id = "distribution.pro_rata"
+category = "certified_computation"
+reason = "Cunningham v. Brown exact pro-rata receivership allocation schedule under registered rounding law."
+
+[[exempt]]
+id = "distribution.rising_tide"
+category = "certified_computation"
+reason = "SEC v. Huber exact rising-tide receivership allocation schedule under registered rounding law."
+
+[[exempt]]
+id = "events.subsequent"
+category = "deterministic_listing"
+reason = "Deterministic listing of postings dated after the balance-sheet cutoff above a declared materiality threshold."
+
+[[exempt]]
+id = "graph.related_party_exposure"
+category = "deterministic_listing"
+reason = "Deterministic valid-time traversal of journaled OWNS, CONTROLS, and RELATED_TO edges and their exact exposure totals."
+
+[[exempt]]
+id = "graph.ultimate_beneficiary"
+category = "certified_computation"
+reason = "Exact max-flow decomposition of source-to-sink money-flow paths over the PAID projection."
+
+[[exempt]]
+id = "lookback.fraudulent_transfer"
+category = "deterministic_listing"
+reason = "Deterministic 11 U.S.C. 548 statutory two-year lookback transfer listing by date and counterparty."
+
+[[exempt]]
+id = "lookback.preferences"
+category = "deterministic_listing"
+reason = "Deterministic 11 U.S.C. 547 statutory preference window transfer listing by date and insider status."
+
+[[exempt]]
+id = "party.master_changes"
+category = "deterministic_listing"
+reason = "Deterministic listing of journaled UpdatePartyIdentifiers control events in the snapshot."
+
+[[exempt]]
+id = "ponzi.net_investment"
+category = "certified_computation"
+reason = "Madoff net-equity (cash-in minus cash-out) investor schedule; exact arithmetic computation, not a binary detector."
+
+[[exempt]]
+id = "recon.assertion_drift"
+category = "invariant_reconciliation"
+reason = "Exact invariant reconciliation of every RegisterEquals attestation against the snapshot fold."
+
+[[exempt]]
+id = "recon.attested_register_compare"
+category = "invariant_reconciliation"
+reason = "Exact invariant comparison of RegisterEquals claims against gross posted register activity."
+
+[[exempt]]
+id = "recon.bank_statement_drift"
+category = "invariant_reconciliation"
+reason = "Exact invariant reconciliation of native Reconciled bank statement closes at a recorded prefix."
+
+[[exempt]]
+id = "recon.intercompany"
+category = "deterministic_listing"
+reason = "Deterministic exact intercompany pair balance and declaration reconciliation listing."
+
+[[exempt]]
+id = "solvency.balance_sheet_test"
+category = "certified_computation"
+reason = "Exact statutory balance-sheet net-assets computation at the snapshot coordinate."
+
+[[exempt]]
+id = "solvency.cash_flow_test"
+category = "certified_computation"
+reason = "Exact equitable cash-flow solvency coverage computation over scheduled obligations."
+
+[[exempt]]
+id = "trace.fifo"
+category = "certified_computation"
+reason = "Clayton's rule (FIFO) exact commingled-account tracing computation under registered tracing law."
+
+[[exempt]]
+id = "trace.libr"
+category = "certified_computation"
+reason = "Lowest Intermediate Balance Rule (Restatement Third of Restitution s59) exact tracing computation."
+
+[[exempt]]
+id = "trace.lifo"
+category = "certified_computation"
+reason = "Last-In First-Out (LIFO) exact commingled-account tracing computation under registered tracing law."
+
+[[exempt]]
+id = "trace.network_fifo"
+category = "certified_computation"
+reason = "Exact multi-account network FIFO flow tracing computation."
+
+[[exempt]]
+id = "trace.network_libr"
+category = "certified_computation"
+reason = "Exact time-expanded network LIBR flow tracing computation."
+
+[[exempt]]
+id = "trace.network_lifo"
+category = "certified_computation"
+reason = "Exact multi-account network LIFO flow tracing computation."
+
+[[exempt]]
+id = "trace.network_pro_rata"
+category = "certified_computation"
+reason = "Exact multi-account network pro-rata flow tracing computation."
+
+[[exempt]]
+id = "trace.pro_rata"
+category = "certified_computation"
+reason = "Cunningham v. Brown exact single-account pro-rata tracing computation."
+
+[[exempt]]
+id = "trace.restitution_order"
+category = "certified_computation"
+reason = "Restatement Third of Restitution s59 exact court-ordered restitution schedule."
+
+# ---- Uncalibrated statistical detectors (each names its live owner bead) ---
+# Every procedure below runs with CalibrationStatus::Uncalibrated disclosed on
+# every result until a labeled corpus + near-miss calibration artifact lands.
+
+[[uncalibrated]]
+id = "benford.first_digit"
+owner_bead = "fa-4psc"
+reason = "Lead-only Benford first-digit deviation test; requires labeled multi-scale distortion corpora for precision/recall."
+
+[[uncalibrated]]
+id = "benford.first_two_digits"
+owner_bead = "fa-4psc"
+reason = "Lead-only Benford first-two-digits deviation test; requires labeled distortion corpora for precision/recall."
+
+[[uncalibrated]]
+id = "benford.second_digit"
+owner_bead = "fa-4psc"
+reason = "Lead-only Benford second-digit deviation test; requires labeled distortion corpora for precision/recall."
+
+[[uncalibrated]]
+id = "completeness.unrecorded_liabilities"
+owner_bead = "fa-4psc"
+reason = "Lead-only post-cutoff disbursement screen; requires labeled unrecorded-liability corpora."
+
+[[uncalibrated]]
+id = "duplicates.near"
+owner_bead = "fa-4psc"
+reason = "Lead-only near-duplicate amount/date screen; requires labeled near-duplicate and near-miss corpora."
+
+[[uncalibrated]]
+id = "expense.capitalization"
+owner_bead = "fa-4psc"
+reason = "Lead-only improper capitalization detector; awaits labeled multi-seed WorldCom calibration artifact."
+
+[[uncalibrated]]
+id = "graph.circular_flows"
+owner_bead = "fa-4psc"
+reason = "Lead-only directed k-cycle screen; awaits labeled multi-hop circular-flow calibration corpora."
+
+[[uncalibrated]]
+id = "graph.communities"
+owner_bead = "fa-4psc"
+reason = "Lead-only Louvain community detector; awaits labeled collusion-community calibration corpora."
+
+[[uncalibrated]]
+id = "graph.concentration"
+owner_bead = "fa-4psc"
+reason = "Lead-only counterparty concentration screen; awaits labeled vendor/customer concentration corpora."
+
+[[uncalibrated]]
+id = "graph.identity_resolution"
+owner_bead = "fa-4psc"
+reason = "Lead-only shared-identifier candidate matcher; awaits labeled family/shell identity corpora."
+
+[[uncalibrated]]
+id = "graph.kiting"
+owner_bead = "fa-m35p"
+reason = "Lead-only temporal bank-instrument kiting detector; awaits labeled BankLine value-date kiting corpora."
+
+[[uncalibrated]]
+id = "graph.layering"
+owner_bead = "fa-b6xs"
+reason = "Lead-only multi-hop pass-through layering detector; awaits labeled PAID layering calibration corpora."
+
+[[uncalibrated]]
+id = "graph.party_circular_flows"
+owner_bead = "fa-b6xs"
+reason = "Lead-only party-level PAID circular-flow detector; awaits labeled party-graph calibration corpora."
+
+[[uncalibrated]]
+id = "graph.party_communities"
+owner_bead = "fa-b6xs"
+reason = "Lead-only party-level PAID community detector; awaits labeled party-community calibration corpora."
+
+[[uncalibrated]]
+id = "graph.party_concentration"
+owner_bead = "fa-b6xs"
+reason = "Lead-only party-level PAID concentration screen; awaits labeled party-concentration corpora."
+
+[[uncalibrated]]
+id = "graph.party_layering"
+owner_bead = "fa-b6xs"
+reason = "Lead-only party-level PAID layering detector; awaits labeled party-layering calibration corpora."
+
+[[uncalibrated]]
+id = "graph.ponzi_motif"
+owner_bead = "fa-m35p"
+reason = "Lead-only Ponzi inflow-to-redemption motif detector; awaits multi-day labeled Ponzi calibration corpora."
+
+[[uncalibrated]]
+id = "graph.shell_signature"
+owner_bead = "fa-4psc"
+reason = "Lead-only pass-through conduit shell signature detector; awaits labeled shell-company corpora."
+
+[[uncalibrated]]
+id = "jet.intercompany_unmatched"
+owner_bead = "fa-4psc"
+reason = "Lead-only unmatched intercompany posting detector; awaits labeled multi-entity calibration corpora."
+
+[[uncalibrated]]
+id = "jet.large_round_reversals"
+owner_bead = "fa-4psc"
+reason = "Lead-only large round reversal detector; awaits labeled earnings-management reversal corpora."
+
+[[uncalibrated]]
+id = "jet.manual_vs_rule"
+owner_bead = "fa-4psc"
+reason = "Lead-only manual-entry override screen on rule-driven accounts; awaits labeled override corpora."
+
+[[uncalibrated]]
+id = "jet.self_sourced_evidence"
+owner_bead = "fa-4psc"
+reason = "Lead-only self-sourced evidence screen; awaits labeled review-bypass calibration corpora."
+
+[[uncalibrated]]
+id = "jet.suspense_aging"
+owner_bead = "fa-4psc"
+reason = "Lead-only stale suspense-account detector; awaits labeled suspense-clearing calibration corpora."
+
+[[uncalibrated]]
+id = "jet.unusual_accounts"
+owner_bead = "fa-3afh"
+reason = "Lead-only rare account-pair detector; awaits labeled unusual-account calibration corpora."
+
+[[uncalibrated]]
+id = "jet.unusual_preparers"
+owner_bead = "fa-4psc"
+reason = "Lead-only rare preparer-account detector; awaits labeled segregation/preparer corpora."
+
+[[uncalibrated]]
+id = "jet.weekend_holiday"
+owner_bead = "fa-m35p"
+reason = "Lead-only recorded-time weekend/holiday detector; awaits labeled holiday-calendar corpora."
+
+[[uncalibrated]]
+id = "numbers.relative_size_factor"
+owner_bead = "fa-4psc"
+reason = "Lead-only Nigrini relative-size-factor outlier screen; awaits labeled outlier calibration corpora."
+
+[[uncalibrated]]
+id = "numbers.round_amount_density"
+owner_bead = "fa-4psc"
+reason = "Lead-only per-account round-amount density screen; awaits labeled density calibration corpora."
+
+[[uncalibrated]]
+id = "numbers.threshold_splitting"
+owner_bead = "fa-4psc"
+reason = "Lead-only approval/CTR threshold splitting detector; awaits labeled split-payment corpora."
+
+[[uncalibrated]]
+id = "payroll.ghost"
+owner_bead = "fa-r8zg.41"
+reason = "Lead-only ghost-payroll detector; awaits labeled ghost-employee and equal-salary near-miss corpora."
+
+[[uncalibrated]]
+id = "recon.lapping"
+owner_bead = "fa-4psc"
+reason = "Lead-only receivables/payables lapping detector; awaits labeled timing-lapping corpora."
+
+[[uncalibrated]]
+id = "reversal.patterns"
+owner_bead = "fa-4psc"
+reason = "Lead-only systematic reversal/re-aging chain detector; awaits labeled re-aging corpora."
