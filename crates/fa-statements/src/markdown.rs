@@ -27,6 +27,8 @@ const MAX_LINE_CODE_BYTES: usize = 129; // 64 (line code) + 1 ('_') + 64 (residu
 const MAX_UNIT_CODE_BYTES: usize = 72; // 64 (fa-money unit code) + 7 ("@v65535") = 71
 const MAX_CELL_BYTES: usize = 512;
 const MAX_SCALE: u8 = 38;
+/// Line code of the row that counts what a functional statement leaves out.
+const LEFT_OUT_LINE: &str = "not_included";
 
 /// Registered display metadata for one native unit used in a Markdown IR render.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +305,86 @@ impl StatementMarkdownIr {
         for table in &self.tables {
             self.markdown.push_str(&render_table_markdown(table));
             self.markdown.push('\n');
+        }
+        Ok(self)
+    }
+
+    /// Add one table for each quantity unit (hours, shares) that `statement`
+    /// leaves out, so that a printed statement also says what its amounts do
+    /// not contain (`fa-r8zg.32`). Every format draws the tables. `units`
+    /// names exactly the left-out units. A statement that leaves nothing out
+    /// keeps its bytes.
+    pub fn with_left_out_quantities(
+        mut self,
+        statement: &Statement,
+        units: &[UnitFormatSpec],
+    ) -> Result<Self, StatementError> {
+        let left_out = statement
+            .excluded_quantity_units
+            .as_deref()
+            .unwrap_or_default();
+        if left_out.is_empty() {
+            return Ok(self);
+        }
+        validate_unit_specs(units)?;
+        let mismatch = || {
+            StatementError::Input("left-out quantities do not match the exact statement IR".into())
+        };
+        let (headers, alignments, base) = match self.tables.as_slice() {
+            [table]
+                if self.compared_known_at.is_none()
+                    && statement.book_id == self.book_id
+                    && statement.branch_id == self.branch_id
+                    && statement.known_at == self.known_at
+                    && statement.definition_digest == self.definition_digest.0
+                    && table.headers.len() == statement.columns.len() + 2 =>
+            {
+                (
+                    table.headers.clone(),
+                    table.alignments.clone(),
+                    table.unit_code.clone(),
+                )
+            }
+            _ => return Err(mismatch()),
+        };
+        if units.len() >= MAX_IR_TABLES
+            || left_out.iter().any(|quantity| {
+                !units.iter().any(|unit| unit.code == quantity.unit)
+                    || !statement
+                        .columns
+                        .iter()
+                        .any(|column| column.label == quantity.column)
+            })
+        {
+            return Err(mismatch());
+        }
+        for unit in units {
+            let mut cells = vec![
+                LEFT_OUT_LINE.to_string(),
+                format!("Posting lines not included: no value in {base}"),
+            ];
+            for column in &statement.columns {
+                let legs = left_out
+                    .iter()
+                    .find(|quantity| quantity.unit == unit.code && quantity.column == column.label)
+                    .map_or(0, |quantity| quantity.legs);
+                cells.push(legs.to_string());
+            }
+            let table = MarkdownTable {
+                unit_id: unit.unit_id,
+                unit_code: unit.code.clone(),
+                unit_scale: unit.scale,
+                headers: headers.clone(),
+                alignments: alignments.clone(),
+                rows: vec![MarkdownRow {
+                    line_code: LEFT_OUT_LINE.to_string(),
+                    footing: FootingRule::None,
+                    cells,
+                }],
+            };
+            self.markdown.push('\n');
+            self.markdown.push_str(&render_table_markdown(&table));
+            self.tables.push(table);
         }
         Ok(self)
     }
@@ -1626,6 +1708,84 @@ mod tests {
         };
         let stmt = evaluate(&def, &input).unwrap();
         (def, stmt)
+    }
+
+    /// fa-r8zg.32: whoever gets the printed statement must learn that the firm
+    /// also recorded hours, in every format, and nothing else may change.
+    #[test]
+    fn a_printed_statement_names_the_quantities_it_leaves_out() {
+        let (def, mut statement) = sample_statement(9, 40_000, 10_000);
+        let spec = |unit_id, code: &str, scale| UnitFormatSpec {
+            unit_id,
+            code: code.into(),
+            scale,
+        };
+        let hours = [spec(11, "HOUR", 2)];
+        let plain = render_statement_ir(&statement, &def, &[spec(1, "USD", 2)]).unwrap();
+        for nothing in [None, Some(Vec::new())] {
+            statement.excluded_quantity_units = nothing;
+            assert_eq!(
+                plain
+                    .clone()
+                    .with_left_out_quantities(&statement, &[])
+                    .unwrap()
+                    .canonical_bytes()
+                    .unwrap(),
+                plain.canonical_bytes().unwrap()
+            );
+        }
+        let left_out = |column: &str| crate::ExcludedQuantityUnit {
+            column: column.into(),
+            unit: "HOUR".into(),
+            legs: 12,
+        };
+        statement.excluded_quantity_units = Some(vec![left_out("FY2026-P03")]);
+        let named = plain
+            .clone()
+            .with_left_out_quantities(&statement, &hours)
+            .unwrap();
+        assert_eq!(named.tables[0], plain.tables[0]);
+        assert_eq!(named.tables.len(), 2);
+        assert_eq!(
+            named.tables[1].rows[0].cells,
+            [
+                "not_included",
+                "Posting lines not included: no value in USD",
+                "12"
+            ]
+        );
+        assert_eq!(
+            StatementMarkdownIr::decode(&named.canonical_bytes().unwrap()).unwrap(),
+            named
+        );
+        for document in [
+            named.markdown.clone(),
+            String::from_utf8(crate::render::render_html(&named, 0).unwrap()).unwrap(),
+            String::from_utf8(crate::render::render_svg(&named, 0).unwrap()).unwrap(),
+        ] {
+            assert!(document.contains("Unit: HOUR"), "{document}");
+            assert!(
+                document.contains("Posting lines not included: no value in USD"),
+                "{document}"
+            );
+        }
+        crate::render::render_pdf(&named, 0).unwrap();
+
+        // A unit without its format, or a column the statement does not have,
+        // must not print as if nothing had been left out.
+        for (column, units) in [
+            ("FY2026-P03", vec![spec(10, "SHARE", 6)]),
+            ("FY2026-P04", hours.to_vec()),
+        ] {
+            statement.excluded_quantity_units = Some(vec![left_out(column)]);
+            assert!(
+                plain
+                    .clone()
+                    .with_left_out_quantities(&statement, &units)
+                    .is_err(),
+                "{column}"
+            );
+        }
     }
 
     #[test]

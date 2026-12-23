@@ -201,6 +201,18 @@ pub struct AccountMapping {
     pub line_code: String,
 }
 
+/// A quantity unit, such as hours or shares, in one column of a statement in
+/// the book's currency. It has no value there, so no line contains it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludedQuantityUnit {
+    /// The column's label.
+    pub column: String,
+    /// The unit's registered code.
+    pub unit: String,
+    /// Posted and held legs in that unit within the column's selection.
+    pub legs: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub book_id: Id128,
@@ -215,6 +227,11 @@ pub struct Statement {
     pub lines: Vec<StatementLine>,
     /// Account code/id order, including every covered zero-valued leaf.
     pub mappings: Vec<AccountMapping>,
+    /// What a statement in the book's currency leaves out, set by whoever
+    /// folded its balances. `None` for native units, where every unit has its
+    /// own lines, and where the source cannot say. It repeats what the journal
+    /// says at `known_at`, so the canonical bytes do not contain it.
+    pub excluded_quantity_units: Option<Vec<ExcludedQuantityUnit>>,
 }
 
 impl Statement {
@@ -536,6 +553,7 @@ pub fn evaluate(
         columns,
         lines,
         mappings,
+        excluded_quantity_units: None,
     })
 }
 

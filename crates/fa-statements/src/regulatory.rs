@@ -16,7 +16,7 @@ use crate::{
     Sign, Statement, StatementError, StatementInput, StatementKind,
     custom::{
         AccountSetExpr, CustomLineDefinition, CustomLineSource, CustomStatementDefinition,
-        evaluate_custom,
+        TypedAccountCode, evaluate_custom,
     },
 };
 
@@ -698,6 +698,498 @@ impl RegulatoryScheduleDefinition {
     #[must_use]
     pub fn fr_y9c_schedule_hc_2026q1() -> Self {
         let mut rc = Self::ffiec_041_schedule_rc_2026q1();
+        rc.form = RegulatoryForm::FrY9C;
+        rc.schedule_code = "HC".into();
+        rc.instruction_version = "FR-Y-9C-2026Q1".into();
+        rc.statement_definition.name = "fr_y9c_schedule_hc_2026q1".into();
+        rc.statement_definition.title =
+            "FR Y-9C Schedule HC - Consolidated Balance Sheet (2026Q1)".into();
+        for line in &mut rc.statement_definition.lines {
+            line.code = line.code.replace("RCON", "BHCK");
+            if let CustomLineSource::Formula { add, subtract } = &mut line.source {
+                for op in add.iter_mut() {
+                    *op = op.replace("RCON", "BHCK");
+                }
+                for op in subtract.iter_mut() {
+                    *op = op.replace("RCON", "BHCK");
+                }
+                add.sort();
+                subtract.sort();
+            }
+        }
+        for spec in &mut rc.declared_instrument_inputs {
+            spec.line_code = spec.line_code.replace("RCON", "BHCK");
+        }
+        rc
+    }
+
+    /// FFIEC 041 Schedule RC — version 2 (`fa-r8zg.36`): chooses accounts strictly
+    /// by exact `(code, expected_account_type)` list matching `templates/charts/us-bank-call-report.json`.
+    /// Never uses code prefixes and never absorbs a non-bank chart into `RCON2145`.
+    /// Account `1690` (added in bank chart template v3 under `fa-r8zg.51`) is marked
+    /// optional from template version 3 so older v2 bank books still produce their Call Report.
+    #[must_use]
+    pub fn ffiec_041_schedule_rc_2026q1_v2() -> Self {
+        let req = |code: &str, typ: u8| TypedAccountCode::required(code, typ);
+        let opt = |code: &str, typ: u8, ver: u32| TypedAccountCode::optional_from(code, typ, ver);
+        let statement_definition = CustomStatementDefinition {
+            name: "ffiec_041_schedule_rc_2026q1".into(),
+            title: "FFIEC 041 Schedule RC - Consolidated Report of Condition (2026Q1)".into(),
+            version: 2,
+            kind: StatementKind::BalanceSheet,
+            lines: vec![
+                CustomLineDefinition {
+                    code: "RCON0081".into(),
+                    label: "Cash and noninterest-bearing balances due from depository institutions"
+                        .into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("1110", 1)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON0071".into(),
+                    label: "Interest-bearing balances due from depository institutions".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("1120", 1)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCONJJ34".into(),
+                    label: "Held-to-maturity securities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("1210", 1)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON1773".into(),
+                    label: "Available-for-sale debt securities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("1220", 1)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2122".into(),
+                    label: "Loans and leases held for sale and held for investment".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("1410", 1),
+                            req("1420", 1),
+                        ]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3123".into(),
+                    label: "Allowance for credit losses on loans and leases".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("1430", 1)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCONB529".into(),
+                    label: "Loans and leases, net of the allowance for credit losses".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RCON2122".into()],
+                        subtract: vec!["RCON3123".into()],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2145".into(),
+                    label: "All other assets: equity securities, federal funds sold and repos, trading, premises, other real estate, investments, intangibles and other assets".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("1230", 1),
+                            req("1310", 1),
+                            req("1320", 1),
+                            req("1500", 1),
+                            req("1600", 1),
+                            opt("1690", 1, 3),
+                            req("1700", 1),
+                            req("1800", 1),
+                            req("1850", 1),
+                            req("1900", 1),
+                            req("1950", 1),
+                        ]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2170".into(),
+                    label: "Total assets".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec![
+                            "RCON0071".into(),
+                            "RCON0081".into(),
+                            "RCON1773".into(),
+                            "RCON2145".into(),
+                            "RCONB529".into(),
+                            "RCONJJ34".into(),
+                        ],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2200".into(),
+                    label: "Deposits in domestic offices".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("2110", 2),
+                            req("2120", 2),
+                        ]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3190".into(),
+                    label: "Other borrowed money".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("2400", 2)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2930".into(),
+                    label: "All other liabilities: federal funds purchased and repos, trading liabilities, subordinated notes and other liabilities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("2210", 2),
+                            req("2220", 2),
+                            req("2300", 2),
+                            req("2500", 2),
+                            req("2600", 2),
+                        ]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON2948".into(),
+                    label: "Total liabilities".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RCON2200".into(), "RCON2930".into(), "RCON3190".into()],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3230".into(),
+                    label: "Common stock".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("3200", 3)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3839".into(),
+                    label: "Surplus".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("3300", 3)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3632".into(),
+                    label: "Retained earnings and all other equity capital, including this period's income".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("3100", 3),
+                            req("3400", 3),
+                            req("3500", 3),
+                            req("3600", 3),
+                            req("3700", 3),
+                            req("4110", 4),
+                            req("4140", 4),
+                            req("4150", 4),
+                            req("4170", 4),
+                            req("4510", 4),
+                            req("4520", 4),
+                            req("4530", 4),
+                            req("4590", 4),
+                            req("4610", 4),
+                            req("4620", 4),
+                            req("5210", 5),
+                            req("5220", 5),
+                            req("5230", 5),
+                            req("5240", 5),
+                            req("5400", 5),
+                            req("5710", 5),
+                            req("5720", 5),
+                            req("5730", 5),
+                            req("5740", 5),
+                            req("5790", 5),
+                            req("5900", 5),
+                        ]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3210".into(),
+                    label: "Total bank equity capital".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RCON3230".into(), "RCON3632".into(), "RCON3839".into()],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RCON3300".into(),
+                    label: "Total liabilities and equity capital".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RCON2948".into(), "RCON3210".into()],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "rc_balance_check".into(),
+                    label: "Schedule RC balance check (RCON2170 - RCON3300)".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RCON2170".into()],
+                        subtract: vec!["RCON3300".into()],
+                    },
+                },
+            ],
+            check_lines: vec!["rc_balance_check".into()],
+        };
+
+        Self {
+            form: RegulatoryForm::Ffiec041,
+            schedule_code: "RC".into(),
+            instruction_version: "FFIEC-041-2026Q1".into(),
+            statement_definition,
+            declared_instrument_inputs: vec![
+                InstrumentAttributeInputSpec {
+                    line_code: "RCON2122".into(),
+                    instrument_kind: "Loan".into(),
+                    attribute_name: "call_report_loan_category".into(),
+                },
+                InstrumentAttributeInputSpec {
+                    line_code: "RCON2200".into(),
+                    instrument_kind: "Deposit".into(),
+                    attribute_name: "fdic_part370_orc_code".into(),
+                },
+            ],
+        }
+    }
+
+    /// FFIEC 041 Schedule RI — version 2 (`fa-r8zg.36`): exact bank account codes
+    /// with expected `AccountType` tags; zero code prefixes.
+    #[must_use]
+    pub fn ffiec_041_schedule_ri_2026q1_v2() -> Self {
+        let req = |code: &str, typ: u8| TypedAccountCode::required(code, typ);
+        let opt = |code: &str, typ: u8, ver: u32| TypedAccountCode::optional_from(code, typ, ver);
+        let statement_definition = CustomStatementDefinition {
+            name: "ffiec_041_schedule_ri_2026q1".into(),
+            title: "FFIEC 041 Schedule RI - Consolidated Report of Income (2026Q1)".into(),
+            version: 2,
+            kind: StatementKind::IncomeStatement,
+            lines: vec![
+                CustomLineDefinition {
+                    code: "RIAD4010".into(),
+                    label: "Interest and fee income on loans".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4110", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4065".into(),
+                    label: "Interest and dividend income on securities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4150", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4115".into(),
+                    label: "Interest income on balances due from depository institutions".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4140", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4020".into(),
+                    label: "Interest income on federal funds sold and securities purchased under agreements to resell".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4170", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4518".into(),
+                    label: "Other interest income".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![opt("4190", 4, 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4107".into(),
+                    label: "Total interest income".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec![
+                            "RIAD4010".into(),
+                            "RIAD4020".into(),
+                            "RIAD4065".into(),
+                            "RIAD4115".into(),
+                            "RIAD4518".into(),
+                        ],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4170".into(),
+                    label: "Interest on deposits".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5210", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4185".into(),
+                    label: "Interest on trading liabilities and other borrowed money".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5230", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4180".into(),
+                    label: "Expense of federal funds purchased and securities sold under agreements to repurchase".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5220", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4200".into(),
+                    label: "Interest on subordinated notes and debentures".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5240", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4073".into(),
+                    label: "Total interest expense".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec![
+                            "RIAD4170".into(),
+                            "RIAD4180".into(),
+                            "RIAD4185".into(),
+                            "RIAD4200".into(),
+                        ],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4074".into(),
+                    label: "Net interest income".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RIAD4107".into()],
+                        subtract: vec!["RIAD4073".into()],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIADJJ33".into(),
+                    label: "Provision for credit losses".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5400", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4079".into(),
+                    label: "Total noninterest income".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("4510", 4),
+                            req("4520", 4),
+                            req("4530", 4),
+                            req("4590", 4),
+                        ]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4093".into(),
+                    label: "Total noninterest expense".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![
+                            req("5710", 5),
+                            req("5720", 5),
+                            req("5730", 5),
+                            req("5740", 5),
+                            req("5790", 5),
+                        ]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD3521".into(),
+                    label: "Realized gains (losses) on held-to-maturity securities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4610", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD3196".into(),
+                    label: "Realized gains (losses) on available-for-sale debt securities".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("4620", 4)]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4301".into(),
+                    label: "Income before applicable income taxes".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec![
+                            "RIAD3196".into(),
+                            "RIAD3521".into(),
+                            "RIAD4074".into(),
+                            "RIAD4079".into(),
+                        ],
+                        subtract: vec!["RIAD4093".into(), "RIADJJ33".into()],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4302".into(),
+                    label: "Applicable income taxes".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::TypedAccountCodes(vec![req("5900", 5)]),
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "RIAD4340".into(),
+                    label: "Net income (loss)".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["RIAD4301".into()],
+                        subtract: vec!["RIAD4302".into()],
+                    },
+                },
+            ],
+            check_lines: vec![],
+        };
+
+        Self {
+            form: RegulatoryForm::Ffiec041,
+            schedule_code: "RI".into(),
+            instruction_version: "FFIEC-041-2026Q1".into(),
+            statement_definition,
+            declared_instrument_inputs: vec![],
+        }
+    }
+
+    /// Federal Reserve FR Y-9C Schedule HC — version 2 (`fa-r8zg.36`): exact
+    /// bank account codes derived from [`Self::ffiec_041_schedule_rc_2026q1_v2`].
+    #[must_use]
+    pub fn fr_y9c_schedule_hc_2026q1_v2() -> Self {
+        let mut rc = Self::ffiec_041_schedule_rc_2026q1_v2();
         rc.form = RegulatoryForm::FrY9C;
         rc.schedule_code = "HC".into();
         rc.instruction_version = "FR-Y-9C-2026Q1".into();
@@ -2006,5 +2498,177 @@ mod tests {
         assert_eq!(report.validity_failed, 0);
         assert_eq!(report.rows[0].lhs_mantissa, i128::MAX);
         assert_eq!(report.rows[1].lhs_mantissa, 0);
+    }
+
+    fn parse_template_accounts(json: &str) -> Vec<Account> {
+        let mut out = Vec::new();
+        let mut id = 1u128;
+        let field = |line: &str, key: &str| -> Option<String> {
+            let needle = format!("\"{key}\": \"");
+            let start = line.find(&needle)?.checked_add(needle.len())?;
+            let rest = line.get(start..)?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+        for line in json.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("{\"code\":") {
+                continue;
+            }
+            let code = field(trimmed, "code").unwrap();
+            let name = field(trimmed, "name").unwrap();
+            let account_type = match field(trimmed, "type").unwrap().as_str() {
+                "Asset" => 1,
+                "Liability" => 2,
+                "Equity" => 3,
+                "Revenue" => 4,
+                "Expense" => 5,
+                other => panic!("unexpected type `{other}`"),
+            };
+            out.push(Account {
+                id,
+                code,
+                name,
+                account_type,
+                is_leaf: !trimmed.contains("\"leaf\": false"),
+            });
+            id = id.checked_add(1).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn call_report_is_refused_when_its_listed_accounts_are_missing() {
+        const US_GAAP_SMB: &str = include_str!("../../../templates/charts/us-gaap-smb.json");
+        const US_BANK: &str = include_str!("../../../templates/charts/us-bank-call-report.json");
+
+        let rc_v2 = RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1_v2();
+        let ri_v2 = RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1_v2();
+        let hc_v2 = RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1_v2();
+        assert!(!rc_v2.statement_definition.has_code_prefix());
+        assert!(!ri_v2.statement_definition.has_code_prefix());
+        assert!(!hc_v2.statement_definition.has_code_prefix());
+
+        // 1. A non-bank SMB chart MUST be refused naming missing bank codes (never
+        //    silently absorbed into RCON2145 with cash = 0.00).
+        let smb_accounts = parse_template_accounts(US_GAAP_SMB);
+        let smb_input = StatementInput {
+            book_id: Id128([2; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            accounts: smb_accounts.clone(),
+            units: vec![1],
+            columns: vec![ColumnInput {
+                label: "2026Q1".into(),
+                periods: vec!["2026-Q1".into()],
+                effective_from: None,
+                effective_through: DateDay::from_ymd(2026, 3, 31).unwrap(),
+                balances: vec![],
+            }],
+        };
+        let err = rc_v2.evaluate(&smb_input).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(
+                err,
+                StatementError::Partition { .. } | StatementError::Definition(_)
+            ),
+            "unexpected error variant: {err:?}"
+        );
+        assert!(
+            msg.contains("1010") || msg.contains("1110"),
+            "refusal must name missing/unmapped accounts: {msg}"
+        );
+        let lint = crate::custom::lint_custom_statement_definition(
+            &rc_v2.statement_definition,
+            &smb_accounts,
+        )
+        .unwrap();
+        assert!(!lint.is_clean());
+        assert!(lint.unknown_referenced_codes.contains(&"1110".to_string()));
+        assert!(lint.unknown_referenced_codes.contains(&"2110".to_string()));
+
+        // 2. Full v3 bank chart (with 1690) evaluates cleanly and passes FFIEC edits.
+        let bank_v3_accounts = parse_template_accounts(US_BANK);
+        let bank_v3_input = StatementInput {
+            book_id: Id128([3; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            accounts: bank_v3_accounts.clone(),
+            units: vec![1],
+            columns: vec![ColumnInput {
+                label: "2026Q1".into(),
+                periods: vec!["2026-Q1".into()],
+                effective_from: None,
+                effective_through: DateDay::from_ymd(2026, 3, 31).unwrap(),
+                balances: vec![
+                    AccountBalance {
+                        account_id: bank_v3_accounts
+                            .iter()
+                            .find(|a| a.code == "1110")
+                            .unwrap()
+                            .id,
+                        unit_id: 1,
+                        debits: 750_000,
+                        credits: 0,
+                    },
+                    AccountBalance {
+                        account_id: bank_v3_accounts
+                            .iter()
+                            .find(|a| a.code == "3200")
+                            .unwrap()
+                            .id,
+                        unit_id: 1,
+                        debits: 0,
+                        credits: 750_000,
+                    },
+                ],
+            }],
+        };
+        let stmt_v3 = rc_v2.evaluate(&bank_v3_input).unwrap();
+        let edits = regulatory_edits("FFIEC041:RC@2026Q1").unwrap();
+        let edit_report =
+            evaluate_regulatory_edits(&stmt_v3, "FFIEC041:RC@2026Q1", &edits).unwrap();
+        assert_eq!(edit_report.validity_failed, 0);
+
+        // 3. Older v2 bank chart (omitting 1690, which is optional_from v3) still passes!
+        let bank_v2_accounts: Vec<Account> = bank_v3_accounts
+            .iter()
+            .filter(|a| a.code != "1690")
+            .cloned()
+            .collect();
+        let bank_v2_input = StatementInput {
+            accounts: bank_v2_accounts,
+            ..bank_v3_input.clone()
+        };
+        let stmt_v2 = rc_v2.evaluate(&bank_v2_input).unwrap();
+        assert_eq!(
+            stmt_v2
+                .lines
+                .iter()
+                .find(|l| l.code == "RCON0081")
+                .unwrap()
+                .amounts,
+            vec![750_000]
+        );
+
+        // 4. A bank chart whose required code `1110` has the wrong account type is refused.
+        let mut bad_type_accounts = bank_v3_accounts;
+        bad_type_accounts
+            .iter_mut()
+            .find(|a| a.code == "1110")
+            .unwrap()
+            .account_type = 2;
+        let bad_type_err = rc_v2
+            .evaluate(&StatementInput {
+                accounts: bad_type_accounts,
+                ..bank_v3_input
+            })
+            .unwrap_err();
+        assert!(
+            bad_type_err.to_string().contains("1110")
+                && bad_type_err.to_string().contains("wrong_type"),
+            "{bad_type_err}"
+        );
     }
 }

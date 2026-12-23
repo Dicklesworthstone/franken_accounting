@@ -22,6 +22,7 @@ use crate::{
 
 pub const CUSTOM_STATEMENT_DEF_FORMAT: &[u8] = b"fa:custom-statement-def:v1";
 pub const STATEMENT_LINT_REPORT_FORMAT: &[u8] = b"fa:statement-lint:v1";
+pub const STATEMENT_LINT_REPORT_V2_FORMAT: &[u8] = b"fa:statement-lint:v2";
 pub const PRESENTED_STATEMENT_FORMAT: &[u8] = b"fa:presented-statement:v1";
 pub const PRESENTATION_ROUNDING_SPEC_FORMAT: &[u8] = b"fa:presentation-rounding-spec:v1";
 
@@ -32,6 +33,69 @@ const MAX_CUSTOM_LINES: usize = 128;
 /// with an 18-digit scale presented in millions (10^24). The rounding is
 /// exact at any divisor (U256 intermediates, checked conversions).
 const MAX_SCALE_REDUCTION: u8 = 38;
+
+/// One explicit account code with its required `AccountType` tag and optional
+/// chart-template version threshold (`fa-r8zg.36`).
+///
+/// When `optional_from_template_version` is `Some(v)`, an older book imported
+/// before template version `v` may omit this account without triggering a
+/// missing-account refusal (e.g., `1690` added in `us-bank-call-report` v3
+/// under `fa-r8zg.51`). Whenever the account IS present in the chart, its
+/// `account_type` must still match `expected_account_type` exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedAccountCode {
+    pub code: String,
+    pub expected_account_type: u8,
+    pub optional_from_template_version: Option<u32>,
+}
+
+impl TypedAccountCode {
+    #[must_use]
+    pub fn required(code: impl Into<String>, expected_account_type: u8) -> Self {
+        Self {
+            code: code.into(),
+            expected_account_type,
+            optional_from_template_version: None,
+        }
+    }
+
+    #[must_use]
+    pub fn optional_from(
+        code: impl Into<String>,
+        expected_account_type: u8,
+        template_version: u32,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            expected_account_type,
+            optional_from_template_version: Some(template_version),
+        }
+    }
+}
+
+/// Account-role assignments keyed by account VID (`fa-r8zg.36`).
+pub type AccountRoleMap = BTreeMap<u128, BTreeSet<String>>;
+
+/// Record of one leaf account absorbed by a catch-all line (`fa-r8zg.36`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchAllAbsorption {
+    pub account_code: String,
+    pub account_name: String,
+    pub line_code: String,
+    pub account_roles: Vec<String>,
+    /// Non-empty when one or more roles held by this absorbed account are
+    /// explicitly selected by another line of the same statement definition.
+    pub conflicting_line_roles: Vec<(String, String)>,
+}
+
+/// Record of a `TypedAccountCode` whose chart account has a different type
+/// than the statement definition requires (`fa-r8zg.36`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedCodeMismatch {
+    pub code: String,
+    pub expected_account_type: u8,
+    pub actual_account_type: u8,
+}
 
 /// Closed account-set expression for mapping leaf accounts to statement lines (plan §12.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,22 +113,214 @@ pub enum AccountSetExpr {
         include: Box<AccountSetExpr>,
         exclude: Box<AccountSetExpr>,
     },
+    /// Match leaf accounts holding at least one registered role in this sorted,
+    /// deduplicated set (`fa-r8zg.36`, tag 6).
+    AccountRoles(Vec<String>),
+    /// Match leaf accounts by exact code and expected `AccountType` tag, with
+    /// optional template-version gating for newly added template leaves
+    /// (`fa-r8zg.36`, tag 7).
+    TypedAccountCodes(Vec<TypedAccountCode>),
+}
+
+fn valid_role_name(role: &str) -> bool {
+    !role.is_empty()
+        && role.len() <= 64
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The accounts holding any of `roles` (sorted).
+fn by_role(roles: &[&str]) -> AccountSetExpr {
+    AccountSetExpr::AccountRoles(roles.iter().map(|role| (*role).to_string()).collect())
+}
+
+/// A catch-all: every account of `account_type` that no line in `placed` takes.
+fn types_except(account_type: u8, mut placed: Vec<AccountSetExpr>) -> AccountSetExpr {
+    let exclude = if placed.len() == 1 {
+        placed.remove(0)
+    } else {
+        AccountSetExpr::Union(placed)
+    };
+    AccountSetExpr::Difference {
+        include: Box::new(AccountSetExpr::AccountTypes(vec![account_type])),
+        exclude: Box::new(exclude),
+    }
+}
+
+fn account_line(code: &str, label: &str, expr: AccountSetExpr, sign: Sign) -> CustomLineDefinition {
+    CustomLineDefinition {
+        code: code.into(),
+        label: label.into(),
+        source: CustomLineSource::AccountSet { expr, sign },
+    }
+}
+
+/// A total of earlier lines; `add` and `subtract` are sorted by line code.
+fn formula_line(code: &str, label: &str, add: &[&str], subtract: &[&str]) -> CustomLineDefinition {
+    let names = |list: &[&str]| list.iter().map(|name| (*name).to_string()).collect();
+    CustomLineDefinition {
+        code: code.into(),
+        label: label.into(),
+        source: CustomLineSource::Formula {
+            add: names(add),
+            subtract: names(subtract),
+        },
+    }
 }
 
 impl AccountSetExpr {
-    /// Evaluate whether `account` matches this expression.
+    /// Evaluate whether `account` matches this expression without role context.
     #[must_use]
     pub fn matches(&self, account: &Account) -> bool {
+        self.matches_with_roles(account, None)
+    }
+
+    /// Evaluate whether `account` matches this expression under `account_roles`
+    /// (the roles assigned to `account` at the statement coordinate, `fa-r8zg.36`).
+    #[must_use]
+    pub fn matches_with_roles(
+        &self,
+        account: &Account,
+        account_roles: Option<&BTreeSet<String>>,
+    ) -> bool {
         match self {
             Self::AccountTypes(types) => types.contains(&account.account_type),
             Self::AccountCodes(codes) => codes.iter().any(|c| c == &account.code),
             Self::AccountCodePrefixes(prefixes) => prefixes
                 .iter()
                 .any(|p| account.code.starts_with(p.as_str())),
-            Self::Union(children) => children.iter().any(|c| c.matches(account)),
+            Self::Union(children) => children
+                .iter()
+                .any(|c| c.matches_with_roles(account, account_roles)),
             Self::Difference { include, exclude } => {
-                include.matches(account) && !exclude.matches(account)
+                include.matches_with_roles(account, account_roles)
+                    && !exclude.matches_with_roles(account, account_roles)
             }
+            Self::AccountRoles(roles) => account_roles
+                .is_some_and(|held| roles.iter().any(|role| held.contains(role.as_str()))),
+            Self::TypedAccountCodes(entries) => entries.iter().any(|e| e.code == account.code),
+        }
+    }
+
+    /// True iff this expression or any sub-expression chooses accounts by code prefix.
+    #[must_use]
+    pub fn has_code_prefix(&self) -> bool {
+        match self {
+            Self::AccountCodePrefixes(_) => true,
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountRoles(_)
+            | Self::TypedAccountCodes(_) => false,
+            Self::Union(children) => children.iter().any(Self::has_code_prefix),
+            Self::Difference { include, exclude } => {
+                include.has_code_prefix() || exclude.has_code_prefix()
+            }
+        }
+    }
+
+    /// Whether this expression or any sub-expression depends on the roles
+    /// accounts hold.
+    fn names_role(&self) -> bool {
+        match self {
+            Self::AccountRoles(_) => true,
+            Self::Union(children) => children.iter().any(Self::names_role),
+            Self::Difference { include, exclude } => include.names_role() || exclude.names_role(),
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::TypedAccountCodes(_) => false,
+        }
+    }
+
+    /// Whether this expression is a catch-all for accounts of `account_type`:
+    /// it takes what other lines leave of the type. A line that takes a whole
+    /// type outright is a total of the type and absorbs nothing.
+    fn absorbs(&self, account_type: u8) -> bool {
+        match self {
+            Self::Difference { include, .. } => include.takes_whole_type(account_type),
+            Self::Union(children) => children.iter().any(|child| child.absorbs(account_type)),
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::AccountRoles(_)
+            | Self::TypedAccountCodes(_) => false,
+        }
+    }
+
+    /// Collect roles positively selected by this expression (never descending
+    /// into `Difference::exclude`).
+    pub fn collect_selected_roles<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
+        match self {
+            Self::AccountRoles(roles) => {
+                for role in roles {
+                    out.insert(role.as_str());
+                }
+            }
+            Self::Union(children) => {
+                for child in children {
+                    child.collect_selected_roles(out);
+                }
+            }
+            Self::Difference { include, .. } => include.collect_selected_roles(out),
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::TypedAccountCodes(_) => {}
+        }
+    }
+
+    /// Whether this line is where an account of `account_type` holding `role`
+    /// belongs: the line selects the role and does not exclude the whole type.
+    /// `payroll` is held by liabilities and by expenses, so a line for the
+    /// liabilities says nothing about where the expense goes.
+    fn claims(&self, role: &str, account_type: u8) -> bool {
+        match self {
+            Self::AccountRoles(roles) => roles.iter().any(|held| held == role),
+            Self::Union(children) => children
+                .iter()
+                .any(|child| child.claims(role, account_type)),
+            Self::Difference { include, exclude } => {
+                include.claims(role, account_type) && !exclude.takes_whole_type(account_type)
+            }
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::TypedAccountCodes(_) => false,
+        }
+    }
+
+    fn takes_whole_type(&self, account_type: u8) -> bool {
+        match self {
+            Self::AccountTypes(types) => types.contains(&account_type),
+            Self::Union(children) => children
+                .iter()
+                .any(|child| child.takes_whole_type(account_type)),
+            Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::Difference { .. }
+            | Self::AccountRoles(_)
+            | Self::TypedAccountCodes(_) => false,
+        }
+    }
+
+    /// Collect every `TypedAccountCode` referenced anywhere in this expression.
+    pub fn collect_typed_codes<'a>(&'a self, out: &mut Vec<&'a TypedAccountCode>) {
+        match self {
+            Self::TypedAccountCodes(entries) => out.extend(entries.iter()),
+            Self::Union(children) => {
+                for child in children {
+                    child.collect_typed_codes(out);
+                }
+            }
+            Self::Difference { include, exclude } => {
+                include.collect_typed_codes(out);
+                exclude.collect_typed_codes(out);
+            }
+            Self::AccountTypes(_)
+            | Self::AccountCodes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::AccountRoles(_) => {}
         }
     }
 
@@ -125,13 +381,45 @@ impl AccountSetExpr {
                 include.validate(covered_types, depth + 1)?;
                 exclude.validate(covered_types, depth + 1)?;
             }
+            Self::AccountRoles(roles) => {
+                if roles.is_empty()
+                    || roles.len() > MAX_EXPR_ITEMS
+                    || roles.iter().any(|r| !valid_role_name(r))
+                    || roles.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(StatementError::Definition(
+                        "AccountRoles expression requires 1..=1024 sorted, unique, bounded role names"
+                            .into(),
+                    ));
+                }
+            }
+            Self::TypedAccountCodes(entries) => {
+                if entries.is_empty()
+                    || entries.len() > MAX_EXPR_ITEMS
+                    || entries.windows(2).any(|w| w[0].code >= w[1].code)
+                    || entries.iter().any(|e| {
+                        e.code.is_empty()
+                            || e.code.len() > 64
+                            || !covered_types.contains(&e.expected_account_type)
+                            || e.optional_from_template_version == Some(0)
+                    })
+                {
+                    return Err(StatementError::Definition(
+                        "TypedAccountCodes expression requires 1..=1024 sorted, unique, bounded codes with covered account types and positive optional template versions"
+                            .into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
     pub fn collect_explicit_codes<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
         match self {
-            Self::AccountTypes(_) | Self::AccountCodePrefixes(_) => {}
+            Self::AccountTypes(_)
+            | Self::AccountCodePrefixes(_)
+            | Self::AccountRoles(_)
+            | Self::TypedAccountCodes(_) => {}
             Self::AccountCodes(codes) => {
                 for code in codes {
                     out.insert(code.as_str());
@@ -176,6 +464,21 @@ impl AccountSetExpr {
                 include.encode(w);
                 exclude.encode(w);
             }
+            Self::AccountRoles(roles) => {
+                w.u8(6).list(roles, |w, role| {
+                    w.str(role);
+                });
+            }
+            Self::TypedAccountCodes(entries) => {
+                w.u8(7).list(entries, |w, entry| {
+                    w.str(&entry.code).u8(entry.expected_account_type).opt(
+                        entry.optional_from_template_version.as_ref(),
+                        |w, ver| {
+                            w.u32(*ver);
+                        },
+                    );
+                });
+            }
         }
     }
 
@@ -207,6 +510,28 @@ impl AccountSetExpr {
                 let exclude = Box::new(Self::decode(r, depth + 1)?);
                 Ok(Self::Difference { include, exclude })
             }
+            6 => Ok(Self::AccountRoles(r.list(
+                MAX_EXPR_ITEMS,
+                "account_roles",
+                |r| Ok(r.str(64, "role")?.to_string()),
+            )?)),
+            7 => Ok(Self::TypedAccountCodes(r.list(
+                MAX_EXPR_ITEMS,
+                "typed_account_codes",
+                |r| {
+                    let code = r.str(64, "typed_account_code")?.to_string();
+                    let expected_account_type = r.u8("expected_account_type")?;
+                    let optional_from_template_version = r
+                        .opt("optional_from_template_version", |r| {
+                            r.u32("template_version")
+                        })?;
+                    Ok(TypedAccountCode {
+                        code,
+                        expected_account_type,
+                        optional_from_template_version,
+                    })
+                },
+            )?)),
             tag => Err(r.bad_tag("account_set_expr", tag)),
         }
     }
@@ -244,6 +569,16 @@ pub struct CustomStatementDefinition {
 }
 
 impl CustomStatementDefinition {
+    /// Whether any line places accounts by the roles they hold, so that the
+    /// chart alone does not determine the statement's lines.
+    #[must_use]
+    pub fn places_by_role(&self) -> bool {
+        self.lines.iter().any(|line| match &line.source {
+            CustomLineSource::AccountSet { expr, .. } => expr.names_role(),
+            CustomLineSource::Formula { .. } => false,
+        })
+    }
+
     /// Lift a built-in `StatementDefinition` into a `CustomStatementDefinition`.
     #[must_use]
     pub fn from_builtin(def: &StatementDefinition) -> Self {
@@ -276,6 +611,15 @@ impl CustomStatementDefinition {
             lines,
             check_lines: def.check_lines().to_vec(),
         }
+    }
+
+    /// True iff any line in this definition selects accounts by code prefix (`fa-r8zg.36`).
+    #[must_use]
+    pub fn has_code_prefix(&self) -> bool {
+        self.lines.iter().any(|line| match &line.source {
+            CustomLineSource::AccountSet { expr, .. } => expr.has_code_prefix(),
+            CustomLineSource::Formula { .. } => false,
+        })
     }
 
     pub fn validate(&self) -> Result<(), StatementError> {
@@ -504,7 +848,7 @@ impl CustomStatementDefinition {
     }
 }
 
-/// Structured lint diagnostics for `fa statement lint` (`fa-i9yn`).
+/// Structured lint diagnostics for `fa statement lint` (`fa-i9yn`, extended in `fa-r8zg.36`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementLintReport {
     pub definition_name: String,
@@ -516,12 +860,29 @@ pub struct StatementLintReport {
     pub unmapped_leaves: Vec<String>,
     /// Covered leaf account codes that matched two or more `AccountSetExpr` lines.
     pub multiply_mapped_leaves: Vec<(String, Vec<String>)>,
-    /// Explicit account codes named in `AccountSetExpr::AccountCodes` that do not exist in the chart.
+    /// Explicit account codes named in `AccountCodes` or required `TypedAccountCodes`
+    /// that do not exist in the chart.
     pub unknown_referenced_codes: Vec<String>,
-    /// Explicit account codes named in `AccountSetExpr::AccountCodes` that are summary (non-leaf) accounts.
+    /// Explicit account codes that are summary (non-leaf) accounts.
     pub summary_referenced_codes: Vec<String>,
-    /// Explicit account codes named in `AccountSetExpr::AccountCodes` whose `account_type` is outside coverage.
+    /// Explicit account codes whose `account_type` is outside coverage.
     pub outside_coverage_codes: Vec<String>,
+    /// `TypedAccountCodes` entries whose chart leaf exists with a different `AccountType`.
+    pub mismatched_type_codes: Vec<TypedCodeMismatch>,
+    /// Every role the definition selects by, when no account of the chart holds
+    /// any role at all: the definition can place nothing until some are assigned
+    /// (hard lint error).
+    pub missing_required_roles: Vec<String>,
+    /// Roles selected by a line that no account holds, in a chart that does
+    /// assign roles. A business without inventory has no such account, and an
+    /// account that should hold the role is in `catch_all_absorptions`, so this
+    /// is a warning, not an error.
+    pub unheld_roles: Vec<String>,
+    /// Every account absorbed by a catch-all line in a definition with specific lines (`fa-r8zg.36`).
+    pub catch_all_absorptions: Vec<CatchAllAbsorption>,
+    /// Subset of `catch_all_absorptions` whose account holds a role explicitly
+    /// selected by another line of the definition (hard lint error, `fa-r8zg.36`).
+    pub misrouted_catch_all_absorptions: Vec<CatchAllAbsorption>,
     /// Account-mapping lines that matched zero leaf accounts in the chart.
     pub empty_account_lines: Vec<String>,
     /// Resolved `(account_code, line_code)` partition mappings in canonical order.
@@ -529,8 +890,11 @@ pub struct StatementLintReport {
 }
 
 impl StatementLintReport {
-    /// True iff the statement definition cleanly partitions all covered leaf accounts
-    /// and references no unknown, summary, or out-of-coverage accounts.
+    /// True iff the statement definition cleanly partitions all covered leaf accounts,
+    /// references no unknown/summary/out-of-coverage/wrong-type accounts, finds
+    /// roles assigned when it selects by role, and has no catch-all absorbing an
+    /// account whose role belongs to another line. Accounts a catch-all absorbed
+    /// for want of a role, and roles nobody holds, are warnings.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.unmapped_leaves.is_empty()
@@ -538,47 +902,100 @@ impl StatementLintReport {
             && self.unknown_referenced_codes.is_empty()
             && self.summary_referenced_codes.is_empty()
             && self.outside_coverage_codes.is_empty()
+            && self.mismatched_type_codes.is_empty()
+            && self.missing_required_roles.is_empty()
+            && self.misrouted_catch_all_absorptions.is_empty()
+    }
+
+    fn has_v2_diagnostics(&self) -> bool {
+        !self.mismatched_type_codes.is_empty()
+            || !self.missing_required_roles.is_empty()
+            || !self.unheld_roles.is_empty()
+            || !self.catch_all_absorptions.is_empty()
+            || !self.misrouted_catch_all_absorptions.is_empty()
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::new();
-        w.fixed(STATEMENT_LINT_REPORT_FORMAT)
-            .str(&self.definition_name)
-            .u32(self.definition_version)
-            .fixed(&self.definition_digest.0)
-            .u32(self.covered_leaf_count)
-            .u32(self.mapped_leaf_count)
-            .list(&self.unmapped_leaves, |w, c| {
-                w.str(c);
-            })
-            .list(&self.multiply_mapped_leaves, |w, (code, lines)| {
-                w.str(code).list(lines, |w, l| {
-                    w.str(l);
-                });
-            })
-            .list(&self.unknown_referenced_codes, |w, c| {
-                w.str(c);
-            })
-            .list(&self.summary_referenced_codes, |w, c| {
-                w.str(c);
-            })
-            .list(&self.outside_coverage_codes, |w, c| {
-                w.str(c);
-            })
-            .list(&self.empty_account_lines, |w, l| {
+        let v2 = self.has_v2_diagnostics();
+        w.fixed(if v2 {
+            STATEMENT_LINT_REPORT_V2_FORMAT
+        } else {
+            STATEMENT_LINT_REPORT_FORMAT
+        })
+        .str(&self.definition_name)
+        .u32(self.definition_version)
+        .fixed(&self.definition_digest.0)
+        .u32(self.covered_leaf_count)
+        .u32(self.mapped_leaf_count)
+        .list(&self.unmapped_leaves, |w, c| {
+            w.str(c);
+        })
+        .list(&self.multiply_mapped_leaves, |w, (code, lines)| {
+            w.str(code).list(lines, |w, l| {
                 w.str(l);
-            })
-            .list(&self.mappings, |w, (acct, line)| {
-                w.str(acct).str(line);
             });
+        })
+        .list(&self.unknown_referenced_codes, |w, c| {
+            w.str(c);
+        })
+        .list(&self.summary_referenced_codes, |w, c| {
+            w.str(c);
+        })
+        .list(&self.outside_coverage_codes, |w, c| {
+            w.str(c);
+        })
+        .list(&self.empty_account_lines, |w, l| {
+            w.str(l);
+        })
+        .list(&self.mappings, |w, (acct, line)| {
+            w.str(acct).str(line);
+        });
+        if v2 {
+            w.list(&self.mismatched_type_codes, |w, m| {
+                w.str(&m.code)
+                    .u8(m.expected_account_type)
+                    .u8(m.actual_account_type);
+            })
+            .list(&self.missing_required_roles, |w, role| {
+                w.str(role);
+            })
+            .list(&self.unheld_roles, |w, role| {
+                w.str(role);
+            })
+            .list(&self.catch_all_absorptions, |w, abs| {
+                w.str(&abs.account_code)
+                    .str(&abs.account_name)
+                    .str(&abs.line_code)
+                    .list(&abs.account_roles, |w, r| {
+                        w.str(r);
+                    })
+                    .list(&abs.conflicting_line_roles, |w, (line, role)| {
+                        w.str(line).str(role);
+                    });
+            })
+            .list(&self.misrouted_catch_all_absorptions, |w, abs| {
+                w.str(&abs.account_code)
+                    .str(&abs.account_name)
+                    .str(&abs.line_code)
+                    .list(&abs.account_roles, |w, r| {
+                        w.str(r);
+                    })
+                    .list(&abs.conflicting_line_roles, |w, (line, role)| {
+                        w.str(line).str(role);
+                    });
+            });
+        }
         w.finish()
     }
 
     pub fn digest(&self) -> Result<Oid, EncodeError> {
-        Ok(Oid(domain_digest(
-            STATEMENT_LINT_REPORT_FORMAT,
-            &[&self.canonical_bytes()?],
-        )))
+        let domain = if self.has_v2_diagnostics() {
+            STATEMENT_LINT_REPORT_V2_FORMAT
+        } else {
+            STATEMENT_LINT_REPORT_FORMAT
+        };
+        Ok(Oid(domain_digest(domain, &[&self.canonical_bytes()?])))
     }
 }
 
@@ -597,6 +1014,16 @@ pub fn lint_statement_definition(
 pub fn lint_custom_statement_definition(
     definition: &CustomStatementDefinition,
     accounts: &[Account],
+) -> Result<StatementLintReport, StatementError> {
+    lint_custom_statement_definition_with_roles(definition, accounts, &BTreeMap::new())
+}
+
+/// Lint a `CustomStatementDefinition` against a chart of accounts together with
+/// account role assignments at the target coordinate (`fa-r8zg.36`).
+pub fn lint_custom_statement_definition_with_roles(
+    definition: &CustomStatementDefinition,
+    accounts: &[Account],
+    roles_by_account: &AccountRoleMap,
 ) -> Result<StatementLintReport, StatementError> {
     definition.validate()?;
     let mut ids = BTreeSet::new();
@@ -630,25 +1057,62 @@ pub fn lint_custom_statement_definition(
 
     let covered_types = definition.kind.covered_types();
     let mut explicit_codes = BTreeSet::new();
+    let mut typed_codes: Vec<&TypedAccountCode> = Vec::new();
     let mut line_match_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut account_lines: BTreeMap<&str, &AccountSetExpr> = BTreeMap::new();
+    let mut line_selected_roles: Vec<BTreeSet<&str>> = Vec::new();
     for line in &definition.lines {
         if let CustomLineSource::AccountSet { expr, .. } = &line.source {
             expr.collect_explicit_codes(&mut explicit_codes);
+            expr.collect_typed_codes(&mut typed_codes);
             line_match_counts.insert(line.code.as_str(), 0);
+            account_lines.insert(line.code.as_str(), expr);
+            let mut selected_roles = BTreeSet::new();
+            expr.collect_selected_roles(&mut selected_roles);
+            if !selected_roles.is_empty() {
+                line_selected_roles.push(selected_roles);
+            }
         }
     }
 
-    let mut unknown_referenced_codes = Vec::new();
-    let mut summary_referenced_codes = Vec::new();
-    let mut outside_coverage_codes = Vec::new();
+    let mut unknown_referenced_codes = BTreeSet::new();
+    let mut summary_referenced_codes = BTreeSet::new();
+    let mut outside_coverage_codes = BTreeSet::new();
+    let mut mismatched_type_by_code: BTreeMap<&str, TypedCodeMismatch> = BTreeMap::new();
     for code in explicit_codes {
         match chart_by_code.get(code) {
-            None => unknown_referenced_codes.push(code.to_string()),
+            None => {
+                unknown_referenced_codes.insert(code.to_string());
+            }
             Some(acct) => {
                 if !acct.is_leaf {
-                    summary_referenced_codes.push(code.to_string());
+                    summary_referenced_codes.insert(code.to_string());
                 } else if !covered_types.contains(&acct.account_type) {
-                    outside_coverage_codes.push(code.to_string());
+                    outside_coverage_codes.insert(code.to_string());
+                }
+            }
+        }
+    }
+    for typed in typed_codes {
+        match chart_by_code.get(typed.code.as_str()) {
+            None => {
+                if typed.optional_from_template_version.is_none() {
+                    unknown_referenced_codes.insert(typed.code.clone());
+                }
+            }
+            Some(acct) => {
+                if !acct.is_leaf {
+                    summary_referenced_codes.insert(typed.code.clone());
+                } else if !covered_types.contains(&acct.account_type) {
+                    outside_coverage_codes.insert(typed.code.clone());
+                } else if acct.account_type != typed.expected_account_type {
+                    mismatched_type_by_code
+                        .entry(typed.code.as_str())
+                        .or_insert_with(|| TypedCodeMismatch {
+                            code: typed.code.clone(),
+                            expected_account_type: typed.expected_account_type,
+                            actual_account_type: acct.account_type,
+                        });
                 }
             }
         }
@@ -659,17 +1123,28 @@ pub fn lint_custom_statement_definition(
     let mut unmapped_leaves = Vec::new();
     let mut multiply_mapped_leaves = Vec::new();
     let mut mappings = Vec::new();
+    let mut held_roles_in_chart: BTreeSet<&str> = BTreeSet::new();
+    let mut catch_all_absorptions = Vec::new();
+    let mut misrouted_catch_all_absorptions = Vec::new();
 
     for account in chart_by_code.values() {
         if !account.is_leaf || !covered_types.contains(&account.account_type) {
             continue;
         }
         covered_leaf_count += 1;
+        let acct_roles = roles_by_account.get(&account.id);
+        if let Some(roles) = acct_roles {
+            for r in roles {
+                held_roles_in_chart.insert(r.as_str());
+            }
+        }
         let matched_lines: Vec<String> = definition
             .lines
             .iter()
             .filter_map(|line| match &line.source {
-                CustomLineSource::AccountSet { expr, .. } if expr.matches(account) => {
+                CustomLineSource::AccountSet { expr, .. }
+                    if expr.matches_with_roles(account, acct_roles) =>
+                {
                     Some(line.code.clone())
                 }
                 _ => None,
@@ -685,8 +1160,62 @@ pub fn lint_custom_statement_definition(
             [single] => {
                 mapped_leaf_count += 1;
                 mappings.push((account.code.clone(), single.clone()));
+                if account_lines
+                    .get(single.as_str())
+                    .is_some_and(|expr| expr.absorbs(account.account_type))
+                {
+                    let role_list: Vec<String> = acct_roles
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    let mut conflicting: Vec<(String, String)> = Vec::new();
+                    for (owner_line, expr) in &account_lines {
+                        if *owner_line == single.as_str() {
+                            continue;
+                        }
+                        for role in &role_list {
+                            if expr.claims(role, account.account_type) {
+                                conflicting.push(((*owner_line).to_string(), role.clone()));
+                            }
+                        }
+                    }
+                    let absorption = CatchAllAbsorption {
+                        account_code: account.code.clone(),
+                        account_name: account.name.clone(),
+                        line_code: single.clone(),
+                        account_roles: role_list,
+                        conflicting_line_roles: conflicting,
+                    };
+                    if !absorption.conflicting_line_roles.is_empty() {
+                        misrouted_catch_all_absorptions.push(absorption.clone());
+                    }
+                    catch_all_absorptions.push(absorption);
+                }
             }
             _ => multiply_mapped_leaves.push((account.code.clone(), matched_lines)),
+        }
+    }
+
+    // A chart that assigns no role at all gives a by-role definition nothing to
+    // place accounts by. Once roles are in use, a line whose roles nobody holds
+    // may simply not apply to the business.
+    let chart_assigns_roles = accounts.iter().any(|account| {
+        roles_by_account
+            .get(&account.id)
+            .is_some_and(|roles| !roles.is_empty())
+    });
+    let mut missing_required_roles = BTreeSet::new();
+    let mut unheld_roles = BTreeSet::new();
+    if covered_leaf_count > 0 {
+        for roles in &line_selected_roles {
+            let held = roles.iter().any(|role| held_roles_in_chart.contains(role));
+            let found = if chart_assigns_roles {
+                &mut unheld_roles
+            } else {
+                &mut missing_required_roles
+            };
+            if !held {
+                found.extend(roles.iter().map(|role| (*role).to_string()));
+            }
         }
     }
 
@@ -711,9 +1240,14 @@ pub fn lint_custom_statement_definition(
         mapped_leaf_count,
         unmapped_leaves,
         multiply_mapped_leaves,
-        unknown_referenced_codes,
-        summary_referenced_codes,
-        outside_coverage_codes,
+        unknown_referenced_codes: unknown_referenced_codes.into_iter().collect(),
+        summary_referenced_codes: summary_referenced_codes.into_iter().collect(),
+        outside_coverage_codes: outside_coverage_codes.into_iter().collect(),
+        mismatched_type_codes: mismatched_type_by_code.into_values().collect(),
+        missing_required_roles: missing_required_roles.into_iter().collect(),
+        unheld_roles: unheld_roles.into_iter().collect(),
+        catch_all_absorptions,
+        misrouted_catch_all_absorptions,
         empty_account_lines,
         mappings,
     })
@@ -729,7 +1263,16 @@ pub fn map_custom_accounts(
     definition: &CustomStatementDefinition,
     accounts: &[Account],
 ) -> Result<Vec<crate::AccountMapping>, StatementError> {
-    let lint = lint_custom_statement_definition(definition, accounts)?;
+    map_custom_accounts_with_roles(definition, accounts, &BTreeMap::new())
+}
+
+/// Map `accounts` onto `definition`'s lines using `roles_by_account` (`fa-r8zg.36`).
+pub fn map_custom_accounts_with_roles(
+    definition: &CustomStatementDefinition,
+    accounts: &[Account],
+    roles_by_account: &AccountRoleMap,
+) -> Result<Vec<crate::AccountMapping>, StatementError> {
+    let lint = lint_custom_statement_definition_with_roles(definition, accounts, roles_by_account)?;
     if !lint.unmapped_leaves.is_empty() || !lint.multiply_mapped_leaves.is_empty() {
         return Err(StatementError::Partition {
             unmapped: lint.unmapped_leaves,
@@ -759,6 +1302,16 @@ pub fn evaluate_custom(
     definition: &CustomStatementDefinition,
     source: &StatementInput,
 ) -> Result<Statement, StatementError> {
+    evaluate_custom_with_roles(definition, source, &BTreeMap::new())
+}
+
+/// Evaluate a `CustomStatementDefinition` over a `StatementInput` together with
+/// account role assignments at the statement coordinate (`fa-r8zg.36`).
+pub fn evaluate_custom_with_roles(
+    definition: &CustomStatementDefinition,
+    source: &StatementInput,
+    roles_by_account: &AccountRoleMap,
+) -> Result<Statement, StatementError> {
     if source.columns.is_empty() || source.columns.len() > 8 {
         return Err(input("a statement requires 1..=8 columns"));
     }
@@ -773,7 +1326,11 @@ pub fn evaluate_custom(
         return Err(input("the native-unit set contains duplicates"));
     }
 
-    let lint = lint_custom_statement_definition(definition, &source.accounts)?;
+    let lint = lint_custom_statement_definition_with_roles(
+        definition,
+        &source.accounts,
+        roles_by_account,
+    )?;
     if !lint.unmapped_leaves.is_empty() || !lint.multiply_mapped_leaves.is_empty() {
         return Err(StatementError::Partition {
             unmapped: lint.unmapped_leaves,
@@ -783,12 +1340,27 @@ pub fn evaluate_custom(
     if !lint.unknown_referenced_codes.is_empty()
         || !lint.summary_referenced_codes.is_empty()
         || !lint.outside_coverage_codes.is_empty()
+        || !lint.mismatched_type_codes.is_empty()
     {
         return Err(StatementError::Definition(format!(
-            "custom definition references invalid account codes: unknown={:?}, summary={:?}, outside_coverage={:?}",
+            "custom definition `{}` references missing or mismatched chart accounts: unknown={:?}, summary={:?}, outside_coverage={:?}, wrong_type={:?}",
+            definition.name,
             lint.unknown_referenced_codes,
             lint.summary_referenced_codes,
-            lint.outside_coverage_codes
+            lint.outside_coverage_codes,
+            lint.mismatched_type_codes
+        )));
+    }
+    if !lint.missing_required_roles.is_empty() {
+        return Err(StatementError::Definition(format!(
+            "custom definition `{}` requires unassigned account roles {:?}; assign them with `fa chart role <account> <role>`",
+            definition.name, lint.missing_required_roles
+        )));
+    }
+    if !lint.misrouted_catch_all_absorptions.is_empty() {
+        return Err(StatementError::Definition(format!(
+            "custom definition `{}` catch-all line absorbed accounts with roles belonging to other lines: {:?}",
+            definition.name, lint.misrouted_catch_all_absorptions
         )));
     }
 
@@ -939,6 +1511,7 @@ pub fn evaluate_custom(
         columns,
         lines,
         mappings,
+        excluded_quantity_units: None,
     })
 }
 
@@ -1339,6 +1912,130 @@ pub fn apply_presentation_rounding(
     })
 }
 
+/// Independently verify that a presentation-rounded [`PresentedStatement`] foots
+/// exactly in every unit and column, with explicit residual lines reconciling
+/// every rounded formula line to its rounded operands and every non-residual
+/// line honoring its registered rounding law's exact error bound (`fa-qh60`).
+pub fn verify_presented_footing(
+    presented: &PresentedStatement,
+    definition: &CustomStatementDefinition,
+    spec: &PresentationRoundingSpec,
+) -> Result<(), StatementError> {
+    definition.validate()?;
+    spec.validate()?;
+    let divisor_u128 = 10u128.pow(u32::from(spec.scale_reduction_digits));
+    let divisor =
+        i128::try_from(divisor_u128).map_err(|_| input("presentation divisor overflows i128"))?;
+    if presented.divisor != divisor
+        || presented.rounding_law != spec.rounding_law
+        || presented.scale_reduction_digits != spec.scale_reduction_digits
+    {
+        return Err(input(
+            "presented statement rounding metadata disagrees with PresentationRoundingSpec",
+        ));
+    }
+    let col_count = presented.columns.len();
+    let mut units: Vec<u32> = presented.lines.iter().map(|l| l.unit_id).collect();
+    units.sort_unstable();
+    units.dedup();
+    if units.is_empty() {
+        return Err(input("presented statement contains no lines"));
+    }
+
+    for &unit_id in &units {
+        let mut by_code: BTreeMap<&str, &PresentedStatementLine> = BTreeMap::new();
+        for line in presented.lines.iter().filter(|l| l.unit_id == unit_id) {
+            if line.presented_amounts.len() != col_count
+                || line.exact_amounts.len() != col_count
+                || line.rounding_errors.len() != col_count
+            {
+                return Err(input(format!(
+                    "presented line `{}` column count disagrees with header ({col_count})",
+                    line.code
+                )));
+            }
+            if !line.is_residual_line {
+                for (col_idx, &exact) in line.exact_amounts.iter().enumerate() {
+                    let (expected_p, expected_err) =
+                        round_by_power_of_ten(exact, divisor_u128, spec.rounding_law).ok_or_else(
+                            || overflow(&line.code, &presented.columns[col_idx].label, unit_id),
+                        )?;
+                    if line.presented_amounts[col_idx] != expected_p
+                        || line.rounding_errors[col_idx] != expected_err
+                    {
+                        return Err(input(format!(
+                            "presented line `{}` col {col_idx} violates {:?} rounding law",
+                            line.code, spec.rounding_law
+                        )));
+                    }
+                }
+            }
+            if by_code.insert(line.code.as_str(), line).is_some() {
+                return Err(input(format!(
+                    "duplicate presented line `{}` in unit {unit_id}",
+                    line.code
+                )));
+            }
+        }
+
+        for def_line in &definition.lines {
+            let Some(&presented_line) = by_code.get(def_line.code.as_str()) else {
+                return Err(input(format!(
+                    "presented statement missing line `{}` in unit {unit_id}",
+                    def_line.code
+                )));
+            };
+            if let CustomLineSource::Formula { add, subtract } = &def_line.source {
+                let residual_code = format!("{}_{}", def_line.code, spec.residual_line_code);
+                let residual_line = by_code.get(residual_code.as_str()).copied();
+                for col_idx in 0..col_count {
+                    let mut op_sum = Sum::ZERO;
+                    for op in add {
+                        let v = by_code
+                            .get(op.as_str())
+                            .ok_or_else(|| input(format!("missing formula operand `{op}`")))?
+                            .presented_amounts[col_idx];
+                        op_sum.add(v, false).ok_or_else(|| {
+                            overflow(&def_line.code, &presented.columns[col_idx].label, unit_id)
+                        })?;
+                    }
+                    for op in subtract {
+                        let v = by_code
+                            .get(op.as_str())
+                            .ok_or_else(|| input(format!("missing formula operand `{op}`")))?
+                            .presented_amounts[col_idx];
+                        op_sum.add(v, true).ok_or_else(|| {
+                            overflow(&def_line.code, &presented.columns[col_idx].label, unit_id)
+                        })?;
+                    }
+                    if let Some(res) = residual_line {
+                        if !res.is_residual_line {
+                            return Err(input(format!(
+                                "line `{residual_code}` is not marked as a residual line"
+                            )));
+                        }
+                        op_sum
+                            .add(res.presented_amounts[col_idx], false)
+                            .ok_or_else(|| {
+                                overflow(&def_line.code, &presented.columns[col_idx].label, unit_id)
+                            })?;
+                    }
+                    let footed = op_sum.value().ok_or_else(|| {
+                        overflow(&def_line.code, &presented.columns[col_idx].label, unit_id)
+                    })?;
+                    if footed != presented_line.presented_amounts[col_idx] {
+                        return Err(input(format!(
+                            "presentation-rounded formula line `{}` col {col_idx} does not foot: operands+residual={footed} != presented={}",
+                            def_line.code, presented_line.presented_amounts[col_idx]
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl CustomStatementDefinition {
     /// Standard US-GAAP small-company classified Balance Sheet definition (`fa-faim`):
     /// - `1000..1099`: Cash and Cash Equivalents (`cash`)
@@ -1621,6 +2318,436 @@ impl CustomStatementDefinition {
             check_lines: vec![],
         }
     }
+
+    /// Role-based US-GAAP / IFRS small-company classified Balance Sheet, version 2
+    /// (`fa-r8zg.36`): every line but the catch-alls selects accounts by registered
+    /// role, never by code prefix. What holds none of those roles is presented on
+    /// `other_assets`, `other_liabilities` or `retained_earnings` and listed by the
+    /// lint as absorbed there. `payroll` is a liability or an expense, so the accrued
+    /// line takes only the liabilities that hold it.
+    #[must_use]
+    pub fn us_gaap_small_company_balance_sheet_v2() -> Self {
+        let cash = by_role(&["cash"]);
+        let receivable = by_role(&["receivable", "receivable_allowance"]);
+        let inventory = by_role(&["inventory"]);
+        let other_current_asset = by_role(&["other_current_asset"]);
+        let ppe = by_role(&["accumulated_depreciation", "fixed_asset"]);
+        let other_assets = types_except(
+            1,
+            vec![
+                cash.clone(),
+                receivable.clone(),
+                inventory.clone(),
+                other_current_asset.clone(),
+                ppe.clone(),
+            ],
+        );
+
+        let payable = by_role(&["payable"]);
+        let accrued = AccountSetExpr::Difference {
+            include: Box::new(by_role(&["accrued_expense", "payroll", "tax_payable"])),
+            exclude: Box::new(AccountSetExpr::AccountTypes(vec![5])),
+        };
+        let current_debt = by_role(&["current_debt"]);
+        let other_current_liability = by_role(&["other_current_liability"]);
+        let debt = by_role(&["debt"]);
+        let other_liabilities = types_except(
+            2,
+            vec![
+                payable.clone(),
+                accrued.clone(),
+                current_debt.clone(),
+                other_current_liability.clone(),
+                debt.clone(),
+            ],
+        );
+
+        let contributed = by_role(&["contributed_capital"]);
+        let retained = AccountSetExpr::Union(vec![
+            types_except(3, vec![contributed.clone()]),
+            AccountSetExpr::AccountTypes(vec![4, 5]),
+        ]);
+
+        Self {
+            name: "us_gaap_small_company_balance_sheet".into(),
+            title: "US-GAAP Small-Company Classified Balance Sheet".into(),
+            version: 2,
+            kind: StatementKind::BalanceSheet,
+            lines: vec![
+                account_line("cash", "Cash and Cash Equivalents", cash, Sign::Debit),
+                account_line(
+                    "accounts_receivable",
+                    "Accounts Receivable, Net",
+                    receivable,
+                    Sign::Debit,
+                ),
+                account_line("inventory", "Inventory, Net", inventory, Sign::Debit),
+                account_line(
+                    "other_current_assets",
+                    "Prepaid Expenses and Other Current Assets",
+                    other_current_asset,
+                    Sign::Debit,
+                ),
+                formula_line(
+                    "current_assets",
+                    "Total Current Assets",
+                    &[
+                        "accounts_receivable",
+                        "cash",
+                        "inventory",
+                        "other_current_assets",
+                    ],
+                    &[],
+                ),
+                account_line(
+                    "ppe_net",
+                    "Property, Plant and Equipment, Net",
+                    ppe,
+                    Sign::Debit,
+                ),
+                account_line("other_assets", "Other Assets", other_assets, Sign::Debit),
+                formula_line(
+                    "noncurrent_assets",
+                    "Total Noncurrent Assets",
+                    &["other_assets", "ppe_net"],
+                    &[],
+                ),
+                formula_line(
+                    "total_assets",
+                    "Total Assets",
+                    &["current_assets", "noncurrent_assets"],
+                    &[],
+                ),
+                account_line(
+                    "accounts_payable",
+                    "Accounts Payable",
+                    payable,
+                    Sign::Credit,
+                ),
+                account_line(
+                    "accrued_liabilities",
+                    "Accrued Liabilities",
+                    accrued,
+                    Sign::Credit,
+                ),
+                account_line(
+                    "current_debt",
+                    "Borrowings Due Within One Year",
+                    current_debt,
+                    Sign::Credit,
+                ),
+                account_line(
+                    "other_current_liabilities",
+                    "Other Current Liabilities",
+                    other_current_liability,
+                    Sign::Credit,
+                ),
+                formula_line(
+                    "current_liabilities",
+                    "Total Current Liabilities",
+                    &[
+                        "accounts_payable",
+                        "accrued_liabilities",
+                        "current_debt",
+                        "other_current_liabilities",
+                    ],
+                    &[],
+                ),
+                account_line("long_term_debt", "Long-Term Debt", debt, Sign::Credit),
+                account_line(
+                    "other_liabilities",
+                    "Other Liabilities",
+                    other_liabilities,
+                    Sign::Credit,
+                ),
+                formula_line(
+                    "noncurrent_liabilities",
+                    "Total Noncurrent Liabilities",
+                    &["long_term_debt", "other_liabilities"],
+                    &[],
+                ),
+                formula_line(
+                    "total_liabilities",
+                    "Total Liabilities",
+                    &["current_liabilities", "noncurrent_liabilities"],
+                    &[],
+                ),
+                account_line(
+                    "common_stock",
+                    "Common Stock and Additional Paid-In Capital",
+                    contributed,
+                    Sign::Credit,
+                ),
+                account_line(
+                    "retained_earnings",
+                    "Retained Earnings and Other Equity",
+                    retained,
+                    Sign::Credit,
+                ),
+                formula_line(
+                    "total_equity",
+                    "Total Stockholders' Equity",
+                    &["common_stock", "retained_earnings"],
+                    &[],
+                ),
+                formula_line(
+                    "liabilities_and_equity",
+                    "Total Liabilities and Stockholders' Equity",
+                    &["total_equity", "total_liabilities"],
+                    &[],
+                ),
+                formula_line(
+                    "accounting_identity_residual",
+                    "Accounting Identity Residual",
+                    &["total_assets"],
+                    &["liabilities_and_equity"],
+                ),
+            ],
+            check_lines: vec!["accounting_identity_residual".into()],
+        }
+    }
+
+    /// Role-based US-GAAP / IFRS small-company multi-step Income Statement, version 2
+    /// (`fa-r8zg.36`): cost of sales, interest, income tax and income from outside
+    /// ordinary sales are chosen by registered role; every other revenue is on
+    /// `revenues` and every other expense on `operating_expenses`. Never selects
+    /// accounts by code prefix.
+    #[must_use]
+    pub fn us_gaap_small_company_income_statement_v2() -> Self {
+        let other_income = by_role(&["other_income"]);
+        let cost_of_sales = by_role(&["cost_of_sales"]);
+        let interest = by_role(&["interest_expense"]);
+        let tax = by_role(&["income_tax_expense"]);
+        let revenues = types_except(4, vec![other_income.clone()]);
+        let operating = types_except(
+            5,
+            vec![cost_of_sales.clone(), interest.clone(), tax.clone()],
+        );
+        Self {
+            name: "us_gaap_small_company_income_statement".into(),
+            title: "US-GAAP Small-Company Multi-Step Income Statement".into(),
+            version: 2,
+            kind: StatementKind::IncomeStatement,
+            lines: vec![
+                account_line("revenues", "Revenues", revenues, Sign::Credit),
+                account_line(
+                    "cogs",
+                    "Cost of Goods and Services Sold",
+                    cost_of_sales,
+                    Sign::Debit,
+                ),
+                formula_line("gross_profit", "Gross Profit", &["revenues"], &["cogs"]),
+                account_line(
+                    "operating_expenses",
+                    "Operating Expenses",
+                    operating,
+                    Sign::Debit,
+                ),
+                formula_line(
+                    "operating_income",
+                    "Operating Income (Loss)",
+                    &["gross_profit"],
+                    &["operating_expenses"],
+                ),
+                account_line("other_income", "Other Income", other_income, Sign::Credit),
+                account_line(
+                    "interest_expense",
+                    "Interest Expense",
+                    interest,
+                    Sign::Debit,
+                ),
+                formula_line(
+                    "income_before_tax",
+                    "Income (Loss) Before Income Tax",
+                    &["operating_income", "other_income"],
+                    &["interest_expense"],
+                ),
+                account_line(
+                    "income_tax_expense",
+                    "Income Tax Expense (Benefit)",
+                    tax,
+                    Sign::Debit,
+                ),
+                formula_line(
+                    "net_income",
+                    "Net Income (Loss)",
+                    &["income_before_tax"],
+                    &["income_tax_expense"],
+                ),
+            ],
+            check_lines: vec![],
+        }
+    }
+
+    /// Every current (v2 / built-in) shipped statement definition across
+    /// commercial and regulatory families (`fa-r8zg.36`). Historical v1
+    /// definitions stay retained only for certificate replay.
+    pub fn shipped_current_definitions() -> Result<Vec<Self>, StatementError> {
+        Ok(vec![
+            Self::from_builtin(&StatementDefinition::embedded("balance-sheet")?),
+            Self::from_builtin(&StatementDefinition::embedded("income-statement")?),
+            Self::us_gaap_small_company_balance_sheet_v2(),
+            Self::us_gaap_small_company_income_statement_v2(),
+            crate::regulatory::RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1_v2()
+                .statement_definition,
+            crate::regulatory::RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1_v2()
+                .statement_definition,
+            crate::regulatory::RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1_v2()
+                .statement_definition,
+        ])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_rounding_foots_with_residual() {
+    use crate::{AccountBalance, ColumnInput};
+    use fa_time::DateDay;
+
+    let def = CustomStatementDefinition {
+        name: "rounding-balance-sheet".into(),
+        title: "Rounding Balance Sheet".into(),
+        version: 1,
+        kind: StatementKind::BalanceSheet,
+        lines: vec![
+            CustomLineDefinition {
+                code: "cash".into(),
+                label: "Cash".into(),
+                source: CustomLineSource::AccountSet {
+                    expr: AccountSetExpr::AccountCodes(vec!["1000".into()]),
+                    sign: Sign::Debit,
+                },
+            },
+            CustomLineDefinition {
+                code: "receivables".into(),
+                label: "Accounts Receivable".into(),
+                source: CustomLineSource::AccountSet {
+                    expr: AccountSetExpr::AccountCodes(vec!["1200".into()]),
+                    sign: Sign::Debit,
+                },
+            },
+            CustomLineDefinition {
+                code: "total_assets".into(),
+                label: "Total Assets".into(),
+                source: CustomLineSource::Formula {
+                    add: vec!["cash".into(), "receivables".into()],
+                    subtract: Vec::new(),
+                },
+            },
+            CustomLineDefinition {
+                code: "equity".into(),
+                label: "Equity".into(),
+                source: CustomLineSource::AccountSet {
+                    expr: AccountSetExpr::AccountCodes(vec!["3000".into()]),
+                    sign: Sign::Credit,
+                },
+            },
+            CustomLineDefinition {
+                code: "balance_check".into(),
+                label: "Assets less equity".into(),
+                source: CustomLineSource::Formula {
+                    add: vec!["total_assets".into()],
+                    subtract: vec!["equity".into()],
+                },
+            },
+        ],
+        check_lines: vec!["balance_check".into()],
+    };
+    let accounts = vec![
+        Account {
+            id: 1,
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: 1,
+            is_leaf: true,
+        },
+        Account {
+            id: 2,
+            code: "1200".into(),
+            name: "Receivables".into(),
+            account_type: 1,
+            is_leaf: true,
+        },
+        Account {
+            id: 3,
+            code: "3000".into(),
+            name: "Equity".into(),
+            account_type: 3,
+            is_leaf: true,
+        },
+    ];
+    // 100.40 + 50.40 = 150.80 -> rounded to whole dollars (HalfEven):
+    // 100 + 50 = 150, while exact total 150.80 rounds to 151 -> residual = +1.
+    let input = StatementInput {
+        book_id: Id128([0x71; 16]),
+        branch_id: Id128::TRUNK,
+        known_at: 5,
+        accounts,
+        units: vec![1],
+        columns: vec![ColumnInput {
+            label: "FY2026".into(),
+            periods: vec!["FY2026-P12".into()],
+            effective_from: None,
+            effective_through: DateDay::from_ymd(2026, 12, 31).expect("date"),
+            balances: vec![
+                AccountBalance {
+                    account_id: 1,
+                    unit_id: 1,
+                    debits: 10_040,
+                    credits: 0,
+                },
+                AccountBalance {
+                    account_id: 2,
+                    unit_id: 1,
+                    debits: 5_040,
+                    credits: 0,
+                },
+                AccountBalance {
+                    account_id: 3,
+                    unit_id: 1,
+                    debits: 0,
+                    credits: 15_080,
+                },
+            ],
+        }],
+    };
+    let stmt = evaluate_custom(&def, &input).expect("evaluate");
+    let spec = PresentationRoundingSpec {
+        rounding_law: RoundingLaw::HalfEven,
+        scale_reduction_digits: 2,
+        residual_line_code: "rounding_residual".into(),
+        residual_line_label: "Presentation rounding residual".into(),
+    };
+    let presented = apply_presentation_rounding(&stmt, &def, &spec).expect("round");
+    let residual = presented
+        .lines
+        .iter()
+        .find(|l| l.code == "total_assets_rounding_residual")
+        .expect("explicit residual line emitted");
+    assert!(residual.is_residual_line);
+    assert_eq!(residual.presented_amounts, vec![1]);
+    verify_presented_footing(&presented, &def, &spec)
+        .expect("rounded statement with residual line must foot exactly");
+
+    // Planted negative 1: removing the residual line fails footing.
+    let mut without_residual = presented.clone();
+    without_residual.lines.retain(|l| !l.is_residual_line);
+    let err = verify_presented_footing(&without_residual, &def, &spec)
+        .expect_err("presentation-rounded statement without residual line must fail footing");
+    assert!(err.to_string().contains("does not foot"), "{err}");
+
+    // Planted negative 2: altering a rounded total by 1 unit fails footing / rounding law.
+    let mut altered = presented;
+    altered
+        .lines
+        .iter_mut()
+        .find(|l| l.code == "total_assets")
+        .expect("total_assets")
+        .presented_amounts[0] += 1;
+    assert!(
+        verify_presented_footing(&altered, &def, &spec).is_err(),
+        "altered presented total must fail footing verification"
+    );
 }
 
 #[cfg(test)]
@@ -2061,6 +3188,464 @@ mod tests {
         assert_eq!(
             round_by_power_of_ten(1, 10u128.pow(38), RoundingLaw::HalfEven),
             Some((0, -1))
+        );
+    }
+
+    fn parse_shipped_chart_template(json: &str) -> (Vec<Account>, AccountRoleMap) {
+        let mut accounts = Vec::new();
+        let mut roles: AccountRoleMap = BTreeMap::new();
+        let mut next_id = 1u128;
+        let extract_str = |line: &str, key: &str| -> Option<String> {
+            let needle = format!("\"{key}\": \"");
+            let start = line.find(&needle)?.checked_add(needle.len())?;
+            let rest = line.get(start..)?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+        for line in json.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("{\"code\":") {
+                continue;
+            }
+            let code = extract_str(trimmed, "code").expect("account code");
+            let name = extract_str(trimmed, "name").expect("account name");
+            let typ_name = extract_str(trimmed, "type").expect("account type");
+            let account_type = match typ_name.as_str() {
+                "Asset" => 1,
+                "Liability" => 2,
+                "Equity" => 3,
+                "Revenue" => 4,
+                "Expense" => 5,
+                other => panic!("unexpected type `{other}`"),
+            };
+            let is_leaf = !trimmed.contains("\"leaf\": false");
+            let id = next_id;
+            next_id = next_id.checked_add(1).expect("account id");
+            if let Some(rstart) = trimmed.find("\"roles\": [") {
+                let rest = &trimmed[rstart + "\"roles\": [".len()..];
+                if let Some(rend) = rest.find(']') {
+                    let entry = roles.entry(id).or_default();
+                    for raw in rest[..rend].split(',') {
+                        let cleaned = raw.trim().trim_matches('"');
+                        if !cleaned.is_empty() {
+                            entry.insert(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+            accounts.push(Account {
+                id,
+                code,
+                name,
+                account_type,
+                is_leaf,
+            });
+        }
+        (accounts, roles)
+    }
+
+    #[test]
+    fn no_shipped_definition_chooses_accounts_by_code_prefix() {
+        let defs = CustomStatementDefinition::shipped_current_definitions().unwrap();
+        assert_eq!(defs.len(), 7);
+        for def in &defs {
+            def.validate().unwrap();
+            assert!(
+                !def.has_code_prefix(),
+                "shipped definition `{}` v{} still uses AccountCodePrefixes",
+                def.name,
+                def.version
+            );
+            let bytes = def.canonical_bytes().unwrap();
+            assert_eq!(CustomStatementDefinition::decode(&bytes).unwrap(), *def);
+        }
+    }
+
+    fn placements(report: &StatementLintReport) -> Vec<(&str, &str)> {
+        report
+            .mappings
+            .iter()
+            .map(|(account, line)| (account.as_str(), line.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn every_leaf_of_every_shipped_chart_lands_on_its_reviewed_line() {
+        const US_GAAP_SMB: &str = include_str!("../../../templates/charts/us-gaap-smb.json");
+        const IFRS_SME: &str = include_str!("../../../templates/charts/ifrs-sme.json");
+        const US_BANK: &str = include_str!("../../../templates/charts/us-bank-call-report.json");
+        let bs_v2 = CustomStatementDefinition::us_gaap_small_company_balance_sheet_v2();
+        let is_v2 = CustomStatementDefinition::us_gaap_small_company_income_statement_v2();
+
+        // Each table was reviewed by account name. The roles come from the shipped
+        // template alone, so a role missing there shows up here as a wrong line.
+        // Income accounts are on the balance sheet until a close, inside equity.
+        let us_balance: &[(&str, &str)] = &[
+            ("1010", "cash"),                      // Operating checking
+            ("1020", "cash"),                      // Savings
+            ("1030", "cash"),                      // Petty cash
+            ("1200", "accounts_receivable"),       // Accounts receivable
+            ("1250", "accounts_receivable"),       // Allowance for credit losses
+            ("1300", "inventory"),                 // Inventory
+            ("1400", "other_current_assets"),      // Prepaid expenses
+            ("1510", "ppe_net"),                   // Equipment
+            ("1520", "ppe_net"),                   // Furniture and fixtures
+            ("1530", "ppe_net"),                   // Vehicles
+            ("1590", "ppe_net"),                   // Accumulated depreciation
+            ("1900", "other_assets"),              // Other assets
+            ("2000", "accounts_payable"),          // Accounts payable
+            ("2100", "other_current_liabilities"), // Credit cards payable
+            ("2200", "accrued_liabilities"),       // Accrued liabilities
+            ("2300", "accrued_liabilities"),       // Sales tax payable
+            ("2400", "accrued_liabilities"),       // Payroll liabilities
+            ("2500", "other_current_liabilities"), // Deferred revenue
+            ("2600", "accrued_liabilities"),       // Income taxes payable
+            ("2700", "long_term_debt"),            // Notes payable
+            ("3000", "common_stock"),              // Owner's capital or common stock
+            ("3100", "common_stock"),              // Additional paid-in capital
+            ("3200", "retained_earnings"),         // Retained earnings
+            ("3300", "retained_earnings"),         // Owner's draws or dividends
+        ];
+        let us_income: &[(&str, &str)] = &[
+            ("4000", "revenues"),           // Sales revenue
+            ("4100", "revenues"),           // Service revenue
+            ("4500", "revenues"),           // Sales returns and discounts
+            ("4900", "other_income"),       // Other income
+            ("5000", "cogs"),               // Cost of goods sold
+            ("5100", "cogs"),               // Freight and delivery in
+            ("6000", "operating_expenses"), // Rent
+            ("6100", "operating_expenses"), // Salaries and wages
+            ("6150", "operating_expenses"), // Payroll taxes
+            ("6200", "operating_expenses"), // Utilities
+            ("6300", "operating_expenses"), // Insurance
+            ("6400", "operating_expenses"), // Office supplies
+            ("6500", "operating_expenses"), // Professional fees
+            ("6600", "operating_expenses"), // Advertising and marketing
+            ("6700", "operating_expenses"), // Depreciation expense
+            ("6800", "operating_expenses"), // Bank and merchant fees
+            ("6900", "operating_expenses"), // Travel and meals
+            ("7000", "interest_expense"),   // Interest expense
+            ("7100", "income_tax_expense"), // Income tax expense
+        ];
+        let ifrs_balance: &[(&str, &str)] = &[
+            ("1100", "ppe_net"),                   // Property, plant and equipment
+            ("1190", "ppe_net"),                   // Accumulated depreciation of PPE
+            ("1200", "other_assets"),              // Intangible assets
+            ("1290", "other_assets"),              // Accumulated amortisation
+            ("1300", "other_assets"),              // Investment property
+            ("1400", "other_assets"),              // Deferred tax assets
+            ("2100", "inventory"),                 // Inventories
+            ("2200", "accounts_receivable"),       // Trade and other receivables
+            ("2290", "accounts_receivable"),       // Loss allowance on receivables
+            ("2300", "other_current_assets"),      // Prepayments
+            ("2400", "other_current_assets"),      // Current tax assets
+            ("2500", "cash"),                      // Cash and cash equivalents
+            ("3100", "common_stock"),              // Share capital
+            ("3200", "common_stock"),              // Share premium
+            ("3300", "retained_earnings"),         // Retained earnings
+            ("3400", "retained_earnings"),         // Other reserves
+            ("4100", "long_term_debt"),            // Borrowings (non-current)
+            ("4200", "other_liabilities"),         // Deferred tax liabilities
+            ("4300", "other_liabilities"),         // Provisions (non-current)
+            ("5100", "accounts_payable"),          // Trade and other payables
+            ("5200", "current_debt"),              // Borrowings (current)
+            ("5300", "accrued_liabilities"),       // Current tax liabilities
+            ("5400", "other_current_liabilities"), // Provisions (current)
+            ("5500", "other_current_liabilities"), // Contract liabilities
+        ];
+        let ifrs_income: &[(&str, &str)] = &[
+            ("6100", "revenues"),           // Revenue
+            ("6200", "other_income"),       // Other income
+            ("6300", "other_income"),       // Finance income
+            ("7100", "cogs"),               // Cost of sales
+            ("7200", "operating_expenses"), // Distribution costs
+            ("7300", "operating_expenses"), // Administrative expenses
+            ("7400", "operating_expenses"), // Employee benefits expense
+            ("7500", "operating_expenses"), // Depreciation and amortisation
+            ("7600", "operating_expenses"), // Other expenses
+            ("7700", "interest_expense"),   // Finance costs
+            ("7800", "income_tax_expense"), // Income tax expense
+        ];
+        for (chart, json, balance, income, absorbed) in [
+            (
+                "us-gaap-smb",
+                US_GAAP_SMB,
+                us_balance,
+                us_income,
+                &["1900", "3200", "3300"][..],
+            ),
+            (
+                "ifrs-sme",
+                IFRS_SME,
+                ifrs_balance,
+                ifrs_income,
+                &[
+                    "1200", "1290", "1300", "1400", "3300", "3400", "4200", "4300",
+                ][..],
+            ),
+        ] {
+            let (accounts, roles) = parse_shipped_chart_template(json);
+            let sheet =
+                lint_custom_statement_definition_with_roles(&bs_v2, &accounts, &roles).unwrap();
+            let expected: Vec<(&str, &str)> = balance
+                .iter()
+                .copied()
+                .chain(income.iter().map(|&(code, _)| (code, "retained_earnings")))
+                .collect();
+            assert_eq!(placements(&sheet), expected, "{chart} balance sheet");
+            assert!(sheet.is_clean(), "{chart} balance sheet: {sheet:?}");
+            // What a catch-all took for want of a role is listed, never silent.
+            let listed: Vec<&str> = sheet
+                .catch_all_absorptions
+                .iter()
+                .map(|absorbed| absorbed.account_code.as_str())
+                .collect();
+            assert_eq!(listed, absorbed, "{chart} balance sheet");
+
+            let activity =
+                lint_custom_statement_definition_with_roles(&is_v2, &accounts, &roles).unwrap();
+            assert_eq!(placements(&activity), income, "{chart} income statement");
+            assert!(
+                activity.is_clean(),
+                "{chart} income statement: {activity:?}"
+            );
+        }
+        // The US chart has one notes payable account, not split by term.
+        let (accounts, roles) = parse_shipped_chart_template(US_GAAP_SMB);
+        assert_eq!(
+            lint_custom_statement_definition_with_roles(&bs_v2, &accounts, &roles)
+                .unwrap()
+                .unheld_roles,
+            ["current_debt"]
+        );
+
+        // us-bank-call-report against v2 exact-code Call Report RC and RI.
+        let (bank_accounts, bank_roles) = parse_shipped_chart_template(US_BANK);
+        let rc_v2 =
+            crate::regulatory::RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1_v2();
+        let ri_v2 =
+            crate::regulatory::RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1_v2();
+        let rc_lint = lint_custom_statement_definition_with_roles(
+            &rc_v2.statement_definition,
+            &bank_accounts,
+            &bank_roles,
+        )
+        .unwrap();
+        assert!(rc_lint.is_clean(), "us-bank RC v2 lint: {rc_lint:?}");
+        assert_eq!(rc_lint.covered_leaf_count, 54);
+        assert_eq!(rc_lint.mapped_leaf_count, 54);
+        assert!(rc_lint.catch_all_absorptions.is_empty());
+
+        let ri_lint = lint_custom_statement_definition_with_roles(
+            &ri_v2.statement_definition,
+            &bank_accounts,
+            &bank_roles,
+        )
+        .unwrap();
+        assert!(ri_lint.is_clean(), "us-bank RI v2 lint: {ri_lint:?}");
+        assert_eq!(ri_lint.covered_leaf_count, 21);
+        assert_eq!(ri_lint.mapped_leaf_count, 21);
+    }
+
+    /// A chart without any role is refused by a by-role layout, naming the roles.
+    /// Once roles are in use, a business without inventory is not refused, and an
+    /// account nobody gave a role is listed where the catch-all put it.
+    #[test]
+    fn a_by_role_layout_needs_roles_but_not_every_role() {
+        let account = |id: u128, code: &str, name: &str, account_type: u8| Account {
+            id,
+            code: code.into(),
+            name: name.into(),
+            account_type,
+            is_leaf: true,
+        };
+        let chart = [
+            account(1, "100", "Checking", 1),
+            account(2, "110", "Customer balances", 1),
+            account(3, "200", "Wages due", 2),
+            account(4, "300", "Member capital", 3),
+            account(5, "400", "Consulting fees", 4),
+            account(6, "500", "Wages", 5),
+        ];
+        let sheet = CustomStatementDefinition::us_gaap_small_company_balance_sheet_v2();
+        let activity = CustomStatementDefinition::us_gaap_small_company_income_statement_v2();
+        for definition in [&sheet, &activity] {
+            let bare = lint_custom_statement_definition(definition, &chart).unwrap();
+            assert!(!bare.is_clean(), "{bare:?}");
+            assert!(bare.unheld_roles.is_empty());
+        }
+        let bare = lint_custom_statement_definition(&sheet, &chart).unwrap();
+        assert!(bare.missing_required_roles.contains(&"receivable".into()));
+
+        let hold = |role: &str| BTreeSet::from([role.to_string()]);
+        let roles = AccountRoleMap::from([
+            (1, hold("cash")),
+            (3, hold("payroll")),
+            (4, hold("contributed_capital")),
+            (6, hold("payroll")),
+        ]);
+        let some = lint_custom_statement_definition_with_roles(&sheet, &chart, &roles).unwrap();
+        assert!(some.is_clean(), "{some:?}");
+        assert_eq!(
+            placements(&some),
+            [
+                ("100", "cash"),
+                ("110", "other_assets"),
+                ("200", "accrued_liabilities"),
+                ("300", "common_stock"),
+                ("400", "retained_earnings"),
+                ("500", "retained_earnings"),
+            ],
+            "the payroll liability is accrued; the payroll expense is not a liability"
+        );
+        assert!(some.missing_required_roles.is_empty());
+        assert!(some.unheld_roles.contains(&"inventory".into()));
+        assert_eq!(some.catch_all_absorptions.len(), 1);
+        assert_eq!(some.catch_all_absorptions[0].account_code, "110");
+        assert_eq!(some.catch_all_absorptions[0].line_code, "other_assets");
+
+        // No cost of sales and no income tax: an ordinary consulting partnership.
+        let fees = lint_custom_statement_definition_with_roles(&activity, &chart, &roles).unwrap();
+        assert!(fees.is_clean(), "{fees:?}");
+        assert_eq!(
+            placements(&fees),
+            [("400", "revenues"), ("500", "operating_expenses")]
+        );
+    }
+
+    #[test]
+    fn lint_fails_when_a_catch_all_absorbs_an_account_with_another_role() {
+        // Construct a broken definition whose `cash` line uses an explicit code
+        // plus role `cash` on `1010`, while `other_assets` forgets to exclude `cash`,
+        // causing `1020` (which carries role `cash`) to land in `other_assets`.
+        let def = CustomStatementDefinition {
+            name: "leaky-catch-all-bs".into(),
+            title: "Leaky Catch-All Balance Sheet".into(),
+            version: 1,
+            kind: StatementKind::BalanceSheet,
+            lines: vec![
+                CustomLineDefinition {
+                    code: "cash".into(),
+                    label: "Cash".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::Difference {
+                            include: Box::new(AccountSetExpr::AccountRoles(vec!["cash".into()])),
+                            exclude: Box::new(AccountSetExpr::AccountCodes(vec!["1020".into()])),
+                        },
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "other_assets".into(),
+                    label: "All Other Assets".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::Difference {
+                            include: Box::new(AccountSetExpr::AccountTypes(vec![1])),
+                            exclude: Box::new(AccountSetExpr::AccountCodes(vec!["1010".into()])),
+                        },
+                        sign: Sign::Debit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "total_assets".into(),
+                    label: "Total Assets".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["cash".into(), "other_assets".into()],
+                        subtract: vec![],
+                    },
+                },
+                CustomLineDefinition {
+                    code: "liabilities_and_equity".into(),
+                    label: "Liabilities and Equity".into(),
+                    source: CustomLineSource::AccountSet {
+                        expr: AccountSetExpr::AccountTypes(vec![2, 3, 4, 5]),
+                        sign: Sign::Credit,
+                    },
+                },
+                CustomLineDefinition {
+                    code: "balance_check".into(),
+                    label: "Balance Check".into(),
+                    source: CustomLineSource::Formula {
+                        add: vec!["total_assets".into()],
+                        subtract: vec!["liabilities_and_equity".into()],
+                    },
+                },
+            ],
+            check_lines: vec!["balance_check".into()],
+        };
+        let chart = vec![
+            Account {
+                id: 1,
+                code: "1010".into(),
+                name: "Checking".into(),
+                account_type: 1,
+                is_leaf: true,
+            },
+            Account {
+                id: 2,
+                code: "1020".into(),
+                name: "Savings".into(),
+                account_type: 1,
+                is_leaf: true,
+            },
+            Account {
+                id: 3,
+                code: "1900".into(),
+                name: "Other Assets".into(),
+                account_type: 1,
+                is_leaf: true,
+            },
+            Account {
+                id: 4,
+                code: "3000".into(),
+                name: "Equity".into(),
+                account_type: 3,
+                is_leaf: true,
+            },
+        ];
+        let mut roles = AccountRoleMap::new();
+        roles.insert(1, BTreeSet::from(["cash".to_string()]));
+        roles.insert(2, BTreeSet::from(["cash".to_string()]));
+
+        let lint = lint_custom_statement_definition_with_roles(&def, &chart, &roles).unwrap();
+        // Partition itself covers every leaf once, yet lint MUST fail because
+        // `1020` (role `cash`) was absorbed into catch-all `other_assets`.
+        assert!(lint.unmapped_leaves.is_empty());
+        assert!(lint.multiply_mapped_leaves.is_empty());
+        assert!(!lint.is_clean(), "catch-all absorbing cash must fail lint");
+        assert_eq!(lint.misrouted_catch_all_absorptions.len(), 1);
+        assert_eq!(lint.misrouted_catch_all_absorptions[0].account_code, "1020");
+        assert_eq!(
+            lint.misrouted_catch_all_absorptions[0].line_code,
+            "other_assets"
+        );
+        assert_eq!(
+            lint.misrouted_catch_all_absorptions[0].conflicting_line_roles,
+            vec![("cash".to_string(), "cash".to_string())]
+        );
+        // Evaluation refuses the misrouted catch-all definition too.
+        let err = evaluate_custom_with_roles(
+            &def,
+            &StatementInput {
+                book_id: Id128([9; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 1,
+                accounts: chart,
+                units: vec![1],
+                columns: vec![ColumnInput {
+                    label: "P01".into(),
+                    periods: vec!["FY2026-P01".into()],
+                    effective_from: None,
+                    effective_through: DateDay(1),
+                    balances: vec![],
+                }],
+            },
+            &roles,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("1020") && err.to_string().contains("other_assets"),
+            "{err}"
         );
     }
 }

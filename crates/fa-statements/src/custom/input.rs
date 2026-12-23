@@ -12,7 +12,7 @@ use fa_registry::toml::{Table, Value};
 
 use super::{
     AccountSetExpr, CustomLineDefinition, CustomLineSource, CustomStatementDefinition,
-    MAX_CUSTOM_LINES, MAX_EXPR_DEPTH, MAX_EXPR_ITEMS,
+    MAX_CUSTOM_LINES, MAX_EXPR_DEPTH, MAX_EXPR_ITEMS, TypedAccountCode,
 };
 use crate::{MAX_DEFINITION_BYTES, Sign, StatementError, StatementKind};
 
@@ -192,6 +192,51 @@ fn parse_mapping<'a>(
                 "prefixes",
                 MAX_EXPR_ITEMS,
             )?))
+        }
+        "AccountRoles" => {
+            keys(row, &["name", "kind", "roles"])?;
+            MappingSource::Leaf(AccountSetExpr::AccountRoles(strings(
+                row,
+                "roles",
+                MAX_EXPR_ITEMS,
+            )?))
+        }
+        "TypedAccountCodes" => {
+            keys(row, &["name", "kind", "typed_codes"])?;
+            let entries = strings(row, "typed_codes", MAX_EXPR_ITEMS)?
+                .into_iter()
+                .map(|spec| {
+                    let (code, rest) = spec.split_once(':').ok_or_else(|| {
+                        invalid(format!(
+                            "typed_codes entry `{spec}` must be `<code>:<AccountType>[@<template_version>]`"
+                        ))
+                    })?;
+                    let (type_name, optional_from_template_version) = match rest.split_once('@') {
+                        Some((tn, ver)) => {
+                            let parsed = ver.parse::<u32>().map_err(|_| {
+                                invalid(format!("invalid optional template version in `{spec}`"))
+                            })?;
+                            (tn, Some(parsed))
+                        }
+                        None => (rest, None),
+                    };
+                    let expected_account_type = AccountType::ALL
+                        .iter()
+                        .find(|row| row.1 == type_name)
+                        .map(|row| row.0)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "unknown account type `{type_name}` in `{spec}`"
+                            ))
+                        })?;
+                    Ok(TypedAccountCode {
+                        code: code.to_string(),
+                        expected_account_type,
+                        optional_from_template_version,
+                    })
+                })
+                .collect::<Result<Vec<_>, StatementError>>()?;
+            MappingSource::Leaf(AccountSetExpr::TypedAccountCodes(entries))
         }
         "Union" => {
             keys(row, &["name", "kind", "children"])?;
@@ -518,6 +563,29 @@ fn write_mapping(
             "kind = \"AccountCodePrefixes\"\nprefixes = {}\n",
             array(prefixes)?
         ),
+        AccountSetExpr::AccountRoles(roles) => {
+            format!("kind = \"AccountRoles\"\nroles = {}\n", array(roles)?)
+        }
+        AccountSetExpr::TypedAccountCodes(entries) => {
+            let formatted = entries
+                .iter()
+                .map(|entry| {
+                    let type_name = AccountType::ALL
+                        .iter()
+                        .find(|row| row.0 == entry.expected_account_type)
+                        .map(|row| row.1)
+                        .ok_or_else(|| invalid("unknown account type in typed_codes"))?;
+                    Ok(match entry.optional_from_template_version {
+                        Some(v) => format!("{}:{type_name}@{v}", entry.code),
+                        None => format!("{}:{type_name}", entry.code),
+                    })
+                })
+                .collect::<Result<Vec<_>, StatementError>>()?;
+            format!(
+                "kind = \"TypedAccountCodes\"\ntyped_codes = {}\n",
+                array(&formatted)?
+            )
+        }
         AccountSetExpr::Union(children) => {
             let names = children
                 .iter()
