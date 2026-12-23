@@ -935,10 +935,11 @@ fn call(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Selection, Refusal> 
             "CALL fa.trial_balance FOR PERIOD '<code>'; a civil-date cutoff: fa tb --as-of YYYY-MM-DD or fa open-items --as-of YYYY-MM-DD",
         ));
     }
-    if selectors
-        .period
-        .as_deref()
-        .is_some_and(|code| code.contains(".."))
+    if procedure != "fa.statement"
+        && selectors
+            .period
+            .as_deref()
+            .is_some_and(|code| code.contains(".."))
     {
         return Err(Refusal::new(
             Law::Profile,

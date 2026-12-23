@@ -427,7 +427,7 @@ fn branches_procedures_and_certificates() {
             "is the `fa statement diff` workflow",
         ),
         (
-            "CALL fa.statement('balance-sheet') FOR PERIOD 'FY2026-P03'..'FY2026-P04'",
+            "CALL fa.trial_balance FOR PERIOD 'FY2026-P03'..'FY2026-P04'",
             "not a period range",
         ),
     ] {
