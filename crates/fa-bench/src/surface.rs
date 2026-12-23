@@ -29,6 +29,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use fa::SigningKey;
 use fa::book::{Book, BookKeys, Entropy};
 use fa_cli::authority::{LaunchAuthority, LaunchProfile};
 use fa_cli::cli::{Files, Stdin};
@@ -156,13 +157,23 @@ pub fn build_bulk_migration(legs: u64, seed: u64) -> Result<BulkMigrationBench, 
     })
 }
 
+/// The two approvers of the migration run.
+const APPROVERS: [VId; 2] = [VId(8), VId(9)];
+
+fn approver_key(approver: VId) -> SigningKey {
+    SigningKey::from_seed(&domain_digest(
+        b"fa:bench:approver-key:v1",
+        &[&approver.0.to_le_bytes()],
+    ))
+}
+
 fn approve_two(book: &mut Book, proposal: &EntryPayload) -> Result<Vec<ApprovalRef>, BenchError> {
     let digest = proposal.proposal_digest().map_err(exec)?;
     let mut approvals = Vec::with_capacity(2);
-    for id in [8_u128, 9_u128] {
-        let cap = Capability::embedded(VId(id), &["approve"]).map_err(exec)?;
+    for approver in APPROVERS {
+        let cap = Capability::embedded(approver, &["approve"]).map_err(exec)?;
         let approved = book
-            .approve(cap, digest)
+            .approve_signed(cap, digest, &approver_key(approver))
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
         approvals.push(approved.approval());
@@ -221,6 +232,19 @@ impl BulkMigrationBench {
             .map_err(exec)?
             .map_err(|r| exec(r.to_string()))?;
 
+        for approver in APPROVERS {
+            book.register_principal_key(
+                Capability::embedded(approver, &["approve"]).map_err(exec)?,
+                &approver_key(approver),
+                None,
+                opening_day,
+                format!("bench:approver-key:{}", approver.0).as_bytes(),
+                "Register a bench approver's signing key",
+            )
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
+        }
+
         let opening = "FY2026-OPEN";
         for (idx, tr) in [
             PeriodTransition::Open,
@@ -257,9 +281,10 @@ impl BulkMigrationBench {
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
         let lock_approval = book
-            .approve(
-                Capability::embedded(VId(8), &["approve"]).map_err(exec)?,
+            .approve_signed(
+                Capability::embedded(APPROVERS[0], &["approve"]).map_err(exec)?,
                 lock_digest,
+                &approver_key(APPROVERS[0]),
             )
             .map_err(exec)?
             .map_err(|r| exec(r.message))?
