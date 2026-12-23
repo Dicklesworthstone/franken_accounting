@@ -367,21 +367,51 @@ impl Fixture {
         // production. Install that same purpose-bound context for their
         // carrying arithmetic rather than calling them from an ambient-free
         // unit-test thread.
-        self.cx().query().with_restriction(|| match history {
-            Some(history) => super::super::observe_using(
+        self.cx().query().with_restriction(|| {
+            super::super::observe_using(
                 &self.db,
                 &self.cx(),
                 &self.book,
                 request,
                 at,
                 &mut budget,
-                Some(history),
+                history,
             )
-            .map(|result| result.map(|observed| observed.prepared)),
-            None => {
-                super::super::observe(&self.db, &self.cx(), &self.book, request, at, &mut budget)
-            }
+            .map(|result| result.map(|observed| observed.prepared))
         })
+    }
+
+    /// Revalue the source to `numerator` cents and append the entry.
+    fn publish(&mut self, numerator: u128) {
+        let request = self.request(numerator, true);
+        let at = self.db.frontier().unwrap();
+        let prepared = self.observe(&request, at, None).unwrap().unwrap();
+        let mut template = self.proposal(Vec::new(), EntryClass::REVALUATION);
+        template.effective_date = day(31);
+        template.effective_period = Some(PeriodRef {
+            calendar: self.book.calendar.id.clone(),
+            code: request.period.clone(),
+        });
+        let proposal = prepared.proposal(template).unwrap();
+        self.append(proposal);
+    }
+
+    /// The whole FX check at the head, and how many times it read the book.
+    fn verify(&self) -> (crate::fx::FxConversionVerification, u32) {
+        let census = crate::op_witness::begin();
+        let checked = self
+            .cx()
+            .query()
+            .with_restriction(|| {
+                crate::fx::verify_fx_conversions(
+                    &self.db,
+                    &self.cx(),
+                    &self.book,
+                    self.db.frontier().unwrap(),
+                )
+            })
+            .unwrap();
+        (checked, census.finish().vertex_scans)
     }
 
     fn history(&self) -> AuthenticatedHistory {
@@ -406,6 +436,53 @@ fn semantic(
             prepared
         })
     })
+}
+
+/// A year-end close checks every revaluation of the year. Auditing the whole
+/// account again for each of them made that check grow with their square.
+#[test]
+fn checking_an_accounts_revaluations_grows_with_their_number_not_its_square() {
+    let mut f = Fixture::new(4);
+    let mut published = 0;
+    let mut scans = Vec::new();
+    for count in [2, 4, 8] {
+        while published < count {
+            f.publish(13 + 3 * published);
+            published += 1;
+        }
+        let (checked, read) = f.verify();
+        assert!(checked.is_green(), "{count}: {:?}", checked.drift);
+        scans.push(read);
+    }
+    let (first, second) = (scans[1] - scans[0], scans[2] - scans[1]);
+    assert!(first > 0, "the check reads the book: {scans:?}");
+    assert!(
+        second <= 2 * first,
+        "twice as many more revaluations may cost twice as much more: {scans:?}"
+    );
+
+    // One verdict answers for the account, so a false entry in it still marks
+    // every one of its allocations.
+    let request = f.request(99, true);
+    let at = f.db.frontier().unwrap();
+    let prepared = f.observe(&request, at, None).unwrap().unwrap();
+    let mut template = f.proposal(Vec::new(), EntryClass::REVALUATION);
+    template.effective_date = day(31);
+    template.effective_period = Some(PeriodRef {
+        calendar: f.book.calendar.id.clone(),
+        code: request.period.clone(),
+    });
+    let mut twice = prepared.proposal(template).unwrap();
+    f.append(twice.clone());
+    twice.idempotency_key = b"the same change again".to_vec();
+    f.append(twice);
+    let (checked, _) = f.verify();
+    assert_eq!(
+        checked.drift.len(),
+        usize::try_from(published).unwrap() + 2,
+        "{:?}",
+        checked.drift
+    );
 }
 
 #[test]

@@ -449,7 +449,13 @@ impl Harness {
         };
         let ctx = self.ctx();
         self.runtime
-            .block_on(record_approval(&mut self.db, &ctx, &self.book, request))
+            .block_on(signed_approval::approve(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                request,
+                None,
+            ))
             .unwrap()
             .unwrap()
             .approval()

@@ -40,6 +40,8 @@ mod close_run_tests;
 mod outstanding_tests;
 #[path = "bank_matches/reconciliation.rs"]
 mod reconciliation_tests;
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
 
 const OWNER: VId = VId(7);
 const CONFIRMER: VId = VId(8);
@@ -297,7 +299,13 @@ impl Harness {
                 };
                 let cx = self.cx();
                 self.runtime
-                    .block_on(record_approval(&mut self.db, &cx, &self.book, request))
+                    .block_on(signed_approval::approve(
+                        &mut self.db,
+                        &cx,
+                        &self.book,
+                        request,
+                        None,
+                    ))
                     .unwrap()
                     .unwrap()
                     .approval()

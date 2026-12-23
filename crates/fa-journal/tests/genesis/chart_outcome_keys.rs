@@ -416,8 +416,8 @@ fn lifecycle_retries_cannot_discard_a_recorded_approval_or_plan_transcript() {
             let request = request(&h, kind, b"lifecycle-altered-envelope");
             let approvals = if plan.is_none() {
                 vec![
-                    h.approve_digest(VId(70), [11; 32]).unwrap(),
-                    h.approve_digest(VId(71), [11; 32]).unwrap(),
+                    h.historical_approval(VId(70), [11; 32]),
+                    h.historical_approval(VId(71), [11; 32]),
                 ]
             } else {
                 Vec::new()
@@ -813,7 +813,7 @@ fn chart_installation_retries_require_the_original_envelope_and_atomic_claim() {
         let mut h = harness_legacy();
         let request = chart_request(&h, b"install-changed-envelope");
         let approvals = if plan.is_none() {
-            vec![h.approve_digest(VId(70), [11; 32]).unwrap()]
+            vec![h.historical_approval(VId(70), [11; 32])]
         } else {
             Vec::new()
         };

@@ -60,6 +60,23 @@ fn tick(h: &mut Harness, day: DateDay, nonce: u8) {
     h.tick(ns, &[b'a', nonce], nonce);
 }
 
+fn uncorroborated_tick(h: &mut Harness, day: DateDay) {
+    let ctx = h.ctx();
+    let req = TickRequest {
+        observed_utc_ns: u64::try_from(day.0).unwrap() * 86_400_000_000_000,
+        source: fa_journal::sweep::SOURCE_DAEMON_CLOCK,
+        monotonic_ok: false,
+        principal_ref: PRINCIPAL,
+        capability: Capability::embedded(PRINCIPAL, &["witness"]).unwrap(),
+        idempotency_key: b"uncorroborated-tick".to_vec(),
+        description: h.statement("uncorroborated tick", 126),
+    };
+    h.runtime
+        .block_on(record_tick(&mut h.db, &ctx, &h.book, req))
+        .unwrap()
+        .unwrap();
+}
+
 fn executor(h: &Harness) -> Capability {
     let system = fa_journal::rows::system_principal(h.book.book_id);
     Capability::new(system, Profile::System, &[Op::Post], PRINCIPAL).unwrap()
@@ -991,6 +1008,132 @@ fn retired_account_blocks_both_execution_paths_and_open_retry_preserves_its_reas
         );
         assert!(h.db.vertex(reversal_vid(target.vid)).unwrap().is_none());
         assert!(verify_schedules(&h.db, &h.book).unwrap().is_green());
+    }
+}
+
+/// Only a clock record its monotonic clock corroborated moves the book's day
+/// (fa-r8zg.33): with no record, or with an uncorroborated one, the reversal
+/// waits, says why, and nothing is minted.
+#[test]
+fn an_uncorroborated_clock_record_mints_nothing_and_is_reported() {
+    use fa_journal::schedule::{ClockWaitReason, clock_day, reversal_schedules_status};
+
+    let mut h = fixture();
+    let target = accrue(&mut h, 100, b"clockless-accrual");
+    open(&mut h, &closer(), b"open-without-a-clock").unwrap();
+    let waits_for = |h: &Harness| {
+        let status = reversal_schedules_status(&h.db, &h.book, None).unwrap();
+        assert_eq!(status.len(), 1);
+        match &status[0].status {
+            ReversalStatus::WaitingForClock { reason } => *reason,
+            other => panic!("the reversal waits for the clock, not {other:?}"),
+        }
+    };
+    assert_eq!(waits_for(&h), ClockWaitReason::NoClockRecord);
+
+    uncorroborated_tick(&mut h, april());
+    assert_eq!(
+        clock_day(&h.db).unwrap(),
+        Err(ClockWaitReason::ClockNotCorroborated)
+    );
+    assert_eq!(waits_for(&h), ClockWaitReason::ClockNotCorroborated);
+    let head = h.db.frontier().unwrap();
+    let capability = executor(&h);
+    let refusal = sweep(&mut h, capability).unwrap_err();
+    assert_eq!(refusal.code, code::TICK_UNCORROBORATED, "{refusal}");
+    assert_eq!(
+        h.db.frontier().unwrap(),
+        head,
+        "a refused sweep writes nothing"
+    );
+    assert!(h.db.vertex(reversal_vid(target.vid)).unwrap().is_none());
+
+    tick(&mut h, april(), 127);
+    assert_eq!(clock_day(&h.db).unwrap(), Ok(april()));
+    let capability = executor(&h);
+    let swept = sweep(&mut h, capability).unwrap().unwrap();
+    assert_eq!(swept.minted.len(), 1);
+    assert_eq!(swept.minted[0].0, target);
+}
+
+/// What the book says about one reversal dated 2026-04-01, for every state of
+/// its clock and of its period (fa-r8zg.33). A period that is not open yet is
+/// the first thing to wait for, whatever the clock says.
+#[test]
+fn a_scheduled_reversal_has_one_stated_status_for_every_clock_and_period_state() {
+    use fa_journal::schedule::{ClockWaitReason, reversal_schedules_status};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Clock {
+        Absent,
+        Uncorroborated,
+        Before,
+        On,
+        After,
+    }
+    let day = |offset: i32| DateDay(april().0 + offset);
+    let path = [
+        PeriodTransition::Open,
+        PeriodTransition::SoftClose,
+        PeriodTransition::Close,
+        PeriodTransition::Lock,
+    ];
+    let states = [
+        PeriodState::Future,
+        PeriodState::Open,
+        PeriodState::SoftClosed,
+        PeriodState::Closed,
+        PeriodState::Locked,
+    ];
+    for (steps, state) in states.into_iter().enumerate() {
+        let mut h = fixture();
+        accrue(&mut h, 100, b"table-accrual");
+        let period = h.april.clone();
+        for (at, step) in path.into_iter().take(steps).enumerate() {
+            h.transition(&period, step, format!("table-{at}").as_bytes())
+                .unwrap();
+        }
+        assert_eq!(h.period_state(&period), state);
+        for clock in [
+            Clock::Absent,
+            Clock::Uncorroborated,
+            Clock::Before,
+            Clock::On,
+            Clock::After,
+        ] {
+            match clock {
+                Clock::Absent => {}
+                Clock::Uncorroborated => uncorroborated_tick(&mut h, day(-2)),
+                Clock::Before => tick(&mut h, day(-1), 1),
+                Clock::On => tick(&mut h, day(0), 2),
+                Clock::After => tick(&mut h, day(1), 3),
+            }
+            let expected = match (state, clock) {
+                (PeriodState::Future, _) => ReversalStatus::Waiting {
+                    period: period.clone(),
+                },
+                (_, Clock::Absent) => ReversalStatus::WaitingForClock {
+                    reason: ClockWaitReason::NoClockRecord,
+                },
+                (_, Clock::Uncorroborated) => ReversalStatus::WaitingForClock {
+                    reason: ClockWaitReason::ClockNotCorroborated,
+                },
+                (_, Clock::Before) => ReversalStatus::WaitingForClock {
+                    reason: ClockWaitReason::ClockRecordBeforeDate {
+                        latest_tick_day: day(-1),
+                        reverse_on: april(),
+                    },
+                },
+                (PeriodState::Open | PeriodState::SoftClosed, _) => ReversalStatus::Due,
+                (PeriodState::Closed | PeriodState::Locked, _) => ReversalStatus::Blocked {
+                    state,
+                    row: format!("admissibility.toml (Reversal, {})", state.name()),
+                },
+            };
+            let found = reversal_schedules_status(&h.db, &h.book, None).unwrap();
+            assert_eq!(found.len(), 1, "{state:?}, {clock:?}");
+            assert_eq!(found[0].status, expected, "{state:?}, {clock:?}");
+        }
     }
 }
 

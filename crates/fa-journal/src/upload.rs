@@ -24,9 +24,9 @@ use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
 
 use crate::evidence::{
-    Document, DocumentAdded, DocumentProvenanceProof, derivation_sources, doc_commit, document_vid,
-    drift, intake_check, intake_check_admitting, stage_document, verify_provenance_proof_in_txn,
-    verify_row,
+    Document, DocumentAdded, DocumentProvenanceProof, SignedConnectorAttestation,
+    derivation_sources, doc_commit, document_vid, drift, intake_check, intake_check_admitting,
+    stage_connector_attestation, stage_document, verify_provenance_proof_in_txn, verify_row,
 };
 use crate::genesis::BookContext;
 use crate::policy;
@@ -150,6 +150,9 @@ struct AdmittedUpload {
     /// The sources a derived document's `DERIVED_FROM` lineage names,
     /// read in this transaction.
     derived_from: Vec<Oid>,
+    /// Verified signed connector attestation to stage atomically alongside
+    /// the document and receipt (`fa-r8zg.25`).
+    connector_attestation: Option<SignedConnectorAttestation>,
 }
 
 enum UploadAdmission {
@@ -390,6 +393,7 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
         source,
         summary,
         derived_from,
+        connector_attestation: None,
     }))))
 }
 
@@ -432,10 +436,14 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
             ))
         })?
         .tag;
-    // Integrity-label monotonicity (plan §9.3; bead fa-r8zg.16): raising a
-    // document above the session's upload grade requires an authenticated
-    // external cryptographic signature. Fail closed before storage observation.
-    let externally_signed = matches!(proof, DocumentProvenanceProof::ThirdPartySigned(_));
+    // Integrity-label monotonicity (plan §9.3; beads fa-r8zg.16, fa-r8zg.25):
+    // raising a document above the session's upload grade requires an
+    // authenticated external cryptographic signature. Fail closed before
+    // storage observation.
+    let externally_signed = matches!(
+        proof,
+        DocumentProvenanceProof::ThirdPartySigned(_) | DocumentProvenanceProof::SignedConnector(_)
+    );
     if !crate::evidence::integrity_label_admits(
         &policy,
         session_grade,
@@ -492,8 +500,17 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
     }
     let _epoch = policy::epoch_witness(&txn, db)?;
     let commit = doc_commit(tentative.kind, &tentative.bytes);
-    let (verified_grade, proof_source) =
-        match verify_provenance_proof_in_txn(&txn, db, book, &policy, &commit, proof, verifier)? {
+    let (verified_grade, proof_source, connector_attestation) =
+        match verify_provenance_proof_in_txn(
+            &txn,
+            db,
+            book,
+            &policy,
+            tentative.kind,
+            &commit,
+            proof,
+            verifier,
+        )? {
             Ok(ok) => ok,
             Err(refusal) => {
                 txn.abort();
@@ -558,11 +575,12 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
         source,
         summary,
         derived_from,
+        connector_attestation,
     }))))
 }
 
 /// Upload an inline document with a cryptographically verified provenance proof
-/// (`ThirdPartySigned` or `Connector`, plan §9.3, bead `fa-81lu`).
+/// (`ThirdPartySigned` or `SignedConnector`, plan §9.3, beads `fa-81lu`, `fa-r8zg.25`).
 pub async fn upload_verified_document<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     cx: &PurposeContexts,
@@ -592,6 +610,9 @@ pub async fn upload_verified_document<V: asupersync::fs::Vfs + Clone>(
         capability.holder(),
         None,
     )?;
+    if let Some(ref att) = admitted.connector_attestation {
+        stage_connector_attestation(&mut batch, book, att)?;
+    }
     let prepared = admitted.stage(db, batch)?;
     prepared.commit(db, cx).await
 }

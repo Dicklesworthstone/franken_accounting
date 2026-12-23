@@ -593,19 +593,10 @@ fn migration_finalize_capacity_failure_is_atomic() {
             batch_oid: tb_ref.document_oid,
         };
         let chunk_digest = chunk.proposal_digest().unwrap();
-        let chunk_approvals = vec![h.approve_transition(chunk_digest), {
-            let ctx = h.ctx();
-            let req = ApprovalRequest {
-                capability: Capability::embedded(VId(71), &["approve"]).unwrap(),
-                approved_proposal_digest: chunk_digest,
-                role: 0,
-            };
-            h.runtime
-                .block_on(record_approval(&mut h.db, &ctx, &h.book, req))
-                .unwrap()
-                .unwrap()
-                .approval()
-        }];
+        let chunk_approvals = vec![
+            h.approve_transition(chunk_digest),
+            h.approve_digest(VId(71), chunk_digest).unwrap(),
+        ];
         h.post(PostRequest {
             proposal: chunk,
             approvals: chunk_approvals,
@@ -639,19 +630,10 @@ fn migration_finalize_capacity_failure_is_atomic() {
         .unwrap()
         .unwrap();
         let fin_digest = fin_prop.proposal_digest().unwrap();
-        let fin_approvals = vec![h.approve_transition(fin_digest), {
-            let ctx = h.ctx();
-            let req = ApprovalRequest {
-                capability: Capability::embedded(VId(71), &["approve"]).unwrap(),
-                approved_proposal_digest: fin_digest,
-                role: 0,
-            };
-            h.runtime
-                .block_on(record_approval(&mut h.db, &ctx, &h.book, req))
-                .unwrap()
-                .unwrap()
-                .approval()
-        }];
+        let fin_approvals = vec![
+            h.approve_transition(fin_digest),
+            h.approve_digest(VId(71), fin_digest).unwrap(),
+        ];
         let head_before = h.db.frontier().unwrap();
         let ctx = h.ctx();
         let res = h

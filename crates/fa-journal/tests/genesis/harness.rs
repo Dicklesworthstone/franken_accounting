@@ -27,6 +27,9 @@ pub(crate) use fgdb_types::context::PurposeContexts;
 pub(crate) use fgdb_types::ids::DatabaseSecurityNamespaceId;
 pub(crate) use fgdb_types::{CanonicalScalar, VId};
 
+#[path = "../support/signed_approval.rs"]
+pub(crate) mod signed_approval;
+
 pub(crate) const PRINCIPAL: VId = VId(7);
 
 /// Registry tags (`evidence_policy.toml`) the evidence tests name.
@@ -374,7 +377,7 @@ impl Harness {
             role: 0,
         };
         self.runtime
-            .block_on(async move { record_approval(db, &ctx, book, req).await })
+            .block_on(signed_approval::approve(db, &ctx, book, req, None))
             .expect("kernel")
             .expect("approval recorded")
             .approval()
@@ -431,11 +434,16 @@ impl Harness {
         against: Vec<Oid>,
     ) -> Result<Attested, Refusal> {
         let ctx = self.ctx();
+        // A reviewer who registered a key to approve signs its reviews too.
+        let signer = signed_approval::current_signer(&self.db, &self.book, reviewer).unwrap();
+        let signer = signer
+            .as_ref()
+            .map(|key| key as &dyn fa_journal::principal_key::PrincipalSigner);
         let db = &mut self.db;
         let book = &self.book;
         self.runtime
             .block_on(async move {
-                record_review(db, &ctx, book, cap, None, reviewer, document, against).await
+                record_review(db, &ctx, book, cap, signer, reviewer, document, against).await
             })
             .expect("kernel")
     }
@@ -750,9 +758,51 @@ impl Harness {
             role: 0,
         };
         self.runtime
-            .block_on(async move { record_approval(db, &ctx, book, req).await })
+            .block_on(signed_approval::approve(db, &ctx, book, req, None))
             .expect("kernel")
             .map(|a| a.approval())
+    }
+
+    /// The approval an earlier version kept on a book of its own time: the
+    /// approval body alone, with no signature. A book without posting-key
+    /// coverage predates principal keys and cannot register one until it is
+    /// recovered, so its own history is the only source of an approval there.
+    /// No current path records one.
+    pub(crate) fn historical_approval(
+        &mut self,
+        approver: VId,
+        digest: [u8; 32],
+    ) -> fa_model::ApprovalRef {
+        let epoch = fa_journal::policy::security_policy_epoch(&self.db).unwrap();
+        let approval = fa_journal::principal_key::Approval::by(
+            &Capability::embedded(approver, &["approve"]).expect("approve"),
+            Op::Approve,
+            self.book.book_id,
+            digest,
+            epoch,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        let vid = fa_journal::policy::approval_vid(self.book.book_id, approver, &digest, epoch);
+        let mut props = vec![
+            (
+                property::FA_PAYLOAD,
+                CanonicalScalar::bytes(approval.record_bytes(None).unwrap()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                CanonicalScalar::bytes(approval.digest().unwrap().to_vec()).unwrap(),
+            ),
+        ];
+        props.sort_by_key(|(key, _)| key.0);
+        let mut batch = fgdb::WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(vid, vec![fa_model::symbols::label::APPROVAL], props);
+        self.write_raw(batch);
+        fa_model::ApprovalRef {
+            approval_vid: vid,
+            approved_digest: digest,
+        }
     }
 
     pub(crate) fn erase(&self, cap: &Capability, subject: VId) -> Refusal {

@@ -464,7 +464,7 @@ fn missing_party(code_str: &str, account: VId, ordinal: usize) -> Refusal {
         code::DIMENSION_MISSING, exit::REFUSAL,
         format!("leg {ordinal} on native subledger '{code_str}' requires a declared party"),
         "plan §5.6 (native subledger detail is the control leaf grouped by party)",
-        "create or select a Party, then supply its party dimension value on this control-account leg",
+        "name the counterparty on this leg with \"party\": \"<code>\"; `fa party list` shows the codes, and `fa party add <party.json>` records a new party",
     ).at("leg", ordinal).at("account", format!("{:032x}", account.0))
         .because(Why::Law("FA-INV-12.core".into()))
 }

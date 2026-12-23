@@ -465,7 +465,7 @@ fn altered_period_control_envelopes_and_deleted_or_retargeted_claims_never_retry
         let mut h = harness_legacy();
         let original = request(&h, 2027, PRINCIPAL);
         let approvals = if plan.is_none() {
-            vec![h.approve_digest(VId(75), [11; 32]).unwrap()]
+            vec![h.historical_approval(VId(75), [11; 32])]
         } else {
             Vec::new()
         };

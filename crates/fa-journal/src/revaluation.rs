@@ -1026,18 +1026,6 @@ struct ObservedRevaluation {
     has_retained_adjustments: bool,
 }
 
-fn observe<V: Vfs + Clone>(
-    db: &Database<V>,
-    cx: &PurposeContexts,
-    book: &BookContext,
-    request: &FxRevaluationRequest,
-    at: CommitSeq,
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-) -> Outcome<PreparedFxRevaluation> {
-    observe_using(db, cx, book, request, at, budget, None)
-        .map(|outcome| outcome.map(|observed| observed.prepared))
-}
-
 fn observe_using<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -1210,6 +1198,24 @@ fn observe_using<V: Vfs + Clone>(
                     &entry,
                     request.source_account,
                     &route,
+                    &mut release_recognition,
+                )? {
+                    return Ok(Err(refusal));
+                }
+                if entry.proposal.effective_date <= date {
+                    entries.push((recorded_at, vid, entry));
+                }
+                continue;
+            }
+            if crate::carrying::is_carrying_transfer_or_reversal(db, at, &entry)? {
+                if let Err(refusal) = items::recognized_carrying_transfer_valuation(
+                    db,
+                    at,
+                    vid,
+                    &entry,
+                    request.source_account,
+                    &route,
+                    spec.base_unit,
                     &mut release_recognition,
                 )? {
                     return Ok(Err(refusal));
@@ -1479,8 +1485,8 @@ fn reproduces(
 
 /// The carrying fold consumes retained allocations only after every allocation
 /// for this source independently reproduces both its selected and precommit
-/// histories. `observe` uses the inner item fold, so this is an ordered audit,
-/// not recursive trust in earlier revaluation computations.
+/// histories. The observer uses the inner item fold, so this is an ordered
+/// audit, not recursive trust in earlier revaluation computations.
 pub(crate) fn verify_item_history<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -1492,7 +1498,7 @@ pub(crate) fn verify_item_history<V: Vfs + Clone>(
     // the caller's selected prefix still preserves every retained Entry.
     // Check that complete prefix as well, including unrelated Entry damage
     // and mutations that were subsequently restored.
-    crate::entry_history::verify_entry_history(db, cx, book, Some(at))?;
+    let verified_prefix = history::verify_prefix(db, cx, book, at)?;
     let mut adjustments = Vec::new();
     for row in vertices_at(db, at)? {
         cx.query()
@@ -1518,7 +1524,14 @@ pub(crate) fn verify_item_history<V: Vfs + Clone>(
             adjustments.push((recorded, row.vid, entry.proposal, basis));
         }
     }
+    if adjustments.is_empty() {
+        return Ok(Ok(()));
+    }
     adjustments.sort_by_key(|(recorded, vid, _, _)| (*recorded, *vid));
+    // Every prefix observed below lies inside the one just proven unchanged,
+    // so the observations share its decoded entries. Each still checks its own
+    // periods, chart, routes and rate.
+    let history = history::AuthenticatedHistory::read_verified(db, cx, book, verified_prefix)?;
     let current = asupersync::Cx::current().ok_or_else(|| {
         KernelError::Corrupt("item allocation verification requires caller context".into())
     })?;
@@ -1541,10 +1554,11 @@ pub(crate) fn verify_item_history<V: Vfs + Clone>(
             )));
         }
         for prefix in [basis.observed_at, before] {
-            let prepared = match observe(db, cx, book, &request, prefix, &mut budget)? {
-                Ok(prepared) => prepared,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+            let prepared =
+                match observe_using(db, cx, book, &request, prefix, &mut budget, Some(&history))? {
+                    Ok(observed) => observed.prepared,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             if !reproduces(&prepared, &basis, &proposal) {
                 return Ok(Err(invalid(
                     "retained item allocation does not reproduce its complete original and publication source populations",

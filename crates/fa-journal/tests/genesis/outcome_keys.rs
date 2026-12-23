@@ -232,22 +232,9 @@ fn recorded_key_binds_ordered_approvals_without_changing_fresh_seal_retry_semant
     let mut h = harness();
     let proposal = h.proposal(h.rent_legs(100), b"approved-key", EntryClass::ORIGINAL);
     let approval = h.approve_transition(proposal.proposal_digest().unwrap());
-    let ctx = h.ctx();
     let second_approval = h
-        .runtime
-        .block_on(record_approval(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            ApprovalRequest {
-                capability: Capability::embedded(VId(71), &["approve"]).unwrap(),
-                approved_proposal_digest: proposal.proposal_digest().unwrap(),
-                role: 0,
-            },
-        ))
-        .unwrap()
-        .unwrap()
-        .approval();
+        .approve_digest(VId(71), proposal.proposal_digest().unwrap())
+        .unwrap();
     let mut request = h.request(proposal.clone(), &["post"]);
     request.approvals.push(approval);
     request.approvals.push(second_approval);
@@ -668,21 +655,7 @@ fn period_retry_binds_ordered_approvals_and_description_after_the_state_moves() 
     let digest = proposal.proposal_digest().unwrap();
     let first = h.approve_transition(digest);
     let cx = h.ctx();
-    let second = h
-        .runtime
-        .block_on(record_approval(
-            &mut h.db,
-            &cx,
-            &h.book,
-            ApprovalRequest {
-                capability: Capability::embedded(VId(71), &["approve"]).unwrap(),
-                approved_proposal_digest: digest,
-                role: 0,
-            },
-        ))
-        .unwrap()
-        .unwrap()
-        .approval();
+    let second = h.approve_digest(VId(71), digest).unwrap();
     let approvals = vec![first, second];
     let cap = Capability::embedded(PRINCIPAL, &["close", "post"]).unwrap();
     let opened = h
@@ -1325,9 +1298,8 @@ fn claim_free_legacy_hold_controls_remain_original_retry_anchors_after_reopen() 
         };
         let release_key = b"legacy-hold-original-release";
         let plan = h.plan_hold_release(hold, release_key).unwrap();
-        let approval = h
-            .approve_digest(RELEASE_APPROVER, plan.proposal_digest(&h.book).unwrap())
-            .unwrap();
+        let approval =
+            h.historical_approval(RELEASE_APPROVER, plan.proposal_digest(&h.book).unwrap());
         let entry = plan
             .proposal(&h.book)
             .unwrap()
@@ -1741,7 +1713,7 @@ mod statement_issuance_keys {
         for separate_publications in [false, true] {
             let mut h = harness_legacy();
             let plan = plan(&mut h, b"legacy-issuance");
-            let approval = h.approve_transition(plan.proposal_digest(&h.book).unwrap());
+            let approval = h.historical_approval(APPROVER, plan.proposal_digest(&h.book).unwrap());
             write_legacy_issuance(&mut h, &plan, &[approval], separate_publications);
             reopen_hold_store(&mut h);
             let head = h.db.frontier().unwrap();

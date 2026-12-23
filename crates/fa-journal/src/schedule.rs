@@ -62,7 +62,7 @@ use fa_money::Side;
 use fa_policy::Party;
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_registry::{Admissibility, Decision};
-use fa_time::{DateDay, PeriodState, resolve_period};
+use fa_time::{DateDay, PeriodState, PeriodTransition, resolve_period};
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_crypto::Hasher;
 use fgdb_types::context::PurposeContexts;
@@ -422,6 +422,31 @@ pub fn decode_schedule(row: &VertexRow) -> Result<Schedule, KernelError> {
     })
 }
 
+/// Why a scheduled reversal is waiting for the book's clock (`fa-r8zg.33`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockWaitReason {
+    /// No `TimeEvidence` tick has ever been recorded in this book.
+    NoClockRecord,
+    /// The latest `TimeEvidence` tick was not corroborated by a monotonic clock.
+    ClockNotCorroborated,
+    /// The latest corroborated tick is still earlier than `reverse_on`.
+    ClockRecordBeforeDate {
+        latest_tick_day: DateDay,
+        reverse_on: DateDay,
+    },
+}
+
+impl ClockWaitReason {
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NoClockRecord => "no_clock_record",
+            Self::ClockNotCorroborated => "clock_not_corroborated",
+            Self::ClockRecordBeforeDate { .. } => "clock_record_before_date",
+        }
+    }
+}
+
 /// Where a live schedule stands at the latest tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReversalStatus {
@@ -431,9 +456,19 @@ pub enum ReversalStatus {
     /// Its period does not exist yet or is still Future: the `Open`
     /// transition mints it.
     Waiting { period: String },
-    /// Its period's Reversal row (or a live application on the target)
-    /// refuses the scheduler: reported, never minted; reverse it by hand.
+    /// Its date is inside an open period (or at/before the latest entry date
+    /// in the book), but the book's clock has not yet corroborated a tick on or
+    /// after `reverse_on` (`fa-r8zg.33`).
+    WaitingForClock { reason: ClockWaitReason },
+    /// Its period's Reversal row (or a live application on the target, account
+    /// law, or bank reconciliation lock) refuses the scheduler: reported, never
+    /// minted; reverse it by hand.
     Blocked { state: PeriodState, row: String },
+    /// Someone reversed the accrual by hand, which ended its schedule, and
+    /// that reversal was itself undone: the accrual stands again. An entry
+    /// has at most one reversal, so a person reverses `standing`, the entry
+    /// that put it back.
+    Undone { standing: VId },
 }
 
 /// One live schedule whose date the latest tick has reached.
@@ -493,6 +528,279 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
 ) -> Result<(Vec<DueReversal>, crate::sweep::SweepReadWitness), KernelError> {
+    due_reversals_for_capability(db, book, None)
+}
+
+/// Check whether `legs` posted on `effective_date` hit an attested bank
+/// reconciliation lock (`reconciled_through`) when `capability` lacks
+/// `Op::Reconcile`.
+fn bank_reconciliation_block(
+    locks: &[crate::bank::BankReconciliationLock],
+    capability: Option<&fa_policy::Capability>,
+    legs: &[LegPayload],
+    effective_date: DateDay,
+) -> Option<String> {
+    if capability.is_some_and(|c| c.holds(fa_policy::Op::Reconcile)) {
+        return None;
+    }
+    for lock in locks {
+        if effective_date > lock.reconciled_through {
+            continue;
+        }
+        if legs
+            .iter()
+            .any(|leg| leg.account_ref == lock.account && leg.amount.unit == lock.unit)
+        {
+            return Some(format!(
+                "reconciled_through: account {:032x} in unit {} is reconciled through {} by attestation {:032x}, and this reversal is effective {}",
+                lock.account.0,
+                lock.unit.0,
+                lock.reconciled_through.render(),
+                lock.attestation.vid.0,
+                effective_date.render(),
+            ));
+        }
+    }
+    None
+}
+
+/// Read-only availability check matching [`judge_limits`] for schedule
+/// inspection (`due_reversals` and `reversal_schedules_status`, `fa-r8zg.33`).
+fn account_limit_block<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    legs: &[LegPayload],
+    period: &str,
+) -> Result<Option<String>, KernelError> {
+    let swapped_legs = swapped(legs);
+    let mut accounts = BTreeMap::new();
+    let mut cells = BTreeMap::new();
+    judge_limits(
+        |vid| Ok(db.vertex(vid)?),
+        book,
+        &mut accounts,
+        &mut cells,
+        &swapped_legs,
+        period,
+    )
+}
+
+/// The day the book's clock has reached: the civil day of its latest tick,
+/// or why that tick gives no day (`fa-r8zg.33`). Scheduled work dated later
+/// waits for a newer tick.
+pub fn clock_day<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+) -> Result<Result<DateDay, ClockWaitReason>, KernelError> {
+    let (Some(policy), Some(tick)) = (book_policy(db)?, latest_tick(db)?) else {
+        return Ok(Err(ClockWaitReason::NoClockRecord));
+    };
+    Ok(match corroborated_at_head(db, tick)? {
+        Ok(()) => Ok(policy.civil_date(tick.observed_utc_ns)),
+        Err(_) => Err(ClockWaitReason::ClockNotCorroborated),
+    })
+}
+
+/// The scheduled reversals dated in `period_code` that `transition` would
+/// close out of the period, because the journal does not hold them yet
+/// (`fa-r8zg.33`). Empty for a transition that closes nothing, and for a
+/// period already in the state the transition leads to (a retry).
+pub fn reversals_left_out<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period_code: &str,
+    transition: PeriodTransition,
+) -> Result<Vec<DueReversal>, KernelError> {
+    let to = match transition {
+        PeriodTransition::SoftClose => PeriodState::SoftClosed,
+        PeriodTransition::Close => PeriodState::Closed,
+        PeriodTransition::Open | PeriodTransition::Lock | PeriodTransition::Reopen { .. } => {
+            return Ok(Vec::new());
+        }
+    };
+    if let Some(row) = db.vertex(period_vid(&book.calendar.id, period_code))?
+        && state_from_scalar(prop(&row, property::STATE)) == Some(to)
+    {
+        return Ok(Vec::new());
+    }
+    let mut left_out = reversal_schedules_status(db, book, None)?;
+    left_out.retain(|due| due.schedule.period == period_code);
+    Ok(left_out)
+}
+
+/// The entry that puts the reversed accrual `target` back in force: someone
+/// reversed it by hand, and the last of the reversals that followed undoes
+/// that. `None` while the accrual stays reversed, and when the scheduler had
+/// reversed it: undoing that is a decision made after the scheduled date.
+fn undone_by_hand<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    target: VId,
+    known_at: CommitSeq,
+) -> Result<Option<VId>, KernelError> {
+    let mut stands = true;
+    let mut last = target;
+    while db.vertex(reversal_vid(last))?.is_some() {
+        last = reversal_vid(last);
+        stands = !stands;
+    }
+    if !stands || last == target {
+        return Ok(None);
+    }
+    let first = crate::post::read_entry_at(db, reversal_vid(target), known_at)?;
+    Ok(first.and_then(|(entry, _)| {
+        (!matches!(entry.proposal.origin, EntryOrigin::Schedule { .. })).then_some(last)
+    }))
+}
+
+/// Classify every reversal schedule the journal still lacks the effect of:
+/// the unreversed ones, including those waiting for the book's clock
+/// (`WaitingForClock { reason }`), and those whose hand-made reversal was
+/// undone (`Undone { standing }`, `fa-r8zg.33`).
+pub fn reversal_schedules_status<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: Option<&fa_policy::Capability>,
+) -> Result<Vec<DueReversal>, KernelError> {
+    let known_at = db.frontier()?;
+    let today = clock_day(db)?;
+    let matrix =
+        Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let locks = crate::bank::active_reconciliation_locks(db, book)?;
+
+    let rows = crate::op_witness::vertices(db)?;
+    let mut schedules = Vec::new();
+    for row in &rows {
+        if row.labels.contains(&label::REVERSAL_SCHEDULE) {
+            let schedule = decode_schedule(row)?;
+            if db.vertex(reversal_vid(schedule.target.vid))?.is_none() {
+                schedules.push((schedule, None));
+            } else if let Some(standing) = undone_by_hand(db, schedule.target.vid, known_at)? {
+                schedules.push((schedule, Some(standing)));
+            }
+        }
+    }
+    if schedules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut latest_entry_day: Option<DateDay> = None;
+    for row in &rows {
+        if row.labels.contains(&label::ENTRY) {
+            let entry = crate::entry_storage::decode_at(db, row, known_at)?;
+            if !entry.proposal.legs.is_empty() {
+                let d = entry.proposal.effective_date;
+                latest_entry_day = Some(latest_entry_day.map_or(d, |cur| cur.max(d)));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(schedules.len());
+    for (schedule, undone) in schedules {
+        if let Some(standing) = undone {
+            out.push(DueReversal {
+                schedule,
+                status: ReversalStatus::Undone { standing },
+            });
+            continue;
+        }
+        let period_state = match db.vertex(period_vid(&book.calendar.id, &schedule.period))? {
+            None => None,
+            Some(prow) => Some(state_from_scalar(prop(&prow, property::STATE)).ok_or_else(
+                || KernelError::Corrupt(format!("period `{}` state mirror", schedule.period)),
+            )?),
+        };
+        // Its period was opened at some time (it may be closed again), or the
+        // book already holds entries dated on or after it.
+        let in_opened_or_reached_book = period_state
+            .is_some_and(|state| state != PeriodState::Future)
+            || latest_entry_day.is_some_and(|d| schedule.reverse_on <= d);
+
+        let status = match today {
+            Err(reason) => {
+                if in_opened_or_reached_book {
+                    ReversalStatus::WaitingForClock { reason }
+                } else {
+                    ReversalStatus::Waiting {
+                        period: schedule.period.clone(),
+                    }
+                }
+            }
+            Ok(today) if schedule.reverse_on > today => {
+                if in_opened_or_reached_book {
+                    ReversalStatus::WaitingForClock {
+                        reason: ClockWaitReason::ClockRecordBeforeDate {
+                            latest_tick_day: today,
+                            reverse_on: schedule.reverse_on,
+                        },
+                    }
+                } else {
+                    ReversalStatus::Waiting {
+                        period: schedule.period.clone(),
+                    }
+                }
+            }
+            Ok(_) => match period_state {
+                None => ReversalStatus::Waiting {
+                    period: schedule.period.clone(),
+                },
+                Some(state) => match row_status(matrix, state, &schedule.period, capability) {
+                    ReversalStatus::Due if live_applications(db, &schedule)? => {
+                        ReversalStatus::Blocked {
+                            state,
+                            row: LIVE_APPLICATIONS_ROW.into(),
+                        }
+                    }
+                    ReversalStatus::Due => {
+                        let row = db.vertex(schedule.target.vid)?.ok_or_else(|| {
+                            KernelError::Corrupt("a scheduled target is missing".into())
+                        })?;
+                        let target = crate::entry_storage::decode_at(db, &row, known_at)?;
+                        match crate::post::admit_accounts(
+                            db,
+                            book,
+                            EntryClass::REVERSAL,
+                            schedule.reverse_on,
+                            &target.proposal.legs,
+                            |vid| Ok(db.vertex(vid)?),
+                        )? {
+                            Ok(_) => {
+                                if let Some(reason) = bank_reconciliation_block(
+                                    &locks,
+                                    capability,
+                                    &target.proposal.legs,
+                                    schedule.reverse_on,
+                                ) {
+                                    ReversalStatus::Blocked { state, row: reason }
+                                } else if let Some(reason) = account_limit_block(
+                                    db,
+                                    book,
+                                    &target.proposal.legs,
+                                    &schedule.period,
+                                )? {
+                                    ReversalStatus::Blocked { state, row: reason }
+                                } else {
+                                    ReversalStatus::Due
+                                }
+                            }
+                            Err(refusal) => ReversalStatus::Blocked {
+                                state,
+                                row: refusal_reason(&refusal),
+                            },
+                        }
+                    }
+                    s => s,
+                },
+            },
+        };
+        out.push(DueReversal { schedule, status });
+    }
+    out.sort_by_key(|d| (d.schedule.recorded_at, d.schedule.vid));
+    Ok(out)
+}
+
+fn due_reversals_for_capability<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: Option<&fa_policy::Capability>,
+) -> Result<(Vec<DueReversal>, crate::sweep::SweepReadWitness), KernelError> {
     let mut witness = crate::sweep::SweepReadWitness::default();
     let known_at = db.frontier()?;
     witness.substrate_rows_read += 2;
@@ -502,6 +810,7 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
     let today = policy.civil_date(tick.observed_utc_ns);
     let matrix =
         Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let locks = crate::bank::active_reconciliation_locks(db, book)?;
 
     let candidates = match indexed_due_schedules(db, book, today) {
         Ok(Some((scheds, idx_witness))) => {
@@ -547,7 +856,7 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
                 let state = state_from_scalar(prop(&prow, property::STATE)).ok_or_else(|| {
                     KernelError::Corrupt(format!("period `{}` state mirror", schedule.period))
                 })?;
-                match row_status(matrix, state, &schedule.period, None) {
+                match row_status(matrix, state, &schedule.period, capability) {
                     ReversalStatus::Due if live_applications(db, &schedule)? => {
                         ReversalStatus::Blocked {
                             state,
@@ -568,7 +877,25 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
                             &target.proposal.legs,
                             |vid| Ok(db.vertex(vid)?),
                         )? {
-                            Ok(_) => ReversalStatus::Due,
+                            Ok(_) => {
+                                if let Some(reason) = bank_reconciliation_block(
+                                    &locks,
+                                    capability,
+                                    &target.proposal.legs,
+                                    schedule.reverse_on,
+                                ) {
+                                    ReversalStatus::Blocked { state, row: reason }
+                                } else if let Some(reason) = account_limit_block(
+                                    db,
+                                    book,
+                                    &target.proposal.legs,
+                                    &schedule.period,
+                                )? {
+                                    ReversalStatus::Blocked { state, row: reason }
+                                } else {
+                                    ReversalStatus::Due
+                                }
+                            }
                             Err(refusal) => ReversalStatus::Blocked {
                                 state,
                                 row: refusal_reason(&refusal),
@@ -1026,8 +1353,23 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
                 .push((schedule.target, format!("waiting for period `{period}`")));
             return Ok(Ok(true));
         }
+        ReversalStatus::WaitingForClock { reason } => {
+            mints.blocked.push((
+                schedule.target,
+                format!("waiting for clock ({})", reason.code()),
+            ));
+            return Ok(Ok(true));
+        }
         ReversalStatus::Blocked { row, .. } => {
             mints.blocked.push((schedule.target, row));
+            return Ok(Ok(true));
+        }
+        // No period row says this; the reversal just looked up is absent.
+        ReversalStatus::Undone { standing } => {
+            mints.blocked.push((
+                schedule.target,
+                format!("{:032x} stands in its place", standing.0),
+            ));
             return Ok(Ok(true));
         }
     }
@@ -1057,8 +1399,11 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
                 matches!(
                     *tag,
                     fa_model::entry::ASSET_CHARGE_EXTENSION
+                        | fa_model::entry::ASSET_DISPOSAL_EXTENSION
+                        | fa_model::entry::ASSET_IMPAIRMENT_EXTENSION
                         | fa_model::entry::LOT_DISPOSAL_EXTENSION
                         | fa_model::entry::FX_SETTLEMENT_VALUATION_EXTENSION
+                        | fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION
                         | fa_model::entry::APPLICATION_TERMS_EXTENSION
                         | fa_model::entry::FX_SETTLEMENT_TERMS_EXTENSION
                         | fa_model::entry::INTERCOMPANY_PAIRS_EXTENSION
@@ -1508,7 +1853,9 @@ pub(crate) fn recorded_open_mints<V: asupersync::fs::Vfs + Clone>(
     Ok((mints.minted, mints.blocked))
 }
 
-/// One committed scheduled-reversal sweep batch.
+/// One scheduled-reversal sweep batch (`cursor_entry` and `recorded_at` are
+/// `None` when nothing was minted and therefore nothing was written to the
+/// journal; `fa-r8zg.33`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReversalBatch {
     pub tick: Tick,
@@ -1516,8 +1863,8 @@ pub struct ReversalBatch {
     pub minted: Vec<(EntryRef, EntryRef)>,
     /// `(target, why)`: examined, not minted; reverse by hand.
     pub blocked: Vec<(EntryRef, String)>,
-    pub cursor_entry: EntryRef,
-    pub recorded_at: CommitSeq,
+    pub cursor_entry: Option<EntryRef>,
+    pub recorded_at: Option<CommitSeq>,
     /// Schedules under this tick the batch bound left for the next batch.
     pub remaining: usize,
 }
@@ -1552,11 +1899,21 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
     }
     let root = root_row(db, None)?.ok_or_else(|| KernelError::Corrupt("no book root".into()))?;
     let cursor = Cursor::from_scalar(prop(&root, property::SCHEDULE_CURSOR))?;
-    let mut due: Vec<Schedule> = due_reversals(db, book)?
-        .into_iter()
-        .filter(|d| !matches!(d.status, ReversalStatus::Waiting { .. }))
-        .map(|d| d.schedule)
-        .collect();
+    // Blocked reversals never consume batch capacity and never write cursor
+    // entries on later ticks (fa-r8zg.33 item 4): only `Due` schedules enter
+    // the runnable batch, while `Blocked` ones are reported without writing.
+    let (all_due, _) = due_reversals_for_capability(db, book, Some(&req.capability))?;
+    let mut due: Vec<Schedule> = Vec::new();
+    let mut pre_blocked: Vec<(EntryRef, String)> = Vec::new();
+    for item in all_due {
+        match item.status {
+            ReversalStatus::Due => due.push(item.schedule),
+            ReversalStatus::Blocked { row, .. } => pre_blocked.push((item.schedule.target, row)),
+            ReversalStatus::Waiting { .. }
+            | ReversalStatus::WaitingForClock { .. }
+            | ReversalStatus::Undone { .. } => {}
+        }
+    }
     if let Some(c) = cursor
         && c.tick == tick.entry
     {
@@ -1570,11 +1927,18 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
         due.retain(|s| (s.recorded_at, s.vid) > at);
     }
     if due.is_empty() {
-        return Ok(Ok(None));
+        if pre_blocked.is_empty() {
+            return Ok(Ok(None));
+        }
+        return Ok(Ok(Some(ReversalBatch {
+            tick,
+            minted: Vec::new(),
+            blocked: pre_blocked,
+            cursor_entry: None,
+            recorded_at: None,
+            remaining: 0,
+        })));
     }
-    let take = due.len().min(req.max_batch);
-    let mut remaining = due.len() - take;
-    due.truncate(take);
 
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;
@@ -1598,7 +1962,11 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
     let executor = Party::for_capability(req.principal_ref, &req.capability);
     let mut mints = Mints::new();
     let mut processed = 0usize;
+    let mut last_minted_target: Option<VId> = None;
     for s in &due {
+        if mints.minted.len() >= req.max_batch {
+            break;
+        }
         let row = txn
             .vertex(db, s.vid)?
             .ok_or_else(|| KernelError::Corrupt("a reversal schedule vanished".into()))?;
@@ -1612,6 +1980,7 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
         let pvid = period_vid(&book.calendar.id, &s.period);
         let state = state_from_scalar(txn.vertex_scalar(db, pvid, property::STATE)?.as_ref())
             .ok_or_else(|| KernelError::Corrupt(format!("period `{}` state mirror", s.period)))?;
+        let minted_before = mints.minted.len();
         match mint(
             &mut txn,
             db,
@@ -1630,7 +1999,12 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
             executor,
             epoch,
         )? {
-            Ok(true) => processed += 1,
+            Ok(true) => {
+                processed += 1;
+                if mints.minted.len() > minted_before {
+                    last_minted_target = Some(s.target.vid);
+                }
+            }
             Ok(false) => break,
             Err(r) => {
                 txn.abort();
@@ -1638,12 +2012,29 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
             }
         }
     }
-    remaining += due.len() - processed;
-    due.truncate(processed);
+    let remaining = due.len() - processed;
 
-    let last = due
-        .last()
-        .map(|s| s.target.vid)
+    // A blocked reversal writes nothing (fa-r8zg.33 item 4): when nothing was
+    // minted, abort cleanly so no cursor entry bloats the journal on each tick.
+    if mints.minted.is_empty() {
+        txn.abort();
+        let mut blocked = pre_blocked;
+        blocked.extend(mints.blocked);
+        if blocked.is_empty() {
+            return Ok(Ok(None));
+        }
+        return Ok(Ok(Some(ReversalBatch {
+            tick,
+            minted: Vec::new(),
+            blocked,
+            cursor_entry: None,
+            recorded_at: None,
+            remaining: 0,
+        })));
+    }
+
+    let last = last_minted_target
+        .or_else(|| due.get(processed.saturating_sub(1)).map(|s| s.target.vid))
         .ok_or_else(|| KernelError::Corrupt("an empty reversal batch".into()))?;
     let next = Cursor {
         tick: tick.entry,
@@ -1659,11 +2050,13 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
     }
     // A failing `describe` (the caller's entropy) aborts the open
     // transaction: nothing is committed and the cursor does not move.
+    let mut blocked = pre_blocked;
+    blocked.extend(mints.blocked.clone());
     let description = match describe(&format!(
         "reversal sweep at tick {} ns: {} minted, {} blocked, {remaining} after this batch",
         tick.observed_utc_ns,
         mints.minted.len(),
-        mints.blocked.len()
+        blocked.len()
     )) {
         Ok(sealed) => sealed,
         Err(e) => {
@@ -1697,7 +2090,6 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
     }
     let cursor_entry = cursor_entry.seal(Vec::new(), None)?;
     let minted = mints.minted.clone();
-    let blocked = mints.blocked.clone();
     let mut batches = mints.into_batches()?;
     let mut control = WriteBatch::new(relation::IN_BOOK);
     control.create_vertex(cvid, vec![label::ENTRY], entry_mirrors(&cursor_entry)?);
@@ -1715,8 +2107,8 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
             tick,
             minted,
             blocked,
-            cursor_entry: cursor_entry.entry_ref(cvid),
-            recorded_at: seq,
+            cursor_entry: Some(cursor_entry.entry_ref(cvid)),
+            recorded_at: Some(seq),
             remaining,
         }))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
@@ -2079,5 +2471,51 @@ mod tests {
             effects_digest(t, DateDay(1), 1),
             effects_digest(t, DateDay(2), 1)
         );
+    }
+
+    #[test]
+    fn clock_wait_reason_codes_and_period_state_matrix_match_spec() {
+        assert_eq!(ClockWaitReason::NoClockRecord.code(), "no_clock_record");
+        assert_eq!(
+            ClockWaitReason::ClockNotCorroborated.code(),
+            "clock_not_corroborated"
+        );
+        assert_eq!(
+            ClockWaitReason::ClockRecordBeforeDate {
+                latest_tick_day: DateDay(20_000),
+                reverse_on: DateDay(20_031),
+            }
+            .code(),
+            "clock_record_before_date"
+        );
+        let matrix = Admissibility::shared_embedded().unwrap();
+        assert_eq!(
+            row_status(matrix, PeriodState::Future, "FY2026-P04", None),
+            ReversalStatus::Waiting {
+                period: "FY2026-P04".into()
+            }
+        );
+        assert_eq!(
+            row_status(matrix, PeriodState::Open, "FY2026-P04", None),
+            ReversalStatus::Due
+        );
+        assert_eq!(
+            row_status(matrix, PeriodState::SoftClosed, "FY2026-P04", None),
+            ReversalStatus::Due
+        );
+        assert!(matches!(
+            row_status(matrix, PeriodState::Closed, "FY2026-P04", None),
+            ReversalStatus::Blocked {
+                state: PeriodState::Closed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            row_status(matrix, PeriodState::Locked, "FY2026-P04", None),
+            ReversalStatus::Blocked {
+                state: PeriodState::Locked,
+                ..
+            }
+        ));
     }
 }

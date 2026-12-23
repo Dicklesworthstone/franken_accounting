@@ -27,6 +27,9 @@ use fixture::*;
 #[path = "draft_rehearsal/close_run.rs"]
 mod close_run_tests;
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+
 #[test]
 fn opening_comparison_requires_the_complete_open_at_the_authorized_prefix() {
     let mut h = Harness::new(None);

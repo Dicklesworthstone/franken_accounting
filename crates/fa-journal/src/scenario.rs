@@ -59,8 +59,11 @@ use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 /// Canonical bytes of a scenario body: `u16 version ‖ book_id[16] ‖ str
 /// name ‖ u128 owner_principal ‖ u64 fork_at ‖ bool has_from ‖ [i32
-/// from_day]` (extension 10).
+/// from_day]` (extension 10, version 1 = `AsRecorded`; version 2 appends
+/// `u8 period_rule`, bead `fa-r8zg.39`).
 pub const SCENARIO_BODY_VERSION: u16 = 1;
+/// Version 2 of `ScenarioBody`, carrying an explicit [`ScenarioPeriodRule`].
+pub const SCENARIO_BODY_VERSION_PERIOD_RULE: u16 = 2;
 /// Canonical bytes of a counterfactual intent: `u16 version ‖ bytes
 /// post_intent ‖ bytes capability` (extension 11).
 pub const SCENARIO_INTENT_VERSION: u16 = 1;
@@ -113,6 +116,107 @@ impl ScenarioState {
     }
 }
 
+/// Declared period-state rule for a scenario's scratch replay (plan §7.3, §15.6;
+/// bead `fa-r8zg.39`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScenarioPeriodRule {
+    /// Every period keeps its recorded trunk state.
+    #[default]
+    AsRecorded,
+    /// Periods on or after `--from` are treated as `Open` inside the scenario's
+    /// scratch replay only. Trunk periods never change, and a restatement case
+    /// cannot be rehearsed from such a scenario.
+    OpenForScenario,
+}
+
+impl ScenarioPeriodRule {
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::AsRecorded => 1,
+            Self::OpenForScenario => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::AsRecorded),
+            2 => Some(Self::OpenForScenario),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AsRecorded => "as-recorded",
+            Self::OpenForScenario => "open-for-scenario",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw {
+            "as-recorded" => Some(Self::AsRecorded),
+            "open-for-scenario" => Some(Self::OpenForScenario),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn opens_periods(self) -> bool {
+        matches!(self, Self::OpenForScenario)
+    }
+}
+
+/// Read every period vertex as recorded at `at` with a day on or after `from`,
+/// in calendar order (a period's `end` is the day after its last). Used to state exact recorded trunk period states
+/// beside an `open-for-scenario` notice (bead `fa-r8zg.39`).
+pub fn recorded_period_states_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    from: DateDay,
+) -> Result<Vec<(String, fa_time::PeriodState)>, KernelError> {
+    let mut rows = Vec::new();
+    for vid in db.in_neighbours(crate::rows::book_root(), relation::IN_BOOK)? {
+        let Some(row) = db.vertex_at(vid, at)? else {
+            continue;
+        };
+        if !row.labels.contains(&label::PERIOD) {
+            continue;
+        }
+        let period = crate::rows::PeriodRow::decode(&row)?;
+        if period.end > from {
+            rows.push(period);
+        }
+    }
+    rows.sort_by(|a, b| {
+        (a.fiscal_year, a.ordinal, a.code.clone()).cmp(&(b.fiscal_year, b.ordinal, b.code.clone()))
+    });
+    Ok(rows.into_iter().map(|p| (p.code, p.state)).collect())
+}
+
+/// Human-readable notice required wherever an `open-for-scenario` branch,
+/// diff, certificate, or branch read is shown (bead `fa-r8zg.39`).
+#[must_use]
+pub fn format_period_rule_notice(
+    from: DateDay,
+    recorded_states: &[(String, fa_time::PeriodState)],
+) -> String {
+    let base = format!("Periods from {from} are treated as open in this scenario");
+    if recorded_states.is_empty() {
+        base
+    } else {
+        let states = recorded_states
+            .iter()
+            .map(|(code, state)| format!("{code}={}", state.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{base} (recorded states: {states})")
+    }
+}
+
 /// A scenario's immutable body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScenarioBody {
@@ -124,12 +228,18 @@ pub struct ScenarioBody {
     /// The effective date its counterfactual starts: every intent is
     /// effective on or after it.
     pub from: Option<DateDay>,
+    /// Declared period-state rule for scratch replay (`AsRecorded` keeps v1 bytes).
+    pub period_rule: ScenarioPeriodRule,
 }
 
 impl ScenarioBody {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
-        let mut w = Writer::with_capacity(64 + self.name.len());
-        w.u16(SCENARIO_BODY_VERSION)
+        let version = match self.period_rule {
+            ScenarioPeriodRule::AsRecorded => SCENARIO_BODY_VERSION,
+            ScenarioPeriodRule::OpenForScenario => SCENARIO_BODY_VERSION_PERIOD_RULE,
+        };
+        let mut w = Writer::with_capacity(68 + self.name.len());
+        w.u16(version)
             .fixed(&self.book_id.0)
             .str(&self.name)
             .u128(self.owner.0)
@@ -138,12 +248,16 @@ impl ScenarioBody {
         if let Some(from) = self.from {
             w.i32(from.0);
         }
+        if version == SCENARIO_BODY_VERSION_PERIOD_RULE {
+            w.u8(self.period_rule.tag());
+        }
         Ok(w.finish()?)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, KernelError> {
         let mut r = Reader::new(bytes);
-        if r.u16("scenario.version").map_err(decode)? != SCENARIO_BODY_VERSION {
+        let version = r.u16("scenario.version").map_err(decode)?;
+        if version != SCENARIO_BODY_VERSION && version != SCENARIO_BODY_VERSION_PERIOD_RULE {
             return Err(KernelError::Corrupt(
                 "unsupported scenario body version".into(),
             ));
@@ -160,6 +274,18 @@ impl ScenarioBody {
         } else {
             None
         };
+        let period_rule = if version == SCENARIO_BODY_VERSION_PERIOD_RULE {
+            let tag = r.u8("scenario.period_rule").map_err(decode)?;
+            ScenarioPeriodRule::from_tag(tag)
+                .ok_or_else(|| KernelError::Corrupt("unsupported scenario period rule".into()))?
+        } else {
+            ScenarioPeriodRule::AsRecorded
+        };
+        if period_rule.opens_periods() && from.is_none() {
+            return Err(KernelError::Corrupt(
+                "open-for-scenario body requires a counterfactual start date".into(),
+            ));
+        }
         r.finish().map_err(decode)?;
         Ok(Self {
             book_id,
@@ -167,6 +293,7 @@ impl ScenarioBody {
             owner,
             fork_at,
             from,
+            period_rule,
         })
     }
 
@@ -289,6 +416,8 @@ pub struct ScenarioRecorded {
     pub from: Option<DateDay>,
     /// Canonical assumption document OIDs when this outcome comes from `open_scenario`.
     pub assumptions: Vec<Oid>,
+    /// Declared period-state rule when this outcome comes from `open_scenario`.
+    pub period_rule: ScenarioPeriodRule,
 }
 
 impl ScenarioRecorded {
@@ -306,6 +435,7 @@ impl ScenarioRecorded {
             fork_at: None,
             from: None,
             assumptions: Vec::new(),
+            period_rule: ScenarioPeriodRule::AsRecorded,
         }
     }
 
@@ -314,10 +444,12 @@ impl ScenarioRecorded {
         fork_at: CommitSeq,
         from: Option<DateDay>,
         assumptions: Vec<Oid>,
+        period_rule: ScenarioPeriodRule,
     ) -> Self {
         self.fork_at = Some(fork_at);
         self.from = from;
         self.assumptions = assumptions;
+        self.period_rule = period_rule;
         self
     }
 }
@@ -856,11 +988,8 @@ fn assumptions<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(sorted))
 }
 
-/// Open the scenario `name` owned by the capability's holder: one commit
-/// journaling the Open record (its assumption documents as proof refs), the
-/// `Scenario` vertex with its immutable body and `state = Open`, and the
-/// record's `IN_CASE` edge to it. The fork sequence is a commit of this
-/// book's history at or after its genesis.
+/// Open the scenario `name` owned by the capability's holder under the default
+/// [`ScenarioPeriodRule::AsRecorded`] rule.
 pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -869,11 +998,52 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
     fork: ScenarioFork,
     req: ScenarioRequest,
 ) -> Outcome<ScenarioRecorded> {
+    open_scenario_with_rule(
+        db,
+        ctx,
+        book,
+        name,
+        fork,
+        ScenarioPeriodRule::AsRecorded,
+        req,
+    )
+    .await
+}
+
+/// Open the scenario `name` owned by the capability's holder with an explicit
+/// [`ScenarioPeriodRule`] (bead `fa-r8zg.39`).
+///
+/// With [`ScenarioPeriodRule::OpenForScenario`], `--from` is required and at
+/// least one assumption document (`--evidence`) must be cited so the expert's
+/// counterfactual assumption is recorded in the journal.
+pub async fn open_scenario_with_rule<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    fork: ScenarioFork,
+    period_rule: ScenarioPeriodRule,
+    req: ScenarioRequest,
+) -> Outcome<ScenarioRecorded> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
     }
     if let Err(r) = admit(db, book, &req.capability, Kind::Open)? {
         return Ok(Err(r));
+    }
+    if period_rule.opens_periods() {
+        if fork.from.is_none() {
+            return Ok(Err(usage(
+                "--periods open-for-scenario requires --from <YYYY-MM-DD> so the opened range is explicit",
+                "fa scenario fork <name> --from <YYYY-MM-DD> --periods open-for-scenario --evidence <oid>",
+            )));
+        }
+        if fork.assumptions.is_empty() {
+            return Ok(Err(usage(
+                "--periods open-for-scenario requires at least one assumption document (--evidence <oid>)",
+                "add the assumption memo with `fa document add <file>`, then pass `--evidence <oid>`",
+            )));
+        }
     }
     let assumptions = match assumptions(db, &fork.assumptions)? {
         Ok(a) => a,
@@ -911,6 +1081,7 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
         owner,
         fork_at,
         from: fork.from,
+        period_rule,
     };
     let body_bytes = body.canonical_bytes()?;
     let proposal = record_proposal(
@@ -953,6 +1124,7 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
                     fork_at,
                     fork.from,
                     assumptions,
+                    period_rule,
                 )
             }),
         );
@@ -1020,7 +1192,7 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
         evid,
     )
     .await?
-    .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions)))
+    .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions, period_rule)))
 }
 
 /// Admit `capability` to run an intent in a scenario before anything is read
@@ -1111,7 +1283,14 @@ fn check_plan_authority<V: asupersync::fs::Vfs + Clone>(
     );
     let closing = p.class == fa_model::EntryClass::CLOSING;
     if closing {
-        if let Err(refusal) = crate::closing::authorize_case_preparation(db, book, capability)? {
+        let opens = read_scenario(db, book, name)?
+            .is_some_and(|view| view.body.period_rule.opens_periods());
+        let auth = if opens {
+            crate::closing::authorize_draft_preparation(db, book, capability)?
+        } else {
+            crate::closing::authorize_case_preparation(db, book, capability)?
+        };
+        if let Err(refusal) = auth {
             return Ok(Err(refusal));
         }
         match crate::closing::admit(p) {
@@ -1247,6 +1426,7 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     if !view.intents.is_empty()
+        && !view.body.period_rule.opens_periods()
         && (closing
             || view
                 .intents
@@ -1321,6 +1501,7 @@ fn check_lot_scope(view: &ScenarioView, intent: &PostIntent, ordinal: usize) -> 
 #[derive(Clone, Copy, Debug)]
 pub struct Rehearsing {
     lot_scope: Option<LotScope>,
+    open_periods_from: Option<DateDay>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1339,6 +1520,17 @@ impl Rehearsing {
                 && expected.fork_at == scope.fork_at
                 && expected.ordinal == scope.ordinal
         })
+    }
+
+    /// True when the scenario was forked with `--periods open-for-scenario`
+    /// and this period ends on or after the scenario's `--from` date.
+    pub(crate) fn opens_period(self, period_end: DateDay) -> bool {
+        self.open_periods_from
+            .is_some_and(|from| period_end >= from)
+    }
+
+    pub(crate) fn open_periods_from(self) -> Option<DateDay> {
+        self.open_periods_from
     }
 }
 
@@ -1395,17 +1587,7 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
             "create a fresh open_memory database for the materialization",
         ))));
     }
-    if requests.len() != 1
-        && let Some(index) = requests
-            .iter()
-            .position(|request| request.proposal.class == fa_model::EntryClass::CLOSING)
-    {
-        return Ok(Err(MaterializeRefusal::Intent(
-            index,
-            crate::closing::case_scope_refusal(),
-        )));
-    }
-    let scenario_scope = match coordinates {
+    let (scenario_scope, open_periods_from) = match coordinates {
         Coordinates::ProtectedScenario {
             scenario,
             body_digest,
@@ -1423,10 +1605,26 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
                     "replay the scenario at its original fork coordinate",
                 ))));
             }
-            Some((scenario, body_digest))
+            let opened = if body.period_rule.opens_periods() {
+                body.from
+            } else {
+                None
+            };
+            (Some((scenario, body_digest)), opened)
         }
-        Coordinates::Protected | Coordinates::LegacyV1 => None,
+        Coordinates::Protected | Coordinates::LegacyV1 => (None, None),
     };
+    if open_periods_from.is_none()
+        && requests.len() != 1
+        && let Some(index) = requests
+            .iter()
+            .position(|request| request.proposal.class == fa_model::EntryClass::CLOSING)
+    {
+        return Ok(Err(MaterializeRefusal::Intent(
+            index,
+            crate::closing::case_scope_refusal(),
+        )));
+    }
     let replayed = match coordinates {
         Coordinates::Protected | Coordinates::ProtectedScenario { .. } => {
             crate::scratch::replay_into(source, &mut target, ctx, book, Some(fork_at)).await?
@@ -1451,7 +1649,8 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
         // A reviewed PPA is rehearsed as a plain posting template. Its
         // retained historical-period marker is valid only in this scratch
         // factory until a case derives the committed PPA member.
-        let admission = if crate::case::case_bound(req.proposal.class)
+        let admission = if open_periods_from.is_some()
+            || crate::case::case_bound(req.proposal.class)
             || req.proposal.class == fa_model::EntryClass::CLOSING
             || crate::disposal::has_basis(&req.proposal)
             || req
@@ -1467,6 +1666,7 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
                     fork_at,
                     ordinal: u32::try_from(i + 1).unwrap_or(u32::MAX),
                 }),
+                open_periods_from,
             })
         } else {
             crate::post::Admission::Commit
@@ -2178,7 +2378,46 @@ mod tests {
             owner: VId(42),
             fork_at: CommitSeq(9),
             from: Some(DateDay(20_513)),
+            period_rule: ScenarioPeriodRule::AsRecorded,
         }
+    }
+
+    #[test]
+    fn open_for_scenario_body_uses_version_2_and_requires_from() {
+        let opened = ScenarioBody {
+            period_rule: ScenarioPeriodRule::OpenForScenario,
+            ..body()
+        };
+        let bytes = opened.canonical_bytes().unwrap();
+        assert_eq!(
+            &bytes[..2],
+            &SCENARIO_BODY_VERSION_PERIOD_RULE.to_le_bytes()
+        );
+        assert_eq!(ScenarioBody::decode(&bytes).unwrap(), opened);
+        assert_ne!(opened.digest().unwrap(), body().digest().unwrap());
+
+        // AsRecorded retains exact v1 wire bytes.
+        let v1 = body().canonical_bytes().unwrap();
+        assert_eq!(&v1[..2], &SCENARIO_BODY_VERSION.to_le_bytes());
+
+        // OpenForScenario without `from` is rejected on decode.
+        let bad = ScenarioBody {
+            from: None,
+            period_rule: ScenarioPeriodRule::OpenForScenario,
+            ..body()
+        };
+        assert!(ScenarioBody::decode(&bad.canonical_bytes().unwrap()).is_err());
+
+        let notice = format_period_rule_notice(
+            DateDay::from_ymd(2025, 7, 1).unwrap(),
+            &[
+                ("FY2025-P07".into(), fa_time::PeriodState::Closed),
+                ("FY2025-P08".into(), fa_time::PeriodState::Locked),
+            ],
+        );
+        assert!(notice.starts_with("Periods from 2025-07-01 are treated as open in this scenario"));
+        assert!(notice.contains("FY2025-P07=Closed"));
+        assert!(notice.contains("FY2025-P08=Locked"));
     }
 
     #[test]

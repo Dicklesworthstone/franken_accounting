@@ -49,8 +49,42 @@ pub const WITNESS_POLICY_DOMAIN: &[u8] = b"fa:witness-policy:v1";
 /// Domain string for witness signer key IDs (matches `fa-notary` and `fa-verify`).
 pub const WITNESS_SIGNER_KEY_DOMAIN: &[u8] = b"fa:signer-key:v1";
 
-/// Wire format version for [`WitnessPolicyRecord`].
+/// Wire format version 1 for [`WitnessPolicyRecord`] (checkpoint-witness-only anchors).
 pub const WITNESS_POLICY_VERSION: u16 = 1;
+
+/// Wire format version 2 for [`WitnessPolicyRecord`] (per-anchor key purposes,
+/// document kinds, and signer party; bead `fa-r8zg.22`).
+pub const WITNESS_POLICY_VERSION_V2: u16 = 2;
+
+/// Wire format version 3 for [`WitnessPolicyRecord`] (per-anchor connector
+/// scope limiting connector name, document kinds, parties, and account codes;
+/// bead `fa-r8zg.25`).
+pub const WITNESS_POLICY_VERSION_V3: u16 = 3;
+
+/// Maximum entries in a `ConnectorKeyScope` list (kinds, parties, or accounts).
+pub const MAX_CONNECTOR_SCOPE_ITEMS: usize = 64;
+
+/// Maximum UTF-8 byte length of a connector scope text field.
+pub const MAX_CONNECTOR_SCOPE_TEXT_BYTES: usize = 128;
+
+/// Key purpose bit: external checkpoint cosigner (`fa checkpoint witness` / quorum).
+pub const KEY_PURPOSE_CHECKPOINT_WITNESS: u8 = 0b001;
+
+/// Key purpose bit: external document signer (`ThirdPartySigned` provenance).
+pub const KEY_PURPOSE_DOCUMENT_SIGNER: u8 = 0b010;
+
+/// Key purpose bit: authenticated external intake connector (`Connector` provenance).
+pub const KEY_PURPOSE_CONNECTOR: u8 = 0b100;
+
+/// Mask of all registered key-purpose bits.
+pub const KEY_PURPOSE_ALL_MASK: u8 =
+    KEY_PURPOSE_CHECKPOINT_WITNESS | KEY_PURPOSE_DOCUMENT_SIGNER | KEY_PURPOSE_CONNECTOR;
+
+/// Maximum distinct document kind tags scoped on one `document_signer` anchor.
+pub const MAX_SIGNER_DOCUMENT_KINDS: usize = 64;
+
+/// Maximum UTF-8 byte length of a `document_signer` anchor's party scope.
+pub const MAX_SIGNER_PARTY_BYTES: usize = 128;
 
 /// Bounded policy generation chain depth per book.
 pub const MAX_WITNESS_POLICY_GENERATIONS: u32 = 64;
@@ -77,22 +111,291 @@ pub fn witness_signer_key_id(public_key: &[u8; 32]) -> [u8; 32] {
     h.finalize().0
 }
 
-/// One external witness trust anchor named by a [`WitnessPolicyRecord`].
+/// One authorized purpose of a trusted key in a [`WitnessPolicyRecord`] (`TrustAnchorSet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyPurpose {
+    CheckpointWitness,
+    DocumentSigner,
+    Connector,
+}
+
+impl KeyPurpose {
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::CheckpointWitness => KEY_PURPOSE_CHECKPOINT_WITNESS,
+            Self::DocumentSigner => KEY_PURPOSE_DOCUMENT_SIGNER,
+            Self::Connector => KEY_PURPOSE_CONNECTOR,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CheckpointWitness => "checkpoint_witness",
+            Self::DocumentSigner => "document_signer",
+            Self::Connector => "connector",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "checkpoint_witness" => Some(Self::CheckpointWitness),
+            "document_signer" => Some(Self::DocumentSigner),
+            "connector" => Some(Self::Connector),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn list_from_bits(bits: u8) -> Vec<Self> {
+        let mut out = Vec::with_capacity(3);
+        if (bits & KEY_PURPOSE_CHECKPOINT_WITNESS) != 0 {
+            out.push(Self::CheckpointWitness);
+        }
+        if (bits & KEY_PURPOSE_DOCUMENT_SIGNER) != 0 {
+            out.push(Self::DocumentSigner);
+        }
+        if (bits & KEY_PURPOSE_CONNECTOR) != 0 {
+            out.push(Self::Connector);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn names_from_bits(bits: u8) -> Vec<&'static str> {
+        Self::list_from_bits(bits)
+            .into_iter()
+            .map(Self::as_str)
+            .collect()
+    }
+}
+
+/// Registration scope limiting what an authenticated external `connector` key
+/// may vouch for (`fa-r8zg.25`). A signature outside any declared dimension
+/// does not raise the document's provenance grade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorKeyScope {
+    /// Registered connector name (`registries/intake_sources.toml`).
+    pub connector_name: String,
+    /// Strictly ascending registered document kind tags this connector may sign.
+    pub document_kinds: Vec<u8>,
+    /// Strictly ascending trimmed party names this connector may speak for.
+    pub parties: Vec<String>,
+    /// Strictly ascending trimmed account codes this connector may speak for.
+    pub account_codes: Vec<String>,
+}
+
+impl ConnectorKeyScope {
+    /// Construct a connector key scope, canonically sorting each list without
+    /// deduplicating so [`Self::validate`] refuses duplicates explicitly.
+    #[must_use]
+    pub fn new(
+        connector_name: impl Into<String>,
+        mut document_kinds: Vec<u8>,
+        mut parties: Vec<String>,
+        mut account_codes: Vec<String>,
+    ) -> Self {
+        document_kinds.sort_unstable();
+        parties.sort();
+        account_codes.sort();
+        Self {
+            connector_name: connector_name.into(),
+            document_kinds,
+            parties,
+            account_codes,
+        }
+    }
+
+    /// Validate scope strings, list bounds, strict ordering, and registered
+    /// document kinds.
+    pub fn validate(
+        &self,
+        anchor_label: &str,
+        evidence_policy: &fa_registry::evidence_policy::EvidencePolicy,
+    ) -> Result<(), String> {
+        let valid_text = |s: &str| {
+            !s.is_empty()
+                && s.len() <= MAX_CONNECTOR_SCOPE_TEXT_BYTES
+                && s.trim() == s
+                && !s.chars().any(char::is_control)
+        };
+        if !valid_text(&self.connector_name) {
+            return Err(format!(
+                "connector anchor `{anchor_label}` connector_name must be 1..={MAX_CONNECTOR_SCOPE_TEXT_BYTES} trimmed non-control UTF-8 bytes"
+            ));
+        }
+        if self.document_kinds.is_empty() || self.document_kinds.len() > MAX_CONNECTOR_SCOPE_ITEMS {
+            return Err(format!(
+                "connector anchor `{anchor_label}` requires 1..={MAX_CONNECTOR_SCOPE_ITEMS} registered document kinds"
+            ));
+        }
+        if !self.document_kinds.windows(2).all(|w| w[0] < w[1]) {
+            return Err(format!(
+                "connector anchor `{anchor_label}` document_kinds must be strictly ascending without duplicates"
+            ));
+        }
+        for &tag in &self.document_kinds {
+            if evidence_policy.kind_by_tag(tag).is_none() {
+                return Err(format!(
+                    "connector anchor `{anchor_label}` names unregistered document kind tag {tag}"
+                ));
+            }
+        }
+        if self.parties.is_empty() || self.parties.len() > MAX_CONNECTOR_SCOPE_ITEMS {
+            return Err(format!(
+                "connector anchor `{anchor_label}` requires 1..={MAX_CONNECTOR_SCOPE_ITEMS} scoped parties"
+            ));
+        }
+        if !self.parties.iter().all(|p| valid_text(p))
+            || !self.parties.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(format!(
+                "connector anchor `{anchor_label}` parties must be strictly ascending trimmed non-empty strings"
+            ));
+        }
+        if self.account_codes.is_empty() || self.account_codes.len() > MAX_CONNECTOR_SCOPE_ITEMS {
+            return Err(format!(
+                "connector anchor `{anchor_label}` requires 1..={MAX_CONNECTOR_SCOPE_ITEMS} scoped account_codes"
+            ));
+        }
+        if !self.account_codes.iter().all(|a| valid_text(a))
+            || !self.account_codes.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(format!(
+                "connector anchor `{anchor_label}` account_codes must be strictly ascending trimmed non-empty strings"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One external trust anchor named by a [`WitnessPolicyRecord`] (`TrustAnchorSet`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitnessAnchor {
     /// Raw 32-byte Ed25519 public key (validated on-curve and non-small-order at admission).
     pub public_key: [u8; 32],
-    /// Concise human-readable label (e.g. firm or hardware-security-module name).
+    /// Concise human-readable label (e.g. firm, bank, or hardware-security-module name).
     pub label: String,
+    /// Non-empty bitmask of authorized [`KeyPurpose`] values (`KEY_PURPOSE_*`).
+    pub purposes: u8,
+    /// Strictly ascending registered document kind tags this anchor may sign
+    /// (non-empty iff `KEY_PURPOSE_DOCUMENT_SIGNER` is set).
+    pub document_kinds: Vec<u8>,
+    /// Trimmed party name this anchor speaks for (required `Some(...)` iff
+    /// `KEY_PURPOSE_DOCUMENT_SIGNER` is set).
+    pub signer_party: Option<String>,
+    /// Optional registered scope limiting a `connector`-purpose key to exact
+    /// connector name, document kinds, parties, and account codes (`fa-r8zg.25`).
+    pub connector_scope: Option<ConnectorKeyScope>,
 }
 
 impl WitnessAnchor {
+    /// Construct a checkpoint-witness-only trust anchor (legacy v1 default).
     #[must_use]
     pub fn new(public_key: [u8; 32], label: impl Into<String>) -> Self {
         Self {
             public_key,
             label: label.into(),
+            purposes: KEY_PURPOSE_CHECKPOINT_WITNESS,
+            document_kinds: Vec::new(),
+            signer_party: None,
+            connector_scope: None,
         }
+    }
+
+    /// Construct a `document_signer`-only trust anchor scoped to `document_kinds`
+    /// and `signer_party`. `document_kinds` is canonically sorted; duplicate tags
+    /// remain present so [`WitnessPolicyRecord::validate`] refuses them explicitly.
+    #[must_use]
+    pub fn document_signer(
+        public_key: [u8; 32],
+        label: impl Into<String>,
+        mut document_kinds: Vec<u8>,
+        signer_party: impl Into<String>,
+    ) -> Self {
+        document_kinds.sort_unstable();
+        Self {
+            public_key,
+            label: label.into(),
+            purposes: KEY_PURPOSE_DOCUMENT_SIGNER,
+            document_kinds,
+            signer_party: Some(signer_party.into()),
+            connector_scope: None,
+        }
+    }
+
+    /// Construct an authenticated external `connector`-only trust anchor.
+    #[must_use]
+    pub fn connector(public_key: [u8; 32], label: impl Into<String>) -> Self {
+        Self {
+            public_key,
+            label: label.into(),
+            purposes: KEY_PURPOSE_CONNECTOR,
+            document_kinds: Vec::new(),
+            signer_party: None,
+            connector_scope: None,
+        }
+    }
+
+    /// Construct an authenticated external `connector`-only trust anchor with an
+    /// explicit scope over connector name, document kinds, parties, and accounts
+    /// (`fa-r8zg.25`).
+    #[must_use]
+    pub fn scoped_connector(
+        public_key: [u8; 32],
+        label: impl Into<String>,
+        scope: ConnectorKeyScope,
+    ) -> Self {
+        Self {
+            public_key,
+            label: label.into(),
+            purposes: KEY_PURPOSE_CONNECTOR,
+            document_kinds: Vec::new(),
+            signer_party: None,
+            connector_scope: Some(scope),
+        }
+    }
+
+    /// Construct a trust anchor with explicit purpose bitmask and optional
+    /// document-signer scope. `document_kinds` is canonically sorted without
+    /// deduplicating so [`WitnessPolicyRecord::validate`] refuses duplicates.
+    #[must_use]
+    pub fn with_purposes(
+        public_key: [u8; 32],
+        label: impl Into<String>,
+        purposes: u8,
+        mut document_kinds: Vec<u8>,
+        signer_party: Option<String>,
+    ) -> Self {
+        document_kinds.sort_unstable();
+        Self {
+            public_key,
+            label: label.into(),
+            purposes,
+            document_kinds,
+            signer_party,
+            connector_scope: None,
+        }
+    }
+
+    #[must_use]
+    pub fn has_purpose(&self, purpose: KeyPurpose) -> bool {
+        (self.purposes & purpose.bit()) != 0
+    }
+
+    #[must_use]
+    pub fn is_v1_checkpoint_only(&self) -> bool {
+        self.purposes == KEY_PURPOSE_CHECKPOINT_WITNESS
+            && self.document_kinds.is_empty()
+            && self.signer_party.is_none()
+            && self.connector_scope.is_none()
+    }
+
+    #[must_use]
+    pub fn purposes_list(&self) -> Vec<KeyPurpose> {
+        KeyPurpose::list_from_bits(self.purposes)
     }
 
     #[must_use]
@@ -149,6 +452,44 @@ impl WitnessPolicyRecord {
         }
     }
 
+    /// Canonical wire format version for this record: `1` when every anchor is
+    /// a pure `checkpoint_witness` (preserving byte-for-byte legacy compatibility),
+    /// `2` when any anchor carries non-default key purposes or signer scope
+    /// without connector scopes, and `3` when any anchor carries an explicit
+    /// `connector_scope` (`fa-r8zg.25`).
+    #[must_use]
+    pub fn wire_version(&self) -> u16 {
+        if self.anchors.iter().any(|a| a.connector_scope.is_some()) {
+            WITNESS_POLICY_VERSION_V3
+        } else if self
+            .anchors
+            .iter()
+            .all(WitnessAnchor::is_v1_checkpoint_only)
+        {
+            WITNESS_POLICY_VERSION
+        } else {
+            WITNESS_POLICY_VERSION_V2
+        }
+    }
+
+    /// Number of anchors authorized as external `checkpoint_witness` cosigners.
+    #[must_use]
+    pub fn checkpoint_witness_count(&self) -> usize {
+        self.anchors
+            .iter()
+            .filter(|a| a.has_purpose(KeyPurpose::CheckpointWitness))
+            .count()
+    }
+
+    /// Look up an anchor by its derived `signer_key_id`.
+    #[must_use]
+    pub fn anchor_by_key_id(&self, key_id: &[u8; 32]) -> Option<&WitnessAnchor> {
+        self.anchors
+            .binary_search_by_key(key_id, WitnessAnchor::key_id)
+            .ok()
+            .and_then(|idx| self.anchors.get(idx))
+    }
+
     /// Structural validation independent of chain state and Ed25519 curve checks.
     pub fn validate(&self) -> Result<(), String> {
         if self.branch_id != Id128::TRUNK {
@@ -176,18 +517,12 @@ impl WitnessPolicyRecord {
         }
         if self.anchors.is_empty() || self.anchors.len() > MAX_WITNESS_KEYS {
             return Err(format!(
-                "witness policy requires 1..={MAX_WITNESS_KEYS} witness anchors, got {}",
+                "witness policy requires 1..={MAX_WITNESS_KEYS} trust anchors, got {}",
                 self.anchors.len()
             ));
         }
-        let max_quorum = u16::try_from(self.anchors.len()).unwrap_or(u16::MAX);
-        if self.quorum == 0 || self.quorum > max_quorum {
-            return Err(format!(
-                "quorum {} must be between 1 and anchor count {}",
-                self.quorum,
-                self.anchors.len()
-            ));
-        }
+        let evidence_policy = fa_registry::evidence_policy::EvidencePolicy::embedded()
+            .map_err(|e| format!("embedded evidence policy unavailable: {e}"))?;
         let mut prev_id: Option<[u8; 32]> = None;
         for anchor in &self.anchors {
             if anchor.label.is_empty()
@@ -199,6 +534,63 @@ impl WitnessPolicyRecord {
                     "witness label must be 1..={MAX_WITNESS_LABEL_BYTES} trimmed non-control UTF-8 bytes"
                 ));
             }
+            if anchor.purposes == 0 || (anchor.purposes & !KEY_PURPOSE_ALL_MASK) != 0 {
+                return Err(format!(
+                    "anchor `{}` must declare a non-empty subset of {{checkpoint_witness, document_signer, connector}}",
+                    anchor.label
+                ));
+            }
+            if anchor.has_purpose(KeyPurpose::DocumentSigner) {
+                if anchor.document_kinds.is_empty()
+                    || anchor.document_kinds.len() > MAX_SIGNER_DOCUMENT_KINDS
+                {
+                    return Err(format!(
+                        "document_signer anchor `{}` requires 1..={MAX_SIGNER_DOCUMENT_KINDS} registered document kinds",
+                        anchor.label
+                    ));
+                }
+                if !anchor.document_kinds.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(format!(
+                        "document_signer anchor `{}` document_kinds must be strictly ascending without duplicates",
+                        anchor.label
+                    ));
+                }
+                for &tag in &anchor.document_kinds {
+                    if evidence_policy.kind_by_tag(tag).is_none() {
+                        return Err(format!(
+                            "document_signer anchor `{}` names unregistered document kind tag {tag}",
+                            anchor.label
+                        ));
+                    }
+                }
+                match &anchor.signer_party {
+                    Some(party)
+                        if !party.is_empty()
+                            && party.len() <= MAX_SIGNER_PARTY_BYTES
+                            && party.trim() == party
+                            && !party.chars().any(char::is_control) => {}
+                    _ => {
+                        return Err(format!(
+                            "document_signer anchor `{}` requires a trimmed non-empty non-control signer_party (1..={MAX_SIGNER_PARTY_BYTES} bytes)",
+                            anchor.label
+                        ));
+                    }
+                }
+            } else if !anchor.document_kinds.is_empty() || anchor.signer_party.is_some() {
+                return Err(format!(
+                    "anchor `{}` does not carry document_signer purpose and cannot declare document_kinds or signer_party",
+                    anchor.label
+                ));
+            }
+            if let Some(ref scope) = anchor.connector_scope {
+                if !anchor.has_purpose(KeyPurpose::Connector) {
+                    return Err(format!(
+                        "anchor `{}` does not carry connector purpose and cannot declare connector_scope",
+                        anchor.label
+                    ));
+                }
+                scope.validate(&anchor.label, &evidence_policy)?;
+            }
             let id = anchor.key_id();
             if let Some(prev) = prev_id
                 && id <= prev
@@ -209,6 +601,23 @@ impl WitnessPolicyRecord {
                 );
             }
             prev_id = Some(id);
+        }
+        let cw_count = self.checkpoint_witness_count();
+        if cw_count == 0 {
+            if self.quorum != 0 {
+                return Err(format!(
+                    "quorum must be 0 when no trust anchor carries checkpoint_witness purpose, got {}",
+                    self.quorum
+                ));
+            }
+        } else {
+            let max_quorum = u16::try_from(cw_count).unwrap_or(u16::MAX);
+            if self.quorum == 0 || self.quorum > max_quorum {
+                return Err(format!(
+                    "quorum {} must be between 1 and checkpoint_witness anchor count {}",
+                    self.quorum, cw_count
+                ));
+            }
         }
         if self.justification.is_empty()
             || self.justification.len() > MAX_JUSTIFICATION_BYTES
@@ -270,18 +679,22 @@ impl WitnessPolicyRecord {
         }
     }
 
-    /// Whether `key_id` is an authorized witness anchor in this policy.
+    /// Whether `key_id` is present as a trust anchor in this policy (regardless
+    /// of purpose). Callers checking authorization MUST name the required purpose
+    /// via [`check_checkpoint_witness`], [`check_document_signer`], or
+    /// [`check_connector_key`].
     #[must_use]
     pub fn contains_key_id(&self, key_id: &[u8; 32]) -> bool {
-        self.anchors
-            .binary_search_by_key(key_id, WitnessAnchor::key_id)
-            .is_ok()
+        self.anchor_by_key_id(key_id).is_some()
     }
 
-    /// Deterministic canonical bytes (`fa:witness-policy:v1`).
+    /// Deterministic canonical bytes (`fa:witness-policy:v1` version 1 for
+    /// checkpoint-witness-only records, version 2 when any anchor carries
+    /// non-default key purposes or signer scope).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
+        let version = self.wire_version();
         let mut w = Writer::with_capacity(256);
-        w.u16(WITNESS_POLICY_VERSION)
+        w.u16(version)
             .fixed(&self.book_id.0)
             .fixed(&self.branch_id.0)
             .u32(self.generation)
@@ -291,6 +704,29 @@ impl WitnessPolicyRecord {
             .u16(self.quorum)
             .list(&self.anchors, |w, anchor| {
                 w.fixed(&anchor.public_key).str(&anchor.label);
+                if version >= WITNESS_POLICY_VERSION_V2 {
+                    w.u8(anchor.purposes)
+                        .list(&anchor.document_kinds, |w, tag| {
+                            w.u8(*tag);
+                        })
+                        .opt(anchor.signer_party.as_ref(), |w, party| {
+                            w.str(party);
+                        });
+                }
+                if version == WITNESS_POLICY_VERSION_V3 {
+                    w.opt(anchor.connector_scope.as_ref(), |w, scope| {
+                        w.str(&scope.connector_name)
+                            .list(&scope.document_kinds, |w, tag| {
+                                w.u8(*tag);
+                            })
+                            .list(&scope.parties, |w, p| {
+                                w.str(p);
+                            })
+                            .list(&scope.account_codes, |w, a| {
+                                w.str(a);
+                            });
+                    });
+                }
             })
             .opt(self.overlap_through_seq.as_ref(), |w, seq| {
                 w.u64(seq.0);
@@ -299,10 +735,15 @@ impl WitnessPolicyRecord {
         w.finish().map_err(|e| KernelError::Model(e.into()))
     }
 
-    /// Decode a [`WitnessPolicyRecord`] from its canonical bytes.
+    /// Decode a [`WitnessPolicyRecord`] from its canonical bytes (v1, v2, or v3).
+    /// Legacy v1 policies decode every anchor as `checkpoint_witness` only.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
-        if r.u16("witness_policy.version")? != WITNESS_POLICY_VERSION {
+        let version = r.u16("witness_policy.version")?;
+        if version != WITNESS_POLICY_VERSION
+            && version != WITNESS_POLICY_VERSION_V2
+            && version != WITNESS_POLICY_VERSION_V3
+        {
             return Err(r.invalid("witness_policy.version"));
         }
         let book_id = Id128(r.fixed::<16>("witness_policy.book_id")?);
@@ -317,7 +758,70 @@ impl WitnessPolicyRecord {
             let label = r
                 .str(MAX_WITNESS_LABEL_BYTES, "witness_anchor.label")?
                 .to_string();
-            Ok(WitnessAnchor { public_key, label })
+            let (purposes, document_kinds, signer_party, connector_scope) = if version
+                >= WITNESS_POLICY_VERSION_V2
+            {
+                let purposes = r.u8("witness_anchor.purposes")?;
+                let document_kinds = r.list(
+                    MAX_SIGNER_DOCUMENT_KINDS,
+                    "witness_anchor.document_kinds",
+                    |r| r.u8("witness_anchor.document_kind"),
+                )?;
+                let signer_party = r.opt("witness_anchor.signer_party", |r| {
+                    r.str(MAX_SIGNER_PARTY_BYTES, "witness_anchor.signer_party")
+                        .map(str::to_string)
+                })?;
+                let connector_scope = if version == WITNESS_POLICY_VERSION_V3 {
+                    r.opt("witness_anchor.connector_scope", |r| {
+                        let connector_name = r
+                            .str(
+                                MAX_CONNECTOR_SCOPE_TEXT_BYTES,
+                                "connector_scope.connector_name",
+                            )?
+                            .to_string();
+                        let document_kinds = r.list(
+                            MAX_CONNECTOR_SCOPE_ITEMS,
+                            "connector_scope.document_kinds",
+                            |r| r.u8("connector_scope.document_kind"),
+                        )?;
+                        let parties =
+                            r.list(MAX_CONNECTOR_SCOPE_ITEMS, "connector_scope.parties", |r| {
+                                r.str(MAX_CONNECTOR_SCOPE_TEXT_BYTES, "connector_scope.party")
+                                    .map(str::to_string)
+                            })?;
+                        let account_codes = r.list(
+                            MAX_CONNECTOR_SCOPE_ITEMS,
+                            "connector_scope.account_codes",
+                            |r| {
+                                r.str(
+                                    MAX_CONNECTOR_SCOPE_TEXT_BYTES,
+                                    "connector_scope.account_code",
+                                )
+                                .map(str::to_string)
+                            },
+                        )?;
+                        Ok(ConnectorKeyScope {
+                            connector_name,
+                            document_kinds,
+                            parties,
+                            account_codes,
+                        })
+                    })?
+                } else {
+                    None
+                };
+                (purposes, document_kinds, signer_party, connector_scope)
+            } else {
+                (KEY_PURPOSE_CHECKPOINT_WITNESS, Vec::new(), None, None)
+            };
+            Ok(WitnessAnchor {
+                public_key,
+                label,
+                purposes,
+                document_kinds,
+                signer_party,
+                connector_scope,
+            })
         })?;
         let overlap_through_seq = r.opt("witness_policy.overlap_through_seq", |r| {
             r.u64("witness_policy.overlap_through_seq").map(CommitSeq)
@@ -335,6 +839,9 @@ impl WitnessPolicyRecord {
             overlap_through_seq,
             justification,
         };
+        if version != record.wire_version() {
+            return Err(r.invalid("witness_policy.version"));
+        }
         if record.validate().is_err() {
             return Err(r.invalid("witness_policy.record"));
         }
@@ -365,6 +872,14 @@ pub fn witness_policy_slot_vid(book: Id128, generation: u32) -> VId {
     let mut lo = [0u8; 16];
     lo.copy_from_slice(&d.0[..16]);
     VId(u128::from_le_bytes(lo))
+}
+
+/// All bounded slot VIDs a book's `WitnessPolicy` chain may occupy (`0..64`).
+#[must_use]
+pub fn witness_policy_chain_vids(book: Id128) -> Vec<VId> {
+    (0..MAX_WITNESS_POLICY_GENERATIONS)
+        .map(|g| witness_policy_slot_vid(book, g))
+        .collect()
 }
 
 /// Extract the [`WitnessPolicyRecord`] carried by `proposal`, if it is a
@@ -560,34 +1075,413 @@ pub fn witness_policy<V: asupersync::fs::Vfs + Clone>(
     witness_policy_at(db, book, db.frontier()?)
 }
 
-/// Whether `witness_key_id` is authorized to cosign a checkpoint covering
-/// `through_seq` given the witness-policy chain through `through_seq`.
+/// Structured audit decision produced for every key-purpose authorization
+/// check (bead `fa-r8zg.22`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPurposeDecision {
+    pub key_id: [u8; 32],
+    pub anchor_purposes: u8,
+    pub requested: KeyPurpose,
+    pub sequence: CommitSeq,
+    pub policy_version: Option<u16>,
+    pub policy_generation: Option<u32>,
+    pub admitted: bool,
+    pub reason: String,
+}
+
+impl KeyPurposeDecision {
+    /// Deterministic single-line audit log recording key id, purposes,
+    /// requested use, sequence, decision, and policy version.
+    #[must_use]
+    pub fn log_line(&self) -> String {
+        let key_hex: String = self.key_id.iter().map(|b| format!("{b:02x}")).collect();
+        let purposes = KeyPurpose::names_from_bits(self.anchor_purposes).join(",");
+        let version = self
+            .policy_version
+            .map_or_else(|| "none".to_string(), |v| format!("v{v}"));
+        let generation = self
+            .policy_generation
+            .map_or_else(|| "none".to_string(), |g| g.to_string());
+        format!(
+            "key_id={key_hex} purposes=[{purposes}] requested={} sequence={} decision={} policy_version={version} generation={generation} reason={}",
+            self.requested.as_str(),
+            self.sequence.0,
+            if self.admitted { "admit" } else { "refuse" },
+            self.reason
+        )
+    }
+}
+
+/// Evaluate whether `witness_key_id` is authorized to cosign a checkpoint
+/// covering `through_seq` under `chain`.
 ///
 /// - When no policy is active (`chain.is_empty()`), any valid external witness
 ///   key may cosign (pre-policy compatibility).
-/// - When a policy is active, `witness_key_id` is authorized if it appears in
-///   the active policy's anchors **or**, during an active rotation overlap
-///   window (`active.record.overlap_through_seq.is_some_and(|u| through_seq <= u)`),
-///   in the immediately preceding generation's anchors.
+/// - When a policy is active, `witness_key_id` must carry
+///   [`KEY_PURPOSE_CHECKPOINT_WITNESS`] in the active policy **or**, during an
+///   active rotation overlap window
+///   (`active.record.overlap_through_seq.is_some_and(|u| through_seq <= u)`),
+///   carry [`KEY_PURPOSE_CHECKPOINT_WITNESS`] in the immediately preceding
+///   generation.
+#[must_use]
+pub fn check_checkpoint_witness(
+    chain: &[ActiveWitnessPolicy],
+    through_seq: CommitSeq,
+    witness_key_id: &[u8; 32],
+) -> KeyPurposeDecision {
+    let Some(active) = chain.last() else {
+        return KeyPurposeDecision {
+            key_id: *witness_key_id,
+            anchor_purposes: KEY_PURPOSE_CHECKPOINT_WITNESS,
+            requested: KeyPurpose::CheckpointWitness,
+            sequence: through_seq,
+            policy_version: None,
+            policy_generation: None,
+            admitted: true,
+            reason: "pre-policy compatibility (no WitnessPolicy active)".into(),
+        };
+    };
+    let active_version = Some(active.record.wire_version());
+    let active_gen = Some(active.record.generation);
+    if let Some(anchor) = active.record.anchor_by_key_id(witness_key_id) {
+        if anchor.has_purpose(KeyPurpose::CheckpointWitness) {
+            return KeyPurposeDecision {
+                key_id: *witness_key_id,
+                anchor_purposes: anchor.purposes,
+                requested: KeyPurpose::CheckpointWitness,
+                sequence: through_seq,
+                policy_version: active_version,
+                policy_generation: active_gen,
+                admitted: true,
+                reason: "authorized checkpoint_witness anchor in active policy".into(),
+            };
+        }
+        if let Some(overlap_until) = active.record.overlap_through_seq
+            && through_seq <= overlap_until
+            && let Some(prev) = chain.len().checked_sub(2).and_then(|i| chain.get(i))
+            && let Some(prev_anchor) = prev.record.anchor_by_key_id(witness_key_id)
+            && prev_anchor.has_purpose(KeyPurpose::CheckpointWitness)
+        {
+            return KeyPurposeDecision {
+                key_id: *witness_key_id,
+                anchor_purposes: prev_anchor.purposes,
+                requested: KeyPurpose::CheckpointWitness,
+                sequence: through_seq,
+                policy_version: Some(prev.record.wire_version()),
+                policy_generation: Some(prev.record.generation),
+                admitted: true,
+                reason: "authorized retiring checkpoint_witness anchor within overlap window"
+                    .into(),
+            };
+        }
+        return KeyPurposeDecision {
+            key_id: *witness_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::CheckpointWitness,
+            sequence: through_seq,
+            policy_version: active_version,
+            policy_generation: active_gen,
+            admitted: false,
+            reason: "anchor does not carry checkpoint_witness purpose".into(),
+        };
+    }
+    if let Some(overlap_until) = active.record.overlap_through_seq
+        && through_seq <= overlap_until
+        && let Some(prev) = chain.len().checked_sub(2).and_then(|i| chain.get(i))
+        && let Some(prev_anchor) = prev.record.anchor_by_key_id(witness_key_id)
+    {
+        let admitted = prev_anchor.has_purpose(KeyPurpose::CheckpointWitness);
+        return KeyPurposeDecision {
+            key_id: *witness_key_id,
+            anchor_purposes: prev_anchor.purposes,
+            requested: KeyPurpose::CheckpointWitness,
+            sequence: through_seq,
+            policy_version: Some(prev.record.wire_version()),
+            policy_generation: Some(prev.record.generation),
+            admitted,
+            reason: if admitted {
+                "authorized retiring checkpoint_witness anchor within overlap window".into()
+            } else {
+                "retiring anchor did not carry checkpoint_witness purpose".into()
+            },
+        };
+    }
+    KeyPurposeDecision {
+        key_id: *witness_key_id,
+        anchor_purposes: 0,
+        requested: KeyPurpose::CheckpointWitness,
+        sequence: through_seq,
+        policy_version: active_version,
+        policy_generation: active_gen,
+        admitted: false,
+        reason: "key is not in active policy or active rotation overlap window".into(),
+    }
+}
+
+/// Whether `witness_key_id` is authorized to cosign a checkpoint covering
+/// `through_seq` given the witness-policy chain through `through_seq`.
 #[must_use]
 pub fn witness_authorized_for_checkpoint(
     chain: &[ActiveWitnessPolicy],
     through_seq: CommitSeq,
     witness_key_id: &[u8; 32],
 ) -> bool {
+    check_checkpoint_witness(chain, through_seq, witness_key_id).admitted
+}
+
+/// Evaluate whether `signer_key_id` is authorized to sign a document of
+/// `document_kind` for `signer_party` at sequence `at_seq` (`ThirdPartySigned`).
+///
+/// Only the **active** policy generation authorizes new document intake: a
+/// rotated-out key is immediately refused (while documents already committed
+/// keep their recorded immutable grade).
+#[must_use]
+pub fn check_document_signer(
+    chain: &[ActiveWitnessPolicy],
+    at_seq: CommitSeq,
+    signer_key_id: &[u8; 32],
+    document_kind: u8,
+    signer_party: Option<&str>,
+) -> KeyPurposeDecision {
     let Some(active) = chain.last() else {
-        return true;
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: 0,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: None,
+            policy_generation: None,
+            admitted: false,
+            reason: "no active TrustAnchorSet (WitnessPolicy) in book".into(),
+        };
     };
-    if active.record.contains_key_id(witness_key_id) {
-        return true;
+    let version = Some(active.record.wire_version());
+    let generation = Some(active.record.generation);
+    let Some(anchor) = active.record.anchor_by_key_id(signer_key_id) else {
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: 0,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: "key is not present in the active TrustAnchorSet".into(),
+        };
+    };
+    if !anchor.has_purpose(KeyPurpose::DocumentSigner) {
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: "anchor does not carry document_signer purpose".into(),
+        };
     }
-    if let Some(overlap_until) = active.record.overlap_through_seq
-        && through_seq <= overlap_until
-        && let Some(prev) = chain.len().checked_sub(2).and_then(|i| chain.get(i))
+    if anchor.document_kinds.binary_search(&document_kind).is_err() {
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: format!(
+                "anchor `{}` is not authorized to sign document kind tag {document_kind}",
+                anchor.label
+            ),
+        };
+    }
+    let Some(expected_party) = anchor.signer_party.as_deref() else {
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: format!("anchor `{}` lacks a declared signer_party", anchor.label),
+        };
+    };
+    if signer_party != Some(expected_party) {
+        let claimed = signer_party.unwrap_or("<none>");
+        return KeyPurposeDecision {
+            key_id: *signer_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::DocumentSigner,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: format!(
+                "anchor `{}` speaks for party `{expected_party}`, not `{claimed}`",
+                anchor.label
+            ),
+        };
+    }
+    KeyPurposeDecision {
+        key_id: *signer_key_id,
+        anchor_purposes: anchor.purposes,
+        requested: KeyPurpose::DocumentSigner,
+        sequence: at_seq,
+        policy_version: version,
+        policy_generation: generation,
+        admitted: true,
+        reason: format!(
+            "authorized document_signer anchor `{}` for kind {document_kind} and party `{expected_party}`",
+            anchor.label
+        ),
+    }
+}
+
+/// Evaluate whether `connector_key_id` is authorized as an external intake
+/// `connector` key at sequence `at_seq` (foundation for `fa-r8zg.25`).
+#[must_use]
+pub fn check_connector_key(
+    chain: &[ActiveWitnessPolicy],
+    at_seq: CommitSeq,
+    connector_key_id: &[u8; 32],
+) -> KeyPurposeDecision {
+    let Some(active) = chain.last() else {
+        return KeyPurposeDecision {
+            key_id: *connector_key_id,
+            anchor_purposes: 0,
+            requested: KeyPurpose::Connector,
+            sequence: at_seq,
+            policy_version: None,
+            policy_generation: None,
+            admitted: false,
+            reason: "no active TrustAnchorSet (WitnessPolicy) in book".into(),
+        };
+    };
+    let version = Some(active.record.wire_version());
+    let generation = Some(active.record.generation);
+    let Some(anchor) = active.record.anchor_by_key_id(connector_key_id) else {
+        return KeyPurposeDecision {
+            key_id: *connector_key_id,
+            anchor_purposes: 0,
+            requested: KeyPurpose::Connector,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: "key is not present in the active TrustAnchorSet".into(),
+        };
+    };
+    if !anchor.has_purpose(KeyPurpose::Connector) {
+        return KeyPurposeDecision {
+            key_id: *connector_key_id,
+            anchor_purposes: anchor.purposes,
+            requested: KeyPurpose::Connector,
+            sequence: at_seq,
+            policy_version: version,
+            policy_generation: generation,
+            admitted: false,
+            reason: "anchor does not carry connector purpose".into(),
+        };
+    }
+    KeyPurposeDecision {
+        key_id: *connector_key_id,
+        anchor_purposes: anchor.purposes,
+        requested: KeyPurpose::Connector,
+        sequence: at_seq,
+        policy_version: version,
+        policy_generation: generation,
+        admitted: true,
+        reason: format!("authorized connector anchor `{}`", anchor.label),
+    }
+}
+
+/// Evaluate whether `connector_key_id` is authorized as a scoped external
+/// `connector` key for `(connector_name, document_kind, party, account_code)`
+/// at sequence `at_seq` (`fa-r8zg.25`). Every dimension must be explicitly
+/// covered by the anchor's registered [`ConnectorKeyScope`].
+#[must_use]
+pub fn check_connector_transcript_key(
+    chain: &[ActiveWitnessPolicy],
+    at_seq: CommitSeq,
+    connector_key_id: &[u8; 32],
+    connector_name: &str,
+    document_kind: u8,
+    party: &str,
+    account_code: &str,
+) -> KeyPurposeDecision {
+    let base = check_connector_key(chain, at_seq, connector_key_id);
+    if !base.admitted {
+        return base;
+    }
+    let Some(active) = chain.last() else {
+        return base;
+    };
+    let Some(anchor) = active.record.anchor_by_key_id(connector_key_id) else {
+        return base;
+    };
+    let reject = |reason: String| KeyPurposeDecision {
+        key_id: *connector_key_id,
+        anchor_purposes: anchor.purposes,
+        requested: KeyPurpose::Connector,
+        sequence: at_seq,
+        policy_version: base.policy_version,
+        policy_generation: base.policy_generation,
+        admitted: false,
+        reason,
+    };
+    let Some(scope) = &anchor.connector_scope else {
+        return reject(format!(
+            "connector anchor `{}` has no declared connector_scope limiting connector, document kinds, parties, and accounts",
+            anchor.label
+        ));
+    };
+    if scope.connector_name != connector_name {
+        return reject(format!(
+            "connector anchor `{}` is registered for connector `{}`, not `{connector_name}`",
+            anchor.label, scope.connector_name
+        ));
+    }
+    if scope.document_kinds.binary_search(&document_kind).is_err() {
+        return reject(format!(
+            "connector anchor `{}` is not scoped for document kind tag {document_kind} (allowed: {:?})",
+            anchor.label, scope.document_kinds
+        ));
+    }
+    if scope
+        .parties
+        .binary_search_by(|p| p.as_str().cmp(party))
+        .is_err()
     {
-        return prev.record.contains_key_id(witness_key_id);
+        return reject(format!(
+            "connector anchor `{}` is not scoped for party `{party}` (allowed: {:?})",
+            anchor.label, scope.parties
+        ));
     }
-    false
+    if scope
+        .account_codes
+        .binary_search_by(|a| a.as_str().cmp(account_code))
+        .is_err()
+    {
+        return reject(format!(
+            "connector anchor `{}` is not scoped for account `{account_code}` (allowed: {:?})",
+            anchor.label, scope.account_codes
+        ));
+    }
+    KeyPurposeDecision {
+        key_id: *connector_key_id,
+        anchor_purposes: anchor.purposes,
+        requested: KeyPurpose::Connector,
+        sequence: at_seq,
+        policy_version: base.policy_version,
+        policy_generation: base.policy_generation,
+        admitted: true,
+        reason: format!(
+            "authorized connector anchor `{}` for connector `{connector_name}`, kind {document_kind}, party `{party}`, account `{account_code}`",
+            anchor.label
+        ),
+    }
 }
 
 fn recorded_or_conflict<V: asupersync::fs::Vfs + Clone>(
@@ -1034,4 +1928,304 @@ mod tests {
         trailed.push(0);
         assert!(WitnessPolicyRecord::decode(&trailed).is_err());
     }
+}
+
+/// Acceptance test for `fa-r8zg.22`: every key purpose x use pair is evaluated
+/// explicitly, legacy v1 policies decode as `checkpoint_witness` only,
+/// upgrading an old witness key requires a rotation, and planted negatives
+/// (wrong purpose, wrong kind, wrong party, post-rotation key, invalid quorum,
+/// non-canonical v2) all fail closed with structured decision logs.
+#[cfg(test)]
+#[test]
+fn key_purposes_separate_checkpoint_witnesses_from_document_signers() {
+    let evidence_policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let bank_kind = evidence_policy.kind_by_name("BankStatement").unwrap().tag;
+    let invoice_kind = evidence_policy.kind_by_name("Invoice").unwrap().tag;
+    let book = Id128([0x44; 16]);
+
+    let witness_pk = [0x11; 32];
+    let bank_pk = [0x22; 32];
+    let conn_pk = [0x33; 32];
+    let witness_id = witness_signer_key_id(&witness_pk);
+    let bank_id = witness_signer_key_id(&bank_pk);
+    let conn_id = witness_signer_key_id(&conn_pk);
+
+    // 1. Legacy v1 migration: a pure checkpoint-witness policy encodes as v1
+    //    and decodes with `checkpoint_witness` ONLY.
+    let v1_rec = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        1,
+        vec![WitnessAnchor::new(witness_pk, "audit-firm")],
+        None,
+        "Legacy v1 checkpoint witness policy",
+    );
+    assert_eq!(v1_rec.wire_version(), WITNESS_POLICY_VERSION);
+    let v1_bytes = v1_rec.canonical_bytes().unwrap();
+    assert_eq!(u16::from_le_bytes([v1_bytes[0], v1_bytes[1]]), 1);
+    let v1_decoded = WitnessPolicyRecord::decode(&v1_bytes).unwrap();
+    assert_eq!(v1_decoded, v1_rec);
+    assert_eq!(
+        v1_decoded.anchors[0].purposes,
+        KEY_PURPOSE_CHECKPOINT_WITNESS
+    );
+    let v1_active = ActiveWitnessPolicy {
+        policy_digest: v1_rec.policy_digest().unwrap(),
+        canonical_bytes: v1_bytes,
+        record: v1_rec,
+        control_entry: witness_policy_slot_vid(book, 0),
+        recorded_at: CommitSeq(10),
+    };
+    let v1_chain = vec![v1_active.clone()];
+    let d_v1_cw = check_checkpoint_witness(&v1_chain, CommitSeq(11), &witness_id);
+    assert!(d_v1_cw.admitted, "{}", d_v1_cw.log_line());
+    assert_eq!(d_v1_cw.policy_version, Some(1));
+    let d_v1_ds = check_document_signer(
+        &v1_chain,
+        CommitSeq(11),
+        &witness_id,
+        bank_kind,
+        Some("first-national"),
+    );
+    assert!(!d_v1_ds.admitted, "{}", d_v1_ds.log_line());
+    assert_eq!(d_v1_ds.policy_version, Some(1));
+    let d_v1_cn = check_connector_key(&v1_chain, CommitSeq(11), &witness_id);
+    assert!(!d_v1_cn.admitted, "{}", d_v1_cn.log_line());
+
+    // 2. Rotate to v2 policy carrying one key per distinct purpose (quorum=1
+    //    applies ONLY to the 1 checkpoint_witness anchor, NOT total anchors=3).
+    let v2_rec = WitnessPolicyRecord::new(
+        book,
+        1,
+        Some(Oid(v1_active.policy_digest)),
+        1,
+        vec![
+            WitnessAnchor::new(witness_pk, "audit-firm"),
+            WitnessAnchor::document_signer(
+                bank_pk,
+                "first-national-bank",
+                vec![bank_kind],
+                "first-national",
+            ),
+            WitnessAnchor::connector(conn_pk, "plaid-connector"),
+        ],
+        None,
+        "Separate checkpoint witness, bank document signer, and connector keys",
+    );
+    assert_eq!(v2_rec.wire_version(), WITNESS_POLICY_VERSION_V2);
+    assert_eq!(v2_rec.checkpoint_witness_count(), 1);
+    assert!(v2_rec.check(1, Some(&v1_active)).is_ok());
+    let v2_bytes = v2_rec.canonical_bytes().unwrap();
+    assert_eq!(u16::from_le_bytes([v2_bytes[0], v2_bytes[1]]), 2);
+    assert_eq!(WitnessPolicyRecord::decode(&v2_bytes).unwrap(), v2_rec);
+
+    // Quorum > checkpoint_witness_count (even though anchors.len() == 3) MUST fail!
+    let mut bad_quorum = v2_rec.clone();
+    bad_quorum.quorum = 2;
+    assert!(
+        bad_quorum.validate().is_err(),
+        "document_signer and connector anchors must not expand checkpoint quorum"
+    );
+
+    let v2_active = ActiveWitnessPolicy {
+        policy_digest: v2_rec.policy_digest().unwrap(),
+        canonical_bytes: v2_bytes,
+        record: v2_rec,
+        control_entry: witness_policy_slot_vid(book, 1),
+        recorded_at: CommitSeq(20),
+    };
+    let v2_chain = vec![v1_active, v2_active.clone()];
+
+    // 3. Complete 3 purposes x 3 uses matrix: ONLY matching diagonal pairs admit!
+    let keys = [
+        (KeyPurpose::CheckpointWitness, witness_id),
+        (KeyPurpose::DocumentSigner, bank_id),
+        (KeyPurpose::Connector, conn_id),
+    ];
+    for (anchor_purpose, kid) in keys {
+        let cw = check_checkpoint_witness(&v2_chain, CommitSeq(25), &kid);
+        let ds = check_document_signer(
+            &v2_chain,
+            CommitSeq(25),
+            &kid,
+            bank_kind,
+            Some("first-national"),
+        );
+        let cn = check_connector_key(&v2_chain, CommitSeq(25), &kid);
+        for (req_purpose, dec) in [
+            (KeyPurpose::CheckpointWitness, cw),
+            (KeyPurpose::DocumentSigner, ds),
+            (KeyPurpose::Connector, cn),
+        ] {
+            let line = dec.log_line();
+            assert!(
+                line.contains("key_id=")
+                    && line.contains("purposes=[")
+                    && line.contains("requested=")
+                    && line.contains("sequence=25")
+                    && line.contains("decision=")
+                    && line.contains("policy_version=v2"),
+                "incomplete decision log: {line}"
+            );
+            assert_eq!(
+                dec.admitted,
+                anchor_purpose == req_purpose,
+                "matrix mismatch for anchor={anchor_purpose:?} requested={req_purpose:?}: {line}"
+            );
+        }
+    }
+
+    // 4. Planted negatives for document_signer scope: wrong kind, wrong party, missing party.
+    assert!(
+        !check_document_signer(
+            &v2_chain,
+            CommitSeq(25),
+            &bank_id,
+            invoice_kind,
+            Some("first-national"),
+        )
+        .admitted,
+        "bank key scoped to BankStatement must refuse Invoice"
+    );
+    assert!(
+        !check_document_signer(
+            &v2_chain,
+            CommitSeq(25),
+            &bank_id,
+            bank_kind,
+            Some("second-national"),
+        )
+        .admitted,
+        "bank key scoped to first-national must refuse second-national"
+    );
+    assert!(
+        !check_document_signer(&v2_chain, CommitSeq(25), &bank_id, bank_kind, None).admitted,
+        "omitting signer_party must not bypass party scope"
+    );
+
+    // 5. Planted negative: key used after rotation (rotated out of gen 2) is refused
+    //    for document_signer immediately, and for checkpoint_witness after overlap expires.
+    let new_witness_pk = [0x44; 32];
+    let v3_rec = WitnessPolicyRecord::new(
+        book,
+        2,
+        Some(Oid(v2_active.policy_digest)),
+        1,
+        vec![WitnessAnchor::new(new_witness_pk, "new-audit-firm")],
+        Some(CommitSeq(30)),
+        "Rotate out legacy witness and bank signer",
+    );
+    let v3_active = ActiveWitnessPolicy {
+        policy_digest: v3_rec.policy_digest().unwrap(),
+        canonical_bytes: v3_rec.canonical_bytes().unwrap(),
+        record: v3_rec,
+        control_entry: witness_policy_slot_vid(book, 2),
+        recorded_at: CommitSeq(28),
+    };
+    let mut v3_chain = v2_chain;
+    v3_chain.push(v3_active);
+    // Retiring bank signer is refused even inside checkpoint overlap window.
+    assert!(
+        !check_document_signer(
+            &v3_chain,
+            CommitSeq(29),
+            &bank_id,
+            bank_kind,
+            Some("first-national"),
+        )
+        .admitted
+    );
+    // Retiring checkpoint witness works through overlap=30, refused at 31.
+    assert!(check_checkpoint_witness(&v3_chain, CommitSeq(30), &witness_id).admitted);
+    assert!(!check_checkpoint_witness(&v3_chain, CommitSeq(31), &witness_id).admitted);
+
+    // 6. Document-signer-only policy (0 checkpoint witnesses) requires quorum == 0.
+    let bank_only_ok = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        0,
+        vec![WitnessAnchor::document_signer(
+            bank_pk,
+            "first-national-bank",
+            vec![bank_kind],
+            "first-national",
+        )],
+        None,
+        "Document signer only without checkpoint witnesses",
+    );
+    assert!(bank_only_ok.validate().is_ok());
+    let mut bank_only_bad_q = bank_only_ok;
+    bank_only_bad_q.quorum = 1;
+    assert!(bank_only_bad_q.validate().is_err());
+
+    // 7. Malformed purposes / mismatched scope / non-canonical v2 encoding refused.
+    let bad_empty_purpose = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        0,
+        vec![WitnessAnchor::with_purposes(
+            bank_pk,
+            "empty",
+            0,
+            Vec::new(),
+            None,
+        )],
+        None,
+        "empty purpose",
+    );
+    assert!(bad_empty_purpose.validate().is_err());
+
+    let bad_unknown_bit = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        0,
+        vec![WitnessAnchor::with_purposes(
+            bank_pk,
+            "unknown-bit",
+            0b1000,
+            Vec::new(),
+            None,
+        )],
+        None,
+        "unknown purpose bit",
+    );
+    assert!(bad_unknown_bit.validate().is_err());
+
+    let bad_ds_no_kinds = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        0,
+        vec![WitnessAnchor::with_purposes(
+            bank_pk,
+            "no-kinds",
+            KEY_PURPOSE_DOCUMENT_SIGNER,
+            Vec::new(),
+            Some("bank".into()),
+        )],
+        None,
+        "missing kinds",
+    );
+    assert!(bad_ds_no_kinds.validate().is_err());
+
+    let bad_cw_with_party = WitnessPolicyRecord::new(
+        book,
+        0,
+        None,
+        1,
+        vec![WitnessAnchor::with_purposes(
+            witness_pk,
+            "cw-party",
+            KEY_PURPOSE_CHECKPOINT_WITNESS,
+            Vec::new(),
+            Some("bank".into()),
+        )],
+        None,
+        "non-signer with party",
+    );
+    assert!(bad_cw_with_party.validate().is_err());
 }

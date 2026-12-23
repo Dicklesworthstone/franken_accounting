@@ -69,6 +69,15 @@ fn approve(h: &mut Harness, request: &mut Request) {
     ];
 }
 
+/// The same two approvals as an earlier version recorded them.
+fn approve_historically(h: &mut Harness, request: &mut Request) {
+    let digest = request.proposal.proposal_digest().unwrap();
+    request.approvals = vec![
+        h.historical_approval(VId(70), digest),
+        h.historical_approval(VId(71), digest),
+    ];
+}
+
 fn execute(
     h: &mut Harness,
     request: &Request,
@@ -399,7 +408,7 @@ fn legacy_activation_retries_survive_recovery_and_reopen_without_claim_rewrites(
         let reversal = h.reversal_of_entry(target, b"activation-old-reversal");
         write_legacy_entry(&mut h, reversal);
         let mut old = request(&h, kind, b"legacy-activation");
-        approve(&mut h, &mut old);
+        approve_historically(&mut h, &mut old);
         let recorded = write_legacy(&mut h, &old);
         let entry_before = h.db.vertex(recorded.entry).unwrap().unwrap();
         let expected = Recorded {

@@ -660,7 +660,7 @@ fn legacy_rea_retries_refuse_unrecognized_approval_and_plan_envelopes() {
         let approvals = if plan {
             Vec::new()
         } else {
-            vec![h.approve_digest(VId(70), [149; 32]).unwrap()]
+            vec![h.historical_approval(VId(70), [149; 32])]
         };
         legacy_party(&mut h, &req, approvals, plan.then_some(Oid([150; 32])));
         refused_without_publication(&mut h, &req, code::IDEMPOTENCY_CONFLICT);

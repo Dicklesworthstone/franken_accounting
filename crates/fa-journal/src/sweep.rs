@@ -77,10 +77,16 @@ const SWEEP_INDEX_MAGIC: &[u8; 4] = b"FASI";
 const SWEEP_INDEX_PAGE_MAGIC: &[u8; 4] = b"FASP";
 const SWEEP_INDEX_VERSION: u16 = 1;
 
-/// `TimeEvidence.source`: the daemon's clock (plan §7.1a). The only source
-/// this slice admits; `AuthorityDocument` and `SubstrateMarker` land with
-/// their evidence rules (Appendix H R-HLC).
+/// `TimeEvidence.source`: the daemon's clock (plan §7.1a). With
+/// [`SOURCE_COMMAND_CLOCK`] the only sources the kernel admits;
+/// `AuthorityDocument` and `SubstrateMarker` land with their evidence rules
+/// (Appendix H R-HLC).
 pub const SOURCE_DAEMON_CLOCK: u8 = 0;
+
+/// `TimeEvidence.source`: the clock of the host that ran one command (`fa
+/// sweep now` without a daemon, `fa-r8zg.33`). It corroborates two samples of
+/// its own; a daemon corroborates against its startup baseline.
+pub const SOURCE_COMMAND_CLOCK: u8 = 3;
 
 /// `SweepCursor.sweep_kind` / `EntryOrigin::Sweep.sweep_kind`: the expiry
 /// sweep (scheduled reversals take the next kind).
@@ -356,7 +362,7 @@ pub(crate) fn uncorroborated(tick: Tick) -> Refusal {
             tick.observed_utc_ns, tick.entry.0
         ),
         "plan §5.4, §7.1a, §7.6 (automatic effects take time only from a corroborated committed tick)",
-        "journal a newer TimeEvidence tick that its source's monotonic clock corroborates (Book::record_tick or AsyncBook::record_tick with monotonic_ok true, by the caller that holds the clock), then rerun the sweep under it (Book::sweep or AsyncBook::sweep)",
+        "run fa sweep now, which reads this host's clock twice and journals a TimeEvidence tick before it sweeps, or let a fad started with --bootstrap-system do it; a library caller that holds a clock journals a newer tick that its monotonic clock corroborates (Book::record_tick or AsyncBook::record_tick with monotonic_ok true), then reruns the sweep under it (Book::sweep or AsyncBook::sweep)",
     )
 }
 
@@ -592,7 +598,8 @@ pub fn due_holds_with_witness<V: asupersync::fs::Vfs + Clone>(
 #[derive(Clone, Debug)]
 pub struct TickRequest {
     pub observed_utc_ns: u64,
-    /// `TimeEvidence.source`; this slice admits [`SOURCE_DAEMON_CLOCK`].
+    /// `TimeEvidence.source`; the kernel admits [`SOURCE_DAEMON_CLOCK`] and
+    /// [`SOURCE_COMMAND_CLOCK`].
     pub source: u8,
     pub monotonic_ok: bool,
     pub principal_ref: VId,
@@ -677,16 +684,16 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     req: TickRequest,
 ) -> Outcome<Ticked> {
-    if req.source != SOURCE_DAEMON_CLOCK {
+    if !matches!(req.source, SOURCE_DAEMON_CLOCK | SOURCE_COMMAND_CLOCK) {
         return Ok(Err(Refusal::new(
             code::CLASS_NOT_IMPLEMENTED,
             exit::REFUSAL,
             format!(
-                "tick source {} is registered but this slice admits only DaemonClock (0)",
+                "tick source {} is registered but the kernel admits only DaemonClock (0) and CommandClock (3)",
                 req.source
             ),
             "plan §7.1a (TimeEvidence sources), Appendix H R-HLC",
-            "journal the daemon clock's observation; AuthorityDocument and SubstrateMarker ticks land with their evidence rules",
+            "journal the daemon's or the command's own clock observation; AuthorityDocument and SubstrateMarker ticks land with their evidence rules",
         )));
     }
     let initial_proposal = tick_proposal(book, &req);
@@ -1694,7 +1701,9 @@ pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
             Ok(None) => break,
             Ok(Some(batch)) => {
                 let done = batch.remaining == 0;
-                let current = fa_policy::current(&req.capability, batch.recorded_at);
+                let current = batch
+                    .recorded_at
+                    .map_or(Ok(()), |seq| fa_policy::current(&req.capability, seq));
                 out.reversals.push(batch);
                 if let Err(denial) = current {
                     out.stopped = Some(policy::refusal(&denial));
@@ -3639,10 +3648,13 @@ mod tests {
         assert_eq!(reversed.minted.len(), 1);
         assert_eq!(reversed.minted[0].0, target);
         let reversal = reversed.minted[0].1;
+        let recorded_at = reversed
+            .recorded_at
+            .expect("minted reversal batch committed");
+        assert!(reversed.cursor_entry.is_some());
         let root = env.db.vertex(reversal.vid).unwrap().unwrap();
-        assert_eq!(root.created_at, reversed.recorded_at);
-        let canonical =
-            crate::entry_storage::decode_at(&env.db, &root, reversed.recorded_at).unwrap();
+        assert_eq!(root.created_at, recorded_at);
+        let canonical = crate::entry_storage::decode_at(&env.db, &root, recorded_at).unwrap();
         assert_eq!(canonical.entry_ref(root.vid), reversal);
         assert_eq!(canonical.proposal.legs.len(), 512);
         assert!(crate::entry_storage::is_stored_entry_payload(
@@ -3662,9 +3674,7 @@ mod tests {
             .vertices()
             .unwrap()
             .into_iter()
-            .find(|row| {
-                row.labels == vec![label::ENTRY_FRAGMENT] && row.created_at == reversed.recorded_at
-            })
+            .find(|row| row.labels == vec![label::ENTRY_FRAGMENT] && row.created_at == recorded_at)
             .unwrap();
         let mut changed = bytes(&fragment, property::FA_PAYLOAD, "fragment").unwrap();
         changed[0] ^= 1;

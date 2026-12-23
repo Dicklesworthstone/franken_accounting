@@ -208,6 +208,9 @@ pub async fn upload_verified_external_document<V: Vfs + Clone, B: Vfs + Clone>(
         capability.holder(),
         None,
     )?;
+    if let Some(ref att) = admitted.connector_attestation {
+        crate::evidence::stage_connector_attestation(&mut batch, book, att)?;
+    }
     let commit = cx.commit();
     commit.checkpoint().map_err(WriteTxnError::Interrupted)?;
     if let Err(error) = store.put(&commit, &locator, &admitted.document.bytes).await {

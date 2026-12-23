@@ -530,7 +530,7 @@ mod outcome_keys {
             let mut h = harness_legacy();
             let request = request(&h, b"role-altered-envelope", true);
             let approvals = if plan.is_none() {
-                vec![h.approve_digest(VId(70), [11; 32]).unwrap()]
+                vec![h.historical_approval(VId(70), [11; 32])]
             } else {
                 Vec::new()
             };

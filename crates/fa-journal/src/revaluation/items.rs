@@ -96,7 +96,17 @@ pub(super) fn population<V: Vfs + Clone>(
                 }
                 continue;
             }
-            if !entry.proposal.class.carries_open_items()
+            if crate::carrying::is_carrying_transfer(&entry.proposal) {
+                if ordinal == 0 {
+                    // Leg 0 is the authenticated source-relief leg of a Law 12 CarryingTransfer.
+                    continue;
+                }
+                if ordinal != 1 {
+                    return Ok(Err(unsupported(
+                        "CarryingTransfer only establishes a foreign open item on leg ordinal 1",
+                    )));
+                }
+            } else if !entry.proposal.class.carries_open_items()
                 || entry.proposal.base_totals.as_ref().is_none_or(|total| {
                     !matches!(
                         FxLawId::from_oid(&total.fx_law_oid),
@@ -370,6 +380,67 @@ pub(super) fn recognized_release<V: Vfs + Clone>(
     if let Err(refusal) =
         release_index.covers_valuation_account(&original.proposal, source, route, &mut work)
     {
+        return Ok(Err(refusal));
+    }
+    recognition.recognized.extend(path);
+    Ok(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recognized_carrying_transfer_valuation<V: Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    vid: VId,
+    entry: &Entry,
+    source: VId,
+    route: &FxRevaluationRoute,
+    base_unit: UnitId,
+    recognition: &mut ReleaseRecognition,
+) -> Outcome<()> {
+    if recognition.recognized.contains(&vid) {
+        return Ok(Ok(()));
+    }
+    let mut original = entry.clone();
+    let mut seen = BTreeSet::new();
+    let mut path = vec![vid];
+    while original.proposal.class == EntryClass::REVERSAL {
+        let [link] = original.proposal.supersession.as_slice() else {
+            return Ok(Err(invalid(
+                "carrying-transfer valuation reversal has an ambiguous target",
+            )));
+        };
+        if link.kind != SupersessionKind::Reverses || !seen.insert(link.target.vid) {
+            return Ok(Err(invalid(
+                "carrying-transfer valuation reversal lineage cycles",
+            )));
+        }
+        recognition.lineage_entries_read += 1;
+        let Some((parent, _)) = crate::post::read_entry_at(db, link.target.vid, at)? else {
+            return Ok(Err(invalid(
+                "carrying-transfer valuation reversal target is missing",
+            )));
+        };
+        if parent.entry_digest != link.target.entry_digest
+            || !crate::post::exact_side_swap(&parent.proposal, &original.proposal)
+        {
+            return Ok(Err(invalid(
+                "carrying-transfer valuation reversal differs from its recorded target",
+            )));
+        }
+        if recognition.recognized.contains(&link.target.vid) {
+            recognition.recognized.extend(path);
+            return Ok(Ok(()));
+        }
+        path.push(link.target.vid);
+        original = parent;
+    }
+    let valuation_accounts = BTreeSet::from([route.valuation_account]);
+    if let Err(refusal) = crate::carrying::carrying_transfer_valuation_shape(
+        &original.proposal,
+        base_unit,
+        source,
+        &valuation_accounts,
+    ) {
         return Ok(Err(refusal));
     }
     recognition.recognized.extend(path);

@@ -985,7 +985,7 @@ fn original_legacy_recurring_controls_remain_readable_and_retryable_after_durabl
         let cap = capability();
         let name = "legacy-recurring";
         let planned = plan(&h, spec(&h, name, "2026-03-31", "2026-04-30"), &cap);
-        let approval = h.approve_transition(planned.proposal_digest().unwrap());
+        let approval = h.historical_approval(APPROVER, planned.proposal_digest().unwrap());
         let (creation, cancellation) =
             write_legacy_recurring(&mut h, &planned, approval, cancelled);
         let ctx = h.ctx();

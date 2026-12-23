@@ -1353,7 +1353,7 @@ pub fn retention_cut<V: asupersync::fs::Vfs + Clone>(
             subject.0
         ),
         "plan §8.5; Appendix H R-ERASE (substrate erasure tombstones not live; interim: ErasureCut refused)",
-        "place a legal hold if the record must be pinned (`fa document hold place`), or use a governed RedactedView for disclosure (`fa document view`)",
+        "place a legal hold if the record must be pinned (`fa document hold place`), or use a governed RedactedView for disclosure (`fa document redact`)",
     )))
 }
 
@@ -1495,7 +1495,7 @@ impl TestEnv {
             role: 0,
         };
         self.runtime
-            .block_on(async move { crate::policy::record_approval(db, &ctx, book, req).await })
+            .block_on(crate::signed_approval::approve(db, &ctx, book, req, None))
             .expect("kernel")
             .expect("approved")
             .approval()

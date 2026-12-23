@@ -493,7 +493,7 @@ fn registration_retries_reject_nonempty_approval_or_plan_envelopes() {
             let mut h = harness_legacy();
             let request = request(&h, kind, b"registration-altered-envelope");
             let approvals = if plan.is_none() {
-                vec![h.approve_digest(VId(70), [11; 32]).unwrap()]
+                vec![h.historical_approval(VId(70), [11; 32])]
             } else {
                 Vec::new()
             };
@@ -1000,7 +1000,7 @@ mod dimension_lifecycle {
                 setup(&mut h, true);
                 let request = request(&h, kind, b"dimension-altered-envelope");
                 let approvals = if plan.is_none() {
-                    vec![h.approve_digest(VId(70), [11; 32]).unwrap()]
+                    vec![h.historical_approval(VId(70), [11; 32])]
                 } else {
                     Vec::new()
                 };

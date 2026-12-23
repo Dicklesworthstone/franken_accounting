@@ -300,10 +300,9 @@ pub mod code {
     /// of possession, or a rotation the current key did not endorse
     /// (plan §14.5, fa-kae).
     pub const PRINCIPAL_KEY: &str = "FA-REF-204";
-    /// An approval's signature does not establish its principal's key: a
-    /// keyed principal's approval unsigned or signed by another key, or a
-    /// signed approval by a principal with no registered key (plan §14.5,
-    /// fa-kae).
+    /// An approval's signature does not establish its principal's key: the
+    /// approval is unsigned, is signed by another key, or its principal has
+    /// no registered key (plan §14.5, fa-kae, fa-z46b).
     pub const APPROVAL_SIGNATURE: &str = "FA-REF-205";
     /// An attestation's signer does not establish its principal's key: a
     /// keyed principal attesting without its current key, or a signer for
@@ -519,6 +518,12 @@ pub mod code {
     /// A posting leg uses a unit version on or after its registered precision
     /// successor's effective cutover date (plan §4.4; bead fa-thp).
     pub const UNIT_SUPERSEDED: &str = "FA-REF-214";
+    /// A fixed-asset lifecycle or reporting-framework law refuses the action:
+    /// depreciation or further events after full retirement, US GAAP
+    /// impairment reversal, framework switching, unposted prior-period
+    /// depreciation, or out-of-order lifecycle reversal (plan §6.3, §8.5;
+    /// bead fa-r8zg.40).
+    pub const ASSET_LIFECYCLE: &str = "FA-REF-219";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).
