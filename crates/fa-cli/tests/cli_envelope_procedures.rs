@@ -5775,7 +5775,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "EUR",
     ]);
     let old_unit = doc(&old_proof)
-        .get("parameters")
+        .get("claim")
         .and_then(|p| int(p, "unit"))
         .expect("old proof unit");
 
@@ -5790,7 +5790,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "2026-03-31",
     ]);
     let dated_pre_unit = doc(&dated_pre_proof)
-        .get("parameters")
+        .get("claim")
         .and_then(|p| int(p, "unit"))
         .expect("dated pre proof unit");
     assert_eq!(
@@ -5809,7 +5809,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "2026-04-30",
     ]);
     let dated_post_unit = doc(&dated_post_proof)
-        .get("parameters")
+        .get("claim")
         .and_then(|p| int(p, "unit"))
         .expect("dated post proof unit");
     assert!(
