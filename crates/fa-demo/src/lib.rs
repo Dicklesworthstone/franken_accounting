@@ -29,6 +29,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use fa::SigningKey;
 use fa::book::{Book, BookError, BookKeys, Entropy};
 use fa_journal::{
     AccountSpec, Approved, BookSpec, Capability, Document, PostRequest, Refusal, RunBody,
@@ -256,25 +257,68 @@ fn derive_seeds(scenario: Scenario, seed: u64) -> (u64, u64, Id128) {
     )
 }
 
-fn spec_row(
-    code: &str,
-    name: &str,
-    account_type: AccountType,
-    is_leaf: bool,
-    unit_policy: UnitPolicy,
-    parent_code: Option<&str>,
-) -> AccountSpec {
-    let normal_balance = account_type.normal_balance().unwrap_or(0);
-    AccountSpec {
-        code: code.to_string(),
-        name: name.to_string(),
-        account_type: account_type.0,
-        normal_balance,
-        is_leaf,
-        unit_policy,
-        parent_code: parent_code.map(str::to_string),
-        limit: None,
+/// Parse `AccountSpec` rows directly from an embedded chart template JSON
+/// (`templates/charts/*.json`) so `fa-demo` never drifts from shipped
+/// templates or their contra `normal_balance` declarations (`fa-r8zg.51`).
+fn template_accounts(text: &str, base_unit: UnitId) -> Vec<AccountSpec> {
+    let doc = fa_verbs::json::parse(text).expect("embedded chart template parses as JSON");
+    let accounts = doc
+        .get("accounts")
+        .and_then(fa_verbs::json::Json::as_arr)
+        .expect("embedded chart template has accounts array");
+    let mut out = Vec::with_capacity(accounts.len());
+    for row in accounts {
+        let code = row
+            .get("code")
+            .and_then(fa_verbs::json::Json::as_str)
+            .expect("template account code")
+            .to_string();
+        let name = row
+            .get("name")
+            .and_then(fa_verbs::json::Json::as_str)
+            .expect("template account name")
+            .to_string();
+        let type_name = row
+            .get("type")
+            .and_then(fa_verbs::json::Json::as_str)
+            .expect("template account type");
+        let (account_type, default_normal) = AccountType::ALL
+            .iter()
+            .find(|(_, n, _, _)| *n == type_name)
+            .map(|(tag, _, _, nb)| (*tag, *nb))
+            .unwrap_or_else(|| panic!("unknown account type `{type_name}` in template"));
+        let normal_balance = match row.get("normal_balance") {
+            None | Some(fa_verbs::json::Json::Null) => default_normal,
+            Some(fa_verbs::json::Json::Str(side)) if side == "debit" => 0,
+            Some(fa_verbs::json::Json::Str(side)) if side == "credit" => 1,
+            other => panic!("invalid normal_balance {other:?} on account `{code}`"),
+        };
+        let is_leaf = row
+            .get("leaf")
+            .and_then(fa_verbs::json::Json::as_bool)
+            .unwrap_or(true);
+        let unit_policy = match row.get("unit").and_then(fa_verbs::json::Json::as_str) {
+            None | Some("any") => UnitPolicy::AnyUnit,
+            Some("any-currency") => UnitPolicy::AnyCurrency,
+            Some("base") => UnitPolicy::Single(base_unit),
+            Some(other) => panic!("unsupported template unit `{other}` on account `{code}`"),
+        };
+        let parent_code = row
+            .get("parent")
+            .and_then(fa_verbs::json::Json::as_str)
+            .map(str::to_string);
+        out.push(AccountSpec {
+            code,
+            name,
+            account_type,
+            normal_balance,
+            is_leaf,
+            unit_policy,
+            parent_code,
+            limit: None,
+        });
     }
+    out
 }
 
 /// The `(code, role)` pairs a chart template's accounts carry (its
@@ -308,729 +352,16 @@ fn template_roles(text: &str) -> Result<Vec<(String, String)>, DemoError> {
     Ok(roles)
 }
 
-/// The `us-gaap-smb` chart of accounts matching `templates/charts/us-gaap-smb.json`.
+/// The `us-gaap-smb` chart of accounts parsed directly from `templates/charts/us-gaap-smb.json`.
 #[must_use]
 pub fn us_gaap_smb_accounts(base_unit: UnitId) -> Vec<AccountSpec> {
-    let any = UnitPolicy::AnyUnit;
-    let base = UnitPolicy::Single(base_unit);
-    use AccountType as T;
-    vec![
-        spec_row("1", "Assets", T::ASSET, false, any, None),
-        spec_row(
-            "1000",
-            "Cash and cash equivalents",
-            T::ASSET,
-            false,
-            any,
-            Some("1"),
-        ),
-        spec_row(
-            "1010",
-            "Operating checking",
-            T::ASSET,
-            true,
-            base,
-            Some("1000"),
-        ),
-        spec_row("1020", "Savings", T::ASSET, true, base, Some("1000")),
-        spec_row("1030", "Petty cash", T::ASSET, true, base, Some("1000")),
-        spec_row(
-            "1200",
-            "Accounts receivable",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1250",
-            "Allowance for credit losses (contra-asset)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row("1300", "Inventory", T::ASSET, true, base, Some("1")),
-        spec_row("1400", "Prepaid expenses", T::ASSET, true, base, Some("1")),
-        spec_row(
-            "1500",
-            "Property and equipment",
-            T::ASSET,
-            false,
-            any,
-            Some("1"),
-        ),
-        spec_row("1510", "Equipment", T::ASSET, true, base, Some("1500")),
-        spec_row(
-            "1520",
-            "Furniture and fixtures",
-            T::ASSET,
-            true,
-            base,
-            Some("1500"),
-        ),
-        spec_row("1530", "Vehicles", T::ASSET, true, base, Some("1500")),
-        spec_row(
-            "1590",
-            "Accumulated depreciation (contra-asset)",
-            T::ASSET,
-            true,
-            base,
-            Some("1500"),
-        ),
-        spec_row("1900", "Other assets", T::ASSET, true, base, Some("1")),
-        spec_row("2", "Liabilities", T::LIABILITY, false, any, None),
-        spec_row(
-            "2000",
-            "Accounts payable",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2100",
-            "Credit cards payable",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2200",
-            "Accrued liabilities",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2300",
-            "Sales tax payable",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2400",
-            "Payroll liabilities",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2500",
-            "Deferred revenue",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2600",
-            "Income taxes payable",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row("2700", "Notes payable", T::LIABILITY, true, base, Some("2")),
-        spec_row("3", "Equity", T::EQUITY, false, any, None),
-        spec_row(
-            "3000",
-            "Owner's capital or common stock",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3100",
-            "Additional paid-in capital",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3200",
-            "Retained earnings",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3300",
-            "Owner's draws or dividends",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row("4", "Revenue", T::REVENUE, false, any, None),
-        spec_row("4000", "Sales revenue", T::REVENUE, true, base, Some("4")),
-        spec_row("4100", "Service revenue", T::REVENUE, true, base, Some("4")),
-        spec_row(
-            "4500",
-            "Sales returns and discounts (contra-revenue)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row("4900", "Other income", T::REVENUE, true, base, Some("4")),
-        spec_row("5", "Cost of goods sold", T::EXPENSE, false, any, None),
-        spec_row(
-            "5000",
-            "Cost of goods sold",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5100",
-            "Freight and delivery in",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row("6", "Operating expenses", T::EXPENSE, false, any, None),
-        spec_row("6000", "Rent", T::EXPENSE, true, base, Some("6")),
-        spec_row(
-            "6100",
-            "Salaries and wages",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row("6150", "Payroll taxes", T::EXPENSE, true, base, Some("6")),
-        spec_row("6200", "Utilities", T::EXPENSE, true, base, Some("6")),
-        spec_row("6300", "Insurance", T::EXPENSE, true, base, Some("6")),
-        spec_row("6400", "Office supplies", T::EXPENSE, true, base, Some("6")),
-        spec_row(
-            "6500",
-            "Professional fees",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row(
-            "6600",
-            "Advertising and marketing",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row(
-            "6700",
-            "Depreciation expense",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row(
-            "6800",
-            "Bank and merchant fees",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row(
-            "6900",
-            "Travel and meals",
-            T::EXPENSE,
-            true,
-            base,
-            Some("6"),
-        ),
-        spec_row("7", "Other expenses", T::EXPENSE, false, any, None),
-        spec_row(
-            "7000",
-            "Interest expense",
-            T::EXPENSE,
-            true,
-            base,
-            Some("7"),
-        ),
-        spec_row(
-            "7100",
-            "Income tax expense",
-            T::EXPENSE,
-            true,
-            base,
-            Some("7"),
-        ),
-    ]
+    template_accounts(US_GAAP_SMB_TEXT, base_unit)
 }
 
-/// The `us-bank-call-report` chart of accounts matching `templates/charts/us-bank-call-report.json`.
+/// The `us-bank-call-report` chart of accounts parsed directly from `templates/charts/us-bank-call-report.json`.
 #[must_use]
 pub fn us_bank_call_report_accounts(base_unit: UnitId) -> Vec<AccountSpec> {
-    let any = UnitPolicy::AnyUnit;
-    let base = UnitPolicy::Single(base_unit);
-    use AccountType as T;
-    vec![
-        spec_row("1", "Assets (Schedule RC)", T::ASSET, false, any, None),
-        spec_row(
-            "1110",
-            "Noninterest-bearing balances and currency and coin (RC 1.a)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1120",
-            "Interest-bearing balances (RC 1.b)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1210",
-            "Held-to-maturity securities (RC 2.a)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1220",
-            "Available-for-sale debt securities (RC 2.b)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1230",
-            "Equity securities with readily determinable fair values not held for trading (RC 2.c)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1310",
-            "Federal funds sold (RC 3.a)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1320",
-            "Securities purchased under agreements to resell (RC 3.b)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1410",
-            "Loans and leases held for sale (RC 4.a)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1420",
-            "Loans and leases held for investment (RC 4.b)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1430",
-            "Allowance for credit losses on loans and leases (RC 4.c, contra-asset)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1500",
-            "Trading assets (RC 5)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1600",
-            "Premises and fixed assets (RC 6)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1700",
-            "Other real estate owned (RC 7)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1800",
-            "Investments in unconsolidated subsidiaries and associated companies (RC 8)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1850",
-            "Direct and indirect investments in real estate ventures (RC 9)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1900",
-            "Intangible assets (RC 10)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "1950",
-            "Other assets (RC 11)",
-            T::ASSET,
-            true,
-            base,
-            Some("1"),
-        ),
-        spec_row(
-            "2",
-            "Liabilities (Schedule RC)",
-            T::LIABILITY,
-            false,
-            any,
-            None,
-        ),
-        spec_row(
-            "2110",
-            "Deposits in domestic offices: noninterest-bearing (RC 13.a.1)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2120",
-            "Deposits in domestic offices: interest-bearing (RC 13.a.2)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2210",
-            "Federal funds purchased (RC 14.a)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2220",
-            "Securities sold under agreements to repurchase (RC 14.b)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2300",
-            "Trading liabilities (RC 15)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2400",
-            "Other borrowed money (RC 16)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2500",
-            "Subordinated notes and debentures (RC 19)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "2600",
-            "Other liabilities (RC 20)",
-            T::LIABILITY,
-            true,
-            base,
-            Some("2"),
-        ),
-        spec_row(
-            "3",
-            "Equity capital (Schedule RC)",
-            T::EQUITY,
-            false,
-            any,
-            None,
-        ),
-        spec_row(
-            "3100",
-            "Perpetual preferred stock and related surplus (RC 23)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3200",
-            "Common stock (RC 24)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row("3300", "Surplus (RC 25)", T::EQUITY, true, base, Some("3")),
-        spec_row(
-            "3400",
-            "Retained earnings (RC 26.a)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3500",
-            "Accumulated other comprehensive income (RC 26.b)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3600",
-            "Other equity capital components (RC 26.c)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "3700",
-            "Noncontrolling interests in consolidated subsidiaries (RC 27.b)",
-            T::EQUITY,
-            true,
-            base,
-            Some("3"),
-        ),
-        spec_row(
-            "4",
-            "Interest and noninterest income (Schedule RI)",
-            T::REVENUE,
-            false,
-            any,
-            None,
-        ),
-        spec_row(
-            "4110",
-            "Interest and fee income on loans (RI 1.a)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4140",
-            "Interest income on balances due from depository institutions (RI 1.d)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4150",
-            "Interest and dividend income on securities (RI 1.e)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4170",
-            "Interest income on federal funds sold and securities purchased under agreements to resell (RI 1.g)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4510",
-            "Income from fiduciary activities (RI 5.a)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4520",
-            "Service charges on deposit accounts (RI 5.b)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4530",
-            "Trading revenue (RI 5.c)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4590",
-            "Other noninterest income (RI 5.l)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4610",
-            "Realized gains (losses) on held-to-maturity securities (RI 6.a)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "4620",
-            "Realized gains (losses) on available-for-sale debt securities (RI 6.b)",
-            T::REVENUE,
-            true,
-            base,
-            Some("4"),
-        ),
-        spec_row(
-            "5",
-            "Interest and noninterest expense (Schedule RI)",
-            T::EXPENSE,
-            false,
-            any,
-            None,
-        ),
-        spec_row(
-            "5210",
-            "Interest on deposits (RI 2.a)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5220",
-            "Expense of federal funds purchased and securities sold under agreements to repurchase (RI 2.b)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5230",
-            "Interest on trading liabilities and other borrowed money (RI 2.c)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5240",
-            "Interest on subordinated notes and debentures (RI 2.d)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5400",
-            "Provision for credit losses (RI 4)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5710",
-            "Salaries and employee benefits (RI 7.a)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5720",
-            "Expenses of premises and fixed assets (RI 7.b)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5730",
-            "Goodwill impairment losses (RI 7.c.1)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5740",
-            "Amortization expense and impairment losses for other intangible assets (RI 7.c.2)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5790",
-            "Other noninterest expense (RI 7.d)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-        spec_row(
-            "5900",
-            "Applicable income taxes (RI 9)",
-            T::EXPENSE,
-            true,
-            base,
-            Some("5"),
-        ),
-    ]
+    template_accounts(US_BANK_CALL_REPORT_TEXT, base_unit)
 }
 
 fn add_doc(
@@ -1171,6 +502,34 @@ fn post_proposal(
     Ok(posted.entry_ref())
 }
 
+/// A demo approver's signing key. It derives from the public book id so the
+/// demo reproduces byte for byte; it is not a secret, and a signature under
+/// it proves nothing about who signed.
+fn demo_signing_key(book_id: Id128, approver: VId) -> SigningKey {
+    SigningKey::from_seed(&domain_digest(
+        b"fa:demo:principal-key:v1",
+        &[&book_id.0, &approver.0.to_le_bytes()],
+    ))
+}
+
+/// Approve `digest` as `approver` does: register the approver's key (once;
+/// a repeat finds it recorded), then sign.
+fn approve_signed(book: &mut Book, approver: VId, digest: [u8; 32]) -> Result<Approved, DemoError> {
+    let cap = Capability::embedded(approver, &["approve"])
+        .map_err(|e| BookError::KeyFile(e.to_string()))?;
+    let key = demo_signing_key(book.context().book_id, approver);
+    let day = DateDay::from_ymd(2026, 1, 1).map_err(|e| BookError::KeyFile(format!("{e:?}")))?;
+    book.register_principal_key(
+        cap.clone(),
+        &key,
+        None,
+        day,
+        format!("demo:principal-key:{:032x}", approver.0).as_bytes(),
+        "Register the demo approver's signing key",
+    )??;
+    Ok(book.approve_signed(cap, digest, &key)??)
+}
+
 fn two_principal_approvals(
     book: &mut Book,
     proposal: &EntryPayload,
@@ -1182,10 +541,7 @@ fn two_principal_approvals(
         .map_err(fa_journal::KernelError::Model)?;
     let mut out = Vec::with_capacity(2);
     for p in [approver_1, approver_2] {
-        let cap =
-            Capability::embedded(p, &["approve"]).map_err(|e| BookError::KeyFile(e.to_string()))?;
-        let approved: Approved = book.approve(cap, digest)??;
-        out.push(approved.approval());
+        out.push(approve_signed(book, p, digest)?.approval());
     }
     Ok(out)
 }
@@ -1300,13 +656,7 @@ pub fn init_dir(
         format!("demo:lock:FY2026-OPEN:s{seed}").as_bytes(),
     )??;
     let lock_digest = book.plan_digest(&lock_plan)??;
-    let lock_approval = book
-        .approve(
-            Capability::embedded(operator, &["approve"])
-                .map_err(|e| BookError::KeyFile(e.to_string()))?,
-            lock_digest,
-        )??
-        .approval();
+    let lock_approval = approve_signed(&mut book, operator, lock_digest)?.approval();
     book.transition_planned(
         &lock_plan,
         PeriodTransition::Lock,
@@ -1804,9 +1154,7 @@ pub fn init_dir(
         format!("demo:p02:lock:s{seed}").as_bytes(),
     )??;
     let lock_digest = book.plan_digest(&lock_plan)??;
-    let auditor_approve_cap = Capability::embedded(auditor, &["approve"])
-        .map_err(|e| BookError::KeyFile(e.to_string()))?;
-    let lock_approval: Approved = book.approve(auditor_approve_cap, lock_digest)??;
+    let lock_approval = approve_signed(&mut book, auditor, lock_digest)?;
     let p02_lk = book.transition_planned(
         &lock_plan,
         PeriodTransition::Lock,

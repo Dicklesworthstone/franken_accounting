@@ -64,8 +64,31 @@ fn retail_seed_7_is_byte_deterministic_across_runs() {
 fn all_scenarios_initialize_verify_and_trigger_planted_lantern_findings() {
     let units = UnitRegistry::embedded().expect("units");
     let usd = units.lookup("USD").expect("USD");
-    assert_eq!(us_gaap_smb_accounts(usd).len(), 52);
-    assert_eq!(us_bank_call_report_accounts(usd).len(), 58);
+    let smb = us_gaap_smb_accounts(usd);
+    let bank = us_bank_call_report_accounts(usd);
+    assert_eq!(smb.len(), 52);
+    assert_eq!(bank.len(), 59);
+    // Shipped contra accounts preserve their template normal_balance (fa-r8zg.51).
+    for (code, expected_side) in [("1250", 1), ("1590", 1), ("3300", 0), ("4500", 0)] {
+        let acc = smb
+            .iter()
+            .find(|a| a.code == code)
+            .unwrap_or_else(|| panic!("smb account {code}"));
+        assert_eq!(
+            acc.normal_balance, expected_side,
+            "smb {code} normal_balance"
+        );
+    }
+    for (code, expected_side) in [("1430", 1), ("1690", 1)] {
+        let acc = bank
+            .iter()
+            .find(|a| a.code == code)
+            .unwrap_or_else(|| panic!("bank account {code}"));
+        assert_eq!(
+            acc.normal_balance, expected_side,
+            "bank {code} normal_balance"
+        );
+    }
 
     for scenario in Scenario::ALL {
         let dir = temp_dir(scenario.as_str()).join("book");
