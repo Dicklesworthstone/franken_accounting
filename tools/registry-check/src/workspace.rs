@@ -806,3 +806,555 @@ pub(crate) fn check_scoreboard_open_beads(
     }
     Ok(())
 }
+
+/// Whether a public `Book` / `ReadScope` method name is a journal-reading report,
+/// verification, export, or explanation entry point that MUST be listed in
+/// `registries/readers.toml` (bead `fa-r8zg.21`).
+fn is_public_report_entry_point(name: &str) -> bool {
+    if name.starts_with("trial_balance")
+        || name.starts_with("functional_trial_balance")
+        || name.starts_with("period_activity")
+        || name == "activity_range"
+        || name.starts_with("balance_as_of")
+        || name.starts_with("summary_trial_balance")
+        || name == "summary_certificate_status"
+        || name.starts_with("statement")
+        || name.starts_with("functional_statement")
+        || name.starts_with("custom_statement")
+        || name.starts_with("functional_custom_statement")
+        || name.starts_with("equity_roll_forward")
+        || name.starts_with("cash_flow")
+        || name.starts_with("indirect_cash_flow")
+        || name == "read_split_cash_flow"
+        || name == "split_cash_flow"
+        || matches!(
+            name,
+            "regulatory_schedule" | "xbrl_report_inputs" | "part370_book" | "originally_reported"
+        )
+        || name.starts_with("consolidation")
+        || name.starts_with("functional_consolidation")
+        || name.starts_with("effective_date_aging")
+        || name.starts_with("due_date_aging")
+        || name.starts_with("reconcile_effective_date_aging")
+        || name.starts_with("reconcile_due_date_aging")
+        || name.starts_with("reconcile_aging_portfolio")
+        || name.starts_with("aging_portfolio")
+        || name.starts_with("open_items")
+        || name == "lots"
+        || name.starts_with("general_ledger")
+        || name.starts_with("roll_forward")
+        || name.starts_with("explain_")
+        || name == "ledger_diff"
+        || name.starts_with("superseded_by")
+        || name.starts_with("query_native")
+        || name == "query_certificate_status"
+        || name == "rea_snapshot"
+        || name.starts_with("materialize_registers")
+        || name.starts_with("advance_registers")
+        || name.starts_with("advance_functional_registers")
+        || name.starts_with("rebuild_registers")
+        || name.starts_with("rebuild_functional_registers")
+        || name == "fold_period"
+        || name == "fold_periods"
+        || name.starts_with("verify_")
+        || name.starts_with("prepare_year_end_close")
+        || name.starts_with("prepare_fx_")
+        || matches!(
+            name,
+            "translate_fx_period"
+                | "remeasure_fx_period"
+                | "checkpoint"
+                | "checkpoints"
+                | "witness_checkpoint"
+                | "export_proof"
+                | "export_suffix"
+                | "format_journal"
+                | "export_document_disclosure"
+                | "export_evidence_disclosure"
+                | "flow_of_funds_exhibit"
+                | "fiscal_receivables"
+                | "fiscal_procedures"
+                | "materialize_scenario"
+                | "materialize_scenario_intent_source"
+                | "materialize_scenario_batch_source"
+                | "run_in_scenario"
+                | "run_batch_in_scenario"
+                | "scenario_diff"
+                | "match_bank_statement"
+                | "match_three_way"
+                | "match_three_way_documents"
+                | "reconcile_bank_statement"
+                | "reconcile_bank_statement_with_outstanding"
+                | "bank_reconciliation_status"
+                | "bank_confirmation_status"
+                | "bank_match_history"
+                | "verify_bank_reconciliation_checkpoint"
+        )
+        || (name.starts_with("produce_") && name.contains("bundle"))
+        || name.starts_with("run_procedure")
+        || name.starts_with("procedure_certificate_status")
+        || name.starts_with("diff_statement_certificates")
+        || name.starts_with("compare_statement_certificates")
+        || name.starts_with("diff_equity_roll_forward_certificates")
+        || name.starts_with("compare_equity_roll_forward_certificates")
+    {
+        return true;
+    }
+    if (name.starts_with("certify_") || name.starts_with("replay_"))
+        && !name.contains("access_log")
+        && !name.contains("external_feed")
+        && !name.contains("finding_")
+        && !name.contains("parent_trial_balance")
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract all `pub fn <name>(` identifiers from a Rust source file.
+fn extract_pub_fns(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        let rest = if let Some(r) = trimmed.strip_prefix("pub fn ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("pub async fn ") {
+            r
+        } else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Verify `registries/readers.toml` covers every public report entry point on
+/// `Book` / `ReadScope` (and interop disclosures), has no phantom entry points,
+/// and stays 1-to-1 with `fa_model::reader_closure::RegisteredReader::id`
+/// (bead `fa-r8zg.21`).
+pub fn check_readers_registry(
+    root: &Path,
+    readers: &fa_registry::readers::ReadersRegistry,
+) -> Result<usize, String> {
+    let book_dir = root.join("crates/fa/src/book");
+    if !book_dir.is_dir() {
+        return Ok(readers.readers.len());
+    }
+    let scan_files = [
+        "crates/fa/src/book/reports_aging.rs",
+        "crates/fa/src/book/sweeps_statements.rs",
+        "crates/fa/src/book/registers_bundles.rs",
+        "crates/fa/src/book/verify_forensics.rs",
+        "crates/fa/src/book/closing_settlement.rs",
+        "crates/fa/src/book/read_scope.rs",
+        "crates/fa/src/book/schema_rea.rs",
+        "crates/fa/src/book/posting.rs",
+        "crates/fa/src/book/bank_custody.rs",
+        "crates/fa/src/book/authority_close.rs",
+        "crates/fa/src/scenario.rs",
+        "crates/fa/src/document_disclosure.rs",
+        "crates/fa/src/evidence_disclosure.rs",
+    ];
+    let mut all_pub_fns = BTreeSet::new();
+    let mut discovered_report_fns = BTreeSet::new();
+    for rel in scan_files {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for name in extract_pub_fns(&text) {
+            if is_public_report_entry_point(&name) {
+                discovered_report_fns.insert(name.clone());
+            }
+            all_pub_fns.insert(name);
+        }
+    }
+
+    let registered = readers.all_entry_points();
+    let missing: Vec<&str> = discovered_report_fns
+        .iter()
+        .map(String::as_str)
+        .filter(|ep| !registered.contains(ep))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "readers.toml: public report entry point(s) missing a [[reader]] row: {}",
+            missing.join(", ")
+        ));
+    }
+
+    let phantom: Vec<&str> = registered
+        .iter()
+        .copied()
+        .filter(|ep| !all_pub_fns.contains(*ep))
+        .collect();
+    if !phantom.is_empty() {
+        return Err(format!(
+            "readers.toml: entry_point(s) not found as public report functions in crates/fa/src: {}",
+            phantom.join(", ")
+        ));
+    }
+
+    // Cross-check 1-to-1 parity with `crates/fa-model/src/reader_closure.rs`.
+    let rc_path = root.join("crates/fa-model/src/reader_closure.rs");
+    if rc_path.is_file() {
+        let rc_text =
+            fs::read_to_string(&rc_path).map_err(|e| format!("{}: {e}", rc_path.display()))?;
+        let mut model_ids = BTreeSet::new();
+        let mut in_id_fn = false;
+        for line in rc_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("pub const fn id(self)") {
+                in_id_fn = true;
+                continue;
+            }
+            if in_id_fn {
+                if trimmed == "}" {
+                    break;
+                }
+                if let Some((_, rhs)) = trimmed.split_once("=> \"")
+                    && let Some((id, _)) = rhs.split_once('"')
+                {
+                    model_ids.insert(id.to_string());
+                }
+            }
+        }
+        let toml_ids: BTreeSet<String> = readers.readers.iter().map(|r| r.id.clone()).collect();
+        if model_ids != toml_ids {
+            return Err(format!(
+                "readers.toml and fa-model::reader_closure::RegisteredReader disagree: in_toml_only={:?}, in_model_only={:?}",
+                toml_ids.difference(&model_ids).collect::<Vec<_>>(),
+                model_ids.difference(&toml_ids).collect::<Vec<_>>(),
+            ));
+        }
+    }
+
+    Ok(discovered_report_fns.len())
+}
+
+/// Extract a JSON string value for `"key": "value"` inside a flat JSON object slice.
+fn json_object_str_field(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut rest = obj;
+    while let Some(pos) = rest.find(&needle) {
+        let after_key = rest[pos + needle.len()..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            rest = &rest[pos + needle.len()..];
+            continue;
+        };
+        let after_colon = after_colon.trim_start();
+        let chars = after_colon.strip_prefix('"').map(str::chars)?;
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if escaped {
+                match ch {
+                    '"' | '\\' | '/' => out.push(ch),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Extract a JSON boolean value for `"key": true|false` inside a flat JSON object slice.
+fn json_object_bool_field(obj: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let mut rest = obj;
+    while let Some(pos) = rest.find(&needle) {
+        let after_key = rest[pos + needle.len()..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            rest = &rest[pos + needle.len()..];
+            continue;
+        };
+        let val = after_colon.trim_start();
+        if val.starts_with("true") {
+            return Some(true);
+        }
+        if val.starts_with("false") {
+            return Some(false);
+        }
+        return None;
+    }
+    None
+}
+
+/// Split the `"accounts": [ { ... }, ... ]` array of a chart template JSON into
+/// individual `{ ... }` object slices, respecting string quoting and escaping.
+fn extract_chart_account_objects(file: &str, text: &str) -> Result<Vec<String>, String> {
+    let key_pos = text
+        .find("\"accounts\"")
+        .ok_or_else(|| format!("{file}: missing `accounts` array"))?;
+    let after_key = &text[key_pos + "\"accounts\"".len()..];
+    let bracket_offset = after_key
+        .find('[')
+        .ok_or_else(|| format!("{file}: `accounts` is not a JSON array"))?;
+    let body = &after_key[bracket_offset + 1..];
+
+    let mut objects = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in body.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if brace_depth == 0 {
+                    obj_start = Some(idx);
+                }
+                brace_depth += 1;
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err(format!("{file}: unbalanced `}}` in `accounts`"));
+                }
+                brace_depth -= 1;
+                if brace_depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    objects.push(body[start..=idx].to_string());
+                }
+            }
+            ']' if brace_depth == 0 => return Ok(objects),
+            _ => {}
+        }
+    }
+    Err(format!("{file}: unterminated `accounts` array"))
+}
+
+const CONTRA_NAME_TOKENS: &[&str] = &[
+    "contra",
+    "accumulated",
+    "allowance",
+    "returns",
+    "draws",
+    "treasury",
+];
+
+/// Validate one shipped chart template (`fa-r8zg.51`): every leaf whose name
+/// contains a contra-indicator word (`contra`, `accumulated`, `allowance`,
+/// `returns`, `draws`, `treasury` on word boundaries, so `contract` is not
+/// flagged) MUST explicitly declare `"normal_balance": "debit"|"credit"`,
+/// unless it supplies a non-empty `"normal_balance_reason"`.
+pub(crate) fn check_chart_template_contra_sides(file: &str, text: &str) -> Result<usize, String> {
+    let objects = extract_chart_account_objects(file, text)?;
+    if objects.is_empty() {
+        return Err(format!("{file}: `accounts` array is empty"));
+    }
+    let mut checked = 0usize;
+    for obj in &objects {
+        let code = json_object_str_field(obj, "code")
+            .ok_or_else(|| format!("{file}: account object missing `code`: {obj}"))?;
+        let name = json_object_str_field(obj, "name").unwrap_or_else(|| code.clone());
+        let is_leaf = json_object_bool_field(obj, "leaf").unwrap_or(true);
+        if !is_leaf {
+            continue;
+        }
+        checked += 1;
+        if let Some(side) = json_object_str_field(obj, "normal_balance")
+            && side != "debit"
+            && side != "credit"
+        {
+            return Err(format!(
+                "{file}: leaf `{code}` (`{name}`) has invalid `normal_balance` `{side}` (expected `debit` or `credit`)"
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        let matched_token = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|tok| CONTRA_NAME_TOKENS.contains(tok));
+        if let Some(token) = matched_token {
+            let has_side = json_object_str_field(obj, "normal_balance")
+                .is_some_and(|s| s == "debit" || s == "credit");
+            let has_reason = json_object_str_field(obj, "normal_balance_reason")
+                .is_some_and(|r| !r.trim().is_empty());
+            if !has_side && !has_reason {
+                return Err(format!(
+                    "{file}: leaf `{code}` (`{name}`) contains contra indicator `{token}` without explicit `normal_balance` or non-empty `normal_balance_reason`"
+                ));
+            }
+        }
+    }
+    Ok(checked)
+}
+
+/// Validate every shipped chart template under `templates/charts/*.json`
+/// (`fa-r8zg.51`).
+pub(crate) fn check_shipped_chart_contra_sides(root: &Path) -> Result<usize, String> {
+    let dir = root.join("templates/charts");
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!(
+            "{}: no shipped chart templates found",
+            dir.display()
+        ));
+    }
+    let mut total_leaves = 0usize;
+    for path in paths {
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("chart.json");
+        total_leaves += check_chart_template_contra_sides(label, &text)?;
+    }
+    Ok(total_leaves)
+}
+
+/// Verify that every `naive_reference` row in `registries/procedure_oracles.toml`
+/// resolves to a live `pub fn <name>` in `crates/fa-reference/src/lantern.rs`
+/// (`fa-r8zg.45`).
+pub(crate) fn check_procedure_oracle_functions(
+    root: &Path,
+    oracles: &fa_registry::procedure_oracles::ProcedureOracles,
+) -> Result<usize, String> {
+    let lantern_path = root.join("crates/fa-reference/src/lantern.rs");
+    if !lantern_path.is_file() {
+        return Ok(0);
+    }
+    let text = fs::read_to_string(&lantern_path)
+        .map_err(|e| format!("{}: {e}", lantern_path.display()))?;
+    let pub_fns = extract_pub_fns(&text);
+    let mut checked = 0usize;
+    for row in &oracles.rows {
+        if let Some(func) = &row.function {
+            let fn_name = func
+                .strip_prefix("fa_reference::lantern::")
+                .ok_or_else(|| format!("procedure_oracles.toml: bad function path `{func}`"))?;
+            if !pub_fns.iter().any(|name| name == fn_name) {
+                return Err(format!(
+                    "procedure_oracles.toml: procedure `{}` cites `{func}`, which is not a `pub fn` in crates/fa-reference/src/lantern.rs",
+                    row.procedure
+                ));
+            }
+            checked += 1;
+        }
+    }
+    Ok(checked)
+}
+
+/// Verify every activated `[[slo]]` row in `registries/slo.toml` (`fa-r8zg.44`):
+/// 1. Its cited `benchmark` artifact exists on disk, hashes to `manifest_blake3`,
+///    and matches the ledger witness (catches altered samples).
+/// 2. The artifact's `git_commit` resolves in git history and is an ancestor of
+///    `HEAD` (refuses non-ancestor or fabricated commits).
+/// 3. Recomputing every gating `[[target]]` clause from the artifact's retained
+///    raw samples and scale witness produces `SloPublishedState::MeasuredMeetsTarget`
+///    (never trusts a stored verdict).
+pub(crate) fn check_activated_slo_artifacts(
+    root: &Path,
+    slo: &fa_registry::g0::SloRegistry,
+    artifacts: &EvidenceArtifacts,
+) -> Result<usize, String> {
+    let activated_rows: Vec<&fa_registry::g0::SloRow> =
+        slo.rows.iter().filter(|r| r.activated).collect();
+    if activated_rows.is_empty() {
+        return Ok(0);
+    }
+    if !root.join(".git").exists() {
+        return Err(format!(
+            "activated SLO verification requires a git repository at {}",
+            root.display()
+        ));
+    }
+    let head = git_rev_parse_commit(root, "HEAD")?
+        .ok_or_else(|| format!("unable to resolve HEAD commit in {}", root.display()))?;
+
+    for row in &activated_rows {
+        let Some(art_id) = row.artifact.as_deref() else {
+            return Err(format!(
+                "slo.toml: activated row `{}` (`{}`) cites no benchmark artifact",
+                row.id, row.name
+            ));
+        };
+        let Some(art) = artifacts.get(art_id) else {
+            return Err(format!(
+                "slo.toml: activated row `{}` (`{}`) cites unknown artifact `{art_id}`",
+                row.id, row.name
+            ));
+        };
+        let full_path = root.join(&art.manifest_path);
+        let bytes = fs::read(&full_path).map_err(|e| {
+            format!(
+                "slo.toml: activated row `{}` artifact `{art_id}` missing manifest `{}`: {e}",
+                row.id, art.manifest_path
+            )
+        })?;
+        let actual_blake3 = fa_registry::evidence_artifacts::blake3_hex(&bytes);
+        if actual_blake3 != art.manifest_blake3 {
+            return Err(format!(
+                "slo.toml: activated row `{}` artifact `{art_id}` altered manifest `{}` (expected blake3 {}, got {actual_blake3})",
+                row.id, art.manifest_path, art.manifest_blake3
+            ));
+        }
+        let manifest_text = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("slo.toml: artifact `{art_id}` invalid UTF-8: {e}"))?;
+        fa_registry::evidence_artifacts::verify_manifest_text(manifest_text, art)
+            .map_err(|e| format!("slo.toml: activated row `{}`: {e}", row.id))?;
+
+        let Some(resolved) = git_rev_parse_commit(root, &art.git_commit)? else {
+            return Err(format!(
+                "slo.toml: activated row `{}` artifact `{art_id}` git_commit `{}` does not exist in git history",
+                row.id, art.git_commit
+            ));
+        };
+        if !git_is_ancestor(root, &resolved, &head)? {
+            return Err(format!(
+                "slo.toml: activated row `{}` artifact `{art_id}` git_commit `{}` is not an ancestor of HEAD ({head})",
+                row.id, art.git_commit
+            ));
+        }
+
+        let judgement = fa_registry::g0::recompute_slo_row_state(row, artifacts, &slo.rows);
+        if judgement.state != fa_registry::g0::SloPublishedState::MeasuredMeetsTarget {
+            return Err(format!(
+                "slo.toml: activated row `{}` (`{}`) recomputed state is `{}`: {}",
+                row.id,
+                row.name,
+                judgement.state.label(),
+                judgement.reason
+            ));
+        }
+    }
+    Ok(activated_rows.len())
+}

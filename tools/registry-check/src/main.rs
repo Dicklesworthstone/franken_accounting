@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode as ProcessExitCode;
 
 use fa_registry::account_roles::AccountRoles;
+use fa_registry::company_years::CompanyYearsRegistry;
 use fa_registry::disclosure_policies::DisclosurePolicies;
 use fa_registry::document_stores::DocumentStores;
 use fa_registry::evidence_artifacts::{
@@ -34,9 +35,13 @@ use fa_registry::g0::{
 use fa_registry::holidays::HolidayCalendars;
 use fa_registry::intake_sources::IntakeSources;
 use fa_registry::invariants::Invariants;
+use fa_registry::known_dead_ends::KnownDeadEndsRegistry;
 use fa_registry::lantern_calibration::LanternCalibration;
 use fa_registry::mutants::MutantLedger;
+use fa_registry::procedure_coverage::ProcedureCoverage;
+use fa_registry::procedure_oracles::ProcedureOracles;
 use fa_registry::procedures::Procedures;
+use fa_registry::readers::ReadersRegistry;
 use fa_registry::reason_codes::ReasonCodes;
 use fa_registry::redaction_contracts::RedactionContracts;
 use fa_registry::refusal_catalog::RefusalCatalog;
@@ -69,7 +74,7 @@ pub use workspace::{
     ArtifactFreshnessRow, G0Report, G0Row, G0Status, check_artifact_producers,
     check_bench_manifest_pins, check_bench_manifest_pins_with_beads,
     check_evidence_artifact_freshness, check_g0_report, check_live_invariant_checkers,
-    check_no_orphaned_integration_tests,
+    check_no_orphaned_integration_tests, check_readers_registry,
 };
 
 #[cfg(test)]
@@ -77,12 +82,13 @@ use docs_and_costs::{parse_iso_date_days, scan_text_for_bead_ids};
 #[cfg(test)]
 use schemas::IMMUTABLE_REFUSALS;
 use schemas::{check_nested_schema, check_shipped_capabilities_verb_parity};
-#[cfg(test)]
-use workspace::git_rev_parse_commit;
 use workspace::{
-    check_open_bead_owners, check_proof_lane_artifacts, check_scoreboard_open_beads,
+    check_activated_slo_artifacts, check_open_bead_owners, check_procedure_oracle_functions,
+    check_proof_lane_artifacts, check_scoreboard_open_beads, check_shipped_chart_contra_sides,
     load_open_beads,
 };
+#[cfg(test)]
+use workspace::{check_chart_template_contra_sides, git_rev_parse_commit};
 
 /// Closed capability-op vocabulary (`crates/fa-policy/src/op.rs`).
 pub(crate) const REGISTERED_OPS: &[&str] = &[
@@ -119,6 +125,7 @@ const EXPECTED_REGISTRIES: &[&str] = &[
     "checker_index.toml",
     "claims_lint.toml",
     "commodity_laws.toml",
+    "company_years.toml",
     "constitution.toml",
     "conversion_laws.toml",
     "disclosure_policies.toml",
@@ -135,15 +142,19 @@ const EXPECTED_REGISTRIES: &[&str] = &[
     "intake_sources.toml",
     "intents.toml",
     "invariants.toml",
+    "known_dead_ends.toml",
     "lantern_calibration.toml",
     "limits.toml",
     "lot_laws.toml",
     "mutants.toml",
     "operation_costs.toml",
     "period_states.toml",
+    "procedure_coverage.toml",
+    "procedure_oracles.toml",
     "procedures.toml",
     "proof_lanes.toml",
     "proportional_post_laws.toml",
+    "readers.toml",
     "reason_codes.toml",
     "redaction_contracts.toml",
     "refusal_catalog.toml",
@@ -236,6 +247,11 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let _holidays = HolidayCalendars::embedded().map_err(|e| e.to_string())?;
     let _intake = IntakeSources::embedded().map_err(|e| e.to_string())?;
     let _procedures = Procedures::embedded().map_err(|e| e.to_string())?;
+    let _procedure_coverage = ProcedureCoverage::embedded().map_err(|e| e.to_string())?;
+    let _procedure_oracles = ProcedureOracles::embedded().map_err(|e| e.to_string())?;
+    let _readers = ReadersRegistry::embedded().map_err(|e| e.to_string())?;
+    let _known_dead_ends = KnownDeadEndsRegistry::embedded().map_err(|e| e.to_string())?;
+    let _company_years = CompanyYearsRegistry::embedded().map_err(|e| e.to_string())?;
     let _reasons = ReasonCodes::embedded().map_err(|e| e.to_string())?;
     let _roles = AccountRoles::embedded().map_err(|e| e.to_string())?;
     let _redaction = RedactionContracts::embedded().map_err(|e| e.to_string())?;
@@ -375,9 +391,20 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let _supersession_kinds = SupersessionKinds::parse(&read("supersession_kinds.toml")?, &classes)
         .map_err(|e| e.to_string())?;
     let procedures = Procedures::from_text(&read("procedures.toml")?).map_err(|e| e.to_string())?;
+    let _procedure_coverage =
+        ProcedureCoverage::from_text(&read("procedure_coverage.toml")?, &procedures)
+            .map_err(|e| e.to_string())?;
+    let procedure_oracles =
+        ProcedureOracles::from_text(&read("procedure_oracles.toml")?, &procedures)?;
+    check_procedure_oracle_functions(root, &procedure_oracles)?;
+    let readers = ReadersRegistry::parse(&read("readers.toml")?).map_err(|e| e.to_string())?;
+    check_readers_registry(root, &readers)?;
     let calibration =
         LanternCalibration::from_text(&read("lantern_calibration.toml")?, &procedures)
             .map_err(|e| e.to_string())?;
+    calibration
+        .verify_all_procedures_accounted_for(&procedures)
+        .map_err(|e| e.to_string())?;
     let _tracing_laws =
         TracingLaws::parse(&read("tracing_laws.toml")?, &procedures).map_err(|e| e.to_string())?;
     let _fx_laws = FxLaws::parse(&read("fx_laws.toml")?, &classes).map_err(|e| e.to_string())?;
@@ -402,12 +429,19 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
         &calibration,
     )
     .map_err(|e| e.to_string())?;
+    let _activated_slos_checked =
+        check_activated_slo_artifacts(root, &slo_reg, &evidence_artifacts)?;
     let unwired =
         UnwiredModules::from_text(&read("unwired_modules.toml")?).map_err(|e| e.to_string())?;
+    let known_dead_ends =
+        KnownDeadEndsRegistry::parse(&read("known_dead_ends.toml")?).map_err(|e| e.to_string())?;
+    let _company_years =
+        CompanyYearsRegistry::parse(&read("company_years.toml")?).map_err(|e| e.to_string())?;
     let open_beads = load_open_beads(root);
     if let Some(ref open_beads) = open_beads {
         check_open_bead_owners(open_beads, &unwired, &proof_lanes)?;
     }
+    known_dead_ends.validate(&today_utc_ymd(), open_beads.as_ref())?;
     let claims_config =
         ClaimsLintConfig::parse(&read("claims_lint.toml")?).map_err(|e| e.to_string())?;
 
@@ -544,6 +578,7 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     }
 
     let _g0 = check_g0_report(root)?;
+    let _chart_leaves_checked = check_shipped_chart_contra_sides(root)?;
     let _derived_checked =
         check_operation_costs_derived_objects(root, &read("operation_costs.toml")?)?;
     let _producers_checked = check_artifact_producers(root, &evidence_artifacts)?;
@@ -602,6 +637,25 @@ fn default_workspace_root() -> PathBuf {
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
+}
+
+/// Convert the current UTC wall-clock day to an ISO `YYYY-MM-DD` string using
+/// Howard Hinnant's exact civil-from-days integer algorithm (zero chrono).
+fn today_utc_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn escape_json_str(s: &str) -> String {

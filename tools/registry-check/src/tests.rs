@@ -1019,8 +1019,8 @@ fn mcp_exclusion_tier_taxonomy_and_negative_controls() {
 
     // Planted negative control 6: a verb subcommand mapped to neither [[mcp.tool]] nor [[mcp.excluded]] fails G0.
     let unmapped = verbs_text.replacen(
-        "subcommands = [\"recurring\", \"asset\", \"sweep\", \"recognize\"]",
-        "subcommands = [\"recurring\", \"asset\", \"sweep\", \"recognize\", \"planted-unmapped\"]",
+        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\"]",
+        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\", \"planted-unmapped\"]",
         1,
     );
     let err = check_mcp_exclusions(&unmapped, open_beads.as_ref())
@@ -1396,5 +1396,866 @@ fn autotests_false_refuses_orphaned_integration_tests() {
     assert!(
         err.contains("planted_orphan.rs") && err.contains("orphaned integration test"),
         "{err}"
+    );
+}
+
+/// Acceptance test for `fa-r8zg.21`: every public report entry point on `Book`
+/// and `ReadScope` has a `[[reader]]` row in `registries/readers.toml`, stays
+/// 1-to-1 with `fa_model::reader_closure::RegisteredReader`, and removing any
+/// reader row causes `check_readers_registry` to fail naming the uncovered
+/// public report entry point.
+#[test]
+fn every_public_report_entry_point_has_a_reader_row() {
+    let root = default_workspace_root();
+    let readers = ReadersRegistry::parse(
+        &fs::read_to_string(root.join("registries/readers.toml")).expect("read readers.toml"),
+    )
+    .expect("parse readers.toml");
+    let covered = check_readers_registry(&root, &readers)
+        .expect("every public report entry point must have a [[reader]] row");
+    assert!(
+        covered >= 100,
+        "expected >= 100 public report entry points covered, saw {covered}"
+    );
+
+    // Planted negative: remove one reader row (`tb_functional`) and prove
+    // check_readers_registry fails naming `functional_trial_balance`.
+    let mut pruned = readers.clone();
+    pruned.readers.retain(|r| r.id != "tb_functional");
+    let err = check_readers_registry(&root, &pruned)
+        .expect_err("removing a reader row must fail check_readers_registry");
+    assert!(
+        err.contains("functional_trial_balance") && err.contains("missing a [[reader]] row"),
+        "expected missing entry point error, got: {err}"
+    );
+
+    // Planted negative 2: phantom entry point not defined in crates/fa/src must fail.
+    let mut phantom = readers;
+    phantom.readers[0]
+        .entry_points
+        .push("nonexistent_report_surface".into());
+    let err2 = check_readers_registry(&root, &phantom)
+        .expect_err("phantom entry_point in readers.toml must fail");
+    assert!(
+        err2.contains("nonexistent_report_surface"),
+        "expected phantom entry point error, got: {err2}"
+    );
+}
+
+/// Acceptance test for `fa-r8zg.42`: every procedure in `registries/procedures.toml`
+/// declares its required record kinds and minimum counts in the dedicated
+/// `registries/procedure_coverage.toml` registry (keeping `procedures.toml`
+/// byte-identical for historical certificate replay), and removing any procedure's
+/// declaration fails `ProcedureCoverage::from_text` naming that procedure.
+#[test]
+fn every_procedure_declares_its_required_records() {
+    let root = default_workspace_root();
+    let procedures_text =
+        fs::read_to_string(root.join("registries/procedures.toml")).expect("read procedures.toml");
+    let coverage_text = fs::read_to_string(root.join("registries/procedure_coverage.toml"))
+        .expect("read procedure_coverage.toml");
+    let procedures = Procedures::from_text(&procedures_text).expect("parse procedures.toml");
+    let coverage = ProcedureCoverage::from_text(&coverage_text, &procedures)
+        .expect("every procedure must declare its required records");
+    assert_eq!(coverage.rows.len(), procedures.rows.len());
+    for proc_row in &procedures.rows {
+        let cov_row = coverage
+            .get(&proc_row.id)
+            .unwrap_or_else(|| panic!("procedure `{}` missing coverage declaration", proc_row.id));
+        assert!(
+            !cov_row.requirements.is_empty(),
+            "procedure `{}` has empty requirements",
+            proc_row.id
+        );
+    }
+
+    // Planted negative: omit one registered procedure (`graph.related_party_exposure`)
+    // and confirm registry validation fails naming it.
+    let needle = "[[coverage]]\nprocedure = \"graph.related_party_exposure\"\n";
+    let start = coverage_text
+        .find(needle)
+        .expect("graph.related_party_exposure block present");
+    let rest = &coverage_text[start + needle.len()..];
+    let end = rest
+        .find("\n[[coverage]]")
+        .map_or(coverage_text.len(), |offset| start + needle.len() + offset);
+    let pruned = format!("{}{}", &coverage_text[..start], &coverage_text[end..]);
+    let err = ProcedureCoverage::from_text(&pruned, &procedures)
+        .expect_err("omitting a procedure's coverage declaration must fail");
+    assert!(
+        err.to_string().contains("graph.related_party_exposure"),
+        "expected missing procedure name in error, got: {err}"
+    );
+}
+
+/// Acceptance test for `fa-r8zg.51`: every shipped chart template under
+/// `templates/charts/*.json` must explicitly declare `normal_balance` on any
+/// leaf whose name indicates a contra, accumulated, allowance, returns, draws,
+/// or treasury account (unless the row supplies a non-empty reason), and
+/// removing `normal_balance` from `1590` fails the check naming `1590`.
+#[test]
+fn a_shipped_contra_account_must_declare_its_side() {
+    let root = default_workspace_root();
+    let leaves = check_shipped_chart_contra_sides(&root)
+        .expect("all shipped chart templates must declare contra account sides");
+    assert!(
+        leaves >= 80,
+        "expected >= 80 leaf accounts across the three shipped templates, got {leaves}"
+    );
+
+    // Planted negative 1: remove `normal_balance` from 1590 (Accumulated depreciation)
+    // in us-gaap-smb.json; check must fail naming 1590.
+    let smb_path = root.join("templates/charts/us-gaap-smb.json");
+    let smb_text = fs::read_to_string(&smb_path).expect("read us-gaap-smb.json");
+    let broken_1590 = smb_text.replacen(
+        "\"code\": \"1590\", \"name\": \"Accumulated depreciation (contra-asset)\", \"type\": \"Asset\", \"normal_balance\": \"credit\",",
+        "\"code\": \"1590\", \"name\": \"Accumulated depreciation (contra-asset)\", \"type\": \"Asset\",",
+        1,
+    );
+    assert_ne!(
+        broken_1590, smb_text,
+        "fixture must mutate 1590 normal_balance"
+    );
+    let err = check_chart_template_contra_sides("us-gaap-smb.json", &broken_1590)
+        .expect_err("removing normal_balance from 1590 must fail");
+    assert!(
+        err.contains("1590") && (err.contains("accumulated") || err.contains("contra")),
+        "expected error naming 1590 and indicator token, got: {err}"
+    );
+
+    // Planted negative 2: remove `normal_balance` from 4500 (Sales returns) in us-gaap-smb.json.
+    let broken_4500 = smb_text.replacen(
+        "\"code\": \"4500\", \"name\": \"Sales returns and discounts (contra-revenue)\", \"type\": \"Revenue\", \"normal_balance\": \"debit\",",
+        "\"code\": \"4500\", \"name\": \"Sales returns and discounts (contra-revenue)\", \"type\": \"Revenue\",",
+        1,
+    );
+    assert_ne!(broken_4500, smb_text);
+    let err_4500 = check_chart_template_contra_sides("us-gaap-smb.json", &broken_4500)
+        .expect_err("removing normal_balance from 4500 must fail");
+    assert!(err_4500.contains("4500"), "{err_4500}");
+
+    // Planted negative 3: remove `normal_balance` from 1430 (Allowance) in us-bank-call-report.json.
+    let bank_text = fs::read_to_string(root.join("templates/charts/us-bank-call-report.json"))
+        .expect("read us-bank-call-report.json");
+    let broken_1430 = bank_text.replacen(
+        "\"code\": \"1430\", \"name\": \"Allowance for credit losses on loans and leases (RC 4.c, contra-asset)\", \"type\": \"Asset\", \"normal_balance\": \"credit\",",
+        "\"code\": \"1430\", \"name\": \"Allowance for credit losses on loans and leases (RC 4.c, contra-asset)\", \"type\": \"Asset\",",
+        1,
+    );
+    assert_ne!(broken_1430, bank_text);
+    let err_1430 = check_chart_template_contra_sides("us-bank-call-report.json", &broken_1430)
+        .expect_err("removing normal_balance from 1430 must fail");
+    assert!(err_1430.contains("1430"), "{err_1430}");
+
+    // Escape-hatch control: an account with an explicit non-empty `normal_balance_reason`
+    // passes without `normal_balance`; whitespace-only reason fails.
+    let reasoned = r#"{"accounts":[{"code":"3500","name":"Accumulated other comprehensive income","type":"Equity","normal_balance_reason":"Standard credit-normal equity component"}]}"#;
+    check_chart_template_contra_sides("reasoned.json", reasoned)
+        .expect("explicit non-empty normal_balance_reason must be admitted");
+    let blank_reason = r#"{"accounts":[{"code":"3500","name":"Accumulated other comprehensive income","type":"Equity","normal_balance_reason":"   "}]}"#;
+    assert!(
+        check_chart_template_contra_sides("blank.json", blank_reason).is_err(),
+        "blank normal_balance_reason must be refused"
+    );
+}
+
+/// Acceptance test for `fa-r8zg.49`: every row in `registries/known_dead_ends.toml`
+/// requires a live `owner_bead` and an unexpired ISO `expires_on` date; missing
+/// owners, closed owners, expired dates, malformed dates, and unregistered dead
+/// ends each fail validation by name.
+#[test]
+fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
+    let root = default_workspace_root();
+    let text = fs::read_to_string(root.join("registries/known_dead_ends.toml"))
+        .expect("read known_dead_ends.toml");
+    let reg = KnownDeadEndsRegistry::parse(&text).expect("parse known_dead_ends.toml");
+    assert!(
+        reg.required_tasks.len() >= 12,
+        "expected all 12 required tasks registered"
+    );
+    assert!(
+        reg.final_by_design.len() >= 3,
+        "expected intentionally final states documented"
+    );
+    assert!(
+        !reg.known_dead_ends.is_empty(),
+        "expected known dead ends parsed"
+    );
+
+    let open = load_open_beads(&root).expect("load .beads/issues.jsonl");
+    reg.validate("2026-12-22", Some(&open))
+        .expect("real workspace known_dead_ends.toml must be valid on 2026-12-22");
+
+    // Planted negative 1: expired date fails naming the dead end and expiry date.
+    let expired_err = reg
+        .validate("2027-02-01", Some(&open))
+        .expect_err("expired known_dead_end must fail");
+    assert!(
+        expired_err.contains("expired on 2027-01-31"),
+        "expected expiry message, got: {expired_err}"
+    );
+
+    // Planted negative 2: closed owner bead fails naming the bead and dead end.
+    let mut open_without_31 = open.clone();
+    open_without_31.remove("fa-r8zg.31");
+    let closed_err = reg
+        .validate("2026-12-22", Some(&open_without_31))
+        .expect_err("dead end owned by closed bead must fail");
+    assert!(
+        closed_err.contains("fa-r8zg.31")
+            && closed_err.contains("fx_receipt_party_blocks_year_close"),
+        "expected closed owner error, got: {closed_err}"
+    );
+
+    // Planted negative 3: missing owner_bead fails parse.
+    let no_owner = text.replacen("owner_bead = \"fa-r8zg.31\"\n", "", 1);
+    let no_owner_err =
+        KnownDeadEndsRegistry::parse(&no_owner).expect_err("missing owner_bead must fail");
+    assert!(
+        no_owner_err.contains("owner_bead"),
+        "expected missing owner_bead error, got: {no_owner_err}"
+    );
+
+    // Planted negative 4: invalid calendar date fails parse.
+    let bad_date = text.replacen(
+        "expires_on = \"2027-01-31\"",
+        "expires_on = \"2027-02-30\"",
+        1,
+    );
+    assert!(
+        KnownDeadEndsRegistry::parse(&bad_date).is_err(),
+        "invalid calendar date must be refused"
+    );
+
+    // Planted negative 5: unregistered newly discovered dead end fails check.
+    let unreg_err = reg
+        .check_discovered_dead_ends(&[
+            "fx_receipt_party_blocks_year_close",
+            "brand_new_unregistered_dead_end",
+        ])
+        .expect_err("unregistered dead end must fail");
+    assert!(
+        unreg_err.contains("brand_new_unregistered_dead_end"),
+        "expected unregistered dead end id, got: {unreg_err}"
+    );
+
+    // Positive control: registered dead end + final_by_design pass.
+    reg.check_discovered_dead_ends(&[
+        "fx_receipt_party_blocks_year_close",
+        "locked_period_without_case",
+    ])
+    .expect("known dead end and final_by_design must be admitted");
+}
+
+/// Acceptance test for `fa-r8zg.45`: every procedure in `registries/procedures.toml`
+/// has either a live independent naive reference function in
+/// `crates/fa-reference/src/lantern.rs` or a recorded `property_check` reason
+/// and alternative check; missing rows, blank reasons, and phantom function
+/// references each fail validation by name.
+#[test]
+fn every_procedure_has_a_naive_form_or_a_recorded_reason() {
+    let root = default_workspace_root();
+    let procedures_text =
+        fs::read_to_string(root.join("registries/procedures.toml")).expect("read procedures.toml");
+    let oracles_text = fs::read_to_string(root.join("registries/procedure_oracles.toml"))
+        .expect("read procedure_oracles.toml");
+    let procedures = Procedures::from_text(&procedures_text).expect("parse procedures.toml");
+    let oracles = ProcedureOracles::from_text(&oracles_text, &procedures)
+        .expect("every procedure must declare a naive form or recorded reason");
+    assert_eq!(oracles.rows.len(), procedures.rows.len());
+    let live_naive = check_procedure_oracle_functions(&root, &oracles)
+        .expect("every naive_reference function must exist in fa-reference/src/lantern.rs");
+    assert!(
+        live_naive >= 35,
+        "expected >= 35 live naive reference functions, got {live_naive}"
+    );
+
+    // Planted negative 1: remove one procedure (`payroll.ghost`) -> fails naming it.
+    let needle = "[[oracle]]\nprocedure = \"payroll.ghost\"\n";
+    let start = oracles_text
+        .find(needle)
+        .expect("payroll.ghost block present");
+    let rest = &oracles_text[start + needle.len()..];
+    let end = rest
+        .find("\n[[oracle]]")
+        .map_or(oracles_text.len(), |off| start + needle.len() + off);
+    let pruned = format!("{}{}", &oracles_text[..start], &oracles_text[end..]);
+    let err = ProcedureOracles::from_text(&pruned, &procedures)
+        .expect_err("omitting payroll.ghost oracle declaration must fail");
+    assert!(
+        err.contains("payroll.ghost"),
+        "expected missing procedure name in error, got: {err}"
+    );
+
+    // Planted negative 2: property_check with blank reason fails.
+    let blank_reason = oracles_text.replacen(
+        "reason = \"Louvain community detection is a modularity heuristic without a unique exact naive solution\"",
+        "reason = \"   \"",
+        1,
+    );
+    assert!(
+        ProcedureOracles::from_text(&blank_reason, &procedures).is_err(),
+        "blank property_check reason must fail"
+    );
+
+    // Planted negative 3: naive_reference pointing to a nonexistent function fails.
+    let phantom = oracles_text.replacen(
+        "function = \"fa_reference::lantern::naive_payroll_ghost\"",
+        "function = \"fa_reference::lantern::does_not_exist_oracle\"",
+        1,
+    );
+    let phantom_parsed = ProcedureOracles::from_text(&phantom, &procedures).expect("parse phantom");
+    let phantom_err = check_procedure_oracle_functions(&root, &phantom_parsed)
+        .expect_err("nonexistent naive_reference function must fail");
+    assert!(
+        phantom_err.contains("does_not_exist_oracle") && phantom_err.contains("payroll.ghost"),
+        "expected phantom function and procedure name, got: {phantom_err}"
+    );
+}
+
+/// Acceptance test for `fa-r8zg.44`: every clause of every `provisional_gate`
+/// in `registries/slo.toml` has a typed `[[target]]` row covering all five
+/// gating types (`latency_percentile`, `throughput`, `bytes`, `ratio`, `check`)
+/// plus `reported_only`, and rows that do not promise a latency target carry
+/// neither `target_p50_us` nor `target_p99_us`.
+#[test]
+fn every_clause_of_a_performance_promise_has_a_typed_target() {
+    use fa_registry::g0::{SloPublishedState, SloTargetKind};
+
+    let root = default_workspace_root();
+    let op_costs_text =
+        fs::read_to_string(root.join("registries/operation_costs.toml")).expect("operation_costs");
+    let slo_text = fs::read_to_string(root.join("registries/slo.toml")).expect("slo.toml");
+    let op_costs = OperationCosts::parse(&op_costs_text).expect("parse operation_costs");
+    let slo = SloRegistry::parse(&slo_text, &op_costs).expect("parse typed slo.toml");
+
+    assert_eq!(slo.rows.len(), 20);
+    let mut saw_latency = false;
+    let mut saw_throughput = false;
+    let mut saw_bytes = false;
+    let mut saw_ratio = false;
+    let mut saw_check = false;
+    let mut saw_reported = false;
+
+    for row in &slo.rows {
+        assert!(
+            !row.targets.is_empty(),
+            "{} must have typed targets",
+            row.id
+        );
+        let gate_clauses = row
+            .provisional_gate
+            .split(';')
+            .filter(|c| !c.trim().is_empty())
+            .count();
+        assert!(
+            row.targets.len() >= gate_clauses,
+            "{}: {} targets < {} gate clauses",
+            row.id,
+            row.targets.len(),
+            gate_clauses
+        );
+        for t in &row.targets {
+            match &t.kind {
+                SloTargetKind::LatencyPercentile { .. } => saw_latency = true,
+                SloTargetKind::Throughput { .. } => saw_throughput = true,
+                SloTargetKind::Bytes { .. } => saw_bytes = true,
+                SloTargetKind::Ratio { .. } => saw_ratio = true,
+                SloTargetKind::Check { .. } => saw_check = true,
+                SloTargetKind::ReportedOnly { .. } => saw_reported = true,
+            }
+        }
+    }
+    assert!(
+        saw_latency && saw_throughput && saw_bytes && saw_ratio && saw_check && saw_reported,
+        "all five typed gating target kinds + reported_only must appear in registries/slo.toml"
+    );
+
+    // Non-latency rows carry neither target_p50_us nor target_p99_us.
+    for non_latency_id in [
+        "FA-BENCH-03",
+        "FA-BENCH-08",
+        "FA-BENCH-18",
+        "FA-BENCH-19",
+        "FA-BENCH-20",
+    ] {
+        let row = slo
+            .rows
+            .iter()
+            .find(|r| r.id == non_latency_id)
+            .expect("non-latency row present");
+        assert_eq!(row.target_p50_us, None, "{non_latency_id} target_p50_us");
+        assert_eq!(row.target_p99_us, None, "{non_latency_id} target_p99_us");
+    }
+
+    // All 20 rows currently recompute to `unmeasured` against live artifacts.
+    let artifacts = EvidenceArtifacts::embedded().expect("embedded artifacts");
+    let states = slo.recompute_states(&artifacts);
+    assert_eq!(states.len(), 20);
+    assert!(
+        states
+            .iter()
+            .all(|s| s.state == SloPublishedState::Unmeasured)
+    );
+
+    // Planted negative 1: drop a typed target so a provisional_gate clause is uncovered.
+    let missing_clause_marker =
+        "[[target]]\nslo_id = \"FA-BENCH-02\"\nclause = \"sustained_entries_per_sec\"";
+    let start = slo_text
+        .find(missing_clause_marker)
+        .expect("FA-BENCH-02 throughput target");
+    let end = slo_text[start + missing_clause_marker.len()..]
+        .find("\n[[")
+        .map_or(slo_text.len(), |off| {
+            start + missing_clause_marker.len() + off
+        });
+    let uncovered = format!("{}{}", &slo_text[..start], &slo_text[end..]);
+    let err = SloRegistry::parse(&uncovered, &op_costs)
+        .expect_err("omitting a typed target for a provisional_gate clause must fail");
+    assert!(err.to_string().contains("FA-BENCH-02"), "{err}");
+
+    // Planted negative 2: re-adding latency fields onto memory_bytes_per_leg must fail.
+    let fake_latency_on_bytes = slo_text.replacen(
+        "max_bytes_per_leg = 400",
+        "target_p99_us = 15000\nmax_bytes_per_leg = 400",
+        1,
+    );
+    let err = SloRegistry::parse(&fake_latency_on_bytes, &op_costs)
+        .expect_err("latency field on non-latency row must fail");
+    assert!(
+        err.to_string().contains("FA-BENCH-18") && err.to_string().contains("drop latency targets"),
+        "{err}"
+    );
+
+    // Planted negative 3: ratio target pointing to a nonexistent row fails.
+    let bad_ratio = slo_text.replacen(
+        "reference_slo_id = \"FA-BENCH-05\"",
+        "reference_slo_id = \"FA-BENCH-99\"",
+        1,
+    );
+    let err = SloRegistry::parse(&bad_ratio, &op_costs)
+        .expect_err("ratio target citing unknown slo_id must fail");
+    assert!(err.to_string().contains("FA-BENCH-99"), "{err}");
+}
+
+#[cfg(test)]
+fn git_cmd_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(test)]
+fn make_slo_git_fixture(label: &str) -> (PathBuf, String, String) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "fa_reg_slo_{label}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(dir.join("evidence/benchmark")).expect("mkdir evidence/benchmark");
+    git_cmd_ok(&dir, &["init", "-q"]);
+    git_cmd_ok(
+        &dir,
+        &["config", "user.email", "test@frankenaccounting.local"],
+    );
+    git_cmd_ok(&dir, &["config", "user.name", "FA Test"]);
+
+    fs::write(dir.join("seed.txt"), "base\n").expect("write base");
+    git_cmd_ok(&dir, &["add", "seed.txt"]);
+    git_cmd_ok(&dir, &["commit", "-q", "-m", "base"]);
+    let ancestor_sha = git_cmd_ok(&dir, &["rev-parse", "HEAD"]);
+
+    // Create an unrelated orphan branch commit that is NOT an ancestor of main HEAD.
+    git_cmd_ok(&dir, &["checkout", "-q", "--orphan", "unrelated"]);
+    fs::write(dir.join("orphan.txt"), "orphan\n").expect("write orphan");
+    git_cmd_ok(&dir, &["add", "orphan.txt"]);
+    git_cmd_ok(&dir, &["commit", "-q", "-m", "orphan"]);
+    let non_ancestor_sha = git_cmd_ok(&dir, &["rev-parse", "HEAD"]);
+
+    // Return to main and advance one commit so ancestor_sha is strictly earlier than HEAD.
+    git_cmd_ok(&dir, &["checkout", "-q", "-f", &ancestor_sha]);
+    fs::write(dir.join("head.txt"), "head\n").expect("write head");
+    git_cmd_ok(&dir, &["add", "head.txt"]);
+    git_cmd_ok(&dir, &["commit", "-q", "-m", "head"]);
+
+    (dir, ancestor_sha, non_ancestor_sha)
+}
+
+#[cfg(test)]
+fn build_benchmark_artifact_pair(
+    dir: &Path,
+    art_id: &str,
+    git_commit: &str,
+    entries: u64,
+    legs: u64,
+    samples_ns: &[u64],
+    extra_fields: &str,
+) -> (PathBuf, String) {
+    let rel_path = format!("evidence/benchmark/{}.toml", art_id.to_ascii_lowercase());
+    let samples_csv: String = samples_ns
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let flame_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+    let manifest_text = format!(
+        "schema_version = 1\n\
+artifact_id = \"{art_id}\"\n\
+kind = \"benchmark\"\n\
+produced_by = \"cargo test -p fa-bench --lib counted_kernel_operation_witnesses_match_registry\"\n\
+git_commit = \"{git_commit}\"\n\
+scale_witness_entry_count = {entries}\n\
+scale_witness_leg_count = {legs}\n\
+iterations = {}\n\
+warmup = 10\n\
+quantile_samples_ns = [{samples_csv}]\n\
+flamegraph_svg_sha256 = \"{flame_hash}\"\n\
+host_cpu_model = \"AMD EPYC 9354\"\n\
+host_kernel = \"Linux 6.8.0\"\n\
+runner = \"rch-worker\"\n\
+{extra_fields}",
+        samples_ns.len()
+    );
+    let full_path = dir.join(&rel_path);
+    fs::write(&full_path, &manifest_text).expect("write benchmark manifest");
+    let blake3 = fa_registry::evidence_artifacts::blake3_hex(manifest_text.as_bytes());
+    let ledger_text = format!(
+        "schema_version = 1\n\n\
+[[artifact]]\n\
+id = \"{art_id}\"\n\
+kind = \"benchmark\"\n\
+manifest_path = \"{rel_path}\"\n\
+manifest_blake3 = \"{blake3}\"\n\
+produced_by = \"cargo test -p fa-bench --lib counted_kernel_operation_witnesses_match_registry\"\n\
+git_commit = \"{git_commit}\"\n\
+summary = \"Retained raw benchmark samples for recomputation\"\n\
+scale_witness_entry_count = {entries}\n\
+scale_witness_leg_count = {legs}\n\
+iterations = {}\n\
+warmup = 10\n\
+quantile_samples_ns = [{samples_csv}]\n\
+flamegraph_svg_sha256 = \"{flame_hash}\"\n\
+host_cpu_model = \"AMD EPYC 9354\"\n\
+host_kernel = \"Linux 6.8.0\"\n\
+runner = \"rch-worker\"\n\
+{extra_fields}",
+        samples_ns.len()
+    );
+    (full_path, ledger_text)
+}
+
+/// Acceptance test for `fa-r8zg.44`: an activated SLO row is accepted only when
+/// recomputed from its retained raw samples on an ancestor commit, and altered
+/// samples, non-ancestor commits, and undersized sample counts (< 299 for p99)
+/// are all refused.
+#[test]
+fn an_activated_slo_row_is_recomputed_from_its_retained_samples() {
+    use fa_registry::g0::{
+        SloPublishedState, exact_binomial_upper_quantile_index, min_samples_for_quantile_ucb,
+    };
+
+    assert_eq!(min_samples_for_quantile_ucb(9900, 0.05), Some(299));
+    assert_eq!(exact_binomial_upper_quantile_index(298, 9900, 0.05), None);
+    assert_eq!(
+        exact_binomial_upper_quantile_index(299, 9900, 0.05),
+        Some(299)
+    );
+
+    let op_costs = OperationCosts::embedded().expect("operation_costs");
+    let mut slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
+    let (dir, ancestor_sha, non_ancestor_sha) = make_slo_git_fixture("recomputed");
+
+    // 300 sorted samples meeting FA-BENCH-01 (p50 <= 2_000_000 ns, p99 <= 15_000_000 ns).
+    let mut good_samples = vec![1_500_000u64; 299];
+    good_samples.push(14_000_000);
+    let (manifest_path, ledger_text) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-01",
+        &ancestor_sha,
+        1_000,
+        2_000,
+        &good_samples,
+        "",
+    );
+    let artifacts = EvidenceArtifacts::from_text(&ledger_text).expect("parse good ledger");
+    slo.rows[0].activated = true;
+    slo.rows[0].artifact = Some("FA-ART-BENCH-01".into());
+
+    let judgement = fa_registry::g0::recompute_slo_row_state(&slo.rows[0], &artifacts, &slo.rows);
+    assert_eq!(judgement.state, SloPublishedState::MeasuredMeetsTarget);
+    let checked = check_activated_slo_artifacts(&dir, &slo, &artifacts)
+        .expect("honest ancestor artifact with 300 passing samples must pass");
+    assert_eq!(checked, 1);
+
+    // Planted negative 1: altered sample on disk fails BLAKE3 verification.
+    let original_manifest = fs::read_to_string(&manifest_path).expect("read manifest");
+    let altered = original_manifest.replacen("14000000", "13000000", 1);
+    assert_ne!(altered, original_manifest);
+    fs::write(&manifest_path, &altered).expect("write altered manifest");
+    let err = check_activated_slo_artifacts(&dir, &slo, &artifacts)
+        .expect_err("altered retained samples on disk must fail");
+    assert!(err.contains("altered manifest"), "{err}");
+
+    // Planted negative 2: artifact from a commit that is not an ancestor of HEAD fails.
+    let (_, orphan_ledger_text) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-01",
+        &non_ancestor_sha,
+        1_000,
+        2_000,
+        &good_samples,
+        "",
+    );
+    let orphan_artifacts =
+        EvidenceArtifacts::from_text(&orphan_ledger_text).expect("parse orphan ledger");
+    let err = check_activated_slo_artifacts(&dir, &slo, &orphan_artifacts)
+        .expect_err("non-ancestor artifact commit must fail");
+    assert!(err.contains("not an ancestor of HEAD"), "{err}");
+
+    // Planted negative 3: 298 fast samples (< 299 needed for exact 95% p99 UCB) stays unmeasured and fails activation.
+    let too_few = vec![100_000u64; 298];
+    let (_, few_ledger_text) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-01",
+        &ancestor_sha,
+        1_000,
+        2_000,
+        &too_few,
+        "",
+    );
+    let few_artifacts = EvidenceArtifacts::from_text(&few_ledger_text).expect("parse few ledger");
+    let few_j = fa_registry::g0::recompute_slo_row_state(&slo.rows[0], &few_artifacts, &slo.rows);
+    assert_eq!(few_j.state, SloPublishedState::Unmeasured);
+    let err = check_activated_slo_artifacts(&dir, &slo, &few_artifacts)
+        .expect_err("298 samples cannot activate a p99 row");
+    assert!(err.contains("unmeasured") && err.contains("299"), "{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Acceptance test for `fa-r8zg.44`: an activated SLO row whose recomputed
+/// confidence bound misses its target (including straddling point-vs-UCB
+/// latency, throughput LCB miss, bytes ceiling miss, and below-scale runs) is
+/// refused by `registry-check`.
+#[test]
+fn an_activated_slo_row_that_misses_its_target_fails() {
+    use fa_registry::g0::SloPublishedState;
+
+    let op_costs = OperationCosts::embedded().expect("operation_costs");
+    let base_slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
+    let invariants = Invariants::embedded().expect("invariants.toml");
+    let proof_lanes = ProofLanes::embedded(&invariants).expect("proof_lanes.toml");
+    let formats = Formats::embedded().expect("formats.toml");
+    let evidence = EvidenceRegistry::embedded().expect("evidence.toml");
+    let procedures = Procedures::embedded().expect("procedures.toml");
+    let calibration = LanternCalibration::embedded().expect("lantern_calibration.toml");
+    let (dir, ancestor_sha, _) = make_slo_git_fixture("misses");
+
+    // Case 1: Straddling latency sample set on FA-BENCH-01 (n = 300):
+    // point-estimate p99 (297th sample) = 1.8 ms <= 15 ms,
+    // BUT exact 95% binomial UCB (300th sample) = 20 ms > 15 ms -> MUST FAIL!
+    let mut straddle = vec![1_800_000u64; 299];
+    straddle.push(20_000_000);
+    let (_, straddle_ledger) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-STRADDLE",
+        &ancestor_sha,
+        1_000,
+        2_000,
+        &straddle,
+        "",
+    );
+    let straddle_artifacts =
+        EvidenceArtifacts::from_text(&straddle_ledger).expect("parse straddle");
+    let mut slo_straddle = base_slo.clone();
+    slo_straddle.rows[0].activated = true;
+    slo_straddle.rows[0].artifact = Some("FA-ART-BENCH-STRADDLE".into());
+    let j = fa_registry::g0::recompute_slo_row_state(
+        &slo_straddle.rows[0],
+        &straddle_artifacts,
+        &slo_straddle.rows,
+    );
+    assert_eq!(j.state, SloPublishedState::MeasuredMissesTarget);
+    let err = verify_claim_artifact_cross_refs(
+        &straddle_artifacts,
+        &slo_straddle,
+        &invariants,
+        &proof_lanes,
+        &formats,
+        &evidence,
+        &procedures,
+        &calibration,
+    )
+    .expect_err("straddling UCB miss must fail cross-ref");
+    assert!(err.to_string().contains("measured, misses target"), "{err}");
+    let err2 = check_activated_slo_artifacts(&dir, &slo_straddle, &straddle_artifacts)
+        .expect_err("straddling UCB miss must fail activated check");
+    assert!(err2.contains("measured, misses target"), "{err2}");
+
+    // Case 2: Throughput 95% LCB miss on FA-BENCH-02 (>= 20_000 entries/s).
+    let fast_batch_ns = vec![25_000_000u64; 300];
+    let (_, tput_ledger) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-TPUT",
+        &ancestor_sha,
+        10_000,
+        20_000,
+        &fast_batch_ns,
+        "throughput_samples_per_sec = [18000, 19500, 21000, 22000, 23000]\n",
+    );
+    let tput_artifacts = EvidenceArtifacts::from_text(&tput_ledger).expect("parse tput");
+    let mut slo_tput = base_slo.clone();
+    slo_tput.rows[1].activated = true;
+    slo_tput.rows[1].artifact = Some("FA-ART-BENCH-TPUT".into());
+    let err = check_activated_slo_artifacts(&dir, &slo_tput, &tput_artifacts)
+        .expect_err("throughput LCB 18000 < 20000 must fail");
+    assert!(err.contains("measured, misses target"), "{err}");
+
+    // Case 3: Bytes ceiling miss on FA-BENCH-18 (max 412 B/leg > 400 B/leg ceiling).
+    let (_, bytes_ledger) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-BYTES",
+        &ancestor_sha,
+        5_000,
+        10_000,
+        &[1_000_000u64; 10],
+        "bytes_per_leg_samples = [380, 395, 412]\n",
+    );
+    let bytes_artifacts = EvidenceArtifacts::from_text(&bytes_ledger).expect("parse bytes");
+    let mut slo_bytes = base_slo.clone();
+    let row18 = slo_bytes
+        .rows
+        .iter_mut()
+        .find(|r| r.id == "FA-BENCH-18")
+        .expect("FA-BENCH-18");
+    row18.activated = true;
+    row18.artifact = Some("FA-ART-BENCH-BYTES".into());
+    let err = check_activated_slo_artifacts(&dir, &slo_bytes, &bytes_artifacts)
+        .expect_err("bytes_per_leg 412 > 400 must fail");
+    assert!(err.contains("measured, misses target"), "{err}");
+
+    // Case 4: Below-scale run on FA-BENCH-06 (10_000 legs vs 10_000_000 stated) cannot activate.
+    let (_, small_ledger) = build_benchmark_artifact_pair(
+        &dir,
+        "FA-ART-BENCH-SMALL",
+        &ancestor_sha,
+        5_000,
+        10_000,
+        &[5_000_000u64; 300],
+        "check_results = [\"digest_equal_to_maintained_registers=pass\"]\n",
+    );
+    let small_artifacts = EvidenceArtifacts::from_text(&small_ledger).expect("parse small");
+    let mut slo_small = base_slo.clone();
+    let row06 = slo_small
+        .rows
+        .iter_mut()
+        .find(|r| r.id == "FA-BENCH-06")
+        .expect("FA-BENCH-06");
+    row06.activated = true;
+    row06.artifact = Some("FA-ART-BENCH-SMALL".into());
+    let err = check_activated_slo_artifacts(&dir, &slo_small, &small_artifacts)
+        .expect_err("below-scale run must fail activation");
+    assert!(err.contains("reduced-scale"), "{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Acceptance test for `fa-r8zg.50`: `registries/company_years.toml` declares
+/// all 15 routine features and 5 full-year companies such that every unordered
+/// pair (all 105 pairs) meets in at least one company year; dropping a feature
+/// from a company or adding a new routine feature without covering its pairs
+/// fails `CompanyYearsRegistry::parse` naming the exact missing pairs.
+#[test]
+fn every_pair_of_routine_features_meets_in_one_company_year() {
+    let root = default_workspace_root();
+    let text = fs::read_to_string(root.join("registries/company_years.toml"))
+        .expect("read registries/company_years.toml");
+    let reg = CompanyYearsRegistry::parse(&text)
+        .expect("workspace company_years.toml must cover every feature pair");
+
+    assert_eq!(reg.features.len(), 15, "expected 15 routine features");
+    assert_eq!(reg.total_pairs(), 105, "expected C(15, 2) = 105 pairs");
+    assert_eq!(reg.companies.len(), 5, "expected 5 company years");
+    assert!(
+        reg.missing_pairs().is_empty(),
+        "expected zero uncovered pairs"
+    );
+    for company in &reg.companies {
+        assert_eq!(
+            company.features.len(),
+            9,
+            "company `{}` should exercise 9 routine features",
+            company.id
+        );
+    }
+    assert_eq!(
+        reg.company("consulting").expect("consulting").lane,
+        "test",
+        "consulting firm belongs in the normal `test` lane"
+    );
+    for id in ["shop", "manufacturer", "charity", "group"] {
+        assert_eq!(
+            reg.company(id).expect("company present").lane,
+            "company-years",
+            "company `{id}` belongs in the `company-years` lane"
+        );
+    }
+
+    // Planted negative 1: remove `funds_and_grants` from `group`, breaking its
+    // pairings with features that only `group` shares (e.g. `sales_tax`,
+    // `prepaid_expense_schedule`, `intercompany`).
+    let group_pos = text.find("id = \"group\"").expect("group block");
+    let group_tail = &text[group_pos..];
+    let mutated_tail = group_tail.replacen("\"funds_and_grants\", ", "", 1);
+    assert_ne!(mutated_tail, group_tail, "must mutate group feature list");
+    let broken_pair_text = format!("{}{}", &text[..group_pos], mutated_tail);
+    let err = CompanyYearsRegistry::parse(&broken_pair_text)
+        .expect_err("removing funds_and_grants from group must leave uncovered pairs");
+    assert!(
+        err.contains("(funds_and_grants, sales_tax)")
+            && err.contains("(funds_and_grants, prepaid_expense_schedule)")
+            && err.contains("(funds_and_grants, intercompany)"),
+        "expected missing pair names in error, got: {err}"
+    );
+
+    // Planted negative 2: adding a new routine feature without covering all
+    // pairs with existing features fails naming the uncovered pairs.
+    let extra_feature = format!(
+        "{text}\n[[feature]]\nid = \"lease_modifications\"\nlabel = \"lease modifications\"\ndescription = \"Planted 16th feature not added to enough companies.\"\n"
+    );
+    let err_new = CompanyYearsRegistry::parse(&extra_feature)
+        .expect_err("new uncovered routine feature must fail pairwise check");
+    assert!(
+        err_new.contains("15 of 120 routine feature pair(s)")
+            && err_new.contains("lease_modifications"),
+        "expected uncovered count and feature name, got: {err_new}"
+    );
+
+    // Planted negative 3: citing an unknown feature ID fails naming it.
+    let unknown_tail = group_tail.replacen(
+        "\"rules_that_post_from_events\"",
+        "\"undeclared_feature_xyz\"",
+        1,
+    );
+    assert_ne!(unknown_tail, group_tail, "must mutate group feature id");
+    let unknown_feat = format!("{}{}", &text[..group_pos], unknown_tail);
+    let err_unk = CompanyYearsRegistry::parse(&unknown_feat)
+        .expect_err("unknown feature id in company row must fail");
+    assert!(
+        err_unk.contains("undeclared_feature_xyz"),
+        "expected unknown feature id in error, got: {err_unk}"
     );
 }
