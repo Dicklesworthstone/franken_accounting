@@ -523,18 +523,12 @@ fn named_cash_policy_keeps_both_times_and_retained_proofs_after_later_versions()
     ok(&fixture.book, &["verify", "projections"]);
 }
 
-/// One cash line that pays two activities is not settled by account rules. The
-/// refusal and the ledger both cite its entry by digest, and `fa entry show`
-/// opens it from there (bead fa-b8u5).
-#[test]
-fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
-    let fixture = Fixture::new();
-    let plan = review(&fixture, 1, "2026-01-01", "cash-v1", "operating");
-    activate(&fixture, &plan);
+/// Post an entry with the given legs on 2026-03-20 and return its vid.
+fn post_legs(fixture: &Fixture, key: &str, legs: &str) -> String {
     let intent = write(
-        &fixture,
-        "two-activities.json",
-        r#"{"idempotency_key":"two-activities","effective_date":"2026-03-20","legs":[{"side":"debit","account":"3000","amount":"10.00 USD"},{"side":"debit","account":"6000","amount":"2.00 USD"},{"side":"credit","account":"1000","amount":"12.00 USD"}]}"#,
+        fixture,
+        &format!("{key}.json"),
+        &format!(r#"{{"idempotency_key":"{key}","effective_date":"2026-03-20","legs":[{legs}]}}"#),
     );
     let posted = ok(
         &fixture.book,
@@ -546,7 +540,160 @@ fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
             &fixture.evidence,
         ],
     );
-    let vid = text(event(&posted, "posted"), "vid");
+    text(event(&posted, "posted"), "vid").into()
+}
+
+/// One payment of 10.00 principal and 2.00 interest leaves the bank as 12.00.
+/// The approved account rules divide it by the entry's own legs, in the direct
+/// and the indirect statement, and an outsider derives the same division from
+/// the signed history (bead fa-b8u5).
+#[test]
+fn an_approved_cash_policy_divides_a_loan_payment_into_principal_and_interest() {
+    let fixture = Fixture::new();
+    let plan = review(&fixture, 1, "2026-01-01", "cash-v1", "operating");
+    activate(&fixture, &plan);
+    post_legs(
+        &fixture,
+        "loan-payment",
+        r#"{"side":"debit","account":"3000","amount":"10.00 USD"},{"side":"debit","account":"6000","amount":"2.00 USD"},{"side":"credit","account":"1000","amount":"12.00 USD"}"#,
+    );
+    let at = head(&fixture);
+    let certificate_file = fixture.dir.join("divided.certificate");
+    let mut args = report_args();
+    args.extend(["--certificate-out", certificate_file.to_str().unwrap()]);
+    let certified = ok(&fixture.book, &args);
+    let report = event(&certified, "policy_cash_flow");
+    let usd = unit(report, "USD");
+    for (section, inflows, outflows, net) in [
+        ("operating", "90.00 USD", "12.00 USD", "78.00 USD"),
+        ("financing", "0.00 USD", "10.00 USD", "-10.00 USD"),
+        ("investing", "0.00 USD", "0.00 USD", "0.00 USD"),
+    ] {
+        let section = usd.get(section).unwrap();
+        assert_eq!(text(section, "inflows"), inflows);
+        assert_eq!(text(section, "outflows"), outflows);
+        assert_eq!(text(section, "net"), net);
+    }
+    assert_eq!(text(usd, "closing"), "343.00 USD");
+    let (divided, whole): (Vec<_>, Vec<_>) = array(report, "decisions")
+        .iter()
+        .partition(|decision| text(decision, "basis") == "counter_legs");
+    assert_eq!(whole.len(), 4);
+    assert!(
+        whole
+            .iter()
+            .all(|decision| text(decision, "basis") == "account_rules")
+    );
+    let portions: Vec<_> = divided
+        .iter()
+        .map(|d| {
+            (
+                number(d, "leg_index"),
+                text(d, "activity"),
+                text(d, "amount"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        portions,
+        [(2, "operating", "2.00 USD"), (2, "financing", "10.00 USD")]
+    );
+
+    let mut indirect_args = report_args();
+    indirect_args.extend(["--indirect", "--income-period", "FY2026-P03"]);
+    let indirect = ok(&fixture.book, &indirect_args);
+    let indirect = unit(event(&indirect, "indirect_cash_flow"), "USD");
+    for (field, amount) in [
+        ("net_income", "78.00 USD"),
+        ("operating", "78.00 USD"),
+        ("direct_operating", "78.00 USD"),
+        ("operating_residual", "0.00 USD"),
+        ("financing", "-10.00 USD"),
+        ("closing", "343.00 USD"),
+    ] {
+        assert_eq!(text(indirect, field), amount, "{field}");
+    }
+
+    let metadata = event(&certified, "report_certificate");
+    assert_eq!(text(metadata, "output_format"), "fa:policy-cash-flow:v2");
+    let artifact = fa::ReportArtifact::decode(&unhex(text(metadata, "bytes"))).unwrap();
+    let locator = format!("C:{}", text(metadata, "oid"));
+    let expected = format!(
+        r#"{{"kind":"policy-cash-flow","accounts":["1000","1100"],"units":["USD","JPY"],"label":"{LABEL}","from":"2026-03-01","through":"2026-03-31","known_at":{at},"policy":{}}}"#,
+        rules("operating"),
+    );
+    // A later payment does not change what the certificate states.
+    fixture.post("later-cash-sale", "2026-03-20", "1000", "4000", "5.00 USD");
+    let replayed = ok(&fixture.book, &["replay", &locator, "--expect", &expected]);
+    let replayed = event(&replayed, "report_replayed");
+    assert_eq!(text(replayed, "family"), "policy-cash-flow");
+    assert_eq!(
+        text(replayed, "output_digest"),
+        text(metadata, "output_digest")
+    );
+
+    let checkpoint = ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
+    let checkpoint = text(event(&checkpoint, "checkpoint_created"), "oid");
+    let signed = ok(
+        &fixture.book,
+        &["proof", "signed-checkpoint", "--state", checkpoint],
+    );
+    let key: [u8; 32] = unhex(text(
+        event(&signed, "proof_exported"),
+        "checkpoint_public_key",
+    ))
+    .try_into()
+    .unwrap();
+    let produced = ok(
+        &fixture.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &locator,
+            "--expect",
+            &expected,
+            "--state",
+            checkpoint,
+        ],
+    );
+    let produced = data(&produced[0]);
+    let verified = fa_verify::report::verify_report_expected(
+        &unhex(text(produced, "bytes")),
+        &[key],
+        None,
+        Some(&unhex(text(produced, "receipt"))),
+        Some(artifact.digest()),
+    )
+    .expect("an outsider divides the payment by the same signed legs");
+    assert_eq!(verified.output, artifact.output());
+    assert!(verified.cash_flow.is_none());
+    let cash = verified.split_cash_flow.unwrap();
+    assert_eq!(cash.policy.unwrap().decisions.len(), 6);
+    let usd = cash.units.iter().find(|unit| unit.opening != 0).unwrap();
+    assert_eq!(
+        (usd.operating.net, usd.financing.net, usd.closing),
+        (7_800, -1_000, 34_300)
+    );
+}
+
+/// A counterpart on the cash side leaves the cash line to a person: the rules
+/// cannot say which part of the larger debits it paid. The refusal and the
+/// ledger both cite the entry by digest, and `fa entry show` opens it from
+/// there (bead fa-b8u5).
+#[test]
+fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
+    let fixture = Fixture::new();
+    let plan = review(&fixture, 1, "2026-01-01", "cash-v1", "operating");
+    activate(&fixture, &plan);
+    let vid = post_legs(
+        &fixture,
+        "two-activities",
+        r#"{"side":"debit","account":"3000","amount":"10.00 USD"},{"side":"debit","account":"6000","amount":"2.00 USD"},{"side":"credit","account":"4000","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"11.00 USD"}"#,
+    );
 
     let ledger = ok(
         &fixture.book,
@@ -563,7 +710,7 @@ fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
     );
     let digest = text(&array(data(&ledger[0]), "lines")[0], "entry_digest");
     let shown = ok(&fixture.book, &["entry", "show", digest]);
-    let by_vid = ok(&fixture.book, &["entry", "show", vid]);
+    let by_vid = ok(&fixture.book, &["entry", "show", &vid]);
     assert_eq!(data(&shown[0]), data(&by_vid[0]));
     assert_eq!(text(data(&shown[0]), "vid"), vid);
 
@@ -571,9 +718,14 @@ fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
     assert_eq!(exit, 2, "{events:?}\n{stderr}");
     let refusal = data(&events[0]).get("refusal").unwrap();
     assert_eq!(text(refusal, "code"), "FA-REF-100");
+    let obstacle = text(refusal, "what_failed");
+    assert!(
+        obstacle.contains("account 4000 stands on the cash side"),
+        "{obstacle}"
+    );
     let fix = refusal.get("fix").unwrap();
     assert_eq!(text(fix, "command"), format!("fa entry show {digest}"));
-    assert!(text(fix, "text").contains("leg_index 2"), "{fix:?}");
+    assert!(text(fix, "text").contains("leg_index 3"), "{fix:?}");
 
     // A digest of no entry is an answer. A word that is no digest is a usage
     // error that says what is accepted.

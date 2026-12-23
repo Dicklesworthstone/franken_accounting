@@ -27,12 +27,15 @@ fn policy(inputs: &Inputs, kind: fa::CashFlowBasisKind) -> String {
 
 #[test]
 fn all_indirect_bases_export_original_certificates_and_recompute_offline() {
-    for kind in [
-        fa::CashFlowBasisKind::Explicit,
-        fa::CashFlowBasisKind::Policy,
-        fa::CashFlowBasisKind::Split,
+    // The same rules answer two separate payments with whole legs and one mixed
+    // payment by dividing it.
+    for (kind, mixed_payment) in [
+        (fa::CashFlowBasisKind::Explicit, false),
+        (fa::CashFlowBasisKind::Policy, false),
+        (fa::CashFlowBasisKind::Policy, true),
+        (fa::CashFlowBasisKind::Split, true),
     ] {
-        let inputs = Inputs::new(kind == fa::CashFlowBasisKind::Split);
+        let inputs = Inputs::new(mixed_payment);
         let f = &inputs.fixture;
         let policy = policy(&inputs, kind);
         let expected = inputs.expected(&policy);
@@ -117,6 +120,14 @@ fn all_indirect_bases_export_original_certificates_and_recompute_offline() {
             let indirect = verified.indirect_cash_flow.unwrap();
             assert_eq!(indirect.definition.name, "indirect-March");
             assert_eq!(indirect.contributions.len(), 1);
+            use fa_verify::report::VerifiedCashFlowBasis as Basis;
+            assert!(matches!(
+                (kind, mixed_payment, &indirect.cash),
+                (fa::CashFlowBasisKind::Explicit, _, Basis::Explicit(_))
+                    | (fa::CashFlowBasisKind::Policy, false, Basis::Policy(_))
+                    | (fa::CashFlowBasisKind::Policy, true, Basis::DividedPolicy(_))
+                    | (fa::CashFlowBasisKind::Split, _, Basis::Split(_))
+            ));
             let usd = indirect
                 .units
                 .iter()

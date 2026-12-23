@@ -81,13 +81,15 @@ pub enum VerifiedCashFlowBasis {
     Explicit(VerifiedCashFlow),
     Policy(VerifiedCashFlow),
     Split(VerifiedSplitCashFlow),
+    /// A policy that divided at least one cash leg by its counterpart legs.
+    DividedPolicy(VerifiedSplitCashFlow),
 }
 
 impl VerifiedCashFlowBasis {
     pub(super) fn kind(&self) -> u8 {
         match self {
             Self::Explicit(_) => 0,
-            Self::Policy(_) => 1,
+            Self::Policy(_) | Self::DividedPolicy(_) => 1,
             Self::Split(_) => 2,
         }
     }
@@ -95,14 +97,14 @@ impl VerifiedCashFlowBasis {
     pub fn ledger(&self) -> &VerifiedGeneralLedger {
         match self {
             Self::Explicit(report) | Self::Policy(report) => &report.ledger,
-            Self::Split(report) => &report.ledger,
+            Self::Split(report) | Self::DividedPolicy(report) => &report.ledger,
         }
     }
     #[must_use]
     pub fn units(&self) -> &[CashFlowUnit] {
         match self {
             Self::Explicit(report) | Self::Policy(report) => &report.units,
-            Self::Split(report) => &report.units,
+            Self::Split(report) | Self::DividedPolicy(report) => &report.units,
         }
     }
 }

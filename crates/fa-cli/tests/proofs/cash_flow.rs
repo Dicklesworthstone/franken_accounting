@@ -60,6 +60,8 @@ fn retained_direct_and_policy_cash_flow_export_the_original_gross_movements() {
     // the policy wrapper, but must preserve the complete cash computation.
     let assignments = policy
         .source_certificate()
+        .whole()
+        .unwrap()
         .definition()
         .assignments
         .iter()
@@ -104,7 +106,7 @@ fn retained_direct_and_policy_cash_flow_export_the_original_gross_movements() {
         ],
     );
     let direct = fa::CashFlowCertificate::decode(&unhex(text(&direct_metadata, "bytes"))).unwrap();
-    assert_eq!(direct, *policy.source_certificate());
+    assert_eq!(Some(&direct), policy.source_certificate().whole());
     assert_ne!(direct.digest(), policy.digest());
 
     fixture.post("cash-later-backdate", "2026-03-10", "99.00", &evidence);

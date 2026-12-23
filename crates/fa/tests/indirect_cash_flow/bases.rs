@@ -202,6 +202,74 @@ pub(super) fn policy_request(h: &Harness) -> IndirectCashFlowRequest {
     request
 }
 
+/// Account rules divide the loan payment into the same portions a person would
+/// declare, so both workpapers carry the same amounts at any size. They remain
+/// different sources: neither answers a request for the other.
+#[test]
+fn account_rules_divide_a_loan_payment_into_the_declared_portions() {
+    for k in [1, (1i128 << 80) + 17] {
+        let (h, declared) = loan_fixture(k);
+        let mut request = declared.clone();
+        request.cash_definition = CashFlowBasisDefinition::Policy(CashFlowPolicy {
+            name: "Loan policy".into(),
+            cash_accounts: vec![h.id("1000").0],
+            account_rules: [
+                ("2000", CashFlowActivity::Financing),
+                ("4000", CashFlowActivity::Operating),
+                ("6000", CashFlowActivity::Operating),
+            ]
+            .into_iter()
+            .map(|(account, activity)| CashFlowAccountRule {
+                account_id: h.id(account).0,
+                activity,
+            })
+            .collect(),
+            overrides: Vec::new(),
+        });
+        let by_split = certify(&h, &declared);
+        let by_rules = certify(&h, &request);
+        assert_eq!(by_rules.report().units(), by_split.report().units());
+        assert_eq!(by_rules.report().cash().kind(), CashFlowBasisKind::Policy);
+        let (CashFlowBasis::Policy(policy), CashFlowBasis::Split(split)) =
+            (by_rules.report().cash(), by_split.report().cash())
+        else {
+            panic!("each workpaper keeps its own classification family");
+        };
+        let divided = policy.report().divided().expect("one leg was divided");
+        let portions = |splits: &[CashFlowLegSplit]| {
+            splits
+                .iter()
+                .map(|leg| {
+                    let mut portions: Vec<_> = leg
+                        .portions
+                        .iter()
+                        .map(|p| (p.activity, p.amount))
+                        .collect();
+                    portions.sort_unstable();
+                    (leg.entry_digest, leg.leg_index, portions)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            portions(&divided.definition().splits),
+            portions(&split.definition().splits)
+        );
+
+        let restored =
+            IndirectCashFlowCertificate::decode(&by_rules.certificate().canonical_bytes().unwrap())
+                .unwrap();
+        assert_eq!(&restored, by_rules.certificate());
+        let replayed = h
+            .book
+            .replay_indirect_cash_flow(&h.cx(), PRINCIPAL, &cap(&["read"]), &restored, &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.units(), by_rules.report().units());
+        replay_refuses(&h, by_rules.certificate(), &declared);
+        replay_refuses(&h, by_split.certificate(), &request);
+    }
+}
+
 #[test]
 fn one_bank_leg_preserves_principal_interest_and_literal_indirect_totals() {
     for k in [1, (1i128 << 80) + 17] {

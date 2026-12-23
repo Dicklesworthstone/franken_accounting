@@ -808,6 +808,7 @@ pub(super) fn cash_basis(basis: crate::report::CashFlowDecisionBasis) -> &'stati
         CashFlowDecisionBasis::AccountRules => "account_rules",
         CashFlowDecisionBasis::ExplicitOverride => "explicit_override",
         CashFlowDecisionBasis::InternalTransfer => "internal_transfer",
+        CashFlowDecisionBasis::CounterLegs => "counter_legs",
     }
 }
 
@@ -827,6 +828,7 @@ pub(super) fn indirect_cash_flow_checks(
         VerifiedCashFlowBasis::Explicit(cash) => ("explicit", cash_flow_checks(cash)),
         VerifiedCashFlowBasis::Policy(cash) => ("policy", cash_flow_checks(cash)),
         VerifiedCashFlowBasis::Split(cash) => ("split", split_cash_flow_checks(cash)),
+        VerifiedCashFlowBasis::DividedPolicy(cash) => ("policy", split_cash_flow_checks(cash)),
     };
     let mut checks = vec![Check::pass(
         "indirect_cash_flow_parameters",
@@ -1146,6 +1148,77 @@ pub(super) fn split_cash_flow_checks(report: &crate::report::VerifiedSplitCashFl
             ],
         ));
     }
+    if let Some(verified) = &report.policy {
+        checks.extend(cash_policy_checks(verified));
+    }
+    checks
+}
+
+/// The policy behind whole legs or portions, and its decision for each.
+fn cash_policy_checks(verified: &crate::report::VerifiedCashFlowPolicy) -> Vec<Check> {
+    let mut checks = vec![Check::pass(
+        "cash_flow_policy",
+        "authenticated_parameters",
+        vec![
+            (
+                "source_certificate_digest",
+                h(&verified.source_certificate_digest),
+            ),
+            ("name", s(&verified.policy.name)),
+            (
+                "cash_accounts",
+                Json::List(
+                    verified
+                        .policy
+                        .cash_accounts
+                        .iter()
+                        .map(|id| s(format!("{id:032x}")))
+                        .collect(),
+                ),
+            ),
+            (
+                "decision_basis",
+                s(
+                    "every original nonzero counterpart in the same entry and native unit, plus explicit overrides",
+                ),
+            ),
+            ("policy_approval", s("not_judged")),
+        ],
+    )];
+    for rule in &verified.policy.account_rules {
+        checks.push(Check::pass(
+            "cash_flow_rule",
+            "authenticated_parameters",
+            vec![
+                ("account", s(format!("{:032x}", rule.account_id))),
+                ("activity", s(cash_activity(rule.activity))),
+                ("historical_account", s("existing monetary leaf")),
+            ],
+        ));
+    }
+    for assignment in &verified.policy.overrides {
+        checks.push(Check::pass(
+            "cash_flow_override",
+            "authenticated_parameters",
+            vec![
+                ("entry_digest", h(&assignment.entry_digest)),
+                ("leg_index", n(u64::from(assignment.leg_index))),
+                ("activity", s(cash_activity(assignment.activity))),
+            ],
+        ));
+    }
+    for decision in &verified.decisions {
+        checks.push(Check::pass(
+            "cash_flow_decision",
+            "recomputation",
+            vec![
+                ("entry_digest", h(&decision.entry_digest)),
+                ("leg_index", n(u64::from(decision.leg_index))),
+                ("activity", s(cash_activity(decision.activity))),
+                ("basis", s(cash_basis(decision.basis))),
+            ],
+        ));
+    }
     checks
 }
 
@@ -1304,51 +1377,7 @@ pub(super) fn cash_flow_checks(report: &crate::report::VerifiedCashFlow) -> Vec<
         ));
     }
     if let Some(verified) = &report.policy {
-        checks.push(Check::pass(
-            "cash_flow_policy",
-            "authenticated_parameters",
-            vec![
-                ("source_certificate_digest", h(&verified.source_certificate_digest)),
-                ("name", s(&verified.policy.name)),
-                ("cash_accounts", Json::List(verified.policy.cash_accounts.iter().map(|id| s(format!("{id:032x}"))).collect())),
-                ("decision_basis", s("every original nonzero counterpart in the same entry and native unit, plus explicit overrides")),
-                ("policy_approval", s("not_judged")),
-            ],
-        ));
-        for rule in &verified.policy.account_rules {
-            checks.push(Check::pass(
-                "cash_flow_rule",
-                "authenticated_parameters",
-                vec![
-                    ("account", s(format!("{:032x}", rule.account_id))),
-                    ("activity", s(cash_activity(rule.activity))),
-                    ("historical_account", s("existing monetary leaf")),
-                ],
-            ));
-        }
-        for assignment in &verified.policy.overrides {
-            checks.push(Check::pass(
-                "cash_flow_override",
-                "authenticated_parameters",
-                vec![
-                    ("entry_digest", h(&assignment.entry_digest)),
-                    ("leg_index", n(u64::from(assignment.leg_index))),
-                    ("activity", s(cash_activity(assignment.activity))),
-                ],
-            ));
-        }
-        for decision in &verified.decisions {
-            checks.push(Check::pass(
-                "cash_flow_decision",
-                "recomputation",
-                vec![
-                    ("entry_digest", h(&decision.entry_digest)),
-                    ("leg_index", n(u64::from(decision.leg_index))),
-                    ("activity", s(cash_activity(decision.activity))),
-                    ("basis", s(cash_basis(decision.basis))),
-                ],
-            ));
-        }
+        checks.extend(cash_policy_checks(verified));
     }
     checks
 }

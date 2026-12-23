@@ -950,13 +950,17 @@ fn cash_flow_certificate(certificate: &[u8]) -> bool {
     header().unwrap_or(false)
 }
 
+/// Version 1 classified whole legs over a direct source. Version 2 divided at
+/// least one leg by its counterpart legs and wraps a split source.
 fn policy_cash_flow_certificate(certificate: &[u8]) -> bool {
     let header = || -> Result<bool, fa_model::DecodeError> {
         let mut reader = Reader::new(certificate);
-        if reader.bytes(64, "cash-flow policy format")? != b"fa:cash-flow-policy-certificate:v1" {
-            return Ok(false);
-        }
-        Ok(cash_flow_certificate(reader.bytes(
+        let source: fn(&[u8]) -> bool = match reader.bytes(64, "cash-flow policy format")? {
+            b"fa:cash-flow-policy-certificate:v1" => cash_flow_certificate,
+            b"fa:cash-flow-policy-certificate:v2" => split_cash_flow_certificate,
+            _ => return Ok(false),
+        };
+        Ok(source(reader.bytes(
             MAX_REPORT_BUNDLE_BYTES,
             "cash-flow policy source",
         )?))
@@ -2495,6 +2499,19 @@ mod format_tests {
             Some(2),
             &split_cash
         )));
+        // A policy that divided a leg has its own version over the split source.
+        let divided = wrap(b"fa:cash-flow-policy-certificate:v2", &split_cash);
+        assert!(policy_cash_flow_certificate(&divided));
+        assert!(!split_cash_flow_certificate(&divided));
+        assert!(!policy_cash_flow_certificate(&wrap(policy, &split_cash)));
+        assert!(indirect_cash_flow_certificate(&indirect(Some(1), &divided)));
+        assert!(!indirect_cash_flow_certificate(&indirect(
+            Some(2),
+            &divided
+        )));
+        for end in 0..divided.len() {
+            assert!(!policy_cash_flow_certificate(&divided[..end]));
+        }
         for wrong in [
             indirect(None, &classified),
             indirect(None, &split_cash),

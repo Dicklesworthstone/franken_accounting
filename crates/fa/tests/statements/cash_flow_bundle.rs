@@ -247,7 +247,7 @@ fn native_cash_flow_bundles_recompute_gross_turnover_transfers_policy_and_histor
         .unwrap()
         .unwrap();
     let policy_certificate = certified.certificate();
-    let direct = policy_certificate.source_certificate();
+    let direct = policy_certificate.source_certificate().whole().unwrap();
     let later = fixture.transfer(
         day(2026, 2, 1),
         b"cash-later-backdated",
@@ -522,7 +522,7 @@ fn native_cash_export_replays_financial_bytes_and_policy_counterparts_after_rese
     let mut fixture = Fixture::new(0x96);
     let certified = simple(&mut fixture);
     let policy = certified.certificate();
-    let direct = policy.source_certificate();
+    let direct = policy.source_certificate().whole().unwrap();
     let mut financial = direct.output().to_vec();
     let end = financial.len();
     financial[end - 16..].copy_from_slice(&101_i128.to_le_bytes());
@@ -639,7 +639,7 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
     let mut fixture = Fixture::new(0x97);
     let certified = simple(&mut fixture);
     let policy = certified.certificate();
-    let direct = policy.source_certificate();
+    let direct = policy.source_certificate().whole().unwrap();
     let before = book_head(&fixture.book);
     assert!(
         fixture

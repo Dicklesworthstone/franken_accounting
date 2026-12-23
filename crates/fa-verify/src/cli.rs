@@ -2247,8 +2247,12 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                                     } else {
                                         "cash_flow"
                                     }
-                                } else if report.split_cash_flow.is_some() {
-                                    "split_cash_flow"
+                                } else if let Some(cash) = &report.split_cash_flow {
+                                    if cash.policy.is_some() {
+                                        "policy_cash_flow"
+                                    } else {
+                                        "split_cash_flow"
+                                    }
                                 } else if report.roll_forward.is_some() {
                                     "roll_forward"
                                 } else if report.open_items.is_some() {

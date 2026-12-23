@@ -10,18 +10,46 @@ use fgdb_types::{VId, context::PurposeContexts};
 use super::*;
 use crate::{AsyncBook, GeneralLedger, Outcome, RollForwardRequest};
 
+/// One entry's nonzero legs in one unit.
+#[derive(Default)]
 struct Group {
-    cash_accounts: BTreeSet<u128>,
-    counterparts: BTreeSet<u128>,
-    legs: Vec<u32>,
+    cash: Vec<(u32, SourceLeg)>,
+    counterparts: Vec<SourceLeg>,
+}
+
+/// What stops the rules from settling a cash line, in the reader's account codes.
+fn obstacle(
+    group: &Group,
+    rules: &BTreeMap<u128, CashFlowActivity>,
+    code: impl Fn(u128) -> String,
+) -> String {
+    let same_side = |leg: &&SourceLeg| group.cash.iter().any(|(_, cash)| cash.side == leg.side);
+    if group.counterparts.is_empty() {
+        "it moves cash within one account".into()
+    } else if let Some(leg) = group
+        .counterparts
+        .iter()
+        .find(|leg| !rules.contains_key(&leg.account))
+    {
+        format!("account {} has no rule in the policy", code(leg.account))
+    } else if group.cash.len() > 1 {
+        "several cash lines share counterparts of different activities".into()
+    } else if let Some(leg) = group.counterparts.iter().find(same_side) {
+        format!(
+            "its counterparts have different activities and account {} stands on the cash side",
+            code(leg.account)
+        )
+    } else {
+        "its counterparts have different activities and do not add up to the cash line".into()
+    }
 }
 
 /// The policy's rules do not settle one cash line. The refusal opens the entry
 /// and says which decision it waits for.
-fn undecided(digest: &[u8; 32], ordinal: u32, unit: u32) -> Refusal {
+fn undecided(digest: &[u8; 32], ordinal: u32, unit: u32, obstacle: &str) -> Refusal {
     let entry = fa_journal::evidence::hex(digest);
     let mut refusal = invalid(format!(
-        "cash entry {entry} leg {ordinal} unit {unit} has mixed, unmapped or non-transfer counterparts; an explicit decision is required",
+        "the policy does not settle cash entry {entry} leg {ordinal} unit {unit}: {obstacle}; an explicit decision is required",
     ));
     refusal.fix = format!(
         "`fa entry show {entry}` shows the entry. Give each of its other accounts a rule in `account_rules`, or class this whole cash line under `overrides` with entry_digest {entry} and leg_index {ordinal}"
@@ -31,7 +59,7 @@ fn undecided(digest: &[u8; 32], ordinal: u32, unit: u32) -> Refusal {
 
 pub(super) struct Resolved {
     pub policy: CashFlowPolicy,
-    pub definition: CashFlowDefinition,
+    pub classification: Classification,
     pub decisions: Vec<CashFlowPolicyDecision>,
 }
 
@@ -109,11 +137,12 @@ pub(super) fn resolve<V: Vfs + Clone, B: Vfs + Clone>(
                     }
                     inspected_legs += 1;
                     if leg.amount.mantissa < 0 { return Err(invalid("cash policy source contains a negative leg magnitude").into()); }
-                    let group = groups.entry((entry.entry_digest, leg.amount.unit.0)).or_insert_with(|| Group {
-                        cash_accounts: BTreeSet::new(), counterparts: BTreeSet::new(), legs: Vec::new(),
-                    });
+                    let group = groups.entry((entry.entry_digest, leg.amount.unit.0)).or_default();
+                    let source_leg = SourceLeg {
+                        account: leg.account_ref.0, side: leg.side, amount: leg.amount.mantissa,
+                    };
                     if !cash.contains(&leg.account_ref.0) {
-                        group.counterparts.insert(leg.account_ref.0);
+                        group.counterparts.push(source_leg);
                         continue;
                     }
                     let ordinal = u32::try_from(ordinal).map_err(|_| invalid("cash leg ordinal exceeds its bound"))?;
@@ -126,33 +155,46 @@ pub(super) fn resolve<V: Vfs + Clone, B: Vfs + Clone>(
                         || line.debits != debits || line.credits != credits
                         || line.effective_day != p.effective_date || line.recorded_seq != row.created_at.0
                     { return Err(invalid("cash policy citation differs from the complete native entry payload").into()); }
-                    group.cash_accounts.insert(leg.account_ref.0);
-                    group.legs.push(ordinal);
+                    group.cash.push((ordinal, source_leg));
                 }
             }
         }
         if !expected.is_empty() { return Err(invalid("cash policy native source is missing selected entries").into()); }
-        let mut decisions = Vec::new();
-        decisions.try_reserve(ledger.lines().len()).map_err(|_| invalid("cannot reserve cash policy decisions"))?;
+        let mut decided: Vec<(CashFlowPolicyDecision, i128)> = Vec::new();
+        decided.try_reserve(ledger.lines().len()).map_err(|_| invalid("cannot reserve cash policy decisions"))?;
         for ((digest, unit), group) in groups {
             query.checkpoint().map_err(BookError::Context)?;
-            let inherited = automatic(&group.counterparts, group.cash_accounts.len(), &rules);
-            for ordinal in group.legs {
-                if decisions.len() % 256 == 0 { query.checkpoint().map_err(BookError::Context)?; }
-                let (activity, basis) = match overrides.remove(&(digest, ordinal)) {
-                    Some(activity) => (activity, CashFlowDecisionBasis::ExplicitOverride),
-                    None => inherited.ok_or_else(|| undecided(&digest, ordinal, unit))?,
+            let counterparts: BTreeSet<_> = group.counterparts.iter().map(|leg| leg.account).collect();
+            let cash_accounts: BTreeSet<_> = group.cash.iter().map(|(_, leg)| leg.account).collect();
+            let inherited = automatic(&counterparts, cash_accounts.len(), &rules);
+            for &(ordinal, leg) in &group.cash {
+                if decided.len() % 256 == 0 { query.checkpoint().map_err(BookError::Context)?; }
+                let whole = |activity| vec![CashFlowPortion { activity, amount: leg.amount }];
+                let (basis, portions) = match (overrides.remove(&(digest, ordinal)), inherited) {
+                    (Some(activity), _) => (CashFlowDecisionBasis::ExplicitOverride, whole(activity)),
+                    (None, Some((activity, basis))) => (basis, whole(activity)),
+                    (None, None) => {
+                        let portions = divided(&group.cash, &group.counterparts, &rules).ok_or_else(|| {
+                            let code = |id| chart.accounts().get(&VId(id)).map_or_else(|| format!("{id:032x}"), |a| a.code.clone());
+                            undecided(&digest, ordinal, unit, &obstacle(&group, &rules, code))
+                        })?;
+                        (CashFlowDecisionBasis::CounterLegs, portions)
+                    }
                 };
-                decisions.push(CashFlowPolicyDecision { entry_digest: digest, leg_index: ordinal, activity, basis });
+                for portion in portions {
+                    decided.push((CashFlowPolicyDecision {
+                        entry_digest: digest, leg_index: ordinal, activity: portion.activity, basis,
+                    }, portion.amount));
+                }
             }
         }
         if !overrides.is_empty() { return Err(invalid("cash policy override names a leg outside the selected native cash activity").into()); }
-        decisions.sort_unstable_by_key(|d| (d.entry_digest, d.leg_index));
-        let definition = CashFlowDefinition { name: policy.name.clone(), cash_accounts: policy.cash_accounts.clone(),
-            assignments: decisions.iter().map(|d| CashFlowAssignment { entry_digest: d.entry_digest,
-                leg_index: d.leg_index, activity: d.activity }).collect() };
+        if decided.len() > MAX_GENERAL_LEDGER_LINES { return Err(invalid("cash policy derives too many portions; narrow the selected interval").into()); }
+        decided.sort_unstable_by_key(|(d, _)| (d.entry_digest, d.leg_index, d.activity));
+        let classification = classification(&policy, &decided);
+        let decisions = decided.into_iter().map(|(decision, _)| decision).collect();
         query.checkpoint().map_err(BookError::Context)?;
-        Ok(Resolved { policy, definition, decisions })
+        Ok(Resolved { policy, classification, decisions })
     });
     query.checkpoint().map_err(BookError::Context)?;
     outcome(result)
@@ -187,7 +229,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
-        let report = match ledger.classify_cash_flow(&cx.query(), &resolved.definition)? {
+        let query = cx.query();
+        let report = match &resolved.classification {
+            Classification::Whole(definition) => ledger
+                .classify_cash_flow(&query, definition)?
+                .map(PolicyCashReport::Whole),
+            Classification::Divided(definition) => ledger
+                .split_cash_flow(&query, definition)?
+                .map(PolicyCashReport::Divided),
+        };
+        let report = match report {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };

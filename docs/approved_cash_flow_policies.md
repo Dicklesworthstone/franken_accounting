@@ -101,19 +101,34 @@ flow. Named indirect mode refuses rule, account, split or override fields in
 that file; named direct mode refuses `--policy` entirely. Existing ad-hoc
 `gl cash-flow --policy ...` workflows remain available.
 
+## Entries with several activities
+
+A cash line is classified by the other accounts of its entry. If they all
+belong to one activity, the whole line does. If they belong to several, their
+own amounts divide the line. A loan payment that takes 1,000.00 USD from the
+bank, 800.00 of it for the loan (`financing`) and 200.00 for interest
+(`operating`), becomes 800.00 financing and 200.00 operating. Nothing is
+estimated: the line is divided only when it is the entry's one cash line in its
+currency and every other line of that currency stands on the opposite side, so
+that the parts are amounts the entry states and they add up to the cash line.
+
+Each row under `decisions` names the entry, the activity, its `amount` and the
+`basis`: `account_rules` for a whole line, `counter_legs` for a part of a
+divided one.
+
 ## Entries that the account rules do not settle
 
-A cash line is classified by the accounts on the other side of its entry. If
-one of them has no rule, or if they belong to different activities, the report
-is refused. The refusal names the entry by its digest, and
-`fa entry show <entry_digest>` shows it.
+Two kinds of entry are refused, because the amounts alone do not say which part
+of the cash belongs to which activity:
 
-- For an account without a rule, activate a later policy version that has one.
-- `overrides` classes a whole cash line under one activity.
-- A loan payment that covers principal and interest in one cash line cannot be
-  divided under an approved policy yet (`fa-b8u5`). Until then, either post
-  principal and interest as two entries, or use an ad-hoc `splits` policy,
-  which must divide every cash line of the selected interval.
+- One of the other accounts has no rule.
+- The other accounts belong to several activities, and the entry has a second
+  cash line, or one of those accounts stands on the same side as the cash.
+
+The refusal names the entry by its digest, and `fa entry show <entry_digest>`
+shows it. For an account without a rule, activate a later policy version that
+has one. In an ad-hoc policy file, `overrides` classes a whole cash line under
+one activity, and `splits` gives the parts of each cash line by hand.
 
 ## Historical selection and evidence
 

@@ -1,5 +1,6 @@
 //! Real postings exercise policy selection; arithmetic expectations are literal.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use asupersync::runtime::{Runtime, RuntimeBuilder};
@@ -349,7 +350,7 @@ fn real_cash_entries_follow_explicit_rules_and_internal_transfers_without_manual
 }
 
 #[test]
-fn mixed_counterparts_refuse_until_an_explicit_whole_cash_leg_decision_is_supplied() {
+fn counterparts_opposite_one_cash_leg_divide_it_by_their_own_amounts() {
     use Side::{Credit as C, Debit as D};
     let mut h = Harness::new();
     h.post(
@@ -357,6 +358,201 @@ fn mixed_counterparts_refuse_until_an_explicit_whole_cash_leg_decision_is_suppli
         b"mixed",
         h.usd,
         &[("1000", D, 50), ("4000", C, 30), ("2300", C, 20)],
+    );
+    let before = h.head();
+    let report = h.read();
+    let portions: Vec<_> = report
+        .decisions()
+        .iter()
+        .map(|d| (d.leg_index, d.activity, d.basis))
+        .collect();
+    assert_eq!(
+        portions,
+        [
+            (
+                0,
+                CashFlowActivity::Operating,
+                CashFlowDecisionBasis::CounterLegs
+            ),
+            (
+                0,
+                CashFlowActivity::Financing,
+                CashFlowDecisionBasis::CounterLegs
+            ),
+        ]
+    );
+    assert!(report.report().whole().is_none());
+    assert!(report.report().divided().is_some());
+    let usd = report
+        .report()
+        .units()
+        .iter()
+        .find(|u| u.unit_id == h.usd.0)
+        .unwrap();
+    assert_eq!((usd.operating.inflows, usd.operating.outflows), (30, 0));
+    assert_eq!((usd.financing.inflows, usd.financing.outflows), (20, 0));
+    assert_eq!(usd.closing, 50);
+    assert_eq!(h.head(), before);
+}
+
+/// One generated entry a day. For each the engine classifies, divides or
+/// refuses exactly as the independent model does, and both report the same
+/// movement per activity.
+#[test]
+fn counter_leg_division_matches_the_reference_model() {
+    use Side::{Credit as C, Debit as D};
+    use fa_reference::reports::{CashActivity, OracleCashDecision, cash_policy_decisions};
+    let codes = [
+        "1000", "1010", "1200", "1500", "2000", "2300", "3000", "4000", "6100",
+    ];
+    let cash = ["1000", "1010"].map(String::from);
+    // 3000 has no rule.
+    let rules: BTreeMap<String, CashActivity> = [
+        ("1200", CashActivity::Operating),
+        ("1500", CashActivity::Investing),
+        ("2000", CashActivity::Operating),
+        ("2300", CashActivity::Financing),
+        ("4000", CashActivity::Operating),
+        ("6100", CashActivity::Operating),
+    ]
+    .into_iter()
+    .map(|(code, activity)| (code.to_string(), activity))
+    .collect();
+    let mut h = Harness::new();
+    let mut policy = h.policy();
+    let unmapped = h.id("3000").0;
+    policy
+        .account_rules
+        .retain(|rule| rule.account_id != unmapped);
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let mut entries = Vec::new();
+    for date in 1..=31u8 {
+        let mut free = codes.to_vec();
+        let account = free.remove(below(2));
+        let (side, opposite) = if below(2) == 0 { (D, C) } else { (C, D) };
+        let mut legs = vec![(account, side, 100 + below(900) as i128)];
+        for _ in 0..below(3) {
+            let account = free.remove(below(free.len()));
+            let side = if below(4) == 0 { side } else { opposite };
+            legs.push((account, side, 1 + below(90) as i128));
+        }
+        let rest: i128 = legs
+            .iter()
+            .map(|(_, side, amount)| if *side == D { *amount } else { -amount })
+            .sum();
+        if rest != 0 {
+            let account = free.remove(below(free.len()));
+            legs.push((account, if rest > 0 { C } else { D }, rest.abs()));
+        }
+        h.post(date, &[b'g', date], h.usd, &legs);
+        entries.push((date, legs));
+    }
+
+    let (mut whole, mut divided, mut refused) = (0, 0, 0);
+    for (date, legs) in &entries {
+        let model_legs: Vec<_> = legs
+            .iter()
+            .map(|(code, side, amount)| {
+                let side = match side {
+                    D => fa_reference::Side::Debit,
+                    C => fa_reference::Side::Credit,
+                };
+                ((*code).to_string(), side, *amount)
+            })
+            .collect();
+        let model = cash_policy_decisions(&model_legs, &cash, &rules);
+        let mut request = h.request();
+        request.effective_from = day(*date);
+        request.effective_through = day(*date);
+        let read = h
+            .book
+            .cash_flow_with_policy(&h.cx(), PRINCIPAL, &cap(&["read"]), &request, &policy)
+            .unwrap();
+        if model
+            .values()
+            .any(|decision| *decision == OracleCashDecision::Undecided)
+        {
+            assert!(read.is_err(), "the engine decided {legs:?}");
+            refused += 1;
+            continue;
+        }
+        let read = read.unwrap_or_else(|refusal| panic!("{legs:?}: {}", refusal.message));
+
+        let mut expected = Vec::new();
+        let mut moved: BTreeMap<CashActivity, i128> = BTreeMap::new();
+        let mut portions = false;
+        for (leg, decision) in &model {
+            let leg_index = u32::try_from(*leg).unwrap();
+            match decision {
+                OracleCashDecision::Whole(activity) => {
+                    let (_, side, amount) = legs[*leg];
+                    expected.push((leg_index, *activity as u8));
+                    *moved.entry(*activity).or_default() +=
+                        if side == D { amount } else { -amount };
+                }
+                OracleCashDecision::Divided(parts) => {
+                    portions = true;
+                    for (activity, amount) in parts {
+                        expected.push((leg_index, *activity as u8));
+                        *moved.entry(*activity).or_default() += amount.to_i128().unwrap();
+                    }
+                }
+                OracleCashDecision::Undecided => unreachable!(),
+            }
+        }
+        let decisions: Vec<_> = read
+            .decisions()
+            .iter()
+            .map(|d| (d.leg_index, d.activity as u8))
+            .collect();
+        assert_eq!(decisions, expected, "{legs:?}");
+        assert_eq!(read.report().divided().is_some(), portions, "{legs:?}");
+        let usd = read
+            .report()
+            .units()
+            .iter()
+            .find(|u| u.unit_id == h.usd.0)
+            .unwrap();
+        for (activity, section) in [
+            (CashActivity::Operating, &usd.operating),
+            (CashActivity::Investing, &usd.investing),
+            (CashActivity::Financing, &usd.financing),
+        ] {
+            let net = moved.get(&activity).copied().unwrap_or_default();
+            assert_eq!(
+                (section.inflows, section.outflows),
+                (net.max(0), (-net).max(0)),
+                "{activity:?} of {legs:?}"
+            );
+        }
+        if portions {
+            divided += 1;
+        } else {
+            whole += 1;
+        }
+    }
+    // Every kind of entry occurs, so no branch agrees by never being reached.
+    assert_eq!((whole, divided, refused), (13, 4, 14));
+}
+
+#[test]
+fn mixed_counterparts_refuse_until_an_explicit_whole_cash_leg_decision_is_supplied() {
+    use Side::{Credit as C, Debit as D};
+    let mut h = Harness::new();
+    // The payable stands on the cash side, so the counterparts are not a
+    // division of the cash leg: 70 of revenue is more than the 50 received.
+    h.post(
+        10,
+        b"mixed",
+        h.usd,
+        &[("1000", D, 50), ("2300", D, 20), ("4000", C, 70)],
     );
     let request = h.request();
     let mut policy = h.policy();
@@ -393,8 +589,17 @@ fn mixed_counterparts_refuse_until_an_explicit_whole_cash_leg_decision_is_suppli
             .inflows,
         50
     );
-    // The explicit choice is recorded, not an inferred 30/20 allocation.
-    assert_eq!(report.report().definition().assignments.len(), 1);
+    // The explicit choice covers the whole leg; nothing is inferred beside it.
+    assert_eq!(
+        report
+            .report()
+            .whole()
+            .unwrap()
+            .definition()
+            .assignments
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -648,7 +853,7 @@ fn current_read_authority_is_required_and_mixed_cash_movements_are_not_netted_to
             &IndirectCashFlowRequest {
                 cash: request,
                 cash_definition: CashFlowBasisDefinition::Explicit(
-                    report.report().definition().clone(),
+                    report.report().whole().unwrap().definition().clone(),
                 ),
                 income_periods: vec!["FY2026-OPEN".into(), "FY2026-P01".into()],
                 definition: IndirectCashFlowDefinition {

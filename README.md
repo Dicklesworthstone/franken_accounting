@@ -1716,8 +1716,11 @@ including explicitly selected zero units.
 
 For account-rule policies, the verifier reads all original same-unit counterpart
 legs, validates every rule against the historical chart, and reproduces each
-classification and its decision basis. Mixed or unmapped counterparts require
-an explicit override. The exact policy, including unused rules and overrides,
+classification and its decision basis. When one cash leg stands opposite
+counterparts of several activities, as in a loan payment that covers principal
+and interest, their own amounts divide it. Any other mixed counterparts, and
+counterparts without a rule, require an explicit override. The exact policy,
+including unused rules and overrides,
 is bound by the **outer policy certificate**; its nested direct cash report or
 roll-forward digest cannot replace that pin. Explicit direct assignments also
 export, with their own outer cash certificate. These are checks of the declared

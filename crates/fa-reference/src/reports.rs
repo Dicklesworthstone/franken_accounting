@@ -815,6 +815,75 @@ pub fn direct_cash_flow(
     Ok(out)
 }
 
+/// What an account-rule policy says about one cash leg of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OracleCashDecision {
+    /// Only a person can say what this leg paid for.
+    Undecided,
+    Whole(CashActivity),
+    /// Signed debit-minus-credit cash movement of each activity.
+    Divided(BTreeMap<CashActivity, Int>),
+}
+
+/// Literal account-rule classification of one entry's legs in one unit, by the
+/// index of each cash leg (plan §12.1, bead `fa-b8u5`).
+///
+/// Cash moved because something else moved the other way: each counterpart leg
+/// explains the opposite cash movement. The explanation belongs to one cash leg
+/// only if there is no second one, and it is a set of movements rather than a
+/// net only if no counterpart moved in the cash direction.
+#[must_use]
+pub fn cash_policy_decisions(
+    legs: &[(String, Side, i128)],
+    cash_accounts: &[String],
+    rules: &BTreeMap<String, CashActivity>,
+) -> BTreeMap<usize, OracleCashDecision> {
+    let is_cash = |account: &String| cash_accounts.contains(account);
+    let cash: Vec<usize> = (0..legs.len()).filter(|i| is_cash(&legs[*i].0)).collect();
+    let others: Vec<&(String, Side, i128)> = legs.iter().filter(|leg| !is_cash(&leg.0)).collect();
+    let everywhere = |decision: OracleCashDecision| {
+        cash.iter()
+            .map(|index| (*index, decision.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    if others.is_empty() {
+        let touched: BTreeSet<&String> = cash.iter().map(|index| &legs[*index].0).collect();
+        return everywhere(if touched.len() > 1 {
+            OracleCashDecision::Whole(CashActivity::InternalTransfer)
+        } else {
+            OracleCashDecision::Undecided
+        });
+    }
+    let mut explained: BTreeMap<CashActivity, Int> = BTreeMap::new();
+    for (account, side, amount) in &others {
+        let Some(activity) = rules.get(account) else {
+            return everywhere(OracleCashDecision::Undecided);
+        };
+        let moved = net_leg(*side, *amount).negated();
+        let so_far = explained.remove(activity).unwrap_or_else(Int::zero);
+        explained.insert(*activity, so_far.add(&moved));
+    }
+    if explained.len() == 1 {
+        let activity = *explained.keys().next().expect("one activity");
+        return everywhere(OracleCashDecision::Whole(activity));
+    }
+    let one_leg = cash.len() == 1;
+    let all_opposite = others
+        .iter()
+        .all(|other| cash.iter().all(|index| legs[*index].1 != other.1));
+    let complete = cash.iter().all(|index| {
+        let total = explained
+            .values()
+            .fold(Int::zero(), |total, part| total.add(part));
+        total == net_leg(legs[*index].1, legs[*index].2)
+    });
+    everywhere(if one_leg && all_opposite && complete {
+        OracleCashDecision::Divided(explained)
+    } else {
+        OracleCashDecision::Undecided
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndirectCategory {
     NonCash,

@@ -12,15 +12,104 @@ use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId, context::PurposeContexts};
 
 use super::*;
-use crate::{AsyncBook, CashFlowCertificate, Outcome, RollForwardRequest};
+use crate::cash_flow_split::CashFlowSplitCertificate;
+use crate::{AsyncBook, CashFlowCertificate, Outcome, RollForwardCertificate, RollForwardRequest};
 
 pub const CASH_FLOW_POLICY_CERTIFICATE_FORMAT: &[u8] = b"fa:cash-flow-policy-certificate:v1";
+/// The policy divided at least one cash leg; the source is a split certificate.
+pub const CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT: &[u8] =
+    b"fa:cash-flow-policy-certificate:v2";
 pub const MAX_CASH_FLOW_POLICY_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
 const DIGEST_DOMAIN: &[u8] = b"fa:cash-flow-policy-certificate-digest:v1";
+const DIVIDED_DIGEST_DOMAIN: &[u8] = b"fa:cash-flow-policy-certificate-digest:v2";
+// One size computation serves both formats.
+const _: () = assert!(
+    CASH_FLOW_POLICY_CERTIFICATE_FORMAT.len() == CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT.len()
+);
+
+/// The certified cash computation a policy derivation wraps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyCashSource {
+    Whole(CashFlowCertificate),
+    Divided(CashFlowSplitCertificate),
+}
+
+impl PolicyCashSource {
+    #[must_use]
+    pub fn source_certificate(&self) -> &RollForwardCertificate {
+        match self {
+            Self::Whole(c) => c.source_certificate(),
+            Self::Divided(c) => c.source_certificate(),
+        }
+    }
+    #[must_use]
+    pub fn request(&self) -> &RollForwardRequest {
+        match self {
+            Self::Whole(c) => c.request(),
+            Self::Divided(c) => c.request(),
+        }
+    }
+    #[must_use]
+    pub fn known_at(&self) -> CommitSeq {
+        match self {
+            Self::Whole(c) => c.known_at(),
+            Self::Divided(c) => c.known_at(),
+        }
+    }
+    #[must_use]
+    pub fn output(&self) -> &[u8] {
+        match self {
+            Self::Whole(c) => c.output(),
+            Self::Divided(c) => c.output(),
+        }
+    }
+    #[must_use]
+    pub fn digest(&self) -> &[u8; 32] {
+        match self {
+            Self::Whole(c) => c.digest(),
+            Self::Divided(c) => c.digest(),
+        }
+    }
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, Refusal> {
+        match self {
+            Self::Whole(c) => c.canonical_bytes(),
+            Self::Divided(c) => c.canonical_bytes(),
+        }
+    }
+    #[must_use]
+    pub fn whole(&self) -> Option<&CashFlowCertificate> {
+        match self {
+            Self::Whole(c) => Some(c),
+            Self::Divided(_) => None,
+        }
+    }
+    #[must_use]
+    pub fn divided(&self) -> Option<&CashFlowSplitCertificate> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Divided(c) => Some(c),
+        }
+    }
+    /// The certificate format, its digest domain and the report format.
+    fn formats(&self) -> (&'static [u8], &'static [u8], &'static str) {
+        match self {
+            Self::Whole(_) => (
+                CASH_FLOW_POLICY_CERTIFICATE_FORMAT,
+                DIGEST_DOMAIN,
+                POLICY_CASH_FLOW_FORMAT,
+            ),
+            Self::Divided(_) => (
+                CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT,
+                DIVIDED_DIGEST_DOMAIN,
+                DIVIDED_POLICY_CASH_FLOW_FORMAT,
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CashFlowPolicyCertificate {
-    source: CashFlowCertificate,
+    source: PolicyCashSource,
     policy: CashFlowPolicy,
     decisions: Vec<CashFlowPolicyDecision>,
     digest: [u8; 32],
@@ -104,17 +193,74 @@ fn bind(
             "cash policy certificate has a noncanonical policy, scope or decision set",
         ));
     }
+    if decisions.iter().zip(&definition.assignments).any(|(d, a)| {
+        (d.entry_digest, d.leg_index, d.activity) != (a.entry_digest, a.leg_index, a.activity)
+            || d.basis == CashFlowDecisionBasis::CounterLegs
+    }) {
+        return Err(invalid(
+            "policy decision differs from its nested cash classification",
+        ));
+    }
+    bind_bases(policy, decisions)
+}
+
+/// One decision per portion, in the definition's order. At least one leg is
+/// divided, only a divided leg has several portions, and the recorded reasons
+/// are those of the decisions.
+fn bind_divided(
+    policy: &CashFlowPolicy,
+    decisions: &[CashFlowPolicyDecision],
+    definition: &CashFlowSplitDefinition,
+) -> Result<(), Refusal> {
+    let key = |d: &CashFlowPolicyDecision| (d.entry_digest, d.leg_index, d.activity);
+    if normalize(policy).map_err(as_invalid)? != *policy
+        || policy.name != definition.name
+        || policy.cash_accounts != definition.cash_accounts
+        || decisions.len() > MAX_GENERAL_LEDGER_LINES
+        || decisions.windows(2).any(|p| key(&p[0]) >= key(&p[1]))
+        || !decisions
+            .iter()
+            .any(|d| d.basis == CashFlowDecisionBasis::CounterLegs)
+    {
+        return Err(invalid(
+            "divided cash policy certificate has a noncanonical policy, scope or decision set",
+        ));
+    }
+    let differs = || invalid("policy decisions differ from their nested cash portions");
+    let mut rest = decisions;
+    for split in &definition.splits {
+        let (leg, tail) = rest
+            .split_at_checked(split.portions.len())
+            .ok_or_else(differs)?;
+        rest = tail;
+        let basis = leg.first().ok_or_else(differs)?.basis;
+        if split.reason != basis.reason()
+            || (leg.len() >= 2) != (basis == CashFlowDecisionBasis::CounterLegs)
+            || leg.iter().zip(&split.portions).any(|(d, p)| {
+                key(d) != (split.entry_digest, split.leg_index, p.activity) || d.basis != basis
+            })
+        {
+            return Err(differs());
+        }
+    }
+    if !rest.is_empty() {
+        return Err(differs());
+    }
+    bind_bases(policy, decisions)
+}
+
+/// Overrides are used exactly once and only where a decision claims one.
+/// Internal transfers follow from the entry, never from an account rule.
+fn bind_bases(
+    policy: &CashFlowPolicy,
+    decisions: &[CashFlowPolicyDecision],
+) -> Result<(), Refusal> {
     let mut overrides: BTreeMap<_, _> = policy
         .overrides
         .iter()
         .map(|a| ((a.entry_digest, a.leg_index), a.activity))
         .collect();
-    for (d, a) in decisions.iter().zip(&definition.assignments) {
-        if (d.entry_digest, d.leg_index, d.activity) != (a.entry_digest, a.leg_index, a.activity) {
-            return Err(invalid(
-                "policy decision differs from its nested cash classification",
-            ));
-        }
+    for d in decisions {
         match overrides.remove(&(d.entry_digest, d.leg_index)) {
             Some(activity)
                 if d.basis == CashFlowDecisionBasis::ExplicitOverride && d.activity == activity => {
@@ -127,8 +273,10 @@ fn bind(
         }
         if (d.basis == CashFlowDecisionBasis::InternalTransfer
             && d.activity != CashFlowActivity::InternalTransfer)
-            || (d.basis == CashFlowDecisionBasis::AccountRules
-                && d.activity == CashFlowActivity::InternalTransfer)
+            || (matches!(
+                d.basis,
+                CashFlowDecisionBasis::AccountRules | CashFlowDecisionBasis::CounterLegs
+            ) && d.activity == CashFlowActivity::InternalTransfer)
         {
             return Err(invalid(
                 "internal-transfer decision has an invalid derivation basis",
@@ -141,7 +289,11 @@ fn bind(
     Ok(())
 }
 
-fn read_decisions(r: &mut Reader<'_>) -> Result<Vec<CashFlowPolicyDecision>, DecodeError> {
+/// Only the divided format knows the counterpart-leg basis.
+fn read_decisions(
+    r: &mut Reader<'_>,
+    divided: bool,
+) -> Result<Vec<CashFlowPolicyDecision>, DecodeError> {
     let count = bounded_count(r, MAX_GENERAL_LEDGER_LINES, 38)?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
@@ -152,6 +304,7 @@ fn read_decisions(r: &mut Reader<'_>) -> Result<Vec<CashFlowPolicyDecision>, Dec
             0 => CashFlowDecisionBasis::AccountRules,
             1 => CashFlowDecisionBasis::ExplicitOverride,
             2 => CashFlowDecisionBasis::InternalTransfer,
+            3 if divided => CashFlowDecisionBasis::CounterLegs,
             _ => return Err(r.invalid("unknown cash policy decision basis")),
         };
         values.push(CashFlowPolicyDecision {
@@ -166,7 +319,7 @@ fn read_decisions(r: &mut Reader<'_>) -> Result<Vec<CashFlowPolicyDecision>, Dec
 
 impl CashFlowPolicyCertificate {
     #[must_use]
-    pub fn source_certificate(&self) -> &CashFlowCertificate {
+    pub fn source_certificate(&self) -> &PolicyCashSource {
         &self.source
     }
     #[must_use]
@@ -184,7 +337,8 @@ impl CashFlowPolicyCertificate {
     /// Complete policy-report bytes, including financial output, policy and
     /// decision transcript. This is content reconstruction, not a replay verdict.
     pub fn output(&self) -> Result<Vec<u8>, Refusal> {
-        canonical_report_bytes(&self.policy, self.source.output(), &self.decisions)
+        let (_, _, format) = self.source.formats();
+        canonical_report_bytes(format, &self.policy, self.source.output(), &self.decisions)
             .map_err(as_invalid)
     }
 
@@ -198,18 +352,27 @@ impl CashFlowPolicyCertificate {
     }
 
     fn body_bytes(&self) -> Result<Vec<u8>, Refusal> {
-        bind(&self.policy, &self.decisions, self.source.definition())?;
+        match &self.source {
+            PolicyCashSource::Whole(c) => bind(&self.policy, &self.decisions, c.definition())?,
+            PolicyCashSource::Divided(c) => {
+                bind_divided(&self.policy, &self.decisions, c.definition())?;
+            }
+        }
         let source = self.source.canonical_bytes()?;
         let policy = self.policy.canonical_bytes().map_err(as_invalid)?;
         let mut w = Writer::with_capacity(size(source.len(), policy.len(), self.decisions.len())?);
-        w.bytes(CASH_FLOW_POLICY_CERTIFICATE_FORMAT)
-            .bytes(&source)
-            .bytes(&policy);
+        let (format, _, _) = self.source.formats();
+        w.bytes(format).bytes(&source).bytes(&policy);
         write_decisions(&mut w, &self.decisions);
         w.finish().map_err(|e| invalid(e.to_string()))
     }
 
-    fn seal(source: CashFlowCertificate, report: &PolicyCashFlow) -> Result<Self, Refusal> {
+    fn content_digest(&self, body: &[u8]) -> [u8; 32] {
+        let (_, domain, _) = self.source.formats();
+        domain_digest(domain, &[body])
+    }
+
+    fn seal(source: PolicyCashSource, report: &PolicyCashFlow) -> Result<Self, Refusal> {
         if source.output()
             != report
                 .report
@@ -227,13 +390,13 @@ impl CashFlowPolicyCertificate {
             decisions: report.decisions.clone(),
             digest: [0; 32],
         };
-        value.digest = domain_digest(DIGEST_DOMAIN, &[&value.body_bytes()?]);
+        value.digest = value.content_digest(&value.body_bytes()?);
         Ok(value)
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, Refusal> {
         let mut body = self.body_bytes()?;
-        if domain_digest(DIGEST_DOMAIN, &[&body]) != self.digest {
+        if self.content_digest(&body) != self.digest {
             return Err(invalid("cash policy certificate content digest differs"));
         }
         body.extend_from_slice(&self.digest);
@@ -250,25 +413,30 @@ impl CashFlowPolicyCertificate {
         }
         let malformed = |e: DecodeError| invalid(format!("malformed cash policy certificate: {e}"));
         let mut r = Reader::new(bytes);
-        if r.bytes(64, "policy certificate format")
-            .map_err(malformed)?
-            != CASH_FLOW_POLICY_CERTIFICATE_FORMAT
-        {
+        let format = r
+            .bytes(64, "policy certificate format")
+            .map_err(malformed)?;
+        let divided = format == CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT;
+        if !divided && format != CASH_FLOW_POLICY_CERTIFICATE_FORMAT {
             return Err(invalid("unsupported cash policy certificate format"));
         }
-        let source = CashFlowCertificate::decode(
-            r.bytes(
+        let source = r
+            .bytes(
                 MAX_CASH_FLOW_POLICY_CERTIFICATE_BYTES,
                 "policy certified native source",
             )
-            .map_err(malformed)?,
-        )?;
+            .map_err(malformed)?;
+        let source = if divided {
+            PolicyCashSource::Divided(CashFlowSplitCertificate::decode(source)?)
+        } else {
+            PolicyCashSource::Whole(CashFlowCertificate::decode(source)?)
+        };
         let policy = CashFlowPolicy::decode(
             r.bytes(MAX_CASH_FLOW_POLICY_BYTES, "certificate policy")
                 .map_err(malformed)?,
         )
         .map_err(as_invalid)?;
-        let decisions = read_decisions(&mut r).map_err(malformed)?;
+        let decisions = read_decisions(&mut r, divided).map_err(malformed)?;
         let digest = r.fixed("policy certificate digest").map_err(malformed)?;
         r.finish().map_err(malformed)?;
         let value = Self {
@@ -306,28 +474,40 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
-        let source = match self.certify_cash_flow(
-            cx,
-            principal,
-            capability,
-            native.source_certificate().request(),
-            &resolved.definition,
-        )? {
+        let fixed = native.source_certificate().request();
+        let certified = match &resolved.classification {
+            Classification::Whole(definition) => self
+                .certify_cash_flow(cx, principal, capability, fixed, definition)?
+                .map(|v| {
+                    (
+                        PolicyCashReport::Whole(v.report().clone()),
+                        PolicyCashSource::Whole(v.into_certificate()),
+                    )
+                }),
+            Classification::Divided(definition) => self
+                .certify_split_cash_flow(cx, principal, capability, fixed, definition)?
+                .map(|v| {
+                    (
+                        PolicyCashReport::Divided(v.report().clone()),
+                        PolicyCashSource::Divided(v.into_certificate()),
+                    )
+                }),
+        };
+        let (cash, source) = match certified {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
-        if source.certificate().source_certificate() != native.source_certificate() {
+        if source.source_certificate() != native.source_certificate() {
             return Ok(Err(invalid(
                 "native source changed during policy certification",
             )));
         }
         let report = PolicyCashFlow {
             policy: resolved.policy,
-            report: source.report().clone(),
+            report: cash,
             decisions: resolved.decisions,
         };
-        let certificate = match CashFlowPolicyCertificate::seal(source.into_certificate(), &report)
-        {
+        let certificate = match CashFlowPolicyCertificate::seal(source, &report) {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
@@ -378,21 +558,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(v) => v,
             Err(r) => return Ok(Err(as_invalid(r))),
         };
-        if resolved.decisions != certificate.decisions
-            || &resolved.definition != certificate.source.definition()
-        {
-            return Ok(Err(invalid(
-                "cash policy decisions did not reproduce from the original native counterparts",
-            )));
+        let differs = || {
+            invalid("cash policy decisions did not reproduce from the original native counterparts")
+        };
+        if resolved.decisions != certificate.decisions {
+            return Ok(Err(differs()));
         }
-        let report = match self.replay_cash_flow(
-            cx,
-            principal,
-            capability,
-            &certificate.source,
-            expected,
-            &resolved.definition,
-        )? {
+        let report = match (&certificate.source, &resolved.classification) {
+            (PolicyCashSource::Whole(source), Classification::Whole(definition))
+                if source.definition() == definition =>
+            {
+                self.replay_cash_flow(cx, principal, capability, source, expected, definition)?
+                    .map(PolicyCashReport::Whole)
+            }
+            (PolicyCashSource::Divided(source), Classification::Divided(definition))
+                if source.definition() == definition =>
+            {
+                self.replay_split_cash_flow(
+                    cx, principal, capability, source, expected, definition,
+                )?
+                .map(PolicyCashReport::Divided)
+            }
+            _ => Err(differs()),
+        };
+        let report = match report {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
@@ -436,12 +625,91 @@ mod tests {
         expected.extend_from_slice(&7u32.to_le_bytes());
         expected.extend_from_slice(&[0, 0]);
         assert_eq!(bytes, expected);
-        assert_eq!(read_decisions(&mut Reader::new(&bytes)).unwrap(), [d]);
-        for n in 0..bytes.len() {
-            assert!(read_decisions(&mut Reader::new(&bytes[..n])).is_err());
+        for divided in [false, true] {
+            assert_eq!(
+                read_decisions(&mut Reader::new(&bytes), divided).unwrap(),
+                std::slice::from_ref(&d)
+            );
+            for n in 0..bytes.len() {
+                assert!(read_decisions(&mut Reader::new(&bytes[..n]), divided).is_err());
+            }
         }
         *expected.last_mut().unwrap() = 3;
-        assert!(read_decisions(&mut Reader::new(&expected)).is_err());
+        assert!(read_decisions(&mut Reader::new(&expected), false).is_err());
+        assert_eq!(
+            read_decisions(&mut Reader::new(&expected), true).unwrap()[0].basis,
+            CashFlowDecisionBasis::CounterLegs
+        );
+        *expected.last_mut().unwrap() = 4;
+        assert!(read_decisions(&mut Reader::new(&expected), true).is_err());
+    }
+    #[test]
+    fn divided_decisions_bind_every_portion_reason_and_override() {
+        let decision = |entry: u8, activity, basis| CashFlowPolicyDecision {
+            entry_digest: [entry; 32],
+            leg_index: 0,
+            activity,
+            basis,
+        };
+        let policy = CashFlowPolicy {
+            name: "P".into(),
+            cash_accounts: vec![1],
+            account_rules: Vec::new(),
+            overrides: vec![CashFlowAssignment {
+                entry_digest: [2; 32],
+                leg_index: 0,
+                activity: CashFlowActivity::Investing,
+            }],
+        };
+        let good = [
+            decision(
+                1,
+                CashFlowActivity::Operating,
+                CashFlowDecisionBasis::CounterLegs,
+            ),
+            decision(
+                1,
+                CashFlowActivity::Financing,
+                CashFlowDecisionBasis::CounterLegs,
+            ),
+            decision(
+                2,
+                CashFlowActivity::Investing,
+                CashFlowDecisionBasis::ExplicitOverride,
+            ),
+        ];
+        let decided: Vec<_> = good.iter().cloned().zip([10i128, 100, 7]).collect();
+        let Classification::Divided(definition) = classification(&policy, &decided) else {
+            panic!("the first entry was divided")
+        };
+        bind_divided(&policy, &good, &definition).unwrap();
+
+        for case in 0..7 {
+            let (mut p, mut d, mut decisions) = (policy.clone(), definition.clone(), good.to_vec());
+            match case {
+                0 => {
+                    decisions.pop();
+                }
+                1 => decisions.swap(0, 1),
+                2 => decisions[1].basis = CashFlowDecisionBasis::AccountRules,
+                3 => d.splits[0].reason = "Interest and principal".into(),
+                4 => p.overrides.clear(),
+                // The divided leg claims an override as well.
+                5 => p.overrides.push(CashFlowAssignment {
+                    entry_digest: [1; 32],
+                    leg_index: 0,
+                    activity: CashFlowActivity::Operating,
+                }),
+                // Without the divided leg the whole-leg format is the only one.
+                6 => {
+                    decisions.drain(..2);
+                    d.splits.remove(0);
+                }
+                _ => unreachable!(),
+            }
+            p = normalize(&p).unwrap();
+            assert!(bind_divided(&p, &decisions, &d).is_err(), "accepted {case}");
+        }
     }
     #[test]
     fn a_matching_activity_does_not_justify_an_unrecorded_override() {
@@ -471,8 +739,13 @@ mod tests {
         let mut p = p;
         p.overrides.push(a);
         bind(&p, std::slice::from_ref(&d), &definition).unwrap();
-        let mut wrong = d;
-        wrong.basis = CashFlowDecisionBasis::AccountRules;
-        assert!(bind(&p, &[wrong], &definition).is_err());
+        for basis in [
+            CashFlowDecisionBasis::AccountRules,
+            CashFlowDecisionBasis::CounterLegs,
+        ] {
+            let mut wrong = d.clone();
+            wrong.basis = basis;
+            assert!(bind(&p, &[wrong], &definition).is_err());
+        }
     }
 }

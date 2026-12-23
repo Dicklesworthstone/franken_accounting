@@ -17,12 +17,12 @@ use crate::notary;
 
 use super::{
     BookRef, BookSource, Ctx, Fail, Files, Out, ParsedCashFlowSplits, ReadSource,
-    cash_flow_activity_name, cash_flow_split_rows_json, general_ledger_presentation,
-    gl_certificate_preflight, gl_known_at, hex, known_at_flag, known_at_read_flag,
-    parse_cash_flow_definition, parse_cash_flow_rules_policy, parse_cash_flow_splits,
-    parse_gl_scope, parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
-    plan_dimensions_json, registered_unit_code, render_amount, render_general_ledger, unhandled,
-    units_at_known_at, usage, validate_cash_flow_policy_fields,
+    cash_flow_split_rows_json, general_ledger_presentation, gl_certificate_preflight, gl_known_at,
+    hex, known_at_flag, known_at_read_flag, parse_cash_flow_definition,
+    parse_cash_flow_rules_policy, parse_cash_flow_splits, parse_gl_scope,
+    parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
+    plan_dimensions_json, policy_cash_flow_decisions_json, registered_unit_code, render_amount,
+    render_general_ledger, unhandled, units_at_known_at, usage, validate_cash_flow_policy_fields,
     validate_cash_flow_rules_policy_fields, validate_cash_flow_split_policy_fields,
 };
 
@@ -638,9 +638,11 @@ fn cash_flow_units_json(
 /// `gl cash-flow` with a rule policy (fa-i9yn): each selected cash leg's
 /// activity derives from its non-cash counterparts' account rules, or from an
 /// explicit whole-leg override, and the original cash engine then classifies
-/// it. No amount is split, netted or inferred; `decisions` records the basis
-/// of every leg. A supplied activation cites the separately verified native
-/// authorization history; the report certificate proves its exact inputs and math.
+/// it. One cash leg facing counterparts of several activities is divided by
+/// their own amounts; nothing is prorated or netted. `decisions` records the
+/// amount and basis of every leg or portion. A supplied activation cites the
+/// separately verified native authorization history; the report certificate
+/// proves its exact inputs and math.
 #[allow(clippy::too_many_arguments)]
 fn gl_policy_cash_flow(
     out: &Out,
@@ -701,7 +703,7 @@ fn gl_policy_cash_flow(
             out,
             args,
             artifact,
-            "fa:policy-cash-flow:v1",
+            report.format(),
             &bytes,
             &retained,
             &notary::policy_cash_flow_expectation_json(&request, &policy),
@@ -724,36 +726,18 @@ pub(crate) fn render_policy_cash_flow(
     let units = units.as_ref();
     let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
     let unit_rows = cash_flow_units_json(cf.units(), units)?;
-    let decisions: Vec<Json> = report
-        .decisions()
-        .iter()
-        .map(|decision| {
-            obj(vec![
-                ("entry_digest", s(hex(&decision.entry_digest))),
-                ("leg_index", Json::Int(i128::from(decision.leg_index))),
-                ("activity", s(cash_flow_activity_name(decision.activity))),
-                (
-                    "basis",
-                    s(match decision.basis {
-                        fa::cash_flow_policy::CashFlowDecisionBasis::AccountRules => {
-                            "account_rules"
-                        }
-                        fa::cash_flow_policy::CashFlowDecisionBasis::ExplicitOverride => "override",
-                        fa::cash_flow_policy::CashFlowDecisionBasis::InternalTransfer => {
-                            "internal_transfer"
-                        }
-                    }),
-                ),
-            ])
-        })
-        .collect();
+    let decisions = policy_cash_flow_decisions_json(report, units)?;
+    let divided = cf.divided().map_or(0, |split| {
+        let splits = &split.definition().splits;
+        splits.iter().filter(|leg| leg.portions.len() > 1).count()
+    });
     let human = format!(
-        "policy cash flow `{}` ({}..={}): {} unit(s), {} cash leg decision(s)",
+        "policy cash flow `{}` ({}..={}): {} unit(s), {} cash leg(s), {divided} divided by counterpart legs",
         policy.name,
         source.effective_from().render(),
         source.effective_through().render(),
         cf.units().len(),
-        report.decisions().len()
+        source.lines().len()
     );
     out.event_with_certificate(
         "policy_cash_flow",

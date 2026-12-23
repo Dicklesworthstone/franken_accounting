@@ -404,3 +404,244 @@ fn split_framing_bounds_and_source_composition_fail_closed() {
         assert!(check(&f, &replace_certificate(&bundle, &bad), &pin).is_err());
     }
 }
+
+const COUNTER_LEGS: &str = "divided by the amounts of the counterpart legs";
+const ACCOUNT_RULES: &str = "every counterpart account has this activity";
+
+/// A policy over a split source, with every hash recomputed.
+fn divided_policy_bundle(
+    f: &Fixture,
+    d: &SplitDefinition,
+    policy: &Policy,
+    decisions: &[Decision],
+    units: &[Unit],
+) -> (Vec<u8>, [u8; 32], Vec<u8>, [u8; 32]) {
+    let (split_bundle, split_pin, split_output, _) = split_bundle(f, d, units);
+    let mut w = Writer::default();
+    w.bytes(b"fa:cash-flow-policy-certificate:v2")
+        .bytes(certificate(&split_bundle))
+        .bytes(&policy_bytes(policy));
+    write_decisions(&mut w, decisions);
+    let (outer, pin) = sealed(w, b"fa:cash-flow-policy-certificate-digest:v2");
+    let mut output = Writer::default();
+    output
+        .bytes(b"fa:policy-cash-flow:v2")
+        .bytes(&policy_bytes(policy))
+        .bytes(&split_output);
+    write_decisions(&mut output, decisions);
+    (
+        replace_certificate(&split_bundle, &outer),
+        pin,
+        output.buf,
+        split_pin,
+    )
+}
+
+/// Cash leaves for a repayment (financing) and its interest (operating).
+fn loan_policy(f: &Fixture) -> Policy {
+    let mut rules = vec![(account_id("3000"), 2), (account_id("7000"), 0)];
+    rules.sort_unstable();
+    Policy {
+        name: "Original cash partitions".into(),
+        accounts: f.definition.accounts.clone(),
+        rules,
+        overrides: vec![],
+    }
+}
+
+fn paid(operating: i128, financing: i128) -> Vec<Unit> {
+    let total = -(operating + financing);
+    vec![
+        (0, 0, [[0; 3]; 4], 0, 0),
+        (
+            1,
+            0,
+            [
+                [0, operating, -operating],
+                [0; 3],
+                [0, financing, -financing],
+                [0; 3],
+            ],
+            total,
+            total,
+        ),
+    ]
+}
+
+#[test]
+fn a_policy_divides_one_cash_leg_by_its_counterpart_legs_and_binds_the_derivation() {
+    // Principal in two legs, interest in one: 60 + 40 and 10.
+    let f = single_entry(
+        &[
+            leg("3000", true, 60),
+            leg("7000", true, 10),
+            leg("3000", true, 40),
+            leg("1000", false, 110),
+        ],
+        &["1000"],
+        &[(3, 0)],
+    );
+    let digest = f.definition.assignments[0].0;
+    let divided = |operating, financing| {
+        let mut d = definition(&f);
+        d.splits[0].2 = COUNTER_LEGS.into();
+        d.splits[0].3 = vec![(0, operating), (2, financing)];
+        d
+    };
+    let policy = loan_policy(&f);
+    let decisions = [(digest, 3, 0, 3), (digest, 3, 2, 3)];
+    let d = divided(10, 100);
+    let (bundle, pin, expected, split_pin) =
+        divided_policy_bundle(&f, &d, &policy, &decisions, &paid(10, 100));
+    let actual = check(&f, &bundle, &pin).unwrap();
+    assert_eq!(actual.output, expected);
+    assert_eq!(actual.certificate_digest, pin);
+    assert!(actual.cash_flow.is_none());
+    let cash = actual.split_cash_flow.unwrap();
+    assert_eq!(
+        (
+            cash.units[1].operating.outflows,
+            cash.units[1].financing.outflows
+        ),
+        (10, 100)
+    );
+    let verified = cash.policy.unwrap();
+    assert_eq!(verified.source_certificate_digest, split_pin);
+    assert_eq!(verified.decisions.len(), 2);
+    assert!(verified.decisions.iter().all(|d| d.basis as u8 == 3));
+    assert!(
+        check(&f, &bundle, &split_pin).is_err(),
+        "portions that add up do not prove which policy produced them"
+    );
+
+    // Another partition of the same payment adds up just as well.
+    let (bundle, pin, _, _) =
+        divided_policy_bundle(&f, &divided(20, 90), &policy, &decisions, &paid(20, 90));
+    let error = check(&f, &bundle, &pin).unwrap_err();
+    assert_eq!(error.predicate, "cash_flow_policy_derivation");
+
+    for case in 0..5 {
+        let (mut d, mut policy) = (divided(10, 100), policy.clone());
+        let mut decisions = decisions.to_vec();
+        match case {
+            0 => d.splits[0].2 = "Interest and principal".into(),
+            1 => decisions[1].3 = 0,
+            2 => decisions.reverse(),
+            // One activity for both accounts leaves nothing to divide.
+            3 => {
+                for rule in &mut policy.rules {
+                    rule.1 = 2;
+                }
+            }
+            4 => policy.rules.truncate(1),
+            _ => unreachable!(),
+        }
+        let (bundle, pin, _, _) =
+            divided_policy_bundle(&f, &d, &policy, &decisions, &paid(10, 100));
+        assert!(check(&f, &bundle, &pin).is_err(), "accepted case {case}");
+    }
+
+    // An override still settles the whole leg, and its reason says so. With
+    // nothing divided, the report keeps the whole-leg format.
+    let mut overridden = policy.clone();
+    overridden.overrides = vec![(digest, 3, 2)];
+    let whole = Definition {
+        assignments: vec![(digest, 3, 2)],
+        name: policy.name.clone(),
+        accounts: policy.accounts.clone(),
+    };
+    let (bundle, pin, expected, _) =
+        policy_bundle(&f, &whole, &overridden, &[(digest, 3, 2, 1)], &paid(0, 110));
+    assert_eq!(check(&f, &bundle, &pin).unwrap().output, expected);
+    let mut d = divided(10, 100);
+    d.splits[0].2 = "explicit override in the policy".into();
+    d.splits[0].3 = vec![(2, 110)];
+    let (bundle, pin, _, _) =
+        divided_policy_bundle(&f, &d, &overridden, &[(digest, 3, 2, 1)], &paid(0, 110));
+    assert!(
+        check(&f, &bundle, &pin).is_err(),
+        "one policy answer has one format"
+    );
+}
+
+#[test]
+fn counterparts_that_do_not_settle_the_division_need_an_explicit_decision() {
+    // A withheld amount stands on the cash side; two accounts share the payment.
+    for (legs, cash, splits) in [
+        (
+            vec![
+                leg("3000", true, 100),
+                leg("7000", true, 10),
+                leg("7000", false, 4),
+                leg("1000", false, 106),
+            ],
+            vec!["1000"],
+            vec![(3, vec![(0, 6), (2, 100)])],
+        ),
+        (
+            vec![
+                leg("3000", true, 100),
+                leg("7000", true, 10),
+                leg("1000", false, 100),
+                leg("1100", false, 10),
+            ],
+            vec!["1000", "1100"],
+            vec![(2, vec![(2, 100)]), (3, vec![(0, 10)])],
+        ),
+    ] {
+        let activities: Vec<_> = splits.iter().map(|(ordinal, _)| (*ordinal, 0)).collect();
+        let f = single_entry(&legs, &cash, &activities);
+        let digest = f.definition.assignments[0].0;
+        let mut d = definition(&f);
+        let mut decisions = Vec::new();
+        for (split, (ordinal, portions)) in d.splits.iter_mut().zip(splits) {
+            split.2 = COUNTER_LEGS.into();
+            split.3 = portions;
+            decisions.extend(
+                split
+                    .3
+                    .iter()
+                    .map(|&(activity, _)| (digest, ordinal, activity, 3)),
+            );
+        }
+        let operating = if cash.len() == 1 { 6 } else { 10 };
+        let (bundle, pin, _, _) =
+            divided_policy_bundle(&f, &d, &loan_policy(&f), &decisions, &paid(operating, 100));
+        let error = check(&f, &bundle, &pin).unwrap_err();
+        assert_eq!(error.predicate, "cash_flow_policy", "{error:?}");
+    }
+}
+
+#[test]
+fn a_policy_version_names_its_source_and_a_whole_leg_policy_keeps_version_one() {
+    let f = fixture(12, 10, 20, false);
+    let mut d = definition(&f);
+    d.name = f.policy.name.clone();
+    for (split, decision) in d.splits.iter_mut().zip(&f.decisions) {
+        split.2 = if decision.3 == 2 {
+            "transfer between the selected cash accounts".into()
+        } else {
+            ACCOUNT_RULES.into()
+        };
+    }
+    let (bundle, pin, _, _) =
+        divided_policy_bundle(&f, &d, &f.policy, &f.decisions, &expected_units(80));
+    let error = check(&f, &bundle, &pin).unwrap_err();
+    assert_eq!(error.predicate, "cash_flow_policy_derivation");
+
+    let (split, _, _, _) = split_bundle(&f, &d, &expected_units(80));
+    let (direct, _, _, _) = direct(&f, &f.definition, &expected_units(80));
+    for (version, source) in [(1, &split), (2, &direct)] {
+        let mut w = Writer::default();
+        w.bytes(format!("fa:cash-flow-policy-certificate:v{version}").as_bytes())
+            .bytes(certificate(source))
+            .bytes(&policy_bytes(&f.policy));
+        write_decisions(&mut w, &f.decisions);
+        let (outer, pin) = sealed(
+            w,
+            format!("fa:cash-flow-policy-certificate-digest:v{version}").as_bytes(),
+        );
+        let error = check(&f, &replace_certificate(source, &outer), &pin).unwrap_err();
+        assert_eq!(error.predicate, "supported_report", "version {version}");
+    }
+}

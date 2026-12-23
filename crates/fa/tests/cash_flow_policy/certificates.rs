@@ -205,7 +205,7 @@ fn a_self_consistent_forged_policy_cannot_claim_the_old_native_classification() 
         .unwrap()
         .activity = CashFlowActivity::Investing;
     let forged = wrap(
-        original.certificate().source_certificate(),
+        original.certificate().source_certificate().whole().unwrap(),
         &changed,
         original.certificate().decisions(),
     );
@@ -236,7 +236,7 @@ fn nested_forged_cash_output_is_still_replayed_after_policy_decisions_match() {
     let request = h.request();
     let policy = h.policy();
     let original = certify(&h, &request, &policy);
-    let source = original.certificate().source_certificate();
+    let source = original.certificate().source_certificate().whole().unwrap();
     let mut output = source.output().to_vec();
     *output.last_mut().unwrap() ^= 1;
     let definition = source.definition();

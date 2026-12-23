@@ -25,7 +25,7 @@ use crate::{BookError, Outcome};
 pub const CASH_FLOW_FORMAT: &str = "fa:cash-flow:v1";
 
 /// Classification of an original cash leg, not a synthetic netted transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CashFlowActivity {
     Operating = 0,

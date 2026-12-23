@@ -1,12 +1,15 @@
 //! Reusable, explicit cash classification policies (plan §12.1, fa-i9yn).
 //!
 //! Account rules classify NON-cash counterparts, never account names or text.
-//! A cash leg inherits a class only when every nonzero non-cash counterpart in
-//! the same journal entry and native unit has that one class. Mixed or unmapped
-//! counterparts require an explicit whole-leg override. Amounts are never split
-//! or allocated by inference. An all-cash transfer is recognized only within one
-//! entry/unit across distinct declared cash accounts; the cash engine still
-//! checks exact cancellation. Policy choices remain professional inputs.
+//! A cash leg inherits a class when every nonzero non-cash counterpart in the
+//! same journal entry and native unit has that one class. When they have several
+//! classes, all stand opposite the entry's only cash leg in that unit and add up
+//! to it, the leg is divided: each class receives exactly its own legs, as in a
+//! loan payment of principal and interest. Nothing is rounded, prorated or
+//! netted. Every other mixture needs an explicit whole-leg override. An all-cash
+//! transfer is recognized only within one entry/unit across distinct declared
+//! cash accounts; the cash engine still checks exact cancellation. Policy choices
+//! remain professional inputs.
 //!
 //! Native resolution pins one prefix and verifies each cash citation against
 //! its complete entry payload. Rules for unused accounts remain in the policy
@@ -19,22 +22,31 @@ mod certificate;
 mod native;
 
 pub use certificate::{
-    CASH_FLOW_POLICY_CERTIFICATE_FORMAT, CashFlowPolicyCertificate, CertifiedPolicyCashFlow,
-    MAX_CASH_FLOW_POLICY_CERTIFICATE_BYTES,
+    CASH_FLOW_POLICY_CERTIFICATE_FORMAT, CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT,
+    CashFlowPolicyCertificate, CertifiedPolicyCashFlow, MAX_CASH_FLOW_POLICY_CERTIFICATE_BYTES,
+    PolicyCashSource,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa_journal::{Refusal, exit};
 use fa_model::{DecodeError, Reader, Writer, domain_digest};
+use fa_money::Side;
 
 use crate::BookError;
+use crate::cash_flow_split::{
+    CashFlowLegSplit, CashFlowPortion, CashFlowSplitDefinition, SplitCashFlow,
+};
 use crate::general_ledger::{
-    CashFlow, CashFlowActivity, CashFlowAssignment, CashFlowDefinition, MAX_GENERAL_LEDGER_LINES,
+    CashFlow, CashFlowActivity, CashFlowAssignment, CashFlowDefinition, CashFlowUnit,
+    GeneralLedger, MAX_GENERAL_LEDGER_LINES,
 };
 
 pub const CASH_FLOW_POLICY_FORMAT: &[u8] = b"fa:cash-flow-policy:v1";
-pub const POLICY_CASH_FLOW_FORMAT: &[u8] = b"fa:policy-cash-flow:v1";
+/// A report whose cash legs each have one activity.
+pub const POLICY_CASH_FLOW_FORMAT: &str = "fa:policy-cash-flow:v1";
+/// A report in which the policy divided at least one cash leg.
+pub const DIVIDED_POLICY_CASH_FLOW_FORMAT: &str = "fa:policy-cash-flow:v2";
 pub const MAX_CASH_FLOW_POLICY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_POLICY_CASH_FLOW_BYTES: usize = 64 * 1024 * 1024;
 /// Cash and counterpart legs inspected for classification, not a ledger limit.
@@ -64,10 +76,26 @@ pub enum CashFlowDecisionBasis {
     AccountRules = 0,
     ExplicitOverride = 1,
     InternalTransfer = 2,
+    /// One cash leg divided by the amounts of its counterpart legs.
+    CounterLegs = 3,
 }
 
-/// One derivation decision per selected original cash leg. Full counterpart
-/// payloads stay in the native source closure, not in this compact transcript.
+impl CashFlowDecisionBasis {
+    /// Recorded beside every leg of a divided report. The offline verifier
+    /// derives the same words, so they are part of the format.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::AccountRules => "every counterpart account has this activity",
+            Self::ExplicitOverride => "explicit override in the policy",
+            Self::InternalTransfer => "transfer between the selected cash accounts",
+            Self::CounterLegs => "divided by the amounts of the counterpart legs",
+        }
+    }
+}
+
+/// One derivation decision per selected original cash leg, or per portion of a
+/// leg divided by its counterparts. Full counterpart payloads stay in the native
+/// source closure, not in this compact transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CashFlowPolicyDecision {
     pub entry_digest: [u8; 32],
@@ -76,10 +104,69 @@ pub struct CashFlowPolicyDecision {
     pub basis: CashFlowDecisionBasis,
 }
 
+/// The cash computation behind a policy report. A policy that divides nothing
+/// keeps the whole-leg computation and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyCashReport {
+    Whole(CashFlow),
+    Divided(SplitCashFlow),
+}
+
+impl PolicyCashReport {
+    #[must_use]
+    pub fn source(&self) -> &GeneralLedger {
+        match self {
+            Self::Whole(report) => report.source(),
+            Self::Divided(report) => report.source(),
+        }
+    }
+    #[must_use]
+    pub fn units(&self) -> &[CashFlowUnit] {
+        match self {
+            Self::Whole(report) => report.units(),
+            Self::Divided(report) => report.units(),
+        }
+    }
+    #[must_use]
+    pub fn whole(&self) -> Option<&CashFlow> {
+        match self {
+            Self::Whole(report) => Some(report),
+            Self::Divided(_) => None,
+        }
+    }
+    #[must_use]
+    pub fn divided(&self) -> Option<&SplitCashFlow> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Divided(report) => Some(report),
+        }
+    }
+    /// The same activities and portions, whatever prefix they were read at.
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Whole(a), Self::Whole(b)) => a.definition() == b.definition(),
+            (Self::Divided(a), Self::Divided(b)) => a.definition() == b.definition(),
+            _ => false,
+        }
+    }
+    fn canonical_bytes(&self) -> Result<Vec<u8>, Refusal> {
+        match self {
+            Self::Whole(report) => report.canonical_bytes(),
+            Self::Divided(report) => report.canonical_bytes(),
+        }
+    }
+    fn policy_format(&self) -> &'static str {
+        match self {
+            Self::Whole(_) => POLICY_CASH_FLOW_FORMAT,
+            Self::Divided(_) => DIVIDED_POLICY_CASH_FLOW_FORMAT,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyCashFlow {
     policy: CashFlowPolicy,
-    report: CashFlow,
+    report: PolicyCashReport,
     decisions: Vec<CashFlowPolicyDecision>,
 }
 
@@ -89,18 +176,24 @@ impl PolicyCashFlow {
         &self.policy
     }
     #[must_use]
-    pub fn report(&self) -> &CashFlow {
+    pub fn report(&self) -> &PolicyCashReport {
         &self.report
     }
     #[must_use]
     pub fn decisions(&self) -> &[CashFlowPolicyDecision] {
         &self.decisions
     }
+    /// The format [`Self::canonical_bytes`] writes.
+    #[must_use]
+    pub fn format(&self) -> &'static str {
+        self.report.policy_format()
+    }
 
     /// Exact cash output, canonical policy and derivation transcript. These
     /// bytes are a report, not a source-completeness proof or policy approval.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, Refusal> {
         canonical_report_bytes(
+            self.format(),
             &self.policy,
             &self.report.canonical_bytes()?,
             &self.decisions,
@@ -112,6 +205,7 @@ impl PolicyCashFlow {
 /// certificate can reproduce these bytes without inventing another report
 /// format; historical correctness still requires full native replay.
 fn canonical_report_bytes(
+    format: &str,
     policy: &CashFlowPolicy,
     report: &[u8],
     decisions: &[CashFlowPolicyDecision],
@@ -123,7 +217,7 @@ fn canonical_report_bytes(
         .and_then(|decisions| {
             [
                 4,
-                POLICY_CASH_FLOW_FORMAT.len(),
+                format.len(),
                 4,
                 policy.len(),
                 4,
@@ -137,9 +231,7 @@ fn canonical_report_bytes(
         .filter(|n| *n <= MAX_POLICY_CASH_FLOW_BYTES)
         .ok_or_else(|| invalid("policy cash-flow report exceeds its 64 MiB bound"))?;
     let mut w = Writer::with_capacity(size);
-    w.bytes(POLICY_CASH_FLOW_FORMAT)
-        .bytes(&policy)
-        .bytes(report);
+    w.bytes(format.as_bytes()).bytes(&policy).bytes(report);
     write_decisions(&mut w, decisions);
     w.finish().map_err(|e| invalid(e.to_string()))
 }
@@ -360,6 +452,98 @@ fn automatic(
         .then_some((first, CashFlowDecisionBasis::AccountRules))
 }
 
+/// One nonzero leg of a complete source entry, in the unit of its cash leg.
+#[derive(Clone, Copy, Debug)]
+struct SourceLeg {
+    account: u128,
+    side: Side,
+    amount: i128,
+}
+
+/// Each activity receives exactly its own counterpart legs. That is the cash
+/// movement only when one cash leg faces them all: a counterpart on the cash
+/// side, a second cash leg, an unmapped account or a sum other than the cash leg
+/// leaves the entry to an explicit decision.
+fn divided(
+    cash: &[(u32, SourceLeg)],
+    counterparts: &[SourceLeg],
+    rules: &BTreeMap<u128, CashFlowActivity>,
+) -> Option<Vec<CashFlowPortion>> {
+    let [(_, cash)] = cash else {
+        return None;
+    };
+    let mut sums: BTreeMap<CashFlowActivity, i128> = BTreeMap::new();
+    for leg in counterparts {
+        if leg.side == cash.side {
+            return None;
+        }
+        let sum = sums.entry(*rules.get(&leg.account)?).or_default();
+        *sum = sum.checked_add(leg.amount)?;
+    }
+    let total = sums
+        .values()
+        .try_fold(0i128, |total, amount| total.checked_add(*amount))?;
+    (sums.len() >= 2 && total == cash.amount).then(|| {
+        sums.into_iter()
+            .map(|(activity, amount)| CashFlowPortion { activity, amount })
+            .collect()
+    })
+}
+
+/// What the cash engine computes from the policy's decisions.
+#[derive(Debug, PartialEq, Eq)]
+enum Classification {
+    Whole(CashFlowDefinition),
+    Divided(CashFlowSplitDefinition),
+}
+
+/// `decided` holds every decision with its amount, ordered by entry, leg and
+/// activity. Whole legs stay in the original computation as long as nothing is
+/// divided; one divided leg moves the complete report to portions.
+fn classification(
+    policy: &CashFlowPolicy,
+    decided: &[(CashFlowPolicyDecision, i128)],
+) -> Classification {
+    let (name, cash_accounts) = (policy.name.clone(), policy.cash_accounts.clone());
+    if !decided
+        .iter()
+        .any(|(d, _)| d.basis == CashFlowDecisionBasis::CounterLegs)
+    {
+        return Classification::Whole(CashFlowDefinition {
+            name,
+            cash_accounts,
+            assignments: decided
+                .iter()
+                .map(|(d, _)| CashFlowAssignment {
+                    entry_digest: d.entry_digest,
+                    leg_index: d.leg_index,
+                    activity: d.activity,
+                })
+                .collect(),
+        });
+    }
+    let splits = decided
+        .chunk_by(|(a, _), (b, _)| (a.entry_digest, a.leg_index) == (b.entry_digest, b.leg_index))
+        .map(|leg| CashFlowLegSplit {
+            entry_digest: leg[0].0.entry_digest,
+            leg_index: leg[0].0.leg_index,
+            reason: leg[0].0.basis.reason().into(),
+            portions: leg
+                .iter()
+                .map(|(d, amount)| CashFlowPortion {
+                    activity: d.activity,
+                    amount: *amount,
+                })
+                .collect(),
+        })
+        .collect();
+    Classification::Divided(CashFlowSplitDefinition {
+        name,
+        cash_accounts,
+        splits,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +638,120 @@ mod tests {
                 CashFlowActivity::InternalTransfer,
                 CashFlowDecisionBasis::InternalTransfer
             ))
+        );
+    }
+    #[test]
+    fn one_cash_leg_is_divided_by_the_legs_opposite_it_and_nothing_else_is() {
+        let leg = |account, side, amount| SourceLeg {
+            account,
+            side,
+            amount,
+        };
+        let (dr, cr) = (Side::Debit, Side::Credit);
+        // 4 principal, 5 interest, 6 a fee with the activity of interest.
+        let rules = BTreeMap::from([
+            (4, CashFlowActivity::Financing),
+            (5, CashFlowActivity::Operating),
+            (6, CashFlowActivity::Operating),
+        ]);
+        let paid = [(9, leg(1, cr, 118))];
+        let loan = [
+            leg(4, dr, 60),
+            leg(5, dr, 10),
+            leg(4, dr, 40),
+            leg(6, dr, 8),
+        ];
+        assert_eq!(
+            divided(&paid, &loan, &rules).unwrap(),
+            [
+                CashFlowPortion {
+                    activity: CashFlowActivity::Operating,
+                    amount: 18
+                },
+                CashFlowPortion {
+                    activity: CashFlowActivity::Financing,
+                    amount: 100
+                },
+            ]
+        );
+        let refused = |cash: &[(u32, SourceLeg)], legs: &[SourceLeg]| {
+            assert!(divided(cash, legs, &rules).is_none(), "{cash:?} {legs:?}");
+        };
+        // Tax withheld from the interest stands on the cash side.
+        refused(
+            &[(9, leg(1, cr, 116))],
+            &[leg(4, dr, 100), leg(5, dr, 18), leg(6, cr, 2)],
+        );
+        // Two bank accounts paid one bill between them.
+        refused(&[(8, leg(1, cr, 100)), (9, leg(2, cr, 18))], &loan);
+        // No rule for account 7; one activity; a total that is not the cash.
+        refused(&[(9, leg(1, cr, 119))], &[loan[0], loan[1], leg(7, dr, 49)]);
+        refused(&[(9, leg(1, cr, 18))], &[loan[1], loan[3]]);
+        refused(&[(9, leg(1, cr, 117))], &loan);
+        refused(&paid, &[]);
+        refused(
+            &[(9, leg(1, cr, i128::MAX))],
+            &[leg(4, dr, i128::MAX), leg(4, dr, 1), leg(5, dr, 1)],
+        );
+    }
+    #[test]
+    fn only_a_divided_leg_moves_the_report_to_portions() {
+        let policy = normalize(&policy()).unwrap();
+        let decision = |leg_index, activity, basis| CashFlowPolicyDecision {
+            entry_digest: [9; 32],
+            leg_index,
+            activity,
+            basis,
+        };
+        let whole = (
+            decision(
+                3,
+                CashFlowActivity::Investing,
+                CashFlowDecisionBasis::ExplicitOverride,
+            ),
+            70,
+        );
+        let Classification::Whole(definition) =
+            classification(&policy, std::slice::from_ref(&whole))
+        else {
+            panic!("nothing was divided")
+        };
+        assert_eq!(definition.assignments, policy.overrides);
+        let portion = |activity, amount| {
+            (
+                decision(5, activity, CashFlowDecisionBasis::CounterLegs),
+                amount,
+            )
+        };
+        let Classification::Divided(definition) = classification(
+            &policy,
+            &[
+                whole,
+                portion(CashFlowActivity::Operating, 10),
+                portion(CashFlowActivity::Financing, 100),
+            ],
+        ) else {
+            panic!("leg 5 was divided")
+        };
+        assert_eq!(definition.name, policy.name);
+        assert_eq!(
+            definition
+                .splits
+                .iter()
+                .map(|s| (
+                    s.leg_index,
+                    s.reason.as_str(),
+                    s.portions.iter().map(|p| p.amount).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (3, "explicit override in the policy", vec![70]),
+                (
+                    5,
+                    "divided by the amounts of the counterpart legs",
+                    vec![10, 100]
+                ),
+            ]
         );
     }
     #[test]

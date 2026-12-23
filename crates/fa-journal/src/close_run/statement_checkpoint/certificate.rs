@@ -26,6 +26,10 @@ const CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-certificate:v1";
 const CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-certificate-digest:v1";
 const POLICY_CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-policy-certificate:v1";
 const POLICY_CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-policy-certificate-digest:v1";
+/// A policy that divided a cash leg by its counterpart legs: the source is a
+/// split certificate.
+const DIVIDED_POLICY_CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-policy-certificate:v2";
+const DIVIDED_POLICY_CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-policy-certificate-digest:v2";
 const SPLIT_CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-split-certificate:v1";
 const SPLIT_CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-split-certificate-digest:v1";
 const INDIRECT_CASH_FLOW_CERT_V1: &[u8] = b"fa:indirect-cash-flow-certificate:v1";
@@ -415,12 +419,29 @@ fn parse_policy_cash_flow_cert(bytes: &[u8]) -> Result<SupplementaryStatementBin
     let bad = |error: fa_model::DecodeError| {
         super::unavailable(format!("invalid policy cash-flow certificate: {error}"))
     };
-    let (body, digest) = check_envelope_digest(bytes, POLICY_CASH_FLOW_DIGEST)?;
+    let divided = Reader::new(bytes)
+        .bytes(64, "policy cash-flow format")
+        .is_ok_and(|format| format == DIVIDED_POLICY_CASH_FLOW_CERT);
+    let (format, domain, last_basis) = if divided {
+        (
+            DIVIDED_POLICY_CASH_FLOW_CERT,
+            DIVIDED_POLICY_CASH_FLOW_DIGEST,
+            3,
+        )
+    } else {
+        (POLICY_CASH_FLOW_CERT, POLICY_CASH_FLOW_DIGEST, 2)
+    };
+    let (body, digest) = check_envelope_digest(bytes, domain)?;
     let mut r = Reader::new(body);
-    if r.bytes(64, "policy cash-flow format").map_err(bad)? != POLICY_CASH_FLOW_CERT {
+    if r.bytes(64, "policy cash-flow format").map_err(bad)? != format {
         return Err(invalid());
     }
-    let source = parse_cash_flow_cert(r.bytes(MAX_BYTES, "policy cash-flow source").map_err(bad)?)?;
+    let source = r.bytes(MAX_BYTES, "policy cash-flow source").map_err(bad)?;
+    let source = if divided {
+        parse_split_cash_flow_cert(source)?
+    } else {
+        parse_cash_flow_cert(source)?
+    };
     let policy_bytes = r.bytes(MAX_BYTES, "cash-flow policy bytes").map_err(bad)?;
     let decisions = r.count(1_000_000, "policy decisions").map_err(bad)?;
     if decisions > r.remaining() / 38 {
@@ -430,7 +451,7 @@ fn parse_policy_cash_flow_cert(bytes: &[u8]) -> Result<SupplementaryStatementBin
         let _ = r.fixed::<32>("policy decision entry").map_err(bad)?;
         let _ = r.u32("policy decision leg").map_err(bad)?;
         if r.u8("policy decision activity").map_err(bad)? > 4
-            || r.u8("policy decision basis").map_err(bad)? > 2
+            || r.u8("policy decision basis").map_err(bad)? > last_basis
         {
             return Err(invalid());
         }
@@ -653,7 +674,7 @@ pub fn parse_supplementary_statement_certificate(
     };
     if format == CASH_FLOW_CERT {
         parse_cash_flow_cert(bytes).map(Some)
-    } else if format == POLICY_CASH_FLOW_CERT {
+    } else if format == POLICY_CASH_FLOW_CERT || format == DIVIDED_POLICY_CASH_FLOW_CERT {
         parse_policy_cash_flow_cert(bytes).map(Some)
     } else if format == SPLIT_CASH_FLOW_CERT {
         parse_split_cash_flow_cert(bytes).map(Some)

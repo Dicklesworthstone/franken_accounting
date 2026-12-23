@@ -993,7 +993,9 @@ fn verify_report_with_subledger_inputs(
     };
     // Each supported composition has a fixed depth. Equity has one roll-forward
     // source; split cash flow also retains its original roll-forward directly,
-    // and policy cash flow has one direct-cash source over a roll-forward.
+    // and policy cash flow has one direct-cash source over a roll-forward, or
+    // one split source when the policy divided a leg. The policy decoder admits
+    // only the source its version names.
     // No generic recursive certificate dispatch is accepted.
     let equity_bytes = equity_diff
         .as_ref()
@@ -1016,14 +1018,14 @@ fn verify_report_with_subledger_inputs(
     } else {
         None
     };
-    let split_cash = if cash_flow_split::recognizes(cash_certificate_bytes) {
-        Some(cash_flow_split::decode(cash_certificate_bytes)?)
-    } else {
-        None
-    };
     let cash_bytes = cash_policy
         .as_ref()
         .map_or(cash_certificate_bytes, |value| value.source);
+    let split_cash = if cash_flow_split::recognizes(cash_bytes) {
+        Some(cash_flow_split::decode(cash_bytes)?)
+    } else {
+        None
+    };
     let cash = if cash_flow::recognizes(cash_bytes) {
         Some(cash_flow::decode(cash_bytes)?)
     } else {

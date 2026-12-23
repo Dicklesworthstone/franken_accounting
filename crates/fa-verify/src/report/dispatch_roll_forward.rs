@@ -110,16 +110,21 @@ pub(super) fn replay_trial_balance_and_compositions(
                 let (mut cash_flow, mut output) =
                     cash_flow::replay(cash_certificate, roll_forward, certificate.digest)?;
                 if let Some(policy) = inputs.cash_policy {
-                    output = cash_flow::policy::replay(
+                    let (verified, policy_output) = cash_flow::policy::replay(
                         policy,
-                        &mut cash_flow,
-                        cash_certificate.digest,
-                        &output,
+                        &cash_flow::policy::Source {
+                            ledger: &cash_flow.ledger,
+                            classified: cash_flow::policy::Classified::Whole(&cash_flow.definition),
+                            digest: cash_certificate.digest,
+                            output: &output,
+                        },
                         &ctx.historical.schema,
                         &ctx.envelopes,
                         &ctx.legs,
                         &ctx.historical.by_digest,
                     )?;
+                    cash_flow.policy = Some(verified);
+                    output = policy_output;
                     (VerifiedCashFlowBasis::Policy(cash_flow), output)
                 } else {
                     (VerifiedCashFlowBasis::Explicit(cash_flow), output)
@@ -128,9 +133,27 @@ pub(super) fn replay_trial_balance_and_compositions(
                 let split_certificate = inputs
                     .split_cash
                     .ok_or_else(|| failed("supported_report", "cash source is missing"))?;
-                let (split, output) =
+                let (mut split, output) =
                     cash_flow_split::replay(split_certificate, roll_forward, certificate.digest)?;
-                (VerifiedCashFlowBasis::Split(split), output)
+                if let Some(policy) = inputs.cash_policy {
+                    let (verified, policy_output) = cash_flow::policy::replay(
+                        policy,
+                        &cash_flow::policy::Source {
+                            ledger: &split.ledger,
+                            classified: cash_flow::policy::Classified::Divided(&split.definition),
+                            digest: split_certificate.digest,
+                            output: &output,
+                        },
+                        &ctx.historical.schema,
+                        &ctx.envelopes,
+                        &ctx.legs,
+                        &ctx.historical.by_digest,
+                    )?;
+                    split.policy = Some(verified);
+                    (VerifiedCashFlowBasis::DividedPolicy(split), policy_output)
+                } else {
+                    (VerifiedCashFlowBasis::Split(split), output)
+                }
             };
             let effective_through = Some(basis.ledger().effective_through);
             let (cash_flow, split_cash_flow, indirect_cash_flow, output) = if let Some(indirect) =
@@ -157,7 +180,10 @@ pub(super) fn replay_trial_balance_and_compositions(
                 match basis {
                     VerifiedCashFlowBasis::Explicit(report)
                     | VerifiedCashFlowBasis::Policy(report) => (Some(report), None, None, output),
-                    VerifiedCashFlowBasis::Split(report) => (None, Some(report), None, output),
+                    VerifiedCashFlowBasis::Split(report)
+                    | VerifiedCashFlowBasis::DividedPolicy(report) => {
+                        (None, Some(report), None, output)
+                    }
                 }
             };
             let output_digest = hash_parts(b"fa:report-output:v1", &[&output]);

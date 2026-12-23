@@ -668,7 +668,7 @@ fn build_statement_cash_flow(
 ) -> Result<Option<CashFlowStatement>, Refusal> {
     let Some(cf) = (match cash {
         CashFlowBasis::Explicit(cf) => Some(cf),
-        CashFlowBasis::Policy(policy) => Some(policy.report()),
+        CashFlowBasis::Policy(policy) => policy.report().whole(),
         CashFlowBasis::Split(_) => None,
     }) else {
         return Ok(None);

@@ -321,7 +321,9 @@ impl ReportArtifact {
             Artifact::Query(Box::new(crate::QueryCertificate::decode(bytes)?))
         } else if format == crate::ACCESS_LOG_CERTIFICATE_FORMAT {
             Artifact::AccessLog(Box::new(crate::AccessLogCertificate::decode(bytes)?))
-        } else if format == crate::cash_flow_policy::CASH_FLOW_POLICY_CERTIFICATE_FORMAT {
+        } else if format == crate::cash_flow_policy::CASH_FLOW_POLICY_CERTIFICATE_FORMAT
+            || format == crate::cash_flow_policy::CASH_FLOW_POLICY_DIVIDED_CERTIFICATE_FORMAT
+        {
             let certificate = CashFlowPolicyCertificate::decode(bytes)?;
             let output = certificate.output()?;
             Artifact::PolicyCashFlow(Box::new(PolicyArtifact {

@@ -91,8 +91,8 @@ pub(crate) use cash_flow::{
     ParsedCashFlowSplits, cash_flow_activity_name, cash_flow_split_rows_json,
     equity_diff_presentation, equity_movements_json, parse_cash_flow_definition,
     parse_cash_flow_rules_policy, parse_cash_flow_splits, parse_indirect_cash_flow_basis,
-    parse_indirect_cash_flow_definition, render_equity_roll_forward,
-    render_equity_roll_forward_diff, validate_cash_flow_policy_fields,
+    parse_indirect_cash_flow_definition, policy_cash_flow_decisions_json,
+    render_equity_roll_forward, render_equity_roll_forward_diff, validate_cash_flow_policy_fields,
     validate_cash_flow_rules_policy_fields, validate_cash_flow_split_policy_fields,
 };
 use cash_flow::{

@@ -47,7 +47,7 @@ impl CompletedCloseReport {
         match self {
             Self::Native(_) => selection.map_or("fa:statement:v1", ReportSelection::output_format),
             Self::CashFlow(_) => crate::CASH_FLOW_FORMAT,
-            Self::PolicyCashFlow(_) => "fa:policy-cash-flow:v1",
+            Self::PolicyCashFlow(report) => report.format(),
             Self::SplitCashFlow(_) => crate::cash_flow_split::CASH_FLOW_SPLIT_FORMAT,
             Self::IndirectCashFlow(report) => report.format(),
             Self::EquityRollForward { legacy, .. } => {

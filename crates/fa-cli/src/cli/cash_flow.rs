@@ -350,6 +350,67 @@ fn cash_flow_source_units(source: &fa::GeneralLedger) -> Result<CashFlowSourceUn
         .collect()
 }
 
+/// Every decision with its exact amount in the cash leg's own unit: the whole
+/// leg, or the portion its counterpart legs gave to that activity.
+pub(crate) fn policy_cash_flow_decisions_json(
+    report: &fa::cash_flow_policy::PolicyCashFlow,
+    units: &fa_money::UnitRegistry,
+) -> Result<Vec<Json>, Fail> {
+    use fa::cash_flow_policy::CashFlowDecisionBasis;
+    let source = report.report().source();
+    let source_units = cash_flow_source_units(source)?;
+    let legs: std::collections::BTreeMap<_, _> = source
+        .lines()
+        .iter()
+        .map(|line| {
+            (
+                (line.entry_digest, line.leg_index),
+                line.debits.max(line.credits),
+            )
+        })
+        .collect();
+    // A divided report has exactly one decision per portion, in this order.
+    let mut portions = report
+        .report()
+        .divided()
+        .into_iter()
+        .flat_map(|split| &split.definition().splits)
+        .flat_map(|split| &split.portions);
+    report
+        .decisions()
+        .iter()
+        .map(|decision| {
+            let citation = (decision.entry_digest, decision.leg_index);
+            let (Some(unit), Some(whole)) = (source_units.get(&citation), legs.get(&citation))
+            else {
+                return Err(cash_flow_split_source_refusal(
+                    "cash policy decision has no cited native leg",
+                )
+                .into());
+            };
+            let amount = portions.next().map_or(*whole, |portion| portion.amount);
+            Ok(obj(vec![
+                ("entry_digest", s(hex(&decision.entry_digest))),
+                ("leg_index", Json::Int(i128::from(decision.leg_index))),
+                ("activity", s(cash_flow_activity_name(decision.activity))),
+                (
+                    "amount",
+                    s(render_amount(Amount::new(*unit, amount), units)?),
+                ),
+                (
+                    "basis",
+                    s(match decision.basis {
+                        CashFlowDecisionBasis::AccountRules => "account_rules",
+                        CashFlowDecisionBasis::ExplicitOverride => "override",
+                        CashFlowDecisionBasis::InternalTransfer => "internal_transfer",
+                        CashFlowDecisionBasis::CounterLegs => "counter_legs",
+                    }),
+                ),
+            ]))
+        })
+        .collect()
+}
+
 /// Split policies are a separate format selected by `splits`. Every nested
 /// field is checked so a misspelled classification or amount cannot disappear.
 pub(crate) fn validate_cash_flow_split_policy_fields(

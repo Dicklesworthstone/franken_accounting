@@ -111,7 +111,7 @@ fn same_cash_basis(original: &CashFlowBasis, current: &CashFlowBasis) -> bool {
         (CashFlowBasis::Policy(before), CashFlowBasis::Policy(after)) => {
             before.policy() == after.policy()
                 && before.decisions() == after.decisions()
-                && before.report().definition() == after.report().definition()
+                && before.report().same_definition(after.report())
                 && before.report().units() == after.report().units()
         }
         (CashFlowBasis::Split(before), CashFlowBasis::Split(after)) => {

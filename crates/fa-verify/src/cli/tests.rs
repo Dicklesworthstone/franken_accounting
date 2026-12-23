@@ -814,7 +814,7 @@ fn cash_flow_renders_exact_gross_sections_gl_and_policy_derivation() {
     )));
     assert!(render(9).contains("\"activity\":\"investing\""));
     assert!(render(11).contains("\"basis\":\"explicit_override\""));
-    report.policy = None;
+    let policy = report.policy.take();
     assert_eq!(cash_flow_checks(&report).len(), 8);
     assert_eq!(
         cash_basis(CashFlowDecisionBasis::AccountRules),
@@ -824,7 +824,11 @@ fn cash_flow_renders_exact_gross_sections_gl_and_policy_derivation() {
         cash_basis(CashFlowDecisionBasis::InternalTransfer),
         "internal_transfer"
     );
-    let split = VerifiedSplitCashFlow {
+    assert_eq!(
+        cash_basis(CashFlowDecisionBasis::CounterLegs),
+        "counter_legs"
+    );
+    let mut split = VerifiedSplitCashFlow {
         source_certificate_digest: report.source_certificate_digest,
         ledger: report.ledger,
         definition: CashFlowSplitDefinition {
@@ -847,6 +851,7 @@ fn cash_flow_renders_exact_gross_sections_gl_and_policy_derivation() {
             }],
         },
         units: report.units,
+        policy: None,
     };
     let checks = split_cash_flow_checks(&split);
     assert_eq!(checks.len(), 8);
@@ -860,6 +865,20 @@ fn cash_flow_renders_exact_gross_sections_gl_and_policy_derivation() {
         i128::MAX - 7
     )));
     assert!(movement.contains("\"leg_index\":2"));
+    split.policy = policy;
+    assert_eq!(
+        split_cash_flow_checks(&split)[8..]
+            .iter()
+            .map(|check| check.name)
+            .collect::<Vec<_>>(),
+        [
+            "cash_flow_policy",
+            "cash_flow_rule",
+            "cash_flow_override",
+            "cash_flow_decision",
+        ],
+        "a policy that divides legs prints its derivation as well"
+    );
 }
 
 #[test]

@@ -45,6 +45,9 @@ pub struct VerifiedSplitCashFlow {
     pub ledger: VerifiedGeneralLedger,
     pub definition: CashFlowSplitDefinition,
     pub units: Vec<CashFlowUnit>,
+    /// Present only when a policy produced the portions and the original
+    /// counterpart legs reproduce every one of them.
+    pub policy: Option<cash_flow::VerifiedCashFlowPolicy>,
 }
 
 pub(super) struct Certificate<'a> {
@@ -385,6 +388,7 @@ pub(super) fn replay(
         ledger,
         definition: certificate.definition.clone(),
         units,
+        policy: None,
     };
     let output = output(&report)?;
     if output != certificate.output {

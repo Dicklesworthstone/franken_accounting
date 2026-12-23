@@ -2,11 +2,15 @@
 //! A matching cash total does not prove that the declared policy produced it.
 
 use super::{
-    CashFlowActivity, CashFlowAssignment, MAX_ACCOUNTS, MAX_LINES, VerifiedCashFlow, accounts,
-    add_size, assignment_key, assignments, body, recognizes_format, writer,
+    CashFlowActivity, CashFlowAssignment, CashFlowDefinition, MAX_ACCOUNTS, MAX_LINES,
+    VerifiedGeneralLedger, accounts, add_size, assignment_key, assignments, body,
+    recognizes_format, writer,
 };
 use crate::codec::{Reader, Writer};
 use crate::envelope::{KIND_ENTRY, LeafEnvelope, Leg};
+use crate::report::cash_flow_split::{
+    self, CashFlowLegSplit, CashFlowPortion, CashFlowSplitDefinition,
+};
 use crate::report::metadata::Schema;
 use crate::report::{MAX_REPORT_BUNDLE_BYTES, ReportError, failed, text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +19,10 @@ const FORMAT: &[u8] = b"fa:cash-flow-policy-certificate:v1";
 const DIGEST_DOMAIN: &[u8] = b"fa:cash-flow-policy-certificate-digest:v1";
 const POLICY_FORMAT: &[u8] = b"fa:cash-flow-policy:v1";
 const OUTPUT_FORMAT: &[u8] = b"fa:policy-cash-flow:v1";
+/// A policy that divides at least one cash leg wraps a split certificate.
+const DIVIDED_FORMAT: &[u8] = b"fa:cash-flow-policy-certificate:v2";
+const DIVIDED_DIGEST_DOMAIN: &[u8] = b"fa:cash-flow-policy-certificate-digest:v2";
+const DIVIDED_OUTPUT_FORMAT: &[u8] = b"fa:policy-cash-flow:v2";
 const MAX_POLICY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_LEGS: usize = 1_000_000;
 
@@ -30,8 +38,24 @@ pub enum CashFlowDecisionBasis {
     AccountRules = 0,
     ExplicitOverride = 1,
     InternalTransfer = 2,
+    /// One cash leg divided by the amounts of its counterpart legs.
+    CounterLegs = 3,
 }
 
+impl CashFlowDecisionBasis {
+    /// The reason a divided report must record for a leg decided this way.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::AccountRules => "every counterpart account has this activity",
+            Self::ExplicitOverride => "explicit override in the policy",
+            Self::InternalTransfer => "transfer between the selected cash accounts",
+            Self::CounterLegs => "divided by the amounts of the counterpart legs",
+        }
+    }
+}
+
+/// One decision per cash leg, or per portion of a leg divided by its
+/// counterparts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CashFlowPolicyDecision {
     pub entry_digest: [u8; 32],
@@ -50,7 +74,7 @@ pub struct CashFlowPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCashFlowPolicy {
-    /// The direct cash certificate whose assignments these decisions derive.
+    /// The cash certificate whose classifications these decisions derive.
     pub source_certificate_digest: [u8; 32],
     pub policy: CashFlowPolicy,
     pub decisions: Vec<CashFlowPolicyDecision>,
@@ -62,10 +86,24 @@ pub(in crate::report) struct Certificate<'a> {
     policy_bytes: &'a [u8],
     pub decisions: Vec<CashFlowPolicyDecision>,
     pub digest: [u8; 32],
+    divided: bool,
+}
+
+/// The wrapped cash computation, after its own replay.
+pub(in crate::report) struct Source<'a> {
+    pub ledger: &'a VerifiedGeneralLedger,
+    pub classified: Classified<'a>,
+    pub digest: [u8; 32],
+    pub output: &'a [u8],
+}
+
+pub(in crate::report) enum Classified<'a> {
+    Whole(&'a CashFlowDefinition),
+    Divided(&'a CashFlowSplitDefinition),
 }
 
 pub(in crate::report) fn recognizes(bytes: &[u8]) -> bool {
-    recognizes_format(bytes, FORMAT)
+    recognizes_format(bytes, FORMAT) || recognizes_format(bytes, DIVIDED_FORMAT)
 }
 
 fn invalid(message: &'static str) -> ReportError {
@@ -116,12 +154,22 @@ fn read_policy(bytes: &[u8]) -> Result<CashFlowPolicy, ReportError> {
 }
 
 pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
-    let (mut r, digest) = body(bytes, FORMAT, DIGEST_DOMAIN)?;
+    let divided = recognizes_format(bytes, DIVIDED_FORMAT);
+    let (mut r, digest) = if divided {
+        body(bytes, DIVIDED_FORMAT, DIVIDED_DIGEST_DOMAIN)?
+    } else {
+        body(bytes, FORMAT, DIGEST_DOMAIN)?
+    };
     let source = r.bytes(MAX_REPORT_BUNDLE_BYTES, "cash.policy_source")?;
-    if !super::recognizes(source) {
+    let supported = if divided {
+        cash_flow_split::recognizes(source)
+    } else {
+        super::recognizes(source)
+    };
+    if !supported {
         return Err(failed(
             "supported_report",
-            "cash policy requires a direct cash-flow source",
+            "cash policy requires a direct cash-flow source, or a split source when it divides a leg",
         ));
     }
     let policy_bytes = r.bytes(MAX_POLICY_BYTES, "cash.policy")?;
@@ -137,17 +185,17 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
                 0 => CashFlowDecisionBasis::AccountRules,
                 1 => CashFlowDecisionBasis::ExplicitOverride,
                 2 => CashFlowDecisionBasis::InternalTransfer,
+                3 if divided => CashFlowDecisionBasis::CounterLegs,
                 _ => return Err(invalid("unknown cash decision basis")),
             },
         });
     }
     r.finish("cash policy certificate")?;
-    if !decisions
-        .windows(2)
-        .all(|p| (p[0].entry_digest, p[0].leg_index) < (p[1].entry_digest, p[1].leg_index))
-    {
+    let key =
+        |d: &CashFlowPolicyDecision| (d.entry_digest, d.leg_index, divided.then_some(d.activity));
+    if !decisions.windows(2).all(|p| key(&p[0]) < key(&p[1])) {
         return Err(invalid(
-            "cash policy decisions repeat a leg or are unordered",
+            "cash policy decisions repeat a leg or portion or are unordered",
         ));
     }
     Ok(Certificate {
@@ -156,54 +204,104 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
         policy_bytes,
         decisions,
         digest,
+        divided,
     })
+}
+
+/// One nonzero leg of the complete entry, in the unit of its cash line.
+#[derive(Clone, Copy)]
+struct SourceLeg {
+    account: u128,
+    debit: bool,
+    amount: i128,
 }
 
 #[derive(Default)]
 struct Group {
-    cash_accounts: BTreeSet<u128>,
-    counterparts: BTreeSet<u128>,
-    legs: Vec<u32>,
+    cash: Vec<(u32, SourceLeg)>,
+    counterparts: Vec<SourceLeg>,
 }
 
 fn automatic(
     group: &Group,
     rules: &BTreeMap<u128, CashFlowActivity>,
 ) -> Option<(CashFlowActivity, CashFlowDecisionBasis)> {
-    if group.counterparts.is_empty() {
-        return (group.cash_accounts.len() >= 2).then_some((
+    let Some(counterpart) = group.counterparts.first() else {
+        let accounts: BTreeSet<_> = group.cash.iter().map(|(_, leg)| leg.account).collect();
+        return (accounts.len() >= 2).then_some((
             CashFlowActivity::InternalTransfer,
             CashFlowDecisionBasis::InternalTransfer,
         ));
-    }
-    let first = *rules.get(group.counterparts.first()?)?;
+    };
+    let first = *rules.get(&counterpart.account)?;
     group
         .counterparts
         .iter()
-        .all(|id| rules.get(id) == Some(&first))
+        .all(|leg| rules.get(&leg.account) == Some(&first))
         .then_some((first, CashFlowDecisionBasis::AccountRules))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One cash leg whose counterparts all stand opposite it and have several
+/// activities: each activity receives exactly its own legs. A counterpart on
+/// the cash side, a second cash leg, an unmapped account or counterparts that
+/// do not add up to the cash leg need an explicit decision.
+fn divide(group: &Group, rules: &BTreeMap<u128, CashFlowActivity>) -> Option<Vec<CashFlowPortion>> {
+    let [(_, cash)] = group.cash.as_slice() else {
+        return None;
+    };
+    let mut sums: BTreeMap<CashFlowActivity, i128> = BTreeMap::new();
+    for leg in &group.counterparts {
+        if leg.debit == cash.debit {
+            return None;
+        }
+        let sum = sums.entry(*rules.get(&leg.account)?).or_default();
+        *sum = sum.checked_add(leg.amount)?;
+    }
+    let total = sums
+        .values()
+        .try_fold(0i128, |total, amount| total.checked_add(*amount))?;
+    (sums.len() >= 2 && total == cash.amount).then(|| {
+        sums.into_iter()
+            .map(|(activity, amount)| CashFlowPortion { activity, amount })
+            .collect()
+    })
+}
+
+/// The split definition that decided portions must have produced.
+fn splits(decided: &[(CashFlowPolicyDecision, i128)]) -> Vec<CashFlowLegSplit> {
+    decided
+        .chunk_by(|(a, _), (b, _)| (a.entry_digest, a.leg_index) == (b.entry_digest, b.leg_index))
+        .map(|leg| CashFlowLegSplit {
+            entry_digest: leg[0].0.entry_digest,
+            leg_index: leg[0].0.leg_index,
+            reason: leg[0].0.basis.reason().into(),
+            portions: leg
+                .iter()
+                .map(|(decision, amount)| CashFlowPortion {
+                    activity: decision.activity,
+                    amount: *amount,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 pub(in crate::report) fn replay(
     certificate: &Certificate<'_>,
-    report: &mut VerifiedCashFlow,
-    source_digest: [u8; 32],
-    cash_output: &[u8],
+    source: &Source<'_>,
     schema: &Schema,
     envelopes: &[LeafEnvelope],
     legs: &[Vec<Leg>],
     by_digest: &BTreeMap<[u8; 32], usize>,
-) -> Result<Vec<u8>, ReportError> {
+) -> Result<(VerifiedCashFlowPolicy, Vec<u8>), ReportError> {
     let policy = &certificate.policy;
-    let ledger = &report.ledger;
-    if policy.name != report.definition.name
-        || policy.cash_accounts != report.definition.cash_accounts
-        || certificate.decisions.len() != report.definition.assignments.len()
-    {
-        return Err(invalid(
-            "policy, cash definition and decision scope disagree",
-        ));
+    let ledger = source.ledger;
+    let (name, cash_accounts) = match source.classified {
+        Classified::Whole(definition) => (&definition.name, &definition.cash_accounts),
+        Classified::Divided(definition) => (&definition.name, &definition.cash_accounts),
+    };
+    if policy.name != *name || policy.cash_accounts != *cash_accounts {
+        return Err(invalid("policy and cash definition scope disagree"));
     }
     for rule in &policy.account_rules {
         if !schema
@@ -270,8 +368,13 @@ pub(in crate::report) fn replay(
             }
             inspected += 1;
             let group = groups.entry((digest, leg.unit)).or_default();
+            let source_leg = SourceLeg {
+                account: leg.account,
+                debit: leg.debit,
+                amount: leg.mantissa,
+            };
             if !cash.contains(&leg.account) {
-                group.counterparts.insert(leg.account);
+                group.counterparts.push(source_leg);
                 continue;
             }
             let ordinal = u32::try_from(ordinal)
@@ -295,27 +398,43 @@ pub(in crate::report) fn replay(
                     "cash citation differs from its complete original entry payload",
                 ));
             }
-            group.cash_accounts.insert(leg.account);
-            group.legs.push(ordinal);
+            group.cash.push((ordinal, source_leg));
         }
     }
     if !expected.is_empty() {
         return Err(invalid("cash policy lacks selected original entry legs"));
     }
-    let mut decisions = Vec::with_capacity(ledger.lines.len());
+    let mut decided = Vec::with_capacity(ledger.lines.len());
     for ((digest, _), group) in groups {
         let inherited = automatic(&group, &rules);
-        for ordinal in group.legs {
-            let (activity, basis) = match overrides.remove(&(digest, ordinal)) {
-                Some(activity) => (activity, CashFlowDecisionBasis::ExplicitOverride),
-                None => inherited.ok_or_else(|| invalid("mixed, unmapped or non-transfer counterparts need an explicit cash decision"))?,
+        for &(ordinal, leg) in &group.cash {
+            let whole = |activity| {
+                vec![CashFlowPortion {
+                    activity,
+                    amount: leg.amount,
+                }]
             };
-            decisions.push(CashFlowPolicyDecision {
-                entry_digest: digest,
-                leg_index: ordinal,
-                activity,
-                basis,
-            });
+            let (basis, portions) = match (overrides.remove(&(digest, ordinal)), inherited) {
+                (Some(activity), _) => (CashFlowDecisionBasis::ExplicitOverride, whole(activity)),
+                (None, Some((activity, basis))) => (basis, whole(activity)),
+                (None, None) => (
+                    CashFlowDecisionBasis::CounterLegs,
+                    divide(&group, &rules).ok_or_else(|| {
+                        invalid("counterparts that are unmapped, on the cash side or shared by several cash legs need an explicit cash decision")
+                    })?,
+                ),
+            };
+            for portion in portions {
+                decided.push((
+                    CashFlowPolicyDecision {
+                        entry_digest: digest,
+                        leg_index: ordinal,
+                        activity: portion.activity,
+                        basis,
+                    },
+                    portion.amount,
+                ));
+            }
         }
     }
     if !overrides.is_empty() {
@@ -323,39 +442,52 @@ pub(in crate::report) fn replay(
             "cash override names a leg outside the selected activity",
         ));
     }
-    decisions.sort_unstable_by_key(|d| (d.entry_digest, d.leg_index));
-    if decisions != certificate.decisions
-        || decisions.len() != report.definition.assignments.len()
-        || decisions
-            .iter()
-            .zip(&report.definition.assignments)
-            .any(|(d, a)| {
-                (d.entry_digest, d.leg_index, d.activity)
-                    != (a.entry_digest, a.leg_index, a.activity)
-            })
-    {
+    decided.sort_unstable_by_key(|(d, _)| (d.entry_digest, d.leg_index, d.activity));
+    let decisions: Vec<_> = decided.iter().map(|(d, _)| d.clone()).collect();
+    let divided = decisions
+        .iter()
+        .any(|d| d.basis == CashFlowDecisionBasis::CounterLegs);
+    let reproduced = divided == certificate.divided
+        && decisions == certificate.decisions
+        && match source.classified {
+            Classified::Whole(definition) => {
+                !divided
+                    && decisions.len() == definition.assignments.len()
+                    && decisions.iter().zip(&definition.assignments).all(|(d, a)| {
+                        (d.entry_digest, d.leg_index, d.activity)
+                            == (a.entry_digest, a.leg_index, a.activity)
+                    })
+            }
+            Classified::Divided(definition) => divided && splits(&decided) == definition.splits,
+        };
+    if !reproduced {
         return Err(failed(
             "cash_flow_policy_derivation",
-            "original counterparts do not reproduce every declared activity and derivation basis",
+            "original counterparts do not reproduce every declared activity, portion and derivation basis",
         ));
     }
-    let mut size = 4 + OUTPUT_FORMAT.len();
+    let format = if divided {
+        DIVIDED_OUTPUT_FORMAT
+    } else {
+        OUTPUT_FORMAT
+    };
+    let mut size = 4 + format.len();
     add_size(
         &mut size,
-        4 + certificate.policy_bytes.len() + 4 + cash_output.len() + 4 + decisions.len() * 38,
+        4 + certificate.policy_bytes.len() + 4 + source.output.len() + 4 + decisions.len() * 38,
     )?;
     let mut w = writer(size)?;
-    w.bytes(OUTPUT_FORMAT)
+    w.bytes(format)
         .bytes(certificate.policy_bytes)
-        .bytes(cash_output);
+        .bytes(source.output);
     write_decisions(&mut w, &decisions);
     debug_assert_eq!(w.buf.len(), size);
-    report.policy = Some(VerifiedCashFlowPolicy {
-        source_certificate_digest: source_digest,
+    let verified = VerifiedCashFlowPolicy {
+        source_certificate_digest: source.digest,
         policy: policy.clone(),
         decisions,
-    });
-    Ok(w.buf)
+    };
+    Ok((verified, w.buf))
 }
 
 fn write_decisions(w: &mut Writer, values: &[CashFlowPolicyDecision]) {
