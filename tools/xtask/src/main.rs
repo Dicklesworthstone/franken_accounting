@@ -112,7 +112,7 @@ pub fn anchor_workspace_mutants(root: &Path) -> Result<usize, String> {
 }
 
 /// The mutation lane judged from an execution record: `results` maps each
-/// mutant id to the verdict `scripts/mutants_execute.sh --results` recorded.
+/// mutant id to the verdict `scripts/mutants_execute.sh --record` wrote.
 /// Only a recorded `KILLED` kills; a `SURVIVED`, `UNRUN` or missing record
 /// survives, so the lane never credits a kill nobody ran.
 pub fn evaluate_workspace_mutants(
@@ -258,7 +258,7 @@ fn run() -> Result<(), String> {
         let Some(results_path) = results_path else {
             let anchored = anchor_workspace_mutants(&root)?;
             println!(
-                "xtask mutants: {anchored} mutants anchored (each `find` occurs once in its file); none executed: `scripts/mutants_execute.sh --results <file>` executes them, then `xtask mutants --results <file>` judges the record"
+                "xtask mutants: {anchored} mutants anchored (each `find` occurs once in its file); none executed: `scripts/mutants_execute.sh --out <new folder>` executes them, `--record` writes kernel_laws.results from that folder, and `xtask mutants --results <file>` judges it"
             );
             return Ok(());
         };
