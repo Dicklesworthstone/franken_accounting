@@ -953,7 +953,9 @@ mod tests {
 
         // 2. Discrimination: switching off each historical repair one at a time
         //    must expose a genuine dead end with a shortest path of <= 5 steps.
-        let cases: &[(&str, RequiredTask, fn(&mut RepairSwitches))] = &[
+        /// A repair's bead, the task it unblocks, and how to switch it off.
+        type RepairCase = (&'static str, RequiredTask, fn(&mut RepairSwitches));
+        let cases: &[RepairCase] = &[
             ("fa-r8zg.31", RequiredTask::CloseYear, |s| {
                 s.close_party_nominal_legs = false;
             }),
