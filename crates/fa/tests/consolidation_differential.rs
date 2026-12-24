@@ -1183,6 +1183,7 @@ fn compare_translated_foreign_groups() {
                 cumulative_cta_credit: 0,
             },
             intercompany_opening: vec![],
+            transaction_amounts: vec![],
             equity_layers: eq_layers_prod,
             closing_rate: rate_doc(
                 close_num,

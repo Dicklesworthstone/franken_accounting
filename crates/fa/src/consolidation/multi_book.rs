@@ -39,7 +39,10 @@ use fa_model::{EncodeError, Id128, Oid, Writer, domain_digest};
 use fa_money::rate::ArithmeticBudget;
 use fa_money::unit::UnitKind;
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
-use fa_registers::{TranslatedStatement, TranslationInputLine, TranslationItemKind};
+use fa_registers::{
+    TRANSACTION_AMOUNT_DOMAIN, TransactionAmount, TranslatedStatement, TranslationInputLine,
+    TranslationItemKind,
+};
 pub use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb_types::VId;
@@ -55,10 +58,10 @@ pub use fa_concordat::OwnershipSpec;
 pub use fa_concordat::multi_book::{
     AccountMapping, AcquisitionAllocation, AcquisitionComponent, BookMemberInput, BookSnapshot,
     ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
-    MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
-    MultiBookConsolidationOptions, MultiBookConsolidationRun, OpeningIntercompanyContribution,
-    OwnershipPartitionWitness, consolidate_multi_book, verify_multi_book_run,
-    verify_ownership_partition,
+    IntercompanyValuationPart, MemberBinding, MemberIntercompanyContribution,
+    MultiBookConsolidationInput, MultiBookConsolidationOptions, MultiBookConsolidationRun,
+    OpeningIntercompanyContribution, OwnershipPartitionWitness, consolidate_multi_book,
+    verify_multi_book_run, verify_ownership_partition,
 };
 
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
@@ -69,6 +72,9 @@ const MAX_TRANSLATION_RECORDS: usize = 131_072;
 const MAX_INTERCOMPANY_OPENINGS: usize = 4096;
 const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
 const EQUITY_MOVEMENT_FORMAT: &[u8] = b"fa:equity-translation-movement-dates:v1";
+/// Additive plan suffix naming pair amounts the counterparty recorded in the
+/// reporting currency (`fa-zx30`). Absent when no plan has any.
+const TRANSACTION_AMOUNT_FORMAT: &[u8] = b"fa:intercompany-transaction-amounts:v1";
 
 /// The exact inputs to the source commitment, before translation changes
 /// balances and introduces a synthetic CTA account. Empty frames denote
@@ -162,6 +168,31 @@ pub struct CurrentRateMemberTranslation {
     pub closing_rate: FxRateDocument,
     pub average_rate: FxRateDocument,
     pub historical_rates: Vec<FxRateDocument>,
+    /// Pairs whose reporting amounts the counterparty's journal already
+    /// holds (`fa-zx30`). Empty keeps the plan's earlier encoding.
+    pub transaction_amounts: Vec<PairTransactionAmount>,
+}
+
+/// A group transaction the counterparty member recorded in the reporting
+/// currency itself (`fa-zx30`, ASC 830-30-45-10, IAS 21.21-22, 21.45). When
+/// both journals record the same amount in the same transaction currency, this
+/// foreign member's side takes minus the counterparty's reporting amounts
+/// instead of a rate conversion, so the pair eliminates exactly; the
+/// translation adjustment absorbs the difference. Signed debit-positive in the
+/// reporting unit. A revenue/expense pair uses only `income_net`. When this
+/// member also holds an FX valuation part for the pair (a balance in a
+/// currency other than its own, revalued per item), the valuation line is
+/// converted at the closing rate like any other line and the pair's own line
+/// takes the rest, so the item is translated once. The translation plan
+/// commits to that rest, so an offline check of the plan needs no rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairTransactionAmount {
+    pub pair_key: String,
+    pub kind: fa_concordat::IntercompanyPairKind,
+    pub stock_net: i128,
+    pub income_net: i128,
+    /// Source digest of the counterparty's pair that holds these amounts.
+    pub evidence: [u8; 32],
 }
 
 /// Member-specific FX result and the functional carrying amount needed for
@@ -222,6 +253,7 @@ fn append_line(
     net: i128,
     functional_unit: UnitId,
     current: bool,
+    transaction_amount: Option<TransactionAmount>,
 ) -> Result<(), ConcordatError> {
     if net != 0 {
         lines.push(TranslationInputLine {
@@ -230,9 +262,56 @@ fn append_line(
             side: if net > 0 { Side::Debit } else { Side::Credit },
             functional_amount: Amount::new(functional_unit, magnitude(net)?),
             is_current_period_activity: current,
+            transaction_amount,
         });
     }
     Ok(())
+}
+
+/// A pair line taking the counterparty's recorded reporting amount. Both must
+/// be zero, or nonzero on the same side.
+fn recorded_line(
+    pair_key: &str,
+    functional_net: i128,
+    reporting_net: i128,
+    reporting_unit: UnitId,
+    evidence: [u8; 32],
+) -> Result<Option<TransactionAmount>, ConcordatError> {
+    if functional_net == 0 && reporting_net == 0 {
+        return Ok(None);
+    }
+    if functional_net.signum() != reporting_net.signum() {
+        return Err(invalid(format!(
+            "pair {pair_key}: the counterparty recorded {reporting_net} in the reporting currency where this member's functional amount is {functional_net}; both must be on the same side"
+        )));
+    }
+    Ok(Some(TransactionAmount {
+        reporting: Amount::new(reporting_unit, magnitude(reporting_net)?),
+        evidence,
+    }))
+}
+
+/// Recorded reporting amounts of this member's pairs, keyed by pair.
+fn recorded_amounts<'a>(
+    member: &BookMemberInput,
+    plan: &'a CurrentRateMemberTranslation,
+) -> Result<BTreeMap<&'a str, &'a PairTransactionAmount>, ConcordatError> {
+    let mut recorded = BTreeMap::new();
+    for row in &plan.transaction_amounts {
+        if !member.intercompany.iter().any(|pair| {
+            pair.pair_key == row.pair_key
+                && pair.kind == row.kind
+                && (pair.valuation.is_none()
+                    || pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable)
+        }) || recorded.insert(row.pair_key.as_str(), row).is_some()
+        {
+            return Err(invalid(format!(
+                "recorded amounts for pair {} must name, once, one of the member's pairs of that kind; only a receivable or payable carries a valuation part",
+                row.pair_key
+            )));
+        }
+    }
+    Ok(recorded)
 }
 
 fn append_balance(
@@ -282,6 +361,74 @@ fn convert_contribution(
         .convert(budget, reporting, &rate, document.rounding, units)
         .map_err(|error| invalid(error.to_string()))?;
     translated_net(amount, if net >= 0 { Side::Debit } else { Side::Credit })
+}
+
+/// Plans whose recorded pairs also hold an FX valuation part, with each such
+/// row reduced to what the pair's own line carries: the counterparty's amount
+/// less the valuation part at the closing rate (`fa-zx30`). The valuation line
+/// is converted on its own, as every line is, so the two lines together carry
+/// the counterparty's amount exactly. `None` when no row needs it. Rows are
+/// visited by member and pair key, so the budget is spent in one order.
+fn item_amounts(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+) -> Result<Option<Vec<CurrentRateMemberTranslation>>, ConcordatError> {
+    let members: BTreeMap<_, _> = input
+        .members
+        .iter()
+        .map(|member| (member.entity_id, member))
+        .collect();
+    let mut order: Vec<_> = (0..plans.len()).collect();
+    order.sort_by_key(|&index| plans[index].entity_id);
+    let mut derived: Option<Vec<CurrentRateMemberTranslation>> = None;
+    for index in order {
+        let plan = &plans[index];
+        let Some(member) = members.get(&plan.entity_id) else {
+            continue;
+        };
+        let mut rows: Vec<_> = plan.transaction_amounts.iter().enumerate().collect();
+        rows.sort_by(|left, right| left.1.pair_key.cmp(&right.1.pair_key));
+        for (row_index, row) in rows {
+            let Some(part) = member
+                .intercompany
+                .iter()
+                .find(|pair| {
+                    pair.pair_key == row.pair_key
+                        && pair.kind == row.kind
+                        && pair.kind
+                            == fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable
+                })
+                .and_then(|pair| pair.valuation.as_ref())
+            else {
+                continue;
+            };
+            let (functional, reporting) =
+                (UnitId(member.functional_unit), UnitId(input.reporting_unit));
+            let stock = convert_contribution(
+                budget,
+                part.stock_net,
+                functional,
+                reporting,
+                &plan.closing_rate,
+                units,
+            )?;
+            let income = convert_contribution(
+                budget,
+                part.income_net,
+                functional,
+                reporting,
+                &plan.closing_rate,
+                units,
+            )?;
+            let copy = derived.get_or_insert_with(|| plans.to_vec());
+            let target = &mut copy[index].transaction_amounts[row_index];
+            target.stock_net = sub(target.stock_net, stock, "recorded pair item stock")?;
+            target.income_net = sub(target.income_net, income, "recorded pair item income")?;
+        }
+    }
+    Ok(derived)
 }
 
 fn require_currency(units: &UnitRegistry, id: u32) -> Result<(), ConcordatError> {
@@ -503,6 +650,8 @@ pub fn consolidate_multi_book_translated(
         closings,
     } = options;
     input.validate_sources()?;
+    let derived = item_amounts(budget, input, plans, units)?;
+    let plans = derived.as_deref().unwrap_or(plans);
     let mut placement = IntercompanyPlacement {
         closing: closing::prepare(input, closings)?,
         openings: Vec::new(),
@@ -519,11 +668,13 @@ pub fn consolidate_multi_book_translated(
             .checked_add(plan.equity_layers.len())
             .and_then(|count| count.checked_add(plan.historical_rates.len()))
             .and_then(|count| count.checked_add(plan.intercompany_opening.len()))
+            .and_then(|count| count.checked_add(plan.transaction_amounts.len()))
             .and_then(|count| count.checked_add(2))
             .ok_or_else(|| invalid("translation population exceeds bound"))?;
         if plan.equity_layers.len() > MAX_TRANSLATION_LAYERS
             || plan.historical_rates.len() > MAX_TRANSLATION_LAYERS
             || plan.intercompany_opening.len() > MAX_INTERCOMPANY_OPENINGS
+            || plan.transaction_amounts.len() > MAX_INTERCOMPANY_OPENINGS
             || records > MAX_TRANSLATION_RECORDS
         {
             return Err(invalid("historical translation population exceeds bound"));
@@ -755,14 +906,24 @@ fn translate_member(
     let mut stock_earnings_credit = 0;
     let mut dividend_debit = 0;
     let mut prior_dividend_debit = 0;
+    let recorded = recorded_amounts(member, plan)?;
+    let reporting = UnitId(input.reporting_unit);
     let mut pairs: Vec<_> = member.intercompany.iter().collect();
     pairs.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
+    // A pair with an FX valuation part has one line on each source account:
+    // the item's own account (`false`) and its valuation account (`true`).
     let mut pairs_by_account: BTreeMap<u128, Vec<_>> = BTreeMap::new();
     for pair in pairs {
         pairs_by_account
             .entry(pair.account_id)
             .or_default()
-            .push(pair);
+            .push((pair, false));
+        if let Some(valuation) = &pair.valuation {
+            pairs_by_account
+                .entry(valuation.account_id)
+                .or_default()
+                .push((pair, true));
+        }
     }
     for (&account_id, account) in &local {
         if !account.is_leaf {
@@ -805,13 +966,28 @@ fn translate_member(
             }
         };
         let mut residual = source;
-        for pair in pairs_by_account.get(&account_id).into_iter().flatten() {
-            let contribution = if flow {
+        for &(pair, valuation_part) in pairs_by_account.get(&account_id).into_iter().flatten() {
+            let valuation_stock = pair.valuation.as_ref().map_or(0, |part| part.stock_net);
+            let contribution = if valuation_part {
+                valuation_stock
+            } else if flow {
                 pair.income_net
             } else {
-                pair.stock_net
+                sub(pair.stock_net, valuation_stock, "pair item stock")?
             };
-            if flow {
+            // A recorded pair's own line takes the plan's amount; its valuation
+            // line is converted like any other (`item_amounts`).
+            let transaction_amount = match recorded.get(pair.pair_key.as_str()) {
+                Some(row) if !valuation_part => recorded_line(
+                    &pair.pair_key,
+                    contribution,
+                    if flow { row.income_net } else { row.stock_net },
+                    reporting,
+                    row.evidence,
+                )?,
+                _ => None,
+            };
+            if flow && !valuation_part {
                 let closing = placement.closing.pair(member.entity_id, &pair.pair_key);
                 if let Some(closing) = closing {
                     if closing.retained_account_id != retained.id
@@ -851,10 +1027,20 @@ fn translate_member(
                     )));
                 }
             }
-            append_line(&mut lines, account_id, kind, contribution, functional, flow)?;
+            append_line(
+                &mut lines,
+                account_id,
+                kind,
+                contribution,
+                functional,
+                flow,
+                transaction_amount,
+            )?;
             residual = sub(residual, contribution, "translation pair remainder")?;
         }
-        append_line(&mut lines, account_id, kind, residual, functional, flow)?;
+        append_line(
+            &mut lines, account_id, kind, residual, functional, flow, None,
+        )?;
     }
     let mut layers: Vec<_> = plan.equity_layers.iter().collect();
     layers.sort_by_key(|layer| {
@@ -919,6 +1105,7 @@ fn translate_member(
             layer.net,
             functional,
             layer.activity_date >= input.effective_from,
+            None,
         )?;
     }
     for (&account_id, account) in &local {
@@ -1004,9 +1191,9 @@ fn translate_member(
     affected.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
     let mut attributed_current = BTreeMap::new();
     for pair in affected {
-        attributed_current.insert(
-            pair.pair_key.clone(),
-            convert_contribution(
+        let current = match recorded.get(pair.pair_key.as_str()) {
+            Some(row) => row.income_net,
+            None => convert_contribution(
                 budget,
                 pair.income_net,
                 functional,
@@ -1014,7 +1201,8 @@ fn translate_member(
                 &plan.average_rate,
                 units,
             )?,
-        );
+        };
+        attributed_current.insert(pair.pair_key.clone(), current);
     }
     let mut reporting_stock = BTreeMap::new();
     let mut reporting_income = BTreeMap::new();
@@ -1152,26 +1340,71 @@ fn translate_member(
                     pair.income_net
                 };
             }
-            for net in [&mut pair.stock_net, &mut pair.income_net] {
-                let side = if *net >= 0 { Side::Debit } else { Side::Credit };
-                let amount = Amount::new(functional, magnitude(*net)?)
-                    .convert(
-                        budget,
-                        UnitId(input.reporting_unit),
-                        &rate,
-                        rate_doc.rounding,
-                        units,
-                    )
-                    .map_err(|error| invalid(error.to_string()))?;
-                *net = translated_net(amount, side)?;
+            // Each source account's part is converted on its own, exactly as
+            // its statement line is, so every part stays covered.
+            let functional_valuation = pair
+                .valuation
+                .as_ref()
+                .map_or((0, 0), |part| (part.stock_net, part.income_net));
+            if let Some(valuation) = &mut pair.valuation {
+                for net in [&mut valuation.stock_net, &mut valuation.income_net] {
+                    let side = if *net >= 0 { Side::Debit } else { Side::Credit };
+                    let amount = Amount::new(functional, magnitude(*net)?)
+                        .convert(budget, reporting, &rate, rate_doc.rounding, units)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    *net = translated_net(amount, side)?;
+                }
             }
+            let (valuation_stock, valuation_income) = pair
+                .valuation
+                .as_ref()
+                .map_or((0, 0), |part| (part.stock_net, part.income_net));
+            pair.stock_net = sub(pair.stock_net, functional_valuation.0, "pair item stock")?;
+            pair.income_net = sub(pair.income_net, functional_valuation.1, "pair item income")?;
+            match recorded.get(pair.pair_key.as_str()) {
+                Some(row)
+                    if pair.kind
+                        == fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense =>
+                {
+                    pair.income_net = row.income_net;
+                    pair.stock_net = if plan.income_close_state == IncomeCloseState::Closed {
+                        0
+                    } else {
+                        row.income_net
+                    };
+                }
+                Some(row) => {
+                    pair.stock_net = row.stock_net;
+                    pair.income_net = row.income_net;
+                }
+                None => {
+                    for net in [&mut pair.stock_net, &mut pair.income_net] {
+                        let side = if *net >= 0 { Side::Debit } else { Side::Credit };
+                        let amount = Amount::new(functional, magnitude(*net)?)
+                            .convert(budget, reporting, &rate, rate_doc.rounding, units)
+                            .map_err(|error| invalid(error.to_string()))?;
+                        *net = translated_net(amount, side)?;
+                    }
+                }
+            }
+            if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable {
+                // Optional non-income rows preserve the declared period
+                // contribution for exact cross-book matching. They do not
+                // enter the income statement, and no balancing counterpart is
+                // invented. Each part stays on its own source account.
+                append_balance(&mut reporting_income, pair.account_id, pair.income_net)?;
+                if let Some(valuation) = &pair.valuation {
+                    append_balance(
+                        &mut reporting_income,
+                        valuation.account_id,
+                        valuation.income_net,
+                    )?;
+                }
+            }
+            pair.stock_net = add(pair.stock_net, valuation_stock, "translated pair stock")?;
+            pair.income_net = add(pair.income_net, valuation_income, "translated pair income")?;
         }
-        if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable {
-            // Optional non-income rows preserve the declared period
-            // contribution for exact cross-book matching. They do not enter
-            // the income statement, and no balancing counterpart is invented.
-            append_balance(&mut reporting_income, pair.account_id, pair.income_net)?;
-        } else {
+        if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
             let opening = &pair_openings[&pair.pair_key];
             intercompany_carry.push(IntercompanyTranslationCarry {
                 pair_key: pair.pair_key.clone(),
@@ -1411,6 +1644,28 @@ fn encode_plan(
             });
         });
     }
+    let recorded: Vec<_> = plans
+        .iter()
+        .filter(|plan| !plan.transaction_amounts.is_empty())
+        .collect();
+    if !recorded.is_empty() {
+        w.fixed(TRANSACTION_AMOUNT_FORMAT)
+            .list(&recorded, |w, plan| {
+                w.fixed(&plan.entity_id.0);
+                let mut rows: Vec<_> = plan.transaction_amounts.iter().collect();
+                rows.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
+                w.list(&rows, |w, row| {
+                    w.str(&row.pair_key)
+                        .u8(match row.kind {
+                            fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable => 1,
+                            fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense => 2,
+                        })
+                        .i128(row.stock_net)
+                        .i128(row.income_net)
+                        .fixed(&row.evidence);
+                });
+            });
+    }
     w.finish().map_err(|error| invalid(error.to_string()))
 }
 
@@ -1483,6 +1738,21 @@ impl MemberTranslationResult {
             statement.cta_schedule.ending_cumulative_cta_credit,
         ] {
             w.i128(amount);
+        }
+        // The same suffix the FX certificate hashes (`fa-zx30`): which lines
+        // carry a counterparty's recorded amount. Absent when none does, so
+        // earlier runs keep their bytes.
+        let fixed: Vec<_> = statement
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.transaction_evidence.map(|evidence| (index, evidence)))
+            .collect();
+        if !fixed.is_empty() {
+            w.fixed(TRANSACTION_AMOUNT_DOMAIN)
+                .list(&fixed, |w, (index, evidence)| {
+                    w.u64(*index as u64).fixed(evidence);
+                });
         }
     }
 }
@@ -1721,6 +1991,7 @@ mod tests {
             },
             income_close_state: IncomeCloseState::Unclosed,
             intercompany_opening: Vec::new(),
+            transaction_amounts: Vec::new(),
         };
 
         let cx = asupersync::Cx::detached_cancel_context();

@@ -43,6 +43,10 @@ pub const FUNCTIONAL_ACTIVITY_DIGEST_DOMAIN: &[u8] = b"fa:register-functional-ac
 pub const FUNCTIONAL_STOCK_DIGEST_DOMAIN: &[u8] = b"fa:register-functional-stock:v1";
 /// Domain separator for current-rate translation certificates (`plan §12.4`, `fa-rn6g`).
 pub const TRANSLATION_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-translation-cert:v1";
+/// Additive suffix of a translation certificate naming the lines that carry a
+/// recorded transaction amount (`fa-zx30`). Absent when no line does, so
+/// certificates without such lines keep their digest.
+pub const TRANSACTION_AMOUNT_DOMAIN: &[u8] = b"fa:fx-translation-transaction-amounts:v1";
 /// Domain separator for temporal-method remeasurement certificates (`plan §12.4`, `fa-rn6g`).
 pub const REMEASUREMENT_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-remeasurement-cert:v1";
 
@@ -1581,9 +1585,28 @@ pub struct TranslationInputLine {
     /// For `ContributedEquity`, whether this layer was issued in the current period
     /// (used to decompose `ΔCTA` into opening-net-asset retranslation vs current-period issuance spread).
     pub is_current_period_activity: bool,
+    /// The reporting amount already recorded for this exact transaction by
+    /// another journal (`fa-zx30`). When present the line is not converted.
+    pub transaction_amount: Option<TransactionAmount>,
+}
+
+/// A reporting-currency amount fixed by the journal that recorded the same
+/// transaction in the reporting currency: an intragroup sale or balance whose
+/// other side sits in a reporting-currency book (`IAS 21.39(b)`, `ASC
+/// 830-30-45-10`). `evidence` commits to that source. The difference from the
+/// rate the line would otherwise take stays in the translation adjustment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionAmount {
+    pub reporting: Amount,
+    pub evidence: [u8; 32],
 }
 
 /// Translated line result under `TranslationCurrentRate`.
+///
+/// `rate_doc_commit` and `rate_purpose` always name the rate the line's kind
+/// selects, which also prices the CTA decomposition. When
+/// `transaction_evidence` is present the reporting amount is the recorded
+/// transaction amount it commits to, not that rate's conversion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslationLineResult {
     pub account: VId,
@@ -1593,6 +1616,7 @@ pub struct TranslationLineResult {
     pub reporting_amount: Amount,
     pub rate_doc_commit: [u8; 32],
     pub rate_purpose: FxRatePurpose,
+    pub transaction_evidence: Option<[u8; 32]>,
 }
 
 /// Exact component-by-component roll-forward of Cumulative Translation Adjustment (`CTA`)
@@ -1881,6 +1905,25 @@ pub fn translate_current_rate(
                 (amt, *commit, FxRatePurpose::SpotClose)
             }
         };
+        let reporting_amount = match line.transaction_amount {
+            None => reporting_amount,
+            Some(fixed) => {
+                if !matches!(
+                    line.kind,
+                    TranslationItemKind::Asset
+                        | TranslationItemKind::Liability
+                        | TranslationItemKind::Revenue
+                        | TranslationItemKind::Expense
+                ) || fixed.reporting.unit != reporting_unit
+                    || fixed.reporting.mantissa <= 0
+                {
+                    return Err(fx_refusal(format!(
+                        "line {idx} transaction amount must be a positive reporting-unit amount on an asset, liability, revenue or expense line"
+                    )));
+                }
+                fixed.reporting
+            }
+        };
 
         let at_closing = line
             .functional_amount
@@ -1980,6 +2023,7 @@ pub fn translate_current_rate(
             reporting_amount,
             rate_doc_commit,
             rate_purpose,
+            transaction_evidence: line.transaction_amount.map(|fixed| fixed.evidence),
         });
     }
 
@@ -2140,6 +2184,21 @@ fn compute_translation_digest(
                 .fixed(&l.rate_doc_commit)
                 .u8(l.rate_purpose.tag());
         });
+    let fixed = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            line.transaction_evidence
+                .map(|evidence| u64::try_from(index).map(|index| (index, evidence)))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| fx_refusal("translation line index exceeds the certificate format"))?;
+    if !fixed.is_empty() {
+        w.fixed(TRANSACTION_AMOUNT_DOMAIN)
+            .list(&fixed, |w, (index, evidence)| {
+                w.u64(*index).fixed(evidence);
+            });
+    }
     let mut h = Hasher::new();
     h.update(TRANSLATION_CERTIFICATE_DOMAIN);
     h.update(&w.finish().map_err(fx_refusal)?);
@@ -3457,6 +3516,7 @@ mod tests {
                 side,
                 functional_amount: Amount::new(self.source, amount),
                 is_current_period_activity: true,
+                transaction_amount: None,
             })
             .collect()
         }
@@ -3588,6 +3648,104 @@ mod tests {
 
         fixture.close.as_of = DateDay::from_ymd(2026, 1, 30).unwrap();
         assert_eq!(fixture.translate(&[], 0).unwrap_err().code, code::STRUCTURE);
+    }
+
+    #[test]
+    fn a_line_with_a_recorded_transaction_amount_keeps_it_and_the_cta_takes_the_difference() {
+        let fixture = FxFixture::new(2);
+        let line = |kind, side, amount| TranslationInputLine {
+            account: VId(match kind {
+                TranslationItemKind::Asset => 1,
+                TranslationItemKind::Expense => 2,
+                _ => 3,
+            }),
+            kind,
+            side,
+            functional_amount: Amount::new(fixture.source, amount),
+            is_current_period_activity: true,
+            transaction_amount: None,
+        };
+        let mut lines = vec![
+            line(TranslationItemKind::Asset, Side::Debit, 1_000),
+            line(TranslationItemKind::Expense, Side::Debit, 500),
+            line(TranslationItemKind::Liability, Side::Credit, 1_500),
+        ];
+        let converted = fixture.translate(&lines, 0).unwrap();
+        assert_eq!(converted.lines[1].reporting_amount.mantissa, 1_000);
+        assert_eq!(converted.cta_schedule.ending_cumulative_cta_credit, 0);
+
+        // The other side recorded this purchase at 1,050 reporting units.
+        lines[1].transaction_amount = Some(TransactionAmount {
+            reporting: Amount::new(fixture.target, 1_050),
+            evidence: [7; 32],
+        });
+        let fixed = fixture.translate(&lines, 0).unwrap();
+        let expense = &fixed.lines[1];
+        assert_eq!(expense.reporting_amount, Amount::new(fixture.target, 1_050));
+        assert_eq!(expense.transaction_evidence, Some([7; 32]));
+        // The line still names the rate its kind selects; the CTA schedule
+        // prices the same functional amount at the closing rate.
+        assert_eq!(expense.rate_purpose, FxRatePurpose::PeriodAverage);
+        assert_eq!(fixed.total_expense_reporting, 1_050);
+        assert_eq!(fixed.translated_net_income_reporting, -1_050);
+        assert_eq!(fixed.cta_schedule.period_net_income_spread, 50);
+        assert_eq!(fixed.cta_schedule.ending_cumulative_cta_credit, 50);
+        assert_eq!(
+            fixed.total_assets_reporting,
+            converted.total_assets_reporting
+        );
+        assert_ne!(fixed.certificate_digest, converted.certificate_digest);
+
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(1_000_000, 0), 4096);
+        verify_translation_certificate(
+            &mut budget,
+            &fixed,
+            &lines,
+            &fixture.close,
+            &fixture.average,
+            &[],
+            0,
+            &fixture.units,
+        )
+        .unwrap();
+        let mut other_source = lines.clone();
+        other_source[1].transaction_amount = Some(TransactionAmount {
+            reporting: Amount::new(fixture.target, 1_050),
+            evidence: [8; 32],
+        });
+        let moved = fixture.translate(&other_source, 0).unwrap();
+        assert_ne!(moved.certificate_digest, fixed.certificate_digest);
+        let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(1_000_000, 0), 4096);
+        assert!(
+            verify_translation_certificate(
+                &mut budget,
+                &fixed,
+                &other_source,
+                &fixture.close,
+                &fixture.average,
+                &[],
+                0,
+                &fixture.units,
+            )
+            .is_err(),
+            "a certificate is bound to the source of its transaction amount"
+        );
+
+        for refused in [
+            Amount::new(fixture.source, 1_050),
+            Amount::new(fixture.target, 0),
+        ] {
+            let mut wrong = lines.clone();
+            wrong[1].transaction_amount = Some(TransactionAmount {
+                reporting: refused,
+                evidence: [7; 32],
+            });
+            assert_eq!(
+                fixture.translate(&wrong, 0).unwrap_err().code,
+                code::STRUCTURE
+            );
+        }
     }
 
     #[test]

@@ -885,6 +885,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Debit,
             functional_amount: Amount::new(eur, 150_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_ap,
@@ -892,6 +893,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 30_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_equity,
@@ -901,6 +903,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 100_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_rev,
@@ -908,6 +911,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 50_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_exp,
@@ -915,6 +919,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Debit,
             functional_amount: Amount::new(eur, 20_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_div,
@@ -924,6 +929,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Debit,
             functional_amount: Amount::new(eur, 10_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
     ];
     let hist_docs = vec![doc_spot_jan01.clone(), doc_spot_jan20.clone()];
@@ -1096,6 +1102,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Debit,
             functional_amount: Amount::new(eur, 190_000),
             is_current_period_activity: false,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_ap,
@@ -1103,6 +1110,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 30_000),
             is_current_period_activity: false,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_equity,
@@ -1112,6 +1120,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 100_000),
             is_current_period_activity: false,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_rev,
@@ -1119,6 +1128,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Credit,
             functional_amount: Amount::new(eur, 60_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
         TranslationInputLine {
             account: acct_exp,
@@ -1126,6 +1136,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
             side: Side::Debit,
             functional_amount: Amount::new(eur, 20_000),
             is_current_period_activity: true,
+            transaction_amount: None,
         },
     ];
 

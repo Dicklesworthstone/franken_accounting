@@ -599,7 +599,15 @@ fn group_at<V: Vfs + Clone>(
             }
         }
     }
-    let mut intercompany = match intercompany::bind(selected, &entity_by_code)? {
+    let mut intercompany = match intercompany::bind(
+        selected,
+        &entity_by_code,
+        &intercompany::BindPeriod {
+            code: period,
+            through: end,
+            reporting_unit: spec.base_unit,
+        },
+    )? {
         Ok(bound) => bound,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -626,7 +634,13 @@ fn group_at<V: Vfs + Clone>(
             &book.units,
             &chart,
         ) {
-            Ok(Some(plan)) => translation_plans.push(plan),
+            Ok(Some(mut plan)) => {
+                plan.transaction_amounts = intercompany
+                    .transaction_amounts
+                    .remove(&source.book_id())
+                    .unwrap_or_default();
+                translation_plans.push(plan);
+            }
             Ok(None) => {}
             Err(refusal) => return Ok(Err(refusal)),
         }

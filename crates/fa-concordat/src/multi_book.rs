@@ -39,6 +39,9 @@ const GROUP_ADJUSTMENTS_FORMAT: &[u8] = b"fa:multi-book-group-adjustments:v1";
 const ADJUSTED_INPUT_FORMAT: &[u8] = b"fa:multi-book-adjusted-input:v1";
 const OPENING_INPUT_FORMAT: &[u8] = b"fa:multi-book-intercompany-openings:v1";
 const STOCK_ATTRIBUTION_FORMAT: &[u8] = b"fa:multi-book-intercompany-stock-attribution:v1";
+/// Additive suffix of the input naming pair parts on valuation accounts
+/// (`fa-zx30`). Absent when no pair has one, so earlier inputs keep their bytes.
+pub const INTERCOMPANY_VALUATION_FORMAT: &[u8] = b"fa:multi-book-intercompany-valuation:v1";
 
 // Bound the complete request, not only each member independently. These reuse
 // the statement engine's population ceilings and additionally bound the
@@ -88,6 +91,38 @@ pub struct MemberIntercompanyContribution {
     pub counterparty_entity: Id128,
     pub stock_net: i128,
     pub income_net: i128,
+    /// The part of `stock_net` and `income_net` carried on a separate FX
+    /// valuation account. Only a receivable/payable pair has one.
+    pub valuation: Option<IntercompanyValuationPart>,
+}
+
+/// The retained revaluation of a foreign-currency group balance, and its
+/// release when the balance is settled, kept on the member's valuation account
+/// instead of the item's own account (`fa-zx30`). The pair's totals include
+/// it; the valuation account must map to the same group account as the item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntercompanyValuationPart {
+    pub account_id: u128,
+    pub stock_net: i128,
+    pub income_net: i128,
+}
+
+impl MemberIntercompanyContribution {
+    /// The pair's stock per source account: the item's own account first,
+    /// then its valuation account when it has one.
+    pub fn stock_parts(&self) -> Result<Vec<(u128, i128)>, ConcordatError> {
+        let Some(valuation) = &self.valuation else {
+            return Ok(vec![(self.account_id, self.stock_net)]);
+        };
+        let item = self
+            .stock_net
+            .checked_sub(valuation.stock_net)
+            .ok_or(ConcordatError::Overflow("pair item stock"))?;
+        Ok(vec![
+            (self.account_id, item),
+            (valuation.account_id, valuation.stock_net),
+        ])
+    }
 }
 
 /// A previously earned income-pair contribution at its current stock carrying
@@ -327,6 +362,26 @@ impl MultiBookConsolidationInput {
                 })
                 .u16(owner.rounding_law.id());
         });
+        let mut valued = Vec::new();
+        for member in &members {
+            let mut pairs: Vec<_> = member.intercompany.iter().collect();
+            pairs.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
+            for pair in pairs {
+                if let Some(valuation) = &pair.valuation {
+                    valued.push((member.entity_id, pair.pair_key.as_str(), valuation));
+                }
+            }
+        }
+        if !valued.is_empty() {
+            w.fixed(INTERCOMPANY_VALUATION_FORMAT)
+                .list(&valued, |w, (entity, key, valuation)| {
+                    w.fixed(&entity.0)
+                        .str(key)
+                        .u128(valuation.account_id)
+                        .i128(valuation.stock_net)
+                        .i128(valuation.income_net);
+                });
+        }
         w.finish().map_err(|error| invalid(error.to_string()))
     }
 
@@ -660,14 +715,15 @@ fn source_balances(
 fn consume_pair(
     consumption: &mut Gross,
     source: &Gross,
-    pair: &MemberIntercompanyContribution,
+    pair_key: &str,
+    account_id: u128,
     net: i128,
     label: &str,
 ) -> Result<(), ConcordatError> {
     let magnitude = net.checked_abs().ok_or(ConcordatError::Overflow(
         "intercompany contribution magnitude",
     ))?;
-    let consumed = consumption.entry(pair.account_id).or_default();
+    let consumed = consumption.entry(account_id).or_default();
     let slot = if net >= 0 {
         &mut consumed.0
     } else {
@@ -676,11 +732,10 @@ fn consume_pair(
     *slot = slot
         .checked_add(magnitude)
         .ok_or(ConcordatError::Overflow("local intercompany contributions"))?;
-    let available = source.get(&pair.account_id).copied().unwrap_or_default();
+    let available = source.get(&account_id).copied().unwrap_or_default();
     if consumed.0 > available.0 || consumed.1 > available.1 {
         return Err(invalid(format!(
-            "pair `{}` exceeds the local source {label} gross population on account {:032x}",
-            pair.pair_key, pair.account_id
+            "pair `{pair_key}` exceeds the local source {label} gross population on account {account_id:032x}"
         )));
     }
     Ok(())
@@ -828,18 +883,68 @@ fn prepare_sources(
                     pair.pair_key
                 )));
             }
+            let (item_stock, item_income) = match &pair.valuation {
+                None => (pair.stock_net, pair.income_net),
+                Some(valuation) => {
+                    let source_code = |id: u128| {
+                        source_accounts
+                            .get(&id)
+                            .map_or_else(|| format!("{id:032x}"), |account| account.code.clone())
+                    };
+                    if pair.kind != IntercompanyPairKind::ReciprocalReceivablePayable
+                        || valuation.account_id == pair.account_id
+                        || mapping.get(&valuation.account_id) != Some(&group_account)
+                        || source_accounts
+                            .get(&valuation.account_id)
+                            .is_none_or(|account| account.account_type != account_type)
+                    {
+                        return Err(invalid(format!(
+                            "pair `{}` keeps part of its balance on valuation account `{}`, which must be a separate account of the same type mapped to the same group account as `{}`",
+                            pair.pair_key,
+                            source_code(valuation.account_id),
+                            source_code(pair.account_id),
+                        )));
+                    }
+                    consume_pair(
+                        &mut consumed_stock,
+                        &stock_source,
+                        &pair.pair_key,
+                        valuation.account_id,
+                        valuation.stock_net,
+                        "stock",
+                    )?;
+                    consume_pair(
+                        &mut consumed_income,
+                        &income_source,
+                        &pair.pair_key,
+                        valuation.account_id,
+                        valuation.income_net,
+                        "income",
+                    )?;
+                    (
+                        pair.stock_net
+                            .checked_sub(valuation.stock_net)
+                            .ok_or(ConcordatError::Overflow("pair item stock"))?,
+                        pair.income_net
+                            .checked_sub(valuation.income_net)
+                            .ok_or(ConcordatError::Overflow("pair item income"))?,
+                    )
+                }
+            };
             consume_pair(
                 &mut consumed_stock,
                 &stock_source,
-                pair,
-                pair.stock_net,
+                &pair.pair_key,
+                pair.account_id,
+                item_stock,
                 "stock",
             )?;
             consume_pair(
                 &mut consumed_income,
                 &income_source,
-                pair,
-                pair.income_net,
+                &pair.pair_key,
+                pair.account_id,
+                item_income,
                 "income",
             )?;
             prepared
@@ -1010,7 +1115,9 @@ fn paired_openings(
     };
     for member in &input.members {
         for pair in &member.intercompany {
-            consume(member.entity_id, pair.account_id, pair.stock_net)?;
+            for (account, net) in pair.stock_parts()? {
+                consume(member.entity_id, account, net)?;
+            }
         }
     }
     let mut by_key: BTreeMap<&str, Vec<_>> = BTreeMap::new();
@@ -1154,7 +1261,9 @@ fn paired_stock_attributions(
     // turnover, and before mapping can hide an overdrawn local source leaf.
     for member in &input.members {
         for pair in &member.intercompany {
-            consume(member.entity_id, pair.account_id, pair.stock_net)?;
+            for (account, net) in pair.stock_parts()? {
+                consume(member.entity_id, account, net)?;
+            }
         }
     }
     for opening in openings {
@@ -1736,6 +1845,7 @@ mod tests {
                         counterparty_entity: sub,
                         stock_net: 100,
                         income_net: 0,
+                        valuation: None,
                     }],
                 },
                 BookMemberInput {
@@ -1767,6 +1877,7 @@ mod tests {
                         counterparty_entity: parent,
                         stock_net: -100,
                         income_net: 0,
+                        valuation: None,
                     }],
                 },
             ],
@@ -1883,6 +1994,7 @@ mod tests {
                         counterparty_entity: sub,
                         stock_net: 100,
                         income_net: 0,
+                        valuation: None,
                     }],
                 },
                 BookMemberInput {
@@ -1914,6 +2026,7 @@ mod tests {
                         counterparty_entity: parent,
                         stock_net: -100,
                         income_net: 0,
+                        valuation: None,
                     }],
                 },
             ],

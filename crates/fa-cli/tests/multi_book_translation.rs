@@ -169,6 +169,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_accounts(["", "", ""])
+    }
+
+    /// The same books with extra accounts (each list starts with a comma)
+    /// appended to the group, parent and subsidiary charts.
+    fn with_accounts(extra: [&str; 3]) -> Self {
         let dir = temporary();
         let mut f = Self {
             group: dir.join("group"),
@@ -261,8 +267,9 @@ impl Fixture {
 {"code":"S500","name":"Subsidiary expense","type":"Expense","unit":"CAD"}]}"#,
             ),
         ];
-        for (book, name, chart) in charts {
-            let path = f.file(name, chart);
+        for ((book, name, chart), extra) in charts.into_iter().zip(extra) {
+            let chart = format!("{}{extra}]}}", chart.strip_suffix("]}").unwrap());
+            let path = f.file(name, &chart);
             f.ok(book, &["chart", "import", &path]);
             f.ok(book, &["period", "create", "--fiscal-year", "2026"]);
             f.ok(book, &["period", "open", "FY2026-P03"]);
@@ -433,17 +440,97 @@ impl Fixture {
         numerator: &str,
         denominator: &str,
     ) -> String {
+        self.rate_in(
+            &self.subsidiary,
+            name,
+            purpose,
+            date,
+            numerator,
+            denominator,
+        )
+    }
+
+    /// A rate document with the same bytes, and so the same commitment, in
+    /// whichever book adds it.
+    fn rate_in(
+        &self,
+        book: &Path,
+        name: &str,
+        purpose: &str,
+        date: &str,
+        numerator: &str,
+        denominator: &str,
+    ) -> String {
+        self.rate_quoted(
+            book,
+            name,
+            ("USD", "CAD"),
+            purpose,
+            date,
+            (numerator, denominator),
+        )
+    }
+
+    /// A rate document quoting `quote` in `base`: the subsidiary values and
+    /// revalues a dollar balance at rates quoted in Canadian dollars.
+    fn rate_quoted(
+        &self,
+        book: &Path,
+        name: &str,
+        (base, quote): (&str, &str),
+        purpose: &str,
+        date: &str,
+        (numerator, denominator): (&str, &str),
+    ) -> String {
         let input = self.file(&format!("{name}.json"), &format!(
-            r#"{{"base_unit":"USD","quote_unit":"CAD","rate_num":"{numerator}","rate_den":"{denominator}","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1777593600000000000,"purpose":"{purpose}","source":"retained fixture {name}"}}"#,
+            r#"{{"base_unit":"{base}","quote_unit":"{quote}","rate_num":"{numerator}","rate_den":"{denominator}","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1777593600000000000,"purpose":"{purpose}","source":"retained fixture {name}"}}"#,
         ));
         text(
-            &self.ok(
-                &self.subsidiary,
-                &["fx", "rate", "add", "--from-json", &input],
-            ),
+            &self.ok(book, &["fx", "rate", "add", "--from-json", &input]),
             "oid",
         )
         .into()
+    }
+
+    /// A parent entry in a transaction currency at the parent's own rate.
+    fn post_parent_fx(
+        &self,
+        date: &str,
+        key: &str,
+        legs: &[(&str, &str, &str)],
+        rate: &str,
+    ) -> Json {
+        let book = (&*self.parent, "LOCAL-P", &*self.parent_evidence);
+        self.post_fx(book, date, key, legs, rate)
+    }
+
+    /// A subsidiary entry in a transaction currency at its own rate.
+    fn post_subsidiary_fx(
+        &self,
+        date: &str,
+        key: &str,
+        legs: &[(&str, &str, &str)],
+        rate: &str,
+    ) -> Json {
+        let book = (&*self.subsidiary, "LOCAL-S", &*self.subsidiary_evidence);
+        self.post_fx(book, date, key, legs, rate)
+    }
+
+    fn post_fx(
+        &self,
+        (book, entity, evidence): (&Path, &str, &str),
+        date: &str,
+        key: &str,
+        legs: &[(&str, &str, &str)],
+        rate: &str,
+    ) -> Json {
+        let legs = legs.iter().map(|(side, account, amount)| {
+            format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}","entity":"{entity}"}}"#)
+        }).collect::<Vec<_>>().join(",");
+        let input = self.file(&format!("{key}.json"), &format!(
+            r#"{{"idempotency_key":"{key}","effective_date":"{date}","evidence":["{evidence}"],"legs":[{legs}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#,
+        ));
+        self.ok(book, &["post", "--intent", &input])
     }
 
     fn reviewed_group_adjustment(&self, key: &str, credit_account: &str) {
@@ -587,7 +674,21 @@ impl Fixture {
         ] {
             assert!(result.stdout.contains(field), "{}", result.stdout);
         }
-        let count = rows(translation(original), "lines").len();
+        // A line that carries a counterparty's recorded amount is checked
+        // against the plan, not repriced (`fa-zx30`).
+        let lines = rows(translation(original), "lines");
+        let recorded = lines
+            .iter()
+            .filter(|line| line.get("transaction_amount_source").is_some())
+            .count();
+        let count = lines.len() - recorded;
+        assert!(
+            result
+                .stdout
+                .contains(&format!(r#""recorded_line_count":{recorded}"#)),
+            "{}",
+            result.stdout
+        );
         assert!(
             result
                 .stdout
@@ -2479,4 +2580,867 @@ fn native_current_rate_cli_binds_opening_capital_to_the_same_historical_rate_ide
     );
     assert_ne!(replayed.get("run_digest"), old_evidence.get("run_digest"));
     assert_eq!(f.heads(), before);
+}
+
+/// One sale inside the group (`fa-zx30`). On 10 March the USD parent invoices
+/// its 80% CAD subsidiary CAD 1,000.00 on credit at that day's rate, 0.70.
+/// The March average rate is 0.72 and the closing rate 0.75. The parent holds
+/// the receivable in CAD; the subsidiary owes it in its own currency.
+struct GroupSale {
+    f: Fixture,
+    sale: Json,
+    purchase: Json,
+    /// Each member's account mapping to the group chart.
+    accounts: [&'static str; 2],
+}
+
+/// Group accounts for the pairs, with the intercompany roles.
+const GROUP_PAIR_ACCOUNTS: &str = r#",{"code":"1700","name":"Due from group","type":"Asset","unit":"USD","roles":["intercompany"]},
+{"code":"2800","name":"Due to group","type":"Liability","unit":"USD","roles":["intercompany"]},
+{"code":"4700","name":"Exchange differences","type":"Revenue","unit":"USD"},
+{"code":"4800","name":"Sales to group","type":"Revenue","unit":"USD","roles":["intercompany_activity"]},
+{"code":"5800","name":"Bought from group","type":"Expense","unit":"USD","roles":["intercompany_activity"]},
+{"code":"3900","name":"FX conversion","type":"Equity","unit":"USD"}"#;
+
+impl GroupSale {
+    fn new() -> Self {
+        let f = Fixture::with_accounts([
+            GROUP_PAIR_ACCOUNTS,
+            r#",{"code":"P170","name":"Due from group, CAD","type":"Asset","unit":"CAD","roles":["receivable"]},
+{"code":"P171","name":"Due from group, valuation","type":"Asset","unit":"USD","roles":["receivable"]},
+{"code":"P390","name":"FX conversion","type":"Equity","unit":"any-currency"},
+{"code":"P470","name":"Exchange differences","type":"Revenue","unit":"USD"},
+{"code":"P480","name":"Sales to group, CAD","type":"Revenue","unit":"CAD"},
+{"code":"P490","name":"Realized exchange differences","type":"Revenue","unit":"USD"}"#,
+            r#",{"code":"S280","name":"Due to group","type":"Liability","unit":"CAD","roles":["payable"]},
+{"code":"S580","name":"Bought from group","type":"Expense","unit":"CAD"}"#,
+        ]);
+        f.ok(
+            &f.parent,
+            &[
+                "fx",
+                "routes",
+                "set",
+                "--route",
+                "P170:P171:P470",
+                "--effective-from",
+                "2026-01-01",
+                "--key",
+                "group-receivable-routes",
+                "--yes",
+            ],
+        );
+        let spot = f.rate_in(
+            &f.parent,
+            "sale-spot",
+            "spot_close",
+            "2026-03-10",
+            "7",
+            "10",
+        );
+        let sale = f.post_parent_fx(
+            "2026-03-10",
+            "group-sale",
+            &[
+                ("debit", "P170", "1000.00 CAD"),
+                ("credit", "P480", "1000.00 CAD"),
+            ],
+            &spot,
+        );
+        let purchase = f.post(
+            Source::Subsidiary,
+            "2026-03-10",
+            "group-purchase",
+            &[("debit", "S580", "1000.00"), ("credit", "S280", "1000.00")],
+        );
+        Self {
+            f,
+            sale,
+            purchase,
+            accounts: [
+                r#"{"P100":"1000","P150":"1500","P170":"1700","P171":"1700","P300":"3000","P390":"3900","P400":"4000","P470":"4700","P480":"4800","P490":"4700"}"#,
+                r#"{"S100":"1000","S280":"2800","S300":"3000","S310":"3100","S320":"3400","S400":"4000","S500":"5000","S580":"5800"}"#,
+            ],
+        }
+    }
+
+    /// The parent bills the subsidiary USD 100.70 on 10 March, in the group's
+    /// own currency. The subsidiary owes dollars: it books CAD 143.86 at its
+    /// spot rate of 10/7 and keeps the payable in dollars.
+    fn in_dollars() -> Self {
+        let f = Fixture::with_accounts([
+            GROUP_PAIR_ACCOUNTS,
+            r#",{"code":"P172","name":"Due from group","type":"Asset","unit":"USD","roles":["receivable"]},
+{"code":"P482","name":"Sales to group","type":"Revenue","unit":"USD"}"#,
+            r#",{"code":"S281","name":"Due to group, USD","type":"Liability","unit":"USD","roles":["payable"]},
+{"code":"S282","name":"Due to group, valuation","type":"Liability","unit":"CAD","roles":["payable"]},
+{"code":"S470","name":"Exchange differences","type":"Revenue","unit":"CAD"},
+{"code":"S580","name":"Bought from group","type":"Expense","unit":"CAD"}"#,
+        ]);
+        f.ok(
+            &f.subsidiary,
+            &[
+                "fx",
+                "routes",
+                "set",
+                "--route",
+                "S281:S282:S470",
+                "--effective-from",
+                "2026-01-01",
+                "--key",
+                "group-payable-routes",
+                "--yes",
+            ],
+        );
+        let sale = f.post(
+            Source::Parent,
+            "2026-03-10",
+            "group-sale",
+            &[("debit", "P172", "100.70"), ("credit", "P482", "100.70")],
+        );
+        let spot = f.rate_quoted(
+            &f.subsidiary,
+            "purchase-spot",
+            ("CAD", "USD"),
+            "spot_close",
+            "2026-03-10",
+            ("10", "7"),
+        );
+        let purchase = f.post_subsidiary_fx(
+            "2026-03-10",
+            "group-purchase",
+            &[
+                ("debit", "S580", "143.86 CAD"),
+                ("credit", "S281", "100.70 USD"),
+            ],
+            &spot,
+        );
+        Self {
+            f,
+            sale,
+            purchase,
+            accounts: [
+                r#"{"P100":"1000","P150":"1500","P172":"1700","P300":"3000","P400":"4000","P482":"4800"}"#,
+                r#"{"S100":"1000","S281":"2800","S282":"2800","S300":"3000","S310":"3100","S320":"3400","S400":"4000","S470":"4700","S500":"5000","S580":"5800"}"#,
+            ],
+        }
+    }
+
+    /// The parent bills the subsidiary EUR 100.00 on 10 March, a currency of
+    /// neither book. The parent books USD 110.00 at 11/10, the subsidiary CAD
+    /// 150.00 at 3/2, and both keep the item in euros.
+    fn in_euros() -> Self {
+        let f = Fixture::with_accounts([
+            GROUP_PAIR_ACCOUNTS,
+            r#",{"code":"P173","name":"Due from group, EUR","type":"Asset","unit":"EUR","roles":["receivable"]},
+{"code":"P174","name":"Due from group, valuation","type":"Asset","unit":"USD","roles":["receivable"]},
+{"code":"P471","name":"Exchange differences","type":"Revenue","unit":"USD"},
+{"code":"P482","name":"Sales to group","type":"Revenue","unit":"USD"}"#,
+            r#",{"code":"S283","name":"Due to group, EUR","type":"Liability","unit":"EUR","roles":["payable"]},
+{"code":"S284","name":"Due to group, valuation","type":"Liability","unit":"CAD","roles":["payable"]},
+{"code":"S470","name":"Exchange differences","type":"Revenue","unit":"CAD"},
+{"code":"S580","name":"Bought from group","type":"Expense","unit":"CAD"}"#,
+        ]);
+        for (book, route, key) in [
+            (&f.parent, "P173:P174:P471", "group-receivable-routes"),
+            (&f.subsidiary, "S283:S284:S470", "group-payable-routes"),
+        ] {
+            f.ok(
+                book,
+                &[
+                    "fx",
+                    "routes",
+                    "set",
+                    "--route",
+                    route,
+                    "--effective-from",
+                    "2026-01-01",
+                    "--key",
+                    key,
+                    "--yes",
+                ],
+            );
+        }
+        let spot = f.rate_quoted(
+            &f.parent,
+            "sale-spot",
+            ("USD", "EUR"),
+            "spot_close",
+            "2026-03-10",
+            ("11", "10"),
+        );
+        let sale = f.post_parent_fx(
+            "2026-03-10",
+            "group-sale",
+            &[
+                ("debit", "P173", "100.00 EUR"),
+                ("credit", "P482", "110.00 USD"),
+            ],
+            &spot,
+        );
+        let spot = f.rate_quoted(
+            &f.subsidiary,
+            "purchase-spot",
+            ("CAD", "EUR"),
+            "spot_close",
+            "2026-03-10",
+            ("3", "2"),
+        );
+        let purchase = f.post_subsidiary_fx(
+            "2026-03-10",
+            "group-purchase",
+            &[
+                ("debit", "S580", "150.00 CAD"),
+                ("credit", "S283", "100.00 EUR"),
+            ],
+            &spot,
+        );
+        Self {
+            f,
+            sale,
+            purchase,
+            accounts: [
+                r#"{"P100":"1000","P150":"1500","P173":"1700","P174":"1700","P300":"3000","P400":"4000","P471":"4700","P482":"4800"}"#,
+                r#"{"S100":"1000","S283":"2800","S284":"2800","S300":"3000","S310":"3100","S320":"3400","S400":"4000","S470":"4700","S500":"5000","S580":"5800"}"#,
+            ],
+        }
+    }
+
+    /// The parent revalues its receivable at the end of March: per item, as
+    /// the group needs, unless `allocate` is false.
+    fn revalue(&self, key: &str, numerator: &str, denominator: &str, allocate: bool) -> String {
+        let f = &self.f;
+        let rate = f.rate_in(
+            &f.parent,
+            key,
+            "period_close",
+            "2026-03-31",
+            numerator,
+            denominator,
+        );
+        let rate = format!("D:{rate}");
+        let mut args = vec![
+            "fx",
+            "revalue",
+            "--period",
+            "FY2026-P03",
+            "--account",
+            "P170",
+            "--rate",
+            &rate,
+            "--key",
+            key,
+            "--yes",
+        ];
+        if allocate {
+            args.push("--allocate-open-items");
+        }
+        let (exit, output) = f.run(&f.parent, &args);
+        assert_eq!(exit, 0, "{output}");
+        output
+    }
+
+    /// Revalue `account` per item at the end of March, at `numerator /
+    /// denominator` of `base` per `quote`, in the book that holds it.
+    fn revalue_at(
+        &self,
+        book: &Path,
+        account: &str,
+        units: (&str, &str),
+        (numerator, denominator): (&str, &str),
+    ) {
+        let f = &self.f;
+        let key = format!("close-{}-{numerator}-{denominator}", account.to_lowercase());
+        let rate = f.rate_quoted(
+            book,
+            &key,
+            units,
+            "period_close",
+            "2026-03-31",
+            (numerator, denominator),
+        );
+        let rate = format!("D:{rate}");
+        f.ok(
+            book,
+            &[
+                "fx",
+                "revalue",
+                "--period",
+                "FY2026-P03",
+                "--account",
+                account,
+                "--rate",
+                &rate,
+                "--key",
+                &key,
+                "--allocate-open-items",
+                "--yes",
+            ],
+        );
+    }
+
+    /// The March input naming both pairs: the receivable against the payable
+    /// and the sale against the purchase.
+    fn input(&self) -> (Snapshot, Json) {
+        let mut march = self.f.march.clone();
+        [march.group_at, march.parent_at, march.subsidiary_at] = self.f.heads();
+        let members = self.members(&march, None);
+        (march, Json::Obj(vec![("members".into(), members)]))
+    }
+
+    /// Both members at `at`, with the March pairs and, once the invoice is
+    /// paid, the parent's receipt against the subsidiary's payment.
+    fn members(&self, at: &Snapshot, settlement: Option<(&Json, &Json)>) -> Json {
+        let f = &self.f;
+        let parent_id = text(&f.ok(&f.parent, &["book", "info"]), "book_id").to_owned();
+        let subsidiary_id = text(&f.ok(&f.subsidiary, &["book", "info"]), "book_id").to_owned();
+        let selector = |key: &str, local: &Json, leg: u8, peer: &Json, peer_leg: u8, book: &str| {
+            json::parse(&format!(
+                r#"{{"pair_key":"{key}","entry":"{}","entry_digest":"{}","leg":{leg},"counterparty_book_id":"{book}","counterparty_entry":"{}","counterparty_entry_digest":"{}","counterparty_leg":{peer_leg}}}"#,
+                text(local, "vid"), text(local, "entry_digest"),
+                text(peer, "vid"), text(peer, "entry_digest"),
+            ))
+            .unwrap()
+        };
+        let mut members = json::parse(&format!(
+            r#"[{{"entity":"P","book":"parent","period":"{0}","known_at":{1},"mapping_version":1,"accounts":{6}}},{{"entity":"S","book":"subsidiary","period":"{0}","known_at":{2},"mapping_version":7,"accounts":{7},"translation":{{"cta_account":"3300","closing_rate":"D:{3}","average_rate":"{4}","historical_rates":["{5}"]}}}}]"#,
+            at.period,
+            at.parent_at,
+            at.subsidiary_at,
+            at.closing,
+            at.average,
+            at.historical,
+            self.accounts[0],
+            self.accounts[1],
+        ))
+        .unwrap();
+        let Json::Arr(rows) = &mut members else {
+            panic!("members")
+        };
+        let (sale, purchase) = (&self.sale, &self.purchase);
+        let mut parent = vec![
+            selector("balance", sale, 0, purchase, 1, &subsidiary_id),
+            selector("goods", sale, 1, purchase, 0, &subsidiary_id),
+        ];
+        let mut subsidiary = vec![
+            selector("balance", purchase, 1, sale, 0, &parent_id),
+            selector("goods", purchase, 0, sale, 1, &parent_id),
+        ];
+        if let Some((receipt, payment)) = settlement {
+            // A settlement posts the settled receivable first; the legs on
+            // the conversion account follow it.
+            parent.push(selector("payment", receipt, 0, payment, 0, &subsidiary_id));
+            subsidiary.push(selector("payment", payment, 0, receipt, 0, &parent_id));
+        }
+        set(&mut rows[0], "intercompany", Json::Arr(parent));
+        set(&mut rows[1], "intercompany", Json::Arr(subsidiary));
+        members
+    }
+}
+
+#[test]
+fn a_credit_sale_inside_the_group_is_eliminated_at_its_own_rate() {
+    use fa_verify::multi_book::{
+        TRANSLATED_MULTI_BOOK_FORMAT, verify_translated_multi_book_cocycle,
+    };
+
+    let sale = GroupSale::new();
+    sale.revalue("march-close", "3", "4", true);
+    let f = &sale.f;
+    let (march, input) = sale.input();
+    let (exit, output) = f.consolidate("group-sale.json", &march, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    // The parent's receivable (700 at the sale's rate plus its 50
+    // revaluation) eliminates against the payable at 0.75, needing no
+    // counterpart in the subsidiary. The purchase takes the parent's 700 of
+    // sales instead of 720 at the average rate. The parent's 50 exchange gain
+    // stays in profit (IAS 21.45). Subsidiary income 2,160 - 720 - 700 = 740;
+    // group income 750 + 740 = 1,490 less 20% of 740; NCI 20% of 8,250.
+    assert_group(&report, "13400.00 USD", "1650.00 USD", "1342.00 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "translated_net_income"), "740.00 USD");
+    // Income at the closing rate is 750: the translation adjustment takes the
+    // 10 spread on income and 500 on capital, 510 instead of 530.
+    assert_cta(
+        member,
+        [
+            "0.00 USD",
+            "0.00 USD",
+            "10.00 USD",
+            "500.00 USD",
+            "510.00 USD",
+            "510.00 USD",
+        ],
+    );
+    let mut recorded: Vec<_> = rows(member, "lines")
+        .iter()
+        .filter(|line| line.get("transaction_amount_source").is_some())
+        .map(|line| {
+            (
+                text(line, "kind"),
+                text(line, "reporting_amount"),
+                text(line, "transaction_amount_source").len(),
+            )
+        })
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(
+        recorded,
+        [
+            ("expense", "700.00 USD", 64),
+            ("liability", "750.00 USD", 64)
+        ]
+    );
+
+    // Offline, with the plan alone and with the sources.
+    // reprice exported and checked the sources as well.
+    f.reprice("group-sale.json", &march, &report);
+    let packet = std::fs::read(f.dir.join("group-sale.json.sources")).unwrap();
+    let verify = |bytes: &[u8]| verify_translated_multi_book_cocycle(bytes, &Default::default());
+    let checked = verify(&packet).unwrap();
+    assert_eq!(checked.members[0].recorded_line_count, 2);
+    // Make the purchase one cent dearer in the plan and recompute the plan
+    // commitment. The run's lines no longer carry the recorded amount, and
+    // the parent's own journal never held it.
+    let mut cursor = b"fa:translated-multi-book-sources:v1".len();
+    let run = frame(&packet, &mut cursor);
+    let plan = frame(&packet, &mut cursor);
+    let tag = b"fa:intercompany-transaction-amounts:v1";
+    let suffix = plan.start
+        + packet[plan.clone()]
+            .windows(tag.len())
+            .position(|w| w == tag)
+            .unwrap();
+    let key = b"\x05\x00\x00\x00goods";
+    let at = suffix
+        + packet[suffix..plan.end]
+            .windows(key.len())
+            .position(|w| w == key)
+            .unwrap()
+        + key.len();
+    assert_eq!(packet[at], 2, "revenue/expense pair");
+    let income = at + 1 + 16;
+    assert_eq!(packet[income..income + 16], 70_000i128.to_le_bytes());
+    let mut forged = packet.clone();
+    forged[income..income + 16].copy_from_slice(&70_001i128.to_le_bytes());
+    let digest = fa_model::domain_digest(
+        b"fa:multi-book-translation-plan:v1",
+        &[&forged[plan.clone()]],
+    );
+    let slot = run.start + TRANSLATED_MULTI_BOOK_FORMAT.len() + 32;
+    forged[slot..slot + 32].copy_from_slice(&digest);
+    verify(&forged[run.clone()]).expect("the bare run names no recorded amount");
+    let error = verify(&forged).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_recorded_amount", "{error}");
+    assert_eq!(error.coordinates.pair_id.as_deref(), Some("goods"));
+    let mut plan_only = b"fa:translated-multi-book-evidence:v1".to_vec();
+    for range in [run, plan] {
+        let len = u32::try_from(range.len()).unwrap();
+        plan_only.extend_from_slice(&len.to_le_bytes());
+        plan_only.extend_from_slice(&forged[range]);
+    }
+    let error = verify(&plan_only).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_repricing", "{error}");
+    assert!(
+        error
+            .message
+            .contains("expected reporting magnitude 70001, observed 70000"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_group_receivable_that_was_not_revalued_is_refused_with_the_command_to_run() {
+    let sale = GroupSale::new();
+    let f = &sale.f;
+    let (march, input) = sale.input();
+    let heads = f.heads();
+    let (exit, refusal) = f.consolidate("unrevalued.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "intercompany pair balance: P holds the group balance on account P170",
+        "has not revalued it per item at the group's closing rate for FY2026-P03",
+        "IAS 21.45, ASC 830-20-35-1",
+        "fa fx revalue --period FY2026-P03 --account P170 --rate D:",
+        "--allocate-open-items --yes",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+    assert_eq!(f.heads(), heads);
+
+    // A revaluation at a closing rate the group does not use is refused too.
+    sale.revalue("other-close", "19", "25", true);
+    let (march, input) = sale.input();
+    let (exit, refusal) = f.consolidate("other-rate.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "P revalued account P170 at the end of FY2026-P03 with rate document D:",
+        "both must use the same rate document",
+        "reverse that revaluation, then run: fa fx revalue --period FY2026-P03",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+}
+
+#[test]
+fn a_revaluation_without_item_allocation_is_refused_with_the_command_to_redo_it() {
+    let sale = GroupSale::new();
+    sale.revalue("march-close", "3", "4", false);
+    let f = &sale.f;
+    let (march, input) = sale.input();
+    let (exit, refusal) = f.consolidate("aggregate.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "intercompany pair balance: P revalued account P170 for FY2026-P03 without per-item allocation",
+        "reverse that revaluation and revalue per item: fa fx revalue --period FY2026-P03 --account P170 --rate D:",
+        "--allocate-open-items --yes",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+}
+
+#[test]
+fn a_dollar_invoice_to_the_subsidiary_is_eliminated_to_the_cent_at_the_reciprocal_rate() {
+    use fa_verify::multi_book::verify_translated_multi_book_cocycle;
+
+    let sale = GroupSale::in_dollars();
+    let f = &sale.f;
+    // The subsidiary has not revalued its dollar payable. The group's
+    // closing rate is quoted in dollars, which a book revaluing in Canadian
+    // dollars cannot use, so the refusal names its exact reciprocal.
+    let (march, input) = sale.input();
+    let heads = f.heads();
+    let (exit, refusal) = f.consolidate("dollar-unrevalued.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "intercompany pair balance: S holds the group balance on account S281 in USD, the group's currency, and has not revalued it per item at the reciprocal of the group's closing rate for FY2026-P03",
+        "IAS 21.23, 21.45, ASC 830-20-35-1",
+        "add the reciprocal of the group's closing rate D:",
+        "(base_unit CAD, quote_unit USD, rate_num 4, rate_den 3, as_of 2026-03-31, purpose period_close)",
+        "then run: fa fx revalue --period FY2026-P03 --account S281 --rate D:<that document> --allocate-open-items --yes",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+    assert_eq!(f.heads(), heads);
+
+    // At 4/3 the payable is CAD 134.27: the subsidiary's own exchange gain
+    // of 9.59 goes to S470, against the valuation account S282.
+    sale.revalue_at(&f.subsidiary, "S281", ("CAD", "USD"), ("4", "3"));
+    let (march, input) = sale.input();
+    let (exit, output) = f.consolidate("dollar-sale.json", &march, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    // Converted on their own at 0.75, the payable's lines would be 107.90
+    // and 7.19: USD 100.71 against the parent's 100.70. The valuation line
+    // keeps its conversion and the payable's own line takes the rest, 107.89,
+    // so the pair eliminates to the cent and the CTA takes the difference.
+    assert_eq!(
+        eliminated(&report, "eliminations", "balance"),
+        (10_070, 10_070)
+    );
+    assert_eq!(
+        eliminated(&report, "income_eliminations", "goods"),
+        (10_070, 10_070)
+    );
+    // Subsidiary income 2,160 - 720 - 100.70 + 6.90 (its gain at 0.72) =
+    // 1,346.20. Net assets 9,000 - 100.70 = 8,899.30, so the CTA is 553.10
+    // and NCI 20% of 8,899.30. Group income 100.70 + 1,346.20 less 20% of
+    // 1,346.20.
+    assert_group(&report, "13400.00 USD", "1779.86 USD", "1177.66 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "translated_net_income"), "1346.20 USD");
+    assert_eq!(
+        text(member.get("cta").unwrap(), "ending_cumulative_cta_credit"),
+        "553.10 USD"
+    );
+    let (mut recorded, mut converted) = (Vec::new(), Vec::new());
+    for line in rows(member, "lines") {
+        let row = (text(line, "kind"), text(line, "reporting_amount"));
+        if line.get("transaction_amount_source").is_some() {
+            assert_eq!(text(line, "transaction_amount_source").len(), 64);
+            recorded.push(row);
+        } else {
+            converted.push(row);
+        }
+    }
+    recorded.sort_unstable();
+    assert_eq!(
+        recorded,
+        [("expense", "100.70 USD"), ("liability", "107.89 USD")]
+    );
+    assert!(
+        converted.contains(&("liability", "7.19 USD")),
+        "{converted:?}"
+    );
+
+    // Offline, with the plan alone and with the sources.
+    // reprice exported and checked the sources as well.
+    f.reprice("dollar-sale.json", &march, &report);
+    let packet = std::fs::read(f.dir.join("dollar-sale.json.sources")).unwrap();
+    let checked = verify_translated_multi_book_cocycle(&packet, &Default::default()).unwrap();
+    assert_eq!(checked.members[0].recorded_line_count, 2);
+}
+
+#[test]
+fn a_euro_invoice_inside_the_group_eliminates_only_when_both_books_measure_it_alike() {
+    use fa_verify::multi_book::verify_translated_multi_book_cocycle;
+
+    // Each book revalues the euro balance at a period-end rate of its own;
+    // the parent at 6/5 dollars, to USD 120.00. No group rate covers the
+    // euro, so the pair is translated at the closing rate and must eliminate
+    // exactly: the subsidiary's line never takes the parent's amount.
+    let mismatched = GroupSale::in_euros();
+    let f = &mismatched.f;
+    mismatched.revalue_at(&f.parent, "P173", ("USD", "EUR"), ("6", "5"));
+    let (march, input) = mismatched.input();
+    let heads = f.heads();
+    let (exit, refusal) = f.consolidate("euro-unrevalued.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "intercompany pair balance: S holds the group balance on account S283 in EUR, which is neither member's currency, and has not revalued it per item at the end of FY2026-P03",
+        "add a period_close rate document for EUR in CAD as of 2026-03-31 with fa fx rate add --from-json, then run: fa fx revalue --period FY2026-P03 --account S283 --rate D:<that document> --allocate-open-items --yes",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+    assert_eq!(f.heads(), heads);
+    // At 31/20 the subsidiary carries CAD 155.00: USD 116.25 at 0.75, 3.75
+    // short of the parent's 120.00. Nothing absorbs the difference.
+    mismatched.revalue_at(&f.subsidiary, "S283", ("CAD", "EUR"), ("31", "20"));
+    let (march, input) = mismatched.input();
+    let heads = f.heads();
+    let (exit, refusal) = f.consolidate("euro-mismatched.json", &march, &input);
+    assert_eq!(exit, 3, "{refusal}");
+    assert!(
+        (refusal.contains("unmatched intercompany pair `balance`")
+            && refusal.contains("residual 375 "))
+            || refusal.contains("intercompany accounts are 3.75 USD out of balance"),
+        "{refusal}"
+    );
+    assert_eq!(f.heads(), heads);
+
+    // At 8/5 the subsidiary carries CAD 160.00, USD 120.00 at 0.75: the
+    // cross rate agrees and the pair eliminates. The purchase still takes
+    // the parent's 110.00 of sales: both books recorded the invoice in euros.
+    let sale = GroupSale::in_euros();
+    let f = &sale.f;
+    sale.revalue_at(&f.parent, "P173", ("USD", "EUR"), ("6", "5"));
+    sale.revalue_at(&f.subsidiary, "S283", ("CAD", "EUR"), ("8", "5"));
+    let (march, input) = sale.input();
+    let (exit, output) = f.consolidate("euro-sale.json", &march, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    assert_eq!(
+        eliminated(&report, "eliminations", "balance"),
+        (12_000, 12_000)
+    );
+    assert_eq!(
+        eliminated(&report, "income_eliminations", "goods"),
+        (11_000, 11_000)
+    );
+    // Subsidiary income 2,160 - 720 - 110.00 - 7.20 (its CAD 10.00 loss at
+    // 0.72) = 1,322.80. Net assets 9,000 - 120.00 = 8,880.00: CTA 557.20,
+    // NCI 20%. Group income 120.00 (the sale and the parent's gain of 10.00)
+    // + 1,322.80 less 20% of 1,322.80.
+    assert_group(&report, "13400.00 USD", "1776.00 USD", "1178.24 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "translated_net_income"), "1322.80 USD");
+    assert_eq!(
+        text(member.get("cta").unwrap(), "ending_cumulative_cta_credit"),
+        "557.20 USD"
+    );
+    let (mut recorded, mut converted) = (Vec::new(), Vec::new());
+    for line in rows(member, "lines") {
+        let row = (text(line, "kind"), text(line, "reporting_amount"));
+        if line.get("transaction_amount_source").is_some() {
+            recorded.push(row);
+        } else {
+            converted.push(row);
+        }
+    }
+    assert_eq!(recorded, [("expense", "110.00 USD")]);
+    for line in [("liability", "112.50 USD"), ("liability", "7.50 USD")] {
+        assert!(converted.contains(&line), "{line:?}: {converted:?}");
+    }
+    // reprice exported and checked the sources as well.
+    f.reprice("euro-sale.json", &march, &report);
+    let packet = std::fs::read(f.dir.join("euro-sale.json.sources")).unwrap();
+    let checked = verify_translated_multi_book_cocycle(&packet, &Default::default()).unwrap();
+    assert_eq!(checked.members[0].recorded_line_count, 1);
+}
+
+/// Cents of a rendered amount such as `750.00 USD`.
+fn cents(amount: &str) -> i128 {
+    let (number, _) = amount.split_once(' ').unwrap();
+    number.replace('.', "").parse().unwrap()
+}
+
+/// Total debits and credits of the eliminations in `list` whose code names
+/// pair `key`.
+fn eliminated(report: &Json, list: &str, key: &str) -> (i128, i128) {
+    let needle = format!("-{key}-");
+    let entries: Vec<_> = rows(report, list)
+        .iter()
+        .filter(|entry| text(entry, "code").contains(&needle))
+        .collect();
+    assert!(!entries.is_empty(), "no {list} entry for {key}: {report:?}");
+    entries
+        .iter()
+        .flat_map(|entry| rows(entry, "legs"))
+        .fold((0, 0), |(debits, credits), leg| {
+            (
+                debits + cents(text(leg, "debits")),
+                credits + cents(text(leg, "credits")),
+            )
+        })
+}
+
+#[test]
+fn the_parents_revaluation_of_a_group_receivable_needs_no_counterpart() {
+    let sale = GroupSale::new();
+    let f = &sale.f;
+    let before = f.heads();
+    sale.revalue("march-close", "3", "4", true);
+    // The revaluation is the parent's own entry; the subsidiary posts nothing.
+    let after = f.heads();
+    assert_eq!(after[2], before[2]);
+    assert!(after[1] > before[1]);
+    let (march, input) = sale.input();
+    let (exit, output) = f.consolidate("no-counterpart.json", &march, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    // The receivable's two parts (700 at the sale's rate, 50 revaluation)
+    // eliminate against the payable at 0.75 and nothing else.
+    assert_eq!(
+        eliminated(&report, "eliminations", "balance"),
+        (75_000, 75_000)
+    );
+    // Only the sale is eliminated from income: the 50 exchange gain stays
+    // in group profit (IAS 21.45).
+    assert_eq!(
+        eliminated(&report, "income_eliminations", "goods"),
+        (70_000, 70_000)
+    );
+    for entry in rows(&report, "income_eliminations") {
+        assert!(
+            rows(entry, "legs")
+                .iter()
+                .all(|leg| text(leg, "code") != "4700"),
+            "{entry:?}"
+        );
+    }
+    assert_group(&report, "13400.00 USD", "1650.00 USD", "1342.00 USD");
+    let pair = rows(&report, "intercompany_pairs")
+        .iter()
+        .find(|pair| text(pair, "pair_key") == "balance")
+        .unwrap();
+    let parent = [pair.get("left").unwrap(), pair.get("right").unwrap()]
+        .into_iter()
+        .find(|side| text(side, "entity") == "P")
+        .unwrap();
+    assert_eq!(text(parent, "account"), "P170");
+    assert_eq!(text(parent, "stock_net"), "750.00 USD");
+}
+
+#[test]
+fn a_settled_group_invoice_leaves_nothing_behind_in_later_months() {
+    let sale = GroupSale::new();
+    sale.revalue("march-close", "3", "4", true);
+    let f = &sale.f;
+    let (march, march_input) = sale.input();
+    let (exit, output) = f.consolidate("settled-march.json", &march, &march_input);
+    assert_eq!(exit, 0, "{output}");
+
+    // On 20 April the subsidiary pays CAD 1,000.00 and the parent receives
+    // USD 800.00 at that day's 0.80, against its carrying amount of 750.
+    let payment = f.post(
+        Source::Subsidiary,
+        "2026-04-20",
+        "group-payment",
+        &[("debit", "S280", "1000.00"), ("credit", "S100", "1000.00")],
+    );
+    let spot = f.rate_in(
+        &f.parent,
+        "receipt-spot",
+        "settlement",
+        "2026-04-20",
+        "4",
+        "5",
+    );
+    let intent = f.file(
+        "group-receipt.json",
+        &format!(
+            r#"{{"idempotency_key":"group-receipt","effective_date":"2026-04-20","evidence":["{}"],"legs":[{{"side":"debit","account":"P100","amount":"800.00 USD","entity":"LOCAL-P"}},{{"side":"credit","account":"P170","amount":"1000.00 CAD","entity":"LOCAL-P","settles":[{{"entry":"{}","ordinal":0,"amount":"1000.00 CAD"}}]}}],"fx":{{"law":"SettlementAllocatedCarrying","rates":["D:{spot}"],"conversion_account":"P390","realized_fx_account":"P490"}}}}"#,
+            f.parent_evidence,
+            text(&sale.sale, "vid"),
+        ),
+    );
+    let receipt = f.ok(&f.parent, &["post", "--intent", &intent]);
+    let april = f.april_snapshot();
+    let input = Json::Obj(vec![
+        (
+            "members".into(),
+            sale.members(&april, Some((&receipt, &payment))),
+        ),
+        (
+            "history".into(),
+            Json::Arr(vec![Json::Obj(vec![
+                ("period".into(), Json::Str(march.period.into())),
+                ("known_at".into(), Json::Int(i128::from(march.group_at))),
+                ("members".into(), sale.members(&march, None)),
+            ])]),
+        ),
+    ]);
+    let heads = f.heads();
+    let (exit, output) = f.consolidate("settled-april.json", &april, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    // Parent cash 4,400 + 800; subsidiary cash CAD 11,000 at 0.80. Nothing
+    // of the invoice is left. The parent's 50 realized gain is April's only
+    // income; NCI is 20% of 8,800.
+    assert_group(&report, "14000.00 USD", "1760.00 USD", "50.00 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "translated_net_income"), "0.00 USD");
+    // March's income carries at the parent's 700, not 720 at the average.
+    assert_eq!(text(member, "prior_retained_earnings"), "740.00 USD");
+    assert_eq!(text(member, "ending_retained_earnings"), "740.00 USD");
+    // Opening net assets CAD 11,000 move from 0.75 to 0.80.
+    assert_cta(
+        member,
+        [
+            "510.00 USD",
+            "550.00 USD",
+            "0.00 USD",
+            "0.00 USD",
+            "550.00 USD",
+            "1060.00 USD",
+        ],
+    );
+    // The invoice and the payment each take the parent's 700 and cancel.
+    let mut fixed: Vec<_> = rows(member, "lines")
+        .iter()
+        .filter(|line| line.get("transaction_amount_source").is_some())
+        .map(|line| {
+            (
+                text(line, "kind"),
+                text(line, "side"),
+                text(line, "reporting_amount"),
+            )
+        })
+        .collect();
+    fixed.sort_unstable();
+    assert_eq!(
+        fixed,
+        [
+            ("liability", "credit", "700.00 USD"),
+            ("liability", "debit", "700.00 USD"),
+        ]
+    );
+    for key in ["balance", "payment"] {
+        let (debits, credits) = eliminated(&report, "eliminations", key);
+        assert_eq!(debits, credits, "{key}");
+    }
+    assert_eq!(f.heads(), heads);
+    // reprice exported and checked the sources as well.
+    f.reprice("settled-april.json", &april, &report);
 }

@@ -191,6 +191,7 @@ fn fixture() -> (
             cumulative_cta_credit: 0,
         },
         intercompany_opening: vec![],
+        transaction_amounts: vec![],
         equity_layers: vec![EquityTranslationLayer {
             account_id: 3,
             historical_date: date(1, 1),
@@ -646,6 +647,7 @@ fn translated_cross_book_pairs_share_accounts_and_preserve_only_external_balance
                 counterparty_entity: id(2),
                 stock_net: us,
                 income_net: us,
+                valuation: None,
             });
         input.members[1]
             .intercompany
@@ -656,6 +658,7 @@ fn translated_cross_book_pairs_share_accounts_and_preserve_only_external_balance
                 counterparty_entity: id(1),
                 stock_net: -ca,
                 income_net: -ca,
+                valuation: None,
             });
     }
     let result = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
@@ -857,6 +860,7 @@ fn translated_pair_and_external_remainder_round_separately_before_elimination() 
         counterparty_entity: id(2),
         stock_net: 1,
         income_net: 0,
+        valuation: None,
     }];
     input.members[1].intercompany = vec![MemberIntercompanyContribution {
         pair_key: "rounded-loan".into(),
@@ -865,6 +869,7 @@ fn translated_pair_and_external_remainder_round_separately_before_elimination() 
         counterparty_entity: id(1),
         stock_net: -1,
         income_net: 0,
+        valuation: None,
     }];
 
     // At USD0.75/CAD, the one-unit loan rounds to USD1 and the independent
@@ -1301,6 +1306,7 @@ fn translated_receivable_payable_period_mismatch_refuses_even_when_stock_matches
         counterparty_entity: id(2),
         stock_net: 750,
         income_net: 750,
+        valuation: None,
     }];
     input.members[1].intercompany = vec![MemberIntercompanyContribution {
         pair_key: "timing-loan".into(),
@@ -1309,6 +1315,7 @@ fn translated_receivable_payable_period_mismatch_refuses_even_when_stock_matches
         counterparty_entity: id(1),
         stock_net: -1000,
         income_net: -1000,
+        valuation: None,
     }];
     let matching = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
     assert_eq!(matching.group.run.matched_pairs.len(), 1);
@@ -1367,6 +1374,7 @@ fn income_pair_fixture() -> (
         counterparty_entity: id(2),
         stock_net: -720,
         income_net: -720,
+        valuation: None,
     }];
     input.members[1].intercompany = vec![MemberIntercompanyContribution {
         pair_key: "service-fee".into(),
@@ -1375,6 +1383,7 @@ fn income_pair_fixture() -> (
         counterparty_entity: id(1),
         stock_net: 1000,
         income_net: 1000,
+        valuation: None,
     }];
     (units, input, plan)
 }

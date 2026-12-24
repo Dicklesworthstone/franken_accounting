@@ -157,6 +157,20 @@ pub(super) struct PreparedTranslation {
     evidence_digest: Oid,
 }
 
+impl PreparedTranslation {
+    /// Content commitment of the selected closing rate, which a group balance
+    /// held in this member's currency must also be revalued at (`fa-zx30`).
+    pub(super) fn closing_rate_commit(&self) -> Result<[u8; 32], Refusal> {
+        self.closing_rate.doc_commit()
+    }
+
+    /// The selected closing rate itself: a group balance held in the group's
+    /// currency is revalued at its exact reciprocal (`fa-zx30`).
+    pub(super) fn closing_rate(&self) -> &FxRateDocument {
+        &self.closing_rate
+    }
+}
+
 struct CapitalLayer {
     recorded_at: CommitSeq,
     entry: VId,
@@ -840,6 +854,7 @@ pub(super) fn plan_for_member(
         income_close_state: prepared.income_close_state,
         opening: prepared.opening.clone(),
         intercompany_opening: prepared.intercompany_opening.clone(),
+        transaction_amounts: Vec::new(),
         equity_layers: prepared.equity_layers.clone(),
         closing_rate: prepared.closing_rate.clone(),
         average_rate: prepared.average_rate.clone(),
@@ -1058,6 +1073,39 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(translation) => translation,
                 Err(refusal) => return Ok(Err(refusal)),
             });
+        }
+        // A selected group balance held in a currency other than this book's
+        // names the rate documents of its period-end revaluations; binding
+        // compares them with the group's closing rate (`fa-zx30`).
+        for (oid, commitment) in source.intercompany.period_end_rate_documents() {
+            let document = match self.read_document_for(cx, capability, &oid).await? {
+                Ok(DocumentRead::Full(document)) => document,
+                Ok(DocumentRead::Redacted(_)) => {
+                    return Ok(Err(Refusal::new(
+                        fa_journal::refusal::code::CAPABILITY,
+                        fa_journal::refusal::exit::SAFETY,
+                        "native intercompany binding requires the complete retained Rate document of each period-end revaluation of a group balance",
+                        "plan §12.4 / §9.6 (governed translation evidence)",
+                        "use current Read authority permitted to disclose each complete Rate those revaluations name",
+                    )));
+                }
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if document.book_id != source.book_id()
+                || document.kind != RATE_DOCUMENT_KIND
+                || document.mime != crate::fx::FX_RATE_MIME
+                || document.oid() != oid
+                || document.doc_commit() != commitment
+            {
+                return Ok(Err(invalid(
+                    "revaluation Rate content differs from the document its revaluation names",
+                )));
+            }
+            let rate = match FxRateDocument::decode(&document.bytes) {
+                Ok(rate) => rate,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            source.intercompany.admit_revaluation_rate(commitment, rate);
         }
         if let Err(refusal) =
             self.admit_functional_report(cx, principal, capability, Some(at), false)?

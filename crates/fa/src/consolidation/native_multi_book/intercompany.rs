@@ -6,15 +6,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::multi_book::{
-    IntercompanyClosingAttribution, MemberIncomeClosing, MemberIntercompanyContribution,
+    IntercompanyClosingAttribution, IntercompanyValuationPart, MemberIncomeClosing,
+    MemberIntercompanyContribution, PairTransactionAmount,
 };
 use asupersync::fs::Vfs;
 use fa_concordat::IntercompanyPairKind;
 use fa_journal::account_role::AccountRoles;
 use fa_journal::genesis::BookContext;
-use fa_journal::{KernelError, Refusal};
-use fa_model::{Entry, EntryClass, EntryRef, Id128, Oid, Writer, YearEndCloseBasis, domain_digest};
-use fa_money::{Side, UnitId};
+use fa_journal::{FxRateDocument, KernelError, Refusal};
+use fa_model::entry::{FX_REVALUATION_EXTENSION, FX_SETTLEMENT_VALUATION_EXTENSION};
+use fa_model::{
+    Entry, EntryClass, EntryRef, FxRevaluationBasis, FxSettlementValuationBasis, Id128, Oid,
+    Settlement, Writer, YearEndCloseBasis, domain_digest,
+};
+use fa_money::{Amount, Side, UnitId};
 use fa_policy::Capability;
 use fa_statements::Account;
 use fa_time::DateDay;
@@ -32,6 +37,9 @@ const PAIR_DOMAIN: &[u8] = b"fa:native-intercompany-source:v1";
 const SOURCE_DOMAIN: &[u8] = b"fa:native-intercompany-selection:v1";
 const ASSOCIATION_DOMAIN: &[u8] = b"fa:native-intercompany-carry-basis:v1";
 const CLOSING_DOMAIN: &[u8] = b"fa:native-intercompany-closing-attribution:v1";
+/// Additive part of a pair's source digest naming its FX valuation legs
+/// (`fa-zx30`). Absent when the pair has none, so earlier digests are kept.
+const VALUATION_DOMAIN: &[u8] = b"fa:native-intercompany-valuation:v1";
 
 /// A report association between two exact, retained native posting legs.
 ///
@@ -103,6 +111,10 @@ struct Observation {
     account_type: u8,
     side: Side,
     native_positive: bool,
+    /// The leg's own amount, in the currency of the transaction.
+    native: Amount,
+    /// Items this leg applies to. A Reversal carries none; it undoes them.
+    settles: Vec<Settlement>,
     functional_mantissa: i128,
     root_class: EntryClass,
     migration: bool,
@@ -122,12 +134,252 @@ pub(super) struct PreparedPair {
     closing: Option<(u128, NativeIntercompanyClosingAttribution)>,
     unclosed_income: bool,
     source_digest: Oid,
+    /// Debit-positive amounts in the transaction's own currency (`fa-zx30`).
+    native_unit: UnitId,
+    native_stock: i128,
+    native_income: i128,
+    /// Native amount still open at the period end, after applications.
+    /// `None` when an application names the item in another unit.
+    open_native: Option<i128>,
+    /// FX valuation legs that revalue or release this item.
+    valuation: Option<PreparedValuation>,
+    /// Unreversed item revaluations of this root.
+    revalued: Vec<Revaluation>,
 }
 
+/// One unreversed per-item revaluation of a selected item (`fa-zx30`).
 #[derive(Clone, Copy, Debug)]
+struct Revaluation {
+    closing_date: DateDay,
+    recorded: CommitSeq,
+    rate_commit: [u8; 32],
+    rate_document: Oid,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedValuation {
+    account_id: u128,
+    account_code: String,
+    stock_net: i128,
+    income_net: i128,
+}
+
+#[derive(Clone, Debug)]
 struct UncoveredLeg {
     entry: EntryRef,
     ordinal: u16,
+    account_code: String,
+    /// Why the leg could not be given to a selected pair, when known.
+    cause: Option<UncoveredCause>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UncoveredCause {
+    /// An FX revaluation without per-item allocation.
+    AggregateRevaluation { period: String, source_code: String },
+    /// FX valuation legs whose layout does not match their declared items.
+    UnmatchedValuation,
+}
+
+/// Which item every FX valuation leg belongs to, and each item's unreversed
+/// period-end revaluations (`fa-zx30`). Keys are original posting legs
+/// `(entry, ordinal)`; a reversal row belongs to what its original belongs to.
+#[derive(Debug, Default)]
+struct ItemValuations {
+    owner: BTreeMap<(EntryRef, u16), (EntryRef, u16)>,
+    revalued: BTreeMap<(EntryRef, u16), Vec<Revaluation>>,
+    causes: BTreeMap<EntryRef, UncoveredCause>,
+    /// Unreversed revaluations without per-item allocation: source account
+    /// and period.
+    aggregate: BTreeSet<(u128, String)>,
+}
+
+/// Attribute item revaluation legs (`fa fx revalue --allocate-open-items`)
+/// and settlement valuation releases to the items they value. The kernel
+/// writes the k-th item with a nonzero change as legs 2k (valuation) and 2k+1
+/// (unrealized), and a release's valuation leg as the first leg on its
+/// valuation account after the applying leg; core legs never use that account.
+/// An entry whose legs do not match this reading keeps its legs unattributed,
+/// so they are refused as uncovered rather than guessed.
+fn item_valuations(
+    entries: &[(VId, Entry, CommitSeq)],
+    rows: &[Observation],
+    through: DateDay,
+) -> ItemValuations {
+    let items: BTreeMap<_, _> = rows
+        .iter()
+        .filter(|row| row.entry == row.root)
+        .map(|row| ((row.entry, row.ordinal), row))
+        .collect();
+    let mut reversals = BTreeMap::<EntryRef, BTreeSet<EntryRef>>::new();
+    for row in rows {
+        if row.entry != row.root && row.effective_date <= through {
+            reversals.entry(row.root).or_default().insert(row.entry);
+        }
+    }
+    let mut found = ItemValuations::default();
+    for (vid, entry, recorded) in entries {
+        if entry.proposal.class == EntryClass::REVERSAL
+            || entry.proposal.class == EntryClass::PENDING
+        {
+            continue;
+        }
+        let reference = entry.entry_ref(*vid);
+        let legs = &entry.proposal.legs;
+        for (tag, bytes) in &entry.proposal.extensions {
+            let owners = if *tag == FX_REVALUATION_EXTENSION {
+                let Ok(basis) = FxRevaluationBasis::decode(bytes) else {
+                    found
+                        .causes
+                        .insert(reference, UncoveredCause::UnmatchedValuation);
+                    continue;
+                };
+                let undone = reversals.get(&reference).map_or(0, BTreeSet::len) % 2 == 1;
+                let Some(allocation) = &basis.item_allocation else {
+                    if entry.proposal.effective_date <= through && !undone {
+                        found
+                            .aggregate
+                            .insert((basis.source_account.0, basis.period.clone()));
+                    }
+                    let source_code = rows
+                        .iter()
+                        .find(|row| row.account_id == basis.source_account.0)
+                        .map_or_else(
+                            || format!("{:032x}", basis.source_account.0),
+                            |row| row.account_code.clone(),
+                        );
+                    found.causes.insert(
+                        reference,
+                        UncoveredCause::AggregateRevaluation {
+                            period: basis.period.clone(),
+                            source_code,
+                        },
+                    );
+                    continue;
+                };
+                if entry.proposal.effective_date <= through && !undone {
+                    for item in &allocation.items {
+                        found
+                            .revalued
+                            .entry((item.target, item.ordinal))
+                            .or_default()
+                            .push(Revaluation {
+                                closing_date: basis.closing_date,
+                                recorded: *recorded,
+                                rate_commit: basis.rate_commit,
+                                rate_document: basis.rate_document,
+                            });
+                    }
+                }
+                revaluation_owners(reference, legs, &allocation.items, &items)
+            } else if *tag == FX_SETTLEMENT_VALUATION_EXTENSION {
+                FxSettlementValuationBasis::decode(bytes)
+                    .ok()
+                    .and_then(|basis| release_owners(reference, legs, &basis))
+            } else {
+                continue;
+            };
+            match owners {
+                Some(owners) => found.owner.extend(owners),
+                None => {
+                    found
+                        .causes
+                        .insert(reference, UncoveredCause::UnmatchedValuation);
+                }
+            }
+        }
+    }
+    found
+}
+
+type LegOwners = Vec<((EntryRef, u16), (EntryRef, u16))>;
+
+fn revaluation_owners(
+    reference: EntryRef,
+    legs: &[fa_model::LegPayload],
+    allocation: &[fa_model::FxRevaluationItem],
+    items: &BTreeMap<(EntryRef, u16), &Observation>,
+) -> Option<LegOwners> {
+    let mut owners = Vec::new();
+    let mut next = 0_usize;
+    for item in allocation {
+        let delta = item
+            .target_base
+            .mantissa
+            .checked_sub(item.historical_base.mantissa)?
+            .checked_sub(item.prior_valuation.mantissa)?;
+        if delta == 0 {
+            continue;
+        }
+        let key = (item.target, item.ordinal);
+        let source = items.get(&key)?;
+        let side = if delta > 0 {
+            source.side
+        } else {
+            source.side.flipped()
+        };
+        let magnitude = delta.checked_abs()?;
+        let (valuation, unrealized) = (legs.get(next)?, legs.get(next.checked_add(1)?)?);
+        if valuation.side != side
+            || unrealized.side != side.flipped()
+            || valuation.amount.mantissa != magnitude
+            || unrealized.amount.mantissa != magnitude
+        {
+            return None;
+        }
+        owners.push(((reference, u16::try_from(next).ok()?), key));
+        next = next.checked_add(2)?;
+    }
+    (next == legs.len()).then_some(owners)
+}
+
+fn release_owners(
+    reference: EntryRef,
+    legs: &[fa_model::LegPayload],
+    basis: &FxSettlementValuationBasis,
+) -> Option<LegOwners> {
+    let mut releases: Vec<_> = basis
+        .items
+        .iter()
+        .filter(|release| release.valuation_relief.mantissa != 0)
+        .collect();
+    releases.sort_by_key(|release| release.applying_ordinal);
+    let mut owners = Vec::new();
+    let mut searched_to = BTreeMap::<VId, usize>::new();
+    for release in releases {
+        let applying_at = usize::from(release.applying_ordinal);
+        let applying = legs.get(applying_at)?;
+        let [settled] = applying.settles.as_slice() else {
+            return None;
+        };
+        let side = if release.valuation_relief.mantissa > 0 {
+            applying.side
+        } else {
+            applying.side.flipped()
+        };
+        let start = searched_to
+            .get(&release.valuation_account)
+            .copied()
+            .unwrap_or(0)
+            .max(applying_at.checked_add(1)?);
+        let at = start.checked_add(
+            legs.get(start..)?
+                .iter()
+                .position(|leg| leg.account_ref == release.valuation_account)?,
+        )?;
+        let leg = &legs[at];
+        if leg.side != side
+            || leg.amount.mantissa != release.valuation_relief.mantissa.checked_abs()?
+        {
+            return None;
+        }
+        owners.push((
+            (reference, u16::try_from(at).ok()?),
+            (settled.target, settled.ordinal),
+        ));
+        searched_to.insert(release.valuation_account, at.checked_add(1)?);
+    }
+    Some(owners)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,12 +389,42 @@ pub(super) struct PreparedIntercompany {
     closing: BTreeMap<u128, UncoveredLeg>,
     closing_digest: Option<Oid>,
     current_income_was_closed: bool,
+    /// Source accounts and periods revalued without per-item allocation.
+    aggregate_revalued: BTreeSet<(u128, String)>,
+    /// Rate documents of the period-end revaluations of selected items held
+    /// in a currency other than this book's, to read before binding.
+    period_end_rates: BTreeSet<(Oid, [u8; 32])>,
+    /// Their contents, by commit, once read with the source's authority.
+    revaluation_rates: BTreeMap<[u8; 32], FxRateDocument>,
+}
+
+impl PreparedIntercompany {
+    /// Rate documents (identity and commit) that binding compares with the
+    /// group's closing rate (`fa-zx30`).
+    pub(super) fn period_end_rate_documents(&self) -> Vec<(Oid, [u8; 32])> {
+        self.period_end_rates.iter().copied().collect()
+    }
+
+    /// Keep one of those documents, read and checked against its commit.
+    pub(super) fn admit_revaluation_rate(&mut self, commit: [u8; 32], rate: FxRateDocument) {
+        self.revaluation_rates.insert(commit, rate);
+    }
 }
 
 pub(super) struct BoundIntercompany {
     pub inputs: BTreeMap<Id128, Vec<MemberIntercompanyContribution>>,
     pub reports: Vec<NativeIntercompanyPair>,
     pub closings: Vec<MemberIncomeClosing>,
+    /// Per foreign member book: pair amounts already recorded in the
+    /// reporting currency by the counterparty's journal (`fa-zx30`).
+    pub transaction_amounts: BTreeMap<Id128, Vec<PairTransactionAmount>>,
+}
+
+/// The group period a binding is for.
+pub(super) struct BindPeriod<'a> {
+    pub code: &'a str,
+    pub through: DateDay,
+    pub reporting_unit: UnitId,
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +645,15 @@ fn write_selection(writer: &mut Writer, selection: &NativeIntercompanySelection)
     writer.u16(selection.counterparty_leg_ordinal);
 }
 
+fn debit_positive(side: Side, magnitude: i128) -> Result<i128, BookError> {
+    Ok(match side {
+        Side::Debit => magnitude,
+        Side::Credit => magnitude
+            .checked_neg()
+            .ok_or(fa_registers::RegisterError::Overflow)?,
+    })
+}
+
 fn pair_kind(account_type: u8) -> Option<IntercompanyPairKind> {
     match account_type {
         1 | 2 => Some(IntercompanyPairKind::ReciprocalReceivablePayable),
@@ -452,6 +743,8 @@ fn observations(
                 account_type: account.account_type,
                 side: leg.side,
                 native_positive: leg.amount.mantissa > 0,
+                native: leg.amount,
+                settles: leg.settles.clone(),
                 functional_mantissa,
                 root_class: origin.class,
                 migration: origin.migration || origin.class == EntryClass::MIGRATION,
@@ -532,6 +825,46 @@ pub(super) fn prepare(
         .iter()
         .map(|row| ((row.entry.vid, row.ordinal), row))
         .collect();
+    let valuations = item_valuations(entries, &rows, through);
+    let mut valued_by_item: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in &rows {
+        if let Some(item) = valuations.owner.get(&(row.root, row.ordinal)) {
+            valued_by_item.entry(*item).or_default().push(row);
+        }
+    }
+    // Legs that apply to an item, keyed by the original applying leg. A
+    // reversal of the applying entry carries no `settles` and undoes them.
+    let mut applying = BTreeMap::<(EntryRef, u16), Vec<&Settlement>>::new();
+    for row in &rows {
+        if row.entry == row.root {
+            for settlement in &row.settles {
+                applying
+                    .entry((row.root, row.ordinal))
+                    .or_default()
+                    .push(settlement);
+            }
+        }
+    }
+    // `applications` by the item applied to; `applied` by the applying leg,
+    // which is itself no open item for what it settles.
+    let mut applications: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut applied: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in &rows {
+        if row.effective_date > through {
+            continue;
+        }
+        for settlement in applying.get(&(row.root, row.ordinal)).into_iter().flatten() {
+            applications
+                .entry((settlement.target, settlement.ordinal))
+                .or_default()
+                .push((row.side, settlement.amount));
+            applied
+                .entry((row.root, row.ordinal))
+                .or_default()
+                .push((row.side, settlement.amount));
+        }
+    }
+    let mut valued_legs = BTreeSet::new();
     let mut selections: Vec<_> = selections.iter().collect();
     selections.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
     let mut keys = BTreeSet::new();
@@ -547,6 +880,7 @@ pub(super) fn prepare(
                 && row.root_class != EntryClass::CLOSING
                 && closings.covering(row).is_some()
         }),
+        aggregate_revalued: valuations.aggregate.clone(),
         ..PreparedIntercompany::default()
     };
     for selection in selections {
@@ -608,10 +942,13 @@ pub(super) fn prepare(
         let mut has_closing = false;
         let mut unclosed_income = false;
         let mut lineage = Vec::new();
+        let mut native_stock = 0_i128;
+        let mut native_income = 0_i128;
         for row in &by_root[&(root.entry, selection.leg_ordinal)] {
             if row.account_id != root.account_id
                 || row.functional_mantissa != root.functional_mantissa
                 || row.account_type != root.account_type
+                || row.native != root.native
             {
                 return Err(corrupt(
                     "a selected reversal lineage changes its authenticated posting leg",
@@ -619,19 +956,20 @@ pub(super) fn prepare(
             }
             lineage.push(row);
             if row.effective_date <= through {
-                let signed = match row.side {
-                    Side::Debit => row.functional_mantissa,
-                    Side::Credit => row
-                        .functional_mantissa
-                        .checked_neg()
-                        .ok_or(fa_registers::RegisterError::Overflow)?,
-                };
+                let signed = debit_positive(row.side, row.functional_mantissa)?;
+                let native = debit_positive(row.side, row.native.mantissa)?;
                 stock_net = stock_net
                     .checked_add(signed)
+                    .ok_or(fa_registers::RegisterError::Overflow)?;
+                native_stock = native_stock
+                    .checked_add(native)
                     .ok_or(fa_registers::RegisterError::Overflow)?;
                 if row.period == period {
                     income_net = income_net
                         .checked_add(signed)
+                        .ok_or(fa_registers::RegisterError::Overflow)?;
+                    native_income = native_income
+                        .checked_add(native)
                         .ok_or(fa_registers::RegisterError::Overflow)?;
                 }
                 if kind == IntercompanyPairKind::ReciprocalRevenueExpense {
@@ -686,6 +1024,64 @@ pub(super) fn prepare(
         } else {
             None
         };
+        let item = (root.entry, selection.leg_ordinal);
+        let valued = valued_by_item.get(&item).map_or(&[][..], Vec::as_slice);
+        let valuation = match valued {
+            [] => None,
+            [first, ..] => {
+                if kind != IntercompanyPairKind::ReciprocalReceivablePayable
+                    || valued.iter().any(|row| row.account_id != first.account_id)
+                    || first.account_id == root.account_id
+                {
+                    return Ok(Err(refused(format!(
+                        "intercompany pair {} has FX valuation postings on more than one account or on its own account {}; native consolidation needs one separate valuation account per item",
+                        selection.pair_key, root.account_code,
+                    ))));
+                }
+                let mut part = PreparedValuation {
+                    account_id: first.account_id,
+                    account_code: first.account_code.clone(),
+                    stock_net: 0,
+                    income_net: 0,
+                };
+                for row in valued.iter().filter(|row| row.effective_date <= through) {
+                    let signed = debit_positive(row.side, row.functional_mantissa)?;
+                    part.stock_net = part
+                        .stock_net
+                        .checked_add(signed)
+                        .ok_or(fa_registers::RegisterError::Overflow)?;
+                    if row.period == period {
+                        part.income_net = part
+                            .income_net
+                            .checked_add(signed)
+                            .ok_or(fa_registers::RegisterError::Overflow)?;
+                    }
+                }
+                for row in valued {
+                    valued_legs.insert((row.root.vid, row.ordinal));
+                }
+                Some(part)
+            }
+        };
+        let mut open_native = Some(native_stock);
+        for (side, amount) in applications.get(&item).into_iter().flatten() {
+            open_native = match open_native {
+                Some(open) if amount.unit == root.native.unit => open
+                    .checked_add(debit_positive(*side, amount.mantissa)?)
+                    .map(Some)
+                    .ok_or(fa_registers::RegisterError::Overflow)?,
+                _ => None,
+            };
+        }
+        for (side, amount) in applied.get(&item).into_iter().flatten() {
+            open_native = match open_native {
+                Some(open) if amount.unit == root.native.unit => open
+                    .checked_sub(debit_positive(*side, amount.mantissa)?)
+                    .map(Some)
+                    .ok_or(fa_registers::RegisterError::Overflow)?,
+                _ => None,
+            };
+        }
         let mut writer = Writer::new();
         writer.fixed(&source_digest.0).fixed(&book_id.0);
         write_selection(&mut writer, selection);
@@ -717,11 +1113,37 @@ pub(super) fn prepare(
                 writer.bool(false);
             }
         }
+        if let Some(part) = &valuation {
+            writer
+                .fixed(VALUATION_DOMAIN)
+                .u128(part.account_id)
+                .i128(part.stock_net)
+                .i128(part.income_net)
+                .list(valued, |writer, row| {
+                    write_entry(writer, &row.entry);
+                    writer
+                        .u64(row.recorded_at.0)
+                        .i32(row.effective_date.0)
+                        .str(&row.period)
+                        .u16(row.ordinal)
+                        .bool(row.side == Side::Debit)
+                        .i128(row.functional_mantissa);
+                });
+            stock_net = stock_net
+                .checked_add(part.stock_net)
+                .ok_or(fa_registers::RegisterError::Overflow)?;
+            income_net = income_net
+                .checked_add(part.income_net)
+                .ok_or(fa_registers::RegisterError::Overflow)?;
+        }
         let source_digest = Oid(domain_digest(
             PAIR_DOMAIN,
             &[&writer.finish().map_err(encoding)?],
         ));
         selected_accounts.insert(root.account_id);
+        if let Some(part) = &valuation {
+            selected_accounts.insert(part.account_id);
+        }
         prepared.pairs.push(PreparedPair {
             selection: selection.clone(),
             root_date: root.effective_date,
@@ -735,6 +1157,12 @@ pub(super) fn prepare(
             closing,
             unclosed_income,
             source_digest,
+            native_unit: root.native.unit,
+            native_stock,
+            native_income,
+            open_native,
+            valuation,
+            revalued: valuations.revalued.get(&item).cloned().unwrap_or_default(),
         });
     }
     for row in &rows {
@@ -744,6 +1172,8 @@ pub(super) fn prepare(
         let example = UncoveredLeg {
             entry: row.entry,
             ordinal: row.ordinal,
+            account_code: row.account_code.clone(),
+            cause: valuations.causes.get(&row.root).cloned(),
         };
         if row.root_class == EntryClass::CLOSING {
             if !closings.roots.contains(&row.root) {
@@ -751,7 +1181,9 @@ pub(super) fn prepare(
             }
             continue;
         }
-        if !roots.contains(&(row.root.vid, row.ordinal)) {
+        if !roots.contains(&(row.root.vid, row.ordinal))
+            && !valued_legs.contains(&(row.root.vid, row.ordinal))
+        {
             prepared.uncovered.entry(row.account_id).or_insert(example);
         }
     }
@@ -766,6 +1198,14 @@ pub(super) fn prepare(
     if let Err(error) = prepared.require_coverage(required_accounts) {
         return Ok(Err(error));
     }
+    prepared.period_end_rates = prepared
+        .pairs
+        .iter()
+        .filter(|pair| pair.native_unit != functional_unit)
+        .flat_map(|pair| &pair.revalued)
+        .filter(|revaluation| revaluation.closing_date == through)
+        .map(|revaluation| (revaluation.rate_document, revaluation.rate_commit))
+        .collect();
     Ok(Ok(prepared))
 }
 
@@ -835,10 +1275,27 @@ impl PreparedIntercompany {
                 )));
             }
             if let Some(leg) = self.uncovered.get(account) {
-                return Err(refused(format!(
-                    "intercompany-role account {account:032x} has an unselected gross native posting at {:032x}/{}",
-                    leg.entry.vid.0, leg.ordinal
-                )));
+                let at = format!(
+                    "intercompany-role account {} ({account:032x}) has an unselected gross native posting at {:032x}/{}",
+                    leg.account_code, leg.entry.vid.0, leg.ordinal
+                );
+                return Err(match &leg.cause {
+                    Some(UncoveredCause::AggregateRevaluation {
+                        period,
+                        source_code,
+                    }) => super::super::refusal(
+                        format!(
+                            "{at}: an FX revaluation of account {source_code} for {period} without per-item allocation, so no group balance owns it"
+                        ),
+                        format!(
+                            "reverse that revaluation and revalue per item: fa fx revalue --period {period} --account {source_code} --rate <closing rate document> --allocate-open-items --yes"
+                        ),
+                    ),
+                    Some(UncoveredCause::UnmatchedValuation) => refused(format!(
+                        "{at}: its FX valuation legs do not match the items their basis names"
+                    )),
+                    None => refused(at),
+                });
             }
         }
         Ok(())
@@ -850,6 +1307,7 @@ impl PreparedIntercompany {
 pub(super) fn bind(
     members: &[NativeConsolidationMember],
     entities: &BTreeMap<&str, Id128>,
+    group: &BindPeriod<'_>,
 ) -> Outcome<BoundIntercompany> {
     let mut by_key: BTreeMap<&str, Vec<(&NativeConsolidationMember, &PreparedPair)>> =
         BTreeMap::new();
@@ -871,6 +1329,7 @@ pub(super) fn bind(
         inputs: BTreeMap::new(),
         reports: Vec::new(),
         closings: Vec::new(),
+        transaction_amounts: BTreeMap::new(),
     };
     let mut member_closings = BTreeMap::<Id128, MemberIncomeClosing>::new();
     for (key, mut endpoints) in by_key {
@@ -917,6 +1376,15 @@ pub(super) fn bind(
                 "intercompany counterparties require distinct group entities",
             )));
         }
+        match recorded_amounts(key, [(*left, *lp), (*right, *rp)], group)? {
+            Ok(Some((book, amount))) => bound
+                .transaction_amounts
+                .entry(book)
+                .or_default()
+                .push(amount),
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
+        }
         for (member, pair, entity_id, counterparty_entity) in [
             (*left, *lp, left_entity, right_entity),
             (*right, *rp, right_entity, left_entity),
@@ -932,6 +1400,14 @@ pub(super) fn bind(
                     counterparty_entity,
                     stock_net: pair.stock_net,
                     income_net: pair.income_net,
+                    valuation: pair
+                        .valuation
+                        .as_ref()
+                        .map(|part| IntercompanyValuationPart {
+                            account_id: part.account_id,
+                            stock_net: part.stock_net,
+                            income_net: part.income_net,
+                        }),
                 });
             if member.source.intercompany.closing_digest.is_some() {
                 let closing = member_closings
@@ -980,4 +1456,247 @@ pub(super) fn bind(
     }
     bound.closings = member_closings.into_values().collect();
     Ok(Ok(bound))
+}
+
+/// Decide whether one member's journal already holds this pair's reporting
+/// amounts (`fa-zx30`). Exactly one endpoint must report in the group's
+/// currency and both must record the same amount in the same transaction
+/// currency. A group balance held in a currency other than its holder's
+/// functional currency must first be revalued per item at the period end, at
+/// the rate `require_revaluation` names, so its exchange difference stays in
+/// consolidated profit or loss.
+fn recorded_amounts(
+    key: &str,
+    endpoints: [(&NativeConsolidationMember, &PreparedPair); 2],
+    group: &BindPeriod<'_>,
+) -> Outcome<Option<(Id128, PairTransactionAmount)>> {
+    let reporting =
+        endpoints.map(|(member, _)| member.source.functional_unit() == group.reporting_unit);
+    let ((_, local), (foreign_member, foreign)) = match reporting {
+        [true, false] => (endpoints[0], endpoints[1]),
+        [false, true] => (endpoints[1], endpoints[0]),
+        _ => return Ok(Ok(None)),
+    };
+    if local.kind == IntercompanyPairKind::ReciprocalReceivablePayable
+        && let Some(prepared) = &foreign_member.source.translation
+    {
+        let closing = prepared.closing_rate();
+        let commit = match prepared.closing_rate_commit() {
+            Ok(commit) => commit,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        for (member, pair) in endpoints {
+            if let Err(refusal) = require_revaluation(key, member, pair, group, (closing, &commit))
+            {
+                return Ok(Err(refusal));
+            }
+        }
+    }
+    // A foreign member that holds the item in the group's currency and
+    // revalues it keeps a valuation part: that line is converted at the
+    // closing rate and the item's own line takes the rest of the recorded
+    // amount (`consolidate_multi_book_translated`), so the item is translated
+    // once and no rounding cent is left between the two books. In a third
+    // currency each book measures the item at its own rate, which no group
+    // rate ties together: that pair is translated at the closing rate and
+    // must eliminate exactly.
+    let agree = local.native_unit == foreign.native_unit
+        && foreign.native_stock.checked_neg() == Some(local.native_stock)
+        && foreign.native_income.checked_neg() == Some(local.native_income);
+    if !agree || (foreign.valuation.is_some() && foreign.native_unit != group.reporting_unit) {
+        return Ok(Ok(None));
+    }
+    let negate = |net: i128| {
+        net.checked_neg()
+            .ok_or(fa_registers::RegisterError::Overflow)
+    };
+    Ok(Ok(Some((
+        foreign_member.source.book_id(),
+        PairTransactionAmount {
+            pair_key: key.to_owned(),
+            kind: local.kind,
+            stock_net: negate(local.stock_net)?,
+            income_net: negate(local.income_net)?,
+            evidence: local.source_digest.0,
+        },
+    ))))
+}
+
+/// Which rate a period-end revaluation of a group balance must use so that
+/// both books measure it at the group's closing rate (`fa-zx30`).
+enum ClosingRate {
+    /// The item is in the translated member's currency: the group's closing
+    /// rate document itself.
+    Same,
+    /// The item is in the group's currency, held by the translated member:
+    /// the exact reciprocal of the group's closing rate. A book revalues only
+    /// at a rate quoted in its own currency, so it cannot hold the group's
+    /// document.
+    Reciprocal,
+    /// A third currency: no group rate exists, so any per-item revaluation at
+    /// the period end. The pair is then translated at the closing rate and
+    /// must eliminate exactly (`recorded_amounts`).
+    Own,
+}
+
+/// `rate` quotes exactly the inverse of `closing`, on the same date and for
+/// the same purpose. Both are in lowest terms, so the swap is exact.
+fn reciprocal(rate: &FxRateDocument, closing: &FxRateDocument) -> bool {
+    rate.base_unit == closing.quote_unit
+        && rate.quote_unit == closing.base_unit
+        && rate.rate_num == closing.rate_den
+        && rate.rate_den == closing.rate_num
+        && rate.as_of == closing.as_of
+        && rate.purpose == closing.purpose
+}
+
+fn require_revaluation(
+    key: &str,
+    member: &NativeConsolidationMember,
+    pair: &PreparedPair,
+    group: &BindPeriod<'_>,
+    (closing, closing_commit): (&FxRateDocument, &[u8; 32]),
+) -> Result<(), Refusal> {
+    let functional = member.source.functional_unit();
+    if pair.native_unit == functional || pair.open_native == Some(0) {
+        return Ok(());
+    }
+    let expected = if pair.native_unit == closing.quote_unit && functional == closing.base_unit {
+        ClosingRate::Same
+    } else if pair.native_unit == closing.base_unit && functional == closing.quote_unit {
+        ClosingRate::Reciprocal
+    } else {
+        ClosingRate::Own
+    };
+    // The latest revaluation at the period end sets the carrying amount.
+    let rates = &member.source.intercompany.revaluation_rates;
+    let latest = pair
+        .revalued
+        .iter()
+        .filter(|revaluation| revaluation.closing_date == group.through)
+        .max_by_key(|revaluation| revaluation.recorded)
+        .map(|revaluation| &revaluation.rate_commit);
+    if latest.is_some_and(|commit| match expected {
+        ClosingRate::Same => commit == closing_commit,
+        ClosingRate::Reciprocal => rates
+            .get(commit)
+            .is_some_and(|rate| reciprocal(rate, closing)),
+        ClosingRate::Own => true,
+    }) {
+        return Ok(());
+    }
+    let book = member.source.book_id();
+    let document = |commit: &[u8; 32]| {
+        let oid = fa_journal::evidence::document_oid(book, commit);
+        format!("D:{}", hex(&oid.0))
+    };
+    let code = |unit: UnitId| {
+        member
+            .source
+            .units
+            .get(unit)
+            .map_or_else(|| unit.to_string(), |unit| unit.code.clone())
+    };
+    let (entity, account, period) = (&member.entity_code, &pair.account_code, group.code);
+    let date = group.through.render();
+    // What to add first, and the rate the command names.
+    let (first, rate) = match expected {
+        ClosingRate::Same => (None, document(closing_commit)),
+        ClosingRate::Reciprocal => (
+            Some(format!(
+                "add the reciprocal of the group's closing rate {} to this book with fa fx rate add --from-json (base_unit {}, quote_unit {}, rate_num {}, rate_den {}, as_of {date}, purpose period_close)",
+                document(closing_commit),
+                code(closing.quote_unit),
+                code(closing.base_unit),
+                closing.rate_den,
+                closing.rate_num,
+            )),
+            "D:<that document>".to_owned(),
+        ),
+        ClosingRate::Own => (
+            Some(format!(
+                "add a period_close rate document for {} in {} as of {date} with fa fx rate add --from-json",
+                code(pair.native_unit),
+                code(functional),
+            )),
+            "D:<that document>".to_owned(),
+        ),
+    };
+    let command = format!(
+        "fa fx revalue --period {period} --account {account} --rate {rate} --allocate-open-items --yes"
+    );
+    let then = |lead: &str| match &first {
+        Some(first) => format!("{lead}{first}, then run: {command}"),
+        None => format!("{lead}{command}"),
+    };
+    if member
+        .source
+        .intercompany
+        .aggregate_revalued
+        .contains(&(pair.account_id, period.to_owned()))
+    {
+        return Err(super::super::refusal(
+            format!(
+                "intercompany pair {key}: {entity} revalued account {account} for {period} without per-item allocation, so no group balance owns its exchange difference"
+            ),
+            match expected {
+                ClosingRate::Same => {
+                    format!("reverse that revaluation and revalue per item: {command}")
+                }
+                _ => then("reverse that revaluation, "),
+            },
+        ));
+    }
+    if let Some(other) = latest {
+        return Err(match expected {
+            ClosingRate::Reciprocal => super::super::refusal(
+                format!(
+                    "intercompany pair {key}: {entity} revalued account {account} at the end of {period} with rate document {}, which is not the exact reciprocal of the group's closing rate {} ({} per {} {}/{} as of {date}); both books must measure the balance at one rate",
+                    document(other),
+                    document(closing_commit),
+                    code(closing.base_unit),
+                    code(closing.quote_unit),
+                    closing.rate_num,
+                    closing.rate_den,
+                ),
+                then("reverse that revaluation, "),
+            ),
+            _ => super::super::refusal(
+                format!(
+                    "intercompany pair {key}: {entity} revalued account {account} at the end of {period} with rate document {}, but the group translates the counterparty at closing rate {}; both must use the same rate document",
+                    document(other),
+                    document(closing_commit),
+                ),
+                format!("reverse that revaluation, then run: {command}"),
+            ),
+        });
+    }
+    Err(match expected {
+        ClosingRate::Same => super::super::refusal(
+            format!(
+                "intercompany pair {key}: {entity} holds the group balance on account {account} in a currency other than its functional currency and has not revalued it per item at the group's closing rate for {period}; its exchange difference belongs in consolidated profit or loss (IAS 21.45, ASC 830-20-35-1)"
+            ),
+            format!(
+                "{command} (add the group's closing rate document to this book with fa fx rate add --from-json first if it is missing)"
+            ),
+        ),
+        ClosingRate::Reciprocal => super::super::refusal(
+            format!(
+                "intercompany pair {key}: {entity} holds the group balance on account {account} in {}, the group's currency, and has not revalued it per item at the reciprocal of the group's closing rate for {period}; its exchange difference belongs in consolidated profit or loss (IAS 21.23, 21.45, ASC 830-20-35-1)",
+                code(pair.native_unit),
+            ),
+            then(""),
+        ),
+        ClosingRate::Own => super::super::refusal(
+            format!(
+                "intercompany pair {key}: {entity} holds the group balance on account {account} in {}, which is neither member's currency, and has not revalued it per item at the end of {period}; its exchange difference belongs in consolidated profit or loss (IAS 21.23, 21.45, ASC 830-20-35-1)",
+                code(pair.native_unit),
+            ),
+            then(""),
+        ),
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

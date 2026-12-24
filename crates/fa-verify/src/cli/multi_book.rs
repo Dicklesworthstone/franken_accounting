@@ -189,11 +189,12 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
                 (
                     "repriced_line_count",
                     n(if v.plan_checked {
-                        m.line_count as u64
+                        (m.line_count - m.recorded_line_count) as u64
                     } else {
                         0
                     }),
                 ),
+                ("recorded_line_count", n(m.recorded_line_count as u64)),
                 (
                     "translation_certificate_checked",
                     Json::Bool(m.translation_certificate_checked),

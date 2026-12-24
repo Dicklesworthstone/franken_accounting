@@ -23,6 +23,9 @@ const MAX_TEXT: usize = 256;
 const GROUP_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
 const FINANCIAL_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 const TRANSLATION_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-translation-cert:v1";
+/// Statement suffix naming lines that carry a counterparty's recorded
+/// amount (`fa-zx30`); the certificate hashes the same bytes last.
+const RECORDED_LINES: &[u8] = b"fa:fx-translation-transaction-amounts:v1";
 
 /// Structured offline verification failure with diagnostic coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +92,44 @@ fn sub(a: i128, b: i128, what: &'static str) -> Result<i128, MultiBookVerifyErro
         .ok_or_else(|| fail("multi_book_arithmetic", format!("{what} overflow")))
 }
 
+/// The optional statement suffix marking lines that carry a counterparty's
+/// recorded amount: line index (ascending) and that pair's evidence digest.
+fn recorded_lines(
+    r: &mut Reader<'_>,
+    rest: &[u8],
+    line_count: usize,
+) -> Result<BTreeMap<usize, [u8; 32]>, MultiBookVerifyError> {
+    let mut marked = BTreeMap::new();
+    if !rest.starts_with(RECORDED_LINES) {
+        return Ok(marked);
+    }
+    r.fixed::<{ RECORDED_LINES.len() }>("translated.recorded_lines")?;
+    let count = r.count(line_count, 40, "translated.recorded_lines.count")?;
+    if count == 0 {
+        return Err(fail("multi_book_decode", "empty recorded line list"));
+    }
+    for _ in 0..count {
+        let index = r.u64("translated.recorded_line.index")?;
+        let evidence = r.fixed::<32>("translated.recorded_line.evidence")?;
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|index| {
+                *index < line_count
+                    && marked
+                        .last_key_value()
+                        .is_none_or(|(last, _)| *last < *index)
+            })
+            .ok_or_else(|| {
+                fail(
+                    "multi_book_decode",
+                    "recorded line index out of range or order",
+                )
+            })?;
+        marked.insert(index, evidence);
+    }
+    Ok(marked)
+}
+
 fn hex16(bytes: &[u8; 16]) -> String {
     let mut s = String::with_capacity(32);
     for b in bytes {
@@ -133,6 +174,9 @@ pub struct VerifiedMemberCocycle {
     pub reporting_unit: u32,
     pub line_count: usize,
     pub rate_pinned_line_count: usize,
+    /// Lines carrying a counterparty's recorded amount (`fa-zx30`). With a
+    /// plan they are checked against it instead of repriced.
+    pub recorded_line_count: usize,
     /// V1 omits an unused closing or average rate. In that case the certificate
     /// can be recomputed only if the caller supplies the missing commitment.
     pub translation_certificate_checked: bool,
@@ -801,6 +845,8 @@ fn verify_run(
         let mut functional_credits = 0;
         let mut rate_pinned_line_count = 0;
         let mut rates = BTreeMap::new();
+        // Plan checks wait for the statement suffix that marks recorded lines.
+        let mut priced = Vec::new();
         let mut pricing = plan
             .as_mut()
             .map(|plan| {
@@ -905,8 +951,8 @@ fn verify_run(
                 }
                 rate_pinned_line_count += 1;
             }
-            if let Some(pricing) = &mut pricing {
-                let line = plan::Line {
+            if pricing.is_some() {
+                priced.push(plan::Line {
                     account,
                     kind: kind_tag,
                     date,
@@ -914,11 +960,7 @@ fn verify_run(
                     functional: func_mantissa,
                     reporting: rep_mantissa,
                     commit: rate_commit,
-                };
-                pricing.check_line(&line)?;
-                if let Some(data) = &mut sources {
-                    data.take_line(entity_id, pricing, &line)?;
-                }
+                });
             }
 
             // The only omitted functional trial-balance line is the opening
@@ -962,19 +1004,6 @@ fn verify_run(
             }
             *rate = None;
         }
-
-        if let Some(data) = &sources {
-            data.finish_lines(entity_id, functional_unit)?;
-        }
-        if functional_equity != ending_re_functional_credit {
-            return Err(fail(
-                "multi_book_functional_equity",
-                format!(
-                    "member_id={} expected_ending_re={functional_equity} observed={ending_re_functional_credit}",
-                    hex16(&entity_id)
-                ),
-            ));
-        }
         let lines = &bytes[lines_start..bytes.len() - r.remaining()];
         let total_assets_reporting = r.i128("translated.total_assets")?;
         let total_liabilities_reporting = r.i128("translated.total_liabilities")?;
@@ -992,6 +1021,32 @@ fn verify_run(
         let equity_and_dividend_spread = r.i128("translated.equity_div_spread")?;
         let delta_cta_credit = r.i128("translated.delta_cta")?;
         let ending_cumulative_cta_credit = r.i128("translated.ending_cta")?;
+        let carry_end = bytes.len() - r.remaining();
+        let marked = recorded_lines(&mut r, &bytes[carry_end..], line_count)?;
+        let marks = &bytes[carry_end..bytes.len() - r.remaining()];
+        if let Some(pricing) = &mut pricing {
+            for (index, line) in priced.iter().enumerate() {
+                *rate = Some(line.commit);
+                let evidence = marked.get(&index);
+                pricing.check_line(line, evidence)?;
+                if let Some(data) = &mut sources {
+                    data.take_line(entity_id, pricing, line, evidence)?;
+                }
+            }
+            *rate = None;
+        }
+        if let Some(data) = &sources {
+            data.finish_lines(entity_id, functional_unit)?;
+        }
+        if functional_equity != ending_re_functional_credit {
+            return Err(fail(
+                "multi_book_functional_equity",
+                format!(
+                    "member_id={} expected_ending_re={functional_equity} observed={ending_re_functional_credit}",
+                    hex16(&entity_id)
+                ),
+            ));
+        }
 
         if assets != total_assets_reporting
             || liabilities != total_liabilities_reporting
@@ -1120,10 +1175,18 @@ fn verify_run(
                         )?;
                     }
                 }
-                let carry = &bytes[carry_start..bytes.len() - r.remaining()];
+                let carry = &bytes[carry_start..carry_end];
                 let computed = hash_parts(
                     TRANSLATION_CERTIFICATE_DOMAIN,
-                    &[header, close, average, &opening.to_le_bytes(), carry, lines],
+                    &[
+                        header,
+                        close,
+                        average,
+                        &opening.to_le_bytes(),
+                        carry,
+                        lines,
+                        marks,
+                    ],
                 );
                 if computed != certificate {
                     return Err(fail(
@@ -1147,6 +1210,7 @@ fn verify_run(
             reporting_unit,
             line_count,
             rate_pinned_line_count,
+            recorded_line_count: marked.len(),
             translation_certificate_checked,
             total_assets_reporting,
             total_liabilities_reporting,
@@ -1972,6 +2036,133 @@ mod tests {
         assert_eq!(
             check(&expected).unwrap_err().predicate,
             "multi_book_translation_certificate"
+        );
+    }
+
+    /// The priced example with its CAD 5,000 revenue line carrying an amount
+    /// the counterparty recorded (`fa-zx30`): `line` USD cents on the
+    /// statement, `row` in the plan. Every commitment covers the result.
+    fn recorded_example(line: i128, row: i128) -> (Vec<u8>, Vec<u8>) {
+        let (seed, mut plan) = priced_example(0, false);
+        let evidence = [0x5a; 32];
+        let mut rows = Writer::default();
+        rows.fixed(b"fa:intercompany-transaction-amounts:v1")
+            .count(1)
+            .fixed(&[2; 16])
+            .count(1)
+            .bytes(b"sale")
+            .u8(2)
+            .i128(0)
+            .i128(-row)
+            .fixed(&evidence);
+        plan.extend_from_slice(&rows.buf);
+        let header = TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16 + 16;
+        let cert = header + 4 + 10 + 12;
+        let lines = cert + 32;
+        let first = lines + 4;
+        let flow = first + 3 * 92 + 4;
+        let totals = flow + 184;
+        let commit = |at: usize| -> [u8; 32] { seed[at..at + 32].try_into().unwrap() };
+        let (close, average, spot) = (
+            commit(first + 59),
+            commit(flow + 59),
+            commit(first + 184 + 63),
+        );
+        // Net assets 9,000 less capital 7,000 less income; income at the
+        // closing rate is 1,500. No opening net assets.
+        let income = line - 2160;
+        let mut run = build_translated_wire(
+            [17; 32],
+            domain_digest_one(b"fa:multi-book-translation-plan:v1", &plan),
+            [2; 16],
+            line,
+            2160,
+            spot,
+            2000 - income,
+            0,
+        );
+        for start in [first, first + 92] {
+            run[start + 59..start + 91].copy_from_slice(&close);
+        }
+        for start in [flow, flow + 92] {
+            run[start + 59..start + 91].copy_from_slice(&average);
+        }
+        run[totals + 160..totals + 176].copy_from_slice(&0i128.to_le_bytes());
+        run[totals + 176..totals + 192].copy_from_slice(&(1500 - income).to_le_bytes());
+        let end = totals + 15 * 16;
+        let mut marks = Writer::default();
+        marks.fixed(RECORDED_LINES).count(1).u64(3).fixed(&evidence);
+        let mut sealed = run[..end].to_vec();
+        sealed.extend_from_slice(&marks.buf);
+        sealed.extend_from_slice(&run[end..]);
+        let seal = hash_parts(
+            TRANSLATION_CERTIFICATE_DOMAIN,
+            &[
+                &sealed[header..cert],
+                &close,
+                &average,
+                &0i128.to_le_bytes(),
+                &sealed[totals + 7 * 16..end],
+                &sealed[lines..totals],
+                &marks.buf,
+            ],
+        );
+        sealed[cert..lines].copy_from_slice(&seal);
+        (sealed, plan)
+    }
+
+    #[test]
+    fn a_group_sale_at_its_own_rate_is_rechecked_offline_and_one_cent_is_caught() {
+        let verify =
+            |bytes: &[u8]| verify_translated_multi_book_cocycle(bytes, &Default::default());
+        // CAD 5,000 at the 0.72 average would be 3,600; the reporting-currency
+        // counterparty recorded 3,650. The CTA takes the difference.
+        let (run, plan) = recorded_example(3650, 3650);
+        let checked = verify(&package(&run, &plan)).unwrap();
+        assert!(checked.plan_checked);
+        let member = &checked.members[0];
+        assert!(member.translation_certificate_checked);
+        assert_eq!(member.recorded_line_count, 1);
+        assert_eq!(member.ending_cumulative_cta_credit, 510);
+        // The bare run's certificate binds which line carries the amount.
+        assert!(verify(&run).unwrap().members[0].translation_certificate_checked);
+        let mut moved = run.clone();
+        let at = moved
+            .windows(RECORDED_LINES.len())
+            .position(|w| w == RECORDED_LINES)
+            .unwrap()
+            + RECORDED_LINES.len()
+            + 4;
+        assert_eq!(moved[at], 3);
+        moved[at] = 4;
+        assert_eq!(
+            verify(&moved).unwrap_err().predicate,
+            "multi_book_translation_certificate"
+        );
+        // One cent between the plan and the statement.
+        let (run, plan) = recorded_example(3650, 3651);
+        let error = verify(&package(&run, &plan)).unwrap_err();
+        assert_eq!(error.predicate, "multi_book_repricing", "{error}");
+        assert!(
+            error
+                .message
+                .contains("expected reporting magnitude 3651, observed 3650"),
+            "{error}"
+        );
+        // A recorded amount on a line of another kind is refused.
+        let (run, mut plan) = recorded_example(3650, 3650);
+        let kind = plan.len() - 32 - 16 - 16 - 1;
+        assert_eq!(plan[kind], 2);
+        plan[kind] = 1;
+        let mut resealed = run.clone();
+        let slot = TRANSLATED_MULTI_BOOK_FORMAT.len() + 32;
+        resealed[slot..slot + 32].copy_from_slice(&domain_digest_one(
+            b"fa:multi-book-translation-plan:v1",
+            &plan,
+        ));
+        assert_eq!(
+            verify(&package(&resealed, &plan)).unwrap_err().predicate,
+            "multi_book_recorded_amount"
         );
     }
 

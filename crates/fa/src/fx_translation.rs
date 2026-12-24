@@ -648,6 +648,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                 side,
                                 functional_amount: Amount::new(functional_unit, mag),
                                 is_current_period_activity: false,
+                                transaction_amount: None,
                             });
                         }
                     }
@@ -664,6 +665,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                 side,
                                 functional_amount: Amount::new(functional_unit, mag),
                                 is_current_period_activity: false,
+                                transaction_amount: None,
                             });
                         }
                     }
@@ -684,6 +686,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                     side,
                                     functional_amount: Amount::new(functional_unit, mag),
                                     is_current_period_activity: true,
+                                    transaction_amount: None,
                                 });
                             }
                         } else if let Some(&(dr, cr)) = stock_totals.get(&row.vid)
@@ -712,6 +715,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                 side,
                                 functional_amount: Amount::new(functional_unit, mag),
                                 is_current_period_activity: layer.is_current_period_activity,
+                                transaction_amount: None,
                             });
                         }
                     }
@@ -728,6 +732,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                 side,
                                 functional_amount: Amount::new(functional_unit, mag),
                                 is_current_period_activity: true,
+                                transaction_amount: None,
                             });
                         }
                     }
@@ -744,6 +749,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                 side,
                                 functional_amount: Amount::new(functional_unit, mag),
                                 is_current_period_activity: true,
+                                transaction_amount: None,
                             });
                         }
                     }

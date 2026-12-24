@@ -916,7 +916,7 @@ fn native_translation_presentation(
                     ("dividend", Some(declaration_date))
                 }
             };
-            lines.push(obj(vec![
+            let fields = vec![
                 ("account", s(format!("{:032x}", line.account.0))),
                 ("kind", s(kind)),
                 (
@@ -940,7 +940,16 @@ fn native_translation_presentation(
                 ),
                 ("rate_doc_commit", s(hex(&line.rate_doc_commit))),
                 ("rate_purpose", s(line.rate_purpose.as_str())),
-            ]));
+                // The recorded group-transaction amount the line takes instead
+                // of the rate's conversion (fa-zx30); null on a line translated
+                // at its rate. Every line carries it, as its shape requires.
+                (
+                    "transaction_amount_source",
+                    line.transaction_evidence
+                        .map_or(Json::Null, |evidence| s(hex(&evidence))),
+                ),
+            ];
+            lines.push(obj(fields));
         }
         rows.push(obj(vec![
             ("entity", s(&translation.entity_code)),

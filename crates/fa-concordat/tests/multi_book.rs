@@ -9,9 +9,9 @@ use fa_concordat::elimination_journal::elimination_journal;
 use fa_concordat::multi_book::{
     AccountMapping, AcquisitionAllocation, AcquisitionComponent, BookMemberInput, BookSnapshot,
     ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
-    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationOptions,
-    MultiBookConsolidationRun, OpeningIntercompanyContribution, consolidate_multi_book,
-    verify_multi_book_run,
+    IntercompanyValuationPart, MemberIntercompanyContribution, MultiBookConsolidationInput,
+    MultiBookConsolidationOptions, MultiBookConsolidationRun, OpeningIntercompanyContribution,
+    consolidate_multi_book, verify_multi_book_run,
 };
 use fa_concordat::{
     ConcordatError, ConsolidationInput, EliminationEntry, EntityMemberInput, IncomeInput,
@@ -128,6 +128,7 @@ fn contribution(
         counterparty_entity: id(counterparty),
         stock_net,
         income_net,
+        valuation: None,
     }
 }
 
@@ -759,6 +760,106 @@ fn unmapped_gross_activity_refuses_even_when_the_account_nets_to_zero() {
             consolidate_multi_book(&input, PLAIN).unwrap().run
         );
     }
+}
+
+/// Parent's loan of 100 to Sub was made in a foreign currency for 95 and is
+/// revalued by 5 (`fa-zx30`): the item stays on DUEFROM at 95, the
+/// revaluation sits on DUEFROMVAL with its gain in FXGAIN. Sub owes 100.
+fn revalued_loan_fixture() -> MultiBookConsolidationInput {
+    let mut input = fixture();
+    let parent = &mut input.members[0];
+    parent.accounts.push(account(8, "DUEFROMVAL", 1));
+    parent.accounts.push(account(9, "FXGAIN", 4));
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 1300,
+    });
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 9,
+        group_account_id: 4000,
+    });
+    for (rows, bank) in [(&mut parent.stock, 675), (&mut parent.income, 75)] {
+        for row in &mut *rows {
+            match row.account_id {
+                1 => row.debits = bank,
+                2 => row.debits = 95,
+                _ => {}
+            }
+        }
+        rows.push(balance(8, 5, 0));
+        rows.push(balance(9, 0, 5));
+    }
+    let loan = &mut parent.intercompany[0];
+    assert_eq!(loan.pair_key, "loan");
+    loan.income_net = 5;
+    loan.valuation = Some(IntercompanyValuationPart {
+        account_id: 8,
+        stock_net: 5,
+        income_net: 5,
+    });
+    let owed = &mut input.members[1].intercompany[0];
+    assert_eq!(owed.pair_key, "loan");
+    owed.income_net = -5;
+    input
+}
+
+#[test]
+fn a_revalued_receivable_eliminates_each_part_on_its_own_account() {
+    let base = consolidate_multi_book(&fixture(), PLAIN).unwrap();
+    let input = revalued_loan_fixture();
+    let run = consolidate_multi_book(&input, PLAIN).unwrap();
+    verify_multi_book_run(&input, PLAIN, &run).unwrap();
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    // The loan leaves no receivable behind: assets differ only by the 5 of
+    // cash the cheaper loan left, and the revaluation gain stays in profit.
+    assert_eq!(
+        line(&run.run.balance_sheet, "assets"),
+        line(&base.run.balance_sheet, "assets") + 5
+    );
+    assert_eq!(
+        line(&run.run.income_statement, "net_income"),
+        line(&base.run.income_statement, "net_income") + 5
+    );
+    assert_ne!(run.input_digest, base.input_digest);
+    let loan: Vec<_> = run
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("-loan-"))
+        .collect();
+    assert!(!loan.is_empty());
+    let (debits, credits) = loan
+        .iter()
+        .flat_map(|entry| &entry.legs)
+        .fold((0, 0), |(d, c), leg| (d + leg.debits, c + leg.credits));
+    assert_eq!((debits, credits), (100, 100));
+
+    // The valuation account must map where the item maps.
+    let mut elsewhere = revalued_loan_fixture();
+    for entry in &mut elsewhere.members[0].mapping.entries {
+        if entry.source_account_id == 8 {
+            entry.group_account_id = 1010;
+        }
+    }
+    let error = consolidate_multi_book(&elsewhere, PLAIN).unwrap_err();
+    assert!(
+        error.to_string().contains("valuation account `DUEFROMVAL`"),
+        "{error}"
+    );
+    // A part larger than its account's balance is overconsumption.
+    let mut larger = revalued_loan_fixture();
+    larger.members[0].intercompany[0].stock_net = 106;
+    larger.members[0].intercompany[0]
+        .valuation
+        .as_mut()
+        .unwrap()
+        .stock_net = 6;
+    larger.members[1].intercompany[0].stock_net = -106;
+    assert!(consolidate_multi_book(&larger, PLAIN).is_err());
+    // Without the part, the same totals no longer fit the item's account.
+    let mut lumped = revalued_loan_fixture();
+    lumped.members[0].intercompany[0].valuation = None;
+    assert!(consolidate_multi_book(&lumped, PLAIN).is_err());
 }
 
 fn shared_pair_fixture() -> MultiBookConsolidationInput {

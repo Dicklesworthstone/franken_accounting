@@ -13,6 +13,8 @@ const PACKAGE: &[u8] = b"fa:translated-multi-book-evidence:v1";
 const SOURCES: &[u8] = b"fa:translated-multi-book-sources:v1";
 const FORMAT: &[u8] = b"fa:multi-book-translation-plan:v1";
 const MOVEMENTS: &[u8] = b"fa:equity-translation-movement-dates:v1";
+/// Pair amounts a reporting-currency counterparty recorded (`fa-zx30`).
+const RECORDED: &[u8] = b"fa:intercompany-transaction-amounts:v1";
 const MAX_LAYERS: usize = 65_536;
 type Error = MultiBookVerifyError;
 type Entity = [u8; 16];
@@ -141,11 +143,34 @@ struct Lots {
     spread: i128,
 }
 
+/// The reporting amounts a pair takes from its counterparty's journal, signed
+/// debit-positive. Tag 1 is a receivable/payable pair (its line carries
+/// `stock`), tag 2 a revenue/expense pair (its line carries `income`).
+pub(super) struct Recorded {
+    pub tag: u8,
+    pub stock: i128,
+    pub income: i128,
+    pub evidence: [u8; 32],
+}
+
+impl Recorded {
+    pub(super) fn line_amount(&self) -> i128 {
+        if self.tag == 1 {
+            self.stock
+        } else {
+            self.income
+        }
+    }
+}
+
 pub(super) struct Member {
     pub retained: u128,
     pub cta: u128,
     pub closed: bool,
     pub openings: BTreeMap<String, VerifiedIntercompanyCarry>,
+    pub recorded: BTreeMap<String, Recorded>,
+    /// Evidence digest -> pair key, and whether a statement line used it.
+    marked: BTreeMap<[u8; 32], (String, bool)>,
     opening: [i128; 3],
     layers: BTreeMap<Layer, Lots>,
     closing: Rate,
@@ -242,6 +267,8 @@ impl Member {
             cta,
             closed,
             openings: BTreeMap::new(),
+            recorded: BTreeMap::new(),
+            marked: BTreeMap::new(),
             opening,
             layers,
             closing,
@@ -303,7 +330,14 @@ impl Member {
         Ok(if value < 0 { -result } else { result })
     }
 
-    pub(super) fn check_line(&mut self, line: &Line) -> Result<(), Error> {
+    /// `marked` names the counterparty evidence the statement attaches to
+    /// this line; such a line carries that pair's recorded amount instead of
+    /// a conversion.
+    pub(super) fn check_line(
+        &mut self,
+        line: &Line,
+        marked: Option<&[u8; 32]>,
+    ) -> Result<(), Error> {
         let selected = match line.kind {
             1 | 2 => &self.closing,
             4 | 5 => &self.average,
@@ -318,7 +352,11 @@ impl Member {
                 "line commitment differs from the selected plan Rate",
             ));
         }
-        let expected = self.convert(line.functional, selected)?;
+        let converted = self.convert(line.functional, selected)?;
+        let expected = match marked {
+            None => converted,
+            Some(evidence) => self.take_recorded(line, evidence)?,
+        };
         if expected != line.reporting {
             return Err(fail(
                 "multi_book_repricing",
@@ -365,6 +403,47 @@ impl Member {
             } else {
                 sub(*total, close, "income at close")?
             };
+        }
+        Ok(())
+    }
+
+    /// The recorded amount a marked line must carry, as a magnitude. Each
+    /// recorded pair marks at most one line, of its own kind and side.
+    fn take_recorded(&mut self, line: &Line, evidence: &[u8; 32]) -> Result<i128, Error> {
+        let (key, used) = self.marked.get_mut(evidence).ok_or_else(|| {
+            invalid("statement line names counterparty evidence absent from plan")
+        })?;
+        let row = &self.recorded[key.as_str()];
+        let amount = row.line_amount();
+        let tag = match line.kind {
+            1 | 2 => 1,
+            4 | 5 => 2,
+            _ => 0,
+        };
+        if *used || tag != row.tag || amount == 0 || (amount < 0) != line.credit {
+            return Err(fail(
+                "multi_book_recorded_amount",
+                format!(
+                    "account={} line does not match the recorded amount of pair {key}",
+                    line.account
+                ),
+            ));
+        }
+        *used = true;
+        amount
+            .checked_abs()
+            .ok_or_else(|| invalid("recorded amount overflow"))
+    }
+
+    /// A recorded pair without a line must have had nothing to carry.
+    fn check_recorded(&self) -> Result<(), Error> {
+        for (key, used) in self.marked.values() {
+            if !used && self.recorded[key.as_str()].line_amount() != 0 {
+                return Err(fail(
+                    "multi_book_recorded_amount",
+                    format!("pair {key} has a recorded amount but no statement line carries it"),
+                ));
+            }
         }
         Ok(())
     }
@@ -480,13 +559,15 @@ impl Plan {
         }
         // Each extension occurs at most once and in this order. Prior
         // intercompany balances are input commitments, not journal proofs.
-        for tag in [INTERCOMPANY_CARRY_FORMAT, MOVEMENTS] {
+        for tag in [INTERCOMPANY_CARRY_FORMAT, MOVEMENTS, RECORDED] {
             if !bytes[bytes.len() - r.remaining()..].starts_with(tag) {
                 continue;
             }
             let movement = tag == MOVEMENTS;
             if movement {
                 r.fixed::<{ MOVEMENTS.len() }>("plan.movements")?;
+            } else if tag == RECORDED {
+                r.fixed::<{ RECORDED.len() }>("plan.recorded")?;
             } else {
                 r.fixed::<{ INTERCOMPANY_CARRY_FORMAT.len() }>("plan.openings")?;
             }
@@ -505,6 +586,8 @@ impl Plan {
                 }
                 if movement {
                     read_movements(&mut r, member).map_err(|e| e.member(id))?;
+                } else if tag == RECORDED {
+                    read_recorded(&mut r, &mut total, member).map_err(|e| e.member(id))?;
                 } else {
                     read_openings(&mut r, id, &mut total, member).map_err(|e| e.member(id))?;
                 }
@@ -526,8 +609,9 @@ impl Plan {
         let mut used = BTreeSet::new();
         for member in members {
             used.extend([member.functional_unit, member.reporting_unit]);
-            self.members[&member.entity_id]
-                .check_layers(from, through)
+            let plan = &self.members[&member.entity_id];
+            plan.check_layers(from, through)
+                .and_then(|()| plan.check_recorded())
                 .map_err(|e| e.member(member.entity_id))?;
         }
         if self.units != used {
@@ -557,6 +641,42 @@ fn read_movements(r: &mut Reader<'_>, member: &mut Member) -> Result<(), Error> 
             return Err(invalid("invalid movement date, order or multiplicity"));
         }
         lots.movements.push(day);
+    }
+    Ok(())
+}
+
+fn read_recorded(r: &mut Reader<'_>, total: &mut usize, member: &mut Member) -> Result<(), Error> {
+    let count = r.count(4096, 70, "recorded.rows")?;
+    if count == 0 {
+        return Err(invalid("empty recorded amount list"));
+    }
+    bounded(total, count)?;
+    for _ in 0..count {
+        let key = std::str::from_utf8(r.bytes(64, "recorded.key")?)
+            .map_err(|_| invalid("invalid recorded pair key"))?;
+        let row = Recorded {
+            tag: r.u8("recorded.kind")?,
+            stock: r.i128("recorded.stock")?,
+            income: r.i128("recorded.income")?,
+            evidence: r.fixed("recorded.evidence")?,
+        };
+        if key.is_empty()
+            || key.trim() != key
+            || key.contains('\0')
+            || !matches!(row.tag, 1 | 2)
+            || row.line_amount() == i128::MIN
+            || member
+                .recorded
+                .last_key_value()
+                .is_some_and(|(last, _)| last.as_str() >= key)
+            || member
+                .marked
+                .insert(row.evidence, (key.to_owned(), false))
+                .is_some()
+        {
+            return Err(invalid("invalid, unordered or repeated recorded amount"));
+        }
+        member.recorded.insert(key.to_owned(), row);
     }
     Ok(())
 }

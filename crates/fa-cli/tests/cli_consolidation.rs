@@ -670,6 +670,7 @@ fn multi_book_consolidation_and_verify_e2e() {
         },
         income_close_state: IncomeCloseState::Unclosed,
         intercompany_opening: Vec::new(),
+        transaction_amounts: Vec::new(),
     };
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
@@ -979,7 +980,11 @@ fn posting_an_fx_intercompany_pair_keeps_every_period_consolidatable() {
     //    and names the pair key and --functional.
     let (native_code, native_out, native_err) =
         run_fa(&dir, &book, &["consolidate", "--period", "FY2026-P04"]);
-    assert!(native_err.is_empty(), "{native_err}");
+    // A refusal is said once more on stderr, and nothing else is.
+    assert!(
+        native_err.starts_with("refused FA-REF-194 (exit 3): ") && native_err.lines().count() == 1,
+        "{native_err}"
+    );
     assert_eq!(
         native_code, 3,
         "native FX consolidation must exit 3: {native_out}"

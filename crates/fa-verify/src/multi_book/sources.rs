@@ -17,6 +17,8 @@ const ADJUSTMENTS: &[u8] = b"fa:multi-book-group-adjustments:v1";
 const ADJUSTED: &[u8] = b"fa:multi-book-adjusted-input:v1";
 const CLOSING: &[u8] = b"fa:multi-book-income-closing-source:v1";
 const CTA: &[u8] = b"fa:multi-book-cta-report-account:v1";
+/// Input suffix naming pair parts on FX valuation accounts (`fa-zx30`).
+const VALUATION: &[u8] = b"fa:multi-book-intercompany-valuation:v1";
 const MAX_ACCOUNTS: usize = 1_000_000;
 type Entity = [u8; 16];
 type Chart = BTreeMap<u128, u8>;
@@ -122,9 +124,14 @@ fn consume(rows: &mut Balances, account: u128, amount: i128) -> Result<(), Error
     Ok(())
 }
 
+/// A line carrying a counterparty's recorded amount: account, kind,
+/// functional and reporting nets, and that pair's evidence digest.
+type RecordedLine = (u128, u8, i128, i128, [u8; 32]);
+
 #[derive(Default)]
 struct Lines {
     ordinary: BTreeMap<(u128, u8, i128), usize>,
+    recorded: BTreeSet<RecordedLine>,
 }
 
 impl Lines {
@@ -134,6 +141,27 @@ impl Lines {
                 return Err(invalid("too many distinct functional contributions"));
             }
             *self.ordinary.entry((id, kind, amount)).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    fn expect_recorded(&mut self, line: RecordedLine) -> Result<(), Error> {
+        // Evidence is unique per pair, so one pair adds at most one line.
+        if !self.recorded.insert(line) {
+            return Err(invalid("repeated recorded pair line"));
+        }
+        Ok(())
+    }
+
+    fn take_recorded(&mut self, line: RecordedLine) -> Result<(), Error> {
+        if !self.recorded.remove(&line) {
+            return Err(fail(
+                "multi_book_recorded_amount",
+                format!(
+                    "account {} line is not the recorded line of the pair its evidence names",
+                    line.0
+                ),
+            ));
         }
         Ok(())
     }
@@ -160,6 +188,8 @@ struct Endpoint {
     income: i128,
     stock: i128,
     closing: Option<(u128, i128)>,
+    /// FX valuation account, stock and income, included in the totals.
+    valuation: Option<(u128, i128, i128)>,
 }
 
 struct Position {
@@ -167,10 +197,41 @@ struct Position {
     nominal: i128,
     carried: (u128, i128),
     activity: i128,
+    /// Translated activity of the item and of its valuation part, each on
+    /// its own source account.
+    activity_parts: [i128; 2],
     ending: Option<VerifiedIntercompanyCarry>,
 }
 
 impl Endpoint {
+    /// Account, stock and income of each source account's part: the item,
+    /// then its FX valuation part.
+    fn parts(&self) -> Result<Vec<(u128, i128, i128)>, Error> {
+        let Some((account, stock, income)) = self.valuation else {
+            return Ok(vec![(self.account, self.stock, self.income)]);
+        };
+        Ok(vec![
+            (
+                self.account,
+                sub(self.stock, stock, "pair item stock")?,
+                sub(self.income, income, "pair item income")?,
+            ),
+            (account, stock, income),
+        ])
+    }
+
+    /// The FX valuation part converted at the closing rate, as its own
+    /// statement line is: stock and income, zero without one.
+    fn valuation_reporting(&self, plan: &plan::Member) -> Result<(i128, i128), Error> {
+        let Some((_, stock, income)) = self.valuation else {
+            return Ok((0, 0));
+        };
+        Ok((
+            plan.convert_pair(stock, false)?,
+            plan.convert_pair(income, false)?,
+        ))
+    }
+
     fn position(
         &self,
         key: &str,
@@ -192,6 +253,7 @@ impl Endpoint {
             nominal: self.stock,
             carried: (source, 0),
             activity: self.income,
+            activity_parts: [self.income, 0],
             ending: None,
         };
         let Some(plan) = pricing else {
@@ -203,9 +265,31 @@ impl Endpoint {
             }
             return Ok(position);
         };
+        let recorded = plan.recorded.get(key);
         if self.kind <= 2 {
-            position.nominal = plan.convert_pair(self.stock, false)?;
-            position.activity = plan.convert_pair(self.income, false)?;
+            if let Some(row) = recorded {
+                // The item's own line takes the plan's row; a valuation part
+                // is converted on its own line, as without a row.
+                let (stock, income) = self.valuation_reporting(plan)?;
+                position.nominal = add(row.stock, stock, "recorded pair stock")?;
+                position.activity = add(row.income, income, "recorded pair activity")?;
+                position.activity_parts = [row.income, income];
+                return Ok(position);
+            }
+            // Each part is converted on its own, as its statement line is.
+            let mut nominal = 0;
+            let mut parts = [0; 2];
+            for (slot, (_, stock, income)) in parts.iter_mut().zip(self.parts()?) {
+                nominal = add(
+                    nominal,
+                    plan.convert_pair(stock, false)?,
+                    "translated pair stock",
+                )?;
+                *slot = plan.convert_pair(income, false)?;
+            }
+            position.nominal = nominal;
+            position.activity = add(parts[0], parts[1], "translated pair activity")?;
+            position.activity_parts = parts;
             return Ok(position);
         }
         if plan.closed && self.stock != 0 {
@@ -236,7 +320,11 @@ impl Endpoint {
             ));
         }
         let prior_reporting = opening.map_or(0, |row| row.reporting_net);
-        let current = plan.convert_pair(self.income, true)?;
+        let current = match recorded {
+            Some(row) => row.income,
+            None => plan.convert_pair(self.income, true)?,
+        };
+        position.activity_parts = [current, 0];
         let ending = add(prior_reporting, current, "pair closing carry")?;
         position.activity = current;
         position.nominal = if plan.closed { 0 } else { current };
@@ -264,10 +352,15 @@ struct Member<'a> {
     snapshot: &'a [u8],
     digest: [u8; 32],
     version: u64,
+    book: Entity,
+    accounts: Chart,
     mapping: BTreeMap<u128, u128>,
     unit: u32,
     lines: Lines,
-    equity: Balances,
+    /// Gross stock and activity before the endpoints consume them; after
+    /// `settle`, stock keeps only equity accounts.
+    stock: Balances,
+    income: Balances,
     pairs: BTreeMap<&'a str, Endpoint>,
 }
 
@@ -357,8 +450,8 @@ impl<'a> Member<'a> {
             }
             mapping.insert(id, target);
         }
-        let mut stock = balances(r, &accounts, unit, Some(&mapping), true)?;
-        let mut income = balances(r, &accounts, unit, Some(&mapping), false)?;
+        let stock = balances(r, &accounts, unit, Some(&mapping), true)?;
+        let income = balances(r, &accounts, unit, Some(&mapping), false)?;
         if pricing.is_none() {
             // Reporting-currency members contribute their complete gross
             // folds, before the endpoint coverage checks consume any rows.
@@ -379,7 +472,6 @@ impl<'a> Member<'a> {
         {
             return Err(invalid("nonzero nominal stock after full Closing"));
         }
-        let mut lines = Lines::default();
         let mut pairs = BTreeMap::new();
         for _ in 0..r.count(4096, 69, "source.pairs")? {
             let key = text(r, 64)?;
@@ -399,11 +491,6 @@ impl<'a> Member<'a> {
             {
                 return Err(invalid("invalid source endpoint").pair(key));
             }
-            consume(&mut stock, id, balance).map_err(|e| e.pair(key))?;
-            consume(&mut income, id, activity).map_err(|e| e.pair(key))?;
-            if pricing.is_some() {
-                lines.expect(id, kind, if tag == 1 { balance } else { activity })?;
-            }
             pairs.insert(
                 key,
                 Endpoint {
@@ -413,33 +500,120 @@ impl<'a> Member<'a> {
                     income: activity,
                     stock: balance,
                     closing: None,
+                    valuation: None,
                 },
             );
         }
+        Ok(Self {
+            snapshot,
+            digest,
+            version,
+            book: at.book,
+            accounts,
+            mapping,
+            unit,
+            lines: Lines::default(),
+            stock,
+            income,
+            pairs,
+        })
+    }
+
+    /// Attach a pair's FX valuation part: a separate account of the item's
+    /// type, mapped to the same group account.
+    fn value(&mut self, key: &str, part: (u128, i128, i128)) -> Result<(), Error> {
+        let (account, stock, income) = part;
+        let endpoint = self
+            .pairs
+            .get_mut(key)
+            .ok_or_else(|| invalid("valuation part of an unknown pair").pair(key))?;
+        let target = self.mapping.get(&endpoint.account);
+        if !matches!(endpoint.kind, 1 | 2)
+            || endpoint.valuation.is_some()
+            || account == endpoint.account
+            || self.accounts.get(&account) != Some(&endpoint.kind)
+            || self.mapping.get(&account) != target
+            || stock == i128::MIN
+            || income == i128::MIN
+        {
+            return Err(invalid("invalid pair valuation part").pair(key));
+        }
+        endpoint.valuation = Some(part);
+        Ok(())
+    }
+
+    /// Consume each endpoint part, then the historical layers, and expect
+    /// one functional line per part and per remaining account.
+    fn settle(
+        &mut self,
+        entity: Entity,
+        group: &Chart,
+        pricing: Option<&plan::Member>,
+    ) -> Result<(), Error> {
+        if let Some(plan) = pricing
+            && let Some(key) = plan
+                .recorded
+                .keys()
+                .find(|key| !self.pairs.contains_key(key.as_str()))
+        {
+            return Err(invalid("recorded amount for a pair this member does not hold").pair(key));
+        }
+        for (&key, endpoint) in &self.pairs {
+            let tag = if endpoint.kind <= 2 { 1 } else { 2 };
+            let recorded = pricing.and_then(|plan| plan.recorded.get(key));
+            if recorded.is_some_and(|row| row.tag != tag) {
+                return Err(invalid("recorded amount of another kind").pair(key));
+            }
+            // The item's own line carries the recorded amount; a valuation
+            // line (only a receivable or payable has one) is converted like
+            // any other line.
+            for (part, (account, stock, activity)) in endpoint.parts()?.into_iter().enumerate() {
+                let recorded = if part == 0 { recorded } else { None };
+                consume(&mut self.stock, account, stock).map_err(|e| e.pair(key))?;
+                consume(&mut self.income, account, activity).map_err(|e| e.pair(key))?;
+                if pricing.is_none() {
+                    continue;
+                }
+                let functional = if tag == 1 { stock } else { activity };
+                match recorded {
+                    Some(row) if functional != 0 || row.line_amount() != 0 => {
+                        self.lines.expect_recorded((
+                            account,
+                            endpoint.kind,
+                            functional,
+                            row.line_amount(),
+                            row.evidence,
+                        ))?;
+                    }
+                    Some(_) => {}
+                    None => self.lines.expect(account, endpoint.kind, functional)?,
+                }
+            }
+        }
         if let Some(plan) = pricing {
-            let cta = cta_account(&at.book, &entity, plan.cta);
-            if accounts.get(&plan.retained) != Some(&3)
+            let cta = cta_account(&self.book, &entity, plan.cta);
+            if self.accounts.get(&plan.retained) != Some(&3)
                 || group.get(&plan.cta) != Some(&3)
-                || accounts.contains_key(&cta)
-                || mapping.values().any(|target| *target == plan.cta)
+                || self.accounts.contains_key(&cta)
+                || self.mapping.values().any(|target| *target == plan.cta)
             {
                 return Err(invalid("invalid retained earnings or CTA mapping"));
             }
-            mapping.insert(cta, plan.cta);
+            self.mapping.insert(cta, plan.cta);
             // Tie every historical layer to gross source stock. The plan
             // separately checks how many lots should appear in this period.
             for (id, net) in plan.equity_lots() {
-                if accounts.get(&id) != Some(&3) {
+                if self.accounts.get(&id) != Some(&3) {
                     return Err(invalid("historical layer outside equity"));
                 }
-                consume(&mut stock, id, net)?;
+                consume(&mut self.stock, id, net)?;
             }
-            for (&id, &kind) in &accounts {
-                let gross = stock.get(&id).copied().unwrap_or_default();
-                let activity = income.get(&id).copied().unwrap_or_default();
+            for (&id, &kind) in &self.accounts {
+                let gross = self.stock.get(&id).copied().unwrap_or_default();
+                let activity = self.income.get(&id).copied().unwrap_or_default();
                 match kind {
-                    1 | 2 => lines.expect(id, kind, gross[0] - gross[1])?,
-                    4 | 5 => lines.expect(id, kind, activity[0] - activity[1])?,
+                    1 | 2 => self.lines.expect(id, kind, gross[0] - gross[1])?,
+                    4 | 5 => self.lines.expect(id, kind, activity[0] - activity[1])?,
                     3 if id != plan.retained && gross != [0, 0] => {
                         return Err(invalid("incomplete historical coverage of equity stock"));
                     }
@@ -450,17 +624,9 @@ impl<'a> Member<'a> {
                 }
             }
         }
-        stock.retain(|id, _| accounts.get(id) == Some(&3));
-        Ok(Self {
-            snapshot,
-            digest,
-            version,
-            mapping,
-            unit,
-            lines,
-            equity: stock,
-            pairs,
-        })
+        let accounts = &self.accounts;
+        self.stock.retain(|id, _| accounts.get(id) == Some(&3));
+        Ok(())
     }
 }
 
@@ -629,6 +795,39 @@ impl<'a> Sources<'a> {
             }
         }
         let nci = ownership(&mut r, &group, &members, &mut reserved, &mut inputs)?;
+        if body[body.len() - r.remaining()..].starts_with(VALUATION) {
+            r.fixed::<{ VALUATION.len() }>("source.valuation")?;
+            let count = r.count(endpoints, 69, "source.valuation.parts")?;
+            if count == 0 {
+                return Err(invalid("empty valuation part list"));
+            }
+            let mut last = None;
+            for _ in 0..count {
+                let entity = r.fixed::<16>("valuation.entity")?;
+                let key = text(&mut r, 64)?;
+                let part = (
+                    r.u128("valuation.account")?,
+                    r.i128("valuation.stock")?,
+                    r.i128("valuation.income")?,
+                );
+                let member = members
+                    .get_mut(&entity)
+                    .ok_or_else(|| invalid("valuation part of an unknown member"))?;
+                // Parts follow the members' book order, then pair keys.
+                if last
+                    .replace((member.book, key))
+                    .is_some_and(|prior| prior >= (member.book, key))
+                {
+                    return Err(invalid("unordered valuation parts").member(entity));
+                }
+                member.value(key, part).map_err(|e| e.member(entity))?;
+            }
+        }
+        for (&entity, member) in &mut members {
+            member
+                .settle(entity, &group, plan.members.get(&entity))
+                .map_err(|e| e.member(entity))?;
+        }
         for (id, pricing) in &plan.members {
             let retained = members
                 .get(id)
@@ -768,8 +967,7 @@ impl<'a> Sources<'a> {
                     return Err(invalid("Closing endpoint mismatch").member(id).pair(key));
                 }
                 p.closing = Some((retained, amount));
-                consume(&mut member.equity, retained, amount)
-                    .map_err(|e| e.member(id).pair(key))?;
+                consume(&mut member.stock, retained, amount).map_err(|e| e.member(id).pair(key))?;
             }
         }
         r.finish("Closing allocations")?;
@@ -824,6 +1022,37 @@ impl<'a> Sources<'a> {
                     .map_err(|e| e.member(id).pair(key))
             });
             let (left, right) = (left?, right?);
+            // A recorded side takes minus what the reporting-currency
+            // member's own input holds for this pair, stock and income: its
+            // own line the plan's row, its valuation line (if any) a
+            // conversion at the closing rate.
+            for i in 0..2 {
+                let peer = endpoints[1 - i];
+                let Some((pricing_i, row)) =
+                    pricing[i].and_then(|p| p.recorded.get(key).map(|row| (p, row)))
+                else {
+                    continue;
+                };
+                let (stock, income) = endpoints[i]
+                    .valuation_reporting(pricing_i)
+                    .map_err(|e| e.member(ids[i]).pair(key))?;
+                let total = (row.stock.checked_add(stock), row.income.checked_add(income));
+                if pricing[1 - i].is_some()
+                    || total
+                        .0
+                        .is_none_or(|total| peer.stock.checked_neg() != Some(total))
+                    || total
+                        .1
+                        .is_none_or(|total| peer.income.checked_neg() != Some(total))
+                {
+                    return Err(fail(
+                        "multi_book_recorded_amount",
+                        "recorded amounts differ from the reporting-currency counterparty's input",
+                    )
+                    .member(ids[i])
+                    .pair(key));
+                }
+            }
             let flow = matches!(endpoints[0].kind, 4 | 5);
             let pair = ConsolidationPair {
                 pair_key: key.to_owned(),
@@ -861,9 +1090,11 @@ impl<'a> Sources<'a> {
                 // A translated receivable/payable has a separately priced
                 // activity component outside the revenue/expense projection.
                 if !flow && plan.members.contains_key(&id) {
-                    self.inputs
-                        .record_net(true, id, position.source, unit, position.activity)
-                        .map_err(|e| computation(e).member(id).pair(key))?;
+                    for net in position.activity_parts {
+                        self.inputs
+                            .record_net(true, id, position.source, unit, net)
+                            .map_err(|e| computation(e).member(id).pair(key))?;
+                    }
                 }
                 if attributed {
                     portions.push((id, position.source, position.nominal));
@@ -896,20 +1127,28 @@ impl<'a> Sources<'a> {
         id: Entity,
         pricing: &plan::Member,
         line: &plan::Line,
+        marked: Option<&[u8; 32]>,
     ) -> Result<(), Error> {
         let member = self
             .members
             .get_mut(&id)
             .ok_or_else(|| invalid("unknown translated member"))?;
-        if !matches!(line.kind, 3 | 6) {
-            let net = if line.credit {
-                -line.functional
-            } else {
-                line.functional
-            };
+        let signed = |amount: i128| if line.credit { -amount } else { amount };
+        if let Some(evidence) = marked {
             member
                 .lines
-                .take(line.account, line.kind, net)
+                .take_recorded((
+                    line.account,
+                    line.kind,
+                    signed(line.functional),
+                    signed(line.reporting),
+                    *evidence,
+                ))
+                .map_err(|e| e.member(id))?;
+        } else if !matches!(line.kind, 3 | 6) {
+            member
+                .lines
+                .take(line.account, line.kind, signed(line.functional))
                 .map_err(|e| e.member(id))?;
         }
         let target = *member
@@ -1010,7 +1249,10 @@ impl<'a> Sources<'a> {
             .members
             .get(&id)
             .ok_or_else(|| invalid("missing translated member"))?;
-        if member.unit != unit || unit == self.coordinate.unit || !member.lines.ordinary.is_empty()
+        if member.unit != unit
+            || unit == self.coordinate.unit
+            || !member.lines.ordinary.is_empty()
+            || !member.lines.recorded.is_empty()
         {
             return Err(
                 invalid("incomplete functional line coverage or wrong currency").member(id),
