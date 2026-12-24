@@ -743,8 +743,8 @@ fn extract_time_tick_ns(
     }
     let observed_utc_ns = r.u64("control.observed_utc_ns")?;
     let source = r.u8("control.source")?;
-    let _monotonic_ok = r.present("control.monotonic_ok")?;
-    if source > 3 {
+    let monotonic_ok = r.present("control.monotonic_ok")?;
+    if source > 4 || (source == 4 && !monotonic_ok) {
         return Err(fail(
             "time_evidence",
             format!("unsupported TimeTick source {source}"),

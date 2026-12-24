@@ -7,6 +7,9 @@ use crate::codec::Reader;
 use crate::envelope::{KIND_ENTRY, LeafEnvelope};
 use std::collections::BTreeSet;
 
+/// Independent copy of `registries/limits.toml` `max_clock_skew_ns` (366 days).
+const MAX_CLOCK_SKEW_NS: u64 = 31_622_400_000_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeObservation {
     pub recorded_at: u64,
@@ -34,19 +37,23 @@ impl VerifiedInstantSelection {
         if sources
             .iter()
             .flatten()
-            .any(|source| !matches!(source, 0 | 3))
+            .any(|source| !matches!(source, 0 | 3 | 4))
         {
             return "unsupported_source";
         }
         let corroborated =
             self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok);
         // A command corroborates only its own two samples, so a bracket with
-        // one of its ticks is graded as a command's.
-        match (sources.contains(&Some(3)), corroborated) {
-            (false, true) => "corroborated_daemon_clock",
-            (false, false) => "uncorroborated_daemon_clock",
-            (true, true) => "corroborated_command_clock",
-            (true, false) => "uncorroborated_command_clock",
+        // one of its ticks is graded as a command's. A tick a person
+        // confirmed across a clock gap rests on that person's word.
+        let confirmed = sources.contains(&Some(4));
+        match (confirmed, sources.contains(&Some(3)), corroborated) {
+            (true, _, true) => "corroborated_confirmed_clock",
+            (true, _, false) => "uncorroborated_confirmed_clock",
+            (false, false, true) => "corroborated_daemon_clock",
+            (false, false, false) => "uncorroborated_daemon_clock",
+            (false, true, true) => "corroborated_command_clock",
+            (false, true, false) => "uncorroborated_command_clock",
         }
     }
 
@@ -85,6 +92,36 @@ fn observation(r: &mut Reader<'_>) -> Result<TimeObservation, ReportError> {
         source: r.u8("time.tick.source")?,
         monotonic_ok: r.present("time.tick.monotonic_ok")?,
     })
+}
+
+/// A person may confirm a tick (source 4) only where the book's clock had
+/// stopped: the tick before it is uncorroborated and lies more than the skew
+/// limit after the last corroborated one, and the confirmed tick follows it
+/// by no more than that limit (plan §7.1a). `ticks` are in recorded order.
+fn confirmations_close_gaps(ticks: &[(TimeObservation, u128)]) -> Result<(), ReportError> {
+    let mut corroborated: Option<u64> = None;
+    let mut latest: Option<u64> = None;
+    for (tick, _) in ticks {
+        let within = |from: u64| {
+            tick.observed_utc_ns
+                .checked_sub(from)
+                .is_some_and(|gap| (1..=MAX_CLOCK_SKEW_NS).contains(&gap))
+        };
+        let stopped = corroborated
+            .zip(latest)
+            .is_some_and(|(from, to)| to.saturating_sub(from) > MAX_CLOCK_SKEW_NS);
+        if tick.source == 4 && !(stopped && latest.is_some_and(within)) {
+            return Err(failed(
+                "time_history",
+                "a confirmed TimeEvidence tick does not close a clock gap",
+            ));
+        }
+        latest = Some(tick.observed_utc_ns);
+        if tick.monotonic_ok {
+            corroborated = latest;
+        }
+    }
+    Ok(())
 }
 
 /// Inputs have already passed complete-prefix membership and payload derivation.
@@ -139,6 +176,8 @@ pub(super) fn verify(
         ));
     }
 
+    confirmations_close_gaps(&ticks)?;
+
     // A later corroborated observation can retire an earlier uncorroborated
     // forward jump. Compute the suffix minimum in linear work, then validate
     // the entire remaining history, including ticks beyond the requested bucket.
@@ -160,7 +199,7 @@ pub(super) fn verify(
     let mut lower = None;
     let mut upper = None;
     for (tick, identity) in active {
-        if !matches!(tick.source, 0 | 3) {
+        if !matches!(tick.source, 0 | 3 | 4) {
             return Err(failed("time_history", "unsupported TimeEvidence source"));
         }
         if previous.is_some_and(|prior| {

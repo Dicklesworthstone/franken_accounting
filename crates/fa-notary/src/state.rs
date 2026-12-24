@@ -623,7 +623,10 @@ fn leaf_time_evidence_from_entry(
     }
     let Some(ControlPayload::TimeTick {
         observed_utc_ns,
-        source: fa_journal::sweep::SOURCE_DAEMON_CLOCK | fa_journal::sweep::SOURCE_COMMAND_CLOCK,
+        source:
+            fa_journal::sweep::SOURCE_DAEMON_CLOCK
+            | fa_journal::sweep::SOURCE_COMMAND_CLOCK
+            | fa_journal::sweep::SOURCE_CONFIRMED_CLOCK,
         ..
     }) = proposal.control
     else {

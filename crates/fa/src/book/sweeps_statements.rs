@@ -384,6 +384,21 @@ impl Book {
         scope.clock_day()
     }
 
+    /// Where the book's clock has stopped, if it has (plan §7.1a): only a
+    /// person's [`Book::confirm_clock_gap`] starts it again.
+    pub fn clock_gap(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::sweep::ClockGap>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.clock_gap(&scope.purposes))?,
+        ))
+    }
+
     /// The latest committed TimeEvidence tick, if any.
     pub fn latest_tick(
         &self,
@@ -468,6 +483,44 @@ impl Book {
         if let Err(refusal) = self.admit_current(capability)? {
             return Ok(Err(refusal));
         }
+        let observed_utc_ns = match self.read_host_clock()? {
+            Ok(observed) => observed,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.record_command_tick(&purposes, observed_utc_ns, capability)
+        ))
+    }
+
+    /// Confirm that the book's [`fa_journal::sweep::ClockGap`] really passed
+    /// (plan §7.1a, `fa-r8zg.56`): read this host's clock like
+    /// [`Book::record_command_tick`] and journal the reading, under the
+    /// person who holds `capability` and with their reason, as the clock's
+    /// new corroborated baseline. The kernel refuses anyone but a person, a
+    /// book whose clock has no gap, and a reading that does not follow the
+    /// book's latest one within the limit; each refusal writes nothing.
+    pub fn confirm_clock_gap(
+        &mut self,
+        reason: &str,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::Ticked> {
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let observed_utc_ns = match self.read_host_clock()? {
+            Ok(observed) => observed,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.confirm_clock_gap(&purposes, observed_utc_ns, reason, capability)
+        ))
+    }
+
+    /// This host's UTC clock, read twice; refused (FA-REF-144) when the
+    /// monotonic timer disagrees with the time between the two readings.
+    fn read_host_clock(&self) -> Outcome<u64> {
         let (sample, agreed) = self
             .runtime
             .block_on(crate::clock::observe_twice(
@@ -489,10 +542,7 @@ impl Book {
                 "let the host's clock settle (a time-sync step is the usual cause), then run the command again",
             )));
         }
-        let purposes = self.purposes();
-        with_store!(&mut self.store, core => self.runtime.block_on(
-            core.record_command_tick(&purposes, sample.utc_ns, capability)
-        ))
+        Ok(Ok(sample.utc_ns))
     }
 
     /// Expire at most `max_batch` due holds under the caller's context and

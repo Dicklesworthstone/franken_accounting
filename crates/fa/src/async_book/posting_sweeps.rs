@@ -365,6 +365,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, _| Ok(fa_journal::clock_day(db)?))
     }
 
+    /// Where the book's clock has stopped, if it has (plan §7.1a).
+    pub fn clock_gap(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<Option<fa_journal::sweep::ClockGap>, BookError> {
+        self.query(cx, |db, _| Ok(fa_journal::sweep::clock_gap(db, None)?))
+    }
+
     /// The book's latest committed TimeEvidence tick, if any (plan §7.1a).
     pub fn latest_tick(&self, cx: &PurposeContexts) -> Result<Option<fa_journal::Tick>, BookError> {
         self.query(cx, |db, _| Ok(fa_journal::latest_tick(db)?))
@@ -394,7 +402,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::Ticked> {
         let source = fa_journal::sweep::SOURCE_DAEMON_CLOCK;
-        self.journal_tick(cx, observed_utc_ns, source, monotonic_ok, capability)
+        self.journal_tick(cx, observed_utc_ns, source, monotonic_ok, None, capability)
             .await
     }
 
@@ -408,7 +416,23 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::Ticked> {
         let source = fa_journal::sweep::SOURCE_COMMAND_CLOCK;
-        self.journal_tick(cx, observed_utc_ns, source, true, capability)
+        self.journal_tick(cx, observed_utc_ns, source, true, None, capability)
+            .await
+    }
+
+    /// Journal the clock observation with which the capability's holder
+    /// confirms a clock gap, and why. Only
+    /// [`crate::Book::confirm_clock_gap`], which takes and judges the two
+    /// samples, calls it, so no caller can hand it an instant.
+    pub(crate) async fn confirm_clock_gap(
+        &mut self,
+        cx: &PurposeContexts,
+        observed_utc_ns: u64,
+        reason: &str,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::Ticked> {
+        let source = fa_journal::sweep::SOURCE_CONFIRMED_CLOCK;
+        self.journal_tick(cx, observed_utc_ns, source, true, Some(reason), capability)
             .await
     }
 
@@ -418,17 +442,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         observed_utc_ns: u64,
         source: u8,
         monotonic_ok: bool,
+        reason: Option<&str>,
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::Ticked> {
-        let (clock, key) = if source == fa_journal::sweep::SOURCE_COMMAND_CLOCK {
-            ("command", "command-tick")
-        } else {
-            ("daemon", "tick")
+        let (clock, key) = match source {
+            fa_journal::sweep::SOURCE_COMMAND_CLOCK => ("command", "command-tick"),
+            fa_journal::sweep::SOURCE_CONFIRMED_CLOCK => ("confirmed", "confirmed-tick"),
+            _ => ("daemon", "tick"),
         };
+        let reason = reason.map_or_else(String::new, |reason| {
+            format!("; clock gap confirmed: {reason}")
+        });
         let description = self.seal_text(
             cx,
             &format!(
-                "time evidence: the {clock} clock observed {observed_utc_ns} ns (monotonic_ok {monotonic_ok})"
+                "time evidence: the {clock} clock observed {observed_utc_ns} ns (monotonic_ok {monotonic_ok}){reason}"
             ),
         )?;
         let req = fa_journal::TickRequest {

@@ -603,6 +603,8 @@ pub mod code {
     pub const TIE_OUT_MISMATCH: &str = "FA-REF-131";
     pub const MIGRATION_OUTSIDE_RUN: &str = "FA-REF-132";
     pub const TICK_UNCORROBORATED: &str = "FA-REF-144";
+    pub const CLOCK_GAP: &str = "FA-REF-217";
+    pub const NO_CLOCK_GAP: &str = "FA-REF-218";
     pub const DRAFT_UNKNOWN: &str = "FA-REF-157";
     pub const DRAFT_NOT_OPEN: &str = "FA-REF-158";
     pub const PLAN_INVALIDATED: &str = "FA-REF-034";
@@ -2318,7 +2320,7 @@ impl Oracle {
             return Ok(None);
         };
         if !self.tick_corroborated[tick_index] {
-            return Err(code::TICK_UNCORROBORATED);
+            return Err(self.no_time());
         }
         let after = match self.schedule_cursor {
             Some((t, last)) if t == tick_index => Some(last),
@@ -2425,6 +2427,42 @@ impl Oracle {
         Ok(self.ticks.len() - 1)
     }
 
+    /// The book's clock has stopped (plan §7.1a): the latest tick lies more
+    /// than the skew limit after the last corroborated one.
+    #[must_use]
+    pub fn clock_stopped(&self) -> bool {
+        match (self.latest_corroborated_tick(), self.latest_tick()) {
+            (Some(from), Some(to)) => to > from && to - from > MAX_CLOCK_SKEW_NS,
+            _ => false,
+        }
+    }
+
+    /// A person confirms the gap at a second reading: it must follow the
+    /// latest one, by no more than the skew limit, and becomes corroborated.
+    pub fn confirm_clock(&mut self, observed_utc_ns: u64) -> Result<usize, &'static str> {
+        if observed_utc_ns > MAX_TICK_UTC_NS {
+            return Err(code::STRUCTURE);
+        }
+        let follows = self.latest_tick().is_some_and(|latest| {
+            observed_utc_ns > latest && observed_utc_ns - latest <= MAX_CLOCK_SKEW_NS
+        });
+        if !self.clock_stopped() || !follows {
+            return Err(code::NO_CLOCK_GAP);
+        }
+        self.ticks.push(observed_utc_ns);
+        self.tick_corroborated.push(true);
+        Ok(self.ticks.len() - 1)
+    }
+
+    /// Why an uncorroborated latest tick drives no automatic effect.
+    fn no_time(&self) -> &'static str {
+        if self.clock_stopped() {
+            code::CLOCK_GAP
+        } else {
+            code::TICK_UNCORROBORATED
+        }
+    }
+
     /// The latest committed tick's instant.
     #[must_use]
     pub fn latest_tick(&self) -> Option<u64> {
@@ -2493,7 +2531,7 @@ impl Oracle {
             return Ok(None);
         };
         if !self.tick_corroborated[tick_index] {
-            return Err(code::TICK_UNCORROBORATED);
+            return Err(self.no_time());
         }
         let after = match self.cursor {
             Some((t, last)) if t == tick_index => Some(last),
@@ -5734,8 +5772,8 @@ mod tests {
         assert_eq!(o.record_tick(jumped), Ok(1));
         assert_eq!(o.latest_tick(), Some(jumped));
         assert_eq!(o.latest_corroborated_tick(), Some(1_000));
-        assert_eq!(o.sweep_batch(1), Err(code::TICK_UNCORROBORATED));
-        assert_eq!(o.sweep_reversals_batch(1), Err(code::TICK_UNCORROBORATED));
+        assert_eq!(o.sweep_batch(1), Err(code::CLOCK_GAP));
+        assert_eq!(o.sweep_reversals_batch(1), Err(code::CLOCK_GAP));
 
         // A timed hold posted after the uncorroborated jump still anchors on the
         // latest corroborated tick (1_000), and subsequent honest ticks (> 1_000)

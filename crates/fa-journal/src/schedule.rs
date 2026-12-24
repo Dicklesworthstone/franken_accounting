@@ -38,7 +38,8 @@
 //!
 //! Both moments take time only from a corroborated committed tick (sweep.rs
 //! `corroborated_at_head`): under a latest tick whose source's monotonic
-//! clock did not corroborate it, the reversal sweep refuses (FA-REF-144) and
+//! clock did not corroborate it, the reversal sweep refuses (FA-REF-144, or
+//! FA-REF-217 when a person must first confirm a clock gap) and
 //! an `Open` mints nothing, so the schedule waits for the next corroborated
 //! tick.
 //!
@@ -429,6 +430,9 @@ pub enum ClockWaitReason {
     NoClockRecord,
     /// The latest `TimeEvidence` tick was not corroborated by a monotonic clock.
     ClockNotCorroborated,
+    /// The latest tick lies too long after the last corroborated one; no
+    /// sweep helps until a person confirms the gap (`fa-r8zg.56`).
+    ClockGap(crate::sweep::ClockGap),
     /// The latest corroborated tick is still earlier than `reverse_on`.
     ClockRecordBeforeDate {
         latest_tick_day: DateDay,
@@ -442,6 +446,7 @@ impl ClockWaitReason {
         match self {
             Self::NoClockRecord => "no_clock_record",
             Self::ClockNotCorroborated => "clock_not_corroborated",
+            Self::ClockGap(_) => "clock_gap",
             Self::ClockRecordBeforeDate { .. } => "clock_record_before_date",
         }
     }
@@ -596,7 +601,10 @@ pub fn clock_day<V: asupersync::fs::Vfs + Clone>(
     };
     Ok(match corroborated_at_head(db, tick)? {
         Ok(()) => Ok(policy.civil_date(tick.observed_utc_ns)),
-        Err(_) => Err(ClockWaitReason::ClockNotCorroborated),
+        Err(_) => Err(match crate::sweep::clock_gap(db, None)? {
+            Some(gap) => ClockWaitReason::ClockGap(gap),
+            None => ClockWaitReason::ClockNotCorroborated,
+        }),
     })
 }
 

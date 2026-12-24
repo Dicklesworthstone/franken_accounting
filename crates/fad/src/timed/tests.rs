@@ -490,6 +490,69 @@ fn critical_command_uses_the_kernels_committed_corroboration_grade() {
     .unwrap();
 }
 
+/// fa-r8zg.56: after a gap longer than the skew limit the daemon says so,
+/// names the command that ends it, and never ends it by itself.
+#[test]
+fn a_clock_gap_is_reported_and_the_daemon_never_ends_it() {
+    lab(183, |root| async move {
+        let mut fixture = fixture(&root, 183).await;
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let mut work =
+            TimedWork::bootstrap_for_book(&root, fixture.book.context().book_id, POLICY).unwrap();
+        for ns in [1_000, 1_010] {
+            work.run_observation(&root, &mut fixture.book, Ok(observation(&root, ns)))
+                .await
+                .unwrap();
+            advance(&root, 10).await;
+        }
+        let gap_days = |work: &TimedWork| {
+            fa_cli::json::obj(status_fields(Some(work)))
+                .get("clock_gap_days")
+                .cloned()
+        };
+        assert_eq!(gap_days(&work), Some(Json::Null));
+
+        // 400 days later: the daemon's own timer agrees with the time that
+        // passed, but a restarted daemon could not know that.
+        let gap = 400 * 86_400_000_000_000_u64;
+        advance(&root, gap).await;
+        for step in [0, 10] {
+            let cycle = work
+                .run_observation(
+                    &root,
+                    &mut fixture.book,
+                    Ok(observation(&root, 1_020 + gap + step)),
+                )
+                .await
+                .unwrap();
+            assert!(!cycle.corroborated);
+            assert_eq!(gap_days(&work), Some(Json::Int(400)));
+            let text = status_text(Some(&work));
+            assert!(text.contains("fa schedule confirm-clock"), "{text}");
+            advance(&root, 10).await;
+        }
+        let refused = work
+            .command_observation(
+                &root,
+                &mut fixture.book,
+                Ok(observation(&root, 1_040 + gap)),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(TimedError::Refused(ref refusal))
+                    if refusal.code == fa_journal::refusal::code::CLOCK_GAP
+                        && refusal.fix.contains("fa schedule confirm-clock")
+            ),
+            "{refused:?}"
+        );
+        assert!(fixture.book.clock_gap(&cx).unwrap().is_some());
+    })
+    .unwrap()
+    .unwrap();
+}
+
 #[test]
 fn daemon_cycle_records_real_ticks_and_bounds_both_kinds_of_effects() {
     lab(71, |root| async move {

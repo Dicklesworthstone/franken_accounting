@@ -282,6 +282,147 @@ fn a_scheduled_reversal_leaves_the_bill_of_its_accrual_entered() {
     assert_eq!(head(&book), at);
 }
 
+/// fa-r8zg.56: a book left alone for more than a year could never sweep
+/// again. It says so wherever it used to offer another sweep; a person's
+/// confirmation ends it, and the waiting reversal is minted once.
+#[test]
+fn a_book_idle_for_more_than_a_year_can_sweep_again_after_confirming_the_gap() {
+    const CONFIRM: &str = "fa schedule confirm-clock --reason <why>";
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    // More than 366 days before this test can run.
+    record_tick(&book, "2025-06-01T12:00:00Z");
+    accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+
+    // Planted: before any reading shows a gap there is nothing to confirm.
+    let confirm = [
+        "schedule",
+        "confirm-clock",
+        "--reason",
+        "The company was dormant",
+        "--as",
+        "alice",
+        "--yes",
+    ];
+    let before = head(&book);
+    let (code, refused) = run(&book, &confirm);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-218");
+    assert_eq!(head(&book), before);
+
+    // Each sweep records this host's clock, and none of them can end the gap.
+    for sweep in 1..=2 {
+        let (code, refused) = run(&book, &["sweep", "now"]);
+        assert_eq!(code, 3, "{}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-217");
+        assert!(refused.render().contains("fa schedule confirm-clock"));
+        assert_eq!(head(&book), before + sweep, "only the reading is recorded");
+    }
+    let listed = ok(&book, &["schedule", "list"]);
+    assert_eq!(text(&listed, "clock_wait"), "clock_gap");
+    let waiting = only_reversal(&listed);
+    assert_eq!(text(waiting, "state"), "waiting");
+    assert_eq!(text(waiting, "reason"), "clock_gap");
+    assert_eq!(text(waiting, "next_command"), CONFIRM);
+    let triage = ok(&book, &["triage"]);
+    let commands = next_commands(&triage);
+    assert!(
+        commands.contains(&format!("{CONFIRM} --json").as_str()),
+        "{commands:?}"
+    );
+    assert!(!commands.contains(&"fa sweep now --json"), "{commands:?}");
+
+    // It moves the book's clock, so it asks first and names the command that
+    // shows the reading to check. That one writes nothing.
+    let before = head(&book);
+    let (code, refused) = run(&book, &confirm[..confirm.len() - 1]);
+    assert_eq!(code, 7, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-007");
+    assert!(
+        refused.render().contains("fa sweep now --no-tick"),
+        "{}",
+        refused.render()
+    );
+    let (code, refused) = run(&book, &["sweep", "now", "--no-tick"]);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-217");
+    assert!(
+        refused.render().contains("2025-06-01T12:00:00"),
+        "{}",
+        refused.render()
+    );
+    let (code, refused) = run(&book, &["schedule", "confirm-clock", "--yes"]);
+    assert_eq!(code, 2, "{}", refused.render());
+    assert_eq!(head(&book), before);
+    let confirmed = ok(&book, &confirm);
+    assert!(
+        integer(&confirmed, "gap_days") > 366,
+        "{}",
+        confirmed.render()
+    );
+    assert!(integer(&confirmed, "tick_utc_ns") > integer(&confirmed, "first_reading_utc_ns"));
+    assert_eq!(
+        text(&confirmed, "confirmed_by"),
+        format!("{:032x}", fa_model::principal_vid("alice").0)
+    );
+    // The person and their reason stay in the journal with the reading.
+    let shown = ok(&book, &["entry", "show", text(&confirmed, "tick_entry")]);
+    assert!(
+        shown.render().contains("The company was dormant"),
+        "{}",
+        shown.render()
+    );
+
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 1, "{}", swept.render());
+    assert_eq!(text(&swept, "tick_source"), "command_clock");
+    let again = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&again, "reversals_minted"), 0);
+    let (code, refused) = run(&book, &confirm);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-218");
+    let verified = ok(&book, &["verify", "schedules"]);
+    assert_eq!(integer(&verified, "executed"), 1);
+}
+
+/// A host whose clock once ran ahead left a clock record that real time has
+/// not reached. Each later `fa sweep now` is refused (FA-REF-094), records
+/// nothing, and names `fa sweep now --no-tick`, which sweeps under that record
+/// and records no reading.
+#[test]
+fn a_book_whose_clock_ran_ahead_names_the_sweep_that_still_works() {
+    let dir = directory();
+    let (book, _) = cli_only_book(&dir);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a host clock after 1970");
+    let ahead = now + std::time::Duration::from_secs(30 * 86_400);
+    let ahead = fa_time::UtcInstant::from_unix_ns(u64::try_from(ahead.as_nanos()).unwrap());
+    record_tick(&book, &ahead.to_string());
+
+    let before = head(&book);
+    let (code, refused) = run(&book, &["sweep", "now"]);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-094");
+    assert!(
+        refused.render().contains(&ahead.to_string()),
+        "the refusal names the record ahead: {}",
+        refused.render()
+    );
+    let fix = text(&refused, "fix");
+    assert!(fix.contains("fa sweep now --no-tick"), "{fix}");
+    assert_eq!(head(&book), before, "a refused reading records nothing");
+
+    let swept = ok(&book, &["sweep", "now", "--no-tick"]);
+    assert_eq!(
+        integer(&swept, "tick_utc_ns"),
+        i128::from(ahead.unix_ns()),
+        "{}",
+        swept.render()
+    );
+}
+
 /// fa-r8zg.33: opening the month and `fa triage` name a reversal that did not
 /// happen, why, and the command that makes it happen.
 #[test]

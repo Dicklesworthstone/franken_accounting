@@ -556,7 +556,8 @@ statement issuance and explicit sweep requests obtain a fresh observation before
 publication. The command uses the corroboration grade actually committed by
 the kernel. An uncorroborated startup or jump is retained as evidence and
 refuses the requested operation with `FA-REF-144`; retry after a corroborated
-observation. Help and read-only previews do not request an extra observation.
+observation. A jump of more than 366 days refuses with `FA-REF-217` until a
+person confirms it (`fa schedule confirm-clock`). Help and read-only previews do not request an extra observation.
 The command observation does not run unrelated sweeps or postpone the periodic
 timer. Checkpoint creation requires an issued Human Witness token on the daemon
 route; command arguments cannot add a witness grant.
@@ -608,6 +609,22 @@ the two readings disagree with the host's timer by more than 50 ms, it refuses
 (`FA-REF-144`) and records nothing. `--no-tick` sweeps under the latest
 recorded time and records none. When `fad` serves the book, the daemon records
 the time instead.
+
+After more than 366 days without a confirmed clock record, a reading no longer
+proves itself: a wrong clock looks the same as a long pause. Sweeps, and other
+effects that need the book's time, then refuse with `FA-REF-217`. If the host's
+clock was wrong, correct it and run `fa sweep now`. If the time really passed, a
+person who holds `witness` confirms it, and then sweeps:
+
+```bash
+fa schedule confirm-clock --reason "The company was dormant" --yes --book ./books/acme --json
+```
+
+The person and the reason stay in the journal. The daemon's own ticks, MCP
+sessions and capabilities operated by an agent cannot confirm a gap. An agent
+that runs `fa` directly on a book with the book key is not stopped, because that
+route acts as the book's owner: give agents a token instead. `fad status`
+reports a gap as `clock_gap_days`.
 
 `fa period open` and `fa triage` name every scheduled reversal that is still
 missing. `fa period soft-close` and `fa period close` refuse the month until it

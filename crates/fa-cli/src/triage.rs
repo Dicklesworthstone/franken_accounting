@@ -1098,7 +1098,25 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         }
     }
     let to_sweep = due_holds + scheduled.iter().filter(|item| item.wants_sweep()).count();
-    if to_sweep > 0 {
+    // A sweep cannot end a clock gap, so it is not offered over one.
+    let clock_gap = book.clock_gap(&capability)??;
+    let stopped = scheduled
+        .iter()
+        .filter(|item| item.wants_confirmation())
+        .count();
+    if let Some(gap) = clock_gap
+        && to_sweep + stopped > 0
+    {
+        steps.push(write_step(
+            format!("{} --json", scheduled::CONFIRM_CLOCK),
+            format!(
+                "the book's latest clock record says {}, {} days after its last confirmed one, so {} hold(s), scheduled reversal(s) or recurring entr(ies) stand still; if that time is right, a person confirms it and runs fa sweep now, otherwise correct this host's clock first",
+                fa_time::UtcInstant::from_unix_ns(gap.latest.observed_utc_ns),
+                gap.days(),
+                to_sweep + stopped,
+            ),
+        ));
+    } else if to_sweep > 0 {
         steps.push(write_step(
             "fa sweep now --json",
             format!(
@@ -1210,7 +1228,9 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
     if blocked == 0
         && let Some(next) = scheduled
             .iter()
-            .filter(|item| item.waits_for_clock() && !item.wants_sweep())
+            .filter(|item| {
+                item.waits_for_clock() && !item.wants_sweep() && !item.wants_confirmation()
+            })
             .filter_map(|item| item.date)
             .min()
     {

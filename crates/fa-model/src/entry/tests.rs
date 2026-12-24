@@ -896,8 +896,14 @@ fn structural_rules_are_enforced() {
         },
         ControlPayload::TimeTick {
             observed_utc_ns: 1_700_000_000_000_000_000,
-            source: 4,
+            source: 5,
             monotonic_ok: true,
+        },
+        // A person confirms a corroborated reading or nothing (fa-r8zg.56).
+        ControlPayload::TimeTick {
+            observed_utc_ns: 1_700_000_000_000_000_000,
+            source: 4,
+            monotonic_ok: false,
         },
     ] {
         let mut p = proposal(vec![]);
@@ -908,7 +914,7 @@ fn structural_rules_are_enforced() {
             p.validate().unwrap_err(),
             EntryError::Invalid {
                 what: "control.time_tick",
-                why: "source must be 0..=3 and observed_utc_ns within max_tick_utc_ns",
+                why: "source must be 0..=4 (4 only with monotonic_ok) and observed_utc_ns within max_tick_utc_ns",
             }
         );
     }

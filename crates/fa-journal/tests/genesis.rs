@@ -873,7 +873,7 @@ fn a_hold_reserves_and_its_one_resolution_posts_a_sub_vector_drawn_leg_by_leg() 
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-061", exit::REFUSAL));
     assert!(
-        r.message.contains("8001") && r.message.contains("8000"),
+        r.message.contains("80.01 USD") && r.message.contains("80.00 USD"),
         "{}",
         r.message
     );
@@ -3169,6 +3169,20 @@ fn instant_before_book_genesis_and_non_increasing_ticks_are_refused() {
             (refusal.code, refusal.exit),
             ("FA-REF-094", exit::REFUSAL),
             "{refusal}"
+        );
+        // Both times as dates, and a way to sweep until the clock catches up.
+        for time in [bad_ns, march_15] {
+            let time = UtcInstant::from_unix_ns(time).to_string();
+            assert!(refusal.message.contains(&time), "{refusal}");
+        }
+        assert!(refusal.fix.contains("fa sweep now --no-tick"), "{refusal}");
+        let record = format!("{:032x}", first.tick.entry.0);
+        assert!(!refusal.message.contains(&record), "{refusal}");
+        assert!(
+            refusal
+                .location()
+                .contains(&("clock_record", record.into())),
+            "{refusal:?}"
         );
         assert_eq!(h.db.frontier().unwrap(), head_before);
         assert_eq!(latest_tick(&h.db).unwrap(), Some(first.tick));

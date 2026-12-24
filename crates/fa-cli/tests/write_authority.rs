@@ -752,6 +752,19 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             Reaches,
         ),
         row(&["checkpoint", "create"], &[Op::Witness], Reaches),
+        // Witness lies beyond every session ceiling: only a person confirms
+        // that the book's clock is right after a long gap (fa-r8zg.56).
+        row(
+            &[
+                "schedule",
+                "confirm-clock",
+                "--reason",
+                "The company was dormant",
+                "--yes",
+            ],
+            &[Op::Read, Op::Witness],
+            Reaches,
+        ),
         row(&["period", "open", "FY2026-P04"], &[Op::Close], Reaches),
         row(
             &["period", "soft-close", "FY2026-P03"],

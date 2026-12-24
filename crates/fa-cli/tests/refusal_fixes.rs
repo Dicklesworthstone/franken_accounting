@@ -131,7 +131,7 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     ),
     (
         "FA-REF-094",
-        "daemon / library TimeEvidence monotonic clock rollback",
+        "host clock behind the book's latest clock record (no command sets the host clock)",
     ),
     (
         "FA-REF-095",
@@ -418,6 +418,14 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     (
         "FA-REF-216",
         "closing over a scheduled reversal needs a book with a time zone; recurring.rs a_month_with_a_waiting_reversal_is_not_ready_to_close refuses, runs the fix and closes",
+    ),
+    (
+        "FA-REF-217",
+        "needs a clock record more than 366 days old, which no command can write; recurring.rs a_book_idle_for_more_than_a_year_can_sweep_again_after_confirming_the_gap refuses, runs the fix and sweeps",
+    ),
+    (
+        "FA-REF-218",
+        "its fix, fa sweep now, needs a book with a time zone; recurring.rs a_book_idle_for_more_than_a_year_can_sweep_again_after_confirming_the_gap refuses, sweeps and then confirms",
     ),
     (
         "FA-REF-219",

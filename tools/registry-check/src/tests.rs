@@ -1019,9 +1019,13 @@ fn mcp_exclusion_tier_taxonomy_and_negative_controls() {
 
     // Planted negative control 6: a verb subcommand mapped to neither [[mcp.tool]] nor [[mcp.excluded]] fails G0.
     let unmapped = verbs_text.replacen(
-        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\"]",
-        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\", \"planted-unmapped\"]",
+        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\", \"confirm-clock\"]",
+        "subcommands = [\"list\", \"recurring\", \"asset\", \"sweep\", \"recognize\", \"confirm-clock\", \"planted-unmapped\"]",
         1,
+    );
+    assert_ne!(
+        unmapped, verbs_text,
+        "the planted subcommand is in the text"
     );
     let err = check_mcp_exclusions(&unmapped, open_beads.as_ref())
         .expect_err("unmapped verb subcommand must fail G0 check_mcp_exclusions");

@@ -199,7 +199,7 @@ pub(crate) fn judge<V: Vfs + Clone>(
         )));
     }
     if !crate::sweep::tick_corroborated(&tick_row, tick)? {
-        return Ok(Err(crate::sweep::uncorroborated(tick)));
+        return Ok(Err(crate::sweep::no_corroborated_time(db, None, tick)?));
     }
     let day = time_zone.civil_date(tick.observed_utc_ns);
     let mut moves = Vec::with_capacity(gross.len());

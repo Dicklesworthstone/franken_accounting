@@ -78,15 +78,20 @@ const SWEEP_INDEX_PAGE_MAGIC: &[u8; 4] = b"FASP";
 const SWEEP_INDEX_VERSION: u16 = 1;
 
 /// `TimeEvidence.source`: the daemon's clock (plan §7.1a). With
-/// [`SOURCE_COMMAND_CLOCK`] the only sources the kernel admits;
-/// `AuthorityDocument` and `SubstrateMarker` land with their evidence rules
-/// (Appendix H R-HLC).
+/// [`SOURCE_COMMAND_CLOCK`] and [`SOURCE_CONFIRMED_CLOCK`] the only sources
+/// the kernel admits; `AuthorityDocument` and `SubstrateMarker` land with
+/// their evidence rules (Appendix H R-HLC).
 pub const SOURCE_DAEMON_CLOCK: u8 = 0;
 
 /// `TimeEvidence.source`: the clock of the host that ran one command (`fa
 /// sweep now` without a daemon, `fa-r8zg.33`). It corroborates two samples of
 /// its own; a daemon corroborates against its startup baseline.
 pub const SOURCE_COMMAND_CLOCK: u8 = 3;
+
+/// `TimeEvidence.source`: a command's clock, read after a person confirmed
+/// that a [`ClockGap`] really passed (`fa schedule confirm-clock`,
+/// `fa-r8zg.56`). Its entry names the person and its description the reason.
+pub const SOURCE_CONFIRMED_CLOCK: u8 = 4;
 
 /// `SweepCursor.sweep_kind` / `EntryOrigin::Sweep.sweep_kind`: the expiry
 /// sweep (scheduled reversals take the next kind).
@@ -345,7 +350,8 @@ fn effective_monotonic_ok(
 /// scheduled-reversal sweep and an `Open`'s scheduled reversals (plan §7.6
 /// rule (b)) act on the book's latest tick only when its TimeTick payload
 /// records that its source's monotonic clock corroborated it; otherwise the
-/// sweeps refuse (FA-REF-144) and the `Open` reaches no date. It is one
+/// sweeps refuse (FA-REF-144, or FA-REF-217 over a [`ClockGap`]) and the
+/// `Open` reaches no date. It is one
 /// kernel rule for every caller (the library, the daemon, a period
 /// transition), not a policy one caller holds, and it claims committed-tick
 /// semantics only: nothing about how an observed instant relates to true
@@ -366,6 +372,116 @@ pub(crate) fn uncorroborated(tick: Tick) -> Refusal {
     )
 }
 
+/// The book's clock has stopped (plan §7.1a, `fa-r8zg.56`): its latest tick
+/// lies more than `max_clock_skew_ns` after its last corroborated one. Every
+/// later reading is judged against that same corroborated tick, so none can
+/// corroborate itself; only a person's confirmation
+/// ([`SOURCE_CONFIRMED_CLOCK`]) ends the gap. A tick is never taken as proof
+/// that a long time passed, because a wrong clock looks the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockGap {
+    /// The last corroborated tick.
+    pub corroborated: Tick,
+    /// The latest tick. It is uncorroborated.
+    pub latest: Tick,
+}
+
+impl ClockGap {
+    /// The gap between a book's last corroborated tick and its latest one,
+    /// if it is longer than one reading may bridge.
+    #[must_use]
+    pub fn between(corroborated: Option<Tick>, latest: Option<Tick>) -> Option<Self> {
+        let (corroborated, latest) = corroborated.zip(latest)?;
+        (latest
+            .observed_utc_ns
+            .saturating_sub(corroborated.observed_utc_ns)
+            > MAX_CLOCK_SKEW_NS)
+            .then_some(Self {
+                corroborated,
+                latest,
+            })
+    }
+
+    /// Its length in whole days.
+    #[must_use]
+    pub const fn days(&self) -> u64 {
+        (self.latest.observed_utc_ns - self.corroborated.observed_utc_ns) / NS_PER_DAY
+    }
+
+    /// Whether a reading at `observed_utc_ns` ends the gap once a person
+    /// confirms it: it follows the latest tick by no more than the limit.
+    #[must_use]
+    pub fn ends_at(&self, observed_utc_ns: u64) -> bool {
+        observed_utc_ns
+            .checked_sub(self.latest.observed_utc_ns)
+            .is_some_and(|step| (1..=MAX_CLOCK_SKEW_NS).contains(&step))
+    }
+
+    /// The refusal of an effect that needs the book's time.
+    #[must_use]
+    pub fn refusal(&self) -> Refusal {
+        let latest = fa_time::UtcInstant::from_unix_ns(self.latest.observed_utc_ns);
+        Refusal::new(
+            code::CLOCK_GAP,
+            exit::REFUSAL,
+            format!(
+                "the book's clock was last confirmed at {}; its latest reading, {latest}, is {} days later, and a reading confirms itself over at most {} days, so nothing runs on it",
+                fa_time::UtcInstant::from_unix_ns(self.corroborated.observed_utc_ns),
+                self.days(),
+                MAX_CLOCK_SKEW_NS / NS_PER_DAY,
+            ),
+            "plan §7.1a (a clock gap longer than max_clock_skew_ns ends only when a person confirms it)",
+            format!(
+                "if {latest} is right, a person runs fa schedule confirm-clock --reason <why>, then fa sweep now; if it is wrong, correct this host's clock and run fa sweep now"
+            ),
+        )
+        .at("entry", format!("{:032x}", self.latest.entry.0))
+    }
+}
+
+/// Where the book's clock has stopped at head (or at `at`), if it has.
+pub fn clock_gap<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: Option<CommitSeq>,
+) -> Result<Option<ClockGap>, KernelError> {
+    Ok(ClockGap::between(
+        latest_corroborated_tick(db, at)?,
+        latest_tick_at(db, at)?,
+    ))
+}
+
+/// Why no automatic effect may take its time from `tick`, which is not
+/// corroborated: the clock gap it stands behind, or its own reading.
+pub(crate) fn no_corroborated_time<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: Option<CommitSeq>,
+    tick: Tick,
+) -> Result<Refusal, KernelError> {
+    Ok(match clock_gap(db, at)? {
+        Some(gap) if gap.latest == tick => gap.refusal(),
+        _ => uncorroborated(tick),
+    })
+}
+
+/// A confirmation that ends no gap records nothing.
+fn no_gap_to_confirm(gap: Option<ClockGap>, observed_utc_ns: u64) -> Refusal {
+    Refusal::new(
+        code::NO_CLOCK_GAP,
+        exit::REFUSAL,
+        match gap {
+            None => "the book's clock has no gap to confirm".to_string(),
+            Some(gap) => format!(
+                "this host's clock reads {}, which does not follow the book's latest reading, {}, by at most {} days",
+                fa_time::UtcInstant::from_unix_ns(observed_utc_ns),
+                fa_time::UtcInstant::from_unix_ns(gap.latest.observed_utc_ns),
+                MAX_CLOCK_SKEW_NS / NS_PER_DAY,
+            ),
+        },
+        "plan §7.1a (a person confirms the reading that revealed the gap, with a second one)",
+        "run fa sweep now, which records this host's clock; confirm only if it then refuses with FA-REF-217",
+    )
+}
+
 /// The automatic-effects rule for `tick`, the book's latest at head: a
 /// sweep's transaction then witnesses that it is still the latest.
 pub(crate) fn corroborated_at_head<V: asupersync::fs::Vfs + Clone>(
@@ -378,7 +494,7 @@ pub(crate) fn corroborated_at_head<V: asupersync::fs::Vfs + Clone>(
     if tick_corroborated(&row, tick)? {
         Ok(Ok(()))
     } else {
-        Ok(Err(uncorroborated(tick)))
+        Ok(Err(no_corroborated_time(db, None, tick)?))
     }
 }
 
@@ -598,8 +714,9 @@ pub fn due_holds_with_witness<V: asupersync::fs::Vfs + Clone>(
 #[derive(Clone, Debug)]
 pub struct TickRequest {
     pub observed_utc_ns: u64,
-    /// `TimeEvidence.source`; the kernel admits [`SOURCE_DAEMON_CLOCK`] and
-    /// [`SOURCE_COMMAND_CLOCK`].
+    /// `TimeEvidence.source`; the kernel admits [`SOURCE_DAEMON_CLOCK`],
+    /// [`SOURCE_COMMAND_CLOCK`] and, from a person who closes a
+    /// [`ClockGap`], [`SOURCE_CONFIRMED_CLOCK`].
     pub source: u8,
     pub monotonic_ok: bool,
     pub principal_ref: VId,
@@ -677,23 +794,46 @@ pub(crate) fn conflict(what: &str, detail: impl core::fmt::Display) -> Refusal {
 /// uncorroborated tick when recording another uncorroborated tick with no
 /// corroborated tick yet, FA-REF-094). An observation jumping beyond the
 /// previous anchor by more than `max_clock_skew_ns` is recorded with
-/// `monotonic_ok = false` (fa-psz).
+/// `monotonic_ok = false` (fa-psz). A [`SOURCE_CONFIRMED_CLOCK`] tick is the
+/// exception a person makes: it is admitted only where a [`ClockGap`] stands
+/// and only when it follows the gap's latest tick within the same limit
+/// (FA-REF-218), and it becomes the new corroborated baseline (fa-r8zg.56).
 pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     req: TickRequest,
 ) -> Outcome<Ticked> {
-    if !matches!(req.source, SOURCE_DAEMON_CLOCK | SOURCE_COMMAND_CLOCK) {
+    if !matches!(
+        req.source,
+        SOURCE_DAEMON_CLOCK | SOURCE_COMMAND_CLOCK | SOURCE_CONFIRMED_CLOCK
+    ) {
         return Ok(Err(Refusal::new(
             code::CLASS_NOT_IMPLEMENTED,
             exit::REFUSAL,
             format!(
-                "tick source {} is registered but the kernel admits only DaemonClock (0) and CommandClock (3)",
+                "tick source {} is registered but the kernel admits only DaemonClock (0), CommandClock (3) and ConfirmedClock (4)",
                 req.source
             ),
             "plan §7.1a (TimeEvidence sources), Appendix H R-HLC",
             "journal the daemon's or the command's own clock observation; AuthorityDocument and SubstrateMarker ticks land with their evidence rules",
+        )));
+    }
+    let confirmed = req.source == SOURCE_CONFIRMED_CLOCK;
+    if confirmed
+        && (req.capability.profile() != Profile::Human
+            || req.capability.operator_kind() != fa_policy::OperatorKind::Human)
+    {
+        return Ok(Err(Refusal::new(
+            code::CAPABILITY,
+            exit::SAFETY,
+            format!(
+                "only a person confirms a clock gap; this request runs under a {} capability operated by a {}",
+                req.capability.profile().name(),
+                req.capability.operator_kind().name(),
+            ),
+            "plan §7.1a (a clock gap longer than max_clock_skew_ns ends only when a person confirms it)",
+            "ask a person who holds witness to run fa schedule confirm-clock --reason <why>",
         )));
     }
     let initial_proposal = tick_proposal(book, &req);
@@ -792,11 +932,19 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
         let _ = txn.vertex(db, corr.entry)?;
     }
     let mut effective_req = req.clone();
-    effective_req.monotonic_ok = effective_monotonic_ok(
-        effective_req.observed_utc_ns,
-        effective_req.monotonic_ok,
-        prev_corroborated.or(latest),
-    );
+    if confirmed {
+        let gap = ClockGap::between(prev_corroborated, latest);
+        if !gap.is_some_and(|gap| gap.ends_at(req.observed_utc_ns)) {
+            txn.abort();
+            return Ok(Err(no_gap_to_confirm(gap, req.observed_utc_ns)));
+        }
+    } else {
+        effective_req.monotonic_ok = effective_monotonic_ok(
+            effective_req.observed_utc_ns,
+            effective_req.monotonic_ok,
+            prev_corroborated.or(latest),
+        );
+    }
     let baseline = prev_corroborated.or(if effective_req.monotonic_ok {
         None
     } else {
@@ -810,15 +958,14 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
             code::TICK_ORDER,
             exit::REFUSAL,
             format!(
-                "tick {} ns does not follow the book's latest tick {} ns (entry {:032x})",
-                effective_req.observed_utc_ns, prev.observed_utc_ns, prev.entry.0
+                "this clock reading, {}, is not later than the book's latest clock record, {}",
+                fa_time::UtcInstant::from_unix_ns(effective_req.observed_utc_ns),
+                fa_time::UtcInstant::from_unix_ns(prev.observed_utc_ns),
             ),
             "plan §7.1a (ticks are strictly increasing; a rollback is refused)",
-            format!(
-                "journal an observation later than {} ns; a clock that stepped back is an operational incident, not a tick",
-                prev.observed_utc_ns
-            ),
-        )));
+            "compare this host's clock with the real date and correct it if it is wrong; if it is right, the book once recorded a time ahead of it, and until that time passes fa sweep now --no-tick sweeps under the book's latest clock record",
+        )
+        .at("clock_record", format!("{:032x}", prev.entry.0))));
     }
     let proposal = tick_proposal(book, &effective_req);
     let proposal_digest = proposal.proposal_digest()?;
@@ -908,9 +1055,11 @@ fn recorded_tick<V: asupersync::fs::Vfs + Clone>(
         ).at("entry", format!("{:032x}", row.vid.0))));
     }
     let mut adjusted = req.clone();
-    let prev_anchor = tick_before(db, row.created_at)?;
-    adjusted.monotonic_ok =
-        effective_monotonic_ok(req.observed_utc_ns, req.monotonic_ok, prev_anchor);
+    if req.source != SOURCE_CONFIRMED_CLOCK {
+        let prev_anchor = tick_before(db, row.created_at)?;
+        adjusted.monotonic_ok =
+            effective_monotonic_ok(req.observed_utc_ns, req.monotonic_ok, prev_anchor);
+    }
     let proposal = tick_proposal(book, &adjusted);
     let stored = decode_entry(row)?;
     match recorded_or_conflict(row, &stored, &proposal, &book.seal_key, Identity::Key)? {
@@ -1312,7 +1461,8 @@ pub fn preflight_indexed_sweep<V: asupersync::fs::Vfs + Clone>(
 /// rerun sweeps the same holds. Refusals: a batch bound outside `1..=max_batch_entries`, a
 /// capability that is not the `System` principal's or lacks `post`, an
 /// expired capability, a latest tick its source's monotonic clock did not
-/// corroborate (FA-REF-144, [`corroborated_at_head`]), or a conflict (a hold
+/// corroborate (FA-REF-144, or FA-REF-217 over a [`ClockGap`];
+/// [`corroborated_at_head`]), or a conflict (a hold
 /// resolved concurrently — its identity was taken — or a witness moved):
 /// rerun the sweep.
 pub async fn sweep_batch<V: asupersync::fs::Vfs + Clone>(
@@ -3442,6 +3592,181 @@ mod tests {
                     .expect("bulk write");
             }
         }
+    }
+
+    const DAY: u64 = NS_PER_DAY;
+
+    fn person() -> Capability {
+        Capability::embedded(VId(7), &["witness"]).unwrap()
+    }
+
+    impl SweepTestEnv {
+        /// One tick from `source`, corroborated by its own host's timer.
+        fn tick_from(
+            &mut self,
+            source: u8,
+            ns: u64,
+            key: &[u8],
+            capability: Capability,
+        ) -> Result<Ticked, Refusal> {
+            let req = TickRequest {
+                observed_utc_ns: ns,
+                source,
+                monotonic_ok: true,
+                principal_ref: capability.holder(),
+                capability,
+                idempotency_key: key.to_vec(),
+                description: self.seal("tick"),
+            };
+            let ctx = self.ctx();
+            self.runtime
+                .block_on(record_tick(&mut self.db, &ctx, &self.book, req))
+                .expect("kernel")
+        }
+
+        fn confirm(&mut self, ns: u64, key: &[u8]) -> Result<Ticked, Refusal> {
+            self.tick_from(SOURCE_CONFIRMED_CLOCK, ns, key, person())
+        }
+
+        /// How many holds one expiry sweep releases, or its refusal code.
+        fn expire(&mut self) -> Result<usize, &'static str> {
+            let system = crate::rows::system_principal(self.book.book_id);
+            let request = SweepRequest {
+                principal_ref: system,
+                capability: Capability::new(system, Profile::System, &[Op::Post], VId(7)).unwrap(),
+                max_batch: 64,
+            };
+            let ctx = self.ctx();
+            let seal_key = self.book.seal_key.clone();
+            let mut describe = |text: &str| {
+                Ok(Erasable::seal(
+                    &text.to_string(),
+                    None,
+                    &seal_key,
+                    [0x22; 32],
+                    [0x33; 24],
+                ))
+            };
+            self.runtime
+                .block_on(sweep_batch(
+                    &mut self.db,
+                    &ctx,
+                    &self.book,
+                    &request,
+                    &mut describe,
+                ))
+                .expect("kernel")
+                .map(|batch| batch.map_or(0, |batch| batch.expired.len()))
+                .map_err(|refusal| refusal.code)
+        }
+
+        fn baseline(&self) -> Option<Tick> {
+            latest_corroborated_tick(&self.db, None).unwrap()
+        }
+    }
+
+    /// fa-r8zg.56: a book left alone for 400 days could never get a
+    /// corroborated tick again. The first reading reveals the gap, and only a
+    /// person's second one ends it; from there the clock runs as before.
+    #[test]
+    fn a_gap_longer_than_the_skew_limit_needs_a_confirmed_second_tick() {
+        let mut env = SweepTestEnv::new();
+        let t0 = 1_773_532_800_000_000_000_u64;
+        let before = env.record_tick_at(t0, b"last-year").tick;
+        env.post_timed_hold(DAY, b"held-over-the-gap");
+
+        let late = t0 + 400 * DAY;
+        let first = env.record_tick_at(late, b"first-reading").tick;
+        let gap = clock_gap(&env.db, None).unwrap().expect("a clock gap");
+        eprintln!(
+            "previous anchor {} ns, new tick {} ns, gap {} days, stopped",
+            gap.corroborated.observed_utc_ns,
+            gap.latest.observed_utc_ns,
+            gap.days()
+        );
+        assert_eq!((gap.corroborated, gap.latest), (before, first));
+        assert_eq!(gap.days(), 400);
+        assert_eq!(env.expire(), Err(code::CLOCK_GAP));
+
+        // No later reading ends it by itself, a command's no more than the
+        // daemon's.
+        env.record_tick_at(late + 1, b"second-reading");
+        let command = env
+            .tick_from(SOURCE_COMMAND_CLOCK, late + 2, b"command", person())
+            .unwrap()
+            .tick;
+        assert_eq!(env.baseline(), Some(before));
+        assert_eq!(env.expire(), Err(code::CLOCK_GAP));
+
+        // Planted: nobody but a person confirms, and only with a reading
+        // that follows the latest one within the limit. Nothing is written.
+        let head = env.db.frontier().unwrap();
+        let system = crate::rows::system_principal(env.book.book_id);
+        let agent = person()
+            .with_operator_kind(fa_policy::OperatorKind::Agent)
+            .unwrap();
+        for capability in [
+            Capability::new(system, Profile::System, &[Op::Witness], VId(7)).unwrap(),
+            agent,
+        ] {
+            let refusal = env
+                .tick_from(SOURCE_CONFIRMED_CLOCK, late + 3, b"nobody", capability)
+                .unwrap_err();
+            assert_eq!(
+                (refusal.code, refusal.exit),
+                (code::CAPABILITY, exit::SAFETY),
+                "{refusal}"
+            );
+        }
+        for ns in [
+            before.observed_utc_ns + 1,
+            command.observed_utc_ns,
+            command.observed_utc_ns + MAX_CLOCK_SKEW_NS + 1,
+        ] {
+            let refusal = env.confirm(ns, b"wrong-reading").unwrap_err();
+            assert_eq!(refusal.code, code::NO_CLOCK_GAP, "{refusal}");
+        }
+        assert_eq!(env.db.frontier().unwrap(), head);
+        assert_eq!(env.expire(), Err(code::CLOCK_GAP));
+
+        let confirmed = env.confirm(late + 3, b"it-was-a-year").unwrap();
+        assert_eq!(env.baseline(), Some(confirmed.tick));
+        assert_eq!(clock_gap(&env.db, None).unwrap(), None);
+        assert_eq!(env.expire(), Ok(1));
+        assert_eq!(env.expire(), Ok(0));
+
+        // Repeating the request is its recorded outcome; there is no gap
+        // left for another; ordinary ticks corroborate themselves again.
+        let again = env.confirm(late + 3, b"it-was-a-year").unwrap();
+        assert!(again.already_recorded);
+        assert_eq!(again.tick, confirmed.tick);
+        let refusal = env.confirm(late + 4, b"once-more").unwrap_err();
+        assert_eq!(refusal.code, code::NO_CLOCK_GAP, "{refusal}");
+        let next = env.record_tick_at(late + DAY, b"next-day").tick;
+        assert_eq!(env.baseline(), Some(next));
+    }
+
+    /// fa-r8zg.56, planted: a host whose clock is years ahead agrees with
+    /// itself every time it is read. Its readings move nothing, and the
+    /// first honest one afterwards counts at once (fa-psz).
+    #[test]
+    fn two_agreeing_far_future_ticks_without_confirmation_move_nothing() {
+        let mut env = SweepTestEnv::new();
+        let t0 = 1_773_532_800_000_000_000_u64;
+        let honest = env.record_tick_at(t0, b"honest").tick;
+        env.post_timed_hold(2 * DAY, b"must-not-expire-early");
+        let ahead = t0 + 3_000 * DAY;
+        for (step, key) in [b"ahead-1", b"ahead-2"].into_iter().enumerate() {
+            env.record_tick_at(ahead + step as u64, key);
+            assert_eq!(env.baseline(), Some(honest));
+            assert_eq!(env.expire(), Err(code::CLOCK_GAP));
+        }
+        let corrected = env.record_tick_at(t0 + DAY, b"clock-corrected").tick;
+        assert_eq!(env.baseline(), Some(corrected));
+        assert_eq!(clock_gap(&env.db, None).unwrap(), None);
+        assert_eq!(env.expire(), Ok(0), "the hold has a day left");
+        env.record_tick_at(t0 + 2 * DAY, b"its-deadline");
+        assert_eq!(env.expire(), Ok(1));
     }
 
     #[test]

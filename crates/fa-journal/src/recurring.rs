@@ -1564,7 +1564,7 @@ fn authenticate_close_tick<V: Vfs + Clone>(
             ..
         }) if observed_utc_ns == tick.observed_utc_ns
     ) {
-        return Ok(Err(crate::sweep::uncorroborated(tick)));
+        return Ok(Err(crate::sweep::no_corroborated_time(db, Some(at), tick)?));
     }
     let time_zone = crate::genesis::read_book_spec_at(db, at)?
         .and_then(|spec| spec.time_zone_policy)

@@ -608,6 +608,13 @@ pub mod code {
     /// did not corroborate (`monotonic_ok` false): automatic effects take
     /// time only from a corroborated committed tick (CobaltGull 3599).
     pub const TICK_UNCORROBORATED: &str = "FA-REF-144";
+    /// The latest tick lies more than `max_clock_skew_ns` after the last
+    /// corroborated one, so no later reading can corroborate itself: a
+    /// person has to confirm the gap (plan §7.1a, `fa-r8zg.56`).
+    pub const CLOCK_GAP: &str = "FA-REF-217";
+    /// A confirmation of a clock gap where the book's clock has none, or
+    /// whose own reading does not follow the latest one within the limit.
+    pub const NO_CLOCK_GAP: &str = "FA-REF-218";
     /// A leg in a book that declares more than one legal entity names none
     /// (plan §4.1, §5.2: `legal_entity` is a mandatory balancing dimension).
     pub const DIMENSION_MISSING: &str = "FA-REF-005";

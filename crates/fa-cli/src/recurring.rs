@@ -19,6 +19,7 @@ use crate::json::{Json, obj, s};
 
 const HELP: &str = "fa schedule recurring create <name> --template <entry.json|-> --every-months N --month-end PreserveDay|ClampToMonthEnd|LastDayStaysLast [--end YYYY-MM-DD] --dry-run [--plan-out <new-file>]; then create <name> --plan <file|hex|-> --approval <vid>; or list [--as-known-at HEAD|<seq>]; or cancel <name> --reason <text>";
 const SWEEP_USAGE: &str = "fa sweep now --book <dir> [--no-tick] [--json]   (records this host's clock in the book, then releases due holds, mints due reversals and posts due recurring entries; --no-tick sweeps under the latest recorded clock time and records none)";
+const CONFIRM_USAGE: &str = "fa schedule confirm-clock --reason <why> --yes [--as <principal>] --book <dir> [--json]   (a person confirms that the time since the book's last confirmed clock record really passed; records this host's clock under their name. Needed only after FA-REF-217)";
 const FLAGS: &[&str] = &[
     "--account",
     "--source",
@@ -115,8 +116,9 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
         Some("list") => scheduled::list(ctx, args),
         Some("sweep") => sweep(ctx, args),
+        Some("confirm-clock") => confirm_clock(ctx, args),
         _ => Err(usage(
-            "schedule needs list, asset, recurring, recognize or sweep",
+            "schedule needs list, asset, recurring, recognize, sweep or confirm-clock",
             HELP,
         )),
     }
@@ -227,6 +229,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_time::UtcInstant::from_unix_ns(tick.observed_utc_ns),
             match tick_source {
                 Some("command_clock") => "read by a command on its host",
+                Some("confirmed_clock") => "read by a command and confirmed by a person",
                 _ => "read by the daemon",
             }
         );
@@ -300,6 +303,74 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
+/// `fa schedule confirm-clock` (plan 7.1a, `fa-r8zg.56`). One reading more
+/// than 366 days after the last confirmed one proves nothing by itself: a
+/// wrong clock looks the same. A person says the time passed, and why.
+fn confirm_clock(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage("confirm-clock takes no name", CONFIRM_USAGE));
+    }
+    options(args, &["--reason"], false)?;
+    let reason = args.require(
+        "--reason",
+        "why the book went so long without a clock record",
+    )?;
+    if reason.trim().is_empty() {
+        return Err(usage("--reason must not be empty", CONFIRM_USAGE));
+    }
+    let capability = ctx.capability(args, &["read", "witness"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        crate::cli::admit_whole_book_read(
+            book,
+            &capability,
+            &[fa_policy::Op::Witness],
+            "confirming a clock gap",
+        )
+    })?;
+    let gap = book.clock_gap(&capability)??;
+    // The kernel refuses a book without a gap, and anyone but a person.
+    let confirmed = book.confirm_clock_gap(reason, &capability)??;
+    let gap = gap.ok_or_else(|| Fail::Internal("a confirmed clock gap was not read".into()))?;
+    let instant = fa_time::UtcInstant::from_unix_ns;
+    let tick = |tick: fa_journal::Tick| {
+        (
+            s(format!("{:032x}", tick.entry.0)),
+            Json::Int(i128::from(tick.observed_utc_ns)),
+        )
+    };
+    let (last_entry, last_ns) = tick(gap.corroborated);
+    let (first_entry, first_ns) = tick(gap.latest);
+    let (tick_entry, tick_ns) = tick(confirmed.tick);
+    ctx.out.at_book(&book)?;
+    ctx.out.event(
+        "clock_gap_confirmed",
+        vec![
+            ("last_confirmed_entry", last_entry),
+            ("last_confirmed_utc_ns", last_ns),
+            ("first_reading_entry", first_entry),
+            ("first_reading_utc_ns", first_ns),
+            ("gap_days", Json::Int(i128::from(gap.days()))),
+            ("tick_entry", tick_entry),
+            ("tick_utc_ns", tick_ns),
+            (
+                "confirmed_by",
+                s(format!("{:032x}", capability.holder().0)),
+            ),
+            (
+                "recorded_at",
+                Json::Int(i128::from(confirmed.recorded_at.0)),
+            ),
+        ],
+        &format!(
+            "Confirmed: {} days passed after the book's last confirmed clock record ({}). Its clock now stands at {}. Next: fa sweep now",
+            gap.days(),
+            instant(gap.corroborated.observed_utc_ns),
+            instant(confirmed.tick.observed_utc_ns),
+        ),
+    );
+    Ok(())
+}
+
 /// Who read the clock that a tick records.
 fn tick_source(
     book: &fa::Book,
@@ -312,6 +383,7 @@ fn tick_source(
     Ok(match entry.proposal.control {
         Some(fa_model::ControlPayload::TimeTick { source, .. }) => Some(match source {
             fa_journal::sweep::SOURCE_COMMAND_CLOCK => "command_clock",
+            fa_journal::sweep::SOURCE_CONFIRMED_CLOCK => "confirmed_clock",
             _ => "daemon_clock",
         }),
         _ => None,

@@ -165,6 +165,9 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
             // fa-gpd4: sweeping due holds and scheduled reversals exercises
             // the book's intrinsic System principal on the host.
             || (e.verb == "schedule" && e.subcommand.as_deref() == Some("sweep"))
+            // fa-r8zg.56: a person at the host confirms that its clock is
+            // right after a long gap; no agent session may.
+            || (e.verb == "schedule" && e.subcommand.as_deref() == Some("confirm-clock"))
             // fa-4o0: starting a close run and executing its tasks, one at a
             // time or resumably, need Close authority and independent
             // approvals outside both launch templates; sessions inspect a

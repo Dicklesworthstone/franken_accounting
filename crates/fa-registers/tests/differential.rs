@@ -827,6 +827,11 @@ fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit() {
 }
 
 #[test]
+fn ticks_with_long_gaps_agree_with_the_reference() {
+    timed_sweeps::ticks_with_long_gaps_agree_with_the_reference();
+}
+
+#[test]
 fn kernel_and_oracle_agree_on_scheduled_reversals() {
     timed_sweeps::kernel_and_oracle_agree_on_scheduled_reversals();
 }
@@ -1073,9 +1078,9 @@ fn planted_u64_max_and_far_future_skew_ticks_do_not_brick_time_axis() {
     );
 
     // Sweeps refuse under the uncorroborated tick.
-    let r = kernel_sweep(&mut k, 2).expect_err("uncorroborated sweep refused");
-    assert_eq!(r.code, "FA-REF-144");
-    assert_eq!(oracle.sweep_batch(2), Err("FA-REF-144"));
+    let r = kernel_sweep(&mut k, 2).expect_err("sweep over a clock gap refused");
+    assert_eq!(r.code, "FA-REF-217");
+    assert_eq!(oracle.sweep_batch(2), Err("FA-REF-217"));
 
     // A timed hold posted after the uncorroborated jump still anchors on the
     // latest corroborated tick (1_000), and Posts on hold A (deadline 1_020)

@@ -661,7 +661,7 @@ name = "TICK_ORDER"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §7.1a (ticks are strictly increasing; a rollback is refused)"
-fix = "journal an observation later than {latest} ns; a clock that stepped back is an operational incident, not a tick"
+fix = "compare this host's clock with the real date and correct it if it is wrong; if it is right, the book once recorded a time ahead of it, and until that time passes fa sweep now --no-tick sweeps under the book's latest clock record"
 
 [[refusal]]
 code = "FA-REF-095"
@@ -1002,6 +1002,23 @@ owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §5.4, §7.1a, §7.6 (automatic effects take time only from a corroborated committed tick)"
 fix = "run fa sweep now, which reads this host's clock twice and journals a TimeEvidence tick before it sweeps, or let a fad started with --bootstrap-system do it; a library caller that holds a clock journals a newer tick that its monotonic clock corroborates (Book::record_tick or AsyncBook::record_tick with monotonic_ok true, by the caller that holds the clock), then rerun the sweep under it (Book::sweep or AsyncBook::sweep)"
+
+# ---- A stopped book clock (fa-r8zg.56, 217–218) ------------------------------
+[[refusal]]
+code = "FA-REF-217"
+name = "CLOCK_GAP"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §7.1a (a clock gap longer than max_clock_skew_ns ends only when a person confirms it)"
+fix = "compare the reading in the message with the real date; if it is right, a person who holds witness runs fa schedule confirm-clock --reason <why>, then fa sweep now; if it is wrong, correct this host's clock and run fa sweep now"
+
+[[refusal]]
+code = "FA-REF-218"
+name = "NO_CLOCK_GAP"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §7.1a (a person confirms the reading that revealed the gap, with a second one)"
+fix = "run fa sweep now, which records this host's clock; confirm only if it then refuses with FA-REF-217"
 
 # ---- Shared daily capability spending (fa-llx, 166–167) ----------------------
 [[refusal]]

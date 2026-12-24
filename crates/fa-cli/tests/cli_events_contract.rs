@@ -1653,6 +1653,23 @@ fn check_statement_package(dir: &Path, book: &Path, run: &mut impl FnMut(&[&str]
     );
 }
 
+/// Record a corroborated clock reading at `instant` through the kernel, as a
+/// sweep run then would have (fa-r8zg.56).
+fn record_old_tick(book: &Path, instant: &str) {
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let mut opened = fa::Book::open_dir(book, keys, fa::Entropy::production()).unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    let witness = fa_policy::Capability::embedded(fgdb_types::VId(7), &["witness"]).unwrap();
+    let observed = fa_time::UtcInstant::parse(instant).unwrap();
+    runtime
+        .block_on(opened.record_tick(&cx, observed.unix_ns(), true, &witness))
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let reg = registry().expect("verbs.toml");
@@ -6718,6 +6735,40 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         .concat(),
     );
     run_assets(&["schedule", "asset", "register"]);
+
+    // fa-r8zg.56: a book whose last confirmed clock record is more than a
+    // year old waits for a person to confirm the gap.
+    let dormant = dir.join("dormant");
+    let mut run_dormant = |args: &[&str]| -> (i32, String) {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (code, out, _) = fa(Some(dormant.as_path()), &argv);
+        seen.extend(check_robot_output(&argv, code, &out));
+        (code, out)
+    };
+    let (code, out) = run_dormant(&[
+        "book",
+        "create",
+        "--name",
+        "Dormant Co",
+        "--time-zone",
+        "UTC",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    record_old_tick(&dormant, "2025-06-01T12:00:00Z");
+    // The sweep records this host's clock, which reveals the gap.
+    run_dormant(&["sweep", "now"]);
+    let (code, out) = run_dormant(&[
+        "schedule",
+        "confirm-clock",
+        "--reason",
+        "The company was dormant",
+        "--as",
+        "alice",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(int(&doc(&out), "gap_days") > Some(366), "{out}");
 
     // The daemon's frames and its own output are fad's to emit (crates/fad tests).
     let declared: BTreeSet<String> = reg

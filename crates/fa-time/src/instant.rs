@@ -245,19 +245,23 @@ impl InstantResolution {
         if sources
             .iter()
             .flatten()
-            .any(|source| !matches!(source, 0 | 3))
+            .any(|source| !matches!(source, 0 | 3 | 4))
         {
             return "unsupported_source";
         }
         let corroborated =
             self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok);
         // A command corroborates only its own two samples, so a bracket with
-        // one of its ticks is graded as a command's.
-        match (sources.contains(&Some(3)), corroborated) {
-            (false, true) => "corroborated_daemon_clock",
-            (false, false) => "uncorroborated_daemon_clock",
-            (true, true) => "corroborated_command_clock",
-            (true, false) => "uncorroborated_command_clock",
+        // one of its ticks is graded as a command's. A tick a person
+        // confirmed across a clock gap rests on that person's word.
+        let confirmed = sources.contains(&Some(4));
+        match (confirmed, sources.contains(&Some(3)), corroborated) {
+            (true, _, true) => "corroborated_confirmed_clock",
+            (true, _, false) => "uncorroborated_confirmed_clock",
+            (false, false, true) => "corroborated_daemon_clock",
+            (false, false, false) => "uncorroborated_daemon_clock",
+            (false, true, true) => "corroborated_command_clock",
+            (false, true, false) => "uncorroborated_command_clock",
         }
     }
 }
@@ -389,7 +393,7 @@ pub fn resolve_instant_with_genesis(
                 });
             }
         }
-        if !matches!(tick.source, 0 | 3) {
+        if !matches!(tick.source, 0 | 3 | 4) {
             return Err(InstantResolutionError::UnsupportedSource {
                 recorded_at: tick.recorded_at,
                 source: tick.source,
@@ -740,6 +744,12 @@ mod tests {
         assert_eq!(weaker.source_grade(), "uncorroborated_command_clock");
         let before = resolve_instant(&[lower, command], 105, 12).unwrap();
         assert_eq!(before.source_grade(), "corroborated_daemon_clock");
+        // A person's confirmation outranks both as the thing relied on.
+        command.monotonic_ok = true;
+        let mut confirmed = tick(14, 120);
+        confirmed.source = 4;
+        let relied_on = resolve_instant(&[lower, command, confirmed], 115, 20).unwrap();
+        assert_eq!(relied_on.source_grade(), "corroborated_confirmed_clock");
         assert_eq!(latest.resolved_seq, 20);
     }
 }

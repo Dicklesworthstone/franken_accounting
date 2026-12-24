@@ -283,7 +283,10 @@ fn entry_info_with_shape<'a>(
                 source: probe.u8("control.source")?,
                 monotonic_ok: probe.present("control.monotonic_ok")?,
             };
-            if tick.source > 3 || tick.observed_utc_ns > MAX_TICK_UTC_NS {
+            if tick.source > 4
+                || (tick.source == 4 && !tick.monotonic_ok)
+                || tick.observed_utc_ns > MAX_TICK_UTC_NS
+            {
                 return Err(failed(
                     "time_history",
                     "TimeTick source or observed UTC nanoseconds exceeds its registered bound",

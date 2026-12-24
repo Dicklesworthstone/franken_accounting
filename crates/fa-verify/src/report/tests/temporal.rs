@@ -387,6 +387,52 @@ fn resealed_instant_brackets_frontier_and_known_at_must_replay() {
     );
 }
 
+/// `fa-r8zg.56`: a tick a person confirmed (source 4) is accepted only where
+/// it closes a clock gap: after an uncorroborated reading beyond the skew
+/// limit, and within the limit of that reading.
+#[test]
+fn a_confirmed_tick_verifies_only_where_it_closes_a_clock_gap() {
+    const CONFIRMED: u8 = 4;
+    const LIMIT: u64 = 31_622_400_000_000_000;
+    let late = 100 + LIMIT + 1;
+    let check = |first: (u64, bool), second: u64, corroborated: bool| {
+        let mut records = schema();
+        records.extend([
+            tick(3, 100, true),
+            record(1, 4, 10, b"before-the-gap", 100, None, None, None),
+            tick(5, first.0, first.1),
+            tick_source(6, second, corroborated, CONFIRMED),
+            record(1, 7, 10, b"after-the-gap", 200, None, None, None),
+        ]);
+        let mut time = selection(second, 7, 7, (6, second, corroborated), None);
+        time.lower.source = CONFIRMED;
+        let (bytes, anchor) = bundle(&records, 7, Selection::AsOf(15), &rows(300, 0));
+        verify_fixture(&with_time(&bytes, &time).0, anchor)
+            .map(|verified| verified.time_selection.unwrap().source_grade())
+            .map_err(|error| error.predicate)
+    };
+    assert_eq!(
+        check((late, false), late + 1, true),
+        Ok("corroborated_confirmed_clock")
+    );
+    assert_eq!(
+        check((late, false), late + LIMIT, true),
+        Ok("corroborated_confirmed_clock")
+    );
+    for (first, second, corroborated, why) in [
+        ((late - 1, false), late, true, "one reading may bridge this"),
+        ((200, true), 300, true, "the clock never stopped"),
+        ((late, false), late + LIMIT + 1, true, "a second gap"),
+        ((late, false), late + 1, false, "it corroborates nothing"),
+    ] {
+        assert_eq!(
+            check(first, second, corroborated),
+            Err("time_history"),
+            "{why}"
+        );
+    }
+}
+
 /// `fa-r8zg.33`: a tick that a command recorded (source 3) selects a prefix
 /// like the daemon's, and one of them in the bracket grades it as a command's.
 #[test]

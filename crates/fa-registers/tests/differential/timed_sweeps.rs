@@ -1700,6 +1700,90 @@ fn open_both(
     minted.len()
 }
 
+/// fa-r8zg.56: random readings whose steps fall on both sides of the skew
+/// limit, half of them confirmed by a person. After each one both engines
+/// name the same verdict, the same corroborated tick and the same clock gap,
+/// and a sweep gets the same answer from both.
+pub(super) fn ticks_with_long_gaps_agree_with_the_reference() {
+    const LIMIT: u64 = fa_model::limits::MAX_CLOCK_SKEW_NS;
+    const DAY: u64 = 86_400_000_000_000;
+    let mut outcomes: BTreeMap<&'static str, u32> = BTreeMap::new();
+    for seed in 1..=4_u64 {
+        let (mut k, mut oracle, _) = setup_with(BUDGETED);
+        let mut rng = Rng(0xC10C_6A90_0000_0000 | seed);
+        for step in 0..40 {
+            let jump = match rng.below(8) {
+                0 => 0,
+                1..=3 => 1 + rng.below(40 * DAY),
+                4 => LIMIT,
+                5 => LIMIT + 1,
+                _ => LIMIT + rng.below(LIMIT),
+            };
+            // A clock that was put right again reads from the last good tick.
+            let from = if rng.chance(40) {
+                oracle.latest_corroborated_tick()
+            } else {
+                oracle.latest_tick()
+            };
+            let ns = from.unwrap_or(1_773_532_800_000_000_000) + jump;
+            let mut request = tick_request(&k, ns, &format!("gap-{seed}-{step}"));
+            let confirmed = rng.chance(50);
+            let model = if confirmed {
+                request.source = fa_journal::sweep::SOURCE_CONFIRMED_CLOCK;
+                oracle.confirm_clock(ns)
+            } else {
+                oracle.record_tick(ns)
+            };
+            let kernel = kernel_tick_raw(&mut k, request);
+            let context =
+                format!("seed {seed} step {step}: {ns} ns, jump {jump}, confirmed {confirmed}");
+            let verdict = match (&kernel, model) {
+                (Ok(_), Ok(_)) if confirmed => "confirmed",
+                (Ok(_), Ok(_)) if oracle.clock_stopped() => "stopped",
+                (Ok(_), Ok(_)) => "recorded",
+                (Err(refusal), Err(code)) => {
+                    assert_eq!(refusal.code, code, "{context}: {refusal}");
+                    code
+                }
+                _ => panic!("{context}: kernel {kernel:?}, reference {model:?}"),
+            };
+            *outcomes.entry(verdict).or_default() += 1;
+            assert_eq!(
+                fa_journal::sweep::latest_corroborated_tick(&k.db, None)
+                    .unwrap()
+                    .map(|tick| tick.observed_utc_ns),
+                oracle.latest_corroborated_tick(),
+                "{context}"
+            );
+            assert_eq!(
+                fa_journal::sweep::clock_gap(&k.db, None).unwrap().is_some(),
+                oracle.clock_stopped(),
+                "{context}"
+            );
+            assert_eq!(
+                kernel_sweep(&mut k, 1)
+                    .map(|batch| batch.is_some())
+                    .map_err(|refusal| refusal.code),
+                oracle.sweep_batch(1).map(|batch| batch.is_some()),
+                "{context}"
+            );
+        }
+    }
+    eprintln!("tick outcomes: {outcomes:?}");
+    for expected in [
+        "recorded",
+        "stopped",
+        "confirmed",
+        "FA-REF-094",
+        "FA-REF-218",
+    ] {
+        assert!(
+            outcomes.get(expected).is_some_and(|count| *count > 0),
+            "{expected} never happened: {outcomes:?}"
+        );
+    }
+}
+
 pub(super) fn kernel_and_oracle_agree_on_scheduled_reversals() {
     let (mut k, mut oracle, periods) = setup_with(BUDGETED);
     oracle.declare_time_zone();

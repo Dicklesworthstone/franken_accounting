@@ -125,6 +125,11 @@ impl Item {
                 Some("no_clock_record" | "clock_not_corroborated")
             )
     }
+
+    /// No sweep helps until a person confirms the gap in the book's clock.
+    pub(crate) fn wants_confirmation(&self) -> bool {
+        self.reason == Some("clock_gap")
+    }
 }
 
 fn clock_detail(reason: ClockWaitReason) -> String {
@@ -139,10 +144,26 @@ fn clock_detail(reason: ClockWaitReason) -> String {
         } => format!(
             "the latest clock record is from {latest_tick_day}; sweep on or after {reverse_on}"
         ),
+        ClockWaitReason::ClockGap(gap) => format!(
+            "the latest clock record says {}, {} days after the last confirmed one; if that is right, a person confirms it, otherwise correct this host's clock and run {SWEEP}",
+            fa_time::UtcInstant::from_unix_ns(gap.latest.observed_utc_ns),
+            gap.days(),
+        ),
     }
 }
 
 const SWEEP: &str = "fa sweep now";
+pub(crate) const CONFIRM_CLOCK: &str = "fa schedule confirm-clock --reason <why>";
+
+/// The command that gives the book the clock record it lacks.
+const fn clock_command(reason: ClockWaitReason) -> &'static str {
+    match reason {
+        ClockWaitReason::ClockGap(_) => CONFIRM_CLOCK,
+        ClockWaitReason::NoClockRecord
+        | ClockWaitReason::ClockNotCorroborated
+        | ClockWaitReason::ClockRecordBeforeDate { .. } => SWEEP,
+    }
+}
 
 /// The command that makes `period` admit postings.
 fn open_command(
@@ -230,7 +251,7 @@ pub(crate) fn unrecorded(
             Stage::Waiting,
             Some(reason.code()),
             Some(clock_detail(*reason)),
-            Some(SWEEP.to_string()),
+            Some(clock_command(*reason).to_string()),
         ),
         status @ ReversalStatus::Blocked { .. } => (
             Stage::Blocked,
@@ -379,7 +400,7 @@ fn recurring(
         Ok(_) => None,
         Err(reason) => Some(reason),
     };
-    item.next = Some(SWEEP.to_string());
+    item.next = Some(wait.map_or(SWEEP, clock_command).to_string());
     if let Some(reason) = wait {
         item.reason = Some(reason.code());
         item.detail = Some(clock_detail(reason));
@@ -474,6 +495,11 @@ pub(super) fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         |stage: Stage| Json::Int(items.iter().filter(|item| item.stage == stage).count() as i128);
     let mut human = vec![match clock {
         Ok(day) => format!("The book's clock has reached {day}."),
+        Err(reason @ ClockWaitReason::ClockGap(_)) => format!(
+            "The book's clock gives no day: {}. {}",
+            clock_detail(reason),
+            super::CONFIRM_USAGE
+        ),
         Err(reason) => format!(
             "The book's clock gives no day: {}. {SWEEP_USAGE}",
             clock_detail(reason)

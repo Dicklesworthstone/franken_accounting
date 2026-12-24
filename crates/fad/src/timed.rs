@@ -19,7 +19,7 @@ use asupersync::types::Time;
 use fa::{AsyncBook, Book, BookError, Capability, Op, Outcome, Profile};
 use fa_cli::json::{Json, obj, s};
 use fa_cli::verbs::Daemon;
-use fa_journal::sweep::SweepIndexAdvance;
+use fa_journal::sweep::{ClockGap, SweepIndexAdvance};
 use fa_journal::{Refusal, ReversalBatch, SweepBatch, SweepReadWitness, Tick, Ticked};
 use fa_model::Id128;
 use fgdb_types::CommitSeq;
@@ -309,6 +309,9 @@ pub struct TimedWork {
     cycles: u64,
     last_tick_utc_ns: Option<u64>,
     last_tick_monotonic_ok: Option<bool>,
+    // The last tick lies too long after the last corroborated one. Only a
+    // person ends that (fa schedule confirm-clock); the daemon never does.
+    clock_gap: Option<ClockGap>,
     error: Option<String>,
     // The last attempt to advance the paged sweep index, and why it failed.
     // A failure never stops the cycle (discovery falls back to the exact
@@ -358,6 +361,7 @@ impl TimedWork {
             cycles: 0,
             last_tick_utc_ns: None,
             last_tick_monotonic_ok: None,
+            clock_gap: None,
             error: None,
             sweep_index_current: None,
             sweep_index_error: None,
@@ -409,6 +413,7 @@ impl TimedWork {
             cycles: 0,
             last_tick_utc_ns: None,
             last_tick_monotonic_ok: None,
+            clock_gap: None,
             error: None,
             sweep_index_current: None,
             sweep_index_error: None,
@@ -564,6 +569,8 @@ impl TimedWork {
             // daemon never moves (clock.rs); only a restart takes a new one.
             if corroborated {
                 Ok(ticked)
+            } else if let Some(gap) = self.clock_gap {
+                Err(TimedError::Refused(gap.refusal()))
             } else {
                 Err(TimedError::Refused(Refusal::new(
                     fa_journal::refusal::code::TICK_UNCORROBORATED,
@@ -737,8 +744,9 @@ impl TimedWork {
         }
         // The kernel can downgrade an observation under its retained clock
         // skew law. Judge the committed evidence, not only the caller's flag.
-        let corroborated =
-            corroborated && book.corroborated_tick_at(cx, ticked.recorded_at)? == Some(ticked.tick);
+        let baseline = book.corroborated_tick_at(cx, ticked.recorded_at)?;
+        let corroborated = corroborated && baseline == Some(ticked.tick);
+        self.clock_gap = ClockGap::between(baseline, Some(ticked.tick));
         self.last_tick_utc_ns = Some(ticked.tick.observed_utc_ns);
         self.last_tick_monotonic_ok = Some(corroborated);
         Ok((ticked, corroborated))
@@ -792,6 +800,10 @@ pub fn status_fields(work: Option<&TimedWork>) -> Vec<(&'static str, Json)> {
             "last_tick_monotonic_ok",
             work.and_then(|w| w.last_tick_monotonic_ok)
                 .map_or(Json::Null, Json::Bool),
+        ),
+        (
+            "clock_gap_days",
+            number(work.and_then(|w| w.clock_gap).map(|gap| gap.days())),
         ),
         (
             "timed_work_error",
@@ -865,10 +877,16 @@ pub fn status_text(work: Option<&TimedWork>) -> String {
         return "timed work disabled".into();
     };
     let mut text = if work.timing_enabled() {
-        let grade = match work.last_tick_monotonic_ok {
-            None => "awaiting first observation",
-            Some(false) => "last tick uncorroborated; no automatic expiry or reversal effects",
-            Some(true) => "last tick corroborated by the local monotonic clock",
+        let grade = match (work.clock_gap, work.last_tick_monotonic_ok) {
+            (Some(gap), _) => format!(
+                "the last tick is {} days after the last confirmed one; no automatic expiry or reversal effects until a person runs fa schedule confirm-clock --reason <why>",
+                gap.days()
+            ),
+            (None, None) => "awaiting first observation".into(),
+            (None, Some(false)) => {
+                "last tick uncorroborated; no automatic expiry or reversal effects".into()
+            }
+            (None, Some(true)) => "last tick corroborated by the local monotonic clock".into(),
         };
         format!(
             "timed work uses trusted-local book-key System bootstrap; interval {} ns, at most {} expiry and {} reversal effects per cycle; {grade}",

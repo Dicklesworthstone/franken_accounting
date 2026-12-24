@@ -366,6 +366,8 @@ const DANGEROUS: &[(&str, Option<&str>, &str)] = &[
     ("capability", Some("revoke"), "always"),
     ("draft", Some("promote"), "always"),
     ("cash-policy", Some("activate"), "always"),
+    // It moves the book's clock on one person's word (fa-r8zg.56).
+    ("schedule", Some("confirm-clock"), "always"),
 ];
 
 /// Every operation the plan calls dangerous has a `[[dangerous]]` row
