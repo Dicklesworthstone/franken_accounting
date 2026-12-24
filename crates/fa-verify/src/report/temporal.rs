@@ -94,14 +94,23 @@ fn observation(r: &mut Reader<'_>) -> Result<TimeObservation, ReportError> {
     })
 }
 
+/// The skew limit of plan §7.1a over the recorded ticks, in recorded order.
+///
+/// An ordinary tick (any source but 4) corroborates itself only within the
+/// limit of the last corroborated tick, or of the latest tick while none is
+/// corroborated: the kernel records a tick beyond it as uncorroborated
+/// (`effective_monotonic_ok`, fa-psz). One marked corroborated anyway was
+/// written by a changed producer, and would let a report claim a far-future
+/// instant (fa-fgh6). The first tick has nothing to be measured against.
+///
 /// A person may confirm a tick (source 4) only where the book's clock had
 /// stopped: the tick before it is uncorroborated and lies more than the skew
 /// limit after the last corroborated one, and the confirmed tick follows it
-/// by no more than that limit (plan §7.1a). `ticks` are in recorded order.
-fn confirmations_close_gaps(ticks: &[(TimeObservation, u128)]) -> Result<(), ReportError> {
+/// by no more than that limit.
+fn ticks_respect_skew_limit(ticks: &[(TimeObservation, u128)]) -> Result<(), ReportError> {
     let mut corroborated: Option<u64> = None;
     let mut latest: Option<u64> = None;
-    for (tick, _) in ticks {
+    for (tick, identity) in ticks {
         let within = |from: u64| {
             tick.observed_utc_ns
                 .checked_sub(from)
@@ -114,6 +123,19 @@ fn confirmations_close_gaps(ticks: &[(TimeObservation, u128)]) -> Result<(), Rep
             return Err(failed(
                 "time_history",
                 "a confirmed TimeEvidence tick does not close a clock gap",
+            ));
+        }
+        if tick.source != 4
+            && tick.monotonic_ok
+            && corroborated
+                .or(latest)
+                .is_some_and(|from| tick.observed_utc_ns.saturating_sub(from) > MAX_CLOCK_SKEW_NS)
+        {
+            return Err(failed(
+                "time_history",
+                format!(
+                    "TimeEvidence entry {identity:032x} is marked corroborated, but it lies more than the 366-day skew limit after the tick it follows"
+                ),
             ));
         }
         latest = Some(tick.observed_utc_ns);
@@ -176,7 +198,7 @@ pub(super) fn verify(
         ));
     }
 
-    confirmations_close_gaps(&ticks)?;
+    ticks_respect_skew_limit(&ticks)?;
 
     // A later corroborated observation can retire an earlier uncorroborated
     // forward jump. Compute the suffix minimum in linear work, then validate

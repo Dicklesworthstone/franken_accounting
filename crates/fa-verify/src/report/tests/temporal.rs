@@ -433,6 +433,47 @@ fn a_confirmed_tick_verifies_only_where_it_closes_a_clock_gap() {
     }
 }
 
+/// `fa-fgh6`: the kernel records an ordinary tick that lies more than the
+/// skew limit after the last corroborated one (or after the latest, while
+/// none is) as uncorroborated. A history that marks such a tick corroborated
+/// is refused, naming the entry; the same tick uncorroborated verifies, and so
+/// does one exactly at the limit.
+#[test]
+fn an_ordinary_tick_beyond_the_skew_limit_is_not_accepted_as_corroborated() {
+    const LIMIT: u64 = 31_622_400_000_000_000;
+    let check = |first_corroborated: bool, ns: u64, corroborated: bool| {
+        let mut records = schema();
+        records.extend([
+            tick(3, 100, first_corroborated),
+            record(1, 4, 10, b"before-the-jump", 100, None, None, None),
+            tick(5, ns, corroborated),
+            record(1, 6, 10, b"after-the-jump", 200, None, None, None),
+        ]);
+        let time = selection(ns, 6, 6, (5, ns, corroborated), None);
+        let (bytes, anchor) = bundle(&records, 6, Selection::AsOf(15), &rows(300, 0));
+        verify_fixture(&with_time(&bytes, &time).0, anchor)
+            .map(|verified| verified.time_selection.unwrap().source_grade())
+    };
+    assert_eq!(
+        check(true, 100 + LIMIT, true),
+        Ok("corroborated_daemon_clock")
+    );
+    assert_eq!(
+        check(true, 100 + LIMIT + 1, false),
+        Ok("uncorroborated_daemon_clock")
+    );
+    for first_corroborated in [true, false] {
+        let error = check(first_corroborated, 100 + LIMIT + 1, true).unwrap_err();
+        assert_eq!(error.predicate, "time_history", "{}", error.detail);
+        assert!(
+            error.detail.contains(&format!("{:032x}", identity(5)))
+                && error.detail.contains("366-day skew limit"),
+            "{}",
+            error.detail
+        );
+    }
+}
+
 /// `fa-r8zg.33`: a tick that a command recorded (source 3) selects a prefix
 /// like the daemon's, and one of them in the bracket grades it as a command's.
 #[test]
