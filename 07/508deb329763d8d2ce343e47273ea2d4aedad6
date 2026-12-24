@@ -1,0 +1,18 @@
+tier0 v1
+verdict=pass
+commit=07508deb329763d8d2ce343e47273ea2d4aedad6
+tree=08544ad88cdb4ce62439443fbd41bfa09a6af79d
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=vmi1293453
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+readiness_status=PASS
+readiness_seconds=37
+fmt_status=PASS
+fmt_seconds=119
+check_status=PASS
+check_seconds=6559
+g0_status=PASS
+g0_duration_ms=354172
+log_dir=/var/folders/vt/n2xyn_s51b97_j3yh2qbqcnc0000gn/T//fa-tier0.jdWB5a
+recorded_utc=2026-12-24T09:47:05Z
