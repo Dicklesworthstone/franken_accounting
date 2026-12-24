@@ -410,6 +410,10 @@ fn verify(
 }
 
 fn replace_certificate(bundle: &[u8], certificate: &NativeSubledgerCertificate) -> Vec<u8> {
+    replace_certificate_bytes(bundle, &certificate.canonical_bytes().unwrap())
+}
+
+fn replace_certificate_bytes(bundle: &[u8], certificate: &[u8]) -> Vec<u8> {
     let mut r = Reader::new(bundle);
     let format = r.bytes(64, "format").unwrap();
     let major = r.u16("major").unwrap();
@@ -420,13 +424,15 @@ fn replace_certificate(bundle: &[u8], certificate: &NativeSubledgerCertificate) 
     w.bytes(format)
         .u16(major)
         .u16(minor)
-        .bytes(&certificate.canonical_bytes().unwrap())
+        .bytes(certificate)
         .fixed(&bundle[r.offset()..]);
     w.finish().unwrap()
 }
 
 fn reseal(certificate: &mut NativeSubledgerCertificate) {
-    certificate.digest = domain_digest(DIGEST, &[&certificate.body_bytes().unwrap()]);
+    certificate.digest = certificate
+        .version
+        .digest(&certificate.body_bytes().unwrap());
     assert_eq!(
         NativeSubledgerCertificate::decode(&certificate.canonical_bytes().unwrap()).unwrap(),
         *certificate,
@@ -887,6 +893,11 @@ fn omit_control(bytes: &[u8], wanted: u16) -> Vec<u8> {
 }
 
 fn omit_registry(bytes: &[u8], wanted: &str) -> Vec<u8> {
+    edit_registry(bytes, wanted, None)
+}
+
+/// The bundle with one registry document replaced, or left out.
+fn edit_registry(bytes: &[u8], wanted: &str, replacement: Option<&[u8]>) -> Vec<u8> {
     let (mut r, minor) = records_reader(bytes);
     for _ in 0..r.u32("record count").unwrap() {
         r.u32("proposal length").unwrap();
@@ -921,10 +932,106 @@ fn omit_registry(bytes: &[u8], wanted: &str) -> Vec<u8> {
     let (from, through) = removed.expect("native subledger closure carries the required registry");
     let mut w = Writer::new();
     w.fixed(&bytes[..count_at])
-        .u32(count - 1)
-        .fixed(&bytes[start..from])
-        .fixed(&bytes[through..]);
+        .u32(count - u32::from(replacement.is_none()))
+        .fixed(&bytes[start..from]);
+    if let Some(document) = replacement {
+        w.str(wanted).bytes(document);
+    }
+    w.fixed(&bytes[through..]);
     w.finish().unwrap()
+}
+
+/// fa-xx1c: version 2 binds rows, so a bundle may carry a registry that later
+/// work extended. Version 1 binds whole documents and accepts no other text.
+#[test]
+fn a_bundle_may_carry_later_registries_only_while_the_bound_rows_keep_their_meaning() {
+    let mut f = Fixture::new();
+    f.post("AR", "C-1", Side::Debit, f.usd, 100, b"later-registries");
+    let saved = f.certify("CUSTOMERS", march());
+    let produced = produce(&mut f.book, &saved.certificate);
+    let expected = expectation(&saved.certificate.request().unwrap());
+    let key = f.book.checkpoint_public_key();
+    let canonical = |text: &str| fa_registry::toml::parse(text).unwrap().canonical_bytes();
+    let check = |bundle: &[u8], digest: &[u8; 32]| {
+        verify_report_native_subledger_expected(bundle, &[key], None, None, &expected, Some(digest))
+    };
+    let bundle = &produced.bundle.bytes;
+    let (control_payload, symbols) = registries();
+    let (later_control_payload, later_symbols) = later_registries();
+    let with = |bundle: &[u8], control_payload: &str, symbols: &str| {
+        let bundle = edit_registry(bundle, "control_payload", Some(&canonical(control_payload)));
+        edit_registry(&bundle, "symbols", Some(&canonical(symbols)))
+    };
+    assert_eq!(
+        with(bundle, control_payload, symbols),
+        *bundle,
+        "the bundle carries this executable's own documents"
+    );
+    let later = with(bundle, &later_control_payload, &later_symbols);
+    assert_ne!(later, *bundle);
+    assert_eq!(
+        check(&later, saved.certificate.digest()).unwrap().output,
+        saved.certificate.output()
+    );
+    let renamed = edited(
+        symbols,
+        "[[label]]\nid = 12\nname = \"Party\"",
+        "[[label]]\nid = 12\nname = \"Person\"",
+    );
+    assert!(
+        check(
+            &with(bundle, control_payload, &renamed),
+            saved.certificate.digest()
+        )
+        .is_err(),
+        "a bound row changed its meaning"
+    );
+
+    let ambiguous = edited(
+        control_payload,
+        "\"1:SchemaChange\"",
+        "\"1:SchemaChange\", \"1:Other\"",
+    );
+    let error = check(
+        &with(bundle, &ambiguous, symbols),
+        saved.certificate.digest(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("repeats a variant tag"),
+        "one tag has two meanings: {error}"
+    );
+
+    let digest_of = |bytes: &[u8]| <[u8; 32]>::try_from(&bytes[bytes.len() - 32..]).unwrap();
+    let other = retained_under(&saved.certificate, Version::V2, [7; 32]);
+    assert!(
+        check(
+            &replace_certificate_bytes(bundle, &other),
+            &digest_of(&other)
+        )
+        .is_err(),
+        "the certificate binds other rows than the bundle carries"
+    );
+    let first = retained_under(
+        &saved.certificate,
+        Version::V1,
+        whole_registry_digest().unwrap(),
+    );
+    let bundle = replace_certificate_bytes(bundle, &first);
+    assert_eq!(
+        check(&bundle, &digest_of(&first)).unwrap().output,
+        saved.certificate.output(),
+        "bundles of the first format still verify"
+    );
+    for (control_payload, symbols) in [
+        (later_control_payload.as_str(), symbols),
+        (control_payload, later_symbols.as_str()),
+    ] {
+        assert!(
+            check(&with(&bundle, control_payload, symbols), &digest_of(&first)).is_err(),
+            "version 1 admits exactly the documents it was made with"
+        );
+    }
 }
 
 #[test]

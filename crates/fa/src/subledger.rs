@@ -23,7 +23,8 @@ use crate::{AsyncBook, BookError, Outcome};
 mod certificate;
 pub use certificate::{
     CertifiedNativeSubledger, MAX_NATIVE_SUBLEDGER_CERTIFICATE_BYTES,
-    NATIVE_SUBLEDGER_CERTIFICATE_FORMAT, NativeSubledgerCertificate, NativeSubledgerRequest,
+    NATIVE_SUBLEDGER_CERTIFICATE_FORMAT, NATIVE_SUBLEDGER_CERTIFICATE_FORMAT_V1,
+    NativeSubledgerCertificate, NativeSubledgerRequest,
 };
 
 pub const NATIVE_SUBLEDGER_REPORT_FORMAT: &str = "fa:native-subledger-reconciliation:v1";

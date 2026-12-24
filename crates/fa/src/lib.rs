@@ -490,10 +490,10 @@ pub use statements::{
 };
 pub use subledger::{
     CertifiedNativeSubledger, MAX_NATIVE_SUBLEDGER_CERTIFICATE_BYTES,
-    NATIVE_SUBLEDGER_CERTIFICATE_FORMAT, NATIVE_SUBLEDGER_REPORT_FORMAT, NativeSubledger,
-    NativeSubledgerCertificate, NativeSubledgerKind, NativeSubledgerReconciliation,
-    NativeSubledgerRecorded, NativeSubledgerRequest, NativeSubledgerRow, NativeSubledgerSpec,
-    NativeSubledgerTotal,
+    NATIVE_SUBLEDGER_CERTIFICATE_FORMAT, NATIVE_SUBLEDGER_CERTIFICATE_FORMAT_V1,
+    NATIVE_SUBLEDGER_REPORT_FORMAT, NativeSubledger, NativeSubledgerCertificate,
+    NativeSubledgerKind, NativeSubledgerReconciliation, NativeSubledgerRecorded,
+    NativeSubledgerRequest, NativeSubledgerRow, NativeSubledgerSpec, NativeSubledgerTotal,
 };
 pub use summary::{SummaryGroup, SummaryRequest, SummaryScope, SummaryTrialBalance};
 pub use summary_certificate::{

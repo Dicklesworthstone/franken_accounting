@@ -706,7 +706,10 @@ fn summary_certificate(certificate: &[u8]) -> bool {
 fn native_subledger_certificate(certificate: &[u8]) -> bool {
     let header = || -> Result<bool, fa_model::DecodeError> {
         let mut reader = Reader::new(certificate);
-        if reader.bytes(64, "native subledger format")? != b"fa:native-subledger-certificate:v1" {
+        if !matches!(
+            reader.bytes(64, "native subledger format")?,
+            b"fa:native-subledger-certificate:v1" | b"fa:native-subledger-certificate:v2"
+        ) {
             return Ok(false);
         }
         let source = reader.bytes(MAX_REPORT_BUNDLE_BYTES, "native subledger source")?;

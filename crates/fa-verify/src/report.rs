@@ -1410,6 +1410,7 @@ fn verify_report_with_subledger_inputs(
                 registry::native_subledger::verify(
                     &inputs,
                     &cert.registry_digest,
+                    request.version,
                     &request.registry_digest,
                 )?,
                 BTreeMap::new(),

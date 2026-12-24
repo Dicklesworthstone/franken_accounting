@@ -273,7 +273,9 @@ impl ReportArtifact {
             Artifact::EquityRollForwardDiff(Box::new(
                 crate::EquityRollForwardDiffCertificate::decode(bytes)?,
             ))
-        } else if format == crate::NATIVE_SUBLEDGER_CERTIFICATE_FORMAT {
+        } else if format == crate::NATIVE_SUBLEDGER_CERTIFICATE_FORMAT
+            || format == crate::NATIVE_SUBLEDGER_CERTIFICATE_FORMAT_V1
+        {
             Artifact::NativeSubledger(Box::new(crate::NativeSubledgerCertificate::decode(bytes)?))
         } else if format == crate::EXTERNAL_FEED_CERTIFICATE_FORMAT {
             Artifact::ExternalFeed(Box::new(crate::ExternalFeedCertificate::decode(bytes)?))

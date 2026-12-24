@@ -16,8 +16,33 @@ use super::{
 use crate::codec::{Reader, Writer};
 use crate::envelope::{LeafEnvelope, Leg, proposal_leg_details};
 
-const CERTIFICATE_FORMAT: &[u8] = b"fa:native-subledger-certificate:v1";
-const CERTIFICATE_DIGEST: &[u8] = b"fa:native-subledger-certificate-digest:v1";
+/// What a certificate binds of the control-payload and symbol registries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Version {
+    /// The whole content of both, and of the entry classes.
+    V1,
+    /// Only the rows a reconciliation relies on.
+    V2,
+}
+
+impl Version {
+    const ALL: [Self; 2] = [Self::V1, Self::V2];
+
+    fn format(self) -> &'static [u8] {
+        match self {
+            Self::V1 => b"fa:native-subledger-certificate:v1",
+            Self::V2 => b"fa:native-subledger-certificate:v2",
+        }
+    }
+
+    fn digest_domain(self) -> &'static [u8] {
+        match self {
+            Self::V1 => b"fa:native-subledger-certificate-digest:v1",
+            Self::V2 => b"fa:native-subledger-certificate-digest:v2",
+        }
+    }
+}
+
 const OUTPUT_FORMAT: &[u8] = b"fa:native-subledger-reconciliation:v1";
 const DESIGNATION_FORMAT: &[u8] = b"fa:native-subledger:v1";
 const PARTY_DIMENSION: u32 = 12;
@@ -82,6 +107,7 @@ pub struct VerifiedNativeSubledger {
 }
 
 pub(super) struct Certificate<'a> {
+    pub version: Version,
     pub source: &'a [u8],
     pub request: NativeSubledgerRequest,
     pub registry_digest: [u8; 32],
@@ -90,8 +116,11 @@ pub(super) struct Certificate<'a> {
 }
 
 pub(super) fn recognizes(bytes: &[u8]) -> bool {
-    bytes.starts_with(&(CERTIFICATE_FORMAT.len() as u32).to_le_bytes())
-        && bytes.get(4..4 + CERTIFICATE_FORMAT.len()) == Some(CERTIFICATE_FORMAT)
+    Version::ALL.into_iter().any(|version| {
+        let format = version.format();
+        bytes.starts_with(&(format.len() as u32).to_le_bytes())
+            && bytes.get(4..4 + format.len()) == Some(format)
+    })
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
@@ -102,12 +131,16 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         ));
     }
     let mut r = Reader::new(bytes);
-    if r.bytes(64, "native_subledger.format")? != CERTIFICATE_FORMAT {
+    let format = r.bytes(64, "native_subledger.format")?;
+    let Some(version) = Version::ALL
+        .into_iter()
+        .find(|version| version.format() == format)
+    else {
         return Err(failed(
             "supported_report",
             "unsupported native subledger certificate",
         ));
-    }
+    };
     let source = r.bytes(MAX_REPORT_BUNDLE_BYTES, "native_subledger.source")?;
     let request = NativeSubledgerRequest {
         code: text(&mut r, 64, "native_subledger.code")?.into(),
@@ -137,7 +170,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
     r.finish("native subledger certificate")?;
     let body = &bytes[..bytes.len() - 32];
     if hash_parts(
-        CERTIFICATE_DIGEST,
+        version.digest_domain(),
         &[&(body.len() as u32).to_le_bytes(), body],
     ) != digest
     {
@@ -147,6 +180,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         ));
     }
     Ok(Certificate {
+        version,
         source,
         request,
         registry_digest,
@@ -634,16 +668,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn outer_digest_and_recipient_question_are_separate_checks() {
-        let expected = NativeSubledgerRequest {
+    fn question() -> NativeSubledgerRequest {
+        NativeSubledgerRequest {
             code: "AR".into(),
             control_account: 42,
             effective_through: 365,
             known_at: 12,
-        };
+        }
+    }
+
+    /// A certificate in `version`'s format, sealed with `domain`'s digest.
+    fn sealed(version: Version, domain: Version) -> Writer {
+        let expected = question();
         let mut w = Writer::default();
-        w.bytes(CERTIFICATE_FORMAT)
+        w.bytes(version.format())
             .bytes(b"nested source")
             .bytes(expected.code.as_bytes())
             .u128(expected.control_account)
@@ -654,10 +692,30 @@ mod tests {
             .fixed(&[2; 32])
             .bytes(OUTPUT_FORMAT);
         let digest = hash_parts(
-            CERTIFICATE_DIGEST,
+            domain.digest_domain(),
             &[&(w.buf.len() as u32).to_le_bytes(), &w.buf],
         );
         w.fixed(&digest);
+        w
+    }
+
+    #[test]
+    fn one_versions_digest_never_vouches_for_the_others_bytes() {
+        for (version, other) in [(Version::V1, Version::V2), (Version::V2, Version::V1)] {
+            let bytes = sealed(version, version).buf;
+            assert!(recognizes(&bytes));
+            assert_eq!(decode(&bytes).unwrap().version, version);
+            assert_eq!(
+                decode(&sealed(version, other).buf).err().unwrap().predicate,
+                "certificate_digest"
+            );
+        }
+    }
+
+    #[test]
+    fn outer_digest_and_recipient_question_are_separate_checks() {
+        let expected = question();
+        let mut w = sealed(Version::V2, Version::V2);
         let certificate = decode(&w.buf).unwrap();
         bind_request(&certificate, &expected).unwrap();
         for wrong in [
