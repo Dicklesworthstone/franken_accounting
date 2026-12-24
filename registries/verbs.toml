@@ -1007,7 +1007,7 @@ example = "fa entry show 3f2a… --book ./books/myco --json"
 
 [[verb]]
 name = "doctor"
-summary = "Diagnose what a book needs: the embedded registries, the book directory, key file and writer lease, that the book opens, and that its registers, limit availability and accumulator equal the journal's refold. Every check names its fix."
+summary = "Diagnose what a book needs: the embedded registries, the book directory, key file and writer lease, that the book opens, that this release knows the symbol table the book was created with, and that its registers, limit availability and accumulator equal the journal's refold. Every check names its fix."
 writes = false
 subcommands = []
 flags = []
@@ -2858,7 +2858,7 @@ fields = ["scope:string", "policy_name:string", "policy_version:int", "policy_di
 
 [[event]]
 name = "doctor"
-doc = "`fa doctor`: every check in order (registries, book_dir, keys, writer_lease, book, registers, availability, accumulator), each ok, warn, fail or skipped (what it needs is missing), with what it found and the fix when it is not ok. `healthy` is false when any check failed; the exit is then the first failing check's class and an `error` line follows."
+doc = "`fa doctor`: every check in order (registries, book_dir, keys, writer_lease, book, symbols, registers, projections, availability, accumulator), each ok, warn, fail or skipped (what it needs is missing), with what it found and the fix when it is not ok. `healthy` is false when any check failed; the exit is then the first failing check's class and an `error` line follows."
 fields = ["healthy:bool", "checks:[doctor_check]"]
 
 [[event]]

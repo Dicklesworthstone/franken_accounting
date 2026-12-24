@@ -212,6 +212,33 @@ symbols!(
 /// The domain string of the table digest a book journals at creation.
 pub const SYMBOLS_DIGEST_DOMAIN: &[u8] = b"fa:symbols:v1";
 
+/// The highest ID in each namespace of one published table.
+#[derive(Clone, Copy)]
+struct LastIds {
+    label: u64,
+    relation: u64,
+    property: u64,
+}
+
+/// The published tables that a new relation or property ended, oldest first.
+///
+/// A book keeps the digest of the table it was created with, and its reports
+/// can be certified only while this executable recognises that digest. Labels
+/// may be appended freely. Before a relation or a property is appended, the
+/// last published table goes in here, or no existing book can certify or
+/// replay a report any more. A test fails until that is done.
+///
+/// Tables published before 2026-10-20 had fewer properties and are not here.
+/// No release had been made with them.
+const EARLIER_TABLES: &[LastIds] = &[
+    // Before CloseTask=62 and DEPENDS_ON=38 (94ef9dae0).
+    LastIds {
+        label: 61,
+        relation: 37,
+        property: 69,
+    },
+];
+
 /// The compiled table, resolvable by name in both directions.
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
@@ -270,7 +297,8 @@ impl SymbolTable {
     }
 
     /// `BLAKE3("fa:symbols:v1" ‖ canonical_bytes)` — journaled into the book
-    /// at creation; `fa doctor` fails when the binary's and the book's differ.
+    /// at creation. A certified report compares it with this executable's
+    /// table through [`Self::matches_label_prefix_digest`].
     #[must_use]
     pub fn digest(&self) -> Digest {
         let mut h = Hasher::new();
@@ -279,40 +307,38 @@ impl SymbolTable {
         h.finalize()
     }
 
-    /// Prove the digest of a literal label-ID prefix of this table, including
-    /// the explicit release before CloseTask=62 / DEPENDS_ON=38. Every
-    /// property and earlier relation binding stays unchanged; every retained
-    /// label keeps its exact name and ID. This is a bounded compatibility
-    /// profile, not a decoder for arbitrary registries or a symbol migration.
+    /// Whether `original` is the digest of a table this one only added to: a
+    /// literal label-ID prefix of it, or of one of the [`EARLIER_TABLES`].
+    /// Every symbol such a table has keeps its exact name and ID here. This
+    /// is a bounded compatibility profile, not a decoder for arbitrary
+    /// registries or a symbol migration.
     ///
     /// The caller must authenticate `original` against the book's native
     /// creation record before treating a match as historical evidence. A
     /// mutable digest that happens to match a prefix is not that evidence.
     ///
-    /// There are at most two existing-format hashes per label, for the
-    /// current and pre-close relation tables. There is no search over
-    /// arbitrary subsets of the other symbol namespaces.
+    /// The cost is one hash per label for this table and for each earlier
+    /// one. There is no search over other relation or property subsets.
     #[must_use]
     pub fn matches_label_prefix_digest(&self, original: Digest) -> bool {
-        if self.matches_literal_label_prefix_digest(original) {
-            return true;
-        }
-        // The close-graph release adds exactly CloseTask=62 and
-        // DEPENDS_ON=38. Preserve the existing literal-label-prefix proof
-        // for books born before this pair, without relaxing any old relation
-        // or property binding. In particular, arbitrary relation prefixes
-        // and a CloseTask label without its registered relation are refused.
-        if self.labels.get("CloseTask") != Some(&label::CLOSE_TASK.0)
-            || self.relations.get("DEPENDS_ON") != Some(&relation::DEPENDS_ON.0)
-        {
-            return false;
-        }
-        let mut before_close = self.clone();
-        before_close
-            .labels
-            .retain(|_, id| *id < label::CLOSE_TASK.0);
-        before_close.relations.remove("DEPENDS_ON");
-        before_close.matches_literal_label_prefix_digest(original)
+        self.matches_any(original, EARLIER_TABLES)
+    }
+
+    fn matches_any(&self, original: Digest, earlier: &[LastIds]) -> bool {
+        self.matches_literal_label_prefix_digest(original)
+            || earlier.iter().any(|last| {
+                self.up_to(*last)
+                    .matches_literal_label_prefix_digest(original)
+            })
+    }
+
+    /// The part of this table that existed when `last` were the highest IDs.
+    fn up_to(&self, last: LastIds) -> Self {
+        let mut table = self.clone();
+        table.labels.retain(|_, id| *id <= last.label);
+        table.relations.retain(|_, id| *id <= last.relation);
+        table.properties.retain(|_, id| *id <= last.property);
+        table
     }
 
     fn matches_literal_label_prefix_digest(&self, original: Digest) -> bool {
@@ -523,6 +549,120 @@ mod tests {
             assert!(!current.matches_label_prefix_digest(incompatible.digest()));
         }
         assert!(!current.matches_label_prefix_digest(Digest([0xa5; 32])));
+    }
+
+    fn last_ids(table: &SymbolTable) -> LastIds {
+        let last = |ids: &BTreeMap<String, u64>| ids.values().copied().max().unwrap();
+        LastIds {
+            label: last(&table.labels),
+            relation: last(&table.relations),
+            property: last(&table.properties),
+        }
+    }
+
+    /// The digest of every table committed since the 69th property, oldest
+    /// first, computed from the Git history of `registries/symbols.toml`
+    /// without this module. One table is left out: it stood for three minutes
+    /// on 2026-10-23, before its missing label was added.
+    const PUBLISHED: &[&str] = &[
+        "91867ce486c7036c0cb5b0026a3aca5fc61b2c8a14a09b27681f077ed6f71a82",
+        "8efdcb81b26e35e158e2afef48f2d9d01190b75b8afa0a60744cede9359bbd7f",
+        "044db353f4f33494f43f74cfdc76c7676b24f9e6330aeb07dbb1fa5aed813de3",
+        "dc7e2406436d698aaced4e0a937e1bd5f988df1042ba2da99b6fcd7f277622ce",
+        "d22c12db4e4e19a44af16581a3b6ba09e005d3f175e504c5227f2c742df04c57",
+        "4614fc173397ed23fc6ccdce6c67ab4c0524b2d650e2442b63bdcd942b333631",
+        "cb0e65d635acfbf07d1f153ba0aec531d7005809673ebdb9467f8e2cf6e28e32",
+        "39cc3b40a2f72357193ad6459afc6e25c424b2460f137c6dffbcb265d09c453f",
+        "117756b4223020d93f4ff12be44bfa1a214857fe4ccbebbc83f3574580fab2ba",
+        "f0701f31f43ebf825e62d202d1aabc9fd64c9987617763e294ce499c6d26c104",
+        "433ebbcf9e09f14024d9c849a7597ff26bb0ef6440c0cdf084ecaba85f542a0c",
+        "52df74cc48b3a50c745d983a486d941026b3c47f0ea0c4d3de9a524a1fb93f8d",
+        "89f0e2a484644562855992094cf187838c0030d5e3566bff396fab28dfc485eb",
+        "bbb0659c587c4ed93f9ffc974477f425171e95d025e0a7f2c897b4363c3f6af7",
+        "76a75e6b13f8fd7ce2906b05d67e6374092ce9730b39843deb306ab2eba1f9bf",
+        // Label 68, RuleNoEntry (fa-r8zg.37, 5b933794).
+        "acf1f56bc46c2f3580e05908f1db9e54014acedeb94906a5a773384fc6e77310",
+    ];
+
+    /// fa-rvqb: a forgotten row in [`EARLIER_TABLES`] would leave every
+    /// existing book unable to certify a report, and no other test creates
+    /// its book with an older table.
+    #[test]
+    fn a_new_relation_or_property_needs_the_last_published_table_listed() {
+        let current = SymbolTable::compiled();
+        for published in PUBLISHED {
+            let digest = core::array::from_fn(|i| {
+                u8::from_str_radix(&published[2 * i..2 * i + 2], 16).unwrap()
+            });
+            assert!(
+                current.matches_label_prefix_digest(Digest(digest)),
+                "books created with the table {published} can't certify any more: if a relation or property was added, add the highest IDs of the table before it to EARLIER_TABLES"
+            );
+        }
+        let digest: String = current
+            .digest()
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            PUBLISHED.last(),
+            Some(&digest.as_str()),
+            "the table changed: append the new digest to PUBLISHED and keep the others, because books were created with them"
+        );
+    }
+
+    #[test]
+    fn a_book_keeps_certifying_after_a_relation_and_a_property_are_appended() {
+        let published = SymbolTable::compiled();
+        let last = last_ids(&published);
+        let mut next = published.clone();
+        next.labels.insert("NextLabel".into(), last.label + 1);
+        next.relations
+            .insert("NEXT_RELATION".into(), last.relation + 1);
+        next.properties
+            .insert("next_property".into(), last.property + 1);
+        // Without the row, the published table is not recognised.
+        assert!(!next.matches_label_prefix_digest(published.digest()));
+
+        let listed = [EARLIER_TABLES, &[last]].concat();
+        let before_close = published.up_to(EARLIER_TABLES[0]);
+        for (table, ceiling) in [
+            (&next, last.label + 1),
+            (&published, last.label),
+            (&published, label::CLOSE_TASK.0),
+            (&before_close, label::CLOSE_TASK.0 - 1),
+            (&before_close, 43),
+        ] {
+            let mut born_with = table.clone();
+            born_with.labels.retain(|_, id| *id <= ceiling);
+            assert!(next.matches_any(born_with.digest(), &listed), "{ceiling}");
+        }
+
+        let mut renamed_relation = published.clone();
+        renamed_relation.relations.remove("IN_BATCH");
+        renamed_relation.relations.insert("OTHER".into(), 37);
+        let mut renumbered_relation = published.clone();
+        renumbered_relation
+            .relations
+            .insert("DEPENDS_ON".into(), last.relation + 1);
+        let mut renumbered_property = published.clone();
+        renumbered_property
+            .properties
+            .insert("amount".into(), last.property + 1);
+        // Published only together with the relation and the property.
+        let mut label_alone = published.clone();
+        label_alone
+            .labels
+            .insert("NextLabel".into(), last.label + 1);
+        for incompatible in [
+            renamed_relation,
+            renumbered_relation,
+            renumbered_property,
+            label_alone,
+        ] {
+            assert!(!next.matches_any(incompatible.digest(), &listed));
+        }
     }
 
     #[test]

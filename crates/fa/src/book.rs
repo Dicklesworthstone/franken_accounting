@@ -1181,6 +1181,24 @@ impl Book {
         }))
     }
 
+    /// Whether this executable knows the symbol table the book was created
+    /// with: its own, or one it only added to (plan §4.1 "Symbols"). When it
+    /// does not, no report of the book can be certified or replayed. This is
+    /// certification's own check, the book's creation record included.
+    pub fn knows_symbol_table(&mut self, capability: &fa_policy::Capability) -> Outcome<bool> {
+        if let Err(refusal) = self.prepare_report_history(capability.holder(), capability, None)? {
+            return Ok(Err(refusal));
+        }
+        let head = match self.head(capability)? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(Ok(crate::certificate::knows_symbol_table_at(db, book, head)?))
+        }))
+    }
+
     /// Crate-internal raw head lookup for already-authorized internal paths
     /// (e.g. an internal scratch fork materialized during scenario replay, or
     /// the optimistic CAS cursor after admission in `retain_draft_diff`).

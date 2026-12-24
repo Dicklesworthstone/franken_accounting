@@ -318,6 +318,41 @@ impl RegisterLag {
     }
 }
 
+/// The book's symbol table is this release's, or an earlier form of it
+/// (plan §4.1 "Symbols"). Every other command works without it, so only a
+/// refused certificate would show the difference.
+fn symbols(book: &mut Book, capability: &fa_policy::Capability) -> Check {
+    let known = match book.knows_symbol_table(capability) {
+        Ok(Ok(known)) => known,
+        Ok(Err(refusal)) => {
+            return Check::skipped("symbols", Class::Environment, &refusal.message);
+        }
+        Err(error) => {
+            return Check::not_ok(
+                "symbols",
+                Class::Foundation,
+                Status::Fail,
+                error.to_string(),
+                "fa book info --json repeats the error",
+            );
+        }
+    };
+    if known {
+        return Check::ok(
+            "symbols",
+            Class::Environment,
+            "this release knows the symbol table the book was created with",
+        );
+    }
+    Check::not_ok(
+        "symbols",
+        Class::Environment,
+        Status::Fail,
+        "this release does not know the symbol table the book was created with, so it can't certify or replay a report of this book",
+        "use the newest fa release; if this is the newest, report it as a bug, because every release must know the books of the earlier ones",
+    )
+}
+
 /// The derived state still equals the journal's refold: the checks, and the
 /// watermark lag of every materialized period's register cache (read in the
 /// same pass).
@@ -666,6 +701,11 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         describe(&fail),
                         "check --book and --keys; `fa book info --json` repeats the error",
                     ));
+                    checks.push(Check::skipped(
+                        "symbols",
+                        Class::Environment,
+                        "the book did not open",
+                    ));
                     for name in [
                         "registers",
                         "projections",
@@ -707,6 +747,7 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             book.context().book_id.to_hex()
                         ),
                     ));
+                    checks.push(symbols(&mut book, &capability));
                     checks.extend(derived_state(&mut book, &capability).0);
                     match book.audit_unsupported_unit_cutovers(&capability) {
                         Ok(Ok(findings)) if !findings.is_empty() => {

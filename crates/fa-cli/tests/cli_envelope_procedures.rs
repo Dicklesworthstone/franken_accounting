@@ -3327,6 +3327,7 @@ fn doctor_reports_every_check_and_its_fix_and_exits_with_the_first_failure() -> 
             "keys",
             "writer_lease",
             "book",
+            "symbols",
             "registers",
             "projections",
             "assets",

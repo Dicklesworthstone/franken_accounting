@@ -2488,6 +2488,22 @@ pub(crate) fn context_at<V: Vfs + Clone>(
     Ok(HistoricalContext { book: historical })
 }
 
+/// Whether reports of the book at `at` can be certified as far as its symbol
+/// table goes: the check [`context_at`] makes, for `fa doctor`.
+pub(crate) fn knows_symbol_table_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    at: CommitSeq,
+) -> Result<bool, BookError> {
+    match db
+        .vertex_at(book_root(), at)
+        .map_err(fa_journal::KernelError::from)?
+    {
+        Some(row) => symbols_match_at(db, book, &row, at),
+        None => Ok(false),
+    }
+}
+
 /// Additive label IDs do not reinterpret a prior binding. The retained
 /// digest must nevertheless be the Book's original native creation value:
 /// changing a newer book's mirror to a valid older prefix is corruption.

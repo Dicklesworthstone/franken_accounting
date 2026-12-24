@@ -1,7 +1,9 @@
 # symbols.toml — the frozen symbol table for the substrate's host-interned
 # ids (plan §4.1 "Symbols", Appendix H R-SYM). Additive-only: a released id is
-# never renumbered or reused. The same table is journaled into every book at
-# creation and `fa doctor` fails when the binary's table and the book's differ.
+# never renumbered or reused. The table's digest is journaled into every book
+# at creation, and `fa doctor` fails when the binary does not know it. Before
+# appending a relation or a property, add the last published table to
+# EARLIER_TABLES in crates/fa-model/src/symbols.rs.
 #
 # Consumer: fa-model (constants + GraphSymbolResolver), fa-journal writes,
 # every GQL statement fa-query emits. Gate: duplicate ids or names fail.

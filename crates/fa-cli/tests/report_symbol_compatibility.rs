@@ -106,8 +106,7 @@ fn prefix_digest() -> [u8; 32] {
     prefix
 }
 
-fn create_historical_book(parent: &Path, book: &Path) -> [u8; 32] {
-    let symbols = prefix_digest();
+fn create_historical_book(parent: &Path, book: &Path, symbols: [u8; 32]) {
     let keys = BookKeys::for_development(SEED);
     let template_path = parent.join("current-genesis-template");
     let template = Book::create_dir(
@@ -197,7 +196,6 @@ fn create_historical_book(parent: &Path, book: &Path) -> [u8; 32] {
     );
     drop(db);
     keys.save(&book.join("book.keys")).unwrap();
-    symbols
 }
 
 struct Fixture {
@@ -211,11 +209,12 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    /// A book without chart or periods whose creation recorded `symbols`.
+    fn born_with(symbols: [u8; 32]) -> Self {
         let dir = temporary();
         let book = dir.join("book");
-        let symbols = create_historical_book(&dir, &book);
-        let mut fixture = Self {
+        create_historical_book(&dir, &book, symbols);
+        Self {
             dir,
             book,
             symbols,
@@ -223,7 +222,11 @@ impl Fixture {
             capital: String::new(),
             sale: String::new(),
             selected: CommitSeq(0),
-        };
+        }
+    }
+
+    fn new() -> Self {
+        let mut fixture = Self::born_with(prefix_digest());
         std::fs::write(fixture.dir.join("chart.json"), r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#).unwrap();
         fixture.ok(&["chart", "import", "chart.json"]);
         fixture.ok(&["period", "create", "--fiscal-year", "2026"]);
@@ -496,6 +499,25 @@ struct Saved {
     artifact: ReportArtifact,
     oid: String,
     recorded_at: i128,
+}
+
+/// fa-rvqb: a release that does not know the book's table still opens it, and
+/// only a refused certificate would say so.
+#[test]
+fn doctor_fails_when_this_release_does_not_know_the_books_symbol_table() {
+    for (symbols, exit, status) in [
+        (SymbolTable::compiled().digest().0, 0, "ok"),
+        (prefix_digest(), 0, "ok"),
+        ([0xa5; 32], 4, "fail"),
+    ] {
+        let fixture = Fixture::born_with(symbols);
+        let (code, events) = fixture.run(&["doctor"]);
+        let check = array(data(&events[0]), "checks")
+            .iter()
+            .find(|check| text(check, "name") == "symbols")
+            .unwrap_or_else(|| panic!("no symbols check: {events:?}"));
+        assert_eq!((code, text(check, "status")), (exit, status), "{events:?}");
+    }
 }
 
 #[test]

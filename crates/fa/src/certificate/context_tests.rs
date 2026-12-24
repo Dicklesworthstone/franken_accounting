@@ -199,6 +199,16 @@ impl Harness {
             .map(|result| result.unwrap())
     }
 
+    /// What `fa doctor` says of the symbol table, once history is loaded.
+    fn knows_symbols(&self) -> bool {
+        let at = self.head();
+        self.book
+            .query(&self.cx(), |db, book| {
+                super::knows_symbol_table_at(db, book, at)
+            })
+            .unwrap()
+    }
+
     fn populate(&mut self) {
         let cx = self.cx();
         populate(&self.runtime, &cx, &mut self.book);
@@ -427,6 +437,7 @@ fn native_label_prefix_birth_can_issue_new_certificates_without_weakening_old_cl
         h.populate();
         let head = h.head();
         let certified = h.certificate(None).unwrap();
+        assert!(h.knows_symbols());
         let ReportOutput::TrialBalance(report) = &certified.report else {
             panic!("trial balance selection returned another report");
         };
@@ -473,6 +484,7 @@ fn a_current_book_cannot_impersonate_an_older_symbol_birth() {
             .to_string()
             .contains("context differs")
     );
+    assert!(!h.knows_symbols(), "doctor must not accept it either");
     assert_eq!(h.certificate(Some(before)).unwrap().report, original.report);
     assert_eq!(h.head(), damaged);
 }
@@ -503,6 +515,7 @@ fn an_older_book_needs_literal_unchanged_label_property_and_relation_bindings() 
                 .to_string()
                 .contains("context differs")
         );
+        assert!(!h.knows_symbols());
         assert_eq!(h.head(), before);
     }
 }
