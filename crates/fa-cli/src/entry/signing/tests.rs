@@ -47,6 +47,7 @@ fn response(approval: &Approval) -> Response {
             json::s(hex(&fa_policy::principal_key::key_id(&public_key))),
         ),
         ("public_key", json::s(hex(&public_key))),
+        ("content", Json::Null),
     ]);
     let at = crate::cli::At {
         book: hex(&approval.book_id.0),
@@ -153,7 +154,8 @@ fn daemon_request_requires_one_canonical_event_and_a_consistent_public_key() {
     assert!(checked_request(&changed_key, capability, PROPOSAL, BOOK).is_err());
 
     let mut oversized = good;
-    oversized.stdout = " ".repeat(4097);
+    let frame = crate::verbs::registry().unwrap().daemon.max_frame_bytes;
+    oversized.stdout = " ".repeat(frame + 1);
     assert!(checked_request(&oversized, capability, PROPOSAL, BOOK).is_err());
 }
 

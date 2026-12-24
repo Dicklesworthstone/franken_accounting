@@ -261,6 +261,23 @@ fn post_only_selected_rule_drafts_parse_inputs_retry_aliases_and_promote_exact_e
             .all(|leg| leg.amount.mantissa == 1250)
     );
     let reviewed = member.resolved_entry.clone().unwrap();
+    // fa-r8zg.43: the approver reads which rule wrote the entry, over which
+    // event.
+    let shown = doc(&ok(&book, &["draft", "show", "source-review", "--json"]));
+    let derivation = shown
+        .get("intents")
+        .and_then(Json::as_arr)
+        .and_then(|intents| intents[0].get("content"))
+        .and_then(|content| content.get("derivation"))
+        .expect("the rule's origin");
+    assert_eq!(
+        derivation.get("ir_digest").and_then(Json::as_str),
+        Some(digest.as_str())
+    );
+    assert_eq!(
+        derivation.get("event").and_then(Json::as_str),
+        event.strip_prefix("EV:")
+    );
     let entry =
         fgdb_types::VId(u128::from_str_radix(text(first.as_ref().unwrap(), "entry"), 16).unwrap());
     let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();

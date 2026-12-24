@@ -16,8 +16,8 @@ use fgdb_types::CommitSeq;
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, control_date, draft_intent_json, hex, parse_json, plan_document_into_scenario,
-    render_amount, usage,
+    Ctx, Fail, control_date, draft_intent, entry_review, hex, parse_json,
+    plan_document_into_scenario, render_amount, usage,
 };
 use crate::json::{Json, obj, s};
 
@@ -27,7 +27,9 @@ const RUN_REVIEW_EXAMPLE: &str =
 const DIFF_EXAMPLE: &str = "fa scenario diff but-for-breach --period FY2025-P12 [--activity] [--certify --request-out <new-file>] --json";
 
 pub(crate) fn scenario_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    match args.positional.get(1).map(String::as_str) {
+    let sub = args.positional.get(1).map(String::as_str);
+    entry_review::refuse_paging(args, sub, "fa scenario show <name> --all")?;
+    match sub {
         Some("fork") => fork(ctx, args),
         Some("run") => run_cmd(ctx, args),
         Some("list") => list(ctx, args),
@@ -560,12 +562,20 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let name = scenario_name(args, "show")?.to_string();
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    // admit_read below requires whole-book reach.
-    let show_evidence = cap.redaction().is_none();
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let view = book.scenario(&cap, &name)??.ok_or_else(|| unknown(&name))?;
+    let total = view.intents.len();
+    let page = entry_review::page(args, total, "scenario show", &name)?;
+    let proposals: Vec<&fa_model::EntryPayload> = view
+        .intents
+        .iter()
+        .map(fa_journal::PlannedIntent::reviewed_proposal)
+        .collect();
+    // A scenario's entries are judged in its own materialization, never
+    // against today's trunk, so no dry-run warnings are computed here.
+    let entries = book.review_entries(&cap, fa_model::Id128::TRUNK, &proposals, 0..0)??;
     let notice = if view.body.period_rule.opens_periods()
         && let Some(from_day) = view.body.from
     {
@@ -577,29 +587,32 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None
     };
     ctx.out.at_book(&book)?;
-    let intents: Vec<Json> = view
-        .intents
-        .iter()
-        .map(|i| draft_intent_json(&book, i, show_evidence))
-        .collect();
-    let detail_fields = vec![
+    let mut intents = Vec::with_capacity(page.len());
+    let mut lines = vec![format!(
+        "scenario {name}: {}, forked at trunk sequence {}, {total} intent(s)",
+        view.state.name(),
+        view.body.fork_at.0,
+    )];
+    lines.extend(notice.clone());
+    for index in page.clone() {
+        let (json, text) = draft_intent(&book, index, &view.intents[index], &entries[index])?;
+        intents.push(json);
+        lines.extend(text);
+    }
+    lines.extend(entry_review::omitted_line(
+        &page,
+        total,
+        "scenario show",
+        &name,
+    ));
+    let mut detail_fields = vec![
         ("scenario", scenario_json(&view)),
         ("intents", Json::Arr(intents)),
-        ("period_rule_notice", notice.as_ref().map_or(Json::Null, s)),
     ];
-    let notice_suffix = notice
-        .as_ref()
-        .map_or_else(String::new, |n| format!("\n{n}"));
-    ctx.out.event(
-        "scenario_detail",
-        detail_fields,
-        &format!(
-            "scenario {name}: {}, forked at trunk sequence {}, {} intent(s){notice_suffix}",
-            view.state.name(),
-            view.body.fork_at.0,
-            view.intents.len()
-        ),
-    );
+    detail_fields.extend(entry_review::page_fields(&page, total));
+    detail_fields.push(("period_rule_notice", notice.as_ref().map_or(Json::Null, s)));
+    ctx.out
+        .event("scenario_detail", detail_fields, &lines.join("\n"));
     Ok(())
 }
 

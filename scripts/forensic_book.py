@@ -931,7 +931,7 @@ def compare_ledger(args, scan, selection, book, authority, commitment, documents
         return rows[0]
 
     def draft_history():
-        return visible_draft(invoke(args, "draft", "show", args.draft), book, authority, args.draft)
+        return visible_draft(invoke(args, "draft", "show", args.draft, "--all"), book, authority, args.draft)
 
     history = draft_history()
     draft = history["draft"]
@@ -1159,7 +1159,7 @@ def run(args):
         mode.extend(["--allow-duplicate", reason])
     if args.draft:
         require_citation_readback(invoke(args, *DRAFT_SCHEMA), authority)
-        draft_id = visible_draft(invoke(args, "draft", "show", args.draft),
+        draft_id = visible_draft(invoke(args, "draft", "show", args.draft, "--all"),
                                  book, authority, args.draft)["draft"]["draft"]
     result = invoke(args, "batch" if batch else "post", "--intent", "-", *mode, payload=payload)
     expected = "draft_planned" if args.draft else ("batch_plan" if batch else "plan")
@@ -1187,7 +1187,7 @@ def run(args):
         prefix.extend(["--document", "D:" + source["oid"]])
     if args.draft:
         try:
-            history = invoke(args, "draft", "show", args.draft)
+            history = invoke(args, "draft", "show", args.draft, "--all")
         except (Refused, OSError, subprocess.TimeoutExpired) as exc:
             raise Refused("append acknowledged but draft readback failed",
                           "Inspect fa draft show NAME --json with the same book and token before retrying.",

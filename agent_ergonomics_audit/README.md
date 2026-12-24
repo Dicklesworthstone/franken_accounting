@@ -333,7 +333,7 @@ member summaries. It stays stable when another group is appended.
 Pass `readback.inspect_argv` to `fa` with the same book and token to inspect
 the full draft. Find rows where `record` equals `native.control_entry`.
 Use the draft trial balance to check amounts. A timeout or failed readback
-can occur after the append succeeded. Inspect `fa draft show NAME --json`
+can occur after the append succeeded. Inspect `fa draft show NAME --all --json`
 before retrying.
 This driver has no operations for issuing authority, attesting evidence or promoting.
 

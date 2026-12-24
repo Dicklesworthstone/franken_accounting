@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_intents::PostPlan;
+use fa_journal::genesis::BookContext;
 use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::{KernelError, PeriodRow};
 use fa_model::symbols::{label, relation};
@@ -166,7 +167,7 @@ fn ordinal(i: usize) -> Result<u16, BookError> {
 
 fn round_amounts(
     proposal: &EntryPayload,
-    book: &fa_journal::genesis::BookContext,
+    book: &BookContext,
 ) -> Result<(Option<PlanWarning>, u32), BookError> {
     let power = fa_lantern::Params::defaults("jet.round_amounts")?.get_u32("round_power")?;
     let factor = 10i128
@@ -604,123 +605,158 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Result<PlanWarnings, BookError> {
         let proposal = plan.proposal();
         let certificate = plan.certificate();
-        let at = certificate.snapshot_seq;
-        let mut out = PlanWarnings::default();
-        if !judged(proposal.class) {
-            return Ok(out);
-        }
         let reads_book =
             fa_policy::admit_read(capability, proposal.principal_ref, proposal.book_id)
                 .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
                 .is_ok();
         self.query(cx, |db, book| {
-            let epoch = fa_journal::policy::security_policy_epoch(db)?;
-            let policy_oid = fa_policy::Steward::embedded()
-                .map_err(|e| corrupt(&format!("steward policy: {e}")))?
-                .policy_oid;
-            let enforced_policy_epoch = fa_model::domain_digest(
-                b"fa:plan-warnings-policy-epoch:v1",
-                &[&policy_oid, &epoch.to_le_bytes()],
-            );
-
-            let (round_warn, round_power) = round_amounts(proposal, book)?;
-            out.warnings.extend(round_warn);
-            out.decision_cards.push(build_threshold_decision_card(
-                enforced_policy_epoch,
-                "jet.round_amounts",
-                1,
-                &[("round_power".into(), i128::from(round_power))],
-            )?);
-
-            let window_days = fa_lantern::Params::defaults("duplicates.same_same_different")?
-                .get_u32("window_days")?;
-            out.decision_cards.push(build_threshold_decision_card(
-                enforced_policy_epoch,
-                "duplicates.same_same_different",
-                1,
-                &[("window_days".into(), i128::from(window_days))],
-            )?);
-
-            let unusual_params = fa_lantern::Params::defaults("jet.unusual_preparers")?;
-            let max_prep_count = unusual_params.get_u32("max_preparer_count")?;
-            let min_acct_entries = unusual_params.get_u32("min_account_entries")?;
-            out.decision_cards.push(build_threshold_decision_card(
-                enforced_policy_epoch,
-                "jet.unusual_preparers",
-                1,
-                &[
-                    ("max_preparer_count".into(), i128::from(max_prep_count)),
-                    ("min_account_entries".into(), i128::from(min_acct_entries)),
-                ],
-            )?);
-
-            let periods = fa_journal::genesis::list_periods(db)?;
-            let period = plan_period(db, &periods, &certificate.period, at)?;
-            if let Some(period) = &period
-                && period.state == PeriodState::SoftClosed
-            {
-                out.warnings.push(PlanWarning {
-                    kind: PlanWarningKind::SoftClosedPeriod,
-                    legs: Vec::new(),
-                    entries: Vec::new(),
-                    message: format!(
-                        "{} is SoftClosed: an entry posted after its soft close is in the post-closing population journal-entry testing reviews (jet.post_closing)",
-                        period.code
-                    ),
-                });
-            }
-            let current_reader = if reads_book {
-                let head = db.frontier().map_err(KernelError::from)?;
-                fa_policy::current(capability, head).is_ok()
-                    && fa_journal::policy::capability_admitted(db, book, capability)?.is_ok()
-            } else {
-                false
-            };
-            if current_reader {
-                out.warnings
-                    .extend(possible_duplicates(db, proposal, &periods, at)?);
-                let (unusual_warn, unusual_unchecked, _, _) = unusual_accounts(db, proposal, at)?;
-                out.warnings.extend(unusual_warn);
-                if let Some(reason) = unusual_unchecked {
-                    out.unchecked
-                        .push((PlanWarningKind::UnusualAccount, reason));
-                }
-            } else {
-                let reason = if reads_book {
-                    "the capability is expired or revoked, so other entries are not read"
-                } else {
-                    "the capability does not read the whole book, so other entries are not read"
-                };
-                out.unchecked
-                    .push((PlanWarningKind::PossibleDuplicate, reason.into()));
-                out.unchecked
-                    .push((PlanWarningKind::UnusualAccount, reason.into()));
-            }
-            if let (Some(document), Some(period)) = (proposal.document_date, &period)
-                && !(period.start..period.end).contains(&document)
-            {
-                out.warnings.push(PlanWarning {
-                    kind: PlanWarningKind::CutoffDrift,
-                    legs: Vec::new(),
-                    entries: Vec::new(),
-                    message: format!(
-                        "the document date {} is outside {} ({} through {}), where the effective date {} posts: check the cutoff",
-                        document.render(),
-                        period.code,
-                        period.start.render(),
-                        period
-                            .end
-                            .add_days(-1)
-                            .map_or_else(|_| period.end.render(), DateDay::render),
-                        proposal.effective_date.render(),
-                    ),
-                });
-            }
-            Ok(())
-        })?;
-        out.warnings.sort_by_key(|w| w.kind);
-        Ok(out)
+            proposal_warnings(
+                db,
+                book,
+                &WarningSubject {
+                    proposal,
+                    period: &certificate.period,
+                    at: certificate.snapshot_seq,
+                    peers: &[],
+                },
+                capability,
+                reads_book,
+            )
+        })
     }
+}
+
+/// The planned entry a dry-run check judges, and where.
+pub(crate) struct WarningSubject<'a> {
+    pub proposal: &'a EntryPayload,
+    /// The code of the period it posts into.
+    pub period: &'a str,
+    /// The book state it is judged against.
+    pub at: CommitSeq,
+    /// The entries planned beside it, by the vid each will have.
+    pub peers: &'a [(VId, &'a EntryPayload)],
+}
+
+/// What the dry run notices about one planned entry. `reads_book` says
+/// whether `capability` was found to read the whole book; its expiry and
+/// revocation are judged here.
+pub(crate) fn proposal_warnings<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    subject: &WarningSubject<'_>,
+    capability: &Capability,
+    reads_book: bool,
+) -> Result<PlanWarnings, BookError> {
+    let (proposal, at) = (subject.proposal, subject.at);
+    let mut out = PlanWarnings::default();
+    if !judged(proposal.class) {
+        return Ok(out);
+    }
+    let epoch = fa_journal::policy::security_policy_epoch(db)?;
+    let policy_oid = fa_policy::Steward::embedded()
+        .map_err(|e| corrupt(&format!("steward policy: {e}")))?
+        .policy_oid;
+    let enforced_policy_epoch = fa_model::domain_digest(
+        b"fa:plan-warnings-policy-epoch:v1",
+        &[&policy_oid, &epoch.to_le_bytes()],
+    );
+
+    let (round_warn, round_power) = round_amounts(proposal, book)?;
+    out.warnings.extend(round_warn);
+    out.decision_cards.push(build_threshold_decision_card(
+        enforced_policy_epoch,
+        "jet.round_amounts",
+        1,
+        &[("round_power".into(), i128::from(round_power))],
+    )?);
+
+    let window_days =
+        fa_lantern::Params::defaults("duplicates.same_same_different")?.get_u32("window_days")?;
+    out.decision_cards.push(build_threshold_decision_card(
+        enforced_policy_epoch,
+        "duplicates.same_same_different",
+        1,
+        &[("window_days".into(), i128::from(window_days))],
+    )?);
+
+    let unusual_params = fa_lantern::Params::defaults("jet.unusual_preparers")?;
+    let max_prep_count = unusual_params.get_u32("max_preparer_count")?;
+    let min_acct_entries = unusual_params.get_u32("min_account_entries")?;
+    out.decision_cards.push(build_threshold_decision_card(
+        enforced_policy_epoch,
+        "jet.unusual_preparers",
+        1,
+        &[
+            ("max_preparer_count".into(), i128::from(max_prep_count)),
+            ("min_account_entries".into(), i128::from(min_acct_entries)),
+        ],
+    )?);
+
+    let periods = fa_journal::genesis::list_periods(db)?;
+    let period = plan_period(db, &periods, subject.period, at)?;
+    if let Some(period) = &period
+        && period.state == PeriodState::SoftClosed
+    {
+        out.warnings.push(PlanWarning {
+            kind: PlanWarningKind::SoftClosedPeriod,
+            legs: Vec::new(),
+            entries: Vec::new(),
+            message: format!(
+                "{} is SoftClosed: an entry posted after its soft close is in the post-closing population journal-entry testing reviews (jet.post_closing)",
+                period.code
+            ),
+        });
+    }
+    let current_reader = if reads_book {
+        let head = db.frontier().map_err(KernelError::from)?;
+        fa_policy::current(capability, head).is_ok()
+            && fa_journal::policy::capability_admitted(db, book, capability)?.is_ok()
+    } else {
+        false
+    };
+    if current_reader {
+        let (duplicate, _) =
+            possible_duplicates_with_peers(db, proposal, &periods, at, subject.peers)?;
+        out.warnings.extend(duplicate);
+        let (unusual_warn, unusual_unchecked, _, _) = unusual_accounts(db, proposal, at)?;
+        out.warnings.extend(unusual_warn);
+        if let Some(reason) = unusual_unchecked {
+            out.unchecked
+                .push((PlanWarningKind::UnusualAccount, reason));
+        }
+    } else {
+        let reason = if reads_book {
+            "the capability is expired or revoked, so other entries are not read"
+        } else {
+            "the capability does not read the whole book, so other entries are not read"
+        };
+        out.unchecked
+            .push((PlanWarningKind::PossibleDuplicate, reason.into()));
+        out.unchecked
+            .push((PlanWarningKind::UnusualAccount, reason.into()));
+    }
+    if let (Some(document), Some(period)) = (proposal.document_date, &period)
+        && !(period.start..period.end).contains(&document)
+    {
+        out.warnings.push(PlanWarning {
+            kind: PlanWarningKind::CutoffDrift,
+            legs: Vec::new(),
+            entries: Vec::new(),
+            message: format!(
+                "the document date {} is outside {} ({} through {}), where the effective date {} posts: check the cutoff",
+                document.render(),
+                period.code,
+                period.start.render(),
+                period
+                    .end
+                    .add_days(-1)
+                    .map_or_else(|_| period.end.render(), DateDay::render),
+                proposal.effective_date.render(),
+            ),
+        });
+    }
+    out.warnings.sort_by_key(|w| w.kind);
+    Ok(out)
 }
 
 #[cfg(test)]

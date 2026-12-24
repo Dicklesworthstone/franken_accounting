@@ -1324,12 +1324,10 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("date_suggestions", Json::Arr(suggestions)),
             (
                 "draft_source",
-                review.draft_source.as_ref().map_or(Json::Null, |record| {
-                    obj(vec![
-                        ("entry_ref", entry_ref_json(&record.entry_ref)),
-                        ("recorded_at", Json::Int(i128::from(record.recorded_at.0))),
-                    ])
-                }),
+                review
+                    .draft_source
+                    .as_ref()
+                    .map_or(Json::Null, draft_source_json),
             ),
         ]);
     }
@@ -1689,6 +1687,14 @@ fn decision_ref_json(reference: &BankDecisionRef) -> Json {
     obj(vec![
         ("vid", s(format!("{:032x}", reference.vid.0))),
         ("digest", s(hex(&reference.digest))),
+    ])
+}
+
+/// A statement sealed into a draft, as the `bank_draft_source` shape.
+pub(crate) fn draft_source_json(source: &fa_journal::DraftSourceRecord) -> Json {
+    obj(vec![
+        ("entry_ref", entry_ref_json(&source.entry_ref)),
+        ("recorded_at", Json::Int(i128::from(source.recorded_at.0))),
     ])
 }
 

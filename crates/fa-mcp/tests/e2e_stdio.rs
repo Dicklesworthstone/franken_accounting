@@ -300,6 +300,91 @@ impl Drop for Mcp {
     }
 }
 
+/// fa-r8zg.43: an agent or reviewer on MCP reads the same review of a draft as
+/// an approver at the command line: its legs, evidence, effects and paging. A
+/// draft may be named like a flag, with spaces and quotes.
+#[test]
+fn the_draft_resource_shows_the_same_legs_as_the_cli() {
+    let fixture = draft_review::Fixture::new();
+    let mut mcp = Mcp::start_with(
+        &fixture.book,
+        &["--principal", "draft-resource-reader", "--grant", "read"],
+    );
+    mcp.discover();
+    for (n, (name, uri_name)) in [("--robot", "--robot"), ("z's first", "z%27s%20first")]
+        .into_iter()
+        .enumerate()
+    {
+        cli_data(&[
+            "draft",
+            "new",
+            "--book",
+            &fixture.book_arg,
+            "--json",
+            "--",
+            name,
+        ]);
+        let input = fixture.dir.join(format!("resource-{n}.json"));
+        let document = json!({
+            "effective_date": "2026-03-10",
+            "idempotency_key": format!("resource-{n}"),
+            "description": "Shown on both surfaces",
+            "legs": [
+                {"side": "debit", "account": "1000", "amount": "12.34 USD", "memo": "both"},
+                {"side": "credit", "account": "6000", "amount": "12.34 USD"},
+            ],
+        });
+        std::fs::write(&input, document.to_string()).unwrap();
+        cli_data(&[
+            "post",
+            "--intent",
+            input.to_str().unwrap(),
+            "--evidence",
+            &fixture.evidence,
+            &format!("--draft={name}"),
+            "--book",
+            &fixture.book_arg,
+            "--json",
+        ]);
+        let read = mcp.result(
+            "resources/read",
+            json!({"uri": format!("resource://fa/draft/default/{uri_name}")}),
+        );
+        let resource: JsonValue =
+            fastmcp_rust::serde_json::from_str(read["contents"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let mut command: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+            "draft",
+            "show",
+            "--book",
+            &fixture.book_arg,
+            "--json",
+            "--",
+            name,
+        ]))
+        .unwrap();
+        // The command's reader owns the draft, which only the attention list
+        // says; everything else is one review, with one digest to promote by.
+        assert_eq!(command["attention"][0]["kind"], json!("OwnDraft"));
+        command["attention"] = json!([]);
+        assert_eq!(resource, command, "{name}");
+        assert!(resource["source_digest"].is_string(), "{resource}");
+        let legs = resource["intents"][0]["content"]["legs"]
+            .as_array()
+            .expect("legs");
+        assert_eq!(legs.len(), 2, "{resource}");
+        for (leg, account) in legs.iter().zip(["1000", "6000"]) {
+            assert_eq!(leg["account"], json!(account));
+            assert_eq!(leg["amount"], json!("12.34 USD"));
+        }
+        assert_eq!(
+            resource["intents"][0]["content"]["documents"][0]["document_oid"],
+            json!(fixture.evidence)
+        );
+    }
+    assert_eq!(mcp.finish(), 0);
+}
+
 /// A tool call's outcome: the first content block's text and `isError`.
 fn call_tool(mcp: &mut Mcp, name: &str, arguments: JsonValue) -> (bool, String, JsonValue) {
     let result = mcp.result("tools/call", json!({"name": name, "arguments": arguments}));

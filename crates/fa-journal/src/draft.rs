@@ -492,6 +492,19 @@ pub struct PlannedIntent {
     pub balance_source: Option<BalanceSource>,
 }
 
+impl PlannedIntent {
+    /// The entry as promotion posts it: the one retained when it was
+    /// rehearsed, in which a balancing leg carries the amount that moves.
+    /// Without a retained entry (older draft records, scenarios) it is the
+    /// request, whose balancing leg still carries the amount asked for.
+    #[must_use]
+    pub fn reviewed_proposal(&self) -> &EntryPayload {
+        self.resolved_entry
+            .as_ref()
+            .map_or(self.intent.proposal(), |entry| &entry.proposal)
+    }
+}
+
 fn intent_bytes(
     intent: &PostIntent,
     capability: &Capability,
@@ -2587,27 +2600,37 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     }
     // An approver confined to the draft's accounts reads no whole book, and may
     // promote what they reviewed by the digest of the draft's own entries. Any
-    // other digest gets the read refusal below.
-    let whole_book_reader = if expected_source.is_some() {
+    // other digest gets the read refusal below. Without that read the caller
+    // learns nothing of a draft it may not promote: a name the book lacks, and
+    // an entry outside the caller's accounts, are refused as the read is.
+    let unread = if expected_source.is_some() {
         match crate::policy::admit_reads(db, book, req.capability.holder(), &req.capability)? {
-            Ok(reads) => reads.whole_book(db.frontier()?).is_ok(),
-            Err(_) => false,
+            Ok(reads) => reads.whole_book(db.frontier()?).err(),
+            Err(refusal) => Some(refusal),
         }
     } else {
-        false
+        None
+    };
+    let whole_book_reader = expected_source.is_some() && unread.is_none();
+    // Current authority comes before the lookup, so a revoked approver can't
+    // tell a draft from a missing name either.
+    let promoter_current = match crate::policy::current_at(db, book, &req.capability)? {
+        Ok(current) => current,
+        Err(r) => return Ok(Err(r)),
     };
     let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Promote)? {
         Ok(view) => view,
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(refusal) => {
+            return Ok(Err(match &unread {
+                Some(unread) if refusal.code == code::DRAFT_UNKNOWN => unread.clone(),
+                _ => refusal,
+            }));
+        }
     };
     let closing = view
         .intents
         .iter()
         .any(|planned| planned.intent.proposal().class == EntryClass::CLOSING);
-    let promoter_current = match crate::policy::current_at(db, book, &req.capability)? {
-        Ok(current) => current,
-        Err(r) => return Ok(Err(r)),
-    };
     let promoter_scope = crate::policy::account_scope(db, book, &promoter_current)?;
     if view.intents.is_empty() {
         if let Err(d) = fa_policy::reach(
@@ -2651,7 +2674,10 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
                     Id128::TRUNK,
                 )
             }) {
-                return Ok(Err(crate::policy::refusal_in(book, &d).at("member", index)));
+                return Ok(Err(match &unread {
+                    Some(unread) => unread.clone(),
+                    None => crate::policy::refusal_in(book, &d).at("member", index),
+                }));
             }
             if prop.class == EntryClass::ALLOCATION {
                 let basis = match crate::allocation::admit(prop) {
@@ -2667,7 +2693,10 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
                     promoter_scope.as_ref(),
                     Id128::TRUNK,
                 ) {
-                    return Ok(Err(refusal.at("member", index)));
+                    return Ok(Err(match &unread {
+                        Some(unread) => unread.clone(),
+                        None => refusal.at("member", index),
+                    }));
                 }
             }
         }

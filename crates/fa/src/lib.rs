@@ -238,6 +238,10 @@ pub use disposal::{
     StoredLotPolicy, capitalized_lot_acquisition_legs,
 };
 pub use document_disclosure::{DisclosureAccess, DocumentDisclosureArtifact};
+pub use draft_review::content::{
+    DraftEffects, RecordedDocument, ReviewAttention, ReviewedDimension, ReviewedDocument,
+    ReviewedEntry, ReviewedLeg, ReviewedText, evidence_visible,
+};
 pub use draft_review::{
     CertifiedDraftDiff, DRAFT_DIFF_CERTIFICATE_FORMAT, DRAFT_DIFF_OUTPUT_FORMAT, DraftDiff,
     DraftDiffCertificate, DraftDiffRow, MAX_DRAFT_DIFF_CERTIFICATE_BYTES, MAX_DRAFT_DIFF_ROWS,

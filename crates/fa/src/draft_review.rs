@@ -21,6 +21,8 @@ use crate::{
     ReportSelection, RetainedCertificate, TrialBalanceSelection,
 };
 
+pub mod content;
+
 pub const DRAFT_DIFF_CERTIFICATE_FORMAT: &[u8] = b"fa:draft-diff-certificate:v1";
 pub const DRAFT_DIFF_OUTPUT_FORMAT: &str = "fa:draft-diff:v1";
 const DIGEST_DOMAIN: &[u8] = b"fa:draft-diff-certificate-digest:v1";

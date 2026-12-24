@@ -252,6 +252,11 @@ impl Adapter {
         };
         inv.argv.push("--json".into());
         let reply = self.dispatch(&inv)?;
+        self.data_of(reply)
+    }
+
+    /// The data of a reply's one robot line, or its refusal.
+    fn data_of(&self, reply: Reply) -> Result<Json, StructuredError> {
         if reply.exit != 0 {
             return Err(self.error_of(&reply));
         }
@@ -1160,6 +1165,27 @@ impl Adapter {
             }
             "resource://fa/drafts/{book}" => {
                 Ok((json_mime, self.read(&["draft", "list"])?.render()))
+            }
+            "resource://fa/draft/{book}/{name}" => {
+                let name = params
+                    .get("name")
+                    .map(String::as_str)
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return Err(StructuredError::arguments(
+                        "draft `{name}` must be the name of a draft",
+                        "read resource://fa/drafts/default for the names, then resource://fa/draft/default/<name>",
+                    ));
+                }
+                // A draft may be named like a flag, so its name follows `--`.
+                let reply = self.dispatch(&Invocation {
+                    argv: ["draft", "show", "--json", "--", &name]
+                        .map(str::to_string)
+                        .to_vec(),
+                    stdin: None,
+                })?;
+                Ok((json_mime, self.data_of(reply)?.render()))
             }
             "resource://fa/cases/{book}" => Ok((json_mime, self.read(&["case", "list"])?.render())),
             "resource://fa/certificates/{id}" => {
@@ -2188,7 +2214,7 @@ mod tests {
     fn macros_and_book_resources_enforce_forbidden_arguments_paths_and_read_capability_before_opening_the_book()
      {
         let adapter = Adapter::new(config()).expect("adapter");
-        assert_eq!(RESOURCES.len(), 12);
+        assert_eq!(RESOURCES.len(), 13);
         assert_eq!(MACROS.len(), 4);
         for mac in MACROS {
             let tool = MacroTool::new(Arc::new(Adapter::new(config()).unwrap()), mac);
@@ -2238,10 +2264,12 @@ mod tests {
             "resource://fa/findings/{book}",
             "resource://fa/cases/{book}",
             "resource://fa/drafts/{book}",
+            "resource://fa/draft/{book}/{name}",
         ] {
             let params = HashMap::from([
                 ("book".into(), "%2Fanother%2Fbook".into()),
                 ("party".into(), "all".into()),
+                ("name".into(), "close-03".into()),
             ]);
             let error = adapter
                 .read_resource(uri, &params)
@@ -2282,6 +2310,13 @@ mod tests {
             (
                 "resource://fa/drafts/{book}",
                 HashMap::from([("book".into(), "default".into())]),
+            ),
+            (
+                "resource://fa/draft/{book}/{name}",
+                HashMap::from([
+                    ("book".into(), "default".into()),
+                    ("name".into(), "close-03".into()),
+                ]),
             ),
             (
                 "resource://fa/cases/{book}",

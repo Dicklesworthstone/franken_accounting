@@ -53,6 +53,220 @@ pub(super) fn evidence_heads(proposal: &EntryPayload) -> Json {
     )
 }
 
+/// The rule a derived entry comes from, as the `plan_rule_origin` shape and
+/// as a line of text.
+pub(super) fn rule_origin(proposal: &EntryPayload) -> Option<(Json, String)> {
+    let EntryOrigin::Rule {
+        rule_version_oid,
+        event_ref,
+        inputs_digest,
+    } = &proposal.origin
+    else {
+        return None;
+    };
+    let rule = hex(&rule_version_oid.0);
+    let event = format!("{:032x}", event_ref.0);
+    let inputs = hex(inputs_digest);
+    let line = format!("Rule {rule} over event {event}; inputs {inputs}");
+    let json = obj(vec![
+        ("ir_digest", s(rule)),
+        ("event", s(event)),
+        ("inputs_digest", s(inputs)),
+    ]);
+    Some((json, line))
+}
+
+/// The amounts in the book's own currency that a valued entry retains, as the
+/// `plan_valuation` shape; null for an entry without them.
+pub(super) fn valuation_json(
+    proposal: &EntryPayload,
+    units: &fa_money::UnitRegistry,
+) -> Result<Json, Fail> {
+    let Some(totals) = &proposal.base_totals else {
+        return Ok(Json::Null);
+    };
+    let unit = fa_money::UnitId(totals.unit_id);
+    let law = fa::FxLawId::from_oid(&totals.fx_law_oid)
+        .ok_or_else(|| Fail::Internal("admitted plan has an unknown FX law".into()))?;
+    let amounts = proposal
+        .legs
+        .iter()
+        .enumerate()
+        .map(|(ordinal, leg)| {
+            let amount = leg
+                .base_amount
+                .ok_or_else(|| Fail::Internal("admitted valued plan has an unvalued leg".into()))?;
+            Ok(obj(vec![
+                ("ordinal", Json::Int(ordinal as i128)),
+                ("base_amount", s(render_amount(amount, units)?)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    Ok(obj(vec![
+        ("base_unit", s(registered_unit_code(unit, units)?)),
+        ("law", s(law.name())),
+        ("law_oid", s(hex(&totals.fx_law_oid.0))),
+        (
+            "debits",
+            s(render_amount(Amount::new(unit, totals.debits), units)?),
+        ),
+        (
+            "credits",
+            s(render_amount(Amount::new(unit, totals.credits), units)?),
+        ),
+        ("legs", Json::Arr(amounts)),
+    ]))
+}
+
+/// The reservation an entry resolves and how.
+pub(super) fn resolution(proposal: &EntryPayload) -> (Option<VId>, Option<&'static str>) {
+    let pending = proposal.pending.as_ref();
+    let resolves = pending
+        .and_then(|pending| pending.resolution_of.as_ref())
+        .map(|target| target.vid);
+    let disposition = pending
+        .and_then(|pending| pending.disposition.as_ref())
+        .map(|disposition| match disposition {
+            Disposition::Posts { .. } => "posts",
+            Disposition::Voids => "voids",
+            Disposition::Expires { .. } => "expires",
+        });
+    (resolves, disposition)
+}
+
+/// The law and rate of a proportional post, as the `plan_proportional_post`
+/// shape and as a line of text.
+pub(super) fn proportional_post(
+    book: &Book,
+    proposal: &EntryPayload,
+) -> Result<Option<(Json, String)>, Fail> {
+    let Some((law, rate)) = book.proportional_post_basis(proposal)? else {
+        return Ok(None);
+    };
+    let source_ordinals = match proposal
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.disposition.as_ref())
+    {
+        Some(Disposition::Posts { source_ordinals }) => source_ordinals
+            .iter()
+            .map(|ordinal| Json::Int(i128::from(*ordinal)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let line = format!(
+        "Proportional post: {} v{} at exact rate {}/{}; unposted held amounts are released",
+        law.name(),
+        law.version(),
+        rate.numerator(),
+        rate.denominator(),
+    );
+    let json = obj(vec![
+        ("law", s(law.name())),
+        ("version", Json::Int(i128::from(law.version()))),
+        ("rate_numerator", s(rate.numerator().to_string())),
+        ("rate_denominator", s(rate.denominator().to_string())),
+        ("source_ordinals", Json::Arr(source_ordinals)),
+    ]);
+    Ok(Some((json, line)))
+}
+
+/// The lot law that priced a disposal's cost relief (fa-0hs4.9), as the
+/// `plan_lot_disposal` shape and as a line of text. `code_of` names an account.
+pub(super) fn lot_disposal(
+    proposal: &EntryPayload,
+    units: &fa_money::UnitRegistry,
+    code_of: impl Fn(VId) -> Option<String>,
+) -> Result<Option<(Json, String)>, Fail> {
+    let Some(basis) = proposal
+        .lot_disposal_basis()
+        .map_err(|error| Fail::Internal(format!("admitted plan lot-disposal basis: {error}")))?
+    else {
+        return Ok(None);
+    };
+    let account = code_of(basis.account).ok_or_else(|| {
+        Fail::Internal(format!(
+            "admitted lot disposal names a missing account {:032x}",
+            basis.account.0
+        ))
+    })?;
+    let quantity = render_amount(basis.quantity, units)?;
+    let line = format!(
+        "Lot disposal: {quantity} from {account} under {} ({}, {} rounding) over the lots recorded through sequence {}; policy entry {:032x}",
+        basis.law.name(),
+        basis.regime.as_str(),
+        basis.rounding_law.name(),
+        basis.known_at.0,
+        basis.policy.vid.0,
+    );
+    let json = obj(vec![
+        ("account", s(account)),
+        ("account_vid", s(format!("{:032x}", basis.account.0))),
+        ("quantity", s(quantity)),
+        ("law", s(basis.law.name())),
+        ("regime", s(basis.regime.as_str())),
+        ("rounding_law", s(basis.rounding_law.name())),
+        ("known_at", Json::Int(i128::from(basis.known_at.0))),
+        ("policy_entry", s(format!("{:032x}", basis.policy.vid.0))),
+        ("policy_digest", s(hex(&basis.policy.entry_digest))),
+    ]);
+    Ok(Some((json, line)))
+}
+
+/// What an entry supersedes: each link as the `lineage` shape and as a line
+/// of text.
+pub(super) fn supersession(proposal: &EntryPayload) -> Result<(Json, Vec<String>), Fail> {
+    let reasons =
+        ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
+    let mut lines = Vec::new();
+    let mut links = Vec::new();
+    for link in &proposal.supersession {
+        let reason = reasons
+            .get("supersession", link.reason_code)
+            .map_or("unregistered historical reason", |reason| {
+                reason.name.as_str()
+            });
+        lines.push(format!(
+            "{:?} {:032x}; reason {} ({reason})",
+            link.kind, link.target.vid.0, link.reason_code,
+        ));
+        links.push(lineage_json(link, &reasons));
+    }
+    Ok((Json::Arr(links), lines))
+}
+
+/// The `warnings` and `unchecked` fields of a dry run or a review.
+pub(super) fn plan_warnings_json(warned: &fa::PlanWarnings) -> (Json, Json) {
+    let warnings = warned
+        .warnings
+        .iter()
+        .map(|warning| {
+            let legs = warning
+                .legs
+                .iter()
+                .map(|leg| Json::Int(i128::from(*leg)))
+                .collect();
+            let entries = warning
+                .entries
+                .iter()
+                .map(|vid| s(format!("{:032x}", vid.0)))
+                .collect();
+            obj(vec![
+                ("kind", s(warning.kind.name())),
+                ("legs", Json::Arr(legs)),
+                ("entries", Json::Arr(entries)),
+                ("message", s(&warning.message)),
+            ])
+        })
+        .collect();
+    let unchecked = warned
+        .unchecked
+        .iter()
+        .map(|(kind, reason)| obj(vec![("kind", s(kind.name())), ("reason", s(reason))]))
+        .collect();
+    (Json::Arr(warnings), Json::Arr(unchecked))
+}
+
 fn read_post_plan(files: &Files, path: &str) -> Result<CommitPlan, Fail> {
     let bytes = read_bounded_plan_bytes(
         files,
@@ -309,18 +523,7 @@ pub(crate) fn emit_post_plan(
     let certificate = plan.certificate();
     let proposal = plan.proposal();
     let rule_derived = matches!(&plan.intent().proposal().origin, EntryOrigin::Rule { .. });
-    let derivation = match &proposal.origin {
-        EntryOrigin::Rule {
-            rule_version_oid,
-            event_ref,
-            inputs_digest,
-        } => Some((
-            hex(&rule_version_oid.0),
-            format!("{:032x}", event_ref.0),
-            hex(inputs_digest),
-        )),
-        _ => None,
-    };
+    let derivation = rule_origin(proposal);
     let reverse_on = fa_journal::schedule::auto_reverse(proposal)
         .map_err(|error| Fail::Internal(format!("admitted plan reversal schedule: {error}")))?
         .map(|(date, _)| date);
@@ -400,98 +603,14 @@ pub(crate) fn emit_post_plan(
             ))
         })
         .transpose()?;
-    let valuation = if let Some(totals) = &proposal.base_totals {
-        let unit = fa_money::UnitId(totals.unit_id);
-        let law = fa::FxLawId::from_oid(&totals.fx_law_oid)
-            .ok_or_else(|| Fail::Internal("admitted plan has an unknown FX law".into()))?;
-        let amounts = proposal
-            .legs
-            .iter()
-            .enumerate()
-            .map(|(ordinal, leg)| {
-                let amount = leg.base_amount.ok_or_else(|| {
-                    Fail::Internal("admitted valued plan has an unvalued leg".into())
-                })?;
-                Ok(obj(vec![
-                    ("ordinal", Json::Int(ordinal as i128)),
-                    (
-                        "base_amount",
-                        s(render_amount(amount, &book.context().units)?),
-                    ),
-                ]))
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        obj(vec![
-            (
-                "base_unit",
-                s(registered_unit_code(unit, &book.context().units)?),
-            ),
-            ("law", s(law.name())),
-            ("law_oid", s(hex(&totals.fx_law_oid.0))),
-            (
-                "debits",
-                s(render_amount(
-                    Amount::new(unit, totals.debits),
-                    &book.context().units,
-                )?),
-            ),
-            (
-                "credits",
-                s(render_amount(
-                    Amount::new(unit, totals.credits),
-                    &book.context().units,
-                )?),
-            ),
-            ("legs", Json::Arr(amounts)),
-        ])
-    } else {
-        Json::Null
-    };
+    let valuation = valuation_json(proposal, &book.context().units)?;
     let net_effect = reclass_net_effect(book, reader, proposal, &accounts)?;
     let (application, application_lines) = crate::application::review(proposal)?;
     let (fx_differences, fx_difference_lines) = crate::fx::settlement_difference_review(proposal)?;
     // What journal-entry testing would flag, said before the commit (plan
     // §5.1, fa-d5un): data only, never a refusal or a change to the plan.
     let warned = book.plan_warnings(plan, reader)?;
-    let warnings = Json::Arr(
-        warned
-            .warnings
-            .iter()
-            .map(|warning| {
-                obj(vec![
-                    ("kind", s(warning.kind.name())),
-                    (
-                        "legs",
-                        Json::Arr(
-                            warning
-                                .legs
-                                .iter()
-                                .map(|leg| Json::Int(i128::from(*leg)))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "entries",
-                        Json::Arr(
-                            warning
-                                .entries
-                                .iter()
-                                .map(|vid| s(format!("{:032x}", vid.0)))
-                                .collect(),
-                        ),
-                    ),
-                    ("message", s(&warning.message)),
-                ])
-            })
-            .collect(),
-    );
-    let unchecked = Json::Arr(
-        warned
-            .unchecked
-            .iter()
-            .map(|(kind, reason)| obj(vec![("kind", s(kind.name())), ("reason", s(reason))]))
-            .collect(),
-    );
+    let (warnings, unchecked) = plan_warnings_json(&warned);
     let decision_cards = Json::Arr(
         warned
             .decision_cards
@@ -507,78 +626,12 @@ pub(crate) fn emit_post_plan(
             })
             .collect(),
     );
-    let reasons =
-        ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
-    let resolves = proposal
-        .pending
-        .as_ref()
-        .and_then(|pending| pending.resolution_of.as_ref());
-    let disposition = proposal
-        .pending
-        .as_ref()
-        .and_then(|pending| pending.disposition.as_ref())
-        .map(|disposition| match disposition {
-            Disposition::Posts { .. } => "posts",
-            Disposition::Voids => "voids",
-            Disposition::Expires { .. } => "expires",
-        });
-    let proportional = book.proportional_post_basis(proposal)?;
-    let proportional_json = proportional.as_ref().map_or(Json::Null, |(law, rate)| {
-        let source_ordinals = match proposal
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.disposition.as_ref())
-        {
-            Some(Disposition::Posts { source_ordinals }) => source_ordinals
-                .iter()
-                .map(|ordinal| Json::Int(i128::from(*ordinal)))
-                .collect(),
-            _ => Vec::new(),
-        };
-        obj(vec![
-            ("law", s(law.name())),
-            ("version", Json::Int(i128::from(law.version()))),
-            ("rate_numerator", s(rate.numerator().to_string())),
-            ("rate_denominator", s(rate.denominator().to_string())),
-            ("source_ordinals", Json::Arr(source_ordinals)),
-        ])
-    });
-    // A lot disposal's cost relief was priced by its account's lot law
-    // (fa-0hs4.9): the rehearsal names that law beside the legs it derived.
-    let lot_disposal = proposal
-        .lot_disposal_basis()
-        .map_err(|error| Fail::Internal(format!("admitted plan lot-disposal basis: {error}")))?
-        .map(|basis| {
-            let account = accounts.get(&basis.account).ok_or_else(|| {
-                Fail::Internal(format!(
-                    "admitted lot disposal names a missing account {:032x}",
-                    basis.account.0
-                ))
-            })?;
-            let quantity = render_amount(basis.quantity, &book.context().units)?;
-            let line = format!(
-                "\nLot disposal: {quantity} from {} under {} ({}, {} rounding) over the lots recorded through sequence {}; policy entry {:032x}",
-                account.code,
-                basis.law.name(),
-                basis.regime.as_str(),
-                basis.rounding_law.name(),
-                basis.known_at.0,
-                basis.policy.vid.0,
-            );
-            let json = obj(vec![
-                ("account", s(&account.code)),
-                ("account_vid", s(format!("{:032x}", basis.account.0))),
-                ("quantity", s(quantity)),
-                ("law", s(basis.law.name())),
-                ("regime", s(basis.regime.as_str())),
-                ("rounding_law", s(basis.rounding_law.name())),
-                ("known_at", Json::Int(i128::from(basis.known_at.0))),
-                ("policy_entry", s(format!("{:032x}", basis.policy.vid.0))),
-                ("policy_digest", s(hex(&basis.policy.entry_digest))),
-            ]);
-            Ok::<_, Fail>((json, line))
-        })
-        .transpose()?;
+    let (resolves, disposition) = resolution(proposal);
+    let proportional = proportional_post(book, proposal)?;
+    let lot_disposal = lot_disposal(proposal, &book.context().units, |vid| {
+        accounts.get(&vid).map(|account| account.code.clone())
+    })?;
+    let (supersedes, supersedes_lines) = supersession(proposal)?;
     let bound = out.is_bound();
     let authority_posture = out.authority_posture();
     let bound_void = !out.can_confirm() && disposition == Some("voids");
@@ -649,10 +702,9 @@ pub(crate) fn emit_post_plan(
         certificate_digest,
         human_legs.join("\n"),
     );
-    if let Some((rule, event, inputs)) = &derivation {
-        human.push_str(&format!(
-            "\nRule {rule} over event {event}; inputs {inputs}"
-        ));
+    if let Some((_, line)) = &derivation {
+        human.push('\n');
+        human.push_str(line);
     }
     if let Some(date) = reverse_on {
         human.push_str(&format!("\nScheduled exact reversal on {}", date.render()));
@@ -665,16 +717,8 @@ pub(crate) fn emit_post_plan(
     if let Some(disposition) = disposition {
         human.push_str(&format!("\nResolution disposition: {disposition}"));
     }
-    if let Some((law, rate)) = &proportional {
-        human.push_str(&format!(
-            "\nProportional post: {} v{} at exact rate {}/{}; unposted held amounts are released",
-            law.name(),
-            law.version(),
-            rate.numerator(),
-            rate.denominator(),
-        ));
-    }
-    if let Some((_, line)) = &lot_disposal {
+    for (_, line) in proportional.iter().chain(&lot_disposal) {
+        human.push('\n');
         human.push_str(line);
     }
     if !application_lines.is_empty() {
@@ -690,18 +734,11 @@ pub(crate) fn emit_post_plan(
         human.push_str(&lines.join("\n"));
     }
     if let Some(target) = resolves {
-        human.push_str(&format!("\nResolves hold {:032x}", target.vid.0));
+        human.push_str(&format!("\nResolves hold {:032x}", target.0));
     }
-    for link in &proposal.supersession {
-        let reason = reasons
-            .get("supersession", link.reason_code)
-            .map_or("unregistered historical reason", |reason| {
-                reason.name.as_str()
-            });
-        human.push_str(&format!(
-            "\n{:?} {:032x}; reason {} ({reason})",
-            link.kind, link.target.vid.0, link.reason_code,
-        ));
+    for line in &supersedes_lines {
+        human.push('\n');
+        human.push_str(line);
     }
     let encoded = hex(&bytes);
     if args.flag("--plan-out").is_none() {
@@ -739,13 +776,7 @@ pub(crate) fn emit_post_plan(
             ("class", s(proposal.class.name().unwrap_or("?"))),
             (
                 "derivation",
-                derivation.map_or(Json::Null, |(rule, event, inputs)| {
-                    obj(vec![
-                        ("ir_digest", s(rule)),
-                        ("event", s(event)),
-                        ("inputs_digest", s(inputs)),
-                    ])
-                }),
+                derivation.map_or(Json::Null, |(json, _)| json),
             ),
             ("effective_date", s(proposal.effective_date.render())),
             (
@@ -796,24 +827,18 @@ pub(crate) fn emit_post_plan(
             ("fx_differences", fx_differences),
             (
                 "resolves",
-                resolves.map_or(Json::Null, |entry| s(format!("{:032x}", entry.vid.0))),
+                resolves.map_or(Json::Null, |entry| s(format!("{:032x}", entry.0))),
             ),
             ("disposition", disposition.map_or(Json::Null, s)),
-            ("proportional_post", proportional_json),
+            (
+                "proportional_post",
+                proportional.map_or(Json::Null, |(json, _)| json),
+            ),
             (
                 "lot_disposal",
                 lot_disposal.map_or(Json::Null, |(json, _)| json),
             ),
-            (
-                "supersedes",
-                Json::Arr(
-                    proposal
-                        .supersession
-                        .iter()
-                        .map(|link| lineage_json(link, &reasons))
-                        .collect(),
-                ),
-            ),
+            ("supersedes", supersedes),
             ("evidence", evidence_heads(proposal)),
             (
                 "net_effect",

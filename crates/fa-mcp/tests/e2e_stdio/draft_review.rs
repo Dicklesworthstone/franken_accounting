@@ -16,15 +16,15 @@ fn envelope(result: &JsonValue) -> JsonValue {
     wire(result["content"][1]["text"].as_str().unwrap())
 }
 
-struct Fixture {
-    dir: PathBuf,
-    book: PathBuf,
-    book_arg: String,
-    evidence: String,
+pub(super) struct Fixture {
+    pub(super) dir: PathBuf,
+    pub(super) book: PathBuf,
+    pub(super) book_arg: String,
+    pub(super) evidence: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_chart(
             r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
         )
@@ -1373,7 +1373,18 @@ fn draft_rehearsal_over_stdio_preserves_agent_plans_and_retained_replay() {
     after["known_at"] = before["known_at"].clone();
     assert_eq!(after, before, "only certificate metadata was published");
     for (index, name) in names.iter().enumerate() {
-        assert_eq!(fixture.draft(name), original_drafts[index]);
+        // A review binds the book position it was read at (the digest
+        // `draft promote --expect-source` takes), and publishing moved the
+        // book: that position and its digest change, the draft does not.
+        let (mut now, then) = (wire(&fixture.draft(name)), wire(&original_drafts[index]));
+        assert!(
+            now["source_known_at"].as_u64().unwrap() > then["source_known_at"].as_u64().unwrap()
+        );
+        assert_ne!(now["source_digest"], then["source_digest"]);
+        for field in ["source_known_at", "source_digest"] {
+            now[field] = then[field].clone();
+        }
+        assert_eq!(now, then, "only the review's book position moved");
         fixture.assert_unposted(entries[index]);
     }
 

@@ -19,8 +19,11 @@ fn invalid(message: impl Into<String>) -> Fail {
     ))
 }
 
-fn signing_envelope(response: &Response, expected_event: &str) -> Result<Json, Fail> {
-    if response.stdout.len() > 4096 {
+/// The longest key-retirement request: a few identities and nothing else.
+const RETIREMENT_REQUEST_BYTES: usize = 4096;
+
+fn signing_envelope(response: &Response, expected_event: &str, most: usize) -> Result<Json, Fail> {
+    if response.stdout.len() > most {
         return Err(invalid("response exceeds the signing request bound"));
     }
     let mut lines = response.stdout.lines();
@@ -87,7 +90,13 @@ fn checked_request(
     proposal_digest: [u8; 32],
     expected_book: fa_model::Id128,
 ) -> Result<fa::book::ApprovalSigningRequest, Fail> {
-    let envelope = signing_envelope(response, "approval_signing_request")?;
+    // It carries the whole entry the approver signs for, so only the
+    // daemon's own frame limit bounds it.
+    let most = crate::verbs::registry()
+        .map_err(invalid)?
+        .daemon
+        .max_frame_bytes;
+    let envelope = signing_envelope(response, "approval_signing_request", most)?;
     let data = envelope
         .get("data")
         .ok_or_else(|| invalid("missing data"))?;
@@ -298,7 +307,11 @@ pub(super) fn retire(
     if response.exit != 0 {
         return Ok(response);
     }
-    let envelope = signing_envelope(&response, "principal_key_retirement_request")?;
+    let envelope = signing_envelope(
+        &response,
+        "principal_key_retirement_request",
+        RETIREMENT_REQUEST_BYTES,
+    )?;
     let data = envelope
         .get("data")
         .ok_or_else(|| invalid("missing data"))?;

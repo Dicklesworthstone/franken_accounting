@@ -775,6 +775,18 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             Ok(())
         })?,
     };
+    let content = match &target {
+        SigningTarget::Digest(_) => crate::cli::ApprovalContent::DigestOnly,
+        SigningTarget::Entry(entry) => {
+            crate::cli::approval_content(&book, &capability, entry.proposal())?
+        }
+        SigningTarget::Settlement { review, .. } => {
+            crate::cli::approval_content(&book, &capability, review.proposal())?
+        }
+        SigningTarget::SettlementGroup { review, .. } => {
+            crate::cli::approval_content(&book, &capability, review.proposal())?
+        }
+    };
     if prepare {
         let request = match &target {
             SigningTarget::Digest(digest) => {
@@ -794,6 +806,8 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             Fail::Internal(format!("cannot encode the admitted approval: {error}"))
         })?;
         ctx.out.at_book(&book)?;
+        let mut human = "Approval signing request prepared; no approval was recorded. Sign with the client's registered key and submit the unchanged proposal with --approval-signature.".to_string();
+        let content = content.show(&ctx.out, &mut human);
         ctx.out.event(
             "approval_signing_request",
             vec![
@@ -801,8 +815,9 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
                 ("generation", Json::Int(i128::from(request.generation))),
                 ("key_id", s(hex(&request.key_id))),
                 ("public_key", s(hex(&request.public_key))),
+                ("content", content),
             ],
-            "Approval signing request prepared; no approval was recorded. Sign with the client's registered key and submit the unchanged proposal with --approval-signature.",
+            &human,
         );
     } else if let Some(signature) = signature {
         let approved = match &target {
@@ -819,7 +834,7 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
                 book.approve_settlement_group_detached(review, *digest, &capability, signature)??
             }
         };
-        crate::cli::emit_approved(&ctx.out, &book, approved)?;
+        crate::cli::emit_approved(&ctx.out, &book, approved, content)?;
     }
     Ok(true)
 }

@@ -4837,3 +4837,203 @@ fn a_claimed_number_outside_the_callers_scope_names_no_entry() {
     ]);
     assert_eq!(text(&entered, "event"), "posted", "{entered:?}");
 }
+
+/// fa-r8zg.43: a reviewer whose token reaches one account of a draft reads
+/// that account's legs and learns that others exist, but nothing of what they
+/// say: no account, name, memo, description, evidence, balance or warning.
+#[test]
+fn a_scoped_reader_sees_hidden_leg_counts_not_content() {
+    let f = Fixture::new();
+    std::fs::write(f.dir.join("contract.txt"), b"Contract for the scoped draft").unwrap();
+    let document = f.ok(&[
+        "document",
+        "add",
+        "contract.txt",
+        "--kind",
+        "Contract",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let evidence = text(data(&document), "oid").to_string();
+    let opened = f.ok(&["draft", "new", "scoped"]);
+    let branch = text(data(&opened), "draft").to_string();
+    std::fs::write(
+        f.dir.join("scoped.json"),
+        r#"{"idempotency_key":"scoped","effective_date":"2026-03-15","description":"Settlement with Quillfeather","legs":[{"side":"debit","account":"1000","amount":"3.17 USD","memo":"wire in"},{"side":"credit","account":"4000","amount":"3.17 USD","memo":"confidential rebate"}]}"#,
+    )
+    .unwrap();
+    f.ok(&[
+        "post",
+        "--draft",
+        "scoped",
+        "--intent",
+        "scoped.json",
+        "--evidence",
+        &evidence,
+    ]);
+    let whole = f.ok(&["draft", "show", "scoped", "--as", "reviewer"]);
+    assert_eq!(number(data(&whole), "hidden_legs"), 0);
+
+    let (token, _) = f.issue_ops(
+        "clerk",
+        &["read", "approve"],
+        &["--branch", &branch, "--account", "1000"],
+    );
+    let args = ["--token", token.as_str(), "draft", "show", "scoped"];
+    let shown = f.ok(&args);
+    let detail = data(&shown);
+    assert_eq!(number(detail, "legs"), 2);
+    assert_eq!(number(detail, "hidden_legs"), 1);
+    assert_eq!(detail.get("evidence_visible"), Some(&Json::Bool(false)));
+    for absent in ["effects", "source_digest", "source_known_at"] {
+        assert_eq!(detail.get(absent), Some(&Json::Null), "{absent}");
+    }
+    assert!(text(detail, "effects_not_shown").contains("reads the whole book"));
+    assert_eq!(text(detail, "entries_only_digest").len(), 64);
+    let content = detail.get("intents").unwrap().as_arr().unwrap()[0]
+        .get("content")
+        .unwrap();
+    assert_eq!(number(content, "hidden_legs"), 1);
+    assert_eq!(text(content, "description_state"), "withheld");
+    for absent in ["description", "documents", "warnings", "unchecked"] {
+        assert_eq!(content.get(absent), Some(&Json::Null), "{absent}");
+    }
+    let [leg] = content.get("legs").unwrap().as_arr().unwrap() else {
+        panic!("one leg is in scope: {content:?}");
+    };
+    assert_eq!(number(leg, "ordinal"), 0);
+    assert_eq!(text(leg, "account"), "1000");
+    assert_eq!(text(leg, "amount"), "3.17 USD");
+    assert_eq!(
+        text(leg.get("memo").unwrap(), "untrusted_content"),
+        "wire in"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&f.dir)
+        .args(["--book", "book"])
+        .args(args)
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .expect("run fa");
+    assert!(output.status.success());
+    let screen = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        screen.contains("1 leg(s) outside your capability's scope"),
+        "{screen}"
+    );
+    let robot = detail.render();
+    for secret in ["Revenue", "Quillfeather", "confidential rebate", &evidence] {
+        assert!(
+            whole.render().contains(secret),
+            "the control names {secret}"
+        );
+        assert!(!robot.contains(secret), "{secret}: {robot}");
+        assert!(!screen.contains(secret), "{secret}: {screen}");
+    }
+    // Promoting needs the whole book, so this reader is offered no command
+    // that would be refused, and is told what was not checked.
+    assert!(!screen.contains("promote:"), "{screen}");
+    assert!(screen.contains("was not checked"), "{screen}");
+}
+
+/// fa-r8zg.43: what an entry reverses or releases belongs to the whole entry.
+/// A reader of one account learns that something is withheld, never which
+/// entry it is, also for an entry without a leg to count.
+#[test]
+fn a_scoped_reader_is_not_shown_what_an_entry_reverses_or_releases() {
+    let f = Fixture::new();
+    std::fs::write(f.dir.join("terms.txt"), b"Support for the scoped terms").unwrap();
+    let document = f.ok(&[
+        "document",
+        "add",
+        "terms.txt",
+        "--kind",
+        "Contract",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let evidence = text(data(&document), "oid").to_string();
+    let on_trunk = |verb: &str, key: &str| {
+        let file = format!("{key}.json");
+        let intent = format!(
+            r#"{{"idempotency_key":"{key}","effective_date":"2026-03-15","legs":[{{"side":"debit","account":"1000","amount":"2.00 USD"}},{{"side":"credit","account":"4000","amount":"2.00 USD"}}]}}"#
+        );
+        std::fs::write(f.dir.join(&file), intent).unwrap();
+        let done = f.ok(&[verb, "--intent", &file, "--evidence", &evidence]);
+        text(data(&done), "vid").to_string()
+    };
+    let sale = on_trunk("post", "secret-sale");
+    let hold = on_trunk("reserve", "secret-hold");
+    let opened = f.ok(&["draft", "new", "terms"]);
+    let branch = text(data(&opened), "draft").to_string();
+    for (verb, file, intent) in [
+        (
+            "post",
+            "reversal.json",
+            format!(
+                r#"{{"class":"Reversal","effective_date":"2026-03-15","idempotency_key":"scoped-reversal","reverses":"{sale}","reason":"WrongAmount"}}"#
+            ),
+        ),
+        (
+            "resolve",
+            "void.json",
+            format!(
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"scoped-void","resolves":"{hold}","disposition":"voids"}}"#
+            ),
+        ),
+    ] {
+        std::fs::write(f.dir.join(file), intent).unwrap();
+        f.ok(&[verb, "--draft", "terms", "--intent", file, "--yes"]);
+    }
+    let whole = f
+        .ok(&["draft", "show", "terms", "--as", "reviewer"])
+        .render();
+
+    let (token, _) = f.issue_ops(
+        "clerk",
+        &["read", "approve"],
+        &["--branch", &branch, "--account", "1000"],
+    );
+    let shown = f.ok(&["--token", &token, "draft", "show", "terms"]);
+    let intents = data(&shown).get("intents").unwrap().as_arr().unwrap();
+    for (intent, hidden) in intents.iter().zip([1, 0]) {
+        let content = intent.get("content").unwrap();
+        assert_eq!(number(content, "hidden_legs"), hidden);
+        assert_eq!(content.get("whole"), Some(&Json::Bool(false)));
+        for withheld in [
+            "supersedes",
+            "resolves",
+            "disposition",
+            "document_date",
+            "reverse_on",
+            "other_terms",
+        ] {
+            assert_eq!(content.get(withheld), Some(&Json::Null), "{withheld}");
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&f.dir)
+        .args([
+            "--book", "book", "--token", &token, "draft", "show", "terms",
+        ])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .expect("run fa");
+    assert!(output.status.success());
+    let screen = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        screen
+            .matches("not shown, as you do not reach all of this entry")
+            .count(),
+        2,
+        "{screen}"
+    );
+    for secret in [&sale, &hold] {
+        assert!(whole.contains(secret.as_str()), "the control names it");
+        assert!(!shown.render().contains(secret.as_str()), "{shown:?}");
+        assert!(!screen.contains(secret.as_str()), "{screen}");
+    }
+}

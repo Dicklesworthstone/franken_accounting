@@ -3232,7 +3232,7 @@ or snapshot certification. A discrepancy exits 8. Inspect `entry_sample`
 for the first differing leg or citation. `evidence_mismatches` counts entries
 with a different citation even if their amounts match. For these entries,
 compare `oid` and `doc_commit` with `draft_evidence` (up to three citations).
-Use `fa draft show NAME --json` for all `draft_evidence_count` citations.
+Use `fa draft show NAME --all --json` for all `draft_evidence_count` citations.
 `missing_entries` and `extra_entries` count monetary differences separately
 from journal identity and citation checks. Both can be zero on a failed comparison.
 

@@ -100,12 +100,16 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         &b,
         "--json",
     ]);
-    let review = |name: &str, amount: &str| {
+    // Long text on every leg: the signing request shows it all and passes
+    // the 4,096 bytes it was once limited to (fa-r8zg.43). The credit is two
+    // legs, so the entry's amount stays what the approver's ceiling judges.
+    let (description, memo) = ("d".repeat(1000), "m".repeat(500));
+    let review = |name: &str, amount: &str, half: &str| {
         let input = write(
             &dir,
             &format!("{name}.json"),
             &format!(
-                r#"{{"effective_date":"2026-03-15","idempotency_key":"{name}","legs":[{{"side":"debit","account":"6000","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"{name}","description":"{description}","legs":[{{"side":"debit","account":"6000","amount":"{amount} USD","memo":"{memo}"}},{{"side":"credit","account":"1000","amount":"{half} USD","memo":"{memo}"}},{{"side":"credit","account":"1000","amount":"{half} USD","memo":"{memo}"}}]}}"#
             ),
         );
         let path = dir.join(format!("{name}.review")).display().to_string();
@@ -125,8 +129,8 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         let proposal = field(&reviewed, "proposal_digest").unwrap().to_owned();
         (path, digest, proposal)
     };
-    let (review_path, review_digest, proposal_digest) = review("bounded-rent", "12.00");
-    let (over_limit, over_digest, _) = review("excessive-rent", "16.00");
+    let (review_path, review_digest, proposal_digest) = review("bounded-rent", "12.00", "6.00");
+    let (over_limit, over_digest, _) = review("excessive-rent", "16.00", "8.00");
     // Prepare a real receivable and a portable reviewed payment before the
     // writer starts serving. Both the review and the key stay client-side.
     let chart = write(
@@ -377,6 +381,10 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         }
         let (exit, reviewed, error) = sign_review(&review_path, &review_digest, &current_key);
         assert_eq!(exit, 0, "{reviewed}{error}");
+        for text in [&description, &memo] {
+            assert!(reviewed.contains(text.as_str()), "{reviewed}");
+        }
+        assert!(reviewed.len() > 4096, "{} bytes", reviewed.len());
         assert_eq!(checked(&reviewed), vec!["approved"]);
         assert_eq!(
             field(&reviewed, "approved_digest"),

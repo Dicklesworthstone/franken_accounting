@@ -34,7 +34,7 @@
 //!   `resource://fa/chart/{book}`, `resource://fa/periods/{book}`,
 //!   `resource://fa/laws`, `resource://fa/exit-codes`, `resource://fa/intents`,
 //!   `resource://fa/open-items/{book}/{party}`, `resource://fa/findings/{book}`,
-//!   `resource://fa/drafts/{book}`, `resource://fa/cases/{book}`,
+//!   `resource://fa/drafts/{book}`, `resource://fa/draft/{book}/{name}`, `resource://fa/cases/{book}`,
 //!   `resource://fa/certificates/{id}`,
 //!   `resource://fa/capabilities/{token}`)
 //!   into a fastmcp server; the `fa-mcp` binary serves it over stdio directly

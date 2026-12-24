@@ -1418,6 +1418,7 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
         let digests = parsed_digests
             .ok_or_else(|| Fail::Internal("approval group digests are missing".into()))?;
+        warn_unseen_content(&ctx.out, digests.len());
         for digest in digests {
             // Each native transaction rechecks current authority, revocation,
             // policy epoch and signing key before its idempotency lookup.
@@ -1425,7 +1426,7 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some(key) => book.approve_signed(capability.clone(), digest, key)??,
                 None => book.approve(capability.clone(), digest)??,
             };
-            emit_approved(&ctx.out, &book, approved)?;
+            emit_approved(&ctx.out, &book, approved, ApprovalContent::DigestOfGroup)?;
         }
         return Ok(());
     }
@@ -1498,7 +1499,7 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(key) => book.approve_signed(capability, digest, key)??,
         None => book.approve(capability, digest)??,
     };
-    emit_approved(&ctx.out, &book, approved)
+    emit_approved(&ctx.out, &book, approved, ApprovalContent::DigestOnly)
 }
 
 const APPROVAL_GROUP_EXAMPLE: &str = "fa approve --proposals '<JSON array of 64-hex digests>' --sign-key <key file> --as <approver>, or --proposals - for stdin; at most 4096 unique digests and 1 MiB";
@@ -1588,10 +1589,108 @@ fn read_approval_group(files: &Files, input: &str) -> Result<Vec<[u8; 32]>, Fail
         .collect()
 }
 
+/// Say that an approval was given without its content on the screen, and how
+/// to see the content (bead fa-r8zg.43).
+fn warn_unseen_content(out: &Out, digests: usize) {
+    let what = if digests == 1 {
+        "you are approving a digest; its content was not shown".to_string()
+    } else {
+        format!("you are approving {digests} digests; their content was not shown")
+    };
+    out.warn(format!(
+        "{what}. To see an entry before you approve it, run `fa approve --review <file> --digest <review_digest> --prepare-signature --as <approver>`, which records nothing; `fa draft show <name>` shows a draft's entries"
+    ));
+}
+
+/// What an approver was shown of what they approve.
+pub(crate) enum ApprovalContent {
+    Entry {
+        data: Json,
+        lines: Vec<String>,
+    },
+    /// Only the digest was supplied.
+    DigestOnly,
+    /// One digest of a group, for which the group already warned.
+    DigestOfGroup,
+    /// A lot policy, asset schedule or account limit: it has no legs, and what
+    /// it sets is not rendered here.
+    SchemaControl,
+    /// The capability approves but does not hold `read`, so nothing of the
+    /// book, such as an account's name, may be shown to it.
+    MayNotRead,
+}
+
+impl ApprovalContent {
+    /// The `content` field, with the text below `human`, or a warning that
+    /// nothing was shown.
+    pub(crate) fn show(self, out: &Out, human: &mut String) -> Json {
+        match self {
+            Self::Entry { data, lines } => {
+                for line in &lines {
+                    human.push('\n');
+                    human.push_str(line);
+                }
+                return data;
+            }
+            Self::DigestOnly => warn_unseen_content(out, 1),
+            Self::DigestOfGroup => {}
+            Self::SchemaControl => out.warn(
+                "what this schema review sets (a lot policy, an asset schedule or an account limit) is not shown with its approval; compare it with the output of the command that saved the review",
+            ),
+            Self::MayNotRead => out.warn(
+                "the content of what you are approving is not shown: your capability holds `approve` but not `read`",
+            ),
+        }
+        Json::Null
+    }
+}
+
+/// The content of the supplied `proposal`, read before it is approved.
+pub(crate) fn approval_content(
+    book: &Book,
+    capability: &Capability,
+    proposal: &fa_model::EntryPayload,
+) -> Result<ApprovalContent, Fail> {
+    if !capability.holds(fa_policy::Op::Read) {
+        return Ok(ApprovalContent::MayNotRead);
+    }
+    let entries = book.review_entries(capability, fa_model::Id128::TRUNK, &[proposal], 0..1)??;
+    let reviewed = entries
+        .first()
+        .ok_or_else(|| Fail::Internal("the reviewed entry is missing".into()))?;
+    let vid = fa_model::entry_vid(
+        book.context().book_id,
+        &proposal.principal_ref.0.to_le_bytes(),
+        &proposal.idempotency_key,
+    );
+    let mut lines = vec![format!(
+        "entry: {} {} in {} desc={} by {:032x}",
+        reviewed.class.name().unwrap_or("?"),
+        reviewed.effective_date.render(),
+        reviewed.period.as_deref().unwrap_or("no single period"),
+        super::entry_review::text_human(&reviewed.description),
+        reviewed.preparer.0
+    )];
+    let attention = super::entry_review::attention(book, &entries, false)?;
+    lines.extend(super::entry_review::attention_lines(&attention));
+    // A saved review holds the amounts that post, a balancing leg's too.
+    let planned = super::entry_review::Planned {
+        vid,
+        proposal,
+        amounts_settled: true,
+    };
+    let (data, text) = super::entry_review::entry(book, &planned, reviewed)?;
+    lines.extend(text);
+    Ok(ApprovalContent::Entry { data, lines })
+}
+
+/// An approval, with the content that was approved, or a warning that the
+/// approver was not shown it.
 pub(crate) fn emit_approved(
     out: &Out,
     book: &Book,
     approved: fa_journal::Approved,
+    content: ApprovalContent,
 ) -> Result<(), Fail> {
     let approval = approved.approval();
     let recorded_at = approved.recorded_at();
@@ -1603,6 +1702,17 @@ pub(crate) fn emit_approved(
         fa_journal::Approved::AlreadyRecorded { .. } => (Json::Null, true),
     };
     out.at_write(book, recorded_at, already)?;
+    let mut human = format!(
+        "approval {:032x} of proposal {} ({})",
+        approval.approval_vid.0,
+        hex(&approval.approved_digest),
+        if already {
+            "already recorded"
+        } else {
+            "recorded"
+        }
+    );
+    let content = content.show(out, &mut human);
     out.event(
         "approved",
         vec![
@@ -1614,17 +1724,9 @@ pub(crate) fn emit_approved(
             ("security_policy_epoch", epoch),
             ("recorded_at", Json::Int(i128::from(recorded_at.0))),
             ("already_recorded", Json::Bool(already)),
+            ("content", content),
         ],
-        &format!(
-            "approval {:032x} of proposal {} ({})",
-            approval.approval_vid.0,
-            hex(&approval.approved_digest),
-            if already {
-                "already recorded"
-            } else {
-                "recorded"
-            }
-        ),
+        &human,
     );
     Ok(())
 }

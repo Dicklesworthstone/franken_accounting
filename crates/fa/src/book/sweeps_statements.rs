@@ -40,6 +40,20 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.draft_review_digest(&purposes, name)))
     }
 
+    /// Review the planned entries of `branch` as `capability` may see them:
+    /// see [`AsyncBook::review_entries`].
+    pub fn review_entries(
+        &self,
+        capability: &fa_policy::Capability,
+        branch: fa_model::Id128,
+        proposals: &[&fa_model::EntryPayload],
+        warn: std::ops::Range<usize>,
+    ) -> Outcome<Vec<crate::ReviewedEntry>> {
+        with_store!(&self.store, core => core.review_entries(
+            &self.purposes(), capability, branch, proposals, warn,
+        ))
+    }
+
     /// Read one explicitly named trunk entry as a posting target under current
     /// `Post` authority. Metadata scope is verified before decoding; absent,
     /// non-entry, and out-of-scope targets all return `None` (Doctrine 8).

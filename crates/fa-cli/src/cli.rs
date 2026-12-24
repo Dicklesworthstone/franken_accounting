@@ -102,7 +102,8 @@ use cash_flow::{
 mod chart_period;
 pub use chart_period::parse_chart_specs;
 pub(crate) use chart_period::{
-    accept_waiting, admit_whole_book_read, admit_whole_book_read_class, emit_approved,
+    ApprovalContent, accept_waiting, admit_whole_book_read, admit_whole_book_read_class,
+    approval_content, emit_approved,
 };
 use chart_period::{approve_cmd, chart_cmd, period_cmd};
 mod correction_review;
@@ -113,9 +114,10 @@ use draft_scenario::{
     plan_document_into_draft,
 };
 pub(crate) use draft_scenario::{
-    control_date, draft_intent_json, draft_json, emit_scenario_batch, plan_batch_into_draft,
+    control_date, draft_intent, draft_json, emit_scenario_batch, plan_batch_into_draft,
     plan_document_into_scenario, plan_fx_close_batch_into_draft, plan_intent_into_draft,
 };
+pub(crate) mod entry_review;
 mod events_search;
 pub(crate) use events_search::find_event;
 use events_search::{event_cmd, search_cmd, verify_retention, verify_search};

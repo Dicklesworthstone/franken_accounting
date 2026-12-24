@@ -10,6 +10,7 @@ use fgdb_types::CommitSeq;
 
 use super::{known_at, options, required};
 use crate::args::Args;
+use crate::cli::entry_review::{balance_row_json, plain};
 use crate::cli::{
     Ctx, Fail, Out, hex, parse_digest, parse_vid, plan_batch_into_draft, render_amount,
     trial_balance_rows, usage,
@@ -512,52 +513,26 @@ pub(crate) fn render_draft_diff(
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
     let units = crate::cli::units_at_known_at(book, diff.source_known_at);
-    let money =
-        |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), &units);
     let mut rows = Vec::with_capacity(diff.rows.len());
     let mut human = vec![format!(
         "draft {}: {} planned entries rehearsed atomically at trunk sequence {} for {}; {} changed balance rows",
-        diff.name,
+        plain(&diff.name),
         diff.plans,
         diff.source_known_at.0,
         diff.period,
         diff.rows.len(),
     )];
     for row in &diff.rows {
-        let delta = money(row.unit_id, row.delta)?;
-        let pending_delta = money(row.unit_id, row.pending_delta)?;
+        let money =
+            |mantissa: i128| render_amount(Amount::new(UnitId(row.unit_id), mantissa), &units);
         human.push(format!(
-            "  {:<12} {:>20}  {} (pending change: {pending_delta})",
-            row.code, delta, row.name,
+            "  {:<12} {:>20}  {} (pending change: {})",
+            plain(&row.code),
+            money(row.delta)?,
+            plain(&row.name),
+            money(row.pending_delta)?,
         ));
-        rows.push(obj(vec![
-            ("account", s(format!("{:032x}", row.account.0))),
-            ("code", s(&row.code)),
-            ("name", s(&row.name)),
-            ("unit_id", Json::Int(i128::from(row.unit_id))),
-            ("trunk_debits", s(money(row.unit_id, row.trunk_debits)?)),
-            ("trunk_credits", s(money(row.unit_id, row.trunk_credits)?)),
-            ("draft_debits", s(money(row.unit_id, row.draft_debits)?)),
-            ("draft_credits", s(money(row.unit_id, row.draft_credits)?)),
-            ("delta", s(delta)),
-            (
-                "trunk_debits_pending",
-                s(money(row.unit_id, row.trunk_debits_pending)?),
-            ),
-            (
-                "trunk_credits_pending",
-                s(money(row.unit_id, row.trunk_credits_pending)?),
-            ),
-            (
-                "draft_debits_pending",
-                s(money(row.unit_id, row.draft_debits_pending)?),
-            ),
-            (
-                "draft_credits_pending",
-                s(money(row.unit_id, row.draft_credits_pending)?),
-            ),
-            ("pending_delta", s(pending_delta)),
-        ]));
+        rows.push(balance_row_json(&units, row)?);
     }
     let entries = diff
         .entries

@@ -4586,6 +4586,26 @@ fn fx_customs_basis_and_purchase_flow_enforce_authority_and_support_confined_dra
     assert_eq!(status, 0, "{}", draft_ev.render());
     assert_eq!(text(&draft_ev, "event"), "draft_planned");
 
+    // fa-r8zg.43: its approver reads each foreign leg's value in the book's
+    // own currency, and the law that converted it.
+    let shown = ok(&book, &["draft", "show", draft_name]);
+    let content = data(&shown)
+        .get("intents")
+        .and_then(Json::as_arr)
+        .and_then(|intents| intents[0].get("content"))
+        .expect("the planned prepayment");
+    let legs = content.get("legs").and_then(Json::as_arr).expect("legs");
+    assert!(
+        legs.iter()
+            .any(|leg| text(leg, "amount") == "4000.00 EUR"
+                && text(leg, "base_amount") == "4400.00 USD"),
+        "{}",
+        shown.render()
+    );
+    let valuation = content.get("valuation").expect("valuation");
+    assert_eq!(text(valuation, "base_unit"), "USD");
+    assert!(!text(valuation, "law").is_empty());
+
     // Confined Agent also plans recognition WITH an open prepayment into its owned draft without `read`,
     // proving both recognition_rate_oid and prepayment_rate_oid authorize via DraftSourceKind::FxRate,
     // while attempting to re-apply the already-settled first prepayment refuses with FA-REF-072.

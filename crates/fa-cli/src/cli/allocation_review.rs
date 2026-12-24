@@ -17,8 +17,9 @@ use crate::args::Args;
 use crate::json::{Json, obj, s};
 
 use super::{
-    Ctx, Fail, Files, Out, RetainedReview, bound_scope_refusal, emit_approved, hex, parse_vid,
-    render_amount, req_str, side_name, usage, write_new_output_file, write_review_file,
+    ApprovalContent, Ctx, Fail, Files, Out, RetainedReview, approval_content, bound_scope_refusal,
+    emit_approved, hex, parse_vid, render_amount, req_str, side_name, usage, write_new_output_file,
+    write_review_file,
 };
 
 pub(super) fn approve_any_review_bytes(
@@ -130,7 +131,7 @@ fn approve_schema_review_bytes(
         Some(key) => book.approve_signed(capability, proposal_digest, key)??,
         None => book.approve(capability, proposal_digest)??,
     };
-    emit_approved(&ctx.out, &book, approved)
+    emit_approved(&ctx.out, &book, approved, ApprovalContent::SchemaControl)
 }
 
 /// Validate the portable, approval-free entry and the independently held
@@ -205,11 +206,12 @@ fn approve_post_review_bytes(
         )?;
         Ok(())
     })?;
+    let content = approval_content(&book, &capability, review.proposal())?;
     let approved = match &key {
         Some(key) => book.approve_entry_signed(capability, review.proposal(), key)??,
         None => book.approve_entry(capability, review.proposal())??,
     };
-    emit_approved(&ctx.out, &book, approved)
+    emit_approved(&ctx.out, &book, approved, content)
 }
 
 pub(super) fn approve_allocation_review_bytes(
@@ -281,15 +283,20 @@ pub(super) fn approve_allocation_review_bytes(
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
-    let approved = match decoded {
+    let proposal = match &decoded {
+        DecodedAllocationReview::Balance(review) => review.review().proposal(),
+        DecodedAllocationReview::Explicit(review) => review.proposal(),
+    };
+    let content = approval_content(&book, &capability, proposal)?;
+    let approved = match &decoded {
         DecodedAllocationReview::Balance(review) => {
-            book.approve_balance_allocation(&review, digest, &capability)??
+            book.approve_balance_allocation(review, digest, &capability)??
         }
         DecodedAllocationReview::Explicit(review) => {
-            book.approve_allocation_review(&review, digest, &capability)??
+            book.approve_allocation_review(review, digest, &capability)??
         }
     };
-    emit_approved(&ctx.out, &book, approved)
+    emit_approved(&ctx.out, &book, approved, content)
 }
 
 pub(super) fn approve_settlement_review_bytes(
@@ -361,15 +368,20 @@ pub(super) fn approve_settlement_review_bytes(
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
-    let approved = match decoded {
+    let proposal = match &decoded {
+        DecodedSettlementReview::Group(review) => review.proposal(),
+        DecodedSettlementReview::Single(review) => review.proposal(),
+    };
+    let content = approval_content(&book, &capability, proposal)?;
+    let approved = match &decoded {
         DecodedSettlementReview::Group(review) => {
-            book.approve_settlement_group_review(&review, digest, &capability)??
+            book.approve_settlement_group_review(review, digest, &capability)??
         }
         DecodedSettlementReview::Single(review) => {
-            book.approve_settlement_review(&review, digest, &capability)??
+            book.approve_settlement_review(review, digest, &capability)??
         }
     };
-    emit_approved(&ctx.out, &book, approved)
+    emit_approved(&ctx.out, &book, approved, content)
 }
 
 /// An allocation reads the book and posts to it: the presented capability

@@ -83,6 +83,10 @@ pub const RESOURCES: &[(&str, &str)] = &[
         "the launch-bound book's recorded drafts, including owners, states, intent counts and promotion outcomes (`fa draft list`); `{book}` as above",
     ),
     (
+        "resource://fa/draft/{book}/{name}",
+        "the review of one draft (`fa draft show`): what needs attention, the effect on every balance it changes, and its first 50 entries with their legs, parties, memos and evidence grades; `next_offset` is not null when there are more, which `fa_draft_manage` shows with action show and offset or all; `{book}` as above; `{name}` is the draft's name, percent-encoded",
+    ),
+    (
         "resource://fa/cases/{book}",
         "the launch-bound book's journaled restatement cases: kind, affected periods, state, determination, rehearsal, approved manifest and every transition (`fa case list`); `{book}` as above",
     ),

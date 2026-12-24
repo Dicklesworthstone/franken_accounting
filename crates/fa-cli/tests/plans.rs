@@ -136,6 +136,10 @@ impl Fixture {
     }
 
     fn with_chart(accounts: &str) -> Self {
+        Self::with_book(accounts, &[])
+    }
+
+    fn with_book(accounts: &str, options: &[&str]) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -147,7 +151,10 @@ impl Fixture {
             }
         };
         let book = dir.join("book");
-        ok(&book, &["book", "create", "--name", "Plans Co"]);
+        ok(
+            &book,
+            &[&["book", "create", "--name", "Plans Co"], options].concat(),
+        );
         let chart = write(&dir, "chart.json", accounts);
         ok(&book, &["chart", "import", &chart]);
         ok(&book, &["period", "create", "--fiscal-year", "2026"]);
@@ -1326,6 +1333,17 @@ fn balancing_scenario_uses_fork_availability_and_keeps_trunk_unchanged() {
     let rows = get(&diff, "rows").as_arr().unwrap();
     let cash = rows.iter().find(|row| text(row, "code") == "1000").unwrap();
     assert_eq!(text(cash, "delta"), "20.00 USD");
+    // What moves is decided each time the scenario runs, so its screen says
+    // that the amount shown is only the one asked for.
+    let shown = ok(&f.book, &["scenario", "show", "capped"]);
+    let balancing = get(get(&list(&shown, "intents")[0], "content"), "balancing");
+    assert_eq!(text(balancing, "requested"), "50.00 USD");
+    assert_eq!(get(balancing, "moved"), &Json::Null);
+    let screen = human(&f.book, &["scenario", "show", "capped"]);
+    assert!(
+        screen.contains("balancing leg 0: asks for 50.00 USD; the account's limit decides"),
+        "{screen}"
+    );
     assert_eq!(
         get(&ok(&f.book, &["tb", "--period", "FY2026-P03"]), "rows"),
         &before
@@ -1407,6 +1425,23 @@ fn ordered_balancing_draft_promotes_the_reviewed_amounts_atomically() {
         .unwrap();
     assert_eq!(text(cash, "debits"), "100.00 USD");
     assert_eq!(head(&f.book), planned_head);
+    // fa-r8zg.43: the approver reads the amounts that post, not the 50.00
+    // that was asked for.
+    let show = ["draft", "show", "ordered", "--as", "controller"];
+    let shown = ok(&f.book, &show);
+    let content = get(&list(&shown, "intents")[1], "content");
+    for leg in list(content, "legs") {
+        assert_eq!(text(leg, "amount"), "15.00 USD");
+    }
+    let balancing = get(content, "balancing");
+    assert_eq!(integer(balancing, "leg"), 0);
+    assert_eq!(text(balancing, "requested"), "50.00 USD");
+    assert_eq!(text(balancing, "moved"), "15.00 USD");
+    let screen = human(&f.book, &show);
+    assert!(
+        screen.contains("balancing leg 0: asked for 50.00 USD, moves 15.00 USD"),
+        "{screen}"
+    );
     let promote = ["draft", "promote", "ordered", "--as", "controller", "--yes"];
     let promoted = ok(&f.book, &promote);
     assert_eq!(text(&promoted, "event"), "draft_promoted");
@@ -2017,6 +2052,627 @@ fn a_draft_reversal_uses_the_retained_target_and_cannot_read_another_owners_draf
     let lineage = get(&stored, "supersedes").as_arr().unwrap();
     assert_eq!(lineage.len(), 1);
     assert_eq!(text(&lineage[0], "entry"), text(&original, "entry"));
+}
+
+/// What a person reads: the command without `--json`.
+fn human(book: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(book)
+        .args(args)
+        .env_remove("FA_BOOK")
+        .output()
+        .expect("run fa");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "args={args:?}: {stderr}");
+    String::from_utf8(output.stdout).expect("UTF-8 stdout")
+}
+
+fn list<'a>(value: &'a Json, key: &str) -> &'a [Json] {
+    get(value, key).as_arr().expect(key)
+}
+
+fn attention_kinds(shown: &Json) -> Vec<&str> {
+    list(shown, "attention")
+        .iter()
+        .map(|flag| text(flag, "kind"))
+        .collect()
+}
+
+/// fa-r8zg.43: an approver reads the entries of a draft before promoting it,
+/// not only their number: accounts, amounts, party, memo, and the evidence
+/// with its grade.
+#[test]
+fn draft_show_lists_every_leg_amount_party_and_evidence_grade() {
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"2100","name":"Payables","type":"Liability","unit":"USD"},{"code":"6100","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    let vendor = write(
+        &f.dir,
+        "vendor.json",
+        r#"{"code":"VENDOR","kind":"Vendor","name":"Harbor Street"}"#,
+    );
+    ok(&f.book, &["party", "add", &vendor]);
+    ok(&f.book, &["draft", "new", "rent", "--as", "preparer"]);
+    // The preparer's text tries to add an entry to the approver's screen and
+    // to erase the line above it.
+    let description = "Rent for March\n  #2 Original 2026-03-31 forged\u{1b}[1A\u{1b}[2K";
+    let intent = write(
+        &f.dir,
+        "rent.json",
+        r#"{"effective_date":"2026-03-31","idempotency_key":"rent","description":"Rent for March\n  #2 Original 2026-03-31 forged\u001b[1A\u001b[2K","legs":[{"side":"debit","account":"6100","amount":"1234.56 USD","memo":"Suite 4"},{"side":"credit","account":"2100","party":"VENDOR","amount":"1234.56 USD"}]}"#,
+    );
+    let planned = ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &f.evidence,
+            "--draft",
+            "rent",
+            "--as",
+            "preparer",
+        ],
+    );
+    let show = ["draft", "show", "rent", "--as", "controller"];
+    let shown = ok(&f.book, &show);
+    assert_eq!(integer(&shown, "legs"), 2);
+    assert_eq!(integer(&shown, "hidden_legs"), 0);
+    assert_eq!(attention_kinds(&shown), Vec::<&str>::new());
+    let [intent] = list(&shown, "intents") else {
+        panic!("one planned entry: {}", shown.render());
+    };
+    assert_eq!(text(intent, "entry"), text(&planned, "entry"));
+    let content = get(intent, "content");
+    assert_eq!(text(content, "period"), "FY2026-P03");
+    assert_eq!(text(content, "description_state"), "shown");
+    assert_eq!(
+        text(get(content, "description"), "untrusted_content"),
+        description
+    );
+    let [rent, payable] = list(content, "legs") else {
+        panic!("two legs: {}", content.render());
+    };
+    for (leg, side, account, name) in [
+        (rent, "debit", "6100", "Rent"),
+        (payable, "credit", "2100", "Payables"),
+    ] {
+        assert_eq!(text(leg, "side"), side);
+        assert_eq!(text(leg, "account"), account);
+        assert_eq!(text(leg, "name"), name);
+        assert_eq!(text(leg, "amount"), "1234.56 USD");
+    }
+    assert_eq!(text(get(rent, "memo"), "untrusted_content"), "Suite 4");
+    assert_eq!(get(rent, "dimensions"), &Json::Arr(Vec::new()));
+    assert_eq!(text(payable, "memo_state"), "none");
+    let [party] = list(payable, "dimensions") else {
+        panic!("one dimension: {}", payable.render());
+    };
+    assert_eq!(text(party, "dimension"), "party");
+    assert_eq!(text(party, "code"), "VENDOR");
+    let [document] = list(content, "documents") else {
+        panic!("one document: {}", content.render());
+    };
+    assert_eq!(text(document, "document_oid"), f.evidence);
+    assert_eq!(text(document, "kind"), "Receipt");
+    assert_eq!(text(document, "grade"), "HumanUpload");
+
+    let screen = human(&f.book, &show);
+    for part in [
+        "6100 \"Rent\"",
+        "2100 \"Payables\"",
+        "1234.56 USD",
+        "party:VENDOR",
+        "memo=\"Suite 4\"",
+        "Receipt, grade HumanUpload",
+        text(&shown, "source_digest"),
+    ] {
+        assert!(screen.contains(part), "{part} is missing:\n{screen}");
+    }
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    let entries = screen.lines().filter(|line| line.starts_with("  #"));
+    assert_eq!(entries.count(), 1, "a description forged a line:\n{screen}");
+
+    // The owner cannot approve it, and a ceiling below a leg says which leg.
+    let owned = ok(&f.book, &["draft", "show", "rent", "--as", "preparer"]);
+    assert_eq!(attention_kinds(&owned), ["OwnDraft"]);
+    let token = f.dir.join("capped.token");
+    let token = token.to_str().unwrap();
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "controller",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "approve",
+            "--ceiling",
+            "1000.00 USD",
+            "--out",
+            token,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "approve",
+        ],
+    );
+    let capped = ok(&f.book, &["--token", token, "draft", "show", "rent"]);
+    assert_eq!(attention_kinds(&capped), ["AboveCeiling", "AboveCeiling"]);
+    let flag = &list(&capped, "attention")[1];
+    assert_eq!((integer(flag, "entry"), integer(flag, "leg")), (0, 1));
+    assert!(text(flag, "message").contains("above your ceiling of 1000.00 USD"));
+}
+
+/// fa-r8zg.43: legs alone do not say what an entry does. The approver of a
+/// payment, a reversal, a void, a timed reservation and an accrual reads
+/// which invoice is paid, which entry is undone, which reservation is
+/// released, and what happens later.
+#[test]
+fn draft_show_says_what_each_entry_settles_reverses_releases_and_schedules() {
+    let f = Fixture::with_book(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+        &["--time-zone", "UTC"],
+    );
+    // A timed reservation counts from a recorded clock reading.
+    ok(&f.book, &["sweep", "now"]);
+    let on_trunk = |verb: &str, key: &str, document: &str| {
+        let intent = write(&f.dir, &format!("{key}.json"), document);
+        let done = ok(
+            &f.book,
+            &[verb, "--intent", &intent, "--evidence", &f.evidence],
+        );
+        text(&done, "vid").to_string()
+    };
+    let invoice = on_trunk(
+        "post",
+        "terms-invoice",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"terms-invoice","legs":[{"side":"debit","account":"1200","amount":"50.00 USD"},{"side":"credit","account":"4000","amount":"50.00 USD"}]}"#,
+    );
+    let sale = on_trunk(
+        "post",
+        "terms-sale",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"terms-sale","legs":[{"side":"debit","account":"1000","amount":"12.00 USD"},{"side":"credit","account":"4000","amount":"12.00 USD"}]}"#,
+    );
+    let hold = on_trunk(
+        "reserve",
+        "terms-hold",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"terms-hold","legs":[{"side":"debit","account":"1000","amount":"5.00 USD"},{"side":"credit","account":"4000","amount":"5.00 USD"}]}"#,
+    );
+
+    ok(&f.book, &["draft", "new", "terms", "--as", "preparer"]);
+    for (verb, key, document) in [
+        (
+            "post",
+            "terms-receipt",
+            format!(
+                r#"{{"effective_date":"2026-03-11","document_date":"2026-03-09","idempotency_key":"terms-receipt","legs":[{{"side":"debit","account":"1000","amount":"20.00 USD"}},{{"side":"credit","account":"1200","amount":"20.00 USD","settles":[{{"entry":"{invoice}","ordinal":0,"amount":"20.00 USD"}}]}}]}}"#
+            ),
+        ),
+        (
+            "post",
+            "terms-reversal",
+            format!(
+                r#"{{"class":"Reversal","effective_date":"2026-03-10","idempotency_key":"terms-reversal","reverses":"{sale}","reason":"WrongAmount"}}"#
+            ),
+        ),
+        (
+            "resolve",
+            "terms-void",
+            format!(
+                r#"{{"effective_date":"2026-03-10","idempotency_key":"terms-void","resolves":"{hold}","disposition":"voids"}}"#
+            ),
+        ),
+        (
+            "reserve",
+            "terms-timed",
+            r#"{"effective_date":"2026-03-12","idempotency_key":"terms-timed","timeout_ns":7200000000000,"legs":[{"side":"debit","account":"1000","amount":"3.00 USD"},{"side":"credit","account":"4000","amount":"3.00 USD"}]}"#
+                .to_string(),
+        ),
+        (
+            "post",
+            "terms-accrual",
+            r#"{"class":"Adjusting","effective_date":"2026-03-31","idempotency_key":"terms-accrual","reverse_on":"2026-04-01","legs":[{"side":"debit","account":"1200","amount":"8.00 USD"},{"side":"credit","account":"4000","amount":"8.00 USD"}]}"#
+                .to_string(),
+        ),
+    ] {
+        let intent = write(&f.dir, &format!("{key}.json"), &document);
+        let mut args = vec![verb, "--intent", &intent, "--draft", "terms"];
+        args.extend(["--as", "preparer", "--yes"]);
+        if document.contains("\"legs\"") {
+            args.extend(["--evidence", &f.evidence]);
+        }
+        ok(&f.book, &args);
+    }
+
+    let show = ["draft", "show", "terms", "--as", "controller"];
+    let shown = ok(&f.book, &show);
+    let contents: Vec<&Json> = list(&shown, "intents")
+        .iter()
+        .map(|intent| get(intent, "content"))
+        .collect();
+    let [receipt, reversal, void, timed, accrual] = contents[..] else {
+        panic!("five planned entries: {}", shown.render());
+    };
+    for content in &contents {
+        assert_eq!(get(content, "whole"), &Json::Bool(true));
+        assert_eq!(get(content, "other_terms"), &Json::Arr(Vec::new()));
+    }
+    assert_eq!(text(receipt, "document_date"), "2026-03-09");
+    let [cash, receivable] = list(receipt, "legs") else {
+        panic!("two legs: {}", receipt.render());
+    };
+    assert_eq!(get(cash, "settles"), &Json::Arr(Vec::new()));
+    let [settled] = list(receivable, "settles") else {
+        panic!("one settlement: {}", receivable.render());
+    };
+    assert_eq!(text(settled, "entry"), invoice);
+    assert_eq!(integer(settled, "ordinal"), 0);
+    assert_eq!(text(settled, "amount"), "20.00 USD");
+    let [undone] = list(reversal, "supersedes") else {
+        panic!("one reversed entry: {}", reversal.render());
+    };
+    assert_eq!(text(undone, "entry"), sale);
+    assert_eq!(text(undone, "reason"), "WrongAmount");
+    assert_eq!(text(void, "resolves"), hold);
+    assert_eq!(text(void, "disposition"), "voids");
+    assert_eq!(integer(timed, "timeout_ns"), 7_200_000_000_000);
+    assert_eq!(text(accrual, "reverse_on"), "2026-04-01");
+
+    // The screen, entry by entry, without the lines on evidence and warnings.
+    let screen = human(&f.book, &show);
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in screen.lines() {
+        if line.starts_with("  #") {
+            entries.push(Vec::new());
+        } else if let Some(entry) = entries.last_mut()
+            && line.starts_with("    ")
+            && !["evidence", "warning", "not checked"]
+                .iter()
+                .any(|part| line.trim_start().starts_with(part))
+        {
+            entry.push(line);
+        }
+    }
+    let reason = integer(undone, "reason_code");
+    let expected = [
+        vec![
+            "    debit   1000 \"Cash\"  20.00 USD".to_string(),
+            "    credit  1200 \"Receivables\"  20.00 USD".to_string(),
+            format!("      applies 20.00 USD to {invoice}:0"),
+            "    document dated 2026-03-09".to_string(),
+        ],
+        vec![
+            "    credit  1000 \"Cash\"  12.00 USD".to_string(),
+            "    debit   4000 \"Revenue\"  12.00 USD".to_string(),
+            format!("    Reverses {sale}; reason {reason} (WrongAmount)"),
+        ],
+        vec![format!("    voids the reservation {hold}")],
+        vec![
+            "    debit   1000 \"Cash\"  3.00 USD".to_string(),
+            "    credit  4000 \"Revenue\"  3.00 USD".to_string(),
+            "    reserves its amounts for 2 hour(s), then releases them".to_string(),
+        ],
+        vec![
+            "    debit   1200 \"Receivables\"  8.00 USD".to_string(),
+            "    credit  4000 \"Revenue\"  8.00 USD".to_string(),
+            "    asks to be reversed on 2026-04-01".to_string(),
+        ],
+    ];
+    assert_eq!(entries, expected, "{screen}");
+}
+
+/// Debits, credits and their pending parts by account code, as `fa tb` has them.
+fn closing_balances(book: &Path, period: &str) -> std::collections::BTreeMap<String, [String; 4]> {
+    list(&ok(book, &["tb", "--period", period]), "rows")
+        .iter()
+        .map(|row| {
+            let amounts = ["debits", "credits", "debits_pending", "credits_pending"]
+                .map(|field| text(row, field).to_string());
+            (text(row, "code").to_string(), amounts)
+        })
+        .collect()
+}
+
+/// fa-r8zg.43: the effect an approver is shown is the effect the promotion
+/// has, in every period the draft posts into and those after it, with
+/// reservations apart from posted amounts.
+#[test]
+fn the_effect_table_shown_equals_the_balance_change_after_promotion() {
+    const PERIODS: [&str; 2] = ["FY2026-P03", "FY2026-P04"];
+    let f = Fixture::new();
+    ok(&f.book, &["period", "open", "FY2026-P04"]);
+    let seed = f.intent("effect-seed", "80.00");
+    ok(
+        &f.book,
+        &["post", "--intent", &seed, "--evidence", &f.evidence],
+    );
+    ok(&f.book, &["draft", "new", "effects", "--as", "preparer"]);
+    let april = write(
+        &f.dir,
+        "effect-april.json",
+        r#"{"effective_date":"2026-04-10","idempotency_key":"effect-april","legs":[{"side":"debit","account":"1000","amount":"7.00 USD"},{"side":"credit","account":"4000","amount":"7.00 USD"}]}"#,
+    );
+    for (verb, intent) in [
+        ("post", &f.intent("effect-march", "5.00")),
+        ("reserve", &f.intent("effect-hold", "3.00")),
+        ("post", &april),
+    ] {
+        ok(
+            &f.book,
+            &[
+                verb,
+                "--intent",
+                intent,
+                "--evidence",
+                &f.evidence,
+                "--draft",
+                "effects",
+                "--as",
+                "preparer",
+            ],
+        );
+    }
+    let show = ["draft", "show", "effects", "--as", "controller"];
+    let before = PERIODS.map(|period| closing_balances(&f.book, period));
+    let shown = ok(&f.book, &show);
+    assert_eq!(get(&shown, "effects_not_shown"), &Json::Null);
+    let effects = list(&shown, "effects");
+    assert_eq!(
+        effects
+            .iter()
+            .map(|effect| text(effect, "period"))
+            .collect::<Vec<_>>(),
+        PERIODS
+    );
+    let screen = human(&f.book, &show);
+    assert!(
+        screen.contains("before=80.00 USD  change=12.00 USD  after=92.00 USD"),
+        "April closes after both months' entries:\n{screen}"
+    );
+    assert!(screen.contains("reserved: before="), "{screen}");
+
+    ok(
+        &f.book,
+        &[
+            "draft",
+            "promote",
+            "effects",
+            "--expect-source",
+            text(&shown, "source_digest"),
+            "--as",
+            "controller",
+            "--yes",
+        ],
+    );
+    for ((period, effect), before) in PERIODS.iter().zip(effects).zip(&before) {
+        let after = closing_balances(&f.book, period);
+        let rows = list(effect, "rows");
+        let changed: Vec<&String> = after
+            .keys()
+            .filter(|code| before.get(*code) != after.get(*code))
+            .collect();
+        assert_eq!(
+            rows.iter().map(|row| text(row, "code")).collect::<Vec<_>>(),
+            changed,
+            "{period}: every changed account is shown and no other"
+        );
+        for row in rows {
+            let of = |side: &str| {
+                ["debits", "credits", "debits_pending", "credits_pending"]
+                    .map(|part| text(row, &format!("{side}_{part}")).to_string())
+            };
+            assert_eq!(&of("trunk"), &before[text(row, "code")], "{period} before");
+            assert_eq!(&of("draft"), &after[text(row, "code")], "{period} after");
+        }
+    }
+    // Once promoted there is nothing left to approve.
+    let closed = ok(&f.book, &show);
+    assert_eq!(get(&closed, "effects"), &Json::Null);
+    assert_eq!(get(&closed, "source_digest"), &Json::Null);
+    assert_eq!(list(&closed, "promoted_entries").len(), 3);
+    assert!(!human(&f.book, &show).contains("promote:"));
+}
+
+/// fa-r8zg.43: a plan that trunk has overtaken is flagged first; it is never
+/// shown as a draft without effect, and no digest to promote it is offered.
+#[test]
+fn a_draft_that_no_longer_applies_is_flagged_and_offers_no_digest() {
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Capped cash","type":"Asset","unit":"USD","upper_bound":"100.00"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&f.book, &["draft", "new", "late", "--as", "preparer"]);
+    let planned = f.intent("late-plan", "50.00");
+    ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &planned,
+            "--evidence",
+            &f.evidence,
+            "--draft",
+            "late",
+            "--as",
+            "preparer",
+        ],
+    );
+    let overtaking = f.intent("overtaking", "80.00");
+    ok(
+        &f.book,
+        &["post", "--intent", &overtaking, "--evidence", &f.evidence],
+    );
+    let show = ["draft", "show", "late", "--as", "controller"];
+    let shown = ok(&f.book, &show);
+    assert_eq!(attention_kinds(&shown), ["NoLongerApplies"]);
+    assert_eq!(get(&shown, "effects"), &Json::Null);
+    assert!(text(&shown, "effects_not_shown").contains("no longer applies"));
+    for digest in ["source_digest", "source_known_at", "entries_only_digest"] {
+        assert_eq!(get(&shown, digest), &Json::Null, "{digest}");
+    }
+    let screen = human(&f.book, &show);
+    assert!(
+        screen.lines().nth(1).unwrap().starts_with("ATTENTION: "),
+        "{screen}"
+    );
+    assert!(!screen.contains("promote:"), "{screen}");
+}
+
+/// fa-r8zg.43: a long draft is shown in pages that say what they leave out.
+#[test]
+fn draft_show_pages_name_what_they_leave_out() {
+    let f = Fixture::new();
+    ok(&f.book, &["draft", "new", "z's pages"]);
+    for n in 1..=3 {
+        let intent = f.intent(&format!("page-{n}"), &format!("{n}.25"));
+        ok(
+            &f.book,
+            &[
+                "post",
+                "--intent",
+                &intent,
+                "--evidence",
+                &f.evidence,
+                "--draft",
+                "z's pages",
+            ],
+        );
+    }
+    let page = |flags: &[&str]| {
+        let args = [&["draft", "show", "z's pages"], flags].concat();
+        let shown = ok(&f.book, &args);
+        assert_eq!(integer(get(&shown, "draft"), "intents"), 3);
+        assert_eq!(integer(&shown, "legs"), 6, "legs count the whole draft");
+        let keys: Vec<String> = list(&shown, "intents")
+            .iter()
+            .map(|intent| {
+                let legs = list(get(intent, "content"), "legs");
+                text(&legs[0], "amount").to_string()
+            })
+            .collect();
+        (keys, get(&shown, "next_offset").clone())
+    };
+    let all = ["1.25 USD", "2.25 USD", "3.25 USD"].map(str::to_string);
+    assert_eq!(page(&[]), (all.to_vec(), Json::Null));
+    assert_eq!(page(&["--all"]), (all.to_vec(), Json::Null));
+    assert_eq!(page(&["--limit", "2"]), (all[..2].to_vec(), Json::Int(2)));
+    assert_eq!(
+        page(&["--limit", "2", "--offset", "2"]),
+        (all[2..].to_vec(), Json::Null)
+    );
+    let screen = human(&f.book, &["draft", "show", "z's pages", "--limit", "2"]);
+    assert!(
+        screen.contains("1 of 3 planned entries not shown: fa draft show --offset 2 'z'\\''s pages', or fa draft show --all 'z'\\''s pages'"),
+        "{screen}"
+    );
+    for wrong in [
+        &["draft", "show", "z's pages", "--all", "--limit", "2"][..],
+        &["draft", "show", "z's pages", "--limit", "0"],
+        &["draft", "show", "z's pages", "--offset", "3"],
+        &["draft", "list", "--all"],
+    ] {
+        let (code, refused) = run(&f.book, wrong, None);
+        assert_eq!(code, 2, "{wrong:?}: {}", refused.render());
+    }
+}
+
+/// fa-r8zg.43: approving a saved review shows the entry it approves; a bare
+/// digest is still accepted, but says that nobody was shown its content.
+#[test]
+fn an_approval_shows_the_reviewed_entry_or_says_its_content_was_not_shown() {
+    let f = Fixture::new();
+    let review = f.dir.join("sale.review");
+    let review = review.to_str().unwrap();
+    let intent = f.intent("reviewed-sale", "41.37");
+    let saved = ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &f.evidence,
+            "--review-out",
+            review,
+        ],
+    );
+    let key = signing_key(&f.book, "controller");
+    // The approver can read it first: this records nothing.
+    let before = head(&f.book);
+    let first_read = [
+        "approve",
+        "--review",
+        review,
+        "--digest",
+        text(&saved, "review_digest"),
+        "--prepare-signature",
+        "--as",
+        "controller",
+    ];
+    let request = ok(&f.book, &first_read);
+    assert_eq!(text(&request, "event"), "approval_signing_request");
+    let screen = human(&f.book, &first_read);
+    assert!(screen.contains("1000 \"Cash\"  41.37 USD"), "{screen}");
+    assert_eq!(head(&f.book), before);
+    let approved = ok(
+        &f.book,
+        &[
+            "approve",
+            "--review",
+            review,
+            "--digest",
+            text(&saved, "review_digest"),
+            "--as",
+            "controller",
+            "--sign-key",
+            &key,
+        ],
+    );
+    let content = get(&approved, "content");
+    assert_eq!(get(&request, "content"), content);
+    let legs = list(content, "legs");
+    assert_eq!(
+        legs.iter()
+            .map(|leg| (text(leg, "account"), text(leg, "amount")))
+            .collect::<Vec<_>>(),
+        [("1000", "41.37 USD"), ("4000", "41.37 USD")]
+    );
+    assert_eq!(list(content, "documents").len(), 1);
+    assert_eq!(envelope_warnings(&approved), Vec::<&str>::new());
+
+    // Someone else: the same approver's second approval, given under another
+    // capability, is a conflict.
+    let key = signing_key(&f.book, "second-controller");
+    let blind = ok(
+        &f.book,
+        &[
+            "approve",
+            "--proposal",
+            text(&saved, "proposal_digest"),
+            "--as",
+            "second-controller",
+            "--sign-key",
+            &key,
+        ],
+    );
+    assert_ne!(
+        text(&blind, "approval_vid"),
+        text(&approved, "approval_vid")
+    );
+    assert_eq!(get(&blind, "content"), &Json::Null);
+    let [warning] = envelope_warnings(&blind)[..] else {
+        panic!("one warning: {}", blind.render());
+    };
+    assert!(warning.contains("its content was not shown"), "{warning}");
+    assert!(warning.contains("--prepare-signature"), "{warning}");
 }
 
 #[test]
