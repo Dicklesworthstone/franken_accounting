@@ -3170,7 +3170,7 @@ fn cross_currency_settlement_matches_plan_example() {
             },
             principal_ref: PRINCIPAL,
             session_ref: None,
-            evidence: vec![voucher_ref.clone()],
+            evidence: vec![voucher_ref],
             supersession: Vec::new(),
             pending: None,
             external_ids: Vec::new(),

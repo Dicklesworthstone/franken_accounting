@@ -988,7 +988,7 @@ mod acceptance_helpers {
                 },
                 principal_ref: PRINCIPAL,
                 session_ref: None,
-                evidence: vec![self.evidence.clone()],
+                evidence: vec![self.evidence],
                 supersession: Vec::new(),
                 pending: None,
                 external_ids: Vec::new(),

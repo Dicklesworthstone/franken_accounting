@@ -20,11 +20,15 @@ pub struct SelftestReport {
     pub clean_executions: usize,
 }
 
+/// One planted defect: its target name, its harness, and whether its
+/// unmutated seeds must run clean.
+type PlantedTarget = (&'static str, fn(&[u8]), bool);
+
 /// Run the bounded planted-panic self-test against four planted defect
 /// harnesses (`entry_codec`, `bundle`, `certificate`, `cli_args`) plus a clean
 /// control on `entry_codec`.
 pub fn run_planted_panic_selftest(budget: &FuzzBudget) -> Result<SelftestReport, String> {
-    let planted: [(&'static str, fn(&[u8]), bool); 4] = [
+    let planted: [PlantedTarget; 4] = [
         (
             "entry_codec",
             buggy_entry_decoder_with_planted_unwrap,

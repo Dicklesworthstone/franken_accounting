@@ -4316,12 +4316,19 @@ impl FilingTieOutReport {
     }
 }
 
+/// A certified book row's key: its row key, period and unit code.
+type RowKey = (String, FilingPeriod, String);
+
+/// A mapping target's value and the rows it read, or the row keys the book
+/// lacks.
+type TargetValue = Result<(FilingValue, Vec<RowKey>), Vec<String>>;
+
 fn evaluate_target_value(
     target: &FilingMappingTarget,
     period: &FilingPeriod,
     unit_code: &str,
-    row_index: &BTreeMap<(String, FilingPeriod, String), &CertifiedBookRow>,
-) -> Result<Result<(FilingValue, Vec<(String, FilingPeriod, String)>), Vec<String>>, FormatError> {
+    row_index: &BTreeMap<RowKey, &CertifiedBookRow>,
+) -> Result<TargetValue, FormatError> {
     let terms: Vec<(i8, &str)> = match target {
         FilingMappingTarget::Row { row_key, sign } => vec![(*sign, row_key.as_str())],
         FilingMappingTarget::Formula { terms } => {
@@ -4430,8 +4437,7 @@ pub fn tie_out_filing(
         }
     }
 
-    let mut row_index: BTreeMap<(String, FilingPeriod, String), &CertifiedBookRow> =
-        BTreeMap::new();
+    let mut row_index: BTreeMap<RowKey, &CertifiedBookRow> = BTreeMap::new();
     let mut book_known_ats_set = BTreeSet::new();
     for row in certified_rows {
         let key = (
@@ -4454,7 +4460,7 @@ pub fn tie_out_filing(
     }
     let book_known_ats: Vec<u64> = book_known_ats_set.into_iter().collect();
 
-    let mut covered_rows: BTreeSet<(String, FilingPeriod, String)> = BTreeSet::new();
+    let mut covered_rows: BTreeSet<RowKey> = BTreeSet::new();
     let mut fact_results = Vec::with_capacity(filing.facts.len());
     let mut total_facts = 0u64;
     let mut mapped_facts = 0u64;

@@ -168,7 +168,7 @@ pub(super) fn resolve<V: Vfs + Clone, B: Vfs + Clone>(
             let cash_accounts: BTreeSet<_> = group.cash.iter().map(|(_, leg)| leg.account).collect();
             let inherited = automatic(&counterparts, cash_accounts.len(), &rules);
             for &(ordinal, leg) in &group.cash {
-                if decided.len() % 256 == 0 { query.checkpoint().map_err(BookError::Context)?; }
+                if decided.len().is_multiple_of(256) { query.checkpoint().map_err(BookError::Context)?; }
                 let whole = |activity| vec![CashFlowPortion { activity, amount: leg.amount }];
                 let (basis, portions) = match (overrides.remove(&(digest, ordinal)), inherited) {
                     (Some(activity), _) => (CashFlowDecisionBasis::ExplicitOverride, whole(activity)),

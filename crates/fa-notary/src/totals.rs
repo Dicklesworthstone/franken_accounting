@@ -1350,7 +1350,7 @@ mod tests {
             1,
             &units,
             &accounts,
-            &[e1.clone()],
+            std::slice::from_ref(&e1),
         )
         .unwrap();
         let cp2 = TotalsIndex::build(

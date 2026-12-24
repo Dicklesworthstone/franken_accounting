@@ -1567,7 +1567,7 @@ fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set(
             },
             principal_ref: author,
             session_ref: None,
-            evidence: vec![doc_ref.clone()],
+            evidence: vec![doc_ref],
             supersession: Vec::new(),
             pending: None,
             external_ids: Vec::new(),
@@ -1592,15 +1592,9 @@ fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set(
 
     let apply_limit =
         |db: &mut fgdb::Database<_>, spec: AccountLimitChangeSpec, key: &[u8], n: u8| {
-            let prop = limit_change_proposal(
-                &book,
-                &spec,
-                author,
-                key,
-                vec![doc_ref.clone()],
-                seal("lim", n),
-            )
-            .unwrap();
+            let prop =
+                limit_change_proposal(&book, &spec, author, key, vec![doc_ref], seal("lim", n))
+                    .unwrap();
             let digest = limit_change_digest(&prop).unwrap();
             let appr = runtime
                 .block_on(crate::harness::signed_approval::approve(
@@ -1627,7 +1621,7 @@ fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set(
                         principal: author,
                         key,
                         description: seal("lim", n),
-                        evidence: vec![doc_ref.clone()],
+                        evidence: vec![doc_ref],
                         approvals: vec![appr],
                         capability: cap_author.clone(),
                     },
@@ -1742,7 +1736,7 @@ fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set(
         },
         principal_ref: author,
         session_ref: None,
-        evidence: vec![doc_ref.clone()],
+        evidence: vec![doc_ref],
         supersession: Vec::new(),
         pending: None,
         external_ids: Vec::new(),

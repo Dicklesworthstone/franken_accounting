@@ -130,6 +130,7 @@ fn add_party(
     (pvid, pval)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_entry(
     h: &mut Harness,
     snapshot: &mut Snapshot,

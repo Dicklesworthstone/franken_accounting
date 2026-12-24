@@ -1630,7 +1630,12 @@ fn a_rule_that_left_force_is_named_beside_the_rule_that_still_posts() -> std::io
         "--dry-run",
         "--json",
     ]));
-    assert_eq!(warnings_of(&dry), [sentence.clone()], "{}", dry.render());
+    assert_eq!(
+        warnings_of(&dry),
+        std::slice::from_ref(&sentence),
+        "{}",
+        dry.render()
+    );
     let new = derive("NEW");
     assert_eq!(int(&new, "entries"), Some(1), "{}", new.render());
     let skipped = arr(&new, "skipped");

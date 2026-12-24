@@ -731,7 +731,7 @@ fn run_campaign_inner(
             break;
         }
 
-        let use_det = coverage_guided && !det_queue.is_empty() && (executions % 2 == 0);
+        let use_det = coverage_guided && !det_queue.is_empty() && executions.is_multiple_of(2);
         let candidate = if use_det {
             // Pop next deterministic (corpus_idx, byte_pos, byte_val) step from the newest entry.
             let last_idx = det_queue.len() - 1;

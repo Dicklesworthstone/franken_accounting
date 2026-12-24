@@ -1647,7 +1647,7 @@ fn seed_calibration_entries(path: &Path, start: usize, count: usize) {
             },
             principal_ref: principal,
             session_ref: None,
-            evidence: vec![ev_ref.clone()],
+            evidence: vec![ev_ref],
             supersession: Vec::new(),
             pending: None,
             external_ids: Vec::new(),
