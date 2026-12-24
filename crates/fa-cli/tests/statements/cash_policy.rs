@@ -243,6 +243,8 @@ fn cash_policy_activation_requires_the_review_digest_and_two_distinct_approvers(
         "exact retry records no second activation"
     );
     let shown = ok(&fixture.book, &show_args());
+    let by_period = [&show_args()[..4], &["--period", "FY2026-P03"]].concat();
+    assert_eq!(ok(&fixture.book, &by_period), shown);
     let policy = event(&shown, "cash_flow_policy");
     assert_eq!(number(policy, "version"), 1);
     assert_eq!(text(policy, "activation"), text(first, "activation"));

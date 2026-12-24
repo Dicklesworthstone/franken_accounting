@@ -615,6 +615,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
     if args.asks_version() {
         return Ok(args);
     }
+    let typed = args.positional.clone();
     expand_command(&mut args, reg)?;
     let to_usage = |f: Fail| match f {
         Fail::Usage(u) => u,
@@ -631,7 +632,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
         },
     };
     let Some(word) = args.positional.first().cloned() else {
-        check_flags(reg, None, &args).map_err(to_usage)?;
+        check_flags(reg, None, &args, &typed).map_err(to_usage)?;
         return Ok(args);
     };
     let Some(verb) = reg.verb(&word) else {
@@ -643,7 +644,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
     {
         args.positional.push(default.clone());
     }
-    check_flags(reg, Some(verb), &args).map_err(to_usage)?;
+    check_flags(reg, Some(verb), &args, &typed).map_err(to_usage)?;
     if args.switch("--help") {
         return Ok(args);
     }

@@ -130,6 +130,7 @@ pub(crate) use gl::{
     render_split_cash_flow,
 };
 mod help_docs;
+mod ledger_text;
 use help_docs::{capabilities_cmd, emit_help, help_cmd, here, robot_docs_cmd, triage_text};
 mod migrate;
 use migrate::migrate_cmd;
@@ -165,16 +166,19 @@ use registers_ops::{
 };
 mod reports;
 pub(crate) use reports::{
-    FiscalSelection, RenderRequest, Rendering, admit_direct_certification, emit_rendering,
-    general_ledger_presentation, known_at_flag, known_at_read_flag, known_at_selection,
-    open_items_cmd, parse_gl_scope, parse_gl_units, periods_selector, prepare_certificate_history,
-    prepare_native_certificate_history, reject_future_functional_prefix,
-    reject_future_whole_book_prefix, render_aging, render_general_ledger, render_ir,
-    render_open_items, render_request, render_roll_forward, render_summary_trial_balance,
-    selected_periods, selected_periods_at, statement_render_fail, tb_cmd, time_selection_json,
-    unit_format_specs, write_rendering,
+    FiscalSelection, RenderRequest, Rendering, admit_direct_certification, aging_presentation,
+    emit_rendering, general_ledger_presentation, known_at_flag, known_at_read_flag,
+    known_at_selection, open_items_cmd, parse_gl_scope, parse_gl_units, periods_selector,
+    prepare_certificate_history, prepare_native_certificate_history,
+    reject_future_functional_prefix, reject_future_whole_book_prefix, render_aging,
+    render_general_ledger, render_ir, render_open_items, render_request, render_roll_forward,
+    render_summary_trial_balance, report_dates, roll_forward_presentation, selected_periods,
+    selected_periods_at, statement_render_fail, tb_cmd, time_selection_json, unit_format_specs,
+    write_rendering,
 };
-use reports::{GlWindow, gl_known_at, parse_gl_window, tb_net, validate_trial_balance_units};
+use reports::{
+    GlWindow, gl_known_at, parse_gl_window, period_dates, tb_net, validate_trial_balance_units,
+};
 mod scenario_batch;
 mod statement;
 pub(crate) use statement::{
@@ -2147,19 +2151,62 @@ fn dispatch_with(
     args: &Args,
     execute: impl FnOnce(&mut Ctx<'_>, &Verb, &Args, Handler) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
-    let out = &ctx.out;
     if args.asks_version() {
         let text = version_text("fa");
-        out.event("version", vec![("version", s(VERSION))], &text);
+        ctx.out
+            .event("version", vec![("version", s(VERSION))], &text);
         return Ok(());
     }
     // An alias expands in the verb position (plan §15.3: the spellings agents
     // try first). It is a registered synonym, never a guessed correction.
     let mut expanded = args.clone();
     expand_command(&mut expanded, reg)?;
-    let args = &expanded;
+    dispatch_expanded(ctx, reg, &args.positional, &expanded, execute)
+        .map_err(|fail| in_typed_words(fail, reg, &args.positional))
+}
+
+/// A usage error in the words the caller typed: `fa roll-forward`, not the
+/// `fa gl roll-forward` it stands for.
+fn in_typed_words(fail: Fail, reg: &Registry, typed: &[String]) -> Fail {
+    let Fail::Usage(error) = fail else {
+        return fail;
+    };
+    let Some((alias, _)) = reg
+        .leading_alias(typed)
+        .filter(|(alias, _)| alias.expands.len() > 1)
+    else {
+        return Fail::Usage(error);
+    };
+    let full = format!("fa {}", alias.expands.join(" "));
+    let said = format!("fa {}", alias.name);
+    let respell = |text: &str| {
+        let mut parts = text.split(full.as_str());
+        let mut respelled = parts.next().unwrap_or_default().to_string();
+        for rest in parts {
+            // `fa chart open` must not match inside `fa chart open-account`.
+            let whole = !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
+            respelled.push_str(if whole { &said } else { &full });
+            respelled.push_str(rest);
+        }
+        respelled
+    };
+    Fail::Usage(UsageError {
+        message: respell(&error.message),
+        fix: respell(&error.fix),
+    })
+}
+
+/// `typed` holds the command words before their alias became `args`.
+fn dispatch_expanded(
+    ctx: &mut Ctx<'_>,
+    reg: &Registry,
+    typed: &[String],
+    args: &Args,
+    execute: impl FnOnce(&mut Ctx<'_>, &Verb, &Args, Handler) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let out = &ctx.out;
     let Some(word) = args.positional.first() else {
-        check_flags(reg, None, args)?;
+        check_flags(reg, None, args, typed)?;
         if args.switch("--help") {
             return emit_help(out, reg, None, None, None);
         }
@@ -2197,7 +2244,7 @@ fn dispatch_with(
         }
         _ => args,
     };
-    check_flags(reg, Some(verb), args)?;
+    check_flags(reg, Some(verb), args, typed)?;
     if args.flag("--issuer-token").is_some()
         && (verb.name != "capability"
             || args.positional.get(1).map(String::as_str) != Some("issue"))

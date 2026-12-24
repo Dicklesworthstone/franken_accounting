@@ -163,6 +163,35 @@ impl Verb {
         self.flags.iter().chain(&self.switches).any(|f| f == flag)
     }
 
+    /// The usage lines of one subcommand. One line may name several
+    /// (`open|close`).
+    pub fn usage_of<'a>(&'a self, sub: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.usage.iter().map(String::as_str).filter(move |line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some(self.name.as_str())
+                && words
+                    .next()
+                    .is_some_and(|word| word.split('|').any(|name| name == sub))
+        })
+    }
+
+    /// The flags and switches the synopsis of one subcommand names. The
+    /// remark in parentheses behind a synopsis is prose, which may name any.
+    #[must_use]
+    pub fn flags_of(&self, sub: &str) -> Vec<&str> {
+        let named: BTreeSet<&str> = self
+            .usage_of(sub)
+            .filter_map(|line| line.split("   (").next())
+            .flat_map(|synopsis| synopsis.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
+            .collect();
+        self.flags
+            .iter()
+            .chain(&self.switches)
+            .map(String::as_str)
+            .filter(|flag| named.contains(flag))
+            .collect()
+    }
+
     /// Whether the verb registers this literal action under its subcommand.
     #[must_use]
     pub fn has_nested_subcommand(&self, parent: &str, child: &str) -> bool {
@@ -1343,22 +1372,47 @@ impl Registry {
     /// guessed correction.
     #[must_use]
     pub fn expand_alias<S: AsRef<str>>(&self, words: &[S]) -> Vec<String> {
-        let two = match words {
-            [first, second, ..] => self.alias(&format!("{} {}", first.as_ref(), second.as_ref())),
-            _ => None,
-        };
-        let (alias, used) = match two {
-            Some(a) => (Some(a), 2),
-            None => (words.first().and_then(|w| self.alias(w.as_ref())), 1),
-        };
-        match alias {
-            Some(a) => a
+        match self.leading_alias(words) {
+            Some((a, used)) => a
                 .expands
                 .iter()
                 .cloned()
                 .chain(words.iter().skip(used).map(|w| w.as_ref().to_string()))
                 .collect(),
             None => words.iter().map(|w| w.as_ref().to_string()).collect(),
+        }
+    }
+
+    /// The alias in the verb position and the number of words that spell it.
+    pub fn leading_alias<S: AsRef<str>>(&self, words: &[S]) -> Option<(&Alias, usize)> {
+        let two = match words {
+            [first, second, ..] => self.alias(&format!("{} {}", first.as_ref(), second.as_ref())),
+            _ => None,
+        };
+        two.map(|alias| (alias, 2)).or_else(|| {
+            let alias = self.alias(words.first()?.as_ref())?;
+            Some((alias, 1))
+        })
+    }
+
+    /// The command in the words the caller typed: an alias by its own name,
+    /// else the verb, followed by the subcommand where one was typed.
+    #[must_use]
+    pub fn typed_command<S: AsRef<str>>(&self, words: &[S]) -> String {
+        let name = match self.leading_alias(words) {
+            Some((alias, _)) if alias.expands.len() > 1 => return alias.name.clone(),
+            Some((alias, _)) => alias.name.as_str(),
+            None => words.first().map_or("", AsRef::as_ref),
+        };
+        match self.expand_alias(words).as_slice() {
+            [verb, sub, ..]
+                if self
+                    .verb(verb)
+                    .is_some_and(|verb| verb.subcommands.contains(sub)) =>
+            {
+                format!("{name} {sub}")
+            }
+            _ => name.to_string(),
         }
     }
 

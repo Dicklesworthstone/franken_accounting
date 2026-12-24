@@ -419,12 +419,13 @@ fn verbs_toml_is_the_single_verb_registry_and_the_binary_agrees() -> std::io::Re
     }
 
     // Flags belong to verbs: another verb's flag is refused with this verb's
-    // flags as the fix; a flag with no verb names the commands.
+    // flags as the fix (the subcommand's synopsis names none of its own); a
+    // flag with no verb names the commands.
     let (code, out, _) = fa(None, &["verify", "open-items", "--activity", "--json"]);
     assert_eq!(code, 2, "{out}");
     let refused = doc(&out);
     assert!(
-        text(&refused, "message").contains("--activity is not a flag of `fa verify`")
+        text(&refused, "message").contains("--activity is not a flag of `fa verify open-items`")
             && text(&refused, "fix").contains("--period"),
         "{out}"
     );

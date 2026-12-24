@@ -1527,7 +1527,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let source = fa::RollForwardCertificate::decode(&bytes)?;
             let report =
                 book.replay_general_ledger(principal, &capability, &source, &expected)??;
-            let presentation = crate::cli::general_ledger_presentation(&book, &report)?;
+            let presentation = crate::cli::general_ledger_presentation(&ctx.out, &book, &report)?;
             Some((report, presentation))
         }
         _ => None,
@@ -1778,13 +1778,23 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::cli::render_general_ledger(&ctx.out, &report, presentation, Some(&digest));
         true
     } else if let Some(report) = roll_forward {
-        crate::cli::render_roll_forward(&ctx.out, &book, &report, Some(&digest))?;
+        let presentation = crate::cli::roll_forward_presentation(&ctx.out, &book, &report)?;
+        crate::cli::render_roll_forward(&ctx.out, &report, presentation, Some(&digest));
         true
     } else if let Some(report) = aging {
-        crate::cli::render_aging(&ctx.out, &book, &capability, &report, Some(&digest))?;
+        let presentation =
+            crate::cli::aging_presentation(&ctx.out, &book, &capability, &report, None)?;
+        crate::cli::render_aging(&ctx.out, &report, presentation, Some(&digest));
         true
     } else if let Some(report) = due_date_aging {
-        crate::cli::render_due_date_aging(&ctx.out, &book, &capability, &report, Some(&digest))?;
+        crate::cli::render_due_date_aging(
+            &ctx.out,
+            &book,
+            &capability,
+            &report,
+            None,
+            Some(&digest),
+        )?;
         true
     } else if let Some(report) = equity {
         crate::cli::render_equity_roll_forward(&ctx.out, &book, &report, Some(&digest))?;

@@ -6,10 +6,10 @@ use fa::{
     RollForwardRequest,
 };
 use fa_journal::{Capability, Refusal, exit};
-use fa_model::{AccountType, account_vid};
+use fa_model::account_vid;
 use fa_money::{Amount, Side};
 use fa_time::DateDay;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::VId;
 
 use crate::args::Args;
 use crate::json::{Json, obj, s};
@@ -17,12 +17,13 @@ use crate::notary;
 
 use super::{
     BookRef, BookSource, Ctx, Fail, Files, Out, ParsedCashFlowSplits, ReadSource,
-    cash_flow_split_rows_json, general_ledger_presentation, gl_certificate_preflight, gl_known_at,
-    hex, known_at_flag, known_at_read_flag, parse_cash_flow_definition,
-    parse_cash_flow_rules_policy, parse_cash_flow_splits, parse_gl_scope,
-    parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
-    plan_dimensions_json, policy_cash_flow_decisions_json, registered_unit_code, render_amount,
-    render_general_ledger, unhandled, units_at_known_at, usage, validate_cash_flow_policy_fields,
+    aging_presentation, cash_flow_split_rows_json, general_ledger_presentation,
+    gl_certificate_preflight, gl_known_at, hex, known_at_flag, known_at_read_flag, ledger_text,
+    parse_cash_flow_definition, parse_cash_flow_rules_policy, parse_cash_flow_splits,
+    parse_gl_scope, parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
+    plan_dimensions_json, policy_cash_flow_decisions_json, registered_unit_code, render_aging,
+    render_amount, render_general_ledger, render_roll_forward, roll_forward_presentation,
+    unhandled, units_at_known_at, usage, validate_cash_flow_policy_fields,
     validate_cash_flow_rules_policy_fields, validate_cash_flow_split_policy_fields,
 };
 
@@ -163,22 +164,57 @@ fn aging_source_flags(
     Ok((from_source, saved_pair))
 }
 
+/// The last line of a person's aging of one account: its open items against
+/// its control balance. A robot asks for the comparison with `--reconcile`,
+/// which also covers several accounts at once.
+fn aging_control_line(
+    out: &Out,
+    book: &impl ReadSource,
+    who: VId,
+    capability: &Capability,
+    aged: fa::AgingRequest,
+) -> Result<Option<String>, Fail> {
+    let (false, Some(account)) = (out.json, aged.account) else {
+        return Ok(None);
+    };
+    let compared = book
+        .read_scope(who, capability)??
+        .reconcile_effective_date_aging(&AgingReconciliationRequest {
+            account,
+            effective_through: aged.effective_through,
+            known_at: aged.known_at,
+            buckets: aged.buckets,
+        })?;
+    // The comparison needs access to the whole book. A reader held to an
+    // earlier prefix keeps the aging and reads why it was not compared.
+    let line = match compared {
+        Ok(report) => {
+            let units = units_at_known_at(book.book(), report.known_at());
+            ledger_text::control_line(&report.account().code, report.rows(), units.as_ref())?
+        }
+        Err(refusal) => format!("control balance not compared: {}", refusal.message),
+    };
+    Ok(Some(line))
+}
+
 /// Render the original contractual-maturity result, including replayed reports.
+/// `control` as in [`aging_presentation`].
 pub(crate) fn render_due_date_aging(
     out: &Out,
     book: &impl ReadSource,
     capability: &Capability,
     aging: &fa::DueDateAging,
+    control: Option<&str>,
     digest: Option<&str>,
 ) -> Result<(), Fail> {
     out.known_at(aging.known_at);
     out.effective(format!("as-of:{}", aging.effective_through));
     let units = units_at_known_at(book.book(), aging.known_at);
     let units = units.as_ref();
-    let accounts_by_vid: std::collections::BTreeMap<VId, String> = book
+    let accounts_by_vid: std::collections::BTreeMap<VId, fa_journal::AccountRow> = book
         .report_accounts_at(aging.known_at, capability)?
         .into_iter()
-        .map(|r| (r.vid, r.code))
+        .map(|r| (r.vid, r))
         .collect();
     if let Some(acc) = aging.account
         && !accounts_by_vid.contains_key(&acc)
@@ -188,7 +224,7 @@ pub(crate) fn render_due_date_aging(
     let code_of = |vid: VId| -> Result<&str, Fail> {
         accounts_by_vid
             .get(&vid)
-            .map(String::as_str)
+            .map(|account| account.code.as_str())
             .ok_or_else(|| Fail::Internal(format!("aging omits account {:032x}", vid.0)))
     };
     // The fields an open item shows in either list, with its whole open amount.
@@ -301,13 +337,16 @@ pub(crate) fn render_due_date_aging(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
-    let human = format!(
-        "due-date aging through {}: {} scheduled part(s) across {} cell(s); {} open item(s) without contractual terms",
-        aging.effective_through.render(),
-        aging.items.len(),
-        aging.cells.len(),
-        aging.unscheduled.len()
-    );
+    let human = if out.json {
+        String::new()
+    } else {
+        let mut text = ledger_text::due_date_aging(aging, &accounts_by_vid, units)?;
+        if let Some(control) = control {
+            text.push('\n');
+            text.push_str(control);
+        }
+        text
+    };
     out.event_with_certificate(
         "due_date_aging",
         vec![
@@ -405,7 +444,14 @@ fn gl_due_date_aging_reconciliation(
     let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
     out.known_at(report.known_at());
     out.effective(format!("as-of:{}", report.effective_through()));
-    render_due_date_aging(out, book, capability, report.aging(), digest.as_deref())?;
+    render_due_date_aging(
+        out,
+        book,
+        capability,
+        report.aging(),
+        None,
+        digest.as_deref(),
+    )?;
     let item_count: u64 = report.rows().iter().map(|row| row.open_item_count).sum();
     out.event_with_certificate(
         "aging_reconciled",
@@ -427,15 +473,11 @@ fn gl_due_date_aging_reconciliation(
             ("bands", Json::Arr(aging_bands_json(&report.aging().bands))),
             ("item_count", Json::Int(i128::from(item_count))),
         ],
-        &format!(
-            "due-date aging reconciliation for {} ({}) as of {}: reconciled={}; {} scheduled parts, {} unscheduled items",
-            report.account().code,
-            report.account().name,
-            report.effective_through().render(),
-            report.is_reconciled(),
-            report.aging().items.len(),
-            report.aging().unscheduled.len(),
-        ),
+        &ledger_text::control_line(
+            &report.account().code,
+            report.rows(),
+            &units_at_known_at(book.book(), report.known_at()),
+        )?,
         digest.as_deref(),
     );
     if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
@@ -725,14 +767,15 @@ pub(crate) fn render_policy_cash_flow(
         let splits = &split.definition().splits;
         splits.iter().filter(|leg| leg.portions.len() > 1).count()
     });
-    let human = format!(
-        "policy cash flow `{}` ({}..={}): {} unit(s), {} cash leg(s), {divided} divided by counterpart legs",
-        policy.name,
-        source.effective_from().render(),
-        source.effective_through().render(),
-        cf.units().len(),
-        source.lines().len()
-    );
+    let legs = format!("cash leg(s), {divided} divided by counterpart legs");
+    let human = ledger_text::cash_flow(
+        "policy cash flow",
+        &policy.name,
+        source,
+        Some((source.lines().len(), &legs)),
+        cf.units(),
+        units,
+    )?;
     out.event_with_certificate(
         "policy_cash_flow",
         vec![
@@ -749,6 +792,21 @@ pub(crate) fn render_policy_cash_flow(
         certificate,
     );
     Ok(())
+}
+
+fn split_cash_flow_text(
+    report: &fa::cash_flow_split::SplitCashFlow,
+    units: &fa_money::UnitRegistry,
+) -> Result<String, Fail> {
+    let definition = report.definition();
+    ledger_text::cash_flow(
+        "split cash flow",
+        &definition.name,
+        report.source(),
+        Some((definition.splits.len(), "split cash leg(s)")),
+        report.units(),
+        units,
+    )
 }
 
 pub(crate) fn render_split_cash_flow(
@@ -768,14 +826,7 @@ pub(crate) fn render_split_cash_flow(
         .iter()
         .map(|account| s(&account.code))
         .collect();
-    let human = format!(
-        "split cash flow `{}` ({}..={}): {} unit(s), {} original cash leg split(s)",
-        report.definition().name,
-        source.effective_from().render(),
-        source.effective_through().render(),
-        report.units().len(),
-        report.definition().splits.len(),
-    );
+    let human = split_cash_flow_text(report, units)?;
     out.event_with_certificate(
         "split_cash_flow",
         vec![
@@ -806,13 +857,8 @@ pub(crate) fn render_cash_flow(
     let units = units.as_ref();
     let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
     let unit_rows = cash_flow_units_json(cf.units(), units)?;
-    let human = format!(
-        "cash flow `{}` ({}..={}): {} unit(s)",
-        cf.definition().name,
-        source.effective_from().render(),
-        source.effective_through().render(),
-        cf.units().len()
-    );
+    let name = &cf.definition().name;
+    let human = ledger_text::cash_flow("cash flow", name, source, None, cf.units(), units)?;
     out.event_with_certificate(
         "cash_flow",
         vec![
@@ -901,14 +947,7 @@ pub(crate) fn render_indirect_cash_flow(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
-    let human = format!(
-        "indirect cash flow `{}` ({}..={}): {} unit(s), {} adjustment contribution(s)",
-        report.definition().name,
-        source.effective_from().render(),
-        source.effective_through().render(),
-        report.units().len(),
-        report.contributions().len()
-    );
+    let human = ledger_text::indirect_cash_flow(report, units)?;
     out.event_with_certificate(
         "indirect_cash_flow",
         vec![
@@ -976,14 +1015,7 @@ fn gl_split_cash_flow(
         .as_ref()
         .map(|_| notary::split_cash_flow_expectation_json(&request, &report, units))
         .transpose()?;
-    let human = format!(
-        "split cash flow `{}` ({}..={}): {} unit(s), {} original cash leg split(s)",
-        report.definition().name,
-        source.effective_from().render(),
-        source.effective_through().render(),
-        report.units().len(),
-        report.definition().splits.len(),
-    );
+    let human = split_cash_flow_text(&report, units)?;
     let retained = artifact
         .as_ref()
         .map(|artifact| {
@@ -1196,7 +1228,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 (book.general_ledger(who, &capability, &req)??, None)
             };
-            let presentation = general_ledger_presentation(&book, &gl)?;
+            let presentation = general_ledger_presentation(out, &book, &gl)?;
             let replay_options = artifact
                 .as_ref()
                 .map(|_| notary::general_ledger_replay_options(&book, &gl))
@@ -1264,66 +1296,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 (book.roll_forward(who, &capability, &req)??, None, None)
             };
-            out.known_at(CommitSeq(rf.known_at));
-            let units = units_at_known_at(&book, CommitSeq(rf.known_at));
-            let units = units.as_ref();
-            let accounts_by_id: std::collections::BTreeMap<u128, _> =
-                rf.accounts.iter().map(|a| (a.id, a)).collect();
-            let buckets: Vec<Json> = rf
-                .buckets
-                .iter()
-                .map(|b| {
-                    obj(vec![
-                        ("class", s(b.class.name().unwrap_or("unknown"))),
-                        ("reason_code", s(&b.reason_code)),
-                        (
-                            "rule_digest",
-                            b.rule_digest.as_ref().map_or(Json::Null, |d| s(hex(d))),
-                        ),
-                    ])
-                })
-                .collect();
-            let rows: Vec<Json> = rf
-                .rows
-                .iter()
-                .map(|row| {
-                    let acc = accounts_by_id
-                        .get(&row.account_id)
-                        .ok_or_else(|| Fail::Internal("roll-forward row account missing".into()))?;
-                    let unit_code =
-                        registered_unit_code(fa_money::UnitId(row.unit_id), units)?.to_string();
-                    let fmt = |m: i128| {
-                        render_amount(Amount::new(fa_money::UnitId(row.unit_id), m), units)
-                    };
-                    let activity: Vec<Json> = row
-                        .activity
-                        .iter()
-                        .map(|m| Ok(s(fmt(*m)?)))
-                        .collect::<Result<_, Fail>>()?;
-                    Ok(obj(vec![
-                        ("account", s(&acc.code)),
-                        ("account_vid", s(format!("{:032x}", row.account_id))),
-                        ("name", s(&acc.name)),
-                        (
-                            "type",
-                            s(AccountType(acc.account_type).name().unwrap_or("unknown")),
-                        ),
-                        ("unit", s(&unit_code)),
-                        ("opening", s(fmt(row.opening)?)),
-                        ("activity", Json::Arr(activity)),
-                        ("net_change", s(fmt(row.net_change)?)),
-                        ("closing", s(fmt(row.closing)?)),
-                    ]))
-                })
-                .collect::<Result<_, Fail>>()?;
-            let human = format!(
-                "roll-forward `{}` ({}..={}): {} row(s), {} movement(s)",
-                rf.label,
-                rf.effective_from.render(),
-                rf.effective_through.render(),
-                rf.rows.len(),
-                rf.movements.len()
-            );
+            let presentation = roll_forward_presentation(out, &book, &rf)?;
             let retained = artifact
                 .as_ref()
                 .map(|artifact| {
@@ -1337,20 +1310,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 })
                 .transpose()?;
             let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
-            out.event_with_certificate(
-                "roll_forward",
-                vec![
-                    ("label", s(&rf.label)),
-                    ("known_at", Json::Int(i128::from(rf.known_at))),
-                    ("effective_from", s(rf.effective_from.render())),
-                    ("effective_through", s(rf.effective_through.render())),
-                    ("buckets", Json::Arr(buckets)),
-                    ("rows", Json::Arr(rows)),
-                    ("movement_count", Json::Int(rf.movements.len() as i128)),
-                ],
-                &human,
-                digest.as_deref(),
-            );
+            render_roll_forward(out, &rf, presentation, digest.as_deref());
             if let (Some(artifact), Some((bytes, retained)), Some(options)) =
                 (artifact.as_ref(), retained, replay_options.as_deref())
             {
@@ -1627,6 +1587,16 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 if let Some(certified) = certified {
                     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
                     let request = certified.certificate.request()?;
+                    let control = aging_control_line(
+                        out,
+                        &book,
+                        who,
+                        &capability,
+                        fa::AgingRequest {
+                            known_at: Some(certified.report.known_at),
+                            ..request.clone()
+                        },
+                    )?;
                     let (bytes, retained) = notary::retain_report_artifact(
                         &mut book,
                         &ctx.files,
@@ -1640,6 +1610,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         &book,
                         &capability,
                         &certified.report,
+                        control.as_deref(),
                         Some(&digest),
                     )?;
                     notary::emit_report_artifact_for(
@@ -1655,7 +1626,26 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 let report =
                     book.due_date_aging(&capability, account, day, known_at, &buckets)??;
-                return render_due_date_aging(out, &book, &capability, &report, None);
+                let control = aging_control_line(
+                    out,
+                    &book,
+                    who,
+                    &capability,
+                    fa::AgingRequest {
+                        account: report.account,
+                        effective_through: day,
+                        known_at: Some(report.known_at),
+                        buckets,
+                    },
+                )?;
+                return render_due_date_aging(
+                    out,
+                    &book,
+                    &capability,
+                    &report,
+                    control.as_deref(),
+                    None,
+                );
             }
             if reconcile {
                 // One code keeps the single-leaf report. Several codes, or the
@@ -1750,11 +1740,12 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let bands = aging_bands_json(&rec.aging().bands);
                 let rows = aging_reconciliation_rows(&rec, units)?;
                 let human = format!(
-                    "aging reconciliation for {} ({}) as of {}: reconciled={}",
+                    "aging reconciliation for {} ({}) as of {}: reconciled={}\n{}",
                     rec.account().code,
                     rec.account().name,
                     rec.effective_through().render(),
-                    rec.is_reconciled()
+                    rec.is_reconciled(),
+                    ledger_text::control_line(&rec.account().code, rec.rows(), units)?
                 );
                 let retained = artifact
                     .as_ref()
@@ -1835,113 +1826,20 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                 };
                 let (artifact, aging_request) = artifact.unzip();
-                out.known_at(aging.known_at);
-                let units = units_at_known_at(&book, aging.known_at);
-                let units = units.as_ref();
-                let chart = book.report_accounts_at(aging.known_at, &capability)?;
-                let accounts_by_vid: std::collections::BTreeMap<VId, String> =
-                    chart.into_iter().map(|r| (r.vid, r.code)).collect();
-                if let Some(acc) = account
-                    && !accounts_by_vid.contains_key(&acc)
-                {
-                    return Err(fa_journal::Refusal::unknown_account(acc, aging.known_at).into());
-                }
-                let code_of = |vid: VId| -> Result<&str, Fail> {
-                    accounts_by_vid
-                        .get(&vid)
-                        .map(String::as_str)
-                        .ok_or_else(|| {
-                            Fail::Internal(format!("aging omits account {:032x}", vid.0))
-                        })
-                };
-                let bands: Vec<Json> = aging
-                    .bands
-                    .iter()
-                    .map(|b| {
-                        obj(vec![
-                            ("lower_inclusive", Json::Int(i128::from(b.lower_inclusive))),
-                            (
-                                "upper_inclusive",
-                                b.upper_inclusive
-                                    .map_or(Json::Null, |u| Json::Int(i128::from(u))),
-                            ),
-                        ])
-                    })
-                    .collect();
-                let items: Vec<Json> = aging
-                    .items
-                    .iter()
-                    .map(|aged| {
-                        let i = &aged.item;
-                        let fmt = |m: i128| {
-                            render_amount(Amount::new(fa_money::UnitId(i.unit_id), m), units)
-                        };
-                        Ok(obj(vec![
-                            ("entry", s(format!("{:032x}", i.entry.0))),
-                            ("ordinal", Json::Int(i128::from(i.ordinal))),
-                            ("account", s(code_of(i.account)?)),
-                            (
-                                "side",
-                                s(if i.side == Side::Debit {
-                                    "debit"
-                                } else {
-                                    "credit"
-                                }),
-                            ),
-                            ("effective_date", s(i.effective_date.render())),
-                            ("recorded_at", Json::Int(i128::from(i.recorded_at.0))),
-                            ("original", s(fmt(i.original)?)),
-                            ("applied", s(fmt(i.applied)?)),
-                            ("applied_out", s(fmt(i.applied_out)?)),
-                            ("open", s(fmt(i.open)?)),
-                            ("age_days", Json::Int(i128::from(aged.age_days))),
-                            ("bucket", Json::Int(aged.bucket as i128)),
-                        ]))
-                    })
-                    .collect::<Result<_, Fail>>()?;
-                let cells: Vec<Json> = aging
-                    .cells
-                    .iter()
-                    .map(|c| {
-                        let unit_code =
-                            registered_unit_code(fa_money::UnitId(c.unit_id), units)?.to_string();
-                        let fmt = |m: i128| {
-                            render_amount(Amount::new(fa_money::UnitId(c.unit_id), m), units)
-                        };
-                        Ok(obj(vec![
-                            ("account", s(code_of(c.account)?)),
-                            ("unit", s(&unit_code)),
-                            ("bucket", Json::Int(c.bucket as i128)),
-                            ("debits", s(fmt(c.amounts.debits)?)),
-                            ("credits", s(fmt(c.amounts.credits)?)),
-                            ("item_count", Json::Int(i128::from(c.amounts.item_count))),
-                        ]))
-                    })
-                    .collect::<Result<_, Fail>>()?;
-                let totals: Vec<Json> = aging
-                    .totals
-                    .iter()
-                    .map(|t| {
-                        let unit_code =
-                            registered_unit_code(fa_money::UnitId(t.unit_id), units)?.to_string();
-                        let fmt = |m: i128| {
-                            render_amount(Amount::new(fa_money::UnitId(t.unit_id), m), units)
-                        };
-                        Ok(obj(vec![
-                            ("account", s(code_of(t.account)?)),
-                            ("unit", s(&unit_code)),
-                            ("debits", s(fmt(t.amounts.debits)?)),
-                            ("credits", s(fmt(t.amounts.credits)?)),
-                            ("item_count", Json::Int(i128::from(t.amounts.item_count))),
-                        ]))
-                    })
-                    .collect::<Result<_, Fail>>()?;
-                let human = format!(
-                    "effective-date aging through {}: {} open item(s) across {} cell(s)",
-                    aging.effective_through.render(),
-                    aging.items.len(),
-                    aging.cells.len()
-                );
+                let control = aging_control_line(
+                    out,
+                    &book,
+                    who,
+                    &capability,
+                    fa::AgingRequest {
+                        account: aging.account,
+                        effective_through: aging.effective_through,
+                        known_at: Some(aging.known_at),
+                        buckets,
+                    },
+                )?;
+                let presentation =
+                    aging_presentation(out, &book, &capability, &aging, control.as_deref())?;
                 let retained = artifact
                     .as_ref()
                     .map(|artifact| {
@@ -1955,29 +1853,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                     .transpose()?;
                 let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
-                out.event_with_certificate(
-                    "aging",
-                    vec![
-                        // The report's own selection: a saved open-items
-                        // source fixes it even when no --account is stated.
-                        (
-                            "account",
-                            aging
-                                .account
-                                .map(code_of)
-                                .transpose()?
-                                .map_or(Json::Null, s),
-                        ),
-                        ("known_at", Json::Int(i128::from(aging.known_at.0))),
-                        ("effective_through", s(aging.effective_through.render())),
-                        ("bands", Json::Arr(bands)),
-                        ("items", Json::Arr(items)),
-                        ("cells", Json::Arr(cells)),
-                        ("totals", Json::Arr(totals)),
-                    ],
-                    &human,
-                    digest.as_deref(),
-                );
+                render_aging(out, &aging, presentation, digest.as_deref());
                 if let (Some(artifact), Some((bytes, retained)), Some(request)) =
                     (artifact.as_ref(), retained, aging_request.as_ref())
                 {
@@ -2197,14 +2073,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ]))
                     })
                     .collect::<Result<_, Fail>>()?;
-                let human = format!(
-                    "indirect cash flow `{}` ({}..={}): {} unit(s), {} adjustment contribution(s)",
-                    report.definition().name,
-                    source.effective_from().render(),
-                    source.effective_through().render(),
-                    report.units().len(),
-                    report.contributions().len()
-                );
+                let human = ledger_text::indirect_cash_flow(&report, units)?;
                 // Split replay transport needs the original leg units. Check
                 // every complete expectation before retaining or writing bytes.
                 let expected = artifact
@@ -2334,13 +2203,9 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let cash_accounts: Vec<Json> =
                     source.accounts().iter().map(|a| s(&a.code)).collect();
                 let unit_rows = cash_flow_units_json(cf.units(), units)?;
-                let human = format!(
-                    "cash flow `{}` ({}..={}): {} unit(s)",
-                    cf.definition().name,
-                    source.effective_from().render(),
-                    source.effective_through().render(),
-                    cf.units().len()
-                );
+                let name = &cf.definition().name;
+                let human =
+                    ledger_text::cash_flow("cash flow", name, source, None, cf.units(), units)?;
                 let retained = artifact
                     .as_ref()
                     .map(|artifact| {

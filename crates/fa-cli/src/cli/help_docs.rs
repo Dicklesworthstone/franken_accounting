@@ -179,19 +179,14 @@ fn scoped_help(verb: &Verb, sub: &str, child: Option<&str>) -> Result<Option<Str
     let mut lines = Vec::new();
     let mut nested = Vec::new();
     let mut takes_operand = false;
-    for line in &verb.usage {
-        let mut words = line.split_whitespace();
-        if words.next() == Some(verb.name.as_str())
-            && words.next().is_some_and(|s| s.split('|').any(|v| v == sub))
-        {
-            if let Some(third) = words.next() {
-                takes_operand |= third.starts_with('<');
-                if child.is_some_and(|action| third.split('|').any(|v| v == action)) {
-                    nested.push(format!("fa {line}"));
-                }
+    for line in verb.usage_of(sub) {
+        if let Some(third) = line.split_whitespace().nth(2) {
+            takes_operand |= third.starts_with('<');
+            if child.is_some_and(|action| third.split('|').any(|v| v == action)) {
+                nested.push(format!("fa {line}"));
             }
-            lines.push(format!("fa {line}"));
         }
+        lines.push(format!("fa {line}"));
     }
     // Formats with a shared parameterized synopsis retain their parent.
     if !nested.is_empty() {

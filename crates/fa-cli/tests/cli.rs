@@ -6336,3 +6336,351 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
 
     Ok(())
 }
+
+/// One customer account across two months: an invoice of 400.00 in February, 150.00 received
+/// on it in March, and a second invoice of 60.00 in March.
+fn receivables_book(name: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
+    let dir = tmp(name)?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Receivables Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P02", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let evidence = source_doc(&dir, &book);
+    let post = |key: &str, date: &str, legs: &str| -> String {
+        let intent = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{legs}]}}"#),
+        );
+        let out = ok(&[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--json",
+        ]);
+        text(&doc(&out), "vid").to_string()
+    };
+    let invoice = post(
+        "invoice-1",
+        "2026-02-10",
+        r#"{"side":"debit","account":"1200","amount":"400.00 USD"},{"side":"credit","account":"4000","amount":"400.00 USD"}"#,
+    );
+    post(
+        "receipt-1",
+        "2026-03-05",
+        &format!(
+            r#"{{"side":"debit","account":"1000","amount":"150.00 USD"}},{{"side":"credit","account":"1200","amount":"150.00 USD","settles":[{{"entry":"{invoice}","ordinal":0,"amount":"150.00 USD"}}]}}"#
+        ),
+    );
+    post(
+        "invoice-2",
+        "2026-03-20",
+        r#"{"side":"debit","account":"1200","amount":"60.00 USD"},{"side":"credit","account":"4000","amount":"60.00 USD"}"#,
+    );
+    Ok((dir, book, invoice))
+}
+
+/// The lines of a printed table with the padding between columns taken out.
+fn table_lines(out: &str) -> Vec<String> {
+    out.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn ledger_reports_print_rows_amounts_and_totals_without_json() -> std::io::Result<()> {
+    let (dir, book, invoice) = receivables_book("ledger-tables")?;
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    let has = |lines: &[String], row: &str| {
+        assert!(
+            lines.iter().any(|line| line == row),
+            "no `{row}` in {lines:#?}"
+        );
+    };
+    let march = ["--from", "2026-03-01", "--to", "2026-03-31"];
+
+    // Every leg of the robot's report is a row a person can read.
+    let detail = [&["gl", "detail", "--account", "1200"][..], &march].concat();
+    let printed = table_lines(&ok(&detail));
+    has(&printed, "date recorded class reason debit credit balance");
+    has(&printed, "1200 Accounts Receivable");
+    has(&printed, "2026-03-01 opening 400.00 USD");
+    let robot = doc(&ok(&[&detail[..], &["--json"]].concat()));
+    let lines = arr(&robot, "lines");
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let recorded = int(line, "recorded_at").expect("recorded_at").to_string();
+        let row: Vec<&str> = [
+            text(line, "effective_date"),
+            &recorded,
+            text(line, "class"),
+            text(line, "reason_code"),
+            text(line, "debits"),
+            text(line, "credits"),
+            text(line, "running_balance"),
+        ]
+        .into_iter()
+        .filter(|cell| !cell.is_empty() && *cell != "0.00 USD")
+        .collect();
+        has(&printed, &row.join(" "));
+    }
+    has(
+        &printed,
+        "2026-03-31 closing 60.00 USD 150.00 USD 310.00 USD",
+    );
+
+    // Opening to closing for each account, then over both of them.
+    let roll = [&["roll-forward", "--account", "1000,1200"][..], &march].concat();
+    let printed = table_lines(&ok(&roll));
+    let from = |heading: &str| -> &[String] {
+        let at = printed.iter().position(|line| line == heading);
+        &printed[at.unwrap_or_else(|| panic!("no `{heading}` in {printed:#?}"))..]
+    };
+    let total = from("total of 2 accounts");
+    assert_eq!(
+        total,
+        [
+            "total of 2 accounts",
+            "opening 2026-03-01 400.00 USD",
+            "net change 60.00 USD",
+            "closing 2026-03-31 460.00 USD",
+        ]
+    );
+    let receivable = from("1200 Accounts Receivable");
+    let receivable = &receivable[..receivable.len() - total.len()];
+    assert_eq!(receivable[1], "opening 2026-03-01 400.00 USD");
+    assert_eq!(
+        receivable[receivable.len() - 2..],
+        ["net change -90.00 USD", "closing 2026-03-31 310.00 USD"]
+    );
+
+    // Cash from opening to closing, with what came in and what went out.
+    let policy = write(
+        &dir,
+        "cash.json",
+        r#"{"name":"receipts","cash_accounts":["1000"],"account_rules":[{"account":"1200","activity":"operating"}]}"#,
+    );
+    let cash = ["cash-flow", "--account", "1000", "--policy", &policy];
+    let printed = table_lines(&ok(&[&cash[..], &march].concat()));
+    for row in [
+        "cash accounts: 1000 Cash",
+        "activity inflows outflows net",
+        "opening 2026-03-01 0.00 USD",
+        "operating 150.00 USD 0.00 USD 150.00 USD",
+        "net change 150.00 USD",
+        "closing 2026-03-31 150.00 USD",
+    ] {
+        has(&printed, row);
+    }
+
+    // What is still open, in the column of its age, and tied to the control account at the end.
+    let aging = ["aging", "--account", "1200", "--as-of", "2026-03-31"];
+    let out = ok(&aging);
+    let printed = table_lines(&out);
+    has(
+        &printed,
+        "entry leg date days side 0 1-30 31-60 61-90 over 90 open",
+    );
+    has(
+        &printed,
+        &format!("{invoice} 0 2026-02-10 49 debit 250.00 USD 250.00 USD"),
+    );
+    has(&printed, "total debit 60.00 USD 250.00 USD 310.00 USD");
+    let line = |start: &str| {
+        out.lines()
+            .find(|line| line.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("no `{start}` in {out}"))
+    };
+    let ends = |line: &str, cell: &str| line.find(cell).map(|at| at + cell.len());
+    assert_eq!(
+        ends(line("entry"), "31-60"),
+        ends(line(&invoice), "250.00 USD"),
+        "49 days belong under 31-60: {out}"
+    );
+    let tie = "control 1200: balance 310.00 USD, open items 310.00 USD, difference 0.00 USD: ties";
+    assert_eq!(printed.last().map(String::as_str), Some(tie));
+
+    // No contract terms are recorded, so nothing is aged by due date, and nothing is hidden.
+    let due = table_lines(&ok(&[&aging[..], &["--basis", "due-date"]].concat()));
+    has(
+        &due,
+        &format!("{invoice} 0 1200 2026-02-10 debit no terms recorded 250.00 USD"),
+    );
+    has(&due, "total 1200 debit 310.00 USD");
+    assert_eq!(due.last().map(String::as_str), Some(tie));
+
+    // A reader held to an earlier record still gets the aging. Only the comparison, which
+    // needs the whole book, is left out, and the last line says so.
+    let head = robot_line(&ok(&["book", "info", "--json"]));
+    let head = head
+        .get("coordinate")
+        .and_then(|c| int(c, "known_at"))
+        .expect("known_at")
+        .to_string();
+    let token = dir.join("pinned.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "auditor-pinned",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--known-at-most",
+        &head,
+        "--out",
+        &token,
+        "--grant",
+        "issue_capability",
+        "--json",
+    ]);
+    let pinned = ["--token", &token, "--as-known-at", &head];
+    let printed = table_lines(&ok(&[&aging[..], &pinned].concat()));
+    has(&printed, "total debit 60.00 USD 250.00 USD 310.00 USD");
+    let last = printed.last().expect("a last line");
+    assert!(last.starts_with("control balance not compared: "), "{last}");
+    Ok(())
+}
+
+#[test]
+fn report_usage_errors_name_the_typed_command_and_only_its_flags() -> std::io::Result<()> {
+    for (typed, own, others) in [
+        (
+            "roll-forward",
+            &["--account", "--period", "--from", "--certify"][..],
+            &["--bucket", "--relieve", "--policy", "--as-of"][..],
+        ),
+        (
+            "cash-flow",
+            &["--policy", "--policy-name", "--indirect", "--period"],
+            &["--bucket", "--relieve", "--as-of"],
+        ),
+        (
+            "aging",
+            &["--as-of", "--bucket", "--reconcile"],
+            &["--relieve", "--policy", "--label"],
+        ),
+        (
+            "gl detail",
+            &["--account", "--period"],
+            &["--bucket", "--relieve", "--policy"],
+        ),
+        (
+            "gl",
+            &["--account", "--period"],
+            &["--bucket", "--relieve", "--policy"],
+        ),
+    ] {
+        // `--for` selects a statement's period; no ledger report takes it.
+        let mut args: Vec<&str> = typed.split(' ').collect();
+        args.extend(["--for", "FY2026-P03", "--json"]);
+        let (code, out, err) = fa(None, &args);
+        assert_eq!(code, 2, "{typed}\n{out}\n{err}");
+        let refused = doc(&out);
+        assert_eq!(
+            text(&refused, "message"),
+            format!("--for is not a flag of `fa {typed}`")
+        );
+        let fix = text(&refused, "fix");
+        let listed = fix
+            .strip_prefix(&format!("flags of `fa {typed}`: "))
+            .and_then(|fix| fix.strip_suffix(&format!("; see `fa {typed} --help`")))
+            .unwrap_or_else(|| panic!("{fix}"));
+        let listed: Vec<&str> = listed.split(", ").collect();
+        for flag in own {
+            assert!(listed.contains(flag), "{typed} takes {flag}: {fix}");
+        }
+        for flag in others {
+            assert!(!listed.contains(flag), "{typed} has no {flag}: {fix}");
+        }
+    }
+
+    // A missing account is answered in the typed words as well.
+    let (_, book, _) = receivables_book("typed-usage")?;
+    for (typed, example) in [
+        (&["roll-forward"][..], "fa roll-forward --account "),
+        (&["gl", "roll-forward"], "fa gl roll-forward --account "),
+    ] {
+        let args = [typed, &["--period", "FY2026-P03", "--json"]].concat();
+        let (code, out, _) = fa(Some(&book), &args);
+        assert_eq!(code, 2, "{out}");
+        assert!(text(&doc(&out), "fix").starts_with(example), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_from_to_report_accepts_a_period_code() -> std::io::Result<()> {
+    let (dir, book, _) = receivables_book("period-reports")?;
+    let policy = write(
+        &dir,
+        "cash.json",
+        r#"{"name":"receipts","cash_accounts":["1000"],"account_rules":[{"account":"1200","activity":"operating"}]}"#,
+    );
+    let march = ["--from", "2026-03-01", "--to", "2026-03-31"];
+    // The equity report spells it as every other statement does.
+    for (report, period) in [
+        (&["gl", "detail", "--account", "1200"][..], "--period"),
+        (&["roll-forward", "--account", "1000,1200"], "--period"),
+        (
+            &["cash-flow", "--account", "1000", "--policy", &policy],
+            "--period",
+        ),
+        (&["statement", "equity-roll-forward"], "--for"),
+    ] {
+        for form in [&["--json"][..], &[]] {
+            let run = |dates: &[&str]| -> String {
+                let args = [report, dates, form].concat();
+                let (code, out, err) = fa(Some(&book), &args);
+                assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+                out
+            };
+            assert_eq!(run(&[period, "FY2026-P03"]), run(&march), "{report:?}");
+        }
+        let run = |dates: &[&str]| fa(Some(&book), &[report, dates, &["--json"]].concat());
+        let (code, out, _) = run(&[period, "FY2031-P03"]);
+        assert_eq!(code, 7, "{report:?}\n{out}");
+        assert_eq!(field(&out, "refusal_id"), Some("FA-REF-021"), "{out}");
+        for dates in [
+            &[
+                period,
+                "FY2026-P03",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+            ][..],
+            &[period, "FY2026-P03", "--to", "2026-03-31"],
+            &[period, "FY2026-P02", period, "FY2026-P03"],
+            &["--from", "2026-03-01"],
+        ] {
+            let (code, out, _) = run(dates);
+            assert_eq!(code, 2, "{report:?} {dates:?}\n{out}");
+        }
+    }
+    Ok(())
+}

@@ -367,6 +367,17 @@ fn gl_detail_roll_forward_aging_cash_flow_summary_tb_and_statement_diff_trace_en
         &direct_policy,
     ]);
     assert!(cf_human.contains("cash flow `cf-direct-v1`"), "{cf_human}");
+    let row = |out: &str, row: &str| {
+        assert!(
+            out.lines()
+                .any(|line| line.split_whitespace().collect::<Vec<_>>().join(" ") == row),
+            "no `{row}` in {out}"
+        );
+    };
+    row(&cf_human, "activity inflows outflows net");
+    row(&cf_human, "operating 1000.00 USD 0.00 USD 1000.00 USD");
+    row(&cf_human, "net change 1000.00 USD");
+    row(&cf_human, "closing 2026-03-31 1000.00 USD");
 
     let indirect_policy = write(
         &dir,
@@ -433,6 +444,15 @@ fn gl_detail_roll_forward_aging_cash_flow_summary_tb_and_statement_diff_trace_en
         icf_human.contains("indirect cash flow `cf-indirect-v1`"),
         "{icf_human}"
     );
+    for line in [
+        "net income 1250.00 USD",
+        "non-cash items 150.00 USD",
+        "working capital -400.00 USD",
+        "operating 1000.00 USD",
+        "closing 2026-03-31 1000.00 USD",
+    ] {
+        row(&icf_human, line);
+    }
     Ok(())
 }
 

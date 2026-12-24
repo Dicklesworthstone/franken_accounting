@@ -1282,7 +1282,14 @@ pub(crate) fn gate(
 }
 
 /// Every supplied flag must be global or belong to the verb (verbs.toml).
-pub(super) fn check_flags(reg: &Registry, verb: Option<&Verb>, args: &Args) -> Result<(), Fail> {
+/// `typed` holds the command words before an alias was expanded: the refusal
+/// names that command and the flags of its own synopsis.
+pub(super) fn check_flags(
+    reg: &Registry,
+    verb: Option<&Verb>,
+    args: &Args,
+    typed: &[String],
+) -> Result<(), Fail> {
     let supplied = args.flags.keys().chain(args.switches.iter());
     for flag in supplied {
         let global = reg.global.flags.contains(flag) || reg.global.switches.contains(flag);
@@ -1294,27 +1301,34 @@ pub(super) fn check_flags(reg: &Registry, verb: Option<&Verb>, args: &Args) -> R
                 format!("{flag} needs a command"),
                 "fa --help lists the commands; e.g. fa tb --period FY2026-P03 --book <dir>",
             ),
-            Some(v) => usage(
-                format!("{flag} is not a flag of `fa {}`", v.name),
-                if v.flags.is_empty() && v.switches.is_empty() {
-                    format!(
-                        "`fa {}` takes only the global flags; see `fa {} --help`",
-                        v.name, v.name
-                    )
-                } else {
-                    format!(
-                        "flags of `fa {}`: {}; see `fa {} --help`",
-                        v.name,
+            Some(v) => {
+                let command = reg.typed_command(typed);
+                let own = args.positional.get(1).map(|sub| v.flags_of(sub));
+                let (of, flags) = match own {
+                    Some(own) if !own.is_empty() => (command.as_str(), own),
+                    _ => (
+                        v.name.as_str(),
                         v.flags
                             .iter()
                             .chain(&v.switches)
                             .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        v.name
-                    )
-                },
-            ),
+                            .collect(),
+                    ),
+                };
+                usage(
+                    format!("{flag} is not a flag of `fa {command}`"),
+                    if flags.is_empty() {
+                        format!(
+                            "`fa {command}` takes only the global flags; see `fa {command} --help`"
+                        )
+                    } else {
+                        format!(
+                            "flags of `fa {of}`: {}; see `fa {command} --help`",
+                            flags.join(", ")
+                        )
+                    },
+                )
+            }
         });
     }
     Ok(())

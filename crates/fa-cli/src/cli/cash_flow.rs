@@ -9,7 +9,6 @@ use fa::{
 use fa_journal::{Capability, Refusal, exit};
 use fa_model::{Id128, account_vid};
 use fa_money::Amount;
-use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
@@ -19,8 +18,8 @@ use crate::notary;
 use super::statement::{expand_statement_selector, reported_range};
 use super::{
     Ctx, Fail, Files, GlWindow, Out, ReadSource, admit_direct_certification, admit_whole_book_read,
-    hex, known_at_read_flag, parse_gl_units, parse_gl_window, registered_unit_code, render_amount,
-    usage, write_new_output_file,
+    hex, known_at_read_flag, parse_gl_units, parse_gl_window, period_dates, registered_unit_code,
+    render_amount, usage, write_new_output_file,
 };
 
 fn parse_digest32(text: &str, what: &str) -> Result<[u8; 32], Fail> {
@@ -1228,28 +1227,13 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
         out.known_at(seq);
     }
     let window = if let Some((selector, periods, _)) = &selected {
-        let scope = book.read_scope(who, &capability)??;
-        scope.admit_whole_book(known_at)??;
-        let mut bounds: Option<(DateDay, DateDay)> = None;
+        let mut days: Option<(fa_time::DateDay, fa_time::DateDay)> = None;
         for period in periods {
-            let Some(row) = scope.period_at(period, known_at)?? else {
-                let at = match known_at {
-                    Some(at) => at,
-                    None => book.head(&capability)??,
-                };
-                return Err(fa_journal::Refusal::unknown_period(period, at).into());
-            };
-            bounds = Some(bounds.map_or((row.start, row.end), |(from, end)| {
-                (from.min(row.start), end.max(row.end))
-            }));
+            let (first, last) = period_dates(&book, &capability, period, known_at)?;
+            days = Some(days.map_or((first, last), |(from, to)| (from.min(first), to.max(last))));
         }
-        let (from, end) =
-            bounds.ok_or_else(|| Fail::Internal(format!("`{selector}` resolved to no period")))?;
-        let to = DateDay(
-            end.0
-                .checked_sub(1)
-                .ok_or_else(|| Fail::Internal("equity report period end underflow".into()))?,
-        );
+        let (from, to) =
+            days.ok_or_else(|| Fail::Internal(format!("`{selector}` resolved to no period")))?;
         out.effective(format!("between:{from}..{to}"));
         GlWindow {
             units: parse_gl_units(args, &book, &capability, known_at)?,

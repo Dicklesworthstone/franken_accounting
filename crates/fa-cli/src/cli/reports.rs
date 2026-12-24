@@ -17,9 +17,10 @@ use crate::json::{Json, obj, s};
 use crate::notary;
 
 use super::{
-    BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, parse_digest,
-    registered_unit_code, registered_unit_spelling, render_amount, render_scoped_trial_balance,
-    render_trial_balance_with_conversions, units_at_known_at, usage, write_new_output_file,
+    BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, ledger_text,
+    parse_digest, registered_unit_code, registered_unit_spelling, render_amount,
+    render_scoped_trial_balance, render_trial_balance_with_conversions, units_at_known_at, usage,
+    write_new_output_file,
 };
 
 /// The envelope's effective selector for a period selection (plan §4.8).
@@ -2125,18 +2126,7 @@ pub(super) fn parse_gl_window(
     default_label: &str,
 ) -> Result<GlWindow, Fail> {
     let units = parse_gl_units(args, book, capability, known_at)?;
-    let from = DateDay::parse(args.require("--from", "YYYY-MM-DD")?).map_err(|e| {
-        usage(
-            format!("{e}; --from requires a civil date"),
-            "--from YYYY-MM-DD",
-        )
-    })?;
-    let to = DateDay::parse(args.require("--to", "YYYY-MM-DD")?).map_err(|e| {
-        usage(
-            format!("{e}; --to requires a civil date"),
-            "--to YYYY-MM-DD",
-        )
-    })?;
+    let (from, to) = report_dates(args)?.resolve(book, capability, known_at)?;
     let label = args.flag("--label").unwrap_or(default_label).to_string();
     out.effective(format!("between:{from}..{to}"));
     Ok(GlWindow {
@@ -2145,6 +2135,70 @@ pub(super) fn parse_gl_window(
         to,
         label,
     })
+}
+
+/// The inclusive civil dates a report covers, as they were asked for.
+pub(crate) enum ReportDates<'a> {
+    Days(DateDay, DateDay),
+    Period(&'a str),
+}
+
+impl ReportDates<'_> {
+    pub(crate) fn resolve(
+        self,
+        book: &impl ReadSource,
+        capability: &Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Result<(DateDay, DateDay), Fail> {
+        match self {
+            Self::Days(from, to) => Ok((from, to)),
+            Self::Period(code) => period_dates(book, capability, code, known_at),
+        }
+    }
+}
+
+/// One `--period`, or `--from` and `--to`. This needs no book, so a wrong
+/// flag is answered before one is opened.
+pub(crate) fn report_dates(args: &Args) -> Result<ReportDates<'_>, Fail> {
+    let day = |flag: &str| -> Result<DateDay, Fail> {
+        DateDay::parse(args.require(flag, "YYYY-MM-DD, or --period <code>")?).map_err(|e| {
+            usage(
+                format!("{e}; {flag} requires a civil date"),
+                format!("{flag} YYYY-MM-DD"),
+            )
+        })
+    };
+    let periods = args.flag_all("--period");
+    let Some(code) = periods.first() else {
+        return Ok(ReportDates::Days(day("--from")?, day("--to")?));
+    };
+    if periods.len() > 1 || args.flag("--from").is_some() || args.flag("--to").is_some() {
+        return Err(usage(
+            "--period fixes the first and the last day, so it takes no second --period, --from or --to",
+            "--period <code>, or --from YYYY-MM-DD --to YYYY-MM-DD across several periods",
+        ));
+    }
+    Ok(ReportDates::Period(code))
+}
+
+/// The first and the last civil day of one period of this book.
+pub(crate) fn period_dates(
+    book: &impl ReadSource,
+    capability: &Capability,
+    code: &str,
+    known_at: Option<CommitSeq>,
+) -> Result<(DateDay, DateDay), Fail> {
+    let scope = book.read_scope(capability.holder(), capability)??;
+    let at = scope.admit_whole_book(known_at)??;
+    let period = scope
+        .period_at(code, Some(at))??
+        .ok_or_else(|| Refusal::unknown_period(code, at))?;
+    let last = period
+        .end
+        .0
+        .checked_sub(1)
+        .ok_or_else(|| Fail::Internal(format!("period `{code}` ends before the first day")))?;
+    Ok((period.start, DateDay(last)))
 }
 
 pub(crate) fn parse_gl_units(
@@ -2188,17 +2242,20 @@ pub(crate) fn parse_gl_units(
     Ok(units)
 }
 
-pub(crate) struct GeneralLedgerPresentation {
+/// A ledger report ready to print. Every label, amount and index is resolved
+/// before retention, an output file, or a success event. Native reads and
+/// recipient-bound replay share this view.
+pub(crate) struct LedgerPresentation {
     fields: Vec<(&'static str, Json)>,
+    /// Empty for a robot, which never prints it.
     human: String,
 }
 
-/// Resolve every label, amount and index before retention, an output file, or
-/// a success event. Native reads and recipient-bound replay share this view.
 pub(crate) fn general_ledger_presentation(
+    out: &Out,
     book: &Book,
     gl: &fa::GeneralLedger,
-) -> Result<GeneralLedgerPresentation, Fail> {
+) -> Result<LedgerPresentation, Fail> {
     let units = units_at_known_at(book, gl.known_at());
     let units = units.as_ref();
     let accounts_by_id: std::collections::BTreeMap<u128, _> =
@@ -2270,7 +2327,7 @@ pub(crate) fn general_ledger_presentation(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
-    Ok(GeneralLedgerPresentation {
+    Ok(LedgerPresentation {
         fields: vec![
             ("label", s(gl.label())),
             ("known_at", Json::Int(i128::from(gl.known_at().0))),
@@ -2279,21 +2336,18 @@ pub(crate) fn general_ledger_presentation(
             ("cells", Json::Arr(cells)),
             ("lines", Json::Arr(lines)),
         ],
-        human: format!(
-            "gl detail `{}` ({}..={}): {} cell(s), {} line(s)",
-            gl.label(),
-            gl.effective_from(),
-            gl.effective_through(),
-            gl.cells().len(),
-            gl.lines().len()
-        ),
+        human: if out.json {
+            String::new()
+        } else {
+            ledger_text::general_ledger(gl, units)?
+        },
     })
 }
 
 pub(crate) fn render_general_ledger(
     out: &Out,
     gl: &fa::GeneralLedger,
-    presentation: GeneralLedgerPresentation,
+    presentation: LedgerPresentation,
     certificate: Option<&str>,
 ) {
     out.known_at(gl.known_at());
@@ -2310,17 +2364,11 @@ pub(crate) fn render_general_ledger(
     );
 }
 
-pub(crate) fn render_roll_forward(
+pub(crate) fn roll_forward_presentation(
     out: &Out,
     book: &Book,
     report: &fa::RollForward,
-    certificate: Option<&str>,
-) -> Result<(), Fail> {
-    out.known_at(CommitSeq(report.known_at));
-    out.effective(format!(
-        "between:{}..{}",
-        report.effective_from, report.effective_through
-    ));
+) -> Result<LedgerPresentation, Fail> {
     let units = units_at_known_at(book, CommitSeq(report.known_at));
     let units = units.as_ref();
     let accounts: std::collections::BTreeMap<u128, _> = report
@@ -2377,9 +2425,8 @@ pub(crate) fn render_roll_forward(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
-    out.event_with_certificate(
-        "roll_forward",
-        vec![
+    Ok(LedgerPresentation {
+        fields: vec![
             ("label", s(&report.label)),
             ("known_at", Json::Int(i128::from(report.known_at))),
             ("effective_from", s(report.effective_from.render())),
@@ -2388,34 +2435,48 @@ pub(crate) fn render_roll_forward(
             ("rows", Json::Arr(rows)),
             ("movement_count", Json::Int(report.movements.len() as i128)),
         ],
-        &format!(
-            "roll-forward `{}` ({}..={}): {} row(s), {} movement(s)",
-            report.label,
-            report.effective_from,
-            report.effective_through,
-            report.rows.len(),
-            report.movements.len(),
-        ),
-        certificate,
-    );
-    Ok(())
+        human: if out.json {
+            String::new()
+        } else {
+            ledger_text::roll_forward(report, units)?
+        },
+    })
 }
 
-pub(crate) fn render_aging(
+pub(crate) fn render_roll_forward(
     out: &Out,
-    book: &Book,
+    report: &fa::RollForward,
+    presentation: LedgerPresentation,
+    certificate: Option<&str>,
+) {
+    out.known_at(CommitSeq(report.known_at));
+    out.effective(format!(
+        "between:{}..{}",
+        report.effective_from, report.effective_through
+    ));
+    out.event_with_certificate(
+        "roll_forward",
+        presentation.fields,
+        &presentation.human,
+        certificate,
+    );
+}
+
+/// `control` is the line that ties one account's open items to its control
+/// balance; only a person's table ends with it.
+pub(crate) fn aging_presentation(
+    out: &Out,
+    book: &impl ReadSource,
     capability: &Capability,
     aging: &fa::EffectiveDateAging,
-    certificate: Option<&str>,
-) -> Result<(), Fail> {
-    out.known_at(aging.known_at);
-    out.effective(format!("as-of:{}", aging.effective_through));
-    let units = units_at_known_at(book, aging.known_at);
+    control: Option<&str>,
+) -> Result<LedgerPresentation, Fail> {
+    let units = units_at_known_at(book.book(), aging.known_at);
     let units = units.as_ref();
-    let accounts: std::collections::BTreeMap<VId, String> = book
-        .accounts_at(aging.known_at, capability)??
+    let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> = book
+        .report_accounts_at(aging.known_at, capability)?
         .into_iter()
-        .map(|account| (account.vid, account.code))
+        .map(|account| (account.vid, account))
         .collect();
     if let Some(account) = aging.account
         && !accounts.contains_key(&account)
@@ -2425,7 +2486,7 @@ pub(crate) fn render_aging(
     let code_of = |vid: VId| -> Result<&str, Fail> {
         accounts
             .get(&vid)
-            .map(String::as_str)
+            .map(|account| account.code.as_str())
             .ok_or_else(|| Fail::Internal(format!("aging omits account {:032x}", vid.0)))
     };
     let bands = aging
@@ -2509,10 +2570,21 @@ pub(crate) fn render_aging(
             ]))
         })
         .collect::<Result<Vec<_>, Fail>>()?;
+    // The report's own selection: a saved open-items source fixes it even
+    // when no --account is stated.
     let account = aging.account.map(code_of).transpose()?;
-    out.event_with_certificate(
-        "aging",
-        vec![
+    let human = if out.json {
+        String::new()
+    } else {
+        let mut text = ledger_text::aging(aging, &accounts, units)?;
+        if let Some(control) = control {
+            text.push('\n');
+            text.push_str(control);
+        }
+        text
+    };
+    Ok(LedgerPresentation {
+        fields: vec![
             ("account", account.map_or(Json::Null, s)),
             ("known_at", Json::Int(i128::from(aging.known_at.0))),
             ("effective_through", s(aging.effective_through.render())),
@@ -2521,13 +2593,22 @@ pub(crate) fn render_aging(
             ("cells", Json::Arr(cells)),
             ("totals", Json::Arr(totals)),
         ],
-        &format!(
-            "effective-date aging through {}: {} open item(s) across {} cell(s)",
-            aging.effective_through,
-            aging.items.len(),
-            aging.cells.len()
-        ),
+        human,
+    })
+}
+
+pub(crate) fn render_aging(
+    out: &Out,
+    aging: &fa::EffectiveDateAging,
+    presentation: LedgerPresentation,
+    certificate: Option<&str>,
+) {
+    out.known_at(aging.known_at);
+    out.effective(format!("as-of:{}", aging.effective_through));
+    out.event_with_certificate(
+        "aging",
+        presentation.fields,
+        &presentation.human,
         certificate,
     );
-    Ok(())
 }

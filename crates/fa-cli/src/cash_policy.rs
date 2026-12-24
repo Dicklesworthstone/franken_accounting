@@ -7,13 +7,14 @@ use fa_time::DateDay;
 use fgdb_types::CommitSeq;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Out, hex, known_at_read_flag, parse_digest, parse_vid, usage};
+use crate::cli::{
+    Ctx, Fail, Out, hex, known_at_read_flag, parse_digest, parse_vid, report_dates, usage,
+};
 use crate::json::{Json, obj, s};
 
 const DEFINE: &str = "fa cash-policy define --file policy.json --policy-version 1 --from 2026-01-01 --key policy-v1 [--plan-out policy.plan]";
 const ACTIVATE: &str = "fa cash-policy activate --plan policy.plan --digest <proposal_digest> --approval <vid> --approval <vid> --yes";
-const SHOW: &str =
-    "fa cash-policy show --name <name> --from YYYY-MM-DD --to YYYY-MM-DD [--as-known-at <seq>]";
+const SHOW: &str = "fa cash-policy show --name <name> (--period <code> | --from YYYY-MM-DD --to YYYY-MM-DD) [--as-known-at <seq>]";
 
 /// Named policy mode accepts only separate, explicit indirect adjustments.
 /// No file field may replace the activated rule set or its cash account set.
@@ -319,10 +320,13 @@ pub(crate) fn emit_selected(
 }
 
 fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    options(args, &["--name", "--from", "--to", "--as-known-at"], SHOW)?;
+    options(
+        args,
+        &["--name", "--period", "--from", "--to", "--as-known-at"],
+        SHOW,
+    )?;
     let name = args.require("--name", "an activated policy name")?;
-    let from = date(args, "--from", SHOW)?;
-    let through = date(args, "--to", SHOW)?;
+    let dates = report_dates(args)?;
     let cap = ctx.capability(args, &["read"])?;
     let who = ctx.principal(args);
     let mut admitted_at = None;
@@ -338,6 +342,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let at = admitted_at
         .ok_or_else(|| Fail::Internal("cash-policy known-at coordinate is missing".into()))?;
     ctx.out.at_prefix(&book, at);
+    let (from, through) = dates.resolve(&book, &cap, Some(at))?;
     let scope = book.read_scope(who, &cap)??;
     let selected = select(&scope, name, from, through, at)?;
     emit_selected(&ctx.out, &selected, from, through, at);
