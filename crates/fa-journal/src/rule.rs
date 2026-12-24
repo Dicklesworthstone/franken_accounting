@@ -3469,7 +3469,7 @@ pub(crate) fn verify_rule_origin<V: Vfs + Clone>(
         (
             proposal.extensions
                 != derived_extensions(&derivation, recorded, &claim)
-                    .map_err(|error| corrupt(&format!("a rule derivation's claim: {error}")))?,
+                    .map_err(|error| corrupt(format!("a rule derivation's claim: {error}")))?,
             "an extension besides its inputs, the event it derives and the reversal it schedules",
         ),
         (!proposal.supersession.is_empty(), "supersession"),

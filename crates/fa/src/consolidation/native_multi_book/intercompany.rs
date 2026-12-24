@@ -159,7 +159,6 @@ struct Revaluation {
 #[derive(Clone, Debug)]
 struct PreparedValuation {
     account_id: u128,
-    account_code: String,
     stock_net: i128,
     income_net: i128,
 }
@@ -665,11 +664,18 @@ fn pair_kind(account_type: u8) -> Option<IntercompanyPairKind> {
 /// Normalize only native, retained evidence. The period resolver is the native
 /// calendar resolver, supplied by the source loader to avoid a second calendar.
 fn observations(
-    (functional_unit, units): (UnitId, &UnitRegistry),
-    accounts: &[Account],
-    (entries, cancelled, through): (&[(VId, Entry, CommitSeq)], &BTreeSet<VId>, DateDay),
+    ctx: &PrepareInput<'_>,
     mut entry_period: impl FnMut(&Entry) -> Result<String, BookError>,
 ) -> Result<Result<Vec<Observation>, Refusal>, BookError> {
+    let PrepareInput {
+        functional_unit,
+        units,
+        cancelled,
+        through,
+        accounts,
+        entries,
+        ..
+    } = *ctx;
     let accounts: BTreeMap<_, _> = accounts.iter().map(|row| (row.id, row)).collect();
     let by_id: BTreeMap<_, _> = entries
         .iter()
@@ -783,16 +789,14 @@ pub(super) fn prepare(
     let PrepareInput {
         book_id,
         functional_unit,
-        units,
-        cancelled,
         period,
         through,
         source_digest,
-        accounts,
         required_accounts,
         entries,
         selections,
         closings,
+        ..
     } = *ctx;
     if selections.len() > MAX_PAIRS {
         return Ok(Err(refused("too many native intercompany pair selections")));
@@ -807,12 +811,7 @@ pub(super) fn prepare(
             "native intercompany pair keys must be nonempty, bounded and have no surrounding whitespace",
         )));
     }
-    let rows = match observations(
-        (functional_unit, units),
-        accounts,
-        (entries, cancelled, through),
-        entry_period,
-    )? {
+    let rows = match observations(ctx, entry_period)? {
         Ok(rows) => rows,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1054,7 +1053,6 @@ pub(super) fn prepare(
                 }
                 let mut part = PreparedValuation {
                     account_id: first.account_id,
-                    account_code: first.account_code.clone(),
                     stock_net: 0,
                     income_net: 0,
                 };

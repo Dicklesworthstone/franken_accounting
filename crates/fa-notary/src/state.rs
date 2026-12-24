@@ -465,6 +465,7 @@ impl PrefixSummary {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn checkpoint<V: asupersync::fs::Vfs + Clone>(
         &self,
         db: &Database<V>,

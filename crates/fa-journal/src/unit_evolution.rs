@@ -4929,7 +4929,7 @@ fn versioning_unit_with_open_lots_is_refused_until_lots_are_disposed() {
     use fa_model::{
         AccountType, EntryOrigin, LegPayload, Oid, Supersession, SupersessionKind, account_vid,
     };
-    use fa_money::{AccountingRegime, Amount, LotLaw, RoundingLaw, Side, UnitKind};
+    use fa_money::{AccountingRegime, Amount, LotLaw, RoundingLaw, UnitKind};
     use fa_policy::Op;
 
     let mut h = tests::Harness::new();

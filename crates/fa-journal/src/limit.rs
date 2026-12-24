@@ -2611,7 +2611,7 @@ impl PreparedAccountLimitChange {
 /// Result of [`prepare_account_limit_change`].
 pub enum LimitChangePreparation {
     Prepared(Box<PreparedAccountLimitChange>),
-    AlreadyRecorded(LimitChangeRecorded),
+    AlreadyRecorded(Box<LimitChangeRecorded>),
 }
 
 /// What an `AccountLimitChange` meets in the book before anyone approves it
@@ -2833,7 +2833,7 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
                 )
             },
         )?;
-        return Ok(Ok(LimitChangePreparation::AlreadyRecorded(
+        return Ok(Ok(LimitChangePreparation::AlreadyRecorded(Box::new(
             LimitChangeRecorded {
                 event: AccountLimitEvent {
                     entry: stored.entry_ref(evid),
@@ -2858,7 +2858,7 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
                 existing_breaches: obs.existing_breaches,
                 already_recorded: true,
             },
-        )));
+        ))));
     }
     if let Err(refusal) = crate::outcome::require_unused_legacy_key(
         &txn,
@@ -3448,7 +3448,7 @@ pub async fn record_account_limit_change<V: asupersync::fs::Vfs + Clone>(
     }
     match prepare_account_limit_change(db, ctx, book, req)? {
         Ok(LimitChangePreparation::Prepared(prepared)) => prepared.commit(db, ctx).await,
-        Ok(LimitChangePreparation::AlreadyRecorded(recorded)) => Ok(Ok(recorded)),
+        Ok(LimitChangePreparation::AlreadyRecorded(recorded)) => Ok(Ok(*recorded)),
         Err(refusal) => Ok(Err(refusal)),
     }
 }

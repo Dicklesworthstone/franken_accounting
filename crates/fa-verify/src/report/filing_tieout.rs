@@ -195,21 +195,11 @@ struct ConflictingRepeatEntry {
     second: ExactDecimal,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilingTieOutExpectation<'a> {
     pub expected_certificate_digest: Option<[u8; 32]>,
     pub external_filing_bytes: Option<&'a [u8]>,
     pub require_filing_bytes: bool,
-}
-
-impl Default for FilingTieOutExpectation<'_> {
-    fn default() -> Self {
-        Self {
-            expected_certificate_digest: None,
-            external_filing_bytes: None,
-            require_filing_bytes: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,12 +358,15 @@ fn compare_values(
     }
 }
 
+/// A target's value with the certified rows it used, or why it has none.
+type TargetValue = Result<(ExactDecimal, Vec<(String, PeriodKey, String)>), Vec<String>>;
+
 fn evaluate_target(
     target: &MappingTarget,
     period: &PeriodKey,
     unit_code: &str,
     row_index: &BTreeMap<(String, PeriodKey, String), &CertifiedRow>,
-) -> Result<Result<(ExactDecimal, Vec<(String, PeriodKey, String)>), Vec<String>>, ReportError> {
+) -> Result<TargetValue, ReportError> {
     let terms: Vec<(i8, &str)> = match target {
         MappingTarget::Row { row_key, sign } => vec![(*sign, row_key.as_str())],
         MappingTarget::Formula { terms } => terms.iter().map(|(s, k)| (*s, k.as_str())).collect(),
