@@ -524,8 +524,9 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let Some(row) = txn.vertex(db, policy.account)? else {
+        let at = txn.basis();
         txn.abort();
-        return Ok(Err(invalid("the selected lot account is absent")));
+        return Ok(Err(Refusal::unknown_account(policy.account, at)));
     };
     let account = AccountRow::decode(&row)?;
     if !row.labels.contains(&label::ACCOUNT)

@@ -761,6 +761,35 @@ fn unbound_allocation_refuses_before_certificate() {
     assert_eq!(code, 3, "{stdout}");
     assert!(stdout.contains("FA-REF-194"), "{stdout}");
 
+    // An account the book does not have is the same refusal as everywhere else.
+    for (name, goodwill_account, component_account) in [
+        ("missing-goodwill", "9999", "1000"),
+        ("missing-component", "1500", "9999"),
+    ] {
+        let intent = write_json(
+            &dir,
+            &format!("{name}.json"),
+            &format!(
+                r#"{{
+  "parent": "PARENT",
+  "subsidiary": "SUB",
+  "acquisition_date": "2026-01-01",
+  "ownership_bps": 10000,
+  "consideration": "1500.00 USD",
+  "historical_equity": "1000.00 USD",
+  "goodwill_account": "{goodwill_account}",
+  "goodwill": "400.00 USD",
+  "components": [{{"entity":"SUB","account":"{component_account}","side":"debit","amount":"100.00 USD","label":"step-up"}}],
+  "evidence": "{doc_oid}"
+}}"#
+            ),
+        );
+        let (code, stdout, _) = run_fa(&book, &["entity", "acquisition-allocation", &intent]);
+        assert_eq!(code, 3, "{name}: {stdout}");
+        assert!(stdout.contains("FA-REF-004"), "{name}: {stdout}");
+        assert!(stdout.contains("account `9999`"), "{name}: {stdout}");
+    }
+
     // 6. Agent capability token cannot write an acquisition allocation directly to trunk,
     //    and a period-scoped read token is refused before observation on acquisition-allocations (Doctrine #8).
     let valid_ppa = write_json(

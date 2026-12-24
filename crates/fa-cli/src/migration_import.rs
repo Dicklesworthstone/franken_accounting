@@ -855,9 +855,18 @@ fn parse_source(
     account_map.allow_passthrough_leaf_codes = false;
     for (legacy, target) in &request.account_map {
         if !account_map.valid_leaf_accounts.contains(target) {
+            if !accounts.iter().any(|account| account.code == *target) {
+                let account = fa_model::account_vid(book.context().book_id, target);
+                return Err(Fail::Refusal(fa_journal::Refusal::unknown_account(
+                    account,
+                    book.head(cap)??,
+                )));
+            }
             return Err(usage(
-                format!("account_map target `{target}` is not an existing leaf account"),
-                "create the intended target leaf account or correct the explicit account_map before preparing",
+                format!(
+                    "account_map target `{target}` is a summary account, which takes no postings"
+                ),
+                "map the legacy account to a leaf account",
             ));
         }
         account_map.insert(legacy, target);
@@ -2359,6 +2368,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| usage("legacy import intent must be UTF-8 JSON", EXAMPLE))?;
+            ctx.typed = Some(std::rc::Rc::new(parse_json("legacy import intent", text)?));
             prepared_request = Some(ImportRequest::parse(book.context().book_id, text, format)?);
         }
         Ok(())

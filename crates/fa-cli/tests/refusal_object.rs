@@ -766,6 +766,44 @@ fn unknown_codes_are_quoted_back_with_near_matches() {
     }
 }
 
+/// fa-r8zg.48: a code the book has now but not at the sequence a read selected
+/// is answered with a sequence at which the book has it, and reading there
+/// finds it. Opening the period changes its row after its creation, so that
+/// sequence is later than the one the period was created at.
+#[test]
+fn a_code_the_selected_sequence_lacks_is_named_with_a_sequence_that_has_it() {
+    let dir = tmp("typed-codes-later");
+    let book = dir.join("book");
+    assert_eq!(fa(&book, &["book", "create", "--name", "Later Co"]).0, 0);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"}]}"#,
+    );
+    assert_eq!(fa(&book, &["chart", "import", &chart]).0, 0);
+    let before: u64 = head(&book).render().parse().expect("a sequence");
+    assert_eq!(
+        fa(&book, &["period", "create", "--fiscal-year", "2026"]).0,
+        0
+    );
+    assert_eq!(fa(&book, &["period", "open", "FY2026-P03"]).0, 0);
+    let read = |at: u64| run(&book, &format!("tb --period FY2026-P03 --as-known-at {at}"));
+    let (code, data) = read(before);
+    assert_ne!(code, 0, "the period is not in the book at {before}");
+    let fix = text(data.get("refusal").expect("refusal"), &["fix", "text"]);
+    let at: u64 = fix
+        .strip_prefix("`FY2026-P03` is in the book at sequence ")
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{fix}"));
+    assert!(at > before, "{fix}");
+    assert!(
+        fix.contains(&format!("so read at --as-known-at {at} or later")),
+        "{fix}"
+    );
+    assert_eq!(read(at).0, 0, "the period is in the book at {at}");
+}
+
 /// fa-r8zg.48: whichever command names an object the book lacks, the refusal
 /// has one id and one exit code for that kind of object.
 #[test]
@@ -794,6 +832,11 @@ fn a_missing_object_refuses_with_one_id_and_exit_code_from_every_verb() {
     let issue = format!(
         "capability issue --holder reader --profile human --out {out} --grant issue_capability --op read --grant read"
     );
+    let cash_policy = write(
+        &dir,
+        "cash-policy.json",
+        r#"{"name":"cash","cash_accounts":["1000"],"account_rules":[{"account":"9999","activity":"operating"}]}"#,
+    );
     let before = head(&book);
     for (id, exit, lines) in [
         (
@@ -819,6 +862,10 @@ fn a_missing_object_refuses_with_one_id_and_exit_code_from_every_verb() {
                 export ads --account 9999 --period FY2026-P03 --out {out}
                 assert-balance --account 9999 --period FY2026-P03 --balance 1.00+USD
                 trace fifo --account 9999 --source {vid} --effective-through 2026-03-31
+                close map --route 6000:9999 --effective-from 2026-01-01 --key closing-map
+                fx routes set --route 1300:9999:6000 --effective-from 2026-01-01 --key fx-map --yes
+                cash-policy define --file {cash_policy} --policy-version 1 --from 2026-01-01 --key cash
+                dispose --account 9999 --quantity 3+SHARE --quantity-offset 1000 --cost-offset 6000 --date 2026-03-31 --key dispose --evidence {ev}
                 {issue} --account 9999"
             ),
         ),

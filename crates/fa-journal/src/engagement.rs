@@ -1728,10 +1728,12 @@ fn check_leg_account<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(Refusal::new(
             code::UNKNOWN_ACCOUNT,
             exit::REFUSAL,
-            format!("leg {i} names an account this book does not have"),
+            format!("leg {i} names an account, which this book does not have"),
             "plan §4.3",
             "fa chart list --json to find the account",
-        )));
+        )
+        .at("leg", i)
+        .at_missing("account", leg.account, "an account")));
     };
     if !row.labels.contains(&label::ACCOUNT) {
         return Ok(Err(Refusal::new(

@@ -633,14 +633,9 @@ pub async fn create_native_subledger<V: Vfs + Clone>(
         )));
     }
     let Some(account) = txn.vertex(db, spec.control_account)? else {
+        let basis = txn.basis();
         txn.abort();
-        return Ok(Err(Refusal::new(
-            code::UNKNOWN_ACCOUNT,
-            exit::REFUSAL,
-            "native subledger control account does not exist",
-            "plan §4.1 Subledger.control_account_ref",
-            "select an existing posting account",
-        )));
+        return Ok(Err(Refusal::unknown_account(spec.control_account, basis)));
     };
     if !account.labels.contains(&label::ACCOUNT) {
         txn.abort();

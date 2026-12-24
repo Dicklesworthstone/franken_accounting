@@ -397,6 +397,14 @@ fn prepare<V: Vfs + Clone>(
         ));
     }
     let chart = super::read_at(db, book, txn.basis())?;
+    let named = spec
+        .routes
+        .iter()
+        .flat_map(|(source, target)| [*source, *target]);
+    if let Err(refusal) = chart.require_accounts(named) {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     if let Err(detail) = spec.validate(chart.accounts(), chart.effectivity()) {
         txn.abort();
         return Ok(Err(invalid_routes(detail)));
@@ -753,19 +761,29 @@ mod tests {
             assert!(h.install(request, capability).is_err());
             assert_eq!(h.db.frontier().unwrap(), head);
         }
-        for routes in [
-            BTreeMap::new(),
-            BTreeMap::from([(h.vid("1000"), h.vid("3000"))]),
-            BTreeMap::from([(h.vid("4000"), h.vid("5000"))]),
-            BTreeMap::from([(h.vid("missing"), h.vid("3000"))]),
-            BTreeMap::from([(account_vid(Id128([8; 16]), "4000"), h.vid("3000"))]),
+        let foreign = account_vid(Id128([8; 16]), "4000");
+        for (routes, expected) in [
+            (BTreeMap::new(), code::STRUCTURE),
+            (
+                BTreeMap::from([(h.vid("1000"), h.vid("3000"))]),
+                code::STRUCTURE,
+            ),
+            (
+                BTreeMap::from([(h.vid("4000"), h.vid("5000"))]),
+                code::STRUCTURE,
+            ),
+            (
+                BTreeMap::from([(h.vid("missing"), h.vid("3000"))]),
+                code::UNKNOWN_ACCOUNT,
+            ),
+            (
+                BTreeMap::from([(foreign, h.vid("3000"))]),
+                code::UNKNOWN_ACCOUNT,
+            ),
         ] {
             let mut request = h.request(day(1, 1), "3000", b"invalid-map");
             request.routes = routes;
-            assert_eq!(
-                h.install(request, &authority()).unwrap_err().code,
-                code::STRUCTURE
-            );
+            assert_eq!(h.install(request, &authority()).unwrap_err().code, expected);
             assert_eq!(h.db.frontier().unwrap(), head);
         }
         let mut request = h.request(day(1, 1), "3000", b"wrong-principal");

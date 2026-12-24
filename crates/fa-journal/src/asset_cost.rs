@@ -1858,10 +1858,9 @@ fn accounts<V: Vfs + Clone>(
         ),
     ] {
         let Some(row) = db.vertex_at(vid, at)? else {
-            return Ok(Err(invalid(format!(
-                "the {slot} schedule account ({:032x}) is absent",
-                vid.0
-            ))));
+            return Ok(Err(
+                Refusal::unknown_account(vid, at).at("schedule_account", slot)
+            ));
         };
         let account = AccountRow::decode(&row)?;
         if !row.labels.contains(&label::ACCOUNT) {

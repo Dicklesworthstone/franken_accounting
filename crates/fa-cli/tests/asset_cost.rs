@@ -1187,6 +1187,15 @@ fn malformed_asset_commands_and_changed_reviews_cannot_publish() {
         assert_eq!(text(data(&refused), "refusal_id"), code::STRUCTURE);
         assert_eq!(head(&f.book), before);
     }
+    for flag in ["--expense", "--accumulated"] {
+        let mut args = f.schedule_args("invalid", "depreciation", "0.00 USD");
+        let index = args.iter().position(|arg| *arg == flag).unwrap();
+        args[index + 1] = "9999";
+        let refused = call(&f.book, "name an account the book lacks", &args, 3);
+        assert_eq!(text(data(&refused), "refusal_id"), code::UNKNOWN_ACCOUNT);
+        assert!(text(data(&refused), "message").contains("account `9999`"));
+        assert_eq!(head(&f.book), before);
+    }
     let (schedule_review, _, _) = f.schedule("press", "depreciation", "0.00 USD");
     let reviewed = f.review("depreciate", "press", FIRST, "retained-press");
     let before = head(&f.book);

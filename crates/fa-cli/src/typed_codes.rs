@@ -29,8 +29,10 @@ use crate::json::Json;
 /// At most this many of the book's codes are offered.
 const NEAREST: usize = 3;
 
-/// A code the book has, with its name and the sequence it was recorded at
-/// where its listing gives them.
+/// A code the book has, with its name and, where its listing gives one, a
+/// sequence at which the book has it: its row as it stands. A later change to
+/// the row (a period opening, a new limit) dates that version, not the code's
+/// creation, so it says the book has the code there, not that it began there.
 struct Named {
     code: String,
     name: Option<String>,
@@ -75,6 +77,7 @@ pub(crate) fn name(ctx: &mut Ctx<'_>, args: &Args, fail: Fail) -> Fail {
         book: &book,
         capability: &capability,
         typed,
+        as_known_at: args.flag("--as-known-at").is_some(),
     };
     match fail {
         Fail::Usage(e) => Fail::Usage(known.usage(e)),
@@ -130,6 +133,8 @@ struct Known<'a> {
     book: &'a Book,
     capability: &'a Capability,
     typed: Vec<Typed>,
+    /// The caller chose the sequence, and so can choose a later one.
+    as_known_at: bool,
 }
 
 impl Known<'_> {
@@ -196,10 +201,16 @@ impl Known<'_> {
         let existing = existing(self.book, self.capability, kind, typed);
         if let Some(later) = existing.iter().find(|named| named.code == typed) {
             let advice = later.since.map(|at| {
-                format!(
-                    "`{typed}` was recorded at sequence {0}, so read at --as-known-at {0} or later. ",
-                    at.0
-                )
+                let at = at.0;
+                if self.as_known_at {
+                    format!(
+                        "`{typed}` is in the book at sequence {at}, so read at --as-known-at {at} or later. "
+                    )
+                } else {
+                    format!(
+                        "`{typed}` is in the book at sequence {at}, later than the state this command read. "
+                    )
+                }
             });
             return (advice.unwrap_or_default(), Vec::new());
         }

@@ -167,6 +167,20 @@ impl ChartSnapshot {
         &self.accounts
     }
 
+    /// Refuse the first of `named` that is not an account of this chart.
+    pub(crate) fn require_accounts(
+        &self,
+        named: impl IntoIterator<Item = VId>,
+    ) -> Result<(), Refusal> {
+        match named
+            .into_iter()
+            .find(|vid| !self.accounts.contains_key(vid))
+        {
+            Some(missing) => Err(Refusal::unknown_account(missing, self.known_at)),
+            None => Ok(()),
+        }
+    }
+
     #[must_use]
     pub fn effectivity(&self) -> &BTreeMap<VId, AccountEffectivity> {
         &self.effectivity

@@ -1077,6 +1077,133 @@ fn post_only_lot_review_workflow(law: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// fa-r8zg.48: an agent confined to some accounts learns nothing about the
+/// others from `fa dispose`. A hidden account and one the book does not have
+/// are refused in the same words, whichever option names them.
+#[test]
+fn a_scoped_agent_cannot_tell_a_hidden_account_from_a_missing_one() -> std::io::Result<()> {
+    let (dir, book, evidence) = setup("FIFO")?;
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let book_id = fa::Book::open_dir(&book, keys, fa::Entropy::production())
+        .unwrap()
+        .context()
+        .book_id;
+    let codes = ["1400", "1499", "5100"];
+    for (index, hidden) in codes.into_iter().enumerate() {
+        // The holder's name is in every envelope, so it names no account.
+        let name = format!("scoped-agent-{index}");
+        let branch = fa_model::draft_branch(book_id, &name).to_hex();
+        let token = dir.join(format!("{name}.token")).display().to_string();
+        let mut issue = vec![
+            "capability",
+            "issue",
+            "--holder",
+            &name,
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--branch",
+            &branch,
+            "--out",
+            &token,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+            "--json",
+        ];
+        for held in codes.iter().filter(|code| **code != hidden) {
+            issue.extend(["--account", *held]);
+        }
+        ok(&book, "issue an account-scoped agent", &issue);
+        ok(
+            &book,
+            "open the scoped agent's draft",
+            &["--token", &token, "draft", "new", &name, "--json"],
+        );
+        let refused = |named: &str| {
+            let [account, quantity_offset, cost_offset] =
+                codes.map(|code| if code == hidden { named } else { code });
+            let (code, out, err) = run(
+                &book,
+                "dispose outside the scope",
+                &[
+                    "--token",
+                    &token,
+                    "dispose",
+                    "--account",
+                    account,
+                    "--quantity",
+                    "5.000000 SHARE",
+                    "--quantity-offset",
+                    quantity_offset,
+                    "--cost-offset",
+                    cost_offset,
+                    "--date",
+                    "2026-03-15",
+                    "--key",
+                    "outside-scope",
+                    "--evidence",
+                    &evidence,
+                    "--review-only",
+                    "--json",
+                ],
+            );
+            assert_eq!(code, 7, "{named}: {out}{err}");
+            assert_eq!(
+                field(&out, "refusal_id"),
+                Some(fa_journal::refusal::code::CAPABILITY)
+            );
+            assert!(out.contains(named), "the typed code is said back: {out}");
+            // The refusal's instance id hashes its message, which names the
+            // typed code, so the two ids differ. Its `known_at` is the head
+            // after the AccessEvent the refused review commits first (plan
+            // §9.7), so it is compared apart. Everything else must match: its
+            // `where` too, which would locate an account that exists.
+            let mut known_at = Vec::new();
+            let lines: Vec<String> = out
+                .lines()
+                .map(|line| {
+                    let mut envelope = json::parse(line).expect("robot JSON");
+                    if let Json::Obj(fields) = &mut envelope {
+                        if let Some((_, Json::Obj(coordinate))) =
+                            fields.iter_mut().find(|(key, _)| key == "coordinate")
+                            && let Some((_, at)) =
+                                coordinate.iter_mut().find(|(key, _)| key == "known_at")
+                        {
+                            known_at.push(std::mem::replace(at, Json::Null));
+                        }
+                        if let Some((_, Json::Obj(data))) =
+                            fields.iter_mut().find(|(key, _)| key == "data")
+                            && let Some((_, Json::Obj(refusal))) =
+                                data.iter_mut().find(|(key, _)| key == "refusal")
+                        {
+                            refusal.retain(|(key, _)| key != "id");
+                        }
+                    }
+                    envelope.render().replace(named, "ACCOUNT")
+                })
+                .collect();
+            (lines, err.replace(named, "ACCOUNT"), known_at)
+        };
+        let (hidden_lines, hidden_err, hidden_at) = refused(hidden);
+        let (missing_lines, missing_err, missing_at) = refused("9999");
+        // Both refusals journal the same one AccessEvent: the second is
+        // exactly one commit later, whichever account the first named.
+        let [Json::Int(first)] = hidden_at.as_slice() else {
+            panic!("{hidden}: one envelope with a known_at, got {hidden_at:?}");
+        };
+        assert_eq!(missing_at, [Json::Int(first + 1)], "{hidden}");
+        assert_eq!(
+            (hidden_lines, hidden_err),
+            (missing_lines, missing_err),
+            "{hidden}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn agent_lot_reviews_rehearse_in_a_draft_and_promote_with_original_bytes() -> std::io::Result<()> {
     use fa::{Book, BookKeys, Entropy};

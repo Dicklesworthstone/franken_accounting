@@ -465,6 +465,14 @@ fn prepare<V: Vfs + Clone>(
     }
     crate::entry_history::verify_entry_history(db, cx, book, Some(txn.basis()))?;
     let chart = super::read_at(db, book, txn.basis())?;
+    let named = spec
+        .routes
+        .iter()
+        .flat_map(|(source, route)| [*source, route.valuation_account, route.unrealized_account]);
+    if let Err(refusal) = chart.require_accounts(named) {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     if let Err(detail) = spec
         .validate(
             chart.accounts(),

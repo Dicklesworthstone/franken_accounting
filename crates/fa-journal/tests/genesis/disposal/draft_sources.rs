@@ -347,6 +347,71 @@ fn post_only_draft_disposal_checks_declared_quantity_and_derived_cost_ceilings()
     assert_eq!(f.h.db.vertices().unwrap(), rows);
 }
 
+/// A planner limited to some accounts can't use a disposal to find out which
+/// of the others exist, or which of them holds lots.
+#[test]
+fn a_scoped_draft_disposal_refuses_hidden_and_missing_accounts_alike() {
+    type Name = fn(&mut LotDisposalRequest, VId);
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let book_id = f.h.book.book_id;
+    let missing = fa_model::account_vid(book_id, "9999");
+    let codes = ["1400", "1499", "5100"];
+    let names: [Name; 3] = [
+        |request, vid| request.account = vid,
+        |request, vid| request.quantity_offset_account = vid,
+        |request, vid| request.cost_offset_account = vid,
+    ];
+    for (hidden, name) in codes.into_iter().zip(names) {
+        let draft = format!("scoped-lot-review-{hidden}");
+        let held: Vec<&str> = codes.into_iter().filter(|code| *code != hidden).collect();
+        let planner = f
+            .confined_disposal_planner(&draft, 12, 104)
+            .for_accounts(&held)
+            .unwrap();
+        f.h.open_draft(planner.clone(), &draft).unwrap();
+        let source = f.draft_disposal_source(&planner, &draft);
+        let refused = |account: VId| {
+            let mut request = f.request(12);
+            name(&mut request, account);
+            let denied = f
+                .prepare_confined_disposal(&source, &request, b"outside-scope")
+                .unwrap_err();
+            assert_eq!((denied.code, denied.exit), (code::CAPABILITY, 7));
+            let id = format!("{:032x}", account.0);
+            assert!(denied.message.contains(&id), "{denied}");
+            (denied.message.replace(&id, "ACCOUNT"), denied.fix)
+        };
+        assert_eq!(
+            refused(fa_model::account_vid(book_id, hidden)),
+            refused(missing),
+            "{hidden}"
+        );
+    }
+
+    let draft = "whole-lot-review";
+    let planner = f
+        .confined_disposal_planner(draft, 12, 104)
+        .for_accounts(&codes)
+        .unwrap();
+    f.h.open_draft(planner.clone(), draft).unwrap();
+    let source = f.draft_disposal_source(&planner, draft);
+    f.prepare_confined_disposal(&source, &f.request(12), b"inside-scope")
+        .unwrap();
+
+    // Without an account limit a missing account is named, wherever it stands.
+    let planner = f.confined_disposal_planner(draft, 12, 104);
+    let source = f.draft_disposal_source(&planner, draft);
+    for name in names {
+        let mut request = f.request(12);
+        name(&mut request, missing);
+        let denied = f
+            .prepare_confined_disposal(&source, &request, b"no-such-account")
+            .unwrap_err();
+        assert_eq!((denied.code, denied.exit), (code::UNKNOWN_ACCOUNT, 3));
+        assert_eq!(denied.missing(), Some(("account", missing)));
+    }
+}
+
 #[test]
 fn post_only_draft_disposal_promotion_rechecks_source_policy_and_planner() {
     for change in ["acquisition", "policy", "revocation"] {

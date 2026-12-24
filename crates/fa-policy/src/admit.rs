@@ -598,21 +598,33 @@ fn reach_base_coordinates(
             Some(_) => {}
         }
     }
-    if cap.accounts().is_some() {
-        let Some(reached) = r.accounts else {
-            return Err(out_of_scope("accounts", "every account of the book".into()));
-        };
-        let Some(scope) = accounts else {
-            return Err(out_of_scope(
-                "accounts",
-                "an act whose account scope was not compiled for this book".into(),
-            ));
-        };
-        if let Some(v) = reached.iter().find(|v| !scope.contains(**v)) {
-            return Err(out_of_scope("accounts", format!("account {:032x}", v.0)));
-        }
+    reach_accounts(cap, r.accounts, accounts)
+}
+
+/// Check the accounts a request names before asking the book about them, so
+/// that a hidden account and a missing one get the same answer. The caller
+/// still has to admit the operation and its remaining reach caveats.
+pub fn reach_accounts(
+    cap: &Capability,
+    reached: Option<&[VId]>,
+    scope: Option<&AccountScope>,
+) -> Result<(), Denial> {
+    if cap.accounts().is_none() {
+        return Ok(());
     }
-    Ok(())
+    let Some(reached) = reached else {
+        return Err(out_of_scope("accounts", "every account of the book".into()));
+    };
+    let Some(scope) = scope else {
+        return Err(out_of_scope(
+            "accounts",
+            "an act whose account scope was not compiled for this book".into(),
+        ));
+    };
+    match reached.iter().find(|v| !scope.contains(**v)) {
+        Some(v) => Err(out_of_scope("accounts", format!("account {:032x}", v.0))),
+        None => Ok(()),
+    }
 }
 
 /// Check the recorded selector before resolving HEAD to a sequence. The

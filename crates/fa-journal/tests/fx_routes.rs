@@ -428,7 +428,6 @@ fn invalid_source_and_destination_maps_never_publish() {
         ("expense-source", vec![("1240", "1290", "4000")]),
         ("summary-source", vec![("1220", "1290", "4000")]),
         ("limited-source", vec![("1250", "1290", "4000")]),
-        ("undeclared-source", vec![("9999", "1290", "4000")]),
         ("foreign-valuation", vec![("1200", "1210", "4000")]),
         ("different-valuation-type", vec![("1200", "2290", "4000")]),
         ("limited-valuation", vec![("1200", "1260", "4000")]),
@@ -445,6 +444,19 @@ fn invalid_source_and_destination_maps_never_publish() {
         let request = h.request(&rows, day(1, 1), name.as_bytes());
         h.assert_refused(request);
     }
+    // fa-r8zg.48: a map naming an account the book lacks is refused the way
+    // every command refuses one, naming that account; nothing is written.
+    let before = h.db.frontier().unwrap();
+    let request = h.request(&[("9999", "1290", "4000")], day(1, 1), b"undeclared-source");
+    let refusal = h.set(&authority(), request).unwrap().unwrap_err();
+    assert_eq!(refusal.code, code::UNKNOWN_ACCOUNT, "{refusal}");
+    assert_eq!(refusal.exit, 3, "{refusal}");
+    assert_eq!(
+        refusal.missing(),
+        Some(("account", h.account("9999"))),
+        "{refusal}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
     assert!(h.selected(day(1, 31), h.db.frontier().unwrap()).is_none());
     let valid = h.request(
         &[("1200", "1290", "4000")],

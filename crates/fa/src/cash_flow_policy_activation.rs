@@ -220,14 +220,13 @@ fn checkpoint(cx: &QueryCx) -> Result<(), BookError> {
 fn validate_chart(
     definition: &CashFlowPolicyDefinition,
     accounts: &[Account],
+    at: CommitSeq,
 ) -> Result<(), Refusal> {
     definition.validate().map_err(invalid)?;
     let accounts: BTreeMap<_, _> = accounts.iter().map(|a| (a.id, a)).collect();
     for id in &definition.cash_accounts {
         let Some(account) = accounts.get(id) else {
-            return Err(invalid(format!(
-                "cash account {id:032x} is absent from the reviewed chart"
-            )));
+            return Err(Refusal::unknown_account(VId(*id), at));
         };
         if !account.is_leaf
             || !matches!(
@@ -242,9 +241,7 @@ fn validate_chart(
     }
     for (id, _) in &definition.account_rules {
         let Some(account) = accounts.get(id) else {
-            return Err(invalid(format!(
-                "counterpart account {id:032x} is absent from the reviewed chart"
-            )));
+            return Err(Refusal::unknown_account(VId(*id), at));
         };
         if !account.is_leaf || !(1..=5).contains(&account.account_type) {
             return Err(invalid(format!(
@@ -342,7 +339,7 @@ fn activation_of<V: Vfs + Clone>(
     if actual_chart != chart_digest.0 {
         return Err(corrupt("activation's reviewed chart differs from its original chart").into());
     }
-    validate_chart(&definition, &accounts).map_err(|refusal| corrupt(refusal.message))?;
+    validate_chart(&definition, &accounts, before).map_err(|refusal| corrupt(refusal.message))?;
     Ok(ActivatedCashFlowPolicy {
         policy: report_policy(&definition)?,
         version: definition.version,
@@ -536,7 +533,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let at = self.db.frontier().map_err(KernelError::from)?;
         let (accounts, chart_digest) =
             self.query(cx, |db, book| accounts_and_basis(db, &cx.query(), book, at))?;
-        if let Err(refusal) = validate_chart(&definition, &accounts) {
+        if let Err(refusal) = validate_chart(&definition, &accounts, at) {
             return Ok(Err(refusal));
         }
         if let Some(last) = history(&self.db, &cx.query(), &self.context, at)?
@@ -679,7 +676,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "the accounting schema changed after this cash policy was reviewed",
             )));
         }
-        if let Err(refusal) = validate_chart(&plan.definition, &accounts) {
+        if let Err(refusal) = validate_chart(&plan.definition, &accounts, basis) {
             txn.abort();
             return Ok(Err(refusal));
         }

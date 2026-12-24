@@ -100,6 +100,7 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let path = args.require("--file", "a rule-policy JSON file, or - for inline source")?;
         let doc = crate::json::parse(&ctx.files.read_text(path)?)
             .map_err(|error| usage(format!("invalid cash-flow policy JSON: {error}"), DEFINE))?;
+        ctx.typed = Some(std::rc::Rc::new(doc.clone()));
         crate::cli::validate_cash_flow_rules_policy_fields(&doc, false)?;
         let policy = crate::cli::parse_cash_flow_rules_policy(
             &doc,

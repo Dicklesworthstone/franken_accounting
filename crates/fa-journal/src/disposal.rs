@@ -219,6 +219,24 @@ fn admit_draft_request_with_companions<V: Vfs + Clone>(
     if let Err(refusal) = admission.admit_proposal(db, book, template)? {
         return Ok(Err(refusal));
     }
+    // The template has no legs for the three accounts the request names.
+    let capability = admission.capability();
+    let current = match crate::policy::current_at(db, book, capability)? {
+        Ok(current) => current,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let scope = crate::policy::account_scope(db, book, &current)?;
+    if let Err(denial) = fa_policy::admit::reach_accounts(
+        capability,
+        Some(&[
+            request.account,
+            request.quantity_offset_account,
+            request.cost_offset_account,
+        ]),
+        scope.as_ref(),
+    ) {
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
     let mut legs = Vec::with_capacity(if allow_companion_legs {
         template.legs.len().saturating_add(1)
     } else {
@@ -547,10 +565,20 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
             }
         }
         let Some(policy) = policy_at(db, book, request.account, at)? else {
+            if db.vertex_at(request.account, at)?.is_none() {
+                return Ok(Err(Refusal::unknown_account(request.account, at)));
+            }
             return Ok(Err(invalid(
                 "the lot account has no journaled lot policy at this prefix",
             )));
         };
+        // At the head, because an offset account may be newer than the prefix
+        // an exact retry is derived at.
+        for account in [request.quantity_offset_account, request.cost_offset_account] {
+            if db.vertex_at(account, head)?.is_none() {
+                return Ok(Err(Refusal::unknown_account(account, head)));
+            }
+        }
         let mut basis = LotDisposalBasis {
             scenario: None,
             account: request.account,

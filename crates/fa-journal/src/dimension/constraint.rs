@@ -495,14 +495,9 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
     let account_row = match txn.vertex(db, spec.account)? {
         Some(row) if row.labels.contains(&label::ACCOUNT) => row,
         _ => {
+            let basis = txn.basis();
             txn.abort();
-            return Ok(Err(Refusal::new(
-                code::UNKNOWN_ACCOUNT,
-                exit::REFUSAL,
-                "the constrained account does not exist",
-                "plan §4.3 (the chart of accounts)",
-                "name an account of this book's chart (fa chart list)",
-            )));
+            return Ok(Err(Refusal::unknown_account(spec.account, basis)));
         }
     };
     let account = AccountRow::decode(&account_row)?;

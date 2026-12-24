@@ -2593,8 +2593,18 @@ fn invalid_source_mapping_and_trial_balance_never_publish_a_partial_package() {
                 "migrate", "import", "--action", "prepare", "--intent", &path,
             ],
         );
-        assert_eq!(status, 2, "{name}: {}", output.render());
+        let missing_account = name == "absent-target-leaf";
+        assert_eq!(
+            status,
+            if missing_account { 3 } else { 2 },
+            "{name}: {}",
+            output.render()
+        );
         assert_eq!(text(&output, "event"), "error");
+        if missing_account {
+            assert_eq!(text(data(&output), "refusal_id"), "FA-REF-004");
+            assert!(text(data(&output), "message").contains("account `9999`"));
+        }
         assert_eq!(
             head(&fixture.book),
             before,

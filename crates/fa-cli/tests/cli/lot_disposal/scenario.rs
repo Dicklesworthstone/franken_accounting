@@ -323,8 +323,9 @@ fn scenario_disposal_reviews_refuse_trunk_cross_scenario_and_excess_relief_witho
     assert_eq!(frontier(&book), before);
     let mut absent = dispose_args(&evidence, "absent", "1.000000 SHARE");
     absent.extend(["--scenario", "before-inventory"]);
+    // Forked before the chart was imported: the account itself is missing.
     let error = refused(&book, &absent);
-    assert!(error.contains("no journaled lot policy"), "{error}");
+    assert!(error.contains("no account `1400`"), "{error}");
     assert_eq!(frontier(&book), before);
     let mut publish = trunk.to_vec();
     publish.extend(["--scenario", "source"]);

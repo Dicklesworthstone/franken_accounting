@@ -574,13 +574,7 @@ pub async fn record_acquisition_allocation<V: Vfs + Clone>(
     let chart = crate::chart::read_at(db, book, head)?;
     if let Some(gw_acct) = canonical.goodwill_account_id {
         let Some(acct) = chart.accounts().get(&VId(gw_acct)) else {
-            return Ok(Err(refusal(
-                format!(
-                    "goodwill account {:032x} does not exist in the chart",
-                    gw_acct
-                ),
-                "name an active Asset leaf account on the book's chart",
-            )));
+            return Ok(Err(Refusal::unknown_account(VId(gw_acct), head)));
         };
         if !acct.is_leaf || acct.account_type != 1 {
             return Ok(Err(refusal(
@@ -594,13 +588,7 @@ pub async fn record_acquisition_allocation<V: Vfs + Clone>(
     }
     for comp in &canonical.components {
         let Some(acct) = chart.accounts().get(&VId(comp.account_id)) else {
-            return Ok(Err(refusal(
-                format!(
-                    "component `{}` references unknown account {:032x}",
-                    comp.label, comp.account_id
-                ),
-                "name active leaf accounts on the book's chart",
-            )));
+            return Ok(Err(Refusal::unknown_account(VId(comp.account_id), head)));
         };
         if !acct.is_leaf {
             return Ok(Err(refusal(
