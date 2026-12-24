@@ -507,9 +507,12 @@ check_summary_matches_the_proof_verifier() {
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 
+# A gate started with `&` inherits an ignored SIGINT, which no shell can trap.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 root, directory = map(pathlib.Path, sys.argv[1:])
 source = (root / "scripts/check.sh").read_text()
 start = source.index("check_summary() {")
@@ -559,9 +562,10 @@ PY
 # The ubs step scans each package directory (scripts/ubs_scan.sh). A fake
 # scanner answers per directory: a complete clean scan is PASS, a critical
 # finding FAIL, a partial or crashed scan UNRUN, and no file in scope anywhere
-# is UNRUN; every scan carries the test-scope flags.
+# is UNRUN; every scan carries the test-scope flags. A scan that did not
+# complete is repeated, three scans at most; a critical finding never is.
 ubs_scan_classifies_each_package_scan() {
-  local repo="$base/ubs-repo" bin="$base/ubs-bin" case a b want_rc want rc
+  local repo="$base/ubs-repo" bin="$base/ubs-bin" case a b want_rc scans want rc
   # shellcheck disable=SC2016  # the literal check.sh line, not an expansion.
   if ! grep -qF 'run_gate "ubs" "$ROOT/scripts/ubs_scan.sh"' "$SOURCE_ROOT/scripts/check.sh"; then
     gate_fail "ubs_scan_classifies_each_package_scan — check.sh does not run scripts/ubs_scan.sh as its ubs step"
@@ -586,6 +590,8 @@ target="${!#}"
 mode=ok
 case "$target" in crates/a) mode="$FAKE_UBS_A" ;; crates/b) mode="$FAKE_UBS_B" ;; esac
 case " $* " in *" --format=jsonl "*) ;; *) printf '  CRITICAL (1 found)\n    fake finding in %s\n' "$target"; exit 1 ;; esac
+seen=$(grep -c -- "--format=jsonl $target\$" "$FAKE_UBS_ARGS")
+case "$mode:$seen" in third-ok:3) mode=ok ;; then-crit:2) mode=crit ;; third-ok:* | then-crit:*) mode=partial ;; esac
 case "$mode" in
   ok) printf '{"type":"totals","status":"ok","failed_modules":[],"files":3,"critical":0}\n'; exit 0 ;;
   empty) printf '{"type":"totals","status":"ok","failed_modules":[],"files":0,"critical":0}\n'; exit 0 ;;
@@ -595,9 +601,10 @@ case "$mode" in
 esac
 EOF
   chmod +x "$bin/ubs"
-  for case in "ok ok 0 PASS.ubs.crates/b" "crit ok 1 FAIL.ubs.crates/a" "ok partial 2 UNRUN.ubs.crates/b" \
-    "crash ok 2 UNRUN.ubs.crates/a" "empty empty 2 UNRUN.no.file.was.in.scope"; do
-    read -r a b want_rc want <<<"$case"
+  for case in "ok ok 0 2 PASS.ubs.crates/b" "crit ok 1 2 FAIL.ubs.crates/a" "ok partial 2 4 UNRUN.ubs.crates/b" \
+    "crash ok 2 4 UNRUN.ubs.crates/a" "empty empty 2 2 UNRUN.no.file.was.in.scope" \
+    "third-ok ok 0 4 PASS.ubs.crates/a" "then-crit ok 1 3 FAIL.ubs.crates/a"; do
+    read -r a b want_rc scans want <<<"$case"
     : > "$base/ubs-args"
     : > "$base/ubs-compat"
     env -u BASH_COMPAT PATH="$bin:$PATH" FAKE_UBS_A="$a" FAKE_UBS_B="$b" \
@@ -606,6 +613,10 @@ EOF
     rc=$?
     if [ "$rc" -ne "$want_rc" ] || ! grep -Eq "^${want//./ }" "$base/ubs-$a-$b.out"; then
       gate_fail "ubs_scan_classifies_each_package_scan — a=$a b=$b: exit $rc (want $want_rc), want a line '${want//./ }': $(tr '\n' '|' < "$base/ubs-$a-$b.out")"
+      return 1
+    fi
+    if [ "$(grep -cF -- '--format=jsonl' "$base/ubs-args")" -ne "$scans" ]; then
+      gate_fail "ubs_scan_classifies_each_package_scan — a=$a b=$b: want $scans scans, got: $(tr '\n' '|' < "$base/ubs-args")"
       return 1
     fi
     if grep -F -- '--format=jsonl' "$base/ubs-args" | grep -vqF -- "--no-cargo --no-color --exclude-tests --ignore-file=$repo/.ubsignore"; then
@@ -635,7 +646,7 @@ EOF
       return 1
     fi
   fi
-  gate_pass "ubs_scan_classifies_each_package_scan (clean, critical, partial, crashed, nothing in scope)"
+  gate_pass "ubs_scan_classifies_each_package_scan (clean, critical, partial, crashed, nothing in scope, completed on a repeat, critical on a repeat)"
 }
 
 # run_gate runs a gate script with this run's step manifest read-only, and a

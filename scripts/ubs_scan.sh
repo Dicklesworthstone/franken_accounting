@@ -22,6 +22,11 @@
 # follows); a partial or unreadable scan is UNRUN. Exit 0 only when every
 # directory passed and at least one file was scanned.
 #
+# A scan that did not complete is repeated, up to three scans in all. On macOS
+# ubs now and then loses its analyzer's result: the kernel answers EPERM for
+# the process group of an analyzer that has just ended. A critical finding is
+# never repeated, and PASS still needs one complete scan.
+#
 # Usage: bash scripts/ubs_scan.sh [--root <repo>]
 # =============================================================================
 
@@ -69,9 +74,10 @@ fi
 UBS_ARGS=(--only=rust --no-cargo --no-color --exclude-tests --ignore-file="$scan_root/.ubsignore")
 scanned=0
 for target in "${TARGETS[@]}"; do
-  out="$(ubs "${UBS_ARGS[@]}" --format=jsonl "$target" 2>&1)"
-  rc=$?
-  read -r status files critical < <(printf '%s\n' "$out" | python3 -c '
+  for scan in 1 2 3; do
+    out="$(ubs "${UBS_ARGS[@]}" --format=jsonl "$target" 2>&1)"
+    rc=$?
+    read -r status files critical < <(printf '%s\n' "$out" | python3 -c '
 import json, sys
 for line in sys.stdin:
     try:
@@ -85,6 +91,11 @@ for line in sys.stdin:
 else:
     print("no-totals 0 0")
 ')
+    if [ "${critical:-0}" -gt 0 ] || { [ "${status:-}" = "ok" ] && [ "$rc" -eq 0 ]; }; then
+      break
+    fi
+    echo "ubs $target: scan $scan of 3 did not complete (status ${status:-none}, exit $rc)"
+  done
   if [ "${critical:-0}" -gt 0 ]; then
     gate_fail "ubs $target — $critical critical finding(s) (exit $rc)"
     NO_COLOR=1 ubs "${UBS_ARGS[@]}" "$target" 2>&1 | grep -E -A12 'CRITICAL' | sed 's/^/  /'
