@@ -91,8 +91,8 @@ pub enum Denial {
         approver: VId,
     },
     /// Distinct principal names do not establish independent approval when
-    /// their recorded signatures use the same key, or an approver uses a
-    /// key registered to a preparer excluded by the governing policy.
+    /// the two ever registered the same key, in any generation: `approver`
+    /// and `other`, another approver or a preparer the policy excludes.
     SharedSigningKey {
         rule: String,
         approver: VId,
@@ -285,7 +285,7 @@ impl Denial {
             Self::SharedSigningKey {
                 approver, other, ..
             } => format!(
-                "approver {:032x} uses the same signing key as principal {:032x}, a preparer or another approver of this work; different names do not establish independent approval",
+                "approver {:032x} has registered the same signing key as principal {:032x}, a preparer or another approver of this work, now or before a rotation; different names do not establish independent approval",
                 approver.0, other.0
             ),
             Self::CasePreparer { approver, .. } => format!(
@@ -426,7 +426,7 @@ impl Denial {
                 "collect the approval from a different principal, acting as the approver: `fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json` over this proposal digest".into()
             }
             Self::SharedSigningKey { .. } => {
-                "collect an approval signed by an independent principal's registered key (`fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json`); the key must be shared with neither a preparer nor another approver, regardless of principal names or key generations".into()
+                "collect an approval signed by an independent principal's registered key (`fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json`); that principal must never have registered a key that a preparer or another approver registered, and rotating a shared key does not separate the two".into()
             }
             Self::CasePreparer { .. } => {
                 "collect the approval from a principal who planned none of the case's entries (`fa case approve <case> --dry-run` lists them as preparers)".into()

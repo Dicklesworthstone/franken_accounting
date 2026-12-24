@@ -1287,7 +1287,7 @@ code = "FA-REF-204"
 name = "PRINCIPAL_KEY"
 owners = ["fa-journal"]
 exit = "usage"
-cite = "plan §14.5 (non-repudiation) and Appendix A TrustAnchorSet: a principal's key chain advances one generation at a time, each registration proved by the new key and, after the first, endorsed by the current key (bead fa-kae)"
+cite = "plan §14.5 (non-repudiation) and Appendix A TrustAnchorSet: a principal's key chain advances one generation at a time, each registration proved by the new key and, after the first, endorsed by the current key (bead fa-kae); a key one principal registered is never registered by another, because two principals with one key are one signer (bead fa-gf54)"
 fix = "register as the principal itself, holding approve, with fa principal key add --sign-key <new key file>, adding --endorse-key <current key file> to rotate an existing key"
 
 [[refusal]]

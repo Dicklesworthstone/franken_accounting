@@ -702,6 +702,56 @@ fn a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement() -> 
     Ok(())
 }
 
+/// One key under two names is one signer (fa-gf54), so a second principal
+/// cannot register it, not even after the first has rotated away from it.
+#[test]
+fn a_key_already_held_by_another_principal_is_refused() -> std::io::Result<()> {
+    let dir = tmp("principal-key-shared")?;
+    let book = dir.join("book");
+    ok(&book, "create", &["book", "create", "--name", "One Key Co"]);
+    let key = |name: &str| {
+        let path = dir.join(name).display().to_string();
+        ok(&book, name, &["principal", "key", "new", "--out", &path]);
+        path
+    };
+    let (first, second, own) = (key("first.key"), key("second.key"), key("own.key"));
+    let add = |key: &str, who: &str, more: &[&str]| {
+        let mut args = vec!["principal", "key", "add", "--sign-key", key, "--as", who];
+        args.extend(more);
+        run(&book, who, &args)
+    };
+    let known_at = || {
+        let (code, out) = run(&book, "head", &["book", "info"]);
+        assert_eq!(code, 0, "{out}");
+        field(&out, "known_at").expect("the head").to_owned()
+    };
+    let refuse = |key: &str| {
+        let before = known_at();
+        let (code, out) = add(key, "reviewer", &[]);
+        assert_eq!(code, 2, "{out}");
+        for needle in [
+            "FA-REF-204",
+            "another principal of this book has registered this key",
+            "fa principal key new --out",
+        ] {
+            assert!(out.contains(needle), "expected {needle}: {out}");
+        }
+        assert_eq!(known_at(), before, "a refused key publishes nothing");
+    };
+
+    let (code, out) = add(&first, "controller", &[]);
+    assert_eq!(code, 0, "{out}");
+    refuse(&first);
+    let (code, out) = add(&second, "controller", &["--endorse-key", &first]);
+    assert_eq!(code, 0, "{out}");
+    refuse(&first);
+    refuse(&second);
+
+    let (code, out) = add(&own, "reviewer", &[]);
+    assert_eq!(code, 0, "{out}");
+    Ok(())
+}
+
 fn unhex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2), "odd hex length: {hex}");
     (0..hex.len())

@@ -432,7 +432,9 @@ struct KeyWrite<'a> {
 /// its key signs). The generation must be the chain's next, carry the new
 /// key's possession proof and, after the first, the current key's
 /// endorsement; the chain is read with point witnesses, so a concurrent
-/// registration of the same generation loses.
+/// registration of the same generation loses. A key another principal ever
+/// registered is refused (FA-REF-204, fa-gf54), once the caller has proved
+/// it holds the key.
 pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -637,6 +639,16 @@ async fn write_key_control<V: asupersync::fs::Vfs + Clone>(
             key_refusal(&error, false)
         }));
     }
+    if !is_retirement && registered_by_another(db, principal, &key_id)? {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::PRINCIPAL_KEY,
+            exit::USAGE,
+            "another principal of this book has registered this key, now or before a rotation; two principals with one key are one signer",
+            CITE,
+            "give this principal a key of its own: fa principal key new --out <new key file>, then fa principal key add --as <principal> --sign-key <new key file>, adding --endorse-key <its current key file> if it has a key",
+        )));
+    }
     if let Err(r) = crate::outcome::require_unused_legacy_key(
         &txn,
         db,
@@ -669,6 +681,32 @@ async fn write_key_control<V: asupersync::fs::Vfs + Clone>(
         },
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether a principal other than `principal` ever registered `key_id`.
+/// Keys have no index, so this reads the whole book, which a rare control
+/// can afford. The read is no transaction witness: approvals decide the same
+/// question again from both chains (`fa_policy::sod::independent_signing_keys`).
+fn registered_by_another<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    principal: VId,
+    key_id: &[u8; 32],
+) -> Result<bool, KernelError> {
+    let head = db.frontier()?;
+    for row in crate::op_witness::vertices(db)? {
+        if row.labels != [label::ENTRY]
+            || !crate::entry_storage::has_class_mirror(&row, EntryClass::POLICY_CONTROL)
+        {
+            continue;
+        }
+        let entry = crate::entry_storage::decode_at(db, &row, head)?;
+        if key_of(&entry.proposal)
+            .is_some_and(|key| key.principal != principal && key.key_id() == *key_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn retirement_refusal(message: impl Into<String>) -> Refusal {

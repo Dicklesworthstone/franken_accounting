@@ -678,19 +678,20 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
 struct WitnessedApprovals {
     approvers: Vec<Approver>,
     commitments: Vec<[u8; 32]>,
-    signers: Vec<(VId, [u8; 32])>,
+    signers: Vec<(VId, BTreeSet<[u8; 32]>)>,
 }
 
-/// The registered key valid when this approval was recorded, not the key
-/// current when it is consumed. Later rotation neither invalidates a valid
-/// approval nor changes the signer's identity. An unsigned approval names no
+/// Every key the approver ever registered, once the approval's own is shown
+/// to be the key valid when it was recorded, not the key current when it is
+/// consumed. Later rotation neither invalidates a valid approval nor hides
+/// an earlier key from the independence check. An unsigned approval names no
 /// signer, whether or not its principal had a key, so it is refused here even
 /// though an earlier version recorded it. Native registration and
 /// approval creation verify the signatures through the injected verifier;
 /// consumption requires unchanged creation rows and checks their retained
 /// scheme/generation/key binding. It does not independently re-run Ed25519
 /// verification (owned above this layer).
-fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
+fn approver_keys<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
@@ -698,7 +699,7 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
     approval: &Approval,
     signature: Option<&PrincipalSignature>,
     recorded_at: CommitSeq,
-) -> Outcome<[u8; 32]> {
+) -> Outcome<BTreeSet<[u8; 32]>> {
     let Some(signed) = signature else {
         return Ok(Err(unsigned_approval(vid)));
     };
@@ -716,7 +717,7 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
             true,
         )));
     }
-    let key = match at_recording {
+    let valid = match at_recording {
         None => Err(KeyError::NoKey),
         Some(current) => {
             let scheme = signed.scheme;
@@ -730,7 +731,7 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
             }
             let diff = u64::from(generation ^ expected_generation) | u64::from(mismatch_bits);
             match (scheme, diff) {
-                (SCHEME_ED25519, 0) => Ok(signer_id),
+                (SCHEME_ED25519, 0) => Ok(()),
                 (SCHEME_ED25519, _) => Err(KeyError::NotCurrent {
                     generation,
                     current: expected_generation,
@@ -739,7 +740,9 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
             }
         }
     };
-    Ok(key.map_err(|error| crate::principal_key::key_refusal(&error, true)))
+    Ok(valid
+        .map(|()| keys.iter().map(|held| held.key.key_id()).collect())
+        .map_err(|error| crate::principal_key::key_refusal(&error, true)))
 }
 
 /// Resolve the policy's excluded preparers to their journaled public keys.
@@ -752,7 +755,7 @@ fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
-    signers: &[(VId, [u8; 32])],
+    signers: &[(VId, BTreeSet<[u8; 32]>)],
     rule: &str,
     preparers: impl Iterator<Item = VId>,
 ) -> Outcome<()> {
@@ -1007,7 +1010,7 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
         // capability body. Their historical caveats cannot be recovered;
         // keep those records compatible. New scoped/amount-bound approvals
         // require retained issuance so every such approval can be checked.
-        match approval_signing_key(
+        match approver_keys(
             txn,
             db,
             book,
@@ -1016,7 +1019,7 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
             signature.as_ref(),
             row.created_at,
         )? {
-            Ok(key) => signers.push((approval.principal, key)),
+            Ok(keys) => signers.push((approval.principal, keys)),
             Err(refused) => return Ok(Err(refused)),
         }
         witnessed.push(Approver::from(&approval));

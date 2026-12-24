@@ -336,6 +336,55 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
     ));
 }
 
+/// Give `principal` the key `holder` registered, as the next generation of
+/// its chain (`endorse` signs a rotation), the way a book written before
+/// registration refused a shared key holds it (fa-gf54). The possession
+/// proof and endorsement are real.
+fn plant_shared_key(
+    book: &mut Book,
+    holder: VId,
+    principal: VId,
+    key: &fa_notary::SigningKey,
+    endorse: Option<&fa_notary::SigningKey>,
+) {
+    use fa_journal::principal_key::{SCHEMA_CHANGE_PRINCIPAL_KEY, principal_key_vid};
+
+    let book_id = book.context().book_id;
+    let registered = principal_key_vid(book_id, holder, 0);
+    let (mut entry, _) =
+        with_store!(&book.store, core => fa_journal::post::read_entry(&core.db, registered))
+            .unwrap()
+            .expect("the holder's registration");
+    let generation = u32::from(endorse.is_some());
+    let mut shared = fa_policy::PrincipalKey {
+        book_id,
+        principal,
+        generation,
+        public_key: key.public_key(),
+        possession: [0; 64],
+        endorsement: None,
+    };
+    let message = shared.message();
+    shared.possession = key.sign(&message);
+    shared.endorsement = endorse.map(|current| current.sign(&message));
+    entry.proposal.principal_ref = principal;
+    entry.proposal.idempotency_key = format!("planted-{}", principal.0).into_bytes();
+    entry.proposal.control = Some(fa_model::ControlPayload::SchemaChange {
+        kind: SCHEMA_CHANGE_PRINCIPAL_KEY,
+        canonical_bytes: shared.canonical_bytes().unwrap(),
+    });
+    let planted = entry.proposal.seal(Vec::new(), None).unwrap();
+    let mut batch = fgdb::WriteBatch::new(fa_model::symbols::relation::IN_BOOK);
+    batch.create_vertex(
+        principal_key_vid(book_id, principal, generation),
+        vec![fa_model::symbols::label::ENTRY],
+        fa_model::entry_mirrors(&planted).unwrap(),
+    );
+    let purposes = book.purposes();
+    with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&purposes.commit(), batch)))
+        .unwrap();
+}
+
 #[test]
 fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent() {
     for rotate_alias in [false, true] {
@@ -346,8 +395,11 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
         let shared = fa_notary::SigningKey::from_seed(&[211; 32]);
         let previous = fa_notary::SigningKey::from_seed(&[212; 32]);
         let independent = fa_notary::SigningKey::from_seed(&[213; 32]);
-        let bob_initial = if rotate_alias { &previous } else { &shared };
-        for (principal, key) in [(alice, &shared), (bob, bob_initial), (carol, &independent)] {
+        let mut registered = vec![(alice, &shared), (carol, &independent)];
+        if rotate_alias {
+            registered.push((bob, &previous));
+        }
+        for (principal, key) in registered {
             book.register_principal_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 key,
@@ -359,20 +411,25 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
             .unwrap()
             .unwrap();
         }
-        if rotate_alias {
-            let rotated = book
-                .register_principal_key(
-                    Capability::embedded(bob, &["approve"]).unwrap(),
-                    &shared,
-                    Some(&previous),
-                    day,
-                    b"rotate-alias-to-shared-key",
-                    "Rotate the alias to the shared signing key",
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(rotated.generation, 1);
-        }
+        // Registration refuses BOB the key ALICE has, as a first key and as
+        // a rotation. A book from before that rule may hold it anyway.
+        let endorse = rotate_alias.then_some(&previous);
+        let before = book_head(&book);
+        let refused = book
+            .register_principal_key(
+                Capability::embedded(bob, &["approve"]).unwrap(),
+                &shared,
+                endorse,
+                day,
+                b"alias-takes-the-shared-key",
+                "Register the shared signing key under a second name",
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!((refused.code, refused.exit), (code::PRINCIPAL_KEY, 2));
+        assert!(refused.message.contains("another principal"), "{refused}");
+        assert_eq!(book_head(&book), before);
+        plant_shared_key(&mut book, alice, bob, &shared, endorse);
         let mut proposal = book
             .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
             .unwrap()

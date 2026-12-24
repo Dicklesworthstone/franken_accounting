@@ -5203,9 +5203,10 @@ fn dual_control_requires_two_verified_signers() {
     class_scoped_approval::register_fixture_key(&mut h, PREPARER, preparer_key);
     class_scoped_approval::register_fixture_key(&mut h, ALICE, alice_key);
     class_scoped_approval::register_fixture_key(&mut h, BOB, bob_key_v0);
-    // Register CAROL with ALICE's exact same key to prove two names backed by
-    // one signing key cannot satisfy dual control.
-    class_scoped_approval::register_fixture_key(&mut h, CAROL, alice_key);
+    // CAROL cannot register ALICE's key (fa-gf54). An earlier version let her,
+    // and two names backed by one signing key cannot satisfy dual control.
+    class_scoped_approval::refuse_fixture_key(&mut h, CAROL, alice_key);
+    class_scoped_approval::import_shared_key(&mut h, ALICE, CAROL);
 
     let other_digest = h
         .period_proposal(PeriodState::Closed, PeriodState::Locked, b"other-lock-key")
@@ -5276,7 +5277,7 @@ fn dual_control_requires_two_verified_signers() {
 
     // 6. An alias keyed with PREPARER's key cannot approve PREPARER's Lock.
     let prep_alias = VId(24);
-    class_scoped_approval::register_fixture_key(&mut h, prep_alias, preparer_key);
+    class_scoped_approval::import_shared_key(&mut h, PREPARER, prep_alias);
     let by_alias = sign_for(&h, prep_alias, preparer_key, 0, lock_digest);
     let app_alias = record(&mut h, by_alias).unwrap();
     let refused = refused_unchanged(&mut h, "FA-REF-008", |h| lock(h, &[app_alice, app_alias]));

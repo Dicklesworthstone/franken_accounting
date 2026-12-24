@@ -4,9 +4,9 @@
 use super::signed_approval::{FixtureVerifier, fixture_signature};
 use super::*;
 use fa_journal::principal_key::{
-    PrincipalKeyRequest, PrincipalKeyRetirementRequest, SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
-    principal_key_retirement_vid, principal_key_vid, read_principal_keys, register_principal_key,
-    retire_principal_key,
+    PrincipalKeyRequest, PrincipalKeyRetirementRequest, SCHEMA_CHANGE_PRINCIPAL_KEY,
+    SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT, principal_key_retirement_vid, principal_key_vid,
+    read_principal_keys, register_principal_key, retire_principal_key,
 };
 use fa_journal::refusal::code;
 use fa_journal::rows::{prop, scalar_props};
@@ -407,6 +407,60 @@ pub(super) fn register_fixture_key(h: &mut Harness, principal: VId, public_key: 
     generation
 }
 
+/// Give `principal` the key `holder` has now, as a book written before
+/// registration refused it may hold it (fa-gf54): the control is written
+/// past registration, so that approval alone must judge the two.
+pub(super) fn import_shared_key(h: &mut Harness, holder: VId, principal: VId) -> u32 {
+    let held = read_principal_keys(&h.db, &h.book, holder)
+        .unwrap()
+        .pop()
+        .expect("registered fixture key");
+    let (mut entry, _) = read_entry(&h.db, held.control_entry).unwrap().unwrap();
+    let request = fixture_key_request(h, principal, held.key.public_key);
+    let generation = request.key.generation;
+    entry.proposal.principal_ref = principal;
+    entry.proposal.idempotency_key = request.idempotency_key;
+    entry.proposal.control = Some(ControlPayload::SchemaChange {
+        kind: SCHEMA_CHANGE_PRINCIPAL_KEY,
+        canonical_bytes: request.key.canonical_bytes().unwrap(),
+    });
+    let planted = entry.proposal.seal(Vec::new(), None).unwrap();
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        principal_key_vid(h.book.book_id, principal, generation),
+        vec![label::ENTRY],
+        fa_model::entry_mirrors(&planted).unwrap(),
+    );
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(h.db.write(&ctx.commit(), batch))
+        .unwrap();
+    generation
+}
+
+/// [`register_fixture_key`] for a key that registration must refuse without
+/// writing anything.
+pub(super) fn refuse_fixture_key(h: &mut Harness, principal: VId, public_key: [u8; 32]) -> Refusal {
+    let request = fixture_key_request(h, principal, public_key);
+    refuse_key_request(h, request)
+}
+
+fn refuse_key_request(h: &mut Harness, request: PrincipalKeyRequest) -> Refusal {
+    let ctx = h.ctx();
+    let before = h.db.frontier().unwrap();
+    let refused = h
+        .runtime
+        .block_on(register_principal_key(&mut h.db, &ctx, &h.book, request))
+        .unwrap()
+        .expect_err("the key must be refused");
+    assert_eq!(
+        (refused.code, refused.exit),
+        (code::PRINCIPAL_KEY, exit::USAGE)
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+    refused
+}
+
 fn signature_for(
     h: &Harness,
     capability: &Capability,
@@ -557,7 +611,6 @@ fn import_signed_approval_as(
     proposal: &EntryPayload,
     alter: impl FnOnce(&mut Approval),
 ) -> ApprovalRef {
-    let public_key = [173; 32];
     let digest = proposal.proposal_digest().unwrap();
     let epoch = security_policy_epoch(&h.db).unwrap();
     let mut approval = Approval::by(capability, Op::Approve, h.book.book_id, digest, epoch, 0)
@@ -565,6 +618,8 @@ fn import_signed_approval_as(
         .unwrap();
     alter(&mut approval);
     let principal = approval.principal;
+    let mut public_key = [173; 32];
+    public_key[..16].copy_from_slice(&principal.0.to_le_bytes());
     let generation = register_fixture_key(h, principal, public_key);
     let approval_digest = approval.digest().unwrap();
     let signature = PrincipalSignature {
@@ -809,7 +864,7 @@ fn signed_dual_control_counts_keys_instead_of_aliases_or_generations() {
         if rotate_alias {
             register_fixture_key(&mut h, BOB, [182; 32]);
         }
-        let bob_generation = register_fixture_key(&mut h, BOB, shared);
+        let bob_generation = import_shared_key(&mut h, ALICE, BOB);
         assert_eq!(bob_generation, u32::from(rotate_alias));
         register_fixture_key(&mut h, CAROL, [183; 32]);
         let proposal = h.activation(PREPARER, b"signed-dual-control");
@@ -840,13 +895,137 @@ fn signed_dual_control_counts_keys_instead_of_aliases_or_generations() {
     }
 }
 
+/// Registration is where a shared key stops (fa-gf54): a key another
+/// principal holds or held is refused, whoever proves to hold it, and a
+/// caller who proves nothing learns nothing.
+#[test]
+fn a_key_another_principal_ever_registered_cannot_be_registered_again() {
+    let mut h = harness();
+    let (old, current) = ([210; 32], [211; 32]);
+    register_fixture_key(&mut h, ALICE, old);
+    register_fixture_key(&mut h, ALICE, current);
+    for taken in [old, current] {
+        let refused = refuse_fixture_key(&mut h, BOB, taken);
+        assert!(refused.message.contains("another principal"), "{refused}");
+        // Without --as, the new key would go to whoever runs the command.
+        for part in ["fa principal key new --out", "--as <principal>"] {
+            assert!(refused.fix.contains(part), "{refused}");
+        }
+    }
+
+    // Without the possession proof the answer is about the proof alone.
+    let mut unproved = fixture_key_request(&h, BOB, old);
+    unproved.key.possession = [0; 64];
+    let refused = refuse_key_request(&mut h, unproved);
+    assert!(!refused.message.contains("another principal"), "{refused}");
+
+    // BOB's own key registers, and neither chain is disturbed after it.
+    assert_eq!(register_fixture_key(&mut h, BOB, [212; 32]), 0);
+    let refused = refuse_fixture_key(&mut h, BOB, old);
+    assert!(refused.message.contains("another principal"), "{refused}");
+    assert_eq!(register_fixture_key(&mut h, BOB, [213; 32]), 1);
+    assert_eq!(register_fixture_key(&mut h, ALICE, [214; 32]), 2);
+
+    // A key its owner retired stays its owner's.
+    let last = read_principal_keys(&h.db, &h.book, ALICE)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let request = PrincipalKeyRetirementRequest {
+        capability: human(ALICE, &["approve"]),
+        retirement: signed_retirement(&last.key),
+        effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
+        idempotency_key: b"retire-then-take-over".to_vec(),
+        description: h.period_description(),
+        verifier: &FixtureVerifier,
+    };
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(retire_principal_key(&mut h.db, &ctx, &h.book, request))
+        .unwrap()
+        .unwrap();
+    let refused = refuse_fixture_key(&mut h, BOB, [214; 32]);
+    assert!(refused.message.contains("another principal"), "{refused}");
+}
+
+/// A book written before registration refused shared keys may hold a pair
+/// that rotation made look independent. The signatures use different keys;
+/// the chains have one in common, and that key could have endorsed the rest
+/// of both.
+#[test]
+fn a_rotation_does_not_turn_one_signer_into_two() {
+    let mut h = harness();
+    register_fixture_key(&mut h, ALICE, [220; 32]);
+    assert_eq!(import_shared_key(&mut h, ALICE, BOB), 0);
+    register_fixture_key(&mut h, ALICE, [221; 32]);
+    for key in [[222; 32], [223; 32], [224; 32]] {
+        register_fixture_key(&mut h, CAROL, key);
+    }
+    let proposal = h.activation(PREPARER, b"rotated-dual-control");
+    let alice = signed_approval(&mut h, ALICE, &proposal);
+    let bob = signed_approval(&mut h, BOB, &proposal);
+    let carol = signed_approval(&mut h, CAROL, &proposal);
+    // BOB rotates as well, so that neither current key is the shared one.
+    for rotate_bob in [false, true] {
+        if rotate_bob {
+            register_fixture_key(&mut h, BOB, [225; 32]);
+        }
+        let before = h.db.frontier().unwrap();
+        for cited in [vec![alice, bob], vec![bob, alice]] {
+            let refused = h
+                .activate(proposal.clone(), controller(), cited)
+                .unwrap_err();
+            assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+            assert!(refused.message.contains("same signing key"), "{refused}");
+            assert!(refused.message.contains("before a rotation"), "{refused}");
+        }
+        assert_eq!(h.db.frontier().unwrap(), before);
+    }
+    // CAROL rotated twice and shares nothing: a second signer.
+    let done = h
+        .activate(proposal, controller(), vec![alice, carol])
+        .unwrap();
+    assert_eq!((done.from_epoch, done.to_epoch), (0, 1));
+}
+
+/// The preparer's side of the same rule: the approver signs with a key the
+/// preparer never had, but once held the preparer's.
+#[test]
+fn an_approver_who_ever_held_the_preparers_key_is_not_independent() {
+    let mut h = harness();
+    h.close_march();
+    register_fixture_key(&mut h, ALICE, [230; 32]);
+    import_shared_key(&mut h, ALICE, PREPARER);
+    register_fixture_key(&mut h, ALICE, [231; 32]);
+    register_fixture_key(&mut h, BOB, [232; 32]);
+    let proposal = h.proposal(
+        PREPARER,
+        500,
+        b"rotated-self-approval",
+        EntryClass::ADJUSTING,
+    );
+    let alice = signed_approval(&mut h, ALICE, &proposal);
+    let bob = signed_approval(&mut h, BOB, &proposal);
+    let before = h.db.frontier().unwrap();
+    let capability = human(PREPARER, &["post", "post_closed"]);
+    let refused = h
+        .post(proposal.clone(), capability.clone(), vec![alice])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert!(refused.message.contains("same signing key"), "{refused}");
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(matches!(
+        h.post(proposal, capability, vec![bob]).unwrap(),
+        Posted::Committed { .. }
+    ));
+}
+
 #[test]
 fn a_preparer_key_cannot_approve_under_an_alias_even_after_rotation() {
     let mut h = harness();
     h.close_march();
-    let shared = [184; 32];
-    register_fixture_key(&mut h, PREPARER, shared);
-    register_fixture_key(&mut h, ALICE, shared);
+    register_fixture_key(&mut h, PREPARER, [184; 32]);
+    import_shared_key(&mut h, PREPARER, ALICE);
     register_fixture_key(&mut h, BOB, [185; 32]);
     let proposal = h.proposal(
         PREPARER,

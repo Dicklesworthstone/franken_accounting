@@ -5846,8 +5846,8 @@ fn verify_book_passes_unmaterialized_periods_and_names_only_drifting_ones() -> s
 /// Cryptographic SoD and `fa doctor` book.keys agent-isolation warning (fa-z46b):
 /// 1. One process typing two `--as` names cannot manufacture a second approver:
 ///    a name with no registered key, without its key or with another name's key
-///    is refused FA-REF-205, and two names on one signing key are refused
-///    FA-REF-008. Two distinct key files admit the dual-control Lock. That
+///    is refused FA-REF-205, and a second name can't register the first one's
+///    key (FA-REF-204). Two distinct key files admit the dual-control Lock. That
 ///    shows two keys, not two people: this very process holds both.
 /// 2. `fa doctor` under an Agent-profile token warns on `keys` when the invoking
 ///    Agent process can directly read `book.keys`, while Human embedded-owner
@@ -5946,13 +5946,8 @@ fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
     assert_eq!(code, 7, "{out}{err}");
     assert!(out.contains("FA-REF-012"), "{out}");
 
-    // Register distinct keys for controller and reviewer, plus a second alias
-    // `shadow` backed by controller's exact same key.
-    for (key, who) in [
-        (&controller_key, "controller"),
-        (&reviewer_key, "reviewer"),
-        (&controller_key, "shadow"),
-    ] {
+    // Register distinct keys for controller and reviewer.
+    for (key, who) in [(&controller_key, "controller"), (&reviewer_key, "reviewer")] {
         ok(&[
             "principal",
             "key",
@@ -5997,37 +5992,42 @@ fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
     assert_eq!(code, 7, "{out}{err}");
     assert!(out.contains("FA-REF-205"), "{out}");
 
-    // 3. Passing `--as shadow` backed by controller's same key cannot satisfy
-    //    dual control on controller's Lock (FA-REF-008: shared signing key).
-    let shadow_app = ok(&[
-        "approve",
-        "--proposal",
-        lock_digest,
-        "--as",
-        "shadow",
-        "--sign-key",
-        &controller_key,
-        "--json",
-    ]);
-    let shadow_vid = field(&shadow_app, "approval_vid").expect("shadow approval_vid");
+    // 3. A second name for controller's key is no second signer: `shadow`
+    //    cannot register the key (FA-REF-204), so it cannot approve with it
+    //    either (FA-REF-205).
+    let before = known_at("head before the alias");
     let (code, out, err) = fa(
         Some(&book),
         &[
-            "period",
-            "lock",
-            "FY2026-P01",
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &controller_key,
             "--as",
-            "controller",
-            "--plan",
-            &plan,
-            "--approval",
-            shadow_vid,
-            "--yes",
+            "shadow",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(out.contains("FA-REF-204"), "{out}");
+    assert!(out.contains("another principal"), "{out}");
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "approve",
+            "--proposal",
+            lock_digest,
+            "--as",
+            "shadow",
+            "--sign-key",
+            &controller_key,
             "--json",
         ],
     );
     assert_eq!(code, 7, "{out}{err}");
-    assert!(out.contains("FA-REF-008"), "{out}");
+    assert!(out.contains("FA-REF-205"), "{out}");
+    assert_eq!(known_at("head after the alias"), before);
 
     // 4. Positive: distinct verified key holder `reviewer` with `reviewer.key`
     //    admits controller's dual-control Lock!

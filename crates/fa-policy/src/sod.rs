@@ -361,25 +361,33 @@ pub fn shared_lineage(
 /// key, independent of the principal name and generation.
 ///
 /// The native caller refuses an unsigned approval before this runs, so
-/// `signers` holds one element per cited approval. This does not replace the
-/// ordinary profile, count, principal and lineage checks, which the caller
-/// runs too; it adds the exclusions that different principal names would
-/// otherwise evade. It compares keys, not people: one person holding two
-/// registered keys passes.
+/// `signers` holds one element per cited approval: the approver with every
+/// key it ever registered, not only the one that signed. A rotation is
+/// endorsed by the key it replaces, so whoever held a key could have made
+/// every later key of each chain it appears in; two chains with a key in
+/// common are one signer (fa-gf54).
+///
+/// This does not replace the ordinary profile, count, principal and lineage
+/// checks, which the caller runs too; it adds the exclusions that different
+/// principal names would otherwise evade. It compares keys, not people: one
+/// person holding two unrelated keys passes. It also compares only the
+/// principals it is given: two that each shared a key with a third, which
+/// only a book older than the registration rule can record, pass as well.
 pub fn independent_signing_keys(
     rule: &str,
-    signers: &[(VId, [u8; 32])],
+    signers: &[(VId, BTreeSet<[u8; 32]>)],
     excluded: &BTreeMap<[u8; 32], VId>,
 ) -> Result<(), Denial> {
     let mut counted = excluded.clone();
-    for (principal, key) in signers {
-        if let Some(other) = counted.insert(*key, *principal) {
+    for (principal, held) in signers {
+        if let Some(other) = held.iter().find_map(|key| counted.get(key)) {
             return Err(Denial::SharedSigningKey {
                 rule: rule.to_string(),
                 approver: *principal,
-                other,
+                other: *other,
             });
         }
+        counted.extend(held.iter().map(|key| (*key, *principal)));
     }
     Ok(())
 }
@@ -1693,12 +1701,18 @@ mod tests {
     fn signed_approval_independence_is_by_public_key_not_principal_name() {
         let first = crate::principal_key::key_id(&[1; 32]);
         let second = crate::principal_key::key_id(&[2; 32]);
-        let independent = [(VId(2), first), (VId(3), second)];
+        let independent = [
+            (VId(2), BTreeSet::from([first])),
+            (VId(3), BTreeSet::from([second])),
+        ];
         assert_eq!(
             independent_signing_keys("dual-control", &independent, &BTreeMap::new()),
             Ok(())
         );
-        let shared = [(VId(2), first), (VId(3), first)];
+        let shared = [
+            (VId(2), BTreeSet::from([first])),
+            (VId(3), BTreeSet::from([first])),
+        ];
         let denial =
             independent_signing_keys("dual-control", &shared, &BTreeMap::new()).unwrap_err();
         assert_eq!(
@@ -1726,6 +1740,48 @@ mod tests {
         );
         // With no approval cited there is no signer to compare.
         assert_eq!(independent_signing_keys("legacy", &[], &excluded), Ok(()));
+    }
+
+    #[test]
+    fn a_key_another_approver_ever_held_does_not_count_as_a_second_signer() {
+        let key = |seed: u8| crate::principal_key::key_id(&[seed; 32]);
+        let held = |seeds: &[u8]| -> BTreeSet<[u8; 32]> { seeds.iter().map(|s| key(*s)).collect() };
+        let decide = |alice: &[u8], bob: &[u8]| {
+            let signers = [(VId(2), held(alice)), (VId(3), held(bob))];
+            independent_signing_keys("dual-control", &signers, &BTreeMap::new())
+        };
+        let one_signer = Err(Denial::SharedSigningKey {
+            rule: "dual-control".into(),
+            approver: VId(3),
+            other: VId(2),
+        });
+        // Rotated out by one and taken up by the other, in either order, or
+        // rotated out by both: key 1 could have endorsed all that followed.
+        let chains: [(&[u8], &[u8]); 4] = [
+            (&[1, 2], &[1]),
+            (&[1], &[1, 2]),
+            (&[1, 2], &[3, 1]),
+            (&[1, 2], &[1, 3]),
+        ];
+        for (alice, bob) in chains {
+            assert_eq!(decide(alice, bob), one_signer, "{alice:?} {bob:?}");
+        }
+        // Rotation alone shares nothing.
+        assert_eq!(decide(&[1, 2, 3], &[4]), Ok(()));
+        assert_eq!(decide(&[1, 2, 3], &[4, 5]), Ok(()));
+        // The same holds against a preparer the policy excludes.
+        assert_eq!(
+            independent_signing_keys(
+                "self-approval",
+                &[(VId(2), held(&[1, 2]))],
+                &BTreeMap::from([(key(1), PREP.principal)]),
+            ),
+            Err(Denial::SharedSigningKey {
+                rule: "self-approval".into(),
+                approver: VId(2),
+                other: PREP.principal,
+            })
+        );
     }
 
     #[test]
