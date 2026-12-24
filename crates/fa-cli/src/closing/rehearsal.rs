@@ -7,6 +7,7 @@ use fa::{
     CloseTaskRehearsalOutcome, CustomStatementSelection, ReportOutput, StatementDefinition,
     StatementSelection,
 };
+use fa_journal::close_run::unknown_run;
 use fa_money::{Amount, UnitId};
 use fgdb_types::CommitSeq;
 
@@ -145,7 +146,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag("--period").is_some() || !statement_names.is_empty() {
         let view = book
             .close_run_status(name, &capability)??
-            .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
+            .ok_or_else(|| unknown_run(name))?;
         if args
             .flag("--period")
             .is_some_and(|period| view.body.period != period)

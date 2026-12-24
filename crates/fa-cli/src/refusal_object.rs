@@ -12,7 +12,10 @@
 //!   and the coordinate (book, known_at). It is a citation, not a lookup
 //!   key: `fa explain refusal` accepts it and expands its code.
 //! - `where` is the refusing site's structured location, an empty object
-//!   when the site gives none.
+//!   when the site gives none. A subject the journal stores is given by the
+//!   code people type (`account`) and the id the journal stores
+//!   (`account_id`); one the book lacks has only the id when no surface knew
+//!   the code that was typed.
 //! - `why` is `{law}`, `{policy}` or `{matrix: {state, class}}` when the site
 //!   set it, else `{law}` from the first `FA-INV-nn[.clause]` the citation
 //!   names, else `{cite}` (the prose).
@@ -46,12 +49,15 @@ pub(crate) fn render(reg: &Registry, r: &Refusal, issued: &Issued<'_>) -> Json {
     let place = Json::Obj(
         r.location()
             .iter()
-            .map(|(k, v)| {
-                let value = match v {
-                    Locus::Text(t) => Json::Str(t.clone()),
-                    Locus::Index(i) => Json::Int(i128::from(*i)),
+            .flat_map(|(k, v)| {
+                let (value, id) = match v {
+                    Locus::Text(t) => (Some(Json::Str(t.clone())), None),
+                    Locus::Index(i) => (Some(Json::Int(i128::from(*i))), None),
+                    Locus::Object { code, id } => (Some(Json::Str(code.clone())), Some(id)),
+                    Locus::Missing { id, .. } => (None, Some(id)),
                 };
-                ((*k).to_string(), value)
+                let id = id.map(|id| (format!("{k}_id"), Json::Str(format!("{:032x}", id.0))));
+                value.map(|v| ((*k).to_string(), v)).into_iter().chain(id)
             })
             .collect(),
     );
@@ -134,6 +140,12 @@ fn instance_id(r: &Refusal, issued: &Issued<'_>) -> String {
         match v {
             Locus::Text(t) => place.extend_from_slice(t.as_bytes()),
             Locus::Index(i) => place.extend_from_slice(&i.to_le_bytes()),
+            Locus::Object { code, id } => {
+                place.extend_from_slice(code.as_bytes());
+                place.push(0);
+                place.extend_from_slice(&id.0.to_le_bytes());
+            }
+            Locus::Missing { id, .. } => place.extend_from_slice(&id.0.to_le_bytes()),
         }
         place.push(0);
     }

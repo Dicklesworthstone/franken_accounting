@@ -944,10 +944,23 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
         .unwrap();
     let mut empty = valid.clone();
     empty.periods.clear();
-    for (chosen, known_at) in [
-        (selection("balance-sheet", "FY2099-P01", JANUARY), Some(at)),
-        (empty, Some(at)),
-        (valid.clone(), Some(CommitSeq(at.0.checked_add(1).unwrap()))),
+    let invalid = (fa::statements::STATEMENT_INVALID, fa_journal::exit::REFUSAL);
+    let no_period = (
+        fa_journal::refusal::code::PERIOD_UNKNOWN,
+        fa_journal::exit::SAFETY,
+    );
+    for (chosen, known_at, expected) in [
+        (
+            selection("balance-sheet", "FY2099-P01", JANUARY),
+            Some(at),
+            no_period,
+        ),
+        (empty, Some(at), invalid),
+        (
+            valid.clone(),
+            Some(CommitSeq(at.0.checked_add(1).unwrap())),
+            invalid,
+        ),
     ] {
         let plain = fixture
             .book
@@ -960,8 +973,7 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
             .unwrap()
             .unwrap_err();
         for refusal in [plain, certified] {
-            assert_eq!(refusal.code, fa::statements::STATEMENT_INVALID);
-            assert_eq!(refusal.exit, fa_journal::exit::REFUSAL);
+            assert_eq!((refusal.code, refusal.exit), expected, "{refusal}");
         }
         assert_eq!(
             book_head(&fixture.book),

@@ -13,9 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use fa_journal::Refusal;
 use fa_journal::genesis::BookContext;
 use fa_money::allocation::largest_remainder;
 use fa_money::{Amount, Side, UnitId};
+use fa_registers::RegisterError;
 use fa_time::DateDay;
 use fgdb_types::VId;
 
@@ -165,10 +167,12 @@ impl Trace {
         intraday: i128,
         work: &mut Meter<'_>,
     ) -> Result<Stream, LanternError> {
-        let account = snapshot
-            .accounts
-            .get(&self.account)
-            .ok_or_else(|| self.refuse("account", "not an account of this book"))?;
+        let account = snapshot.accounts.get(&self.account).ok_or_else(|| {
+            LanternError::Register(RegisterError::Missing(Box::new(Refusal::unknown_account(
+                self.account,
+                snapshot.coordinate.known_at,
+            ))))
+        })?;
         let inflow_side = if account.normal_balance == 0 {
             Side::Debit
         } else {

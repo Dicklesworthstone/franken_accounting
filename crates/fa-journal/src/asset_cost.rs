@@ -329,14 +329,13 @@ fn period<V: Vfs + Clone>(
             "the schedule requires the book's fiscal calendar",
         )));
     }
-    if crate::policy::calendar_period(book, &selected.code).is_none() {
-        return Ok(Err(invalid("unknown fiscal period")));
-    }
-    let Some(period) = crate::period_creation::canonical_period_at(db, book, &selected.code, at)?
-    else {
-        return Ok(Err(invalid(
-            "the fiscal period was not installed at this prefix",
-        )));
+    let period = if crate::policy::calendar_period(book, &selected.code).is_some() {
+        crate::period_creation::canonical_period_at(db, book, &selected.code, at)?
+    } else {
+        None
+    };
+    let Some(period) = period else {
+        return Ok(Err(Refusal::unknown_period(&selected.code, at)));
     };
     if period.kind != PeriodKind::Normal {
         return Ok(Err(invalid(

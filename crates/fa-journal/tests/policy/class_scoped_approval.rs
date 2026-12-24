@@ -184,7 +184,7 @@ fn scoped_approval_enforces_period_date_amount_branch_and_recorded_bounds() {
         (base.clone().with_ceiling(h.usd, 499).unwrap(), "ceiling"),
         (
             base.clone().with_ceiling(UnitId(h.usd.0 + 1), 500).unwrap(),
-            "unit",
+            "none for USD",
         ),
         (base.clone().known_at_most(CommitSeq(0)), "known_at"),
         (base.clone().on_branch(Id128([203; 16])).unwrap(), "branch"),

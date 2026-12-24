@@ -836,7 +836,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 )
             })
         {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(&self.context, &denial)));
         }
         if let Err(refusal) = query.with_restriction(|| {
             fa_journal::policy::current_at(&self.db, &self.context, capability)

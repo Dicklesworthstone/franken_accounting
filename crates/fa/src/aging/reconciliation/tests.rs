@@ -360,12 +360,21 @@ fn empty_accounts_are_explicit_but_missing_summary_and_future_selections_refuse(
     future.known_at = Some(CommitSeq(h.head().0 + 1));
     let mut excessive = request.clone();
     excessive.buckets = AgingBuckets::new((0..129).collect()).unwrap();
-    for invalid in [
-        h.request("missing", "2026-03-31"),
-        h.request("summary", "2026-03-31"),
-        future,
-        excessive,
-    ] {
+    let missing = h
+        .book
+        .reconcile_effective_date_aging(
+            &h.cx(),
+            PRINCIPAL,
+            &cap(&["read"]),
+            &h.request("missing", "2026-03-31"),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (missing.code, missing.exit),
+        (fa_journal::refusal::code::UNKNOWN_ACCOUNT, exit::REFUSAL)
+    );
+    for invalid in [h.request("summary", "2026-03-31"), future, excessive] {
         assert_eq!(
             h.book
                 .reconcile_effective_date_aging(&h.cx(), PRINCIPAL, &cap(&["read"]), &invalid)

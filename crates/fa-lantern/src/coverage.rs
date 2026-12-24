@@ -357,11 +357,17 @@ pub fn count_record_kinds(
         }
     }
 
+    // A balance assertion counts in either form: a ClosingBalance (the
+    // balance at the end of a day, fa-doxv) or a RegisterEquals (what one
+    // period moved a cell by).
     let mut register_attestations = 0u64;
     for att in snapshot.attestations.values() {
-        if let AttestationClaim::RegisterEquals(claim) = &att.attestation.claim
-            && through.is_none_or(|day| claim.as_of_effective <= day)
-        {
+        let as_of = match &att.attestation.claim {
+            AttestationClaim::RegisterEquals(claim) => claim.as_of_effective,
+            AttestationClaim::ClosingBalance(claim) => claim.as_of_effective,
+            _ => continue,
+        };
+        if through.is_none_or(|day| as_of <= day) {
             register_attestations += 1;
         }
     }

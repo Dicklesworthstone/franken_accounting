@@ -250,6 +250,19 @@ pub struct CloseTaskRecorded {
     pub already_recorded: bool,
 }
 
+/// The book has no close run `name`: one answer, whichever command asked.
+#[must_use]
+pub fn unknown_run(name: &str) -> Refusal {
+    Refusal::new(
+        code::CLOSE_RUN_UNKNOWN,
+        exit::REFUSAL,
+        format!("this book has no close run `{name}`"),
+        "plan §7.5 (a close run is opened once, under the name every later command gives)",
+        "check the name given to --run, or open the run with fa close start --run <name> --period <code> --tasks <file>",
+    )
+    .at("run", name)
+}
+
 fn invalid(message: impl Into<String>) -> Refusal {
     Refusal::new(
         code::STRUCTURE,
@@ -1161,9 +1174,7 @@ async fn open_close_run<V: Vfs + Clone>(
         .is_none()
     {
         txn.abort();
-        return Ok(Err(invalid(
-            "the close run's period does not exist in this book",
-        )));
+        return Ok(Err(crate::period::unknown_period(book, &body.period)));
     }
     let recurring_selection = body.tasks.iter().find_map(|task| match &task.action {
         CloseTaskBodyAction::PostRecurring(selection) => Some(selection),
@@ -2236,7 +2247,7 @@ pub fn verify_close_run_checkpoints<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {
-        return Ok(Err(invalid("the close run does not exist")));
+        return Ok(Err(unknown_run(name)));
     };
     if at < view.opened_at || at > frontier {
         return Ok(Err(invalid(
@@ -2379,7 +2390,7 @@ pub fn plan_close_task_transition<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {
-        return Ok(Err(invalid("the close run does not exist")));
+        return Ok(Err(unknown_run(name)));
     };
     let (task, body) = match ready_task(&view, task_id) {
         Ok(task) => task,
@@ -2881,7 +2892,7 @@ pub async fn execute_close_task<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {
-        return Ok(Err(invalid("the close run does not exist")));
+        return Ok(Err(unknown_run(name)));
     };
     let (task, body) = match ready_task(&view, task_id) {
         Ok(task) => task,

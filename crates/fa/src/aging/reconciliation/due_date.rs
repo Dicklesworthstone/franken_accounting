@@ -405,6 +405,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(BookError::Registers(RegisterError::InvalidSelection(message))) => {
                 return Ok(Err(selection_error(message)));
             }
+            Err(BookError::Registers(RegisterError::Missing(refusal))) => {
+                return Ok(Err(*refusal));
+            }
             Err(error) => return Err(error),
         };
         let query = cx.query();

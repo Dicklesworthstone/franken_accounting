@@ -1232,12 +1232,13 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
         scope.admit_whole_book(known_at)??;
         let mut bounds: Option<(DateDay, DateDay)> = None;
         for period in periods {
-            let row = scope.period_at(period, known_at)??.ok_or_else(|| {
-                usage(
-                    format!("no period `{period}` at the selected known-at"),
-                    "select a period recorded at that prefix",
-                )
-            })?;
+            let Some(row) = scope.period_at(period, known_at)?? else {
+                let at = match known_at {
+                    Some(at) => at,
+                    None => book.head(&capability)??,
+                };
+                return Err(fa_journal::Refusal::unknown_period(period, at).into());
+            };
             bounds = Some(bounds.map_or((row.start, row.end), |(from, end)| {
                 (from.min(row.start), end.max(row.end))
             }));

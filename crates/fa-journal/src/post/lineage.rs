@@ -23,7 +23,7 @@ use super::{
 use crate::genesis::BookContext;
 use crate::migration;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{ScalarReads, prop, state_from_scalar};
+use crate::rows::{AccountRow, ScalarReads, prop, state_from_scalar};
 
 /// Plan §7.3: a post whose commit lost first-committer-wins because its
 /// period's state moved after `basis` (a close, lock or reopen won) is
@@ -455,6 +455,73 @@ pub(super) fn reclassification_shape(message: impl Into<String>) -> Refusal {
     )
 }
 
+/// A refused move in the book's words: which account, and both amounts.
+fn reclassification_refusal<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    error: &fa_palimpsest::PalimpsestError,
+) -> Result<Refusal, KernelError> {
+    use fa_palimpsest::{PalimpsestError, ReclassificationError as Move};
+    let PalimpsestError::ReclassificationMove(refused) = error else {
+        return Ok(reclassification_shape(error.to_string()));
+    };
+    // Both accounts named here carry a leg of the committed target.
+    let account = |vid: u128| -> Result<AccountRow, KernelError> {
+        let row = txn.vertex(db, VId(vid))?.ok_or_else(|| {
+            KernelError::Corrupt("a posted leg's account has no account row".into())
+        })?;
+        AccountRow::decode(&row)
+    };
+    Ok(match *refused {
+        Move::ExceedsSource {
+            account: vid,
+            unit,
+            amount,
+            available,
+        } => {
+            let account = account(vid)?;
+            let unit = fa_money::UnitId(unit);
+            let (amount, left) = (shown(book, unit, amount), shown(book, unit, available));
+            reclassification_shape(format!(
+                "{}: {amount} exceeds the {left} this entry has left to move out of it",
+                account.shown()
+            ))
+            .at("account", account.locus())
+            .at("amount", amount)
+            .at("remaining", left)
+        }
+        Move::ReturnsToSource { account: vid, unit } => {
+            let account = account(vid)?;
+            let unit = book.unit_code(fa_money::UnitId(unit));
+            reclassification_shape(format!(
+                "the {unit} moved out of {} goes back into it with the same dimensions, so nothing moves",
+                account.shown()
+            ))
+            .at("account", account.locus())
+            .at("unit", unit)
+        }
+        Move::NotConserved {
+            unit,
+            debit,
+            released,
+            received,
+        } => {
+            let unit = fa_money::UnitId(unit);
+            reclassification_shape(format!(
+                "the new {} legs receive {}, but {} leaves the entry's own legs",
+                if debit { "debit" } else { "credit" },
+                shown(book, unit, received),
+                shown(book, unit, released),
+            ))
+            .at("unit", book.unit_code(unit))
+        }
+        Move::NoSource | Move::NoDestination | Move::Overflow => {
+            reclassification_shape(error.to_string())
+        }
+    })
+}
+
 /// Whether committed entry `vid` stands inside `txn`: no Reversal of it that
 /// itself stands supersedes it (a reversed reversal revives its target).
 /// Every read is through `txn`, so the SUPERSEDES in-edges are adjacency
@@ -666,8 +733,8 @@ pub(super) fn reclassification_admissible<V: asupersync::fs::Vfs + Clone>(
             {
                 return Ok(Err(stale));
             }
-            let mut r =
-                reclassification_shape(e.to_string()).at("entry", format!("{:032x}", target.vid.0));
+            let mut r = reclassification_refusal(txn, db, book, &e)?
+                .at("entry", format!("{:032x}", target.vid.0));
             let mut caps = Vec::new();
             for rleg in &proposal.legs {
                 let opposite = match rleg.side {

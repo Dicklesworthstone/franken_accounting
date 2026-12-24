@@ -28,7 +28,7 @@ use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::fx::{FxLawId, FxRateDocument, FxRatePurpose, value_proposal};
-use crate::genesis::BookSpec;
+use crate::genesis::{BookSpec, unit_code};
 use crate::refusal::{Refusal, code, exit};
 
 fn fx_purchase_refusal(detail: impl Into<String>) -> Refusal {
@@ -71,7 +71,8 @@ pub fn derive_customs_basis(
     if customs_rate_doc.base_unit != spec.base_unit {
         return Err(fx_purchase_refusal(format!(
             "customs rate document base_unit {} does not match book base_unit {}",
-            customs_rate_doc.base_unit.0, spec.base_unit.0
+            unit_code(units, customs_rate_doc.base_unit),
+            unit_code(units, spec.base_unit)
         )));
     }
     if foreign_invoice.unit == spec.base_unit {
@@ -82,7 +83,8 @@ pub fn derive_customs_basis(
     if foreign_invoice.unit != customs_rate_doc.quote_unit {
         return Err(fx_purchase_refusal(format!(
             "foreign invoice unit {} does not match customs rate quote_unit {}",
-            foreign_invoice.unit.0, customs_rate_doc.quote_unit.0
+            unit_code(units, foreign_invoice.unit),
+            unit_code(units, customs_rate_doc.quote_unit)
         )));
     }
     if foreign_invoice.mantissa <= 0 {
@@ -344,7 +346,8 @@ pub fn plan_foreign_purchase_recognition(
         if prepay.foreign_covered.unit != foreign_unit {
             return Err(fx_purchase_refusal(format!(
                 "prepayment foreign_covered unit {} differs from invoice unit {}",
-                prepay.foreign_covered.unit.0, foreign_unit.0
+                unit_code(units, prepay.foreign_covered.unit),
+                unit_code(units, foreign_unit)
             )));
         }
         if prepay.foreign_covered.mantissa <= 0 {
@@ -360,7 +363,7 @@ pub fn plan_foreign_purchase_recognition(
         if prepay.historical_base.unit != spec.base_unit || prepay.historical_base.mantissa <= 0 {
             return Err(fx_purchase_refusal(format!(
                 "prepayment historical_base must be strictly positive in book base_unit {}",
-                spec.base_unit.0
+                unit_code(units, spec.base_unit)
             )));
         }
         if prepay.prepayment_account == request.lot_account
@@ -405,13 +408,15 @@ pub fn plan_foreign_purchase_recognition(
             if rate_doc.base_unit != spec.base_unit {
                 return Err(fx_purchase_refusal(format!(
                     "recognition rate document base_unit {} does not match book base_unit {}",
-                    rate_doc.base_unit.0, spec.base_unit.0
+                    unit_code(units, rate_doc.base_unit),
+                    unit_code(units, spec.base_unit)
                 )));
             }
             if rate_doc.quote_unit != foreign_unit {
                 return Err(fx_purchase_refusal(format!(
                     "recognition rate document quote_unit {} does not match invoice unit {}",
-                    rate_doc.quote_unit.0, foreign_unit.0
+                    unit_code(units, rate_doc.quote_unit),
+                    unit_code(units, foreign_unit)
                 )));
             }
         }
@@ -576,7 +581,8 @@ fn validate_spot_rate_for_amount(
     if rate_doc.base_unit != spec.base_unit {
         return Err(fx_purchase_refusal(format!(
             "{context} rate document base_unit {} does not match book base_unit {}",
-            rate_doc.base_unit.0, spec.base_unit.0
+            unit_code(units, rate_doc.base_unit),
+            unit_code(units, spec.base_unit)
         )));
     }
     if rate_doc.purpose != FxRatePurpose::SpotClose {
@@ -595,7 +601,9 @@ fn validate_spot_rate_for_amount(
     if foreign_amount.unit == spec.base_unit || foreign_amount.unit != rate_doc.quote_unit {
         return Err(fx_purchase_refusal(format!(
             "{context} foreign amount unit {} must match rate document quote_unit {} and differ from book base_unit {}",
-            foreign_amount.unit.0, rate_doc.quote_unit.0, spec.base_unit.0
+            unit_code(units, foreign_amount.unit),
+            unit_code(units, rate_doc.quote_unit),
+            unit_code(units, spec.base_unit)
         )));
     }
     if foreign_amount.mantissa <= 0 {

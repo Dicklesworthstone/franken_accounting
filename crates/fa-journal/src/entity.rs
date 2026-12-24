@@ -73,13 +73,11 @@ pub(crate) fn leg_entities(
                         exit::REFUSAL,
                         if codes.is_empty() {
                             format!(
-                                "leg {i} names legal-entity value {:032x}, but this book declares no legal entities",
-                                value.0
+                                "leg {i} names a legal entity, but this book declares no legal entities"
                             )
                         } else {
                             format!(
-                                "leg {i} names legal-entity value {:032x}, which is none of this book's entities ({})",
-                                value.0,
+                                "leg {i} names a legal entity, which is none of this book's entities ({})",
                                 codes.join(", ")
                             )
                         },
@@ -87,6 +85,7 @@ pub(crate) fn leg_entities(
                         "name one of the book's declared entities (fa book info --json lists them); a new entity is declared at genesis",
                     )
                     .at("leg", i)
+                    .at_missing("entity", value, "a legal entity")
                     .or_field_change(
                         format!("legs[{i}].entity"),
                         codes.iter().map(|c| (*c).to_string()).collect(),

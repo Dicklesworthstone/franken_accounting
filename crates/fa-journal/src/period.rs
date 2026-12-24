@@ -386,6 +386,7 @@ pub(crate) fn unknown_period(book: &BookContext, period_code: &str) -> Refusal {
         "plan §7.3 (periods are created per fiscal year)",
         format!("fa period create --fiscal-year <FY> (then transition `{period_code}`)"),
     )
+    .at("period", period_code)
 }
 
 fn existing_names_transition(

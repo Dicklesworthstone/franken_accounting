@@ -323,7 +323,7 @@ fn load_for_advance<V: asupersync::fs::Vfs + Clone>(
     }
     match crate::period_at(db, book, period, through) {
         Ok(_) => {}
-        Err(RegisterError::InvalidSelection(_)) => {
+        Err(RegisterError::Missing(_)) => {
             return Err(drift("maintenance cursor predates its period"));
         }
         Err(error) => return Err(error),
@@ -509,7 +509,7 @@ fn load_in<V: asupersync::fs::Vfs + Clone>(
     }
     match crate::period_at(db, book, period, through) {
         Ok(_) => {}
-        Err(RegisterError::InvalidSelection(_)) => {
+        Err(RegisterError::Missing(_)) => {
             return Err(drift("maintenance cursor predates its period"));
         }
         Err(error) => return Err(error),

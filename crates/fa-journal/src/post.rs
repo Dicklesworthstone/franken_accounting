@@ -81,6 +81,7 @@ mod prepared;
 #[cfg(test)]
 mod tests;
 
+pub use accounts::admits_unit;
 pub(crate) use accounts::{
     admit_accounts, reconciliation_citations, reconciliation_citations_for_accounts,
     reconciliation_edges,
@@ -3707,13 +3708,13 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 }
                 if leg.amount.mantissa <= 0 || leg.amount.mantissa > src.amount.mantissa {
                     txn.abort();
+                    let posted = shown(book, leg.amount.unit, leg.amount.mantissa);
                     let reserved = shown(book, src.amount.unit, src.amount.mantissa);
                     return Ok(Err(Refusal::new(
                         code::RESOLUTION_SHAPE,
                         exit::REFUSAL,
                         format!(
-                            "leg {i} posts {} but pending leg {ordinal} reserved {} (0 < posted ≤ reserved)",
-                            leg.amount.mantissa, src.amount.mantissa
+                            "leg {i} posts {posted}, but pending leg {ordinal} reserved {reserved}: a posted leg is above zero and at most what was reserved"
                         ),
                         "plan §5.4 (each posted mantissa ≤ its pending mantissa)",
                         "post at most the reserved amount; the remainder is released automatically",

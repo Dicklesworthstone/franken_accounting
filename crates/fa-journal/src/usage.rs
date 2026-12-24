@@ -209,8 +209,8 @@ pub(crate) fn judge<V: Vfs + Clone>(
                 code::DAILY_CEILING,
                 exit::SAFETY,
                 format!(
-                    "daily-limit capability does not authorize native unit {}",
-                    unit.0
+                    "this capability's daily limits include none for {}",
+                    book.unit_code(unit)
                 ),
                 "plan §14.2 (a bounded capability admits only its bounded units)",
                 "use an issued daily limit covering every native unit in the complete entry",
@@ -338,9 +338,11 @@ pub(crate) fn judge<V: Vfs + Clone>(
                 code::DAILY_CEILING,
                 exit::SAFETY,
                 format!(
-                    "daily gross debit limit exceeded for unit {} on {}: used {previous} + requested {delta} > limit {limit}; all descendants share this root's usage",
-                    unit.0,
-                    day.render()
+                    "daily gross debit limit exceeded on {}: {} used and {} requested, against a limit of {}; every capability issued from the same root shares its usage",
+                    day.render(),
+                    book.shown(unit, previous),
+                    book.shown(unit, delta),
+                    book.shown(unit, limit)
                 ),
                 "plan §14.2 (gross debits per root issuance, day and native unit)",
                 "reduce the complete entry or wait for a corroborated tick in the next book-calendar day; splitting calls or attenuating the token does not reset usage",

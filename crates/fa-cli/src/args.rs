@@ -13,6 +13,13 @@ pub struct Args {
     pub switches: Vec<String>,
 }
 
+impl Args {
+    /// `--version`, or the bare word `version` that people type first.
+    pub fn asks_version(&self) -> bool {
+        self.switch("--version") || self.positional == ["version"]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageError {
     pub message: String,

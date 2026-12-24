@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fa::book::BookError;
 
-use crate::args::{Args, nearest};
+use crate::args::{Args, UsageError, nearest};
 use crate::authority::LaunchAuthority;
 use crate::json::{Json, obj, s};
 use crate::verbs::{self, Registry, Verb};
@@ -314,18 +314,19 @@ pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 None => Err(usage(
                     format!("no command `{word}`"),
-                    discovery_hint(reg, word).unwrap_or_else(|| {
-                        match nearest(
-                            word,
-                            &reg.verbs
-                                .iter()
-                                .map(|v| v.name.as_str())
-                                .collect::<Vec<_>>(),
-                        ) {
-                            Some(n) => format!("fa help {n}"),
-                            None => "fa help".to_string(),
-                        }
-                    }),
+                    discovery_hint(reg, args.positional.get(1..).unwrap_or_default())
+                        .unwrap_or_else(|| {
+                            match nearest(
+                                word,
+                                &reg.verbs
+                                    .iter()
+                                    .map(|v| v.name.as_str())
+                                    .collect::<Vec<_>>(),
+                            ) {
+                                Some(n) => format!("fa help {n}"),
+                                None => "fa help".to_string(),
+                            }
+                        }),
                 )),
             }
         }
@@ -615,29 +616,40 @@ fn capability_model(
     ]))
 }
 
-/// Suggestions point only to discovery, never directly to an inferred write.
-pub(super) fn discovery_hint(reg: &Registry, word: &str) -> Option<String> {
+/// The usage error for words no verb or alias answers: a registered name of
+/// another kind or a first guess (`verbs.toml` `[[first_guess]]`), then the
+/// nearest spelling. It names a command and never runs one.
+pub(super) fn unknown_command(reg: &Registry, words: &[String]) -> UsageError {
+    let word = words.first().map_or("", String::as_str);
+    let fix = discovery_hint(reg, words).unwrap_or_else(|| {
+        let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
+        known.extend(reg.aliases.iter().map(|a| a.name.as_str()));
+        match nearest(word, &known) {
+            Some(n) => format!("did you mean `fa {n}`?"),
+            None => "run `fa --help`".to_string(),
+        }
+    });
+    UsageError {
+        message: format!("unknown command `{word}`"),
+        fix,
+    }
+}
+
+fn discovery_hint(reg: &Registry, words: &[String]) -> Option<String> {
+    // A written-down answer comes before a name that happens to match:
+    // `accounts` is also an event, but whoever types it wants the chart.
+    if let Some(command) = reg.first_guess(words) {
+        return Some(command.to_owned());
+    }
+    let word = words.first()?.as_str();
     if reg.tool_routes.iter().any(|r| r.wire == word) {
         return Some(format!("fa robot-docs commands {word} --json"));
     }
     if reg.event(word).is_some() || reg.shape(word).is_some() {
         return Some(format!("fa robot-docs schema {word} --json"));
     }
-    if word.starts_with("fa_") {
-        return Some(command_suggestion(reg, word));
-    }
-    match word {
-        "investigate" | "forensics" => Some("fa robot-docs investigate --json"),
-        "ingest" | "intake" => Some("fa robot-docs investigate intake --json"),
-        "reconcile" => Some("fa robot-docs investigate reconcile --json"),
-        "drill" => Some("fa robot-docs investigate trace --json"),
-        "history" => Some("fa robot-docs investigate history --json"),
-        "resume" => Some("fa robot-docs investigate resume --json"),
-        "commands" | "docs" => Some("fa robot-docs commands --json"),
-        "schema" => Some("fa robot-docs schema --json"),
-        _ => None,
-    }
-    .map(str::to_owned)
+    word.starts_with("fa_")
+        .then(|| command_suggestion(reg, word))
 }
 
 type Actions = Vec<(String, String)>;

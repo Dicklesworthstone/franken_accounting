@@ -2,8 +2,8 @@
 
 use fa::aging::portfolio::{AgingAccountScope, AgingPortfolioRequest};
 use fa::{
-    AgingBuckets, AgingReconciliationRequest, Book, BookError, CashFlowSection,
-    IndirectCashFlowRequest, RollForwardRequest,
+    AgingBuckets, AgingReconciliationRequest, Book, CashFlowSection, IndirectCashFlowRequest,
+    RollForwardRequest,
 };
 use fa_journal::{Capability, Refusal, exit};
 use fa_model::{AccountType, account_vid};
@@ -183,13 +183,7 @@ pub(crate) fn render_due_date_aging(
     if let Some(acc) = aging.account
         && !accounts_by_vid.contains_key(&acc)
     {
-        return Err(
-            BookError::Registers(fa_registers::RegisterError::InvalidSelection(format!(
-                "unknown account {:032x} at sequence {}",
-                acc.0, aging.known_at.0
-            )))
-            .into(),
-        );
+        return Err(fa_journal::Refusal::unknown_account(acc, aging.known_at).into());
     }
     let code_of = |vid: VId| -> Result<&str, Fail> {
         accounts_by_vid
@@ -1850,13 +1844,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 if let Some(acc) = account
                     && !accounts_by_vid.contains_key(&acc)
                 {
-                    return Err(BookError::Registers(
-                        fa_registers::RegisterError::InvalidSelection(format!(
-                            "unknown account {:032x} at sequence {}",
-                            acc.0, aging.known_at.0
-                        )),
-                    )
-                    .into());
+                    return Err(fa_journal::Refusal::unknown_account(acc, aging.known_at).into());
                 }
                 let code_of = |vid: VId| -> Result<&str, Fail> {
                     accounts_by_vid

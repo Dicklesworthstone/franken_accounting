@@ -125,7 +125,7 @@ fn a_role_the_registry_or_the_account_does_not_admit_is_refused_and_writes_nothi
         ),
         (h.revenue, "intercompany", true, SCHEMA, "is Revenue"),
         (h.assets, "suspense", true, SCHEMA, "is a summary"),
-        (missing, "suspense", true, SCHEMA, "does not exist"),
+        (missing, "suspense", true, SCHEMA, "has no such account"),
         (h.cash, "suspense", false, SCHEMA, "nothing to remove"),
     ];
     for (salt, (account, name, assigned, ops, expected)) in (10u8..).zip(cases) {

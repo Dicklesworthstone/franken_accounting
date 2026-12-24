@@ -240,7 +240,7 @@ fn admit_draft_request_with_companions<V: Vfs + Clone>(
             legs: &legs,
         },
     )
-    .map_err(|denial| crate::policy::refusal(&denial)))
+    .map_err(|denial| crate::policy::refusal_in(book, &denial)))
 }
 
 /// Derive a reviewed disposal for the planner's own explicitly confined
@@ -997,13 +997,16 @@ fn derive<V: Vfs + Clone>(
             requested,
             open_quantity,
         }) => {
-            let amount = |mantissa| Amount::new(basis.quantity.unit, mantissa).render(&book.units);
+            let requested = book.shown(basis.quantity.unit, requested);
+            let open = book.shown(basis.quantity.unit, open_quantity);
             let mut refusal = invalid(format!(
-                "over-relief refused: requested {}, but only {} is open on {}; goods acquired after that date, or held under other dimensions than the disposal names, do not count",
-                amount(requested),
-                amount(open_quantity),
+                "{}: this disposes of {requested}, but only {open} is open on {}; goods acquired after that date, or held under other dimensions than the disposal names, do not count",
+                source.shown(),
                 effective.render(),
-            ));
+            ))
+            .at("account", source.locus())
+            .at("quantity", requested)
+            .at("open", open);
             refusal.fix = "`fa gl lots --account <code>` lists the lots, each with its open quantity and its dimensions; ask for no more than is open, and name the lots' own dimensions with --dimension"
                 .to_string();
             return Ok(Err(refusal));

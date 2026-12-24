@@ -1656,9 +1656,10 @@ fn certified_explanations_and_open_items_replay_before_settlements_and_reversals
                     args.push("--certify");
                 }
                 let (code, out, err) = fa(Some(&book), &args);
-                assert_eq!(code, 2, "args={args:?}\n{out}\n{err}");
+                assert_eq!(code, 3, "args={args:?}\n{out}\n{err}");
                 assert_eq!(out.lines().count(), 1, "{out}");
                 assert_eq!(field(&out, "event"), Some("error"));
+                assert_eq!(field(&out, "refusal_id"), Some("FA-REF-004"), "{out}");
                 assert_eq!(field(&out, "certificate"), Some("null"));
                 assert_eq!(head(), frontier, "refusal cannot retain a certificate");
             }
@@ -2489,8 +2490,6 @@ fn the_genesis_workflow_end_to_end_with_the_exit_code_contract() -> std::io::Res
     // Every unsupported or ambiguous selector is a usage error, not an empty
     // success, a HEAD fallback or a silently converted instant.
     for args in [
-        vec!["tb", "--period", "UNKNOWN", "--json"],
-        vec!["tb", "--period", "UNKNOWN", "--activity", "--json"],
         vec!["tb", "--period", march, "--as-of", "2026-03-15", "--json"],
         vec![
             "tb",
@@ -2562,6 +2561,16 @@ fn the_genesis_workflow_end_to_end_with_the_exit_code_contract() -> std::io::Res
         {
             assert!(err.contains("instant selectors are unsupported"), "{err}");
         }
+    }
+    // A period the book does not have is refused as such, not as usage.
+    for args in [
+        &["tb", "--period", "UNKNOWN", "--json"][..],
+        &["tb", "--period", "UNKNOWN", "--activity", "--json"],
+    ] {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 7, "args={args:?}\nstdout={out}\nstderr={err}");
+        assert_eq!(field(&out, "event"), Some("error"), "{out}");
+        assert!(out.contains("\"code\":\"FA-REF-021\""), "{out}");
     }
 
     // Registers verify; then a close makes posting a safety block.
@@ -4026,11 +4035,16 @@ fn export_writes_the_trial_balance_selection_in_every_interop_format() -> std::i
             "2026-03-31",
             "--json",
         ],
-        vec!["export", "ads", "--period", "FY2099-P01", "--json"],
     ] {
         let (code, out, _) = fa(Some(&book), &args);
         assert_eq!(code, 2, "{args:?}: {out}");
     }
+    let (code, out, _) = fa(
+        Some(&book),
+        &["export", "ads", "--period", "FY2099-P01", "--json"],
+    );
+    assert_eq!(code, 7, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-021"), "{out}");
     Ok(())
 }
 /// fa-lzrn (plan §16, export then import is the identity): `fa verify

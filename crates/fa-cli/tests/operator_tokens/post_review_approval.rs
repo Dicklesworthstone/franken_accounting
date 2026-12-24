@@ -552,7 +552,7 @@ fn a_departmental_reviewer_signs_only_complete_in_scope_adjustments() {
         ),
         (
             client.issue("smaller-only", "Adjusting", &["--ceiling", "0.99 USD"]),
-            "ceiling",
+            "leg 0 is 1.00 USD, above this capability's ceiling of 0.99 USD",
         ),
     ];
     client.ok(

@@ -3493,9 +3493,9 @@ fn verify_entities_proves_each_legal_entitys_register_by_refold() -> std::io::Re
     assert!(arr(check, "findings").is_empty(), "{out}");
     assert_eq!(text(check, "fold_digest").len(), 64, "{out}");
 
-    // An unknown period is a usage error, not an empty green.
+    // An unknown period is refused, not an empty green.
     let (code, out, _) = run(&["verify", "entities", "--period", "FY2099-P01"]);
-    assert_ne!(code, 0, "{out}");
+    assert_eq!(code, 7, "{out}");
     Ok(())
 }
 
@@ -4253,8 +4253,8 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
         "--as-known-at",
         &earlier,
     ]);
-    assert_eq!(code, 3, "{out}");
-    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-194", "{out}");
+    assert_eq!(code, 7, "{out}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-021", "{out}");
     assert_eq!(run(&["consolidate"]).0, 2);
     let solo = dir.join("solo");
     let (code, out, _) = fa(Some(&solo), &["book", "create", "--name", "Solo", "--json"]);
@@ -4652,13 +4652,19 @@ fn query_runs_the_profile_over_the_books_graph() -> std::io::Result<()> {
     let replayed = doc(&ok(&["replay", &format!("C:{oid}"), "--json"]));
     assert_eq!(rows(&replayed), rows(&spring), "{replayed:?}");
     // Planted: a range that ends before it starts, and one whose end the
-    // book does not hold, are refused (exit 3).
-    for statement in [
-        "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2026-P04'..'FY2026-P03'",
-        "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2026-P03'..'FY2099-P01'",
+    // book does not hold, are refused.
+    for (statement, exit) in [
+        (
+            "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2026-P04'..'FY2026-P03'",
+            3,
+        ),
+        (
+            "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2026-P03'..'FY2099-P01'",
+            7,
+        ),
     ] {
         let (code, out) = run(&["query", statement, "--json"]);
-        assert_eq!(code, 3, "{statement}: {out}");
+        assert_eq!(code, exit, "{statement}: {out}");
     }
 
     // At the invoice's sequence the April rent is not yet recorded.
@@ -4806,10 +4812,6 @@ fn query_runs_the_profile_over_the_books_graph() -> std::io::Result<()> {
             "FA-REF-189",
         ),
         ("MATCH (a:Account) SET a.name = 'x' RETURN a", "FA-REF-188"),
-        (
-            "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2031-P01'",
-            "FA-REF-188",
-        ),
         ("MATCH (l:Leg RETURN l", "FA-REF-188"),
         (
             "MATCH (l:Leg) RETURN l AS ORIGINALLY REPORTED",
@@ -4820,6 +4822,11 @@ fn query_runs_the_profile_over_the_books_graph() -> std::io::Result<()> {
         assert_eq!(exit, 3, "{statement}: {out}");
         assert!(out.contains(code), "{statement}: {out}");
     }
+    // A period the book lacks refuses as it does for every other verb.
+    let missing = "MATCH (l:Leg) RETURN COUNT(*) AS legs FOR PERIOD 'FY2031-P01'";
+    let (exit, out) = run(&["query", missing, "--json"]);
+    assert_eq!(exit, 7, "{out}");
+    assert!(out.contains(r#""code":"FA-REF-021""#), "{out}");
     let (exit, out) = run(&["query", "--json"]);
     assert_eq!(exit, 2, "{out}");
     // Human mode is a plain table.
@@ -5655,9 +5662,10 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
         "--fiscal-year",
         "2027",
     ]);
-    assert_eq!(crossing_exit, 2, "{crossing}");
+    assert_eq!(crossing_exit, 7, "{crossing}");
     assert!(
-        crossing.contains("unknown period") && crossing.contains(&format!("at sequence {head}")),
+        crossing.contains("this book has no period `")
+            && crossing.contains(&format!("as known at {head}")),
         "{crossing}"
     );
     let empty_year = diff(&[

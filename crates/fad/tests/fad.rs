@@ -549,11 +549,11 @@ fn one_daemon_per_book_and_fa_gets_byte_identical_answers_through_it() {
     );
 
     let missing_package = direct.last().unwrap();
-    assert_eq!(missing_package.0, 6, "{missing_package:?}");
+    assert_eq!(missing_package.0, 3, "{missing_package:?}");
     assert!(
-        missing_package
-            .1
-            .contains("the selected statement close does not exist")
+        missing_package.1.contains("FA-REF-215")
+            && missing_package.1.contains("this book has no close run"),
+        "{missing_package:?}"
     );
 
     let daemon = start(&book);

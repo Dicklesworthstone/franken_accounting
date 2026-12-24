@@ -157,12 +157,12 @@ fn changed() -> Refusal {
 
 fn admit(
     capability: &Capability,
-    book: Id128,
+    book: &fa_journal::BookContext,
     principal: VId,
     op: Op,
     legs: &[(UnitId, i128)],
 ) -> Result<(), Refusal> {
-    fa_policy::admit_read(capability, capability.holder(), book)
+    fa_policy::admit_read(capability, capability.holder(), book.book_id)
         .map_err(|denial| fa_journal::policy::refusal(&denial))?;
     fa_policy::admit_for_post(
         capability,
@@ -170,11 +170,11 @@ fn admit(
             principal,
             trunk: true,
             op,
-            book,
+            book: book.book_id,
             legs,
         },
     )
-    .map_err(|denial| fa_journal::policy::refusal(&denial))
+    .map_err(|denial| fa_journal::policy::refusal_in(book, &denial))
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
@@ -191,7 +191,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<PreparedBalanceAllocation> {
         if let Err(refusal) = admit(
             capability,
-            self.context().book_id,
+            self.context(),
             capability.holder(),
             Op::Post,
             &[],
@@ -223,7 +223,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
         if let Err(refusal) = admit(
             capability,
-            self.context().book_id,
+            self.context(),
             capability.holder(),
             Op::Post,
             &legs,
@@ -286,7 +286,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .collect();
         if let Err(refusal) = admit(
             capability,
-            self.context().book_id,
+            self.context(),
             review.proposal().principal_ref,
             Op::Post,
             &explicit,
@@ -427,7 +427,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .collect();
         if let Err(refusal) = admit(
             capability,
-            self.context().book_id,
+            self.context(),
             capability.holder(),
             Op::Approve,
             &explicit,

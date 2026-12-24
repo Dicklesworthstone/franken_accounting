@@ -260,7 +260,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let leaf = funding
         .accounts
         .get(&account)
-        .ok_or_else(|| usage("funding account is absent at the book prefix", USAGE))?;
+        .ok_or_else(|| fa_journal::Refusal::unknown_account(account, at))?;
     if !leaf.is_leaf || leaf.account_type != AccountType::LIABILITY.0 || leaf.normal_balance != 1 {
         return Err(usage(
             "funding must be held on a credit-normal liability leaf",

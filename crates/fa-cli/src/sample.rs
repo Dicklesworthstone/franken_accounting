@@ -363,12 +363,7 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let row = accounts
             .into_iter()
             .find(|row| row.vid == account)
-            .ok_or_else(|| {
-                usage(
-                    format!("no account `{code}` at sequence {}", known_at.0),
-                    "fa chart list --json names the accounts",
-                )
-            })?;
+            .ok_or_else(|| fa_journal::Refusal::unknown_account(account, known_at))?;
         (None, row, known_at, items)
     };
     // Authority precedes input consumption: the audited values are read

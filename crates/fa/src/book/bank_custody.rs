@@ -1027,29 +1027,68 @@ impl Book {
         key: &fa_registers::EntityCellKey,
         known_at: Option<CommitSeq>,
     ) -> Outcome<fa_registers::RegisterEquals> {
-        let purposes = match self.read_scope_in(&self.root, capability.holder(), capability)? {
-            Ok(scope) => match scope.admit_whole_book(known_at)? {
-                Ok(_) => scope.purposes,
-                Err(read_refusal) => match self.admit_reconcile_whole_book(capability, known_at)? {
-                    Ok(purposes) => purposes,
-                    Err(_) => return Ok(Err(read_refusal)),
-                },
-            },
-            Err(read_refusal) => match self.admit_reconcile_whole_book(capability, known_at)? {
-                Ok(purposes) => purposes,
-                Err(reconcile_refusal) => {
-                    if fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
-                        .is_ok()
-                    {
-                        return Ok(Err(reconcile_refusal));
-                    }
-                    return Ok(Err(read_refusal));
-                }
-            },
+        let purposes = match self.admit_evaluation(capability, known_at)? {
+            Ok(purposes) => purposes,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         Ok(Ok(
             with_store!(&self.store, core => core.evaluate_register_equals(&purposes, key, known_at))?,
         ))
+    }
+
+    /// Evaluate the balance of `account` in `unit` for `entity` at the end of
+    /// `period`'s last day, as known at `known_at` (head when `None`; plan
+    /// §9.4): the net `fa tb --period` shows. Admitted as
+    /// [`Self::evaluate_register_equals`] is.
+    pub fn evaluate_closing_balance(
+        &self,
+        capability: &fa_policy::Capability,
+        account: VId,
+        unit: fa_money::UnitId,
+        entity: Option<&str>,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::attestation::ClosingBalanceClaim> {
+        let purposes = match self.admit_evaluation(capability, known_at)? {
+            Ok(purposes) => purposes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.evaluate_closing_balance(&purposes, account, unit, entity, period, known_at))?,
+        ))
+    }
+
+    /// Whole-book `Read` at `known_at`, or current trunk `Reconcile`
+    /// authority covering it.
+    fn admit_evaluation(
+        &self,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fgdb_types::PurposeContexts> {
+        let (read_refusal, reader) =
+            match self.read_scope_in(&self.root, capability.holder(), capability)? {
+                Ok(scope) => match scope.admit_whole_book(known_at)? {
+                    Ok(_) => return Ok(Ok(scope.purposes)),
+                    Err(refusal) => (refusal, true),
+                },
+                Err(refusal) => (refusal, false),
+            };
+        Ok(
+            match self.admit_reconcile_whole_book(capability, known_at)? {
+                Ok(purposes) => Ok(purposes),
+                Err(reconcile_refusal)
+                    if !reader
+                        && fa_journal::attestation::admit_reconciler(
+                            capability,
+                            self.context().book_id,
+                        )
+                        .is_ok() =>
+                {
+                    Err(reconcile_refusal)
+                }
+                Err(_) => Err(read_refusal),
+            },
+        )
     }
 
     fn admit_reconcile_whole_book(
@@ -1089,16 +1128,29 @@ impl Book {
         )))
     }
 
-    /// Check whether the `RegisterEquals` attestation at `vid` holds at its
-    /// recorded sequence (plan §9.4).
-    /// Whether a committed `RegisterEquals` attestation still holds against
-    /// the current journal fold. Admits whole-book `Read` or current trunk
-    /// `Reconcile` authority.
+    /// Record `claim` as an immutable `ClosingBalance` attestation resting on
+    /// `evidence` (plan §9.4).
+    pub fn record_closing_balance(
+        &mut self,
+        capability: &fa_journal::Capability,
+        claim: &fa_journal::attestation::ClosingBalanceClaim,
+        evidence: Vec<fa_model::Oid>,
+    ) -> Outcome<fa_journal::Attested> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_closing_balance(
+            &purposes, capability, claim, evidence,
+        )))
+    }
+
+    /// The `ClosingBalance` or `RegisterEquals` attestation at `vid`, and
+    /// whether it is what the journal folds to at the claim's own sequence
+    /// (plan §9.4). Admits whole-book `Read` or current trunk `Reconcile`
+    /// authority.
     pub fn assertion_holds(
         &self,
         capability: &fa_policy::Capability,
         vid: VId,
-    ) -> Outcome<Option<bool>> {
+    ) -> Outcome<Option<fa_registers::assertion::CheckedAssertion>> {
         let purposes = match self.admit_whole_book_read(&self.root, capability)? {
             Ok(scope) => scope.purposes,
             Err(read_refusal) => match self.admit_reconcile_whole_book(capability, None)? {

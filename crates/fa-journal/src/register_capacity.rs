@@ -24,7 +24,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, MarkerRef, VId};
 
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::ScalarReads as _;
+use crate::rows::{AccountRow, ScalarReads as _};
 
 type PendingCounts = BTreeMap<String, usize>;
 type PendingOrigin = (fa_time::DateDay, Option<String>);
@@ -389,29 +389,57 @@ fn admit_including_with_pending_limit<V: asupersync::fs::Vfs + Clone>(
                     return Err(KernelError::Corrupt("negative register leg".into()));
                 }
                 let Some(next) = next.filter(|v| *v <= maximum) else {
-                    return Ok(Err(Refusal::new(
+                    // The names are for the reader only: the refusal stands
+                    // whether or not the account or the units can be read.
+                    let account = txn
+                        .vertex(db, leg.account_ref)?
+                        .and_then(|row| AccountRow::decode(&row).ok());
+                    let units = crate::genesis::read_units(
+                        db,
+                        book_id,
+                        &fa_money::UnitRegistry::with_defaults(),
+                    )
+                    .ok();
+                    let shown = |mantissa: i128| {
+                        units
+                            .as_ref()
+                            .and_then(|units| {
+                                fa_money::Amount::new(unit, mantissa).try_render(units).ok()
+                            })
+                            .unwrap_or_else(|| format!("{mantissa} (unregistered unit {})", unit.0))
+                    };
+                    let refusal = Refusal::new(
                         code::REGISTER_CAPACITY,
                         exit::REFUSAL,
                         format!(
-                            "account {:032x}, unit {}, {} stock {}: fold addition {} + {} at entry {:032x} exceeds max_register_mantissa {} at guarded prefix {}",
-                            leg.account_ref.0,
-                            unit.0,
-                            if functional { "functional" } else { "native" },
+                            "{}: adding {} to the {} of {}{} would pass {}, the largest total the book can hold, at guarded prefix {}",
+                            account
+                                .as_ref()
+                                .map_or_else(|| "an account".to_string(), AccountRow::shown),
+                            shown(mantissa),
+                            shown(cell[column]),
                             [
-                                "posted debit",
-                                "posted credit",
-                                "pending debit",
-                                "pending credit"
+                                "posted debits",
+                                "posted credits",
+                                "pending debits",
+                                "pending credits",
                             ][column],
-                            cell[column],
-                            mantissa,
-                            vid.0,
-                            maximum,
+                            if functional {
+                                " in the book's functional currency"
+                            } else {
+                                ""
+                            },
+                            shown(maximum),
                             txn.basis().0
                         ),
                         "plan §5.2; limits.toml register_capacity",
                         "reduce the proposed gross activity; a reversal increases gross activity, so preserve any historical over-cap prefix for diagnosis rather than attempting a corrective reversal",
-                    )));
+                    )
+                    .at("entry", format!("{:032x}", vid.0));
+                    return Ok(Err(match account {
+                        Some(account) => refusal.at("account", account.locus()),
+                        None => refusal,
+                    }));
                 };
                 cell[column] = next;
             }

@@ -212,7 +212,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 legs: &explicit,
             },
         ) {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(book, &denial)));
         }
         if let Err(refusal) = self
             .prepare_source_history(cx, principal, capability, fa_policy::Op::Post, &explicit)
@@ -239,6 +239,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ) {
                 Ok(report) => report,
                 Err(RegisterError::InvalidSelection(message)) => return Ok(Err(invalid(message))),
+                Err(RegisterError::Missing(refusal)) => return Ok(Err(*refusal)),
                 Err(error) => return Err(error.into()),
             };
             let allocation = match report.plan_settlement(&selection) {

@@ -781,14 +781,36 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .with_redaction(contract)
             .map_err(|e| usage(format!("inherited redaction: {e}"), FIX))?;
     }
+    // An account or entity the book lacks would issue a token that reads
+    // nothing, and only its holder would find out. An issuer without `read`
+    // is not told what the book holds, so its scope is taken as typed.
+    let may_read = issuer.holds(fa_policy::Op::Read);
     let accounts = args.flag_all("--account");
     if !accounts.is_empty() {
+        if may_read {
+            let chart = book.accounts(&issuer)??;
+            if let Some(code) = accounts
+                .iter()
+                .find(|code| !chart.iter().any(|a| a.code == **code))
+            {
+                let head = book.head(&issuer)??;
+                let account = fa_model::account_vid(book.context().book_id, code);
+                return Err(fa_journal::Refusal::unknown_account(account, head).into());
+            }
+        }
         issued = issued
             .for_accounts(&accounts)
             .map_err(|e| usage(format!("--account: {e}"), FIX))?;
     }
     let entities = args.flag_all("--entity");
     if !entities.is_empty() {
+        if may_read {
+            let spec = book.spec(&issuer)??;
+            let declared: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+            if let Some(code) = entities.iter().find(|code| !declared.contains(code)) {
+                return Err(fa_journal::Refusal::undeclared_entity(code, &declared).into());
+            }
+        }
         issued = issued
             .for_entities(&entities)
             .map_err(|e| usage(format!("--entity: {e}"), FIX))?;
@@ -912,10 +934,8 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .iter()
             .find(|code| !calendar.iter().any(|p| p.code == **code))
         {
-            return Err(usage(
-                format!("--period `{code}` is not a period of this book"),
-                "`fa period list` lists the book's period codes",
-            ));
+            let head = book.head(&issuer)??;
+            return Err(fa_journal::Refusal::unknown_period(code, head).into());
         }
         issued = issued
             .for_periods(&periods)

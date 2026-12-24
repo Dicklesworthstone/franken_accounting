@@ -1281,7 +1281,7 @@ fn rich_leg_fields_without_a_law_are_refused_not_admitted() {
     tagged.legs[0].dimension_set = vec![(2, VId(99))];
     let r = h.post(h.request(tagged, &["post"])).unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-100", exit::USAGE), "{r}");
-    assert!(r.message.contains("cost_center value"), "{r}");
+    assert!(r.message.contains("names a cost center value"), "{r}");
     // This book declares no legal entities, so a leg naming one is refused.
     entity.legs[0].dimension_set = vec![(fa_model::LEGAL_ENTITY_DIMENSION, VId(99))];
     let r = h.post(h.request(entity, &["post"])).unwrap_err();
@@ -4057,7 +4057,10 @@ fn posting_outside_account_effective_interval_or_invalid_close_and_promote_is_re
         .unwrap()
         .expect_err("closing non-zero account must be refused");
     assert_eq!((r_close.code, r_close.exit), ("FA-REF-002", exit::REFUSAL));
-    assert!(r_close.message.contains("non-zero posted balance"));
+    assert_eq!(
+        r_close.message,
+        "cannot close account `6000`: it has a non-zero posted balance of 10.00 USD (debits minus credits)"
+    );
 }
 
 /// fa-s7x: the planted negatives. A refused intent never enters the draft;

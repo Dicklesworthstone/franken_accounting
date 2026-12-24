@@ -1,7 +1,7 @@
 //! `fa explain balance|entry|lineage|evidence|refusal|period|register`
 //! (plan §9, §15.3, Appendix D).
 
-use fa::{Book, BookError, ReportOutput, ReportSelection};
+use fa::{BookError, ReportOutput, ReportSelection, TrialBalanceSelection};
 use fa_model::{AccountType, Disposition, Id128, account_vid};
 use fa_money::{Amount, Side};
 use fa_policy::Capability;
@@ -9,7 +9,7 @@ use fa_registry::reason_codes::ReasonCodes;
 use fa_time::PeriodState;
 use fgdb_types::{CommitSeq, VId};
 
-use crate::args::{Args, nearest};
+use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
@@ -1118,21 +1118,8 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let period = match book.read_scope(who, &read_cap)??.period_at(code, None)?? {
         Some(period) => period,
         None => {
-            let near = book
-                .periods(&read_cap)
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|periods| {
-                    let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
-                    nearest(code, &codes).map(str::to_string)
-                });
-            return Err(usage(
-                format!("no period `{code}` in this book"),
-                match near {
-                    Some(near) => format!("did you mean `{near}`? (fa period list)"),
-                    None => "fa period list --book <dir>".to_string(),
-                },
-            ));
+            let head = book.head(&read_cap)??;
+            return Err(fa_journal::Refusal::unknown_period(code, head).into());
         }
     };
     out.effective(format!("period:{code}"));
@@ -1288,8 +1275,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let account = account_vid(book.context().book_id, code);
-    let explain_error =
-        |error| explanation_selection_error(&book, &read_cap, code, period, known_at, error);
+    let explain_error = |error| explanation_selection_error(&book, &read_cap, code, period, error);
     let ex = book
         .explain_balance(&read_cap, account, period, known_at)
         .map_err(explain_error)??;
@@ -1657,8 +1643,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
         known_at,
     )??;
-    let explain_error =
-        |error| explanation_selection_error(&book, &read_cap, code, period, known_at, error);
+    let explain_error = |error| explanation_selection_error(&book, &read_cap, code, period, error);
     let (ex, certificate) = if args.switch("--certify") || args.flag("--certificate-out").is_some()
     {
         let selection = ReportSelection::ExplainBalance {
@@ -1702,14 +1687,13 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Suggestions may consult today's chart only after the historical read has
-/// refused. Successful reports resolve identity and metadata at known-at.
+/// A summary account's refusal names the report that does total it. The fix
+/// may consult today's chart only after the historical read has refused.
 fn explanation_selection_error(
     book: &impl super::ReadSource,
     capability: &Capability,
     code: &str,
     period: &str,
-    known_at: Option<CommitSeq>,
     error: BookError,
 ) -> Fail {
     if !matches!(
@@ -1721,50 +1705,17 @@ fn explanation_selection_error(
     let Ok(Ok(scope)) = book.read_scope(capability.holder(), capability) else {
         return error.into();
     };
-    if let Ok(Ok(periods)) = scope.periods()
-        && !periods.iter().any(|row| row.code == period)
+    if let Ok(Ok(accounts)) = scope.accounts()
+        && accounts.iter().any(|row| row.code == code && !row.is_leaf)
     {
-        let codes: Vec<&str> = periods.iter().map(|row| row.code.as_str()).collect();
         return usage(
-            format!("no period `{period}` in this book"),
-            match nearest(period, &codes) {
-                Some(near) => format!("did you mean --period {near}? (fa period list)"),
-                None => "fa period list --book <dir>".to_string(),
-            },
+            format!(
+                "account `{code}` is a summary account: an explanation lists one leaf account's postings, and a summary's balance is the roll-up of its leaves"
+            ),
+            format!(
+                "fa tb --period {period} --summary --root {code} --json (the roll-up with its leaf drilldown), then explain one of its leaves"
+            ),
         );
-    }
-    if let Ok(Ok(accounts)) = scope.accounts() {
-        let Some(account) = accounts.iter().find(|row| row.code == code) else {
-            let codes: Vec<&str> = accounts.iter().map(|row| row.code.as_str()).collect();
-            return usage(
-                format!("no account `{code}` in this book's chart"),
-                match nearest(code, &codes) {
-                    Some(near) => format!("did you mean `{near}`? (fa chart list)"),
-                    None => "fa chart list --book <dir>".to_string(),
-                },
-            );
-        };
-        if let Some(seq) = known_at
-            && seq < account.created_at
-        {
-            return usage(
-                format!(
-                    "account `{code}` does not exist as known at {}: the chart created it at sequence {}",
-                    seq.0, account.created_at.0
-                ),
-                format!("--as-known-at {} or later (or HEAD)", account.created_at.0),
-            );
-        }
-        if !account.is_leaf {
-            return usage(
-                format!(
-                    "account `{code}` is a summary account: an explanation lists one leaf account's postings, and a summary's balance is the roll-up of its leaves"
-                ),
-                format!(
-                    "fa tb --period {period} --summary --root {code} --json (the roll-up with its leaf drilldown), then explain one of its leaves"
-                ),
-            );
-        }
     }
     error.into()
 }
@@ -1882,16 +1833,44 @@ fn balance_page(
     Ok(())
 }
 
+/// The account's balance at the end of the explained period: the rows
+/// `fa tb --period` shows for it (fa-t7qx). An explanation covers one period's
+/// postings and the balance every earlier one too, so a capability may be
+/// allowed the first and not the second: `None` then.
+fn closing_rows(
+    out: &Out,
+    book: &impl super::ReadSource,
+    capability: &Capability,
+    ex: &fa_registers::explain::BalanceExplanation,
+) -> Result<Option<Vec<fa_registers::TbRow>>, Fail> {
+    let who = capability.holder();
+    let at = Some(ex.known_at);
+    let periods = [ex.period.clone()];
+    let scope = book.read_scope(who, capability)??;
+    let selection = TrialBalanceSelection::Periods(periods.to_vec());
+    if scope.admit_report(&selection.into(), at)?.is_err() {
+        return Ok(None);
+    }
+    let (mut tb, _) = scope.trial_balance_served_at(&periods, at)??;
+    if out.said.borrow().branch.is_none() {
+        let state = book.book().unit_evolution_state_at(who, capability, at)??;
+        fa_registers::consolidate_trial_balance_unit_versions(&mut tb, &state)
+            .map_err(BookError::from)?;
+    }
+    tb.rows.retain(|row| row.account == ex.account);
+    Ok(Some(tb.rows))
+}
+
 /// Original and replay share the exact contribution and history rendering.
 pub(crate) fn render_balance_explanation(
     out: &Out,
-    book: &Book,
+    book: &impl super::ReadSource,
     ex: &fa_registers::explain::BalanceExplanation,
     certificate: Option<&str>,
     capability: &Capability,
     page: Option<usize>,
 ) -> Result<(), Fail> {
-    let render_units = super::units_at_known_at(book, ex.known_at);
+    let render_units = super::units_at_known_at(book.book(), ex.known_at);
     let units = render_units.as_ref();
     validate_balance_explanation_units(ex, units)?;
     out.known_at(ex.known_at);
@@ -1936,6 +1915,22 @@ pub(crate) fn render_balance_explanation(
     if let Some(offset) = page {
         return balance_page(out, ex, capability, cells, offset, render);
     }
+    // (unit, debits, credits, net) at the end of the period.
+    let closing: Option<Vec<[String; 4]>> = closing_rows(out, book, capability, ex)?
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let net = super::tb_net(&row.code, row.debits, row.credits)?;
+                    Ok([
+                        unit_code(row.unit_id)?,
+                        render(row.unit_id, row.debits)?,
+                        render(row.unit_id, row.credits)?,
+                        render(row.unit_id, net)?,
+                    ])
+                })
+                .collect::<Result<_, Fail>>()
+        })
+        .transpose()?;
     let contributions: Vec<Json> = ex
         .contributions
         .iter()
@@ -2049,6 +2044,23 @@ pub(crate) fn render_balance_explanation(
                 ("fold_digest", s(hex(&ex.fold_digest))),
                 ("certificate", certificate.map_or(Json::Null, s)),
                 ("cells", Json::Arr(cells)),
+                (
+                    "closing",
+                    closing.map_or(Json::Null, |rows| {
+                        Json::Arr(
+                            rows.iter()
+                                .map(|[unit, debits, credits, net]| {
+                                    obj(vec![
+                                        ("unit", s(unit)),
+                                        ("debits", s(debits)),
+                                        ("credits", s(credits)),
+                                        ("net", s(net)),
+                                    ])
+                                })
+                                .collect(),
+                        )
+                    }),
+                ),
                 ("contributions", Json::Arr(contributions)),
                 ("history", Json::Arr(history)),
                 (
@@ -2064,7 +2076,7 @@ pub(crate) fn render_balance_explanation(
         return Ok(());
     }
     out.line(format!(
-        "balance of {} {} ({type_name}) in {} · known at {} · fold digest {} · watermark {}",
+        "movement of {} {} ({type_name}) in {} · known at {} · fold digest {} · watermark {}",
         account.code,
         account.name,
         ex.period,
@@ -2072,6 +2084,24 @@ pub(crate) fn render_balance_explanation(
         hex(&ex.fold_digest[..8]),
         ex.watermark.map_or("none".to_string(), |w| w.0.to_string())
     ));
+    out.line(match &closing {
+        None => format!(
+            "balance at the end of {}: not shown, because this capability cannot read the earlier periods it includes",
+            ex.period
+        ),
+        Some(rows) if rows.is_empty() => {
+            format!("balance at the end of {}: none, nothing is posted by then", ex.period)
+        }
+        Some(rows) => format!(
+            "balance at the end of {}, every earlier period included: {} (debits minus credits, as fa tb --period {} shows it)",
+            ex.period,
+            rows.iter()
+                .map(|[_, _, _, net]| net.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            ex.period
+        ),
+    });
     // Only an account no leg ever touched in this period is empty: a
     // reservation released since still has its legs and its history.
     if ex.contributions.is_empty() {

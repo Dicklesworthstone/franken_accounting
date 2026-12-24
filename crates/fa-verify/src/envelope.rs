@@ -46,6 +46,7 @@ pub const CUSTODY_DIGEST_DOMAIN: &[u8] = b"fa:custody:v1";
 pub const SUPPLEMENTAL_DIGEST_DOMAIN: &[u8] = b"fa:supplemental-evidence:v1";
 pub const ACCESS_EVENT_DIGEST_DOMAIN: &[u8] = b"fa:access-event-digest:v1";
 pub const REGISTER_CELL_DOMAIN: &[u8] = b"fa:register-cell:v1";
+pub const CLOSING_CELL_DOMAIN: &[u8] = b"fa:closing-balance-cell:v1";
 
 /// The entry classes that are book-scoped and undated (`SchemaControl`,
 /// `PolicyControl`, `TimeControl`, `SweepControl`, `ScheduleControl`,
@@ -1070,6 +1071,33 @@ fn register_cell_digest(
     )
 }
 
+/// The subject of a `ClosingBalance` claim: account, unit, entity and the
+/// last day the balance counts, each length-framed.
+fn closing_cell_digest(
+    account: u128,
+    unit_id: u32,
+    entity: Option<&[u8]>,
+    as_of_effective: i32,
+) -> [u8; 32] {
+    let entity_bytes = entity.map_or_else(|| vec![0], |e| [&[1], e].concat());
+    let entity_len = u32::try_from(entity_bytes.len())
+        .unwrap_or(u32::MAX)
+        .to_le_bytes();
+    hash_parts(
+        CLOSING_CELL_DOMAIN,
+        &[
+            &16u32.to_le_bytes(),
+            &account.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            &unit_id.to_le_bytes(),
+            &entity_len,
+            &entity_bytes,
+            &4u32.to_le_bytes(),
+            &as_of_effective.to_le_bytes(),
+        ],
+    )
+}
+
 fn non_empty_str<'a>(
     r: &mut Reader<'a>,
     max: usize,
@@ -1283,6 +1311,20 @@ fn attestation_parts(
                 r.fixed::<32>("register_equals.fold_digest")?;
                 expected_cell = Some(register_cell_digest(account, unit_id, period, entity));
             }
+            12 => {
+                let account = r.u128("closing_balance.account")?;
+                let unit_id = r.u32("closing_balance.unit_id")?;
+                let entity = if r.present("closing_balance.entity")? {
+                    Some(non_empty_str(&mut r, 64, "closing_balance.entity")?)
+                } else {
+                    None
+                };
+                r.i128("closing_balance.mantissa")?;
+                let as_of = r.i32("closing_balance.as_of_effective")?;
+                r.u64("closing_balance.evaluated_known_at")?;
+                r.fixed::<32>("closing_balance.fold_digest")?;
+                expected_cell = Some(closing_cell_digest(account, unit_id, entity, as_of));
+            }
             3 | 11 => {
                 if profile != 0 {
                     return Err(r.error("reconciled.profile", Reason::BadTag(profile)));
@@ -1304,7 +1346,7 @@ fn attestation_parts(
         let subject_bytes = r.fixed::<32>("attestation.subject")?;
         let valid_subject = match (claim_tag, subject_tag) {
             (2, 1) | (8, 2) | (5, 1) | (9, 1) | (10, 1) => true,
-            (4, 3) => expected_cell == Some(subject_bytes),
+            (4 | 12, 3) => expected_cell == Some(subject_bytes),
             (3, 1) | (11, 1) => expected_source
                 .as_ref()
                 .is_some_and(|source| source.manifest_oid == subject_bytes),
@@ -1326,7 +1368,7 @@ fn attestation_parts(
                     return Err(r.error("reconciled.evidence_refs", Reason::Unsorted));
                 }
             }
-        } else if claim_tag == 4 {
+        } else if matches!(claim_tag, 4 | 12) {
             let count = r.count(1024, 32, "attestation.evidence_refs")?;
             let mut prev: Option<[u8; 32]> = None;
             for _ in 0..count {
@@ -1733,6 +1775,53 @@ mod tests {
             effective_day: Some(20_527),
             account_vids: vec![5, 9],
             unit_ids: vec![1],
+        }
+    }
+
+    /// A `ClosingBalance` attestation (claim tag 12) whose subject is `cell`,
+    /// with `extra` after its evidence, and where its body ends.
+    fn closing_record(entity: Option<&str>, cell: [u8; 32], extra: &[u8]) -> (Vec<u8>, usize) {
+        let mut w = Writer::default();
+        w.u16(1).fixed(&[5; 16]).u8(12).u128(42).u32(1);
+        match entity {
+            None => w.u8(0),
+            Some(e) => w.u8(1).bytes(e.as_bytes()),
+        };
+        w.i128(-150_000).i32(20_543).u64(9).fixed(&[0x0f; 32]);
+        w.count(1).u8(3).fixed(&cell).u128(8);
+        w.count(1).fixed(&[1; 32]).fixed(extra);
+        let split = w.buf.len();
+        let digest = framed_digest(ATTESTATION_DIGEST_DOMAIN, &w.buf);
+        w.fixed(&digest).u8(0).u8(0).fixed(&[0x55; 32]);
+        (w.buf, split)
+    }
+
+    /// The cells are the ones fa-journal pins, from the `b3sum` program.
+    #[test]
+    fn a_closing_balance_attestation_is_admitted_only_over_its_own_cell() {
+        let hex = |s: &str| -> [u8; 32] {
+            std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        };
+        let us = hex("95fbcb4c72ba08b54d3ca274bffef1c3a9ff5d4b83f5c255f5e419b4ddda30c4");
+        let none = hex("77e9bea597b5181b2ea54206018627942781f76aaf1aebf4b31010cb65ba49bd");
+        let read = |(record, split): (Vec<u8>, usize)| {
+            envelope_of_record(KIND_ATTESTATION, &record, split, 9, 2)
+        };
+        for (entity, cell) in [(Some("US"), us), (None, none)] {
+            let envelope = read(closing_record(entity, cell, &[])).unwrap();
+            assert_eq!((envelope.kind, envelope.class), (KIND_ATTESTATION, 12));
+            assert_eq!(envelope.effective_day, None);
+        }
+        for (entity, cell, extra, what) in [
+            (Some("US"), none, &[][..], "attestation.subject"),
+            (None, us, &[], "attestation.subject"),
+            (Some("US"), us, &[0], "attestation.body"),
+            (Some(""), us, &[], "closing_balance.entity"),
+        ] {
+            match read(closing_record(entity, cell, extra)) {
+                Err(RecordError::Decode(e)) => assert_eq!(e.what, what),
+                other => panic!("{entity:?} {what}: {other:?}"),
+            }
         }
     }
 

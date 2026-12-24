@@ -706,10 +706,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         .map_err(KernelError::from)?
         .filter(|row| row.labels.contains(&label::PERIOD))
     else {
-        return Ok(Err(refusal(
-            format!("unknown period `{period}` at sequence {}", at.0),
-            "name a period of the book's calendar (fa period list)",
-        )));
+        return Ok(Err(fa_journal::Refusal::unknown_period(period, at)));
     };
     let period_row = PeriodRow::decode(&period_row)?;
     let through = DateDay(
@@ -1902,10 +1899,7 @@ fn reconcile_book_to_book_at<V: Vfs + Clone>(
                 .map_err(KernelError::from)?
                 .filter(|row| row.labels.contains(&label::PERIOD))
             else {
-                return Ok(Err(refusal_book_to_book(
-                    format!("unknown period `{p}` at sequence {}", at.0),
-                    "name a period of the adjustment-layer book's calendar (fa period list)",
-                )));
+                return Ok(Err(fa_journal::Refusal::unknown_period(p, at)));
             };
             let period_row = PeriodRow::decode(&period_row)?;
             let day = DateDay(

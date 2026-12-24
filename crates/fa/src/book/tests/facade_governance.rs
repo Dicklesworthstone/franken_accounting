@@ -580,17 +580,21 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
     assert!(
         matches!(
             refused,
-            BookError::Registers(fa_registers::RegisterError::InvalidSelection(_))
+            BookError::Registers(fa_registers::RegisterError::Missing(_))
         ),
         "{refused}"
     );
-    assert_eq!(refused.exit(), fa_journal::exit::USAGE);
+    assert_eq!(refused.exit(), fa_journal::exit::REFUSAL);
+    assert_eq!(
+        refused.refusal().map(|r| r.code),
+        Some(fa_journal::refusal::code::UNKNOWN_ACCOUNT)
+    );
     let historical_items = book.open_items_report(&read_cap, Some(cash), Some(before_chart));
     assert!(matches!(
         historical_items,
-        Err(BookError::Registers(
-            fa_registers::RegisterError::InvalidSelection(_)
-        ))
+        Err(BookError::Registers(fa_registers::RegisterError::Missing(
+            _
+        )))
     ));
     for selection in [
         crate::ReportSelection::ExplainBalance {
@@ -603,9 +607,9 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
     ] {
         assert!(matches!(
             book.certify_report(&read_cap, selection, Some(before_chart)),
-            Err(BookError::Registers(
-                fa_registers::RegisterError::InvalidSelection(_)
-            ))
+            Err(BookError::Registers(fa_registers::RegisterError::Missing(
+                _
+            )))
         ));
     }
     let empty_items = book

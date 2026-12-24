@@ -493,19 +493,19 @@ flags = ["--kind", "--mime", "--grade", "--signer-key", "--signature", "--connec
 switches = ["--dry-run"]
 events = ["document", "document_read", "redacted_view_derived", "document_disclosure_exported", "custody_transferred", "custody_chain", "legal_hold_placed", "legal_hold_release_planned", "legal_hold_released", "legal_hold", "legal_holds", "party_hold_workpaper", "attestation_recorded", "evidence_attached", "document_extracted", "import_recorded", "import_receipt", "documents", "document_shown", "retention_policy_planned", "retention_policy_activated", "retention_policies", "retention_cut_evaluated", "retention_cadence_checked", "external_evidence_policy_planned", "external_evidence_policy_activated", "external_evidence_policy_detail"]
 exits = [0, 2, 3, 4, 5, 6, 7, 8]
-usage = ["document add <file|-> [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload] [--signer-key <64-hex> --signature <128-hex>] [--connector <name:version> --transcript <text> [--digest <64-hex>]]", "document read <oid> [--out <new-file>] [--grant <op>]...", "document redact <oid> [--grant privileged]", "document disclose <oid> [--chunk <idx>]... [--out <new-file>]", "document custody <oid> [--to <principal>]", "document erase <subject-vid|oid> [--grant erase]", "document hold place --authority <document-oid> (--subject <vid|oid>... | --through HEAD|<seq> | --scope party:<code|vid> --purpose <text> [--coverage snapshot|continuing] [--as-known-at HEAD|<seq>]) [--effective YYYY-MM-DD] [--description <text>] [--key K]   (--through holds every entry, document and party recorded at or before that sequence, a book-scope hold (plan §15.6); --scope book is --through HEAD; --scope party:<code|vid> resolves the deterministic party-evidence-closure:v1 set of cited entries, supersession chains, bank matches/statements, supplemental evidence and documents without widening into unrelated parties, and requires whole-book reach before lookup; a preserve-only capability without read commits the hold without disclosing subject IDs)", "document hold release <hold-vid> [--effective YYYY-MM-DD] [--key K] [--dry-run | --plan-out <new-file> | --plan <file|-> --approval <vid>...]", "document hold show <hold-vid>", "document hold list --subject <vid|oid>   (the holds active on one subject, ascending; what blocks its erasure)", "document hold workpaper <hold-vid> [--as-known-at HEAD|<seq>] [--interpretation <text>]   (replayable investigator workpaper separating reach_rule, observed_facts with durable AccessEvent read trail, and interpretation; requires whole-book read and records an AccessEvent before observation)", "document attest review <oid> [--against <oid>]... [--sign-key <key file>]   (every attest form takes --sign-key: a principal that registered a signing key signs its attestations with its current key file, read by the client and never routed through fad; plan §14.5)", "document attest manual --intent <file.json|-> --reason <name|code> --statement <text> [--plan-out <new-file>]", "document attest manual --review <file|hex|-> --digest <review_digest> --reason <name|code> --statement <text>   (fa-kokk: the ManualAssertion over the retained sealed proposal of fa post --review-only|--review-out, the proposal_digest fa approve --proposal binds, so fa post --review <file|hex> --digest <review_digest> --approval <vid> commits one entry carrying both; the review supplies the whole proposal, so no --intent or --plan-out)", "document attest confirmed <oid> --party <code> --balance \"<amount> <UNIT>\" --as-of YYYY-MM-DD   (plan §11.12, AS 2310: the auditor's Confirmed attestation over a Confirmation document, what the party confirmed; needs produce; one per document. An engagement judges it audit-grade only when its firm principal received the document)", "document attest represented <oid> --claim <text>... --as-of YYYY-MM-DD   (plan §11.12, AS 2805: management's Represented attestation over a Representation letter, each claim sealed under the book key; needs approve, which no Agent holds; one per letter)", "document attest register-equals [<attestation-vid> | --account <code> --period <code> [--unit <CODE>] [--entity <id>] [--evidence <oid>]... [--as-known-at HEAD|<seq>]]", "document attach <entry-vid|E:vid> --evidence <oid>[:role]...   (AttachEvidence, plan §9.2: documents that support a committed entry, recorded after it; the entry never changes, fa explain evidence lists the supplement, and the same attachment again is the recorded one)", "document extract <oid> [--tool pdf-text|focr|fw] [--kind <Kind>]   (plan §9.1: the source's text as a derived text document whose bytes bind the source oid. pdf-text, the default, reads a PDF's text layer deterministically, so the same source gives the same document; focr OCRs an image or scan and fw transcribes audio, the owner's tools run as subprocesses (replayable false; not installed is exit 4). Uploaded and graded like document add, by who runs it; the kind defaults to the source's; fa document read shows the text and its lineage)", "document import run [--source Connector|Upload|Email:<id>|Scan:<dev>] --file <file|->... [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload] [--date YYYY-MM-DD] [--description <text>] [--key K]", "document import receipt <run-vid> [--evidence <oid>]...", "document list [--kind <Kind>] [--as-known-at HEAD|<seq>]   (every held document as public metadata: oid, kind, media type, grade, size, commitment, recorded sequence; never the bytes)", "document extract <oid> [--kind <Kind>]   (plan §9.1: the PDF's text layer as a derived text document whose bytes bind the source oid; deterministic, so the same source gives the same document; uploaded and graded like document add, by who runs it; the kind defaults to the source's; fa document read shows the text and its lineage)", "document show <oid>   (plan §13.2 fa doc show: one held document at the head, its list metadata with its custody chain, the legal holds active on it and its Bates range in every matter that produced it; never the bytes)", "document retention activate (--authority <document-oid> (--scope book|class:<EntryClass>|kind:<DocumentKind> | --subject <vid|oid>...) (--floor-days <N> | --floor-commits <N>) --from YYYY-MM-DD [--to YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] | --plan <file|-> --approval <vid> --approval <vid>)   (plan §8.5: two-person PolicyControl activation of a retention floor citing a held authority Document under rule_change)", "document retention list   (every active retention policy at current head)", "document retention cut <subject-vid|oid> --seq <commit-seq> --day YYYY-MM-DD [--dry-run]   (under erase authority, preview the candidate against active holds and retention floors with --dry-run. A hold refuses FA-REF-117 and a floor refuses FA-REF-199. An actual cut still requires substrate erasure support, FA-REF-088.)", "document retention cadence --cadence-commits <N> [--cadence-days <N>]   (check whether checkpoint cadence satisfies every active retention floor; refuses FA-REF-200 when cadence exceeds a floor)", "document external-policy-set --mode ByReferenceOnly|RetainCanonicalBytes --authority <64-hex-document-oid> --reason <text> [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --as <human> | document external-policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --as <human>   (plan §9.2, FA-INV-05.by-reference-downgrade, fa-oimc: dual-Human PolicyControl activation or restoration of book-level external evidence mode citing a held authority document)", "document external-policy-show [--as-known-at HEAD|<seq>]   (Doctrine-8 capability-admitted read of the active book-level ExternalEvidencePolicy at HEAD or a recorded sequence; defaults to RetainCanonicalBytes before activation)", "document add-by-reference (<file|-> | --doc-commit <64-hex> --size <bytes>) [--store <id|name>] [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload]   (plan §9.2, FA-INV-05.by-reference-downgrade: record an external document by commitment/locator reference without local blob retention; refused FA-REF-212 unless ByReferenceOnly is active, and dependent certificates downgrade to VerifiableIfArtifactsSupplied)"]
+usage = ["document add <file|-> [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload] [--signer-key <64-hex> --signature <128-hex>] [--connector <name:version> --transcript <text> [--digest <64-hex>]]", "document read <oid> [--out <new-file>] [--grant <op>]...", "document redact <oid> [--grant privileged]", "document disclose <oid> [--chunk <idx>]... [--out <new-file>]", "document custody <oid> [--to <principal>]", "document erase <subject-vid|oid> [--grant erase]", "document hold place --authority <document-oid> (--subject <vid|oid>... | --through HEAD|<seq> | --scope party:<code|vid> --purpose <text> [--coverage snapshot|continuing] [--as-known-at HEAD|<seq>]) [--effective YYYY-MM-DD] [--description <text>] [--key K]   (--through holds every entry, document and party recorded at or before that sequence, a book-scope hold (plan §15.6); --scope book is --through HEAD; --scope party:<code|vid> resolves the deterministic party-evidence-closure:v1 set of cited entries, supersession chains, bank matches/statements, supplemental evidence and documents without widening into unrelated parties, and requires whole-book reach before lookup; a preserve-only capability without read commits the hold without disclosing subject IDs)", "document hold release <hold-vid> [--effective YYYY-MM-DD] [--key K] [--dry-run | --plan-out <new-file> | --plan <file|-> --approval <vid>...]", "document hold show <hold-vid>", "document hold list --subject <vid|oid>   (the holds active on one subject, ascending; what blocks its erasure)", "document hold workpaper <hold-vid> [--as-known-at HEAD|<seq>] [--interpretation <text>]   (replayable investigator workpaper separating reach_rule, observed_facts with durable AccessEvent read trail, and interpretation; requires whole-book read and records an AccessEvent before observation)", "document attest review <oid> [--against <oid>]... [--sign-key <key file>]   (every attest form takes --sign-key: a principal that registered a signing key signs its attestations with its current key file, read by the client and never routed through fad; plan §14.5)", "document attest manual --intent <file.json|-> --reason <name|code> --statement <text> [--plan-out <new-file>]", "document attest manual --review <file|hex|-> --digest <review_digest> --reason <name|code> --statement <text>   (fa-kokk: the ManualAssertion over the retained sealed proposal of fa post --review-only|--review-out, the proposal_digest fa approve --proposal binds, so fa post --review <file|hex> --digest <review_digest> --approval <vid> commits one entry carrying both; the review supplies the whole proposal, so no --intent or --plan-out)", "document attest confirmed <oid> --party <code> --balance \"<amount> <UNIT>\" --as-of YYYY-MM-DD   (plan §11.12, AS 2310: the auditor's Confirmed attestation over a Confirmation document, what the party confirmed; needs produce; one per document. An engagement judges it audit-grade only when its firm principal received the document)", "document attest represented <oid> --claim <text>... --as-of YYYY-MM-DD   (plan §11.12, AS 2805: management's Represented attestation over a Representation letter, each claim sealed under the book key; needs approve, which no Agent holds; one per letter)", "document attest register-equals [<attestation-vid> | --account <code> --period <code> [--unit <CODE>] [--entity <id>] [--evidence <oid>]... [--as-known-at HEAD|<seq>]]   (records the account's movement in that one period as the book has it; fa assert-balance records a closing balance. With an attestation vid it re-checks either kind)", "document attach <entry-vid|E:vid> --evidence <oid>[:role]...   (AttachEvidence, plan §9.2: documents that support a committed entry, recorded after it; the entry never changes, fa explain evidence lists the supplement, and the same attachment again is the recorded one)", "document extract <oid> [--tool pdf-text|focr|fw] [--kind <Kind>]   (plan §9.1: the source's text as a derived text document whose bytes bind the source oid. pdf-text, the default, reads a PDF's text layer deterministically, so the same source gives the same document; focr OCRs an image or scan and fw transcribes audio, the owner's tools run as subprocesses (replayable false; not installed is exit 4). Uploaded and graded like document add, by who runs it; the kind defaults to the source's; fa document read shows the text and its lineage)", "document import run [--source Connector|Upload|Email:<id>|Scan:<dev>] --file <file|->... [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload] [--date YYYY-MM-DD] [--description <text>] [--key K]", "document import receipt <run-vid> [--evidence <oid>]...", "document list [--kind <Kind>] [--as-known-at HEAD|<seq>]   (every held document as public metadata: oid, kind, media type, grade, size, commitment, recorded sequence; never the bytes)", "document extract <oid> [--kind <Kind>]   (plan §9.1: the PDF's text layer as a derived text document whose bytes bind the source oid; deterministic, so the same source gives the same document; uploaded and graded like document add, by who runs it; the kind defaults to the source's; fa document read shows the text and its lineage)", "document show <oid>   (plan §13.2 fa doc show: one held document at the head, its list metadata with its custody chain, the legal holds active on it and its Bates range in every matter that produced it; never the bytes)", "document retention activate (--authority <document-oid> (--scope book|class:<EntryClass>|kind:<DocumentKind> | --subject <vid|oid>...) (--floor-days <N> | --floor-commits <N>) --from YYYY-MM-DD [--to YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] | --plan <file|-> --approval <vid> --approval <vid>)   (plan §8.5: two-person PolicyControl activation of a retention floor citing a held authority Document under rule_change)", "document retention list   (every active retention policy at current head)", "document retention cut <subject-vid|oid> --seq <commit-seq> --day YYYY-MM-DD [--dry-run]   (under erase authority, preview the candidate against active holds and retention floors with --dry-run. A hold refuses FA-REF-117 and a floor refuses FA-REF-199. An actual cut still requires substrate erasure support, FA-REF-088.)", "document retention cadence --cadence-commits <N> [--cadence-days <N>]   (check whether checkpoint cadence satisfies every active retention floor; refuses FA-REF-200 when cadence exceeds a floor)", "document external-policy-set --mode ByReferenceOnly|RetainCanonicalBytes --authority <64-hex-document-oid> --reason <text> [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --as <human> | document external-policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --as <human>   (plan §9.2, FA-INV-05.by-reference-downgrade, fa-oimc: dual-Human PolicyControl activation or restoration of book-level external evidence mode citing a held authority document)", "document external-policy-show [--as-known-at HEAD|<seq>]   (Doctrine-8 capability-admitted read of the active book-level ExternalEvidencePolicy at HEAD or a recorded sequence; defaults to RetainCanonicalBytes before activation)", "document add-by-reference (<file|-> | --doc-commit <64-hex> --size <bytes>) [--store <id|name>] [--kind Invoice] [--mime application/pdf] [--grade AgentUpload|HumanUpload]   (plan §9.2, FA-INV-05.by-reference-downgrade: record an external document by commitment/locator reference without local blob retention; refused FA-REF-212 unless ByReferenceOnly is active, and dependent certificates downgrade to VerifiableIfArtifactsSupplied)"]
 example = "fa document add invoice.pdf --kind Invoice --mime application/pdf --grade HumanUpload --book ./books/myco --json"
 
 [[verb]]
 name = "assert-balance"
-summary = "Assert a balance (plan §9.4, Appendix B AssertBalance): plain-text accounting's balance assertion as a RegisterEquals attestation. The asserted amount is the cell's net at the period's end; an assertion equal to the fold is recorded, any other is refused naming both amounts."
+summary = "Assert a balance (plan §9.4, Appendix B AssertBalance): plain-text accounting's balance assertion as an attestation. The asserted amount is the balance fa tb --period shows for the account, at the end of the period's last day; with --activity, the period's movement. An assertion equal to the fold is recorded, any other is refused naming both amounts."
 writes = true
 subcommands = []
 flags = ["--account", "--period", "--balance", "--entity", "--evidence", "--as-known-at", "--grant", "--sign-key"]
-switches = []
+switches = ["--activity"]
 events = ["attestation_recorded"]
 exits = [0, 2, 3, 4, 5, 6, 7]
-usage = ["assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\" [--entity <id>] [--evidence <oid>]... [--as-known-at HEAD|<seq>]", "The amount is the cell's net, debits minus credits, at the period's last day (a credit balance is negative: Cash credited 1500.00 asserts \"-1500.00 USD\"); its unit names the cell. The RegisterEquals law folds the cell again: an equal assertion records an attestation bound to the fold digest at its sequence, and any other is refused FA-REF-140 (exit 3) naming both amounts and the difference, writing nothing. Needs reconcile. Re-check a recorded assertion later with fa document attest register-equals <attestation-vid>; fa procedure run recon.assertion_drift reports assertions a later entry made stale."]
+usage = ["assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\" [--activity] [--entity <id>] [--evidence <oid>]... [--as-known-at HEAD|<seq>]", "The amount is the net, debits minus credits, that fa tb --period shows: the account's balance at the end of the period's last day, every earlier period included (a credit balance is negative: Cash credited 1500.00 asserts \"-1500.00 USD\"); its unit names the cell. With --activity it is what fa tb --period --activity nets to: the movement of that period alone. The book is folded again: an equal assertion records an attestation (ClosingBalance, or RegisterEquals with --activity) bound to the fold digest at its sequence, and any other is refused FA-REF-140 (exit 3) naming both amounts and the difference, writing nothing. Needs reconcile. Re-check a recorded assertion later with fa document attest register-equals <attestation-vid>; fa procedure run recon.assertion_drift reports assertions a later entry made stale."]
 example = "fa assert-balance --account 1000 --period FY2026-P03 --balance \"-1500.00 USD\" --evidence <statement oid> --book ./books/myco --json"
 
 [[verb]]
@@ -1226,6 +1226,117 @@ expands = ["sample", "uniform"]
 [[alias]]
 name = "sweep now"
 expands = ["schedule", "sweep"]
+
+# Words people and agents type first for something `fa` calls by another name
+# (plan §15.3, fa-r8zg.48). The usage error names `command`; nothing runs.
+# Looked up before the nearest spelling, two words before one. A word belongs
+# here only while it is neither a verb nor an alias, and `command` must name a
+# registered verb, subcommand and flags. A writing command keeps a
+# <placeholder>, so it cannot run as printed.
+[[first_guess]]
+words = ["init", "setup", "create book", "new book"]
+command = "fa book create --book <dir> --name \"My Co\""
+
+[[first_guess]]
+words = ["status", "overview", "dashboard"]
+command = "fa triage"
+
+[[first_guess]]
+words = ["version"]
+command = "fa --version"
+
+[[first_guess]]
+words = ["accounts", "list accounts", "show accounts", "chart-of-accounts", "coa"]
+command = "fa chart list"
+
+[[first_guess]]
+words = ["add account", "create account", "new account"]
+command = "fa chart open <account.json> --opened <YYYY-MM-DD>"
+
+[[first_guess]]
+words = ["periods", "list periods"]
+command = "fa period list"
+
+[[first_guess]]
+words = ["ledger", "general-ledger"]
+command = "fa gl detail --account <code> --from <YYYY-MM-DD> --to <YYYY-MM-DD>"
+
+[[first_guess]]
+words = ["balances", "list balances", "show balances"]
+command = "fa tb --period <code>"
+
+[[first_guess]]
+words = ["balance-sheet", "bs"]
+command = "fa statement balance-sheet --for <period>"
+
+[[first_guess]]
+words = ["income-statement", "profit-and-loss", "pnl"]
+command = "fa statement income-statement --for <period>"
+
+[[first_guess]]
+words = ["journal-entry", "add entry", "new entry", "create entry", "transaction", "add transaction"]
+command = "fa post --intent <entry.json> --evidence <document>"
+
+[[first_guess]]
+words = ["entries", "list entries", "transactions", "list transactions"]
+command = "fa search <words> --kind entry"
+
+# Nothing recorded is changed or removed: a correction is a new entry.
+[[first_guess]]
+words = ["undo", "void", "delete", "remove"]
+command = "fa reverse <entry> --reason <code>"
+
+[[first_guess]]
+words = ["edit", "amend", "correct"]
+command = "fa replace <entry> --reason <code> --intent <corrected.json> --evidence <document>"
+
+[[first_guess]]
+words = ["customers", "vendors", "suppliers", "parties"]
+command = "fa party list"
+
+[[first_guess]]
+words = ["users", "list users", "permissions", "tokens"]
+command = "fa capability list"
+
+[[first_guess]]
+words = ["upload", "add document", "upload document"]
+command = "fa document add <file>"
+
+[[first_guess]]
+words = ["check", "validate"]
+command = "fa verify book"
+
+[[first_guess]]
+words = ["investigate", "forensics"]
+command = "fa robot-docs investigate --json"
+
+[[first_guess]]
+words = ["ingest", "intake"]
+command = "fa robot-docs investigate intake --json"
+
+[[first_guess]]
+words = ["reconcile"]
+command = "fa robot-docs investigate reconcile --json"
+
+[[first_guess]]
+words = ["drill"]
+command = "fa robot-docs investigate trace --json"
+
+[[first_guess]]
+words = ["history"]
+command = "fa robot-docs investigate history --json"
+
+[[first_guess]]
+words = ["resume"]
+command = "fa robot-docs investigate resume --json"
+
+[[first_guess]]
+words = ["commands", "docs"]
+command = "fa robot-docs commands --json"
+
+[[first_guess]]
+words = ["schema"]
+command = "fa robot-docs schema --json"
 
 # Operations that cannot be undone in practice (plan §15.3, Appendix D
 # FA-REF-007). Without --yes, or a --plan file naming the exact proposal,
@@ -2903,8 +3014,8 @@ fields = ["found:bool", "vid:string", "class:string?", "effective_date:date?", "
 [[event]]
 name = "balance_explained"
 book = true
-doc = "A leaf account's register cells in one period at the `known_at` snapshot: the cells (one per unit, both columns), the fold they belong to (its digest and watermark), every contributing leg with its entry and recorded sequence, and the cells' known-at history. The legs re-add to the cells exactly or the command fails. With --certify, `certificate` identifies the retained native-read certificate emitted next; otherwise it is null."
-fields = ["account:string", "account_vid:hex", "name:string", "type:string", "period:string", "known_at:seq", "watermark:seq?", "fold_digest:hex", "certificate:hex?", "cells:[explained_cell]", "contributions:[contribution]", "history:[cell_change]", "last_changed_at:seq?"]
+doc = "A leaf account's register cells in one period at the `known_at` snapshot: the cells (one per unit, both columns), the fold they belong to (its digest and watermark), every contributing leg with its entry and recorded sequence, and the cells' known-at history. The legs re-add to the cells exactly or the command fails. The cells are the period's movement; `closing` is the account's balance at the end of the period, as fa tb --period shows it. `closing` is null when the capability may not read the earlier periods it includes, and no certificate covers it. With --certify, `certificate` identifies the retained native-read certificate emitted next; otherwise it is null."
+fields = ["account:string", "account_vid:hex", "name:string", "type:string", "period:string", "known_at:seq", "watermark:seq?", "fold_digest:hex", "certificate:hex?", "cells:[explained_cell]", "closing:[closing_cell]?", "contributions:[contribution]", "history:[cell_change]", "last_changed_at:seq?"]
 
 [[event]]
 name = "balance_page"
@@ -3036,7 +3147,7 @@ fields = ["hold_vid:hex", "workpaper_digest:hex", "reach_rule:object", "observed
 [[event]]
 name = "attestation_recorded"
 book = true
-doc = "A journaled attestation vertex (`Reviewed`, `ManualAssertion`, `RegisterEquals`, `Confirmed` or `Represented`, plan §9.3–§9.4, §11.12) or its live holds evaluation."
+doc = "A journaled attestation vertex (`Reviewed`, `ManualAssertion`, `ClosingBalance`, `RegisterEquals`, `Confirmed` or `Represented`, plan §9.3–§9.4, §11.12) or its live holds evaluation. A `ClosingBalance` states an account's balance at the end of a day; a `RegisterEquals` states one period's movement."
 fields = ["attestation_vid:hex", "claim:string", "subject:hex", "signed_digest:hex?", "recorded_at:seq", "already_recorded:bool", "holds:bool?"]
 
 [[event]]
@@ -4334,6 +4445,11 @@ fields = ["dimension:int", "value:hex"]
 name = "explained_cell"
 doc = "The account's cell in one unit: the posted column and the pending column."
 fields = ["unit:string", "debits:amount", "credits:amount", "net:amount", "entry_count:int", "debits_pending:amount", "credits_pending:amount", "pending_count:int"]
+
+[[shape]]
+name = "closing_cell"
+doc = "The account's posted balance in one unit at the end of the period, every earlier period included. `net` is debits minus credits."
+fields = ["unit:string", "debits:amount", "credits:amount", "net:amount"]
 
 [[shape]]
 name = "balance_leg_ref"
@@ -6253,9 +6369,9 @@ verb = "assert-balance"
 subcommands = []
 positionals = []
 flags = ["--account", "--period", "--balance", "--entity", "--evidence", "--as-known-at"]
-switches = []
+switches = ["--activity"]
 required = ["--account", "--period", "--balance"]
-dont = ["Don't assert a number you want to be true: the law folds the cell and refuses any other amount (FA-REF-140), writing nothing.", "Don't flip the sign of a credit balance: the amount is debits minus credits, so a credited cash account is negative."]
+dont = ["Don't assert a number you want to be true: the law folds the book and refuses any other amount (FA-REF-140), writing nothing.", "Don't flip the sign of a credit balance: the amount is debits minus credits, so a credited cash account is negative.", "Don't pass activity for a bank statement's closing balance: activity asserts only what the period moved the account by."]
 mistakes = ["A JSON number in balance: write \"-1500.00 USD\".", "Asserting a summary account: assert each leaf's cell."]
 
 [[mcp.tool]]

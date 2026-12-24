@@ -5727,10 +5727,11 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
     ok(&["checkpoint", "create", "--grant", "witness"]);
 
     // 3. Historical `fa diff` at pre-cutover `--to` preserves "EUR" without "EUR@v0".
+    let before_post = (seq_after_post.parse::<u64>().expect("a sequence") - 1).to_string();
     let hist_diff = ok(&[
         "diff",
         "--from",
-        "1",
+        &before_post,
         "--to",
         &seq_after_post,
         "--period",

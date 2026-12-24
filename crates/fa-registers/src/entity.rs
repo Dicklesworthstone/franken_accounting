@@ -16,10 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa_journal::KernelError;
+use fa_journal::attestation::ClosingBalanceClaim;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::entity::leg_entity;
-use fa_journal::genesis::{BookContext, BookSpec, read_book_spec_at};
+use fa_journal::genesis::{BookContext, BookSpec, UnitPolicy, read_book_spec_at};
+use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::rows::AccountRow;
+use fa_journal::{KernelError, admits_unit};
+use fa_model::symbols::label;
 use fa_model::{AccountType, Entry, EntryClass, LegPayload, Writer};
 use fa_money::{Amount, Side, UnitId};
 use fa_time::DateDay;
@@ -33,6 +37,8 @@ use crate::{
 };
 
 pub const ENTITY_FOLD_DIGEST_DOMAIN: &[u8] = b"fa:register-entity-fold:v1";
+/// Domain of the digest a `ClosingBalance` claim binds.
+pub const ENTITY_STOCK_DIGEST_DOMAIN: &[u8] = b"fa:register-entity-stock:v1";
 
 /// A register cell one dimension finer than [`crate::CellKey`]: the legal
 /// entity the legs belong to (`None` in a book that declares none).
@@ -221,7 +227,7 @@ fn digest_of(
     Ok(h.finalize().0)
 }
 
-fn book_spec<V: asupersync::fs::Vfs + Clone>(
+pub(crate) fn book_spec<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     at: CommitSeq,
 ) -> Result<BookSpec, RegisterError> {
@@ -404,6 +410,17 @@ pub fn stock_by_entity<V: asupersync::fs::Vfs + Clone>(
     day: DateDay,
     known_at: Option<CommitSeq>,
 ) -> Result<EntityStock, RegisterError> {
+    stock_fold(db, book, day, known_at, |_, _, _| Ok(()))
+}
+
+/// [`stock_by_entity`], showing `visit` each entry it folds, in fold order.
+fn stock_fold<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    day: DateDay,
+    known_at: Option<CommitSeq>,
+    mut visit: impl FnMut(&BookSpec, (VId, CommitSeq), &Entry) -> Result<(), RegisterError>,
+) -> Result<EntityStock, RegisterError> {
     let seq = resolve_known_at(db, known_at)?;
     let spec = book_spec(db, seq)?;
     let mut sums = EntitySums::new();
@@ -423,6 +440,7 @@ pub fn stock_by_entity<V: asupersync::fs::Vfs + Clone>(
             &[],
             Some(day),
         )?;
+        visit(&spec, (*vid, *recorded_at), entry)?;
     }
     Ok(EntityStock {
         known_at: seq,
@@ -633,10 +651,11 @@ pub fn verify_entities<V: asupersync::fs::Vfs + Clone>(
     })
 }
 
-/// A balance assertion (plan §9.4 `RegisterEquals`): the posted net of one
-/// per-entity cell, in debit sign, bound to the fold digest at the sequence
-/// it was evaluated at — immutable, so it can never become false; drift is
-/// a separate head-following comparison.
+/// A `RegisterEquals` claim (plan §9.4): the posted net of one per-entity
+/// cell, in debit sign: what one period moved the account by, not its balance
+/// ([`closing_balance`] evaluates that). Bound to the fold digest at the
+/// sequence it was evaluated at — immutable, so it can never become false;
+/// drift is a separate head-following comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterEquals {
     pub cell_key: EntityCellKey,
@@ -658,28 +677,358 @@ fn net_of(fold: &EntityFold, key: &EntityCellKey) -> Result<i128, RegisterError>
     }
 }
 
+/// The cell a claim for `key` is about, in the book as known at `at`: an
+/// account that is or was a posting leaf, a unit it accepts, and the entity
+/// its legs carry. A leg of a
+/// book that declares entities always belongs to one, so a key naming none
+/// means the only one, and is refused where there are several. A key no leg
+/// can have is refused, never folded: it would net to zero, and "0.00" would
+/// be true of any account (fa-wuvw).
+fn claimable_cell<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    key: &EntityCellKey,
+    at: CommitSeq,
+) -> Result<EntityCellKey, RegisterError> {
+    let (_, entity) = claimable(
+        db,
+        book,
+        key.account,
+        UnitId(key.unit_id),
+        key.entity.as_deref(),
+        at,
+    )?;
+    Ok(EntityCellKey {
+        entity,
+        ..key.clone()
+    })
+}
+
+/// [`claimable_cell`]'s rule for any claim about `account` in `unit`: the
+/// account, and the entity its legs carry when `entity` is asked for.
+fn claimable<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    account: VId,
+    unit: UnitId,
+    entity: Option<&str>,
+    at: CommitSeq,
+) -> Result<(AccountRow, Option<String>), RegisterError> {
+    let refuse = |refusal| RegisterError::Missing(Box::new(refusal));
+    let row = db
+        .vertex_at(account, at)?
+        .filter(|row| row.labels.contains(&label::ACCOUNT))
+        .ok_or_else(|| refuse(Refusal::unknown_account(account, at)))?;
+    let account = AccountRow::decode(&row)?;
+    // A leaf promoted to a summary keeps the postings it had, and the trial
+    // balance keeps showing them under its own code.
+    let was_leaf = AccountEffectivity::decode_from_row(&row)?
+        .promoted_on
+        .is_some();
+    if !account.is_leaf && !was_leaf {
+        return Err(refuse(
+            Refusal::new(
+                code::NOT_A_LEAF,
+                exit::REFUSAL,
+                format!(
+                    "account {} {} is a summary account: no entry posts to it, so it has no balance of its own to assert",
+                    account.code, account.name
+                ),
+                "plan §4.3 (only leaves accept legs); §9.4 (a RegisterEquals names one register cell)",
+                format!(
+                    "assert the balance of a leaf under `{}` (fa chart list --json lists them)",
+                    account.code
+                ),
+            )
+            .at("account", account.code.clone()),
+        ));
+    }
+    if !admits_unit(book, &account, unit) {
+        let mut posted = book.unit_code(unit);
+        let accepted = match account.unit_policy {
+            // Two precision versions of one unit share a code: name both.
+            UnitPolicy::Single(only) if book.unit_code(only) == posted => {
+                posted = versioned(book, unit);
+                versioned(book, only)
+            }
+            UnitPolicy::Single(only) => book.unit_code(only),
+            UnitPolicy::AnyCurrency => "any currency".to_string(),
+            UnitPolicy::AnyUnit => "any unit".to_string(),
+        };
+        return Err(refuse(
+            Refusal::new(
+                code::UNIT_POLICY,
+                exit::REFUSAL,
+                format!(
+                    "account {} {} accepts {accepted}: no entry posts {posted} to it, so it has no such balance to assert",
+                    account.code, account.name
+                ),
+                "plan §4.3 unit_policy; §9.4 (a RegisterEquals names one register cell)",
+                format!("assert the balance in a unit the account accepts ({accepted})"),
+            )
+            .at("account", account.code.clone()),
+        ));
+    }
+    let spec = book_spec(db, at)?;
+    let codes: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+    let entity = match (entity, codes.as_slice()) {
+        (None, []) => None,
+        (None, [only]) => Some((*only).to_string()),
+        (None, several) => {
+            return Err(refuse(
+                Refusal::new(
+                    code::DIMENSION_MISSING,
+                    exit::REFUSAL,
+                    format!(
+                        "account {} {}: this book declares {} legal entities ({}), so a balance is asserted for one of them",
+                        account.code,
+                        account.name,
+                        several.len(),
+                        several.join(", ")
+                    ),
+                    "plan §4.1, §5.2 (legal_entity is a mandatory balancing dimension in a multi-entity book); §9.4",
+                    format!("name the legal entity: --entity {}", several.join(" or --entity ")),
+                )
+                .at("account", account.code.clone()),
+            ));
+        }
+        (Some(named), declared) if declared.contains(&named) => Some(named.to_string()),
+        (Some(named), declared) => {
+            return Err(refuse(Refusal::undeclared_entity(named, declared)));
+        }
+    };
+    Ok((account, entity))
+}
+
+/// A unit's code with its version ("USD@v0"), as `Amount::parse` reads it.
+fn versioned(book: &BookContext, unit: UnitId) -> String {
+    book.units.get(unit).map_or_else(
+        || book.unit_code(unit),
+        |u| format!("{}@v{}", u.code, u.version),
+    )
+}
+
+/// Evaluate a `ClosingBalance` claim (plan §9.4, fa-doxv): what `account`
+/// holds in `unit` for `entity` at the end of `day`, as known at `known_at`
+/// (head when `None`): debits minus credits of every posting effective on or
+/// before `day`, the net [`crate::balance_as_of`] shows. Postings in an
+/// earlier precision version of `unit` count at their exact scale conversion,
+/// as they do in a trial balance; postings in a later one cannot be stated in
+/// `unit`, so the claim is refused rather than made without them.
+pub fn closing_balance<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    account: VId,
+    unit: UnitId,
+    entity: Option<&str>,
+    day: DateDay,
+    known_at: Option<CommitSeq>,
+) -> Result<ClosingBalanceClaim, RegisterError> {
+    let at = resolve_known_at(db, known_at)?;
+    let (row, entity) = claimable(db, book, account, unit, entity, at)?;
+    let mut legs = [0u8; 32];
+    let stock = stock_fold(
+        db,
+        book,
+        day,
+        Some(at),
+        |spec, (vid, recorded_at), entry| {
+            legs = fold_entity_entry_contributions(legs, spec, recorded_at, vid, entry)?;
+            Ok(())
+        },
+    )?;
+    let code_of = |u: UnitId| book.units.get(u).map(|u| u.code.as_str());
+    let mut net = 0i128;
+    for cell in &stock.cells {
+        let held = UnitId(cell.unit_id);
+        if cell.account != account
+            || cell.entity != entity
+            || (held != unit && code_of(held) != code_of(unit))
+        {
+            continue;
+        }
+        let Some(factor) = version_factor(db, book, held, unit, at)? else {
+            return Err(RegisterError::Missing(Box::new(
+                Refusal::new(
+                    code::UNIT_SUPERSEDED,
+                    exit::REFUSAL,
+                    format!(
+                        "account {} {} also has postings in {} by {day}, so its balance cannot be stated in {}",
+                        row.code,
+                        row.name,
+                        versioned(book, held),
+                        versioned(book, unit)
+                    ),
+                    "plan §4.4 (a balance over several precision versions of a unit is stated in the latest); §9.4",
+                    format!("state the balance in {}", versioned(book, held)),
+                )
+                .at("account", row.code.clone()),
+            )));
+        };
+        net = cell
+            .debits
+            .checked_sub(cell.credits)
+            .and_then(|n| n.checked_mul(factor))
+            .and_then(|n| net.checked_add(n))
+            .ok_or(RegisterError::Overflow)?;
+    }
+    Ok(ClosingBalanceClaim {
+        account,
+        entity,
+        balance: Amount::new(unit, net),
+        as_of_effective: day,
+        evaluated_known_at: at,
+        fold_digest: stock_digest(&stock, legs)?,
+    })
+}
+
+/// The last day `period` includes: the day its trial balance runs through.
+pub fn period_last_day<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+) -> Result<DateDay, RegisterError> {
+    period_at(db, book, period, at)?
+        .end
+        .0
+        .checked_sub(1)
+        .map(DateDay)
+        .ok_or(RegisterError::Overflow)
+}
+
+/// How many minor units of `unit` one minor unit of `held` is, where the two
+/// are precision versions of one unit; `None` when `held` is the later one.
+fn version_factor<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    held: UnitId,
+    unit: UnitId,
+    at: CommitSeq,
+) -> Result<Option<i128>, RegisterError> {
+    if held == unit {
+        return Ok(Some(1));
+    }
+    let version = |u: UnitId| book.units.get(u).map(|u| u.version);
+    if version(held) > version(unit) {
+        return Ok(None);
+    }
+    fa_journal::read_unit_evolution_at(db, book.book_id, &book.units, at)?
+        .scale_chain(held, unit)
+        .map(|(factor, _)| Some(factor))
+        .ok_or(RegisterError::Overflow)
+}
+
+/// `H(domain ‖ i32 day ‖ legs ‖ list(cells))` over a whole stock fold.
+fn stock_digest(stock: &EntityStock, legs: [u8; 32]) -> Result<[u8; 32], RegisterError> {
+    let mut w = Writer::new();
+    w.i32(stock.through.0).fixed(&legs);
+    w.list(&stock.cells, |w, c| {
+        w.u128(c.account.0)
+            .u32(c.unit_id)
+            .opt(c.entity.as_ref(), |w, e| {
+                w.str(e);
+            })
+            .i128(c.debits)
+            .i128(c.credits);
+    });
+    let mut h = Hasher::new();
+    h.update(ENTITY_STOCK_DIGEST_DOMAIN);
+    h.update(&w.finish().map_err(RegisterError::Encoding)?);
+    Ok(h.finalize().0)
+}
+
 /// Evaluate a `RegisterEquals` claim for `key` at `known_at` (head when
-/// `None`): its value and the fold digest it is bound to.
+/// `None`): its value and the fold digest it is bound to. The claim names
+/// the cell [`claimable_cell`] decided on.
 pub fn register_equals<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     key: &EntityCellKey,
     known_at: Option<CommitSeq>,
 ) -> Result<RegisterEquals, RegisterError> {
-    let fold = fold_period_by_entity(db, book, &key.period, known_at)?;
-    let period = period_at(db, book, &key.period, fold.known_at)?;
+    let at = resolve_known_at(db, known_at)?;
+    let cell_key = claimable_cell(db, book, key, at)?;
+    let fold = fold_period_by_entity(db, book, &key.period, Some(at))?;
     Ok(RegisterEquals {
-        cell_key: key.clone(),
-        amount: Amount::new(UnitId(key.unit_id), net_of(&fold, key)?),
-        as_of_effective: period
-            .end
-            .0
-            .checked_sub(1)
-            .map(DateDay)
-            .ok_or(RegisterError::Overflow)?,
+        amount: Amount::new(UnitId(key.unit_id), net_of(&fold, &cell_key)?),
+        cell_key,
+        as_of_effective: period_last_day(db, book, &key.period, at)?,
         evaluated_known_at: fold.known_at,
         fold_digest: fold.fold_digest,
     })
+}
+
+/// Why a claim about `key`'s cell would not state what the account moved in
+/// that period: a cell holds one precision version of a unit, and the account
+/// moved in another one too, or only there. `None` when it did not, or when
+/// the cell cannot be evaluated, which the caller finds out by itself.
+///
+/// Asked when a claim is recorded. A recorded claim stays what it was, a true
+/// or false statement about its one cell.
+pub(crate) fn moved_in_other_version<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    key: &EntityCellKey,
+    at: CommitSeq,
+) -> Result<Option<Refusal>, RegisterError> {
+    let unit = UnitId(key.unit_id);
+    let others: Vec<UnitId> = match book.units.get(unit) {
+        Some(claimed) => book
+            .units
+            .iter()
+            .filter(|(id, other)| *id != unit && other.code == claimed.code)
+            .map(|(id, _)| id)
+            .collect(),
+        None => Vec::new(),
+    };
+    if others.is_empty() {
+        return Ok(None);
+    }
+    let fold = match fold_period_by_entity(db, book, &key.period, Some(at)) {
+        Ok(fold) => fold,
+        Err(RegisterError::Missing(_) | RegisterError::InvalidSelection(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let moved = |unit: UnitId| {
+        fold.cell(&EntityCellKey {
+            unit_id: unit.0,
+            ..key.clone()
+        })
+        .is_some()
+    };
+    let Some(other) = others.into_iter().find(|other| moved(*other)) else {
+        return Ok(None);
+    };
+    let Some(row) = db.vertex_at(key.account, at)? else {
+        return Ok(None);
+    };
+    let account = AccountRow::decode(&row)?;
+    let (claimed, other) = (versioned(book, unit), versioned(book, other));
+    let (what, fix) = if moved(unit) {
+        (
+            format!("in both {other} and {claimed}, so neither alone states its movement"),
+            "assert the closing balance with `fa assert-balance`, without --activity: it counts every version of the unit".to_string(),
+        )
+    } else {
+        (
+            format!("in {other}, not in {claimed}"),
+            format!("state the movement in {other}: --balance \"<amount> {other}\""),
+        )
+    };
+    Ok(Some(
+        Refusal::new(
+            code::UNIT_SUPERSEDED,
+            exit::REFUSAL,
+            format!(
+                "account {} {} moved {what} in {}",
+                account.code, account.name, key.period
+            ),
+            "plan §4.4 (precision versions of a unit are separate register cells); §9.4 (a RegisterEquals names one register cell)",
+            fix,
+        )
+        .at("account", account.code),
+    ))
 }
 
 /// Recheck a claim at its own sequence: true iff refolding there yields the
@@ -689,19 +1038,12 @@ pub fn check_register_equals<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     claim: &RegisterEquals,
 ) -> Result<bool, RegisterError> {
-    let fold = fold_period_by_entity(
-        db,
-        book,
-        &claim.cell_key.period,
-        Some(claim.evaluated_known_at),
-    )?;
-    let period = period_at(db, book, &claim.cell_key.period, fold.known_at)?;
-    let expected_effective = period
-        .end
-        .0
-        .checked_sub(1)
-        .map(DateDay)
-        .ok_or(RegisterError::Overflow)?;
+    let at = resolve_known_at(db, Some(claim.evaluated_known_at))?;
+    if claimable_cell(db, book, &claim.cell_key, at)? != claim.cell_key {
+        return Ok(false);
+    }
+    let fold = fold_period_by_entity(db, book, &claim.cell_key.period, Some(at))?;
+    let expected_effective = period_last_day(db, book, &claim.cell_key.period, at)?;
     Ok(fold.fold_digest == claim.fold_digest
         && claim.as_of_effective == expected_effective
         && net_of(&fold, &claim.cell_key)? == claim.amount.mantissa

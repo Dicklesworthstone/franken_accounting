@@ -672,7 +672,7 @@ fn selected_period<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Outcome<PeriodRow> {
     let Some(definition) = crate::policy::calendar_period(book, code) else {
-        return Ok(Err(invalid("unknown revaluation period")));
+        return Ok(Err(Refusal::unknown_period(code, at)));
     };
     if definition.kind != PeriodKind::Normal {
         return Ok(Err(unsupported(
@@ -680,9 +680,7 @@ fn selected_period<V: Vfs + Clone>(
         )));
     }
     let Some(row) = db.vertex_at(period_vid(&book.calendar.id, code), at)? else {
-        return Ok(Err(invalid(
-            "the selected period was not installed at the observation prefix",
-        )));
+        return Ok(Err(Refusal::unknown_period(code, at)));
     };
     let period = PeriodRow::decode(&row)?;
     if !row.labels.contains(&label::PERIOD)

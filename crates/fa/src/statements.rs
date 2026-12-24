@@ -847,10 +847,7 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
                 .map_err(fa_journal::KernelError::from)?
                 .filter(|row| row.labels.contains(&label::PERIOD))
             else {
-                return Ok(Err(invalid(format!(
-                    "unknown statement period `{code}` at sequence {}",
-                    at.0
-                ))));
+                return Ok(Err(Refusal::unknown_period(code, at)));
             };
             let period = PeriodRow::decode(&row)?;
             if period.calendar_id != book.calendar.id || period.end <= period.start {
@@ -964,6 +961,7 @@ pub(crate) fn excluded_from(
 fn register_refusal<T>(error: fa_registers::RegisterError) -> Outcome<T> {
     match error {
         fa_registers::RegisterError::InvalidSelection(message) => Ok(Err(invalid(message))),
+        fa_registers::RegisterError::Missing(refusal) => Ok(Err(*refusal)),
         fa_registers::RegisterError::Overflow => Ok(Err(invalid(
             "the selected journal amounts exceed the exact register fold range",
         ))),

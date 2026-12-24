@@ -462,6 +462,36 @@ fn manual_cost_plugs_and_unapproved_policy_changes_fail_without_posting() -> std
     assert_eq!(code, 3, "{out}\n{err}");
     assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-071");
     assert_eq!(frontier(&book), before);
+    // fa-r8zg.48: more than the lots hold is refused in the quantities typed.
+    let (_, out, err) = run(
+        &book,
+        "disposal of more than is open",
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "25.000000 SHARE",
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-15",
+            "--key",
+            "too-many",
+            "--evidence",
+            &evidence,
+            "--review-only",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        text(&doc(&out), "message"),
+        "account 1400 Inventory: this disposes of 25.000000 SHARE, but only 20.000000 SHARE is open on 2026-03-15; goods acquired after that date, or held under other dimensions than the disposal names, do not count",
+        "{err}"
+    );
+    assert_eq!(frontier(&book), before);
     let (code, out, err) = run(
         &book,
         "unapproved policy change",

@@ -606,7 +606,7 @@ pub(crate) fn authorize_effects_in_branch<V: asupersync::fs::Vfs + Clone>(
             legs: &explicit,
         },
     ) {
-        return Ok(Err(policy::refusal(&denial)));
+        return Ok(Err(policy::refusal_in(book, &denial)));
     }
     if let Err(denial) = fa_policy::require_class(capability, Some(proposal.class)) {
         return Ok(Err(policy::refusal(&denial)));

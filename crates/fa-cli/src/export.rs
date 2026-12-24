@@ -344,10 +344,8 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         match account {
             None => journal,
             Some(code) => journal.scoped_to_account(code).map_err(|_| {
-                usage(
-                    format!("no account `{code}` in this book's chart at {}", seq.0),
-                    "name a chart account (fa chart show --json)",
-                )
+                let account = fa_model::account_vid(book.context().book_id, code);
+                fa_journal::Refusal::unknown_account(account, seq)
             })?,
         }
     };
@@ -495,12 +493,9 @@ fn cutoff_at(
     match selection {
         fa::TrialBalanceSelection::Periods(periods) => {
             let code = &periods[0];
-            let period = scope.period_at(code, Some(seq))??.ok_or_else(|| {
-                usage(
-                    format!("no period `{code}` in this book at {}", seq.0),
-                    "select a period recorded at the requested known-at sequence",
-                )
-            })?;
+            let period = scope
+                .period_at(code, Some(seq))??
+                .ok_or_else(|| fa_journal::Refusal::unknown_period(code, seq))?;
             Ok(DateDay(period.end.0 - 1))
         }
         fa::TrialBalanceSelection::AsOf(day) => Ok(*day),
@@ -1050,12 +1045,9 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let through = match selection {
             fa::TrialBalanceSelection::Periods(periods) => {
                 let code = &periods[0];
-                let period = scope.period_at(code, Some(seq))??.ok_or_else(|| {
-                    usage(
-                        format!("no period `{code}` in this book at {}", seq.0),
-                        "select a period recorded at the requested known-at sequence",
-                    )
-                })?;
+                let period = scope
+                    .period_at(code, Some(seq))??
+                    .ok_or_else(|| fa_journal::Refusal::unknown_period(code, seq))?;
                 DateDay(period.end.0 - 1)
             }
             fa::TrialBalanceSelection::AsOf(day) => *day,

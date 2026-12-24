@@ -233,9 +233,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let mut accounts = Vec::new();
             for id in &account_ids {
                 let Some(account) = chart.accounts().get(id) else {
-                    return Ok(Err(invalid(
-                        "roll-forward account is absent at the selected prefix",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(*id, at)));
                 };
                 if !account.is_leaf || !(1..=5).contains(&account.account_type) {
                     return Ok(Err(invalid(
@@ -567,10 +565,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ] {
                 for id in ids {
                     let Some(account) = chart.accounts().get(id) else {
-                        return Ok(Err(invalid_equity(format!(
-                            "{role} account {:032x} is absent from the chart at the selected prefix",
-                            id.0
-                        ))));
+                        return Ok(Err(Refusal::unknown_account(*id, at)));
                     };
                     if !account.is_leaf || account.account_type != AccountType::EQUITY.0 {
                         return Ok(Err(invalid_equity(format!(

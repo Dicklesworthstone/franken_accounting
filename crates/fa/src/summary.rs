@@ -238,13 +238,10 @@ fn selected_roots(chart: &ChartSnapshot, scope: &SummaryScope) -> Result<Vec<VId
     };
     let mut selected = BTreeSet::new();
     for root in &roots {
-        let account = chart.accounts().get(root).ok_or_else(|| {
-            selection_refusal(format!(
-                "account {:032x} is absent at sequence {}",
-                root.0,
-                chart.known_at().0
-            ))
-        })?;
+        let account = chart
+            .accounts()
+            .get(root)
+            .ok_or_else(|| Refusal::unknown_account(*root, chart.known_at()))?;
         if !selected.insert(*root) {
             return Err(selection_refusal(format!(
                 "account `{}` was selected more than once",

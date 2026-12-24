@@ -68,5 +68,6 @@ mod subledger;
 mod templates;
 mod triage;
 mod typed;
+mod typed_codes;
 pub mod verbs;
 pub mod wire;

@@ -884,7 +884,7 @@ fn every_selected_target_and_request_boundary_is_checked_without_a_partial_payme
     cases.push(("missing applying leg", changed));
     let mut changed = base.clone();
     changed.proposal.legs[1].account_ref = VId(u128::MAX);
-    cases.push(("unknown applying account is a typed refusal", changed));
+    cases.push(("unknown applying account", changed));
     let mut changed = base.clone();
     let eur = UnitRegistry::embedded().unwrap().lookup("EUR").unwrap();
     for leg in &mut changed.proposal.legs {
@@ -940,7 +940,11 @@ fn every_selected_target_and_request_boundary_is_checked_without_a_partial_payme
             .block_on(h.book.prepare_settlement(&cx, request, &capability()))
             .unwrap()
             .expect_err(name);
-        assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE, "{name}");
+        let code = match name {
+            "unknown applying account" => fa_journal::refusal::code::UNKNOWN_ACCOUNT,
+            _ => fa_journal::refusal::code::STRUCTURE,
+        };
+        assert_eq!(refusal.code, code, "{name}");
         assert_eq!(h.head(), head, "{name}");
         assert_eq!(h.open(invoice, 0), 100, "{name}");
     }

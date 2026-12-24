@@ -19,6 +19,8 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 mod reclassification;
 
+pub use reclassification::Error as ReclassificationError;
+
 /// `H(domain ‖ canonical SeqMap)`.
 pub const SEQ_MAP_DOMAIN: &[u8] = b"fa:seq-map:v1";
 pub const SEQ_MAP_VERSION: u16 = 1;
@@ -274,6 +276,9 @@ pub enum PalimpsestError {
     InvalidReplacementPair(String),
     /// Partial reclassification failed validation.
     InvalidReclassification(String),
+    /// The reclassification's legs do not move the target's amounts: which
+    /// account and unit, and by how much.
+    ReclassificationMove(ReclassificationError),
     /// Lineage cycle detected (`FA-INV-08.dag`).
     LineageCycle { vid: VId },
     /// Unpaired replacement detected in a lineage component (`FA-INV-08.replacement-paired`).
@@ -298,6 +303,7 @@ impl std::fmt::Display for PalimpsestError {
             ),
             Self::InvalidReplacementPair(m) => write!(f, "invalid replacement pair: {m}"),
             Self::InvalidReclassification(m) => write!(f, "invalid reclassification: {m}"),
+            Self::ReclassificationMove(e) => write!(f, "invalid reclassification: {e}"),
             Self::LineageCycle { vid } => {
                 write!(f, "supersession lineage cycle at {:032x}", vid.0)
             }
@@ -517,7 +523,7 @@ pub fn validate_reclassification(
     )
     .map_err(|error| match error {
         reclassification::Error::Overflow => PalimpsestError::Overflow,
-        other => PalimpsestError::InvalidReclassification(other.to_string()),
+        other => PalimpsestError::ReclassificationMove(other),
     })
 }
 
@@ -1906,7 +1912,15 @@ mod tests {
         ] {
             let error = validate_reclassification(&target.proposal, target_ref, &reclass(invalid))
                 .unwrap_err();
-            assert!(matches!(error, PalimpsestError::InvalidReclassification(_)));
+            assert!(
+                matches!(
+                    error,
+                    PalimpsestError::ReclassificationMove(
+                        ReclassificationError::NotConserved { .. }
+                    )
+                ),
+                "{error}"
+            );
             assert!(error.to_string().contains("target releases"), "{error}");
         }
         let valid = reclass(vec![

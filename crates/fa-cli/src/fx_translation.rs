@@ -9,7 +9,7 @@ use fa::fx_translation::{
     FxTranslationRequest, RemeasurementBasis, RemeasurementEntryPlanSpec, RemeasurementLineResult,
     TranslationItemKind, TranslationLineResult,
 };
-use fa_model::{AccountType, EntryPayload, Oid};
+use fa_model::{AccountType, EntryPayload, Oid, account_vid};
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::{Capability, Op};
 use fa_time::DateDay;
@@ -167,20 +167,6 @@ fn parse_equity_date(spec: &str, example: &str) -> Result<(String, EquityLayerSp
             is_current_period_activity,
         },
     ))
-}
-
-fn resolve_account(
-    by_code: &BTreeMap<String, VId>,
-    code: &str,
-    flag: &str,
-    example: &str,
-) -> Result<VId, Fail> {
-    by_code.get(code).copied().ok_or_else(|| {
-        usage(
-            format!("{flag} unknown account code `{code}` at the selected prefix"),
-            example,
-        )
-    })
 }
 
 fn require_read(capability: &Capability) -> Result<(), Fail> {
@@ -580,20 +566,17 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         TRANSLATE_USAGE,
     )?;
 
-    let accounts = book.accounts_at(at, &capability)??;
-    let by_code: BTreeMap<String, VId> = accounts
-        .iter()
-        .map(|row| (row.code.clone(), row.vid))
-        .collect();
-    let by_vid: BTreeMap<VId, String> = accounts
+    // The library refuses an account the book does not have.
+    let account = |code: &str| account_vid(book.context().book_id, code);
+    let by_vid: BTreeMap<VId, String> = book
+        .accounts_at(at, &capability)??
         .into_iter()
         .map(|row| (row.vid, row.code))
         .collect();
 
     let mut retained_earnings_accounts = BTreeSet::new();
     for code in &retained_codes {
-        let vid = resolve_account(&by_code, code, "--retained-earnings", TRANSLATE_USAGE)?;
-        if !retained_earnings_accounts.insert(vid) {
+        if !retained_earnings_accounts.insert(account(code)) {
             return Err(usage(
                 format!("duplicate --retained-earnings account `{code}`"),
                 TRANSLATE_USAGE,
@@ -602,8 +585,7 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let mut equity_dates = BTreeMap::new();
     for (code, spec) in &equity_specs {
-        let vid = resolve_account(&by_code, code, "--equity-date", TRANSLATE_USAGE)?;
-        if equity_dates.insert(vid, *spec).is_some() {
+        if equity_dates.insert(account(code), *spec).is_some() {
             return Err(usage(
                 format!("duplicate --equity-date for account `{code}`"),
                 TRANSLATE_USAGE,
@@ -612,8 +594,7 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let mut dividend_dates = BTreeMap::new();
     for (code, day) in &dividend_specs {
-        let vid = resolve_account(&by_code, code, "--dividend-account", TRANSLATE_USAGE)?;
-        if dividend_dates.insert(vid, *day).is_some() {
+        if dividend_dates.insert(account(code), *day).is_some() {
             return Err(usage(
                 format!("duplicate --dividend-account `{code}`"),
                 TRANSLATE_USAGE,
@@ -624,13 +605,8 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let recycle_cta =
         if let Some((cta_code, disposal_code, key, description)) = recycle_args.as_ref() {
             Some(CtaRecyclingPlanSpec {
-                cta_account: resolve_account(&by_code, cta_code, "--cta-account", TRANSLATE_USAGE)?,
-                disposal_gain_loss_account: resolve_account(
-                    &by_code,
-                    disposal_code,
-                    "--disposal-account",
-                    TRANSLATE_USAGE,
-                )?,
+                cta_account: account(cta_code),
+                disposal_gain_loss_account: account(disposal_code),
                 idempotency_key: key.clone(),
                 description: description.clone(),
             })
@@ -980,20 +956,17 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         REMEASURE_USAGE,
     )?;
 
-    let accounts = book.accounts_at(at, &capability)??;
-    let by_code: BTreeMap<String, VId> = accounts
-        .iter()
-        .map(|row| (row.code.clone(), row.vid))
-        .collect();
-    let by_vid: BTreeMap<VId, String> = accounts
+    // The library refuses an account the book does not have.
+    let account = |code: &str| account_vid(book.context().book_id, code);
+    let by_vid: BTreeMap<VId, String> = book
+        .accounts_at(at, &capability)??
         .into_iter()
         .map(|row| (row.vid, row.code))
         .collect();
 
     let mut retained_earnings_accounts = BTreeSet::new();
     for code in &retained_codes {
-        let vid = resolve_account(&by_code, code, "--retained-earnings", REMEASURE_USAGE)?;
-        if !retained_earnings_accounts.insert(vid) {
+        if !retained_earnings_accounts.insert(account(code)) {
             return Err(usage(
                 format!("duplicate --retained-earnings account `{code}`"),
                 REMEASURE_USAGE,
@@ -1002,8 +975,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let mut non_monetary_dates = BTreeMap::new();
     for (code, day) in &non_monetary_specs {
-        let vid = resolve_account(&by_code, code, "--non-monetary", REMEASURE_USAGE)?;
-        if non_monetary_dates.insert(vid, *day).is_some() {
+        if non_monetary_dates.insert(account(code), *day).is_some() {
             return Err(usage(
                 format!("duplicate --non-monetary account `{code}`"),
                 REMEASURE_USAGE,
@@ -1012,8 +984,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let mut historical_cost_dates = BTreeMap::new();
     for (code, day) in &historical_cost_specs {
-        let vid = resolve_account(&by_code, code, "--historical-cost", REMEASURE_USAGE)?;
-        if historical_cost_dates.insert(vid, *day).is_some() {
+        if historical_cost_dates.insert(account(code), *day).is_some() {
             return Err(usage(
                 format!("duplicate --historical-cost account `{code}`"),
                 REMEASURE_USAGE,
@@ -1023,18 +994,8 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let plan_entry = if let Some((adj_code, pnl_code, key, description)) = plan_args.as_ref() {
         Some(RemeasurementEntryPlanSpec {
-            adjustment_account: resolve_account(
-                &by_code,
-                adj_code,
-                "--adjustment-account",
-                REMEASURE_USAGE,
-            )?,
-            gain_loss_account: resolve_account(
-                &by_code,
-                pnl_code,
-                "--gain-loss-account",
-                REMEASURE_USAGE,
-            )?,
+            adjustment_account: account(adj_code),
+            gain_loss_account: account(pnl_code),
             idempotency_key: key.clone(),
             description: description.clone(),
         })

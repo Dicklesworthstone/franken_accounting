@@ -5,12 +5,12 @@ mod attribution;
 mod intercompany;
 mod investor_transfers;
 mod reconciliation_arithmetic;
-mod register_claim;
+pub(crate) mod register_claim;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa_journal::KernelError;
-use fa_journal::attestation::{AttestationClaim, review_vid};
+use fa_journal::attestation::{AttestationClaim, ClosingBalanceClaim, review_vid};
 use fa_journal::genesis::BookContext;
 use fa_model::rea::SCHEMA_CHANGE_UPDATE_PARTY_IDENTIFIERS;
 use fa_model::{
@@ -19,9 +19,9 @@ use fa_model::{
 };
 
 use attribution::{Leg, Named, attribute, named, owners};
-use fa_money::Side;
+use fa_money::{Side, UnitId};
 use fa_time::{DateDay, PeriodState, Weekday};
-use fgdb_types::VId;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::amount::{
     amount_difference, amount_magnitude, amount_scaled_bps, amount_share_bps, amount_sum,
@@ -30,7 +30,7 @@ use crate::amount::{
 use crate::jet::{finding, procedure_boilerplate};
 use crate::{
     Cite, Finding, LanternError, MAX_CITES, Meter, Params, Procedure, ProcedureDetail, Severity,
-    Snapshot, Statistic,
+    Snapshot, SnapshotEntry, Statistic,
 };
 
 /// `cutoff.period_boundary`.
@@ -439,6 +439,24 @@ impl Procedure for ReconLapping {
     }
 }
 
+/// The `ClosingBalance` attestations whose day `through` includes.
+fn closing_claims(
+    snapshot: &Snapshot,
+    through: Option<DateDay>,
+) -> impl Iterator<Item = (VId, &ClosingBalanceClaim)> {
+    snapshot
+        .attestations
+        .iter()
+        .filter_map(move |(vid, stored)| match &stored.attestation.claim {
+            AttestationClaim::ClosingBalance(claim)
+                if through.is_none_or(|day| claim.as_of_effective <= day) =>
+            {
+                Some((*vid, claim))
+            }
+            _ => None,
+        })
+}
+
 /// `recon.attested_register_compare` (`FA-EVID-L43`, `claim = "invariant"`):
 /// exact reconciliation between `RegisterEquals` attestations / mirrored
 /// `Instrument` vertices and the posted journal fold at the snapshot coordinate.
@@ -634,6 +652,50 @@ impl Procedure for ReconAttestedRegisterCompare {
                         "account {code} period {} unit {} entity {} as_of_effective={}: RegisterEquals attested {} at sequence {}; gross posted period fold at this snapshot is {fold_net} (discrepancy {diff}); the original evaluated prefix is not re-executed",
                         claim.period, claim.unit_id, scope.entity_name(key.entity),
                         claim.as_of_effective.0, claim.mantissa, claim.evaluated_known_at.0
+                    ),
+                ));
+            }
+        }
+
+        // A closing claim states the whole balance at its day (fa-doxv).
+        if let Some(balances) = register_claim::ClosingFold::read(snapshot, book, &scope, work)? {
+            for (attestation, claim) in closing_claims(snapshot, through) {
+                let at = balances.at(&scope, Self::ID, attestation, claim, work)?;
+                if at.net == at.claimed {
+                    continue;
+                }
+                let diff = reconciliation_arithmetic::discrepancy(at.net, at.claimed).ok_or(
+                    LanternError::Overflow("attested_register discrepancy magnitude"),
+                )?;
+                let cites = register_claim::cites(
+                    Self::ID,
+                    snapshot,
+                    &at.key(snapshot, claim),
+                    Some(attestation),
+                    at.later(claim.evaluated_known_at, work)?,
+                )?;
+                let code = snapshot
+                    .accounts
+                    .get(&claim.account)
+                    .map_or("?", |a| a.code.as_str());
+                out.push(finding(
+                    Self::ID,
+                    Severity::Critical,
+                    Statistic {
+                        name: "attested_register_discrepancy".into(),
+                        value: diff,
+                        scale: crate::unit_scale(book, at.unit.0)?,
+                        population: population.max(1),
+                    },
+                    cites,
+                    format!(
+                        "account {code} unit {} entity {} at the end of {}: ClosingBalance attested {} at sequence {}; the posted balance at this snapshot is {} (discrepancy {diff}); the original evaluated prefix is not re-executed",
+                        at.unit.0,
+                        scope.entity_name(at.entity),
+                        claim.as_of_effective,
+                        at.claimed,
+                        claim.evaluated_known_at.0,
+                        at.net
                     ),
                 ));
             }
@@ -2406,6 +2468,45 @@ impl Procedure for ConfirmCoverage {
                 attested_cells.insert((c.account, c.unit_id, c.period.clone()));
             }
         }
+        // A closing balance corroborates its own entity's postings of the
+        // period it closes, through its day, as far as they counted when it
+        // was made. Its opening part was carried in, not confirmed, so it
+        // earns no credit for earlier periods.
+        type Confirmed<'a> =
+            BTreeMap<(VId, &'a str, Option<VId>), Vec<(DateDay, DateDay, CommitSeq)>>;
+        let scope = register_claim::CellScope::new(snapshot);
+        let mut closed: Confirmed<'_> = BTreeMap::new();
+        for (attestation, claim) in closing_claims(snapshot, None) {
+            let day = claim.as_of_effective;
+            if let (Some(unit), Some(period)) = (
+                book.units.get(claim.balance.unit),
+                register_claim::period_of(snapshot, day),
+            ) {
+                let entity =
+                    scope.claimed_entity(Self::ID, attestation, claim.entity.as_deref())?;
+                closed
+                    .entry((claim.account, unit.code.as_str(), entity))
+                    .or_default()
+                    .push((period.start, day, claim.evaluated_known_at));
+            }
+        }
+        let finalized = if closed.is_empty() {
+            BTreeMap::new()
+        } else {
+            register_claim::finalizations(snapshot, work)?
+        };
+        let closes = |e: &SnapshotEntry, leg: &LegPayload| -> Result<bool, LanternError> {
+            let day = e.entry.proposal.effective_date;
+            let Some(spans) = book.units.get(leg.amount.unit).and_then(|unit| {
+                closed.get(&(leg.account_ref, unit.code.as_str(), scope.leg_entity(leg)))
+            }) else {
+                return Ok(false);
+            };
+            let counts_from = fa_registers::contribution_seq(&e.entry, e.recorded_at, &finalized)?;
+            Ok(spans
+                .iter()
+                .any(|(from, to, made)| *from <= day && day <= *to && counts_from <= *made))
+        };
 
         let mut live = snapshot.live_postings()?;
         live.sort_by_key(|e| e.vid);
@@ -2431,7 +2532,7 @@ impl Procedure for ConfirmCoverage {
                     leg.account_ref,
                     leg.amount.unit.0,
                     e.period.clone(),
-                ));
+                )) || closes(e, leg)?;
                 let row = coverage
                     .entry((leg.account_ref, leg.amount.unit.0))
                     .or_default();
@@ -5385,6 +5486,68 @@ impl Procedure for DamagesAttestedBaseline {
             ));
         }
 
+        // A closing claim (fa-doxv) is the baseline of the account's whole
+        // history through its day, so of every period that ends by then.
+        let mut closed_through: BTreeMap<(VId, UnitId, Option<VId>), DateDay> = BTreeMap::new();
+        let balances = register_claim::ClosingFold::read(snapshot, book, &scope, work)?;
+        if let Some(balances) = &balances {
+            for (attestation, claim) in closing_claims(snapshot, through) {
+                let at = balances.at(&scope, Self::ID, attestation, claim, work)?;
+                let day = closed_through
+                    .entry((claim.account, at.unit, at.entity))
+                    .or_insert(claim.as_of_effective);
+                *day = (*day).max(claim.as_of_effective);
+                if at.net == at.claimed {
+                    continue;
+                }
+                let delta = reconciliation_arithmetic::discrepancy(at.net, at.claimed)
+                    .ok_or(LanternError::Overflow("damages.attested_baseline delta"))?;
+                let cites = register_claim::cites(
+                    Self::ID,
+                    snapshot,
+                    &at.key(snapshot, claim),
+                    Some(attestation),
+                    at.later(claim.evaluated_known_at, work)?,
+                )?;
+                let code = snapshot
+                    .accounts
+                    .get(&claim.account)
+                    .map_or("?", |a| a.code.as_str());
+                out.push(finding(
+                    Self::ID,
+                    Severity::High,
+                    Statistic {
+                        name: "attested_baseline_delta".into(),
+                        value: delta,
+                        scale: crate::unit_scale(book, at.unit.0)?,
+                        population,
+                    },
+                    cites,
+                    format!(
+                        "account {code} unit {} entity {} at the end of {}: baseline=ClosingBalance at sequence {}, actual_balance={}, attested_balance={}, baseline_delta={delta}; the original evaluated prefix is not re-executed",
+                        at.unit.0,
+                        scope.entity_name(at.entity),
+                        claim.as_of_effective,
+                        claim.evaluated_known_at.0,
+                        at.net,
+                        at.claimed
+                    ),
+                ));
+            }
+        }
+        let has_closing_baseline = |key: &register_claim::CellKey| {
+            let Some(balances) = &balances else {
+                return Ok(false);
+            };
+            let unit = balances.latest_of(UnitId(key.unit_id))?;
+            Ok::<_, LanternError>(
+                closed_through
+                    .get(&(key.account, unit, key.entity))
+                    .zip(snapshot.periods.get(&key.period))
+                    .is_some_and(|(day, period)| period.end.0.saturating_sub(1) <= day.0),
+            )
+        };
+
         // Preserve the original-lineage fallback as a different comparison:
         // live and original folds share the report cutoff and exact entity.
         // It applies only where no selected attestation supplies a baseline.
@@ -5434,7 +5597,7 @@ impl Procedure for DamagesAttestedBaseline {
         }
         for key in has_superseded_cell {
             work.compare(1)?;
-            if attested_cells.contains(&key) {
+            if attested_cells.contains(&key) || has_closing_baseline(&key)? {
                 continue;
             }
             let Some((original_net, mut cites_set)) = original_fold.remove(&key) else {

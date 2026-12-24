@@ -138,7 +138,6 @@ fn invalid_selection_and_absent_authority_refuse_without_publication() {
     let at = h.head();
     for scope in [
         AgingAccountScope::Selected(vec![h.id("ar"), h.id("ar")]),
-        AgingAccountScope::Selected(vec![VId(999)]),
         AgingAccountScope::Selected(vec![h.id("summary")]),
         AgingAccountScope::Selected(vec![VId(1); MAX_AGING_PORTFOLIO_ACCOUNTS + 1]),
     ] {
@@ -153,6 +152,19 @@ fn invalid_selection_and_absent_authority_refuse_without_publication() {
                 .is_err()
         );
     }
+    let missing = AgingPortfolioRequest {
+        scope: AgingAccountScope::Selected(vec![h.id("ar"), VId(999)]),
+        ..h.request()
+    };
+    let refusal = h
+        .book
+        .reconcile_aging_portfolio(&h.cx(), PRINCIPAL, &cap(&["read"]), &missing)
+        .unwrap()
+        .expect_err("the book has no such account");
+    assert_eq!(
+        (refusal.code, refusal.exit),
+        (fa_journal::refusal::code::UNKNOWN_ACCOUNT, exit::REFUSAL)
+    );
     let request = AgingPortfolioRequest {
         known_at: Some(CommitSeq(at.0 + 1)),
         ..h.request()

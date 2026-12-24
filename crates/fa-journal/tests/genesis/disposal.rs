@@ -287,6 +287,8 @@ fn named_in_the_way(refusal: &Refusal) -> Option<(String, String)> {
             .map(|(_, value)| match value {
                 Locus::Text(text) => text.clone(),
                 Locus::Index(index) => index.to_string(),
+                Locus::Object { code, .. } => code.clone(),
+                Locus::Missing { said, .. } => said.clone(),
             })
     };
     Some((at("later_entry")?, at("later_date")?))

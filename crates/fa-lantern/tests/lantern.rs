@@ -5163,7 +5163,9 @@ fn solvency_historical_register_assertion_is_not_current_fair_value() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        fa_registers::assertion::assertion_holds(&h.db, &h.book, attested.vid).unwrap(),
+        fa_registers::assertion::assertion_holds(&h.db, &h.book, attested.vid)
+            .unwrap()
+            .map(|checked| checked.holds),
         Some(true)
     );
     assert!(h.snapshot().attestations.contains_key(&attested.vid));
@@ -6010,6 +6012,272 @@ fn fa_y4v_solvency_lookback_ponzi_distribution_and_damages_procedures() {
             .iter()
             .all(|f| f.statistic.value == 125_000)
     );
+}
+
+/// fa-doxv: a `ClosingBalance` counts every period through its day. Cash took
+/// in 100.00 in January and 7.00 in February, and 107.00 was attested for the
+/// end of February at sequence 15. A January entry recorded later moves that
+/// balance, though it is in another period than the one the claim closes;
+/// February's own movement, attested as before, it leaves alone. A January
+/// balance attested before USD was restated to four decimals still compares
+/// exactly with a posting in the new precision.
+#[test]
+fn a_backdated_entry_in_an_earlier_period_drifts_a_closing_claim() {
+    use fa_journal::attestation::{
+        Attestation, AttestationClaim, CapabilityBinding, ClosingBalanceClaim, RegisterEqualsClaim,
+        StoredAttestation, Subject,
+    };
+    use fa_lantern::assertion_drift::AssertionDrift;
+    use fa_lantern::cutoff::{
+        ConfirmCoverage, DamagesAttestedBaseline, ReconAttestedRegisterCompare,
+    };
+
+    let mut h = harness();
+    h.assign_role("1000", "cash");
+    let mut snapshot = h.snapshot();
+    let usd = h.usd;
+    let mut entry = |vid: u128, seq: u64, date: DateDay, unit, cents| {
+        let period = h.period_code(date);
+        make_snapshot_entry(
+            &mut h,
+            VId(vid),
+            CommitSeq(seq),
+            date,
+            &period,
+            EntryClass::ORIGINAL,
+            vec![
+                ("1000", Side::Debit, unit, cents),
+                ("4000", Side::Credit, unit, cents),
+            ],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    snapshot.entries = vec![
+        entry(1_001, 10, day(2026, 1, 5), usd, 10_000),
+        entry(1_002, 15, day(2026, 2, 3), usd, 700),
+        // After the claim's day: never part of it.
+        entry(1_003, 16, day(2026, 3, 2), usd, 90_000),
+    ];
+    let backdated = entry(1_004, 20, day(2026, 1, 20), usd, 5_000);
+    let feb = h.period_code(day(2026, 2, 10));
+    let cash = h.account("1000");
+    let stored = |claim: AttestationClaim, cell: [u8; 32]| StoredAttestation {
+        attestation: Attestation {
+            book_id: h.book.book_id,
+            claim,
+            subject: Subject::Cell(cell),
+            principal: REVIEWER,
+            evidence_refs: Vec::new(),
+        },
+        signed_digest: [0xCD; 32],
+        binding: CapabilityBinding {
+            profile: Profile::Human,
+            capability_commitment: [0xEF; 32],
+        },
+        signature: None,
+    };
+    let closing = |mantissa: i128, date: DateDay, at: u64| {
+        let claim = ClosingBalanceClaim {
+            account: cash,
+            entity: None,
+            balance: Amount::new(usd, mantissa),
+            as_of_effective: date,
+            evaluated_known_at: CommitSeq(at),
+            fold_digest: [0xAB; 32],
+        };
+        let cell = claim.cell_digest();
+        stored(AttestationClaim::ClosingBalance(claim), cell)
+    };
+    let movement = RegisterEqualsClaim {
+        account: cash,
+        unit_id: usd.0,
+        period: feb.clone(),
+        entity: None,
+        mantissa: 700,
+        as_of_effective: day(2026, 2, 28),
+        evaluated_known_at: CommitSeq(15),
+        fold_digest: [0xAB; 32],
+    };
+    let cell = movement.cell_digest();
+    let february = closing(10_700, day(2026, 2, 28), 15);
+    let january = closing(15_000, day(2026, 1, 31), 20);
+    let nothing_left = closing(0, day(2026, 1, 31), 20);
+    snapshot.attestations = [
+        (VId(95_001), february),
+        (
+            VId(95_002),
+            stored(AttestationClaim::RegisterEquals(movement), cell),
+        ),
+    ]
+    .into();
+
+    let procedures: [(Box<dyn Procedure>, &str); 3] = [
+        (Box::new(AssertionDrift::new().unwrap()), "assertion_drift"),
+        (
+            Box::new(ReconAttestedRegisterCompare::new().unwrap()),
+            "attested_register_discrepancy",
+        ),
+        (
+            Box::new(DamagesAttestedBaseline::new().unwrap()),
+            "attested_baseline_delta",
+        ),
+    ];
+    for (procedure, _) in &procedures {
+        let run = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
+        assert!(run.findings.is_empty(), "{:?}", run.findings);
+    }
+
+    snapshot.entries.push(backdated);
+    for (procedure, statistic) in &procedures {
+        let run = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
+        let [f] = run.findings.as_slice() else {
+            panic!("{statistic}: {:?}", run.findings);
+        };
+        assert_eq!(
+            (f.statistic.name.as_str(), f.statistic.value),
+            (*statistic, 5_000)
+        );
+        assert_eq!(
+            f.cites,
+            vec![
+                Cite::Attestation(VId(95_001)),
+                Cite::Account(cash),
+                Cite::Period(feb.clone()),
+                Cite::Entry(VId(1_004)),
+            ],
+            "{statistic}"
+        );
+        assert!(
+            f.narrative.contains("at the end of 2026-02-28"),
+            "{}",
+            f.narrative
+        );
+        assert!(
+            witness::determinism(&snapshot, &h.book, procedure.as_ref())
+                .unwrap()
+                .deterministic()
+        );
+    }
+
+    // A reversed January entry: where no attestation states January's cash,
+    // damages compares the cell with what was first posted; the attested
+    // closing balance replaces that baseline for the account it states.
+    // February's attested movement, with its entry, keeps the procedure
+    // tested: with nothing attested at all, its coverage is NotTested and it
+    // reports nothing (registries/procedure_coverage.toml).
+    let reversed = make_snapshot_entry(
+        &mut h,
+        VId(1_006),
+        CommitSeq(20),
+        day(2026, 1, 21),
+        &snapshot.entries[0].period.clone(),
+        EntryClass::REVERSAL,
+        vec![
+            ("4000", Side::Debit, usd, 10_000),
+            ("1000", Side::Credit, usd, 10_000),
+        ],
+        vec![fa_model::Supersession {
+            target: fa_model::EntryRef {
+                vid: VId(1_001),
+                entry_digest: snapshot.entries[0].entry.entry_digest,
+            },
+            kind: SupersessionKind::Reverses,
+            reason_code: 1,
+        }],
+        None,
+        None,
+        None,
+        Vec::new(),
+    );
+    let mut undone = snapshot.clone();
+    undone.entries = vec![
+        snapshot.entries[0].clone(),
+        snapshot.entries[1].clone(),
+        reversed,
+    ];
+    let damages = |snapshot: &Snapshot| {
+        run_over(snapshot, &h.book, &DamagesAttestedBaseline::new().unwrap()).unwrap()
+    };
+    let cash_baselines = |snapshot: &Snapshot| {
+        damages(snapshot)
+            .findings
+            .iter()
+            .filter(|f| f.cites.contains(&Cite::Account(cash)))
+            .count()
+    };
+    undone.attestations.clear();
+    let untested = damages(&undone);
+    assert!(
+        untested
+            .coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.is_not_tested()),
+        "{:?}",
+        untested.coverage
+    );
+    assert!(untested.findings.is_empty(), "{:?}", untested.findings);
+    let february_movement = snapshot.attestations[&VId(95_002)].clone();
+    undone.attestations = [(VId(95_002), february_movement.clone())].into();
+    assert_eq!(cash_baselines(&undone), 1);
+    undone.attestations = [
+        (VId(95_002), february_movement),
+        (VId(95_004), nothing_left),
+    ]
+    .into();
+    assert_eq!(cash_baselines(&undone), 0);
+
+    // Confirmation credit: February's own posting, not January's or March's.
+    let mut confirmed = snapshot.clone();
+    confirmed.attestations.remove(&VId(95_002));
+    let run = run_over(&confirmed, &h.book, &ConfirmCoverage::new().unwrap()).unwrap();
+    let f = run
+        .findings
+        .iter()
+        .find(|f| f.cites[0] == Cite::Account(cash))
+        .expect("cash is mostly unconfirmed");
+    assert!(f.narrative.contains("(700/105700)"), "{}", f.narrative);
+    assert!(!f.cites.contains(&Cite::Entry(VId(1_002))), "{:?}", f.cites);
+
+    // USD restated at four decimals: 5.0000 posted into January.
+    let mut finer = h.book.units.get(usd).unwrap().clone();
+    finer.version = 1;
+    finer.scale = 4;
+    let finer = h.book.units.register(finer).unwrap();
+    let restated = make_snapshot_entry(
+        &mut h,
+        VId(1_005),
+        CommitSeq(30),
+        day(2026, 1, 25),
+        &snapshot.entries[0].period.clone(),
+        EntryClass::ORIGINAL,
+        vec![
+            ("1000", Side::Debit, finer, 50_000),
+            ("4000", Side::Credit, finer, 50_000),
+        ],
+        Vec::new(),
+        None,
+        None,
+        None,
+        Vec::new(),
+    );
+    snapshot.attestations = [(VId(95_003), january)].into();
+    let drift = AssertionDrift::new().unwrap();
+    assert!(
+        run_over(&snapshot, &h.book, &drift)
+            .unwrap()
+            .findings
+            .is_empty()
+    );
+    snapshot.entries.push(restated);
+    let run = run_over(&snapshot, &h.book, &drift).unwrap();
+    assert_eq!(run.findings.len(), 1, "{:?}", run.findings);
+    let f = &run.findings[0];
+    assert_eq!((f.statistic.value, f.statistic.scale), (50_000, 4));
+    assert_eq!(f.cites.last(), Some(&Cite::Entry(VId(1_005))));
 }
 
 /// fa-nwgf: `recon.assertion_drift` re-checks every RegisterEquals

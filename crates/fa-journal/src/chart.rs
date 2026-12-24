@@ -1983,8 +1983,8 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
                 code::NOT_A_LEAF,
                 exit::REFUSAL,
                 format!(
-                    "cannot close account `{code_str}`: non-zero posted balance {bal} in unit {}",
-                    unit.0
+                    "cannot close account `{code_str}`: it has a non-zero posted balance of {} (debits minus credits)",
+                    book.shown(unit, bal)
                 ),
                 "plan §5.6 (an account must have zero balance in every unit before closing)",
                 "transfer or settle the remaining balance to zero before closing the account",

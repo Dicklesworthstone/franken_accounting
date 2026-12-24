@@ -530,6 +530,12 @@ pub(crate) fn issuances(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let records = book.statement_issuances(&cap, period)??;
+    if records.is_empty()
+        && let Some(code) = period
+        && !book.periods(&cap)??.iter().any(|p| p.code == code)
+    {
+        return Err(fa_journal::Refusal::unknown_period(code, book.head(&cap)??).into());
+    }
     ctx.out.at_book(&book)?;
     let human = if records.is_empty() {
         format!(

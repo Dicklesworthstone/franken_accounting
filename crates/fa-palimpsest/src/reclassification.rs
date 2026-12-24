@@ -15,7 +15,7 @@ pub(crate) struct Leg<'a, D: ?Sized> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     Overflow,
     ExceedsSource {
         account: u128,

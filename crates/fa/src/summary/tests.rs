@@ -379,12 +379,14 @@ fn selected_subtrees_are_canonical_and_balanced_partial_reports_stay_explicitly_
 fn overlap_duplicates_unknown_accounts_and_future_frontiers_refuse_without_writes() {
     let h = Harness::new();
     let at = h.head();
-    for scope in [
-        selected(&["assets", "liquidity"]),
-        selected(&["liquidity", "bank"]),
-        selected(&["assets", "bank"]),
-        selected(&["bank", "bank"]),
-        selected(&["missing"]),
+    let overlap = (fa_journal::refusal::code::STRUCTURE, exit::USAGE);
+    let unknown = (fa_journal::refusal::code::UNKNOWN_ACCOUNT, exit::REFUSAL);
+    for (scope, refused) in [
+        (selected(&["assets", "liquidity"]), overlap),
+        (selected(&["liquidity", "bank"]), overlap),
+        (selected(&["assets", "bank"]), overlap),
+        (selected(&["bank", "bank"]), overlap),
+        (selected(&["missing"]), unknown),
     ] {
         let result = h
             .book
@@ -400,8 +402,7 @@ fn overlap_duplicates_unknown_accounts_and_future_frontiers_refuse_without_write
             )
             .unwrap()
             .unwrap_err();
-        assert_eq!(result.code, fa_journal::refusal::code::STRUCTURE);
-        assert_eq!(result.exit, exit::USAGE);
+        assert_eq!((result.code, result.exit), refused);
     }
     let beyond = h
         .book

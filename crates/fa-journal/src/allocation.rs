@@ -159,18 +159,14 @@ fn observe_balance_source_with_cap<V: Vfs + Clone>(
             .vertex_at(period_vid(&book.calendar.id, source.period), at)?
             .filter(|row| row.labels.contains(&label::PERIOD))
         else {
-            return Ok(Err(structure(
-                "the allocation source period does not exist at this prefix",
-            )));
+            return Ok(Err(Refusal::unknown_period(source.period, at)));
         };
         crate::rows::PeriodRow::decode(&period)?;
         let Some(account) = db
             .vertex_at(source.account, at)?
             .filter(|row| row.labels.contains(&label::ACCOUNT))
         else {
-            return Ok(Err(structure(
-                "the allocation source account does not exist at this prefix",
-            )));
+            return Ok(Err(Refusal::unknown_account(source.account, at)));
         };
         if !crate::rows::AccountRow::decode(&account)?.is_leaf {
             return Ok(Err(structure(

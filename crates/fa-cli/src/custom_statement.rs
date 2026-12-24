@@ -303,12 +303,7 @@ fn active_selection(
     let row = book
         .read_scope(who, capability)??
         .period_at(period, Some(at))??
-        .ok_or_else(|| {
-            usage(
-                format!("period {period} does not exist at {}", at.0),
-                REPORT,
-            )
-        })?;
+        .ok_or_else(|| fa_journal::Refusal::unknown_period(period, at))?;
     let day = DateDay(
         row.end
             .0

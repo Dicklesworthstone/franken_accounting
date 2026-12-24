@@ -644,7 +644,7 @@ fn load<V: Vfs + Clone>(
         ));
     }
     crate::period_at(db, book, period, reference.through).map_err(|error| match error {
-        RegisterError::InvalidSelection(message) => drift(message),
+        RegisterError::Missing(refusal) => drift(refusal.message),
         error => error,
     })?;
     Ok((snapshot, row.created_at))

@@ -1800,17 +1800,14 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         ParentSourceMode::NativeDir(parent_dir) => {
             let through = if let Some(code) = period.as_deref() {
-                let row = book
-                    .read_scope(capability.holder(), &capability)??
-                    .period_at(code, known_at)??
-                    .ok_or_else(|| {
-                        usage(
-                            format!(
-                                "period `{code}` does not exist in the layer at the selected known-at"
-                            ),
-                            RECON_BRIDGE_EXAMPLE,
-                        )
-                    })?;
+                let scope = book.read_scope(capability.holder(), &capability)??;
+                let Some(row) = scope.period_at(code, known_at)?? else {
+                    let at = match known_at {
+                        Some(at) => at,
+                        None => scope.head()??,
+                    };
+                    return Err(fa_journal::Refusal::unknown_period(code, at).into());
+                };
                 fa_time::DateDay(row.end.0.checked_sub(1).ok_or_else(|| {
                     Fail::Internal("adjustment-layer period end underflow".into())
                 })?)

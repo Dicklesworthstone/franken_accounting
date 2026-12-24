@@ -263,10 +263,7 @@ fn account_at<V: asupersync::fs::Vfs + Clone>(
         .vertex_at(account, seq)?
         .filter(|row| row.labels.contains(&label::ACCOUNT))
         .ok_or_else(|| {
-            RegisterError::InvalidSelection(format!(
-                "unknown account {:032x} at sequence {}",
-                account.0, seq.0
-            ))
+            RegisterError::Missing(Box::new(fa_journal::Refusal::unknown_account(account, seq)))
         })?;
     Ok(AccountRow::decode(&row)?)
 }

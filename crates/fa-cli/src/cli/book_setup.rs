@@ -612,7 +612,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
     })?;
     let aliased = apply_flag_aliases(argv, reg);
     let mut args = args::parse(&aliased, &reg.value_flags(), &reg.switches())?;
-    if args.switch("--version") {
+    if args.asks_version() {
         return Ok(args);
     }
     expand_command(&mut args, reg)?;
@@ -635,15 +635,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
         return Ok(args);
     };
     let Some(verb) = reg.verb(&word) else {
-        let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
-        known.extend(reg.aliases.iter().map(|a| a.name.as_str()));
-        return Err(UsageError {
-            message: format!("unknown command `{word}`"),
-            fix: match nearest(&word, &known) {
-                Some(n) => format!("did you mean `fa {n}`?"),
-                None => "run `fa --help`".to_string(),
-            },
-        });
+        return Err(super::help_docs::unknown_command(reg, &args.positional));
     };
     if let Some(default) = &verb.default_subcommand
         && args.positional.len() == 1

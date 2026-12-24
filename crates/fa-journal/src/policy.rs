@@ -94,6 +94,40 @@ pub fn refusal(d: &Denial) -> Refusal {
     }
 }
 
+/// [`refusal`], with a ceiling denial's amounts as the book writes them
+/// ("501.00 USD", not a mantissa and a unit number). Every caller that
+/// judges leg amounts uses this one; fa-policy itself has no unit names.
+#[must_use]
+pub fn refusal_in(book: &BookContext, d: &Denial) -> Refusal {
+    let mut r = refusal(d);
+    match d {
+        Denial::CeilingExceeded {
+            leg,
+            unit,
+            mantissa,
+            ceiling,
+        } => {
+            let amount = book.shown(*unit, *mantissa);
+            let ceiling = book.shown(*unit, *ceiling);
+            r.message =
+                format!("leg {leg} is {amount}, above this capability's ceiling of {ceiling}");
+            r.fix = format!(
+                "split the work so that each leg is at most {ceiling}, or have a principal with a higher ceiling post it"
+            );
+            r.at("amount", amount).at("ceiling", ceiling)
+        }
+        Denial::UnboundedUnit { leg, unit } => {
+            let code = book.unit_code(*unit);
+            r.message = format!(
+                "leg {leg} is in {code}, and this capability has amount ceilings but none for {code}"
+            );
+            r.fix = format!("obtain a capability whose ceilings include {code}");
+            r.at("unit", code)
+        }
+        _ => r,
+    }
+}
+
 /// The embedded policy, parsed and cross-checked once per process.
 pub fn steward() -> Result<&'static Steward, KernelError> {
     static STEWARD: OnceLock<Result<Steward, String>> = OnceLock::new();
@@ -666,7 +700,7 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
     recorded_at: CommitSeq,
 ) -> Outcome<[u8; 32]> {
     let Some(signed) = signature else {
-        return Ok(Err(unsigned_approval(vid, approval.principal)));
+        return Ok(Err(unsigned_approval(vid)));
     };
     let keys =
         crate::principal_key::chain(db, book, approval.principal, |vid| Ok(txn.vertex(db, vid)?))?;
@@ -815,13 +849,13 @@ fn rewritten_approval(vid: VId) -> Refusal {
 /// A cited approval that carries no signature. Its immutable record occupies
 /// the one slot of its approver, proposal and epoch, so the way forward is a
 /// fresh proposal digest, not a second approval of the same one.
-fn unsigned_approval(vid: VId, principal: VId) -> Refusal {
+fn unsigned_approval(vid: VId) -> Refusal {
     Refusal::new(
         code::APPROVAL_SIGNATURE,
         exit::SAFETY,
         format!(
-            "approval {:032x} by principal {:032x} is unsigned, so it does not show who approved and authorizes nothing new",
-            vid.0, principal.0
+            "approval {:032x} is unsigned, so it does not show who approved and authorizes nothing new",
+            vid.0
         ),
         "plan §14.3 and §14.5 (an approval counts only with its approver's signature; fa-z46b)",
         "plan the operation again under a new idempotency key and have each approver sign the new proposal digest with --sign-key; an approver with no key first runs fa principal key new --out <new key file> and fa principal key add --sign-key <new key file> --as <approver>. The unsigned approval stays in history",
@@ -1068,7 +1102,7 @@ fn approval_base(
         },
     )
     .and_then(|()| fa_policy::require_class(capability, target.class()))
-    .map_err(|denial| refusal(&denial))?;
+    .map_err(|denial| refusal_in(book, &denial))?;
     if let Some(caveat) = approval_payload_caveat(capability) {
         let supported = match target {
             ApprovalTarget::Entry(proposal) => {
@@ -1568,7 +1602,7 @@ async fn record_approval_with_target<V: asupersync::fs::Vfs + Clone>(
                     .is_none() =>
             {
                 Err(if crate::outcome::original(db, &row)? {
-                    unsigned_approval(vid, approval.principal)
+                    unsigned_approval(vid)
                 } else {
                     rewritten_approval(vid)
                 })
@@ -3273,23 +3307,17 @@ pub fn admit_reads<V: asupersync::fs::Vfs + Clone>(
     if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
         return Ok(Err(refusal(&d)));
     }
-    if capability.accounts().is_some() {
-        return Ok(Err(refusal(&Denial::OutOfScope {
-            caveat: "accounts",
-            value: "a read in this build (whole-entry visibility is not implemented, so a scoped read is refused, never filtered)".into(),
-        })));
-    }
-    if capability.entities().is_some() {
-        return Ok(Err(refusal(&Denial::OutOfScope {
-            caveat: "entities",
-            value: "a whole-book read under an entity-scoped capability is refused before observation, never filtered".into(),
-        })));
-    }
-    if capability.dimensions().is_some() {
-        return Ok(Err(refusal(&Denial::OutOfScope {
-            caveat: "dimensions",
-            value: "a whole-book read under a dimension-scoped capability is refused before observation, never filtered".into(),
-        })));
+    for caveat in ["accounts", "entities", "dimensions"] {
+        if let Some(covers) = capability.scope_in_words(caveat) {
+            let mut r = refusal(&Denial::OutOfScope {
+                caveat,
+                value: "this read, which covers the whole book and is never filtered down".into(),
+            });
+            r.fix = format!(
+                "ask the book's steward for a capability without that scope (this one covers {covers})"
+            );
+            return Ok(Err(r));
+        }
     }
     if let Err(r) = current_read(db, book.book_id, capability)? {
         return Ok(Err(r));

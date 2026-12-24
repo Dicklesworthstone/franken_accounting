@@ -443,6 +443,9 @@ fn fold<V: Vfs + Clone, B: Vfs + Clone>(
         Err(BookError::Registers(fa_registers::RegisterError::InvalidSelection(message))) => {
             Ok(Err(invalid_request(message)))
         }
+        Err(BookError::Registers(fa_registers::RegisterError::Missing(refusal))) => {
+            Ok(Err(*refusal))
+        }
         Err(error) => Err(error),
     }
 }

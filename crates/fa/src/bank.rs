@@ -1024,10 +1024,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<fa_journal::rows::AccountRow> {
         self.query(cx, |db, book| {
             let Some(row) = db.vertex_at(account, known_at).map_err(KernelError::from)? else {
-                return Ok(Err(Refusal::new(code::UNKNOWN_ACCOUNT, exit::REFUSAL,
-                    format!("bank account {:032x} does not exist at the selected coordinate", account.0),
-                    "plan §9.5 (an explicit bank-to-GL account mapping)",
-                    "use a debit-normal Asset or credit-normal Liability leaf from fa chart list --json")));
+                return Ok(Err(Refusal::unknown_account(account, known_at)));
             };
             if !row.labels.contains(&fa_model::symbols::label::ACCOUNT) {
                 return Ok(Err(intake_error("the bank mapping does not name an Account")));

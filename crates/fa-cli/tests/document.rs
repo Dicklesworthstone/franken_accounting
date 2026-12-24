@@ -392,7 +392,7 @@ fn documents_are_recorded_once_and_entries_must_cite_them() -> std::io::Result<(
 /// unknown entry, an unknown document and a missing --evidence are refused.
 /// `fa assert-balance` (plan §9.4, Appendix B AssertBalance): an
 /// assertion equal to the cell's net (debits minus credits) records a
-/// RegisterEquals attestation that holds (asserting again later is a new
+/// ClosingBalance attestation that holds (asserting again later is a new
 /// assertion at the later sequence); a false one is refused FA-REF-140,
 /// exit 3, naming both amounts and the difference, and records nothing.
 #[test]
@@ -467,7 +467,7 @@ fn assert_balance_records_a_true_assertion_and_refuses_a_false_one() -> std::io:
         Some("attestation_recorded"),
         "{cash}"
     );
-    assert_eq!(field(&cash, "claim"), Some("RegisterEquals"), "{cash}");
+    assert_eq!(field(&cash, "claim"), Some("ClosingBalance"), "{cash}");
     assert_eq!(field(&cash, "holds"), Some("true"), "{cash}");
     assert_eq!(field(&cash, "already_recorded"), Some("false"), "{cash}");
     // Asserting again later is a new assertion at the later sequence (the
@@ -571,6 +571,317 @@ fn assert_balance_records_a_true_assertion_and_refuses_a_false_one() -> std::io:
     assert!(refusals[0].is_some(), "{refusals:?}");
     assert_eq!(refusals[0], refusals[1], "the period was observed first");
     Ok(())
+}
+
+/// fa-wuvw: a cell no entry can post to nets to zero, so "0.00" used to be
+/// attested for it. Leaving out `--entity` in a book with one entity refused
+/// the true balance and recorded a false one.
+#[test]
+fn a_balance_is_asserted_only_for_a_cell_the_book_can_have() -> std::io::Result<()> {
+    let dir = tmp("assert-cells")?;
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1","name":"Assets","type":"Asset","leaf":false,"unit":"any-currency"},{"code":"1000","name":"Cash","type":"Asset","unit":"USD","parent":"1"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    let invoice = write(&dir, "invoice.txt", b"March rent invoice");
+    std::thread::scope(|scope| {
+        for entities in [&[][..], &["HOLD"][..], &["HOLD", "SUBCO"][..]] {
+            let (dir, chart, invoice) = (&dir, &chart, &invoice);
+            scope.spawn(move || assert_in_a_book_declaring(entities, dir, chart, invoice));
+        }
+    });
+    Ok(())
+}
+
+fn assert_in_a_book_declaring(entities: &[&str], dir: &Path, chart: &str, invoice: &str) {
+    let book = dir.join(format!("book-{}", entities.len()));
+    let mut create = vec!["book", "create", "--name", "Cells Co", "--json"];
+    for entity in entities {
+        create.extend(["--entity", *entity]);
+    }
+    ok(&book, &create);
+    ok(&book, &["chart", "import", chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+    let added = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            invoice,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    let oid = field(&added, "oid").expect("oid");
+    // Only a book with several entities needs the leg to name one.
+    let on = if entities.len() > 1 {
+        r#","entity":"HOLD""#
+    } else {
+        ""
+    };
+    let rent = write(
+        dir,
+        &format!("rent-{}.json", entities.len()),
+        format!(
+            r#"{{"idempotency_key":"rent","effective_date":"2026-03-15","description":"March rent","legs":[{{"side":"debit","account":"6000","amount":"1500.00 USD"{on}}},{{"side":"credit","account":"1000","amount":"1500.00 USD"{on}}}]}}"#
+        )
+        .as_bytes(),
+    );
+    ok(
+        &book,
+        &["post", "--intent", &rent, "--evidence", oid, "--json"],
+    );
+    let head = || field(&ok(&book, &["book", "info", "--json"]), "known_at").map(str::to_string);
+    let assert = |account: &'static str, balance: &'static str, entity: Option<&'static str>| {
+        let mut args = vec![
+            "assert-balance",
+            "--account",
+            account,
+            "--period",
+            "FY2026-P03",
+            "--balance",
+            balance,
+            "--json",
+        ];
+        args.extend(entity.iter().flat_map(|e| ["--entity", *e]));
+        args
+    };
+    let named = (!entities.is_empty()).then_some("HOLD");
+    let (truth, zero) = ("-1500.00 USD", "0.00 USD");
+
+    // The cell the entry posted to: its balance is recorded, zero is not.
+    let recorded = ok(&book, &assert("1000", truth, named));
+    assert_eq!(field(&recorded, "holds"), Some("true"), "{recorded}");
+    let before = head();
+    let wrong = refused(&book, &assert("1000", zero, named), "FA-REF-140", 3);
+    assert!(
+        wrong.contains("account 1000 Cash")
+            && wrong.contains("is -1500.00 USD, not 0.00 USD (off by 1500.00 USD)"),
+        "{wrong}"
+    );
+
+    // No entity named: the only one is meant, and several are a question.
+    if entities.len() > 1 {
+        for balance in [truth, zero] {
+            let which = refused(&book, &assert("1000", balance, None), "FA-REF-005", 3);
+            assert!(which.contains("--entity HOLD or --entity SUBCO"), "{which}");
+        }
+    } else {
+        refused(&book, &assert("1000", zero, None), "FA-REF-140", 3);
+    }
+    // An entity, a unit, an account or a summary no entry can post to.
+    refused(&book, &assert("1000", zero, Some("NOPE")), "FA-REF-104", 3);
+    let foreign = refused(&book, &assert("1000", "0.00 EUR", named), "FA-REF-003", 3);
+    assert!(
+        foreign.contains("account 1000 Cash accepts USD: no entry posts EUR to it"),
+        "{foreign}"
+    );
+    let missing = refused(&book, &assert("9999", zero, named), "FA-REF-004", 3);
+    assert!(missing.contains("9999"), "{missing}");
+    let summary = refused(&book, &assert("1", zero, named), "FA-REF-002", 3);
+    assert!(summary.contains("account 1 Assets"), "{summary}");
+    assert_eq!(head(), before, "{entities:?}: a refused assertion wrote");
+
+    if entities.len() < 2 {
+        let implied = ok(&book, &assert("1000", truth, None));
+        assert_eq!(field(&implied, "holds"), Some("true"), "{implied}");
+    }
+}
+
+/// fa-doxv: `assert-balance --period P` used to attest what P alone moved
+/// the account by. It refused the closing balance `fa tb --period P` shows
+/// and a bank statement states, and recorded the movement in its place.
+#[test]
+fn a_balance_assertion_is_the_closing_balance_the_trial_balance_shows() -> std::io::Result<()> {
+    let dir = tmp("assert-closing")?;
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    let receipt = write(&dir, "receipt.txt", b"deposit slip and rent invoice");
+    std::thread::scope(|scope| {
+        for entities in [&[][..], &["HOLD"][..], &["HOLD", "SUBCO"][..]] {
+            let (dir, chart, receipt) = (&dir, &chart, &receipt);
+            scope.spawn(move || assert_closing_balances(entities, dir, chart, receipt));
+        }
+    });
+    Ok(())
+}
+
+fn assert_closing_balances(entities: &[&str], dir: &Path, chart: &str, receipt: &str) {
+    let book = dir.join(format!("book-{}", entities.len()));
+    let mut create = vec!["book", "create", "--name", "Closing Co", "--json"];
+    for entity in entities {
+        create.extend(["--entity", *entity]);
+    }
+    ok(&book, &create);
+    ok(&book, &["chart", "import", chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    for period in ["FY2026-P03", "FY2026-P04", "FY2026-P05"] {
+        ok(&book, &["period", "open", period, "--json"]);
+    }
+    let added = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            receipt,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    let oid = field(&added, "oid").expect("oid");
+    let two = entities.len() > 1;
+    let post_for = |entity: &str, key: &str, day: &str, debit: &str, credit: &str, amount: &str| {
+        let on = if two {
+            format!(r#","entity":"{entity}""#)
+        } else {
+            String::new()
+        };
+        let intent = write(
+            dir,
+            &format!("{key}-{}.json", entities.len()),
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{day}","description":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} USD"{on}}},{{"side":"credit","account":"{credit}","amount":"{amount} USD"{on}}}]}}"#
+            )
+            .as_bytes(),
+        );
+        ok(
+            &book,
+            &["post", "--intent", &intent, "--evidence", oid, "--json"],
+        );
+    };
+    let post = |key: &str, day: &str, debit: &str, credit: &str, amount: &str| {
+        post_for("HOLD", key, day, debit, credit, amount);
+    };
+    // Cash takes in 1000.00 in March and pays 100.00 in April. Where a second
+    // entity keeps cash in the same account, 7.00 comes in and 3.00 goes out,
+    // and the trial balance, which has no entity rows, shows the sum.
+    post("capital", "2026-03-05", "1000", "3000", "1000.00");
+    post("rent", "2026-04-05", "6000", "1000", "100.00");
+    if two {
+        let subco = |key, day, debit, credit, amount| {
+            post_for("SUBCO", key, day, debit, credit, amount);
+        };
+        subco("subco-capital", "2026-03-05", "1000", "3000", "7.00");
+        subco("subco-rent", "2026-04-05", "6000", "1000", "3.00");
+    }
+    let hold_or_all = |hold: &'static str, all: &'static str| if two { all } else { hold };
+
+    // The cash row's net, exactly as the trial balance prints it.
+    let shown = |period: &str, activity: bool| {
+        let mut args = vec!["tb", "--period", period, "--json"];
+        args.extend(activity.then_some("--activity"));
+        let tb = ok(&book, &args);
+        let row = tb
+            .split_once(r#""code":"1000""#)
+            .unwrap_or_else(|| panic!("{entities:?} {period}: {tb}"))
+            .1;
+        field(row, "net").expect("net").to_string()
+    };
+    let assert = |period: &str, balance: &str, activity: bool| {
+        let mut args = vec![
+            "assert-balance",
+            "--account",
+            "1000",
+            "--period",
+            period,
+            "--balance",
+            balance,
+            "--json",
+        ];
+        args.extend(activity.then_some("--activity"));
+        if !entities.is_empty() {
+            args.extend(["--entity", "HOLD"]);
+        }
+        args.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let args = |v: &[String]| fa(&book, &v.iter().map(String::as_str).collect::<Vec<_>>());
+    let recorded = |period: &str, balance: &str, activity: bool| {
+        let (code, out, err) = args(&assert(period, balance, activity));
+        assert_eq!(code, 0, "{entities:?} {period} {balance}: {out}\n{err}");
+        assert_eq!(field(&out, "holds"), Some("true"), "{out}");
+        let claim = if activity {
+            "RegisterEquals"
+        } else {
+            "ClosingBalance"
+        };
+        assert_eq!(field(&out, "claim"), Some(claim), "{out}");
+        field(&out, "attestation_vid").expect("vid").to_string()
+    };
+    let false_claim = |period: &str, balance: &str, activity: bool| {
+        let (code, out, err) = args(&assert(period, balance, activity));
+        assert_eq!(code, 3, "{entities:?} {period} {balance}: {out}\n{err}");
+        assert_eq!(field(&out, "refusal_id"), Some("FA-REF-140"), "{out}");
+        out
+    };
+
+    assert_eq!(
+        shown("FY2026-P04", false),
+        hold_or_all("900.00 USD", "904.00 USD")
+    );
+    assert_eq!(
+        shown("FY2026-P04", true),
+        hold_or_all("-100.00 USD", "-103.00 USD")
+    );
+    let closing = recorded("FY2026-P04", "900.00 USD", false);
+    let movement = recorded("FY2026-P04", "-100.00 USD", true);
+    assert_ne!(closing, movement);
+    let wrong = false_claim("FY2026-P04", "-100.00 USD", false);
+    assert!(
+        wrong.contains("at the end of 2026-04-30")
+            && wrong.contains("is 900.00 USD, not -100.00 USD (off by -1000.00 USD)")
+            && wrong.contains("--activity")
+            && wrong.contains("totals all legal entities") == two
+            && wrong.contains("fa tb --as-of 2026-04-30") != two,
+        "{wrong}"
+    );
+    if two {
+        false_claim("FY2026-P04", "904.00 USD", false);
+        false_claim("FY2026-P04", "-103.00 USD", true);
+    }
+    false_claim("FY2026-P04", "0.00 USD", false);
+    false_claim("FY2026-P04", "900.00 USD", true);
+    // Nothing is posted in May; the account still holds April's balance.
+    assert_eq!(
+        shown("FY2026-P05", false),
+        hold_or_all("900.00 USD", "904.00 USD")
+    );
+    recorded("FY2026-P05", "900.00 USD", false);
+    false_claim("FY2026-P05", "0.00 USD", false);
+
+    // An entry backdated into March changes what April closes with; both
+    // recorded claims still replay at the sequence they were made at.
+    post("late-capital", "2026-03-20", "1000", "3000", "50.00");
+    assert_eq!(
+        shown("FY2026-P04", false),
+        hold_or_all("950.00 USD", "954.00 USD")
+    );
+    recorded("FY2026-P04", "950.00 USD", false);
+    false_claim("FY2026-P04", "900.00 USD", false);
+    for (vid, claim) in [(&closing, "ClosingBalance"), (&movement, "RegisterEquals")] {
+        let checked = ok(
+            &book,
+            &["document", "attest", "register-equals", vid, "--json"],
+        );
+        assert_eq!(field(&checked, "claim"), Some(claim), "{checked}");
+        assert_eq!(field(&checked, "holds"), Some("true"), "{checked}");
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@
 //! back.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use fa_journal::{AcquisitionAllocationSpec, AcquisitionComponent};
 use fa_model::{
@@ -351,6 +352,7 @@ fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ],
             FIX,
         )?;
+        ctx.typed = Some(Rc::new(doc.clone()));
         let code = required(&doc, "code", FIX)?.to_string();
         let name = required(&doc, "name", FIX)?.to_string();
         let kind = instrument_kind(required(&doc, "kind", FIX)?)?;
@@ -419,6 +421,7 @@ fn instrument_profile(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ],
             FIX,
         )?;
+        ctx.typed = Some(Rc::new(doc.clone()));
         let instrument = required(&doc, "instrument", FIX)?.to_string();
         let capacity_code = required(&doc, "capacity", FIX)?;
         let capacity = DepositCapacity::from_code(capacity_code).ok_or_else(|| {
@@ -1040,6 +1043,7 @@ fn entity_acquisition_allocation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
             ],
             FIX,
         )?;
+        ctx.typed = Some(Rc::new(doc.clone()));
         let parent_code = required(&doc, "parent", FIX)?.to_string();
         let subsidiary_code = required(&doc, "subsidiary", FIX)?.to_string();
         let acq_date_str = required(&doc, "acquisition_date", FIX)?;

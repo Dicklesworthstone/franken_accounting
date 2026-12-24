@@ -91,12 +91,9 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     .map_err(|error| usage(error, USAGE))?;
     let scope = book.read_scope(who, &cap)??;
     let period_at = |code: &str| -> Result<_, Fail> {
-        let p = scope.period_at(code, Some(at))??.ok_or_else(|| {
-            usage(
-                format!("period {code} is absent at the selected recorded prefix"),
-                USAGE,
-            )
-        })?;
+        let p = scope
+            .period_at(code, Some(at))??
+            .ok_or_else(|| fa_journal::Refusal::unknown_period(code, at))?;
         if p.calendar_id != spec.first_period.calendar || p.kind != PeriodKind::Normal {
             return Err(usage(
                 "forecast periods must be normal periods of the asset's calendar",

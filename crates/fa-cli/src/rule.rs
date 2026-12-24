@@ -21,6 +21,7 @@ use fa::rule::{
     RuleBatchInputs, RuleBindings, RuleIntentKind, RuleNameRow, RuleVersionRow, RuleWithdrawalPlan,
     compile_rule, evaluation_refusal, rule_intent_refusal,
 };
+use fa_journal::rule::unknown_version;
 use fa_money::{Amount, Side};
 use fa_time::DateDay;
 
@@ -1193,14 +1194,7 @@ fn derive_selected(
     })?;
     let event_vid = event.vid;
     let (_, version) = book.rule_version(&digest, Some(rea.known_at), &cap)??;
-    let rule = version
-        .ok_or_else(|| {
-            usage(
-                format!("this book holds no rule version {}", hex(&digest)),
-                "fa rule list names the versions; fa rule propose <file> journals one",
-            )
-        })?
-        .rule;
+    let rule = version.ok_or_else(|| unknown_version(&digest))?.rule;
     if let Some(kind) = kind {
         kind.validate_rule(&rule)
             .map_err(|error| rule_intent_refusal(&rule, &error))?;
@@ -1633,18 +1627,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     ctx.out.at_prefix(&book, at);
     let (at, version) = book.rule_version(&digest, requested_at, &cap)??;
     ctx.out.at_prefix(&book, at);
-    let version = version.ok_or_else(|| {
-        usage(
-            format!(
-                "this book holds no rule version {} at {}",
-                hex(&digest),
-                at.0
-            ),
-            format!(
-                "{SHOW}   (fa rule list names the versions; fa rule propose <file> journals one)"
-            ),
-        )
-    })?;
+    let version = version.ok_or_else(|| unknown_version(&digest))?;
     let rule = &version.rule;
     let mut fields = rule_fields(rule);
     fields.push(("proposed_at", Json::Int(i128::from(version.created_at.0))));
@@ -1893,18 +1876,7 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
         (None, Some(digest)) => {
             let (_, version) = book.rule_version(&digest, Some(rea.known_at), &cap)??;
-            version
-                .ok_or_else(|| {
-                    usage(
-                        format!(
-                            "this book holds no rule version {} at {}",
-                            hex(&digest),
-                            rea.known_at.0
-                        ),
-                        "fa rule list names the versions; fa rule propose <file> journals one",
-                    )
-                })?
-                .rule
+            version.ok_or_else(|| unknown_version(&digest))?.rule
         }
         (None, None) => return Err(Fail::Internal("rule eval selected no rule".into())),
     };
@@ -1929,7 +1901,12 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 format!("the rule declares input `{name}`; supply it"),
                 format!("--input {name}=<value>"),
             ),
-            _ => Fail::Refusal(evaluation_refusal(&rule, &event.spec.code, &error)),
+            _ => Fail::Refusal(evaluation_refusal(
+                book.context(),
+                &rule,
+                &event.spec.code,
+                &error,
+            )),
         })?;
     ctx.out.known_at(rea.known_at);
     let mut human = vec![format!(
@@ -2044,16 +2021,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     ctx.out.at_prefix(&book, rea.known_at);
     let held = |digest: &[u8; 32]| -> Result<CompiledRule, Fail> {
         let (_, version) = book.rule_version(digest, Some(rea.known_at), &cap)??;
-        version.map(|version| version.rule).ok_or_else(|| {
-            usage(
-                format!(
-                    "this book holds no rule version {} at {}",
-                    hex(digest),
-                    rea.known_at.0
-                ),
-                "fa rule list names the versions; fa rule propose <file> journals one",
-            )
-        })
+        Ok(version.ok_or_else(|| unknown_version(digest))?.rule)
     };
     let candidate = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
@@ -2337,14 +2305,7 @@ fn test(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (None, Some(digest)) => {
             let (at, version) = book.rule_version(&digest, None, &cap)??;
             ctx.out.known_at(at);
-            version
-                .ok_or_else(|| {
-                    usage(
-                        format!("this book holds no rule version {}", hex(&digest)),
-                        "fa rule list names the versions; fa rule propose <file> journals one",
-                    )
-                })?
-                .rule
+            version.ok_or_else(|| unknown_version(&digest))?.rule
         }
         (None, None) => return Err(Fail::Internal("rule test selected no rule".into())),
     };

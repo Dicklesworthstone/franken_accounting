@@ -9,6 +9,8 @@
 
 use core::fmt;
 
+use fgdb_types::{CommitSeq, VId};
+
 /// Exit classes, as `registries/exit_codes.toml` registers them. The
 /// `exit_classes_match_registry` test keeps these equal to the registry.
 pub mod exit {
@@ -62,6 +64,20 @@ pub struct RefusalDetail {
 pub enum Locus {
     Text(String),
     Index(u64),
+    /// An object by the code people type and the id the journal stores:
+    /// `<key>` and `<key>_id` in the refusal object.
+    Object {
+        code: String,
+        id: VId,
+    },
+    /// An object this book does not have. The kernel knows only the id its
+    /// typed code hashed to (`<key>_id`); `said` is how the message refers
+    /// to it, which the surface that read the code replaces with that code
+    /// ([`Refusal::name_missing`]).
+    Missing {
+        id: VId,
+        said: String,
+    },
 }
 
 impl From<&str> for Locus {
@@ -140,6 +156,109 @@ impl Refusal {
             None => at.push((key, value)),
         }
         self
+    }
+
+    /// Say that the book has no object `id`, which the message calls `said`
+    /// ("an account").
+    #[must_use]
+    pub fn at_missing(self, key: &'static str, id: VId, said: impl Into<String>) -> Self {
+        self.at(
+            key,
+            Locus::Missing {
+                id,
+                said: said.into(),
+            },
+        )
+    }
+
+    /// The key and id of the object this refusal says the book lacks.
+    #[must_use]
+    pub fn missing(&self) -> Option<(&'static str, VId)> {
+        self.location().iter().find_map(|(key, value)| match value {
+            Locus::Missing { id, .. } => Some((*key, *id)),
+            _ => None,
+        })
+    }
+
+    /// A read asked for an account this book does not have at `at`. The
+    /// surface that read the code names it ([`Self::name_missing`]).
+    #[must_use]
+    pub fn unknown_account(account: VId, at: CommitSeq) -> Self {
+        Self::new(
+            code::UNKNOWN_ACCOUNT,
+            exit::REFUSAL,
+            format!("this book has no such account as known at {}", at.0),
+            "plan §4.3",
+            "`fa chart list --json` lists the accounts",
+        )
+        .at_missing("account", account, "such account")
+    }
+
+    /// A command named a legal entity this book does not declare.
+    #[must_use]
+    pub fn undeclared_entity(named: &str, declared: &[&str]) -> Self {
+        let (message, fix) = if declared.is_empty() {
+            (
+                format!("this book declares no legal entities, so nothing belongs to `{named}`"),
+                "leave out --entity".to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "this book declares no legal entity `{named}`; it declares {}",
+                    declared.join(", ")
+                ),
+                format!(
+                    "name the legal entity: --entity {}",
+                    declared.join(" or --entity ")
+                ),
+            )
+        };
+        Self::new(
+            code::ENTITY_UNDECLARED,
+            exit::REFUSAL,
+            message,
+            "plan §4.1 (Book.entities: a leg posts for a declared legal entity)",
+            fix,
+        )
+        .at("entity", named)
+    }
+
+    /// A read asked for a period this book does not have at `at`.
+    #[must_use]
+    pub fn unknown_period(period: &str, at: CommitSeq) -> Self {
+        Self::new(
+            code::PERIOD_UNKNOWN,
+            exit::SAFETY,
+            format!("this book has no period `{period}` as known at {}", at.0),
+            "plan §7.3 (periods are created per fiscal year)",
+            "`fa period list --json` lists the periods",
+        )
+        .at("period", period)
+    }
+
+    /// Name the missing object by the code that was typed for it: "leg 1
+    /// names an account …" becomes "leg 1 names account `9999` …".
+    #[must_use]
+    pub fn name_missing(mut self, typed: &str) -> Self {
+        let named = self.location().iter().find_map(|(key, value)| match value {
+            Locus::Missing { id, said } => Some((*key, *id, said.clone())),
+            _ => None,
+        });
+        let Some((key, id, said)) = named else {
+            return self;
+        };
+        let noun = key.replace('_', " ");
+        self.message = self
+            .message
+            .replacen(&said, &format!("{noun} `{typed}`"), 1);
+        self.at(
+            key,
+            Locus::Object {
+                code: typed.to_string(),
+                id,
+            },
+        )
     }
 
     /// Set the structured citation.
@@ -518,6 +637,8 @@ pub mod code {
     /// A posting leg uses a unit version on or after its registered precision
     /// successor's effective cutover date (plan §4.4; bead fa-thp).
     pub const UNIT_SUPERSEDED: &str = "FA-REF-214";
+    /// The book has no close run of the given name (plan §7.5).
+    pub const CLOSE_RUN_UNKNOWN: &str = "FA-REF-215";
     /// A fixed-asset lifecycle or reporting-framework law refuses the action:
     /// depreciation or further events after full retirement, US GAAP
     /// impairment reversal, framework switching, unposted prior-period

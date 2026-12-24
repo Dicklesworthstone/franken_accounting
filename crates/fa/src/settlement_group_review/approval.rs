@@ -125,7 +125,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 legs: &explicit,
             },
         ) {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(book, &denial)));
         }
         if capability.holder() == review.proposal().principal_ref {
             return Ok(Err(Refusal::new(
@@ -194,7 +194,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         Some(at),
                     ) {
                         Ok(report) => report,
-                        Err(RegisterError::InvalidSelection(_)) => return Ok(Err(changed())),
+                        Err(RegisterError::InvalidSelection(_) | RegisterError::Missing(_)) => {
+                            return Ok(Err(changed()));
+                        }
                         Err(error) => return Err(error.into()),
                     };
                     slot.insert(report);

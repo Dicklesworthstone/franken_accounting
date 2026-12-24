@@ -17,10 +17,10 @@ use core::fmt;
 
 use asupersync::fs::Vfs;
 use fa_intents::{IntentError, PostIntent, PostPlan};
-use fa_journal::{AllocationPosting, Refusal, exit};
+use fa_journal::{AllocationPosting, BookContext, Refusal, exit};
 use fa_model::limits::{MAX_DIMENSIONS_PER_LEG, MAX_ENTRY_BYTES, MAX_EXTENSION_BYTES};
 use fa_model::{
-    ApprovalRef, DecodeError, EncodeError, EntryPayload, Id128, Reader, Writer, domain_digest,
+    ApprovalRef, DecodeError, EncodeError, EntryPayload, Reader, Writer, domain_digest,
 };
 use fa_money::Side;
 use fa_money::allocation::{
@@ -363,7 +363,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<PostPlan> {
         cx.txn().checkpoint().map_err(BookError::Context)?;
         let intent = match reviewed_intent(
-            self.context().book_id,
+            self.context(),
             review,
             expected_review_digest,
             approvals,
@@ -379,7 +379,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
 // The synchronous and async adapters share this exact payload-only guard.
 fn reviewed_intent(
-    book: Id128,
+    book: &BookContext,
     review: &AllocationReview,
     expected: [u8; 32],
     approvals: Vec<ApprovalRef>,
@@ -398,11 +398,11 @@ fn reviewed_intent(
             principal: review.proposal().principal_ref,
             trunk: true,
             op: Op::Post,
-            book,
+            book: book.book_id,
             legs: &explicit,
         },
     )
-    .map_err(|denial| fa_journal::policy::refusal(&denial))?;
+    .map_err(|denial| fa_journal::policy::refusal_in(book, &denial))?;
     review.verify_for(&expected).map_err(refusal)?;
     let intent = if stage_driver {
         PostIntent::allocation_with_driver(review.proposal().clone(), approvals)
@@ -424,7 +424,7 @@ impl Book {
         capability: &Capability,
     ) -> Outcome<PostPlan> {
         let intent = match reviewed_intent(
-            self.context().book_id,
+            self.context(),
             review,
             expected_review_digest,
             approvals,
@@ -447,7 +447,7 @@ impl Book {
         capability: &Capability,
     ) -> Outcome<PostPlan> {
         let intent = match reviewed_intent(
-            self.context().book_id,
+            self.context(),
             review,
             expected_review_digest,
             approvals,

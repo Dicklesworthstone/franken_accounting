@@ -280,10 +280,7 @@ pub fn lots<V: asupersync::fs::Vfs + Clone>(
         .vertex_at(account, seq)?
         .filter(|r| r.labels.contains(&label::ACCOUNT))
         .ok_or_else(|| {
-            RegisterError::InvalidSelection(format!(
-                "unknown account {:032x} at sequence {}",
-                account.0, seq.0
-            ))
+            RegisterError::Missing(Box::new(fa_journal::Refusal::unknown_account(account, seq)))
         })?;
     let account_row = AccountRow::decode(&row)?;
     if account_row.unit_policy != UnitPolicy::AnyUnit {

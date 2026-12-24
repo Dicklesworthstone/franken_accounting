@@ -2849,10 +2849,7 @@ pub fn erasure_cut<V: asupersync::fs::Vfs + Clone>(
     Ok(Refusal::new(
         code::ERASURE_ABSENT,
         exit::REFUSAL,
-        format!(
-            "erasure of subject {:032x} is not available in this build",
-            subject.0
-        ),
+        "erasure is not available in this build",
         "plan §8.5; Appendix H R-ERASE (the substrate's erasure tombstones are not live); per-Party subject keys: bead fa-v74",
         "nothing to run: erasure is not available in this build; every erasable field is sealed under the book key and stays unopenable to anyone without it",
     ))

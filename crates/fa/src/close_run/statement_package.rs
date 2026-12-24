@@ -270,11 +270,7 @@ impl Book {
     ) -> Outcome<CompletedCloseStatements> {
         let run = match self.close_run_status(name, capability)? {
             Ok(Some(run)) => run,
-            Ok(None) => {
-                return Ok(Err(unavailable(
-                    "the selected statement close does not exist",
-                )));
-            }
+            Ok(None) => return Ok(Err(fa_journal::close_run::unknown_run(name))),
             Err(refusal) => return Ok(Err(refusal)),
         };
         let at = match terminal_prefix(&run) {

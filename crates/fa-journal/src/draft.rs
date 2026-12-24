@@ -2651,7 +2651,7 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
                     Id128::TRUNK,
                 )
             }) {
-                return Ok(Err(denial(&d).at("member", index)));
+                return Ok(Err(crate::policy::refusal_in(book, &d).at("member", index)));
             }
             if prop.class == EntryClass::ALLOCATION {
                 let basis = match crate::allocation::admit(prop) {

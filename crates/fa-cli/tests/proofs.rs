@@ -2151,7 +2151,8 @@ fn an_account_month_ads_extract_is_proven_by_its_scope_index_offline() {
             unknown.to_str().unwrap(),
         ],
     );
-    assert_eq!(code, 2, "{}", refused.render());
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-004");
     assert!(
         !unknown.exists(),
         "nothing is written for an unknown account"
@@ -3401,7 +3402,7 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
         );
     }
 
-    // 2. Exit-2 missing account on pinned `sample` keeps coordinate pinned (never leaks HEAD).
+    // 2. A missing account on pinned `sample` keeps coordinate pinned (never leaks HEAD).
     let (code, missing_acct) = run(
         &book,
         &[
@@ -3419,7 +3420,7 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
             &pin_str,
         ],
     );
-    assert_eq!(code, 2, "{}", missing_acct.render());
+    assert_eq!(code, 3, "{}", missing_acct.render());
     assert_eq!(
         integer(missing_acct.get("coordinate").unwrap(), "known_at"),
         pin,
@@ -3603,7 +3604,7 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
     assert_eq!(access_since(before), 0);
     assert!(!dir.join("ads-proved").exists());
 
-    // 5. Exit-2 missing account on pinned `export ads` keeps coordinate pinned and creates no dir.
+    // 5. A missing account on pinned `export ads` keeps coordinate pinned and creates no dir.
     let (code, missing_export_acct) = run_in_dir(&[
         "--token",
         &pinned_token,
@@ -3618,7 +3619,7 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
         "--out",
         "ads-missing-acct",
     ]);
-    assert_eq!(code, 2, "{}", missing_export_acct.render());
+    assert_eq!(code, 3, "{}", missing_export_acct.render());
     assert_eq!(
         integer(missing_export_acct.get("coordinate").unwrap(), "known_at"),
         pin,

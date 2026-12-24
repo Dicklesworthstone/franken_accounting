@@ -601,9 +601,7 @@ pub(crate) fn fold<V: Vfs + Clone, B: Vfs + Clone>(
             .map_err(KernelError::from)?
             .filter(|row| row.labels.contains(&label::ACCOUNT))
         else {
-            return Ok(Err(invalid_request(
-                "the selected lot account does not exist at this prefix",
-            )));
+            return Ok(Err(Refusal::unknown_account(request.account, at)));
         };
         let account = fa_journal::rows::AccountRow::decode(&row)?;
         if account.account_type != AccountType::ASSET.0
@@ -660,6 +658,7 @@ pub(crate) fn fold<V: Vfs + Clone, B: Vfs + Clone>(
             Err(fa_registers::RegisterError::InvalidSelection(message)) => {
                 return Ok(Err(invalid_request(message)));
             }
+            Err(fa_registers::RegisterError::Missing(refusal)) => return Ok(Err(*refusal)),
             Err(error) => return Err(error.into()),
         };
         if items.iter().any(|item| !digests.contains_key(&item.entry)) {

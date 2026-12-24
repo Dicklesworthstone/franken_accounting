@@ -1366,7 +1366,9 @@ impl Book {
         }
         Ok(match self.close_run_status(name, capability)? {
             Ok(Some(view)) => Ok(view),
-            Ok(None) => Err(invalid("the selected close run does not exist")),
+            // A certificate of this book names a run the book must hold.
+            Ok(None) if known_at.is_some() => Err(invalid("the selected close run does not exist")),
+            Ok(None) => Err(fa_journal::close_run::unknown_run(name)),
             Err(refusal) => Err(refusal),
         })
     }

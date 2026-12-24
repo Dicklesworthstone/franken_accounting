@@ -1050,6 +1050,18 @@ impl BookSource<'_> {
         Ok(())
     }
 
+    /// The trunk book again, to explain a refusal this command already has:
+    /// admitted anew, with nothing stamped or recorded.
+    pub(crate) fn open_for_refusal(
+        &mut self,
+        args: &Args,
+        capability: &Capability,
+    ) -> Result<BookRef<'_>, Fail> {
+        let book = self.books.open(args, self.cwd.as_deref())?;
+        book.admit_current(capability)??;
+        Ok(book)
+    }
+
     /// Admit a complete-prefix read before even checking a host input's
     /// existence. Keep the pending AccessEvent for the admitted handler open.
     pub(super) fn admit_prefix_before_input(

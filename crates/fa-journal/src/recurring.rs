@@ -627,7 +627,7 @@ pub fn plan_recurring<V: Vfs + Clone>(
                 legs: &explicit,
             },
         ) {
-            return Ok(Err(policy::refusal(&d)));
+            return Ok(Err(policy::refusal_in(book, &d)));
         }
         let proposal = create_proposal(&spec, capability)?;
         proposal.validate()?;
@@ -1338,16 +1338,18 @@ fn read_close_inputs_at<V: Vfs + Clone>(
 ) -> Outcome<RecurringClosePlan> {
     ctx.query().with_restriction(|| {
         let Some(period) = crate::period_creation::canonical_period_at(db, book, period, at)?
-            .filter(|period| period.kind == PeriodKind::Normal)
         else {
+            return Ok(Err(Refusal::unknown_period(period, at)));
+        };
+        if period.kind != PeriodKind::Normal {
             return Ok(Err(Refusal::new(
                 code::STRUCTURE,
                 exit::USAGE,
-                format!("normal close period `{period}` is not installed at sequence {}", at.0),
+                format!("period `{}` is not a normal close period", period.code),
                 "plan §7.5 and §7.6 (period close inputs and scheduled effects)",
-                "select an installed normal fiscal period and a prefix containing its creation",
+                "select a normal fiscal period",
             )));
-        };
+        }
         let through = DateDay(period.end.0 - 1);
         // A snapshot alone cannot prove population completeness if both a
         // schedule control and its projection have disappeared. Check the

@@ -303,6 +303,32 @@ pub(crate) fn classify_query_error(
 }
 
 fn native_refusal(statement: &str, error: &QueryError) -> Refusal {
+    // The native parser reports a name it can't resolve as a missing piece
+    // of grammar, so name it here.
+    use fa_model::symbols::{label, relation};
+    for used in fa_query::pattern_names(statement) {
+        let (kind, all) = if used.relationship {
+            ("relationship", relation::ALL)
+        } else {
+            ("label", label::ALL)
+        };
+        if all.iter().any(|(name, _)| *name == used.name) {
+            continue;
+        }
+        let names: Vec<&str> = all.iter().map(|(name, _)| *name).collect();
+        let spelled = names.iter().find(|n| n.eq_ignore_ascii_case(&used.name));
+        return Refusal::new(
+            code::QUERY_PROFILE,
+            exit::REFUSAL,
+            format!("a book has no {kind} `{}`", used.name),
+            CITE,
+            match spelled {
+                Some(name) => format!("names are case-sensitive: write `{name}`"),
+                None => format!("use one of the book's {kind}s: {}", names.join(", ")),
+            },
+        )
+        .at(kind, used.name);
+    }
     Refusal::new(
         code::QUERY_PROFILE,
         exit::REFUSAL,
@@ -328,14 +354,7 @@ fn period_at<V: Vfs + Clone>(
         .filter(|row| row.labels.contains(&fa_model::symbols::label::PERIOD));
     Ok(match row {
         Some(row) => Ok(fa_journal::PeriodRow::decode(&row)?),
-        None => Err(Refusal::new(
-            code::QUERY_PROFILE,
-            exit::REFUSAL,
-            format!("period `{code}` does not exist at {}", seq.0),
-            CITE,
-            "name a period the book holds: fa period list --json",
-        )
-        .at("period", code.to_string())),
+        None => Err(Refusal::unknown_period(code, seq)),
     })
 }
 

@@ -27,7 +27,8 @@
 //! posted figure in the read account's natural sign ([`natural_sign`]: a
 //! credit-normal account's net negated). A coordinate is a `[[period]] code`, or a
 //! fiscal year label (`FY<yyyy>`), read at that year's last period. An
-//! `assert_balance` step records B with `fa assert-balance` (as the cell's
+//! `assert_balance` step records B with `fa assert-balance` (a stock
+//! account's closing balance, a flow account's `--activity`; as the cell's
 //! net, so a credit-normal account asserts -B) and posts its
 //! twins, B plus and B minus one minor unit, which the kernel must each
 //! refuse `FA-REF-140` (§5.3, §3.7 item 4).
@@ -1665,6 +1666,11 @@ impl BookRun<'_> {
                 "--balance".to_string(),
                 format!("{} {unit}", format_amount(amount, scale)),
             ];
+            // A stock account's figure is its closing balance; a flow
+            // account's is the period's movement.
+            if !contrib::is_stock(self.book, account) {
+                args.push("--activity".to_string());
+            }
             if let Some(oid) = &evidence {
                 args.extend(["--evidence".to_string(), oid.clone()]);
             }

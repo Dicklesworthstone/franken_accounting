@@ -290,17 +290,12 @@ fn entity_dimensions(book_id: Id128, entity: Option<&str>) -> Vec<(u32, VId)> {
 
 fn require_leaf_account<'a>(
     chart: &'a BTreeMap<VId, AccountRow>,
+    at: CommitSeq,
     vid: VId,
     role: &str,
 ) -> Result<&'a AccountRow, Refusal> {
     let Some(account) = chart.get(&vid) else {
-        return Err(structure_refusal(
-            format!(
-                "{role} account {:032x} does not exist at the selected prefix",
-                vid.0
-            ),
-            "choose an existing leaf account code from the book's chart",
-        ));
+        return Err(Refusal::unknown_account(vid, at));
     };
     if !account.is_leaf {
         return Err(structure_refusal(
@@ -527,10 +522,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .map(|row| PeriodRow::decode(&row))
                 .transpose()?;
             let Some(period) = period_row else {
-                return Ok(Err(structure_refusal(
-                    format!("period `{}` does not exist at recorded sequence {}", request.period, selected.0),
-                    "select an existing fiscal period code",
-                )));
+                return Ok(Err(Refusal::unknown_period(&request.period, selected)));
             };
             if period.kind != PeriodKind::Normal {
                 return Ok(Err(structure_refusal(
@@ -562,10 +554,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
             for &vid in &request.retained_earnings_accounts {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("retained-earnings account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing equity account code with --retained-earnings",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if AccountType(row.account_type) != AccountType::EQUITY {
                     return Ok(Err(structure_refusal(
@@ -585,10 +574,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             for &vid in request.equity_dates.keys() {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("equity-date account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing equity account code with --equity-date",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if AccountType(row.account_type) != AccountType::EQUITY {
                     return Ok(Err(structure_refusal(
@@ -605,10 +591,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             for &vid in request.dividend_dates.keys() {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("dividend account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing equity account code with --dividend-account",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if AccountType(row.account_type) != AccountType::EQUITY {
                     return Ok(Err(structure_refusal(
@@ -801,11 +784,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
 
             if let Some(plan_spec) = &request.recycle_cta {
-                if let Err(refusal) = require_leaf_account(accounts, plan_spec.cta_account, "CTA") {
+                if let Err(refusal) =
+                    require_leaf_account(accounts, selected, plan_spec.cta_account, "CTA")
+                {
                     return Ok(Err(refusal));
                 }
                 if let Err(refusal) = require_leaf_account(
                     accounts,
+                    selected,
                     plan_spec.disposal_gain_loss_account,
                     "disposal gain/loss",
                 ) {
@@ -1010,10 +996,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .map(|row| PeriodRow::decode(&row))
                 .transpose()?;
             let Some(period) = period_row else {
-                return Ok(Err(structure_refusal(
-                    format!("period `{}` does not exist at recorded sequence {}", request.period, selected.0),
-                    "select an existing fiscal period code",
-                )));
+                return Ok(Err(Refusal::unknown_period(&request.period, selected)));
             };
             if period.kind != PeriodKind::Normal {
                 return Ok(Err(structure_refusal(
@@ -1045,10 +1028,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
             for &vid in &request.retained_earnings_accounts {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("retained-earnings account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing equity account code with --retained-earnings",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if AccountType(row.account_type) != AccountType::EQUITY {
                     return Ok(Err(structure_refusal(
@@ -1070,10 +1050,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             for &vid in request.non_monetary_dates.keys() {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("non-monetary account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing Asset, Liability or Equity account code with --non-monetary",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if !matches!(
                     AccountType(row.account_type),
@@ -1090,10 +1067,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             for &vid in request.historical_cost_dates.keys() {
                 let Some(row) = accounts.get(&vid) else {
-                    return Ok(Err(structure_refusal(
-                        format!("historical-cost account {:032x} does not exist at the selected prefix", vid.0),
-                        "supply an existing Expense account code with --historical-cost",
-                    )));
+                    return Ok(Err(Refusal::unknown_account(vid, selected)));
                 };
                 if AccountType(row.account_type) != AccountType::EXPENSE {
                     return Ok(Err(structure_refusal(
@@ -1272,6 +1246,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Some(plan_spec) = &request.plan_entry {
                 if let Err(refusal) = require_leaf_account(
                     accounts,
+                    selected,
                     plan_spec.adjustment_account,
                     "remeasurement adjustment",
                 ) {
@@ -1279,6 +1254,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 }
                 if let Err(refusal) = require_leaf_account(
                     accounts,
+                    selected,
                     plan_spec.gain_loss_account,
                     "remeasurement gain/loss",
                 ) {

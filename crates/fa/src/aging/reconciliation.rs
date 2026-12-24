@@ -201,9 +201,7 @@ fn selected_account<V: Vfs + Clone, B: Vfs + Clone>(
             .map_err(KernelError::from)?
             .filter(|row| row.labels.contains(&fa_model::symbols::label::ACCOUNT))
         else {
-            return Ok(Err(selection_error(
-                "reconciliation account is absent at its selected prefix",
-            )));
+            return Ok(Err(Refusal::unknown_account(account, at)));
         };
         let selected = AccountRow::decode(&row)?;
         if AccountRow::vid_for(historical.book().book_id, &selected.code) != account {
@@ -378,6 +376,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(report) => report,
             Err(BookError::Registers(RegisterError::InvalidSelection(message))) => {
                 return Ok(Err(selection_error(message)));
+            }
+            Err(BookError::Registers(RegisterError::Missing(refusal))) => {
+                return Ok(Err(*refusal));
             }
             Err(error) => return Err(error),
         };

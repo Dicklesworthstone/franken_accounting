@@ -15,13 +15,9 @@ use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
 use crate::rows::{AccountRow, edge_id, prop};
 
-/// An exact amount as the book renders it ("500.00 USD") for refusal text,
-/// so a fix that names an amount can be pasted back; the raw mantissa only
-/// when the unit is not registered.
+/// [`BookContext::shown`], as the posting checks call it.
 pub(super) fn shown(book: &BookContext, unit: fa_money::UnitId, mantissa: i128) -> String {
-    fa_money::Amount::new(unit, mantissa)
-        .try_render(&book.units)
-        .unwrap_or_else(|_| mantissa.to_string())
+    book.shown(unit, mantissa)
 }
 
 /// The open posting leaves below a summary account, nearest by name first,
@@ -95,7 +91,8 @@ fn same_unit_family(book: &BookContext, a: fa_money::UnitId, b: fa_money::UnitId
 /// A **balance-limited** `Single(u)` account (`account.limit.is_some()`)
 /// admits ONLY the exact unit version `u` because its bounds and `LimitCell`
 /// are denominated in `u`'s mantissas and must never silently mix scales.
-fn admits_unit(book: &BookContext, account: &AccountRow, unit: fa_money::UnitId) -> bool {
+#[must_use]
+pub fn admits_unit(book: &BookContext, account: &AccountRow, unit: fa_money::UnitId) -> bool {
     match account.unit_policy {
         UnitPolicy::Single(u) => {
             if u == unit {
@@ -226,14 +223,20 @@ pub(crate) fn reconciliation_citations_for_accounts<V: asupersync::fs::Vfs + Clo
             fa_policy::Op::Reconcile,
             "posting into an attested bank reconciliation",
         ) {
-            let mut refusal = policy::refusal(&denial);
+            let row = txn.vertex(db, lock.account)?.ok_or_else(|| {
+                KernelError::Corrupt("a reconciled account has no account row".into())
+            })?;
+            let account = AccountRow::decode(&row)?;
+            let mut refusal = policy::refusal(&denial)
+                .at("account", account.locus())
+                .at("unit", book.unit_code(lock.unit))
+                .at("attestation", format!("{:032x}", lock.attestation.vid.0));
             refusal.message = format!(
-                "{}; account {:032x} in unit {} is reconciled through {} by attestation {:032x}, and this entry is effective {}",
+                "{}; {} in {} is reconciled through {}, and this entry is effective {}",
                 refusal.message,
-                lock.account.0,
-                lock.unit.0,
+                account.shown(),
+                book.unit_code(lock.unit),
                 lock.reconciled_through.render(),
-                lock.attestation.vid.0,
                 effective_date.render(),
             );
             refusal.cite = "plan §9.4 (postings on or before an attested cash cutoff require reconcile; historical assertions remain immutable)".into();
@@ -308,11 +311,12 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(Refusal::new(
                 code::UNKNOWN_ACCOUNT,
                 exit::REFUSAL,
-                format!("leg {i} names an account this book does not have"),
+                format!("leg {i} names an account, which this book does not have"),
                 "plan §4.3",
                 "fa chart list --json to find the account, or fa chart import to add it",
             )
-            .at("leg", i)));
+            .at("leg", i)
+            .at_missing("account", leg.account_ref, "an account")));
         };
         // A caller-supplied vid that names some other vertex (an entry, a
         // period, a document) is the same lawful mistake as a missing one,
@@ -473,14 +477,12 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
                     return Ok(Err(Refusal::new(
                         code::STRUCTURE,
                         exit::USAGE,
-                        format!(
-                            "leg {i} names a party which does not exist in this book (party dimension value {:032x})",
-                            dim_val_vid.0
-                        ),
+                        format!("leg {i} names a party, which does not exist in this book"),
                         "plan §4.1, §4.5 (Party dimension values are bound to created Party vertices)",
-                        "`fa party list` shows the party codes of this book; `fa party add <party.json>` records a new party",
+                        "fa party list --json lists the parties; fa party add <party.json> creates one (a library caller's id for a code is party_value_vid(book_id, code))",
                     )
-                    .at("leg", i)));
+                    .at("leg", i)
+                    .at_missing("party", *dim_val_vid, "a party")));
                 }
             }
         }

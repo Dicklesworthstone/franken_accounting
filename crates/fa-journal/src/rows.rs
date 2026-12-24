@@ -370,6 +370,21 @@ pub struct AccountRow {
 }
 
 impl AccountRow {
+    /// The account as refusals name it: "account 6000 Travel".
+    #[must_use]
+    pub fn shown(&self) -> String {
+        format!("account {} {}", self.code, self.name)
+    }
+
+    /// The account as a refusal's typed subject.
+    #[must_use]
+    pub fn locus(&self) -> crate::refusal::Locus {
+        crate::refusal::Locus::Object {
+            code: self.code.clone(),
+            id: self.vid,
+        }
+    }
+
     pub fn decode(row: &VertexRow) -> Result<Self, KernelError> {
         let code = text(row, property::CODE, "account.code")?;
         let policy = int(row, property::UNIT_POLICY, "account.unit_policy")?;

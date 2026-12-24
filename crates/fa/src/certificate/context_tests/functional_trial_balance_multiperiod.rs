@@ -256,7 +256,12 @@ fn every_selected_period_must_exist_and_empty_periods_remain_bound() {
                     .functional_trial_balance(&cx, &cap(&["read"]), selection, Some(at)),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("unknown period"), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("this book has no period `unknown-period`"),
+            "{error:?}"
+        );
     }
     for selection in [
         TrialBalanceSelection::Activity(Vec::new()),

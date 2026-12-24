@@ -299,6 +299,18 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         Some(&Json::Arr(vec![])),
         "a period-only reader cannot explain an arbitrary whole entry"
     );
+    // The cells are March's own movement. The balance would also tell this
+    // reader what the account held before March (fa-t7qx).
+    assert_eq!(
+        data(&march_balance).get("closing"),
+        Some(&Json::Null),
+        "{march_balance:?}"
+    );
+    assert_ne!(
+        data(&f.ok(&["explain", "balance", "1000", "--period", "FY2026-P03"])).get("closing"),
+        Some(&Json::Null),
+        "the owner may read it"
+    );
     for args in [
         vec!["explain", "period", "FY2026-P03"],
         vec!["explain", "register", "1000", "--period", "FY2026-P03"],
@@ -1384,7 +1396,8 @@ fn exports_enforce_the_same_scope_as_stock_reads_before_disclosing_or_writing() 
         "--as-known-at",
         &pin_text,
     ]);
-    assert_eq!(exit, 2, "{unknown:?}");
+    assert_eq!(exit, 7, "{unknown:?}");
+    assert_eq!(text(data(&unknown), "refusal_id"), "FA-REF-021");
     assert!(
         text(data(&unknown), "message").contains("no period `FY2027-P01`"),
         "{unknown:?}"
@@ -1833,27 +1846,88 @@ fn a_scoped_issuer_issues_nothing_and_an_unknown_period_is_usage() {
         );
     }
 
-    // A period the book does not have is a usage error before issuance.
+    // A scope the book does not have would read nothing: refused before
+    // issuance, with the refusal every other command gives for it.
     let before = head(&f);
-    let (exit, unknown) = f.run(&[
-        "capability",
-        "issue",
-        "--holder",
-        "auditor-unknown",
-        "--profile",
-        "human",
-        "--op",
-        "read",
-        "--period",
-        "FY2099-P01",
-        "--out",
-        "unknown.token",
-        "--grant",
-        "issue_capability",
-    ]);
-    assert_eq!(exit, 2, "{unknown:?}");
-    assert_eq!(head(&f), before);
-    assert!(!f.dir.join("unknown.token").exists());
+    for (flag, typed, id, code) in [
+        ("--period", "FY2099-P01", "FA-REF-021", 7),
+        ("--account", "9999", "FA-REF-004", 3),
+        ("--entity", "NOPE", "FA-REF-104", 3),
+    ] {
+        let (exit, unknown) = f.run(&[
+            "capability",
+            "issue",
+            "--holder",
+            "auditor-unknown",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            flag,
+            typed,
+            "--out",
+            "unknown.token",
+            "--grant",
+            "issue_capability",
+        ]);
+        assert_eq!(exit, code, "{flag}: {unknown:?}");
+        assert_eq!(text(data(&unknown), "refusal_id"), id, "{unknown:?}");
+        assert!(
+            text(data(&unknown), "message").contains(typed),
+            "{unknown:?}"
+        );
+        assert_eq!(head(&f), before);
+        assert!(!f.dir.join("unknown.token").exists());
+    }
+}
+
+/// fa-r8zg.48: naming what a caller typed must not tell them what a token
+/// hides. Under a token for account 1000, account 4000 (which exists) and
+/// 9999 (which does not) are refused with the same words, and neither
+/// refusal suggests a code.
+#[test]
+fn a_hidden_account_and_a_missing_account_refuse_with_identical_text() {
+    let f = Fixture::new();
+    let (token, _) = f.issue_ops("scoped-preparer", &["read", "post"], &["--account", "1000"]);
+    let evidence = {
+        let listed = f.ok(&["document", "list"]);
+        let documents = data(&listed).get("documents").and_then(Json::as_arr);
+        text(&documents.expect("documents")[0], "oid").to_string()
+    };
+    for account in ["4000", "9999"] {
+        std::fs::write(
+            f.dir.join(format!("to-{account}.json")),
+            format!(
+                r#"{{"idempotency_key":"k","effective_date":"2026-03-10","legs":[{{"side":"debit","account":"1000","amount":"5.00 USD"}},{{"side":"credit","account":"{account}","amount":"5.00 USD"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    for command in [
+        "explain balance ACCOUNT --period FY2026-P03",
+        "chart show ACCOUNT",
+        "gl lots --account ACCOUNT",
+        "gl detail --account ACCOUNT --from 2026-03-01 --to 2026-03-31",
+        "open-items --account ACCOUNT",
+        "sample uniform --account ACCOUNT --seed 7 --size 1",
+        "tb --period FY2026-P03 --summary --root ACCOUNT",
+        "post --intent to-ACCOUNT.json --evidence OID",
+        "post --intent to-ACCOUNT.json --evidence OID --dry-run",
+    ] {
+        let refused = |account: &str| {
+            let line = command
+                .replace("ACCOUNT", account)
+                .replace("OID", &evidence);
+            let mut args = vec!["--token", token.as_str()];
+            args.extend(line.split_whitespace());
+            let (exit, event) = f.run(&args);
+            let said = |key: &str| text(data(&event), key).replace(account, "ACCOUNT");
+            assert_eq!(said("refusal_id"), "FA-REF-011", "{line}: {event:?}");
+            assert!(!said("fix").contains("did you mean"), "{event:?}");
+            (exit, said("message"), said("fix"))
+        };
+        assert_eq!(refused("4000"), refused("9999"), "{command}");
+    }
 }
 
 /// Every launch-bound command whose `[[bound]]` rule does not say

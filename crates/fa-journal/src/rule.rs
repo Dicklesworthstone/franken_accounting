@@ -16,7 +16,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
-use fa_canon::{CanonError, CompiledRule, Derivation, EvalError, RuleAuthority};
+use fa_canon::{
+    AuthorityError, CanonError, CompiledRule, Derivation, EvalError, InputType, RuleAuthority,
+};
 use fa_model::limits::{MAX_DESCRIPTION_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
@@ -75,10 +77,67 @@ pub fn rule_refusal(error: &CanonError) -> Refusal {
     .at("rule", format!("{}:{}", error.line, error.column))
 }
 
+/// `error` in the book's unit codes and amounts: the rule engine knows a unit
+/// only by its number.
+fn evaluation_words(book: &BookContext, error: &EvalError) -> String {
+    match error {
+        EvalError::ResourceUnit {
+            label,
+            expected,
+            found,
+        } => format!(
+            "resource `{label}` is in {}, and the rule reads it as {}",
+            book.unit_code(*found),
+            book.unit_code(*expected)
+        ),
+        EvalError::InputType {
+            name,
+            expected: InputType::Amount(unit),
+        } => format!("input `{name}` is an amount in {}", book.unit_code(*unit)),
+        EvalError::NegativeLeg { account, amount } => format!(
+            "the leg on {account} evaluates to {}; a leg is never negative, so the rule must be revised for this event",
+            book.shown(amount.unit, amount.mantissa)
+        ),
+        EvalError::Authority(AuthorityError::NonPositiveLeg {
+            leg,
+            account,
+            amount,
+        }) => format!(
+            "leg {leg} on {account} is {}; the rule's authority admits only positive legs",
+            book.shown(amount.unit, amount.mantissa)
+        ),
+        EvalError::Authority(AuthorityError::OutsideScope {
+            leg,
+            account,
+            side,
+            unit,
+        }) => format!(
+            "leg {leg} ({side:?} {account} in {}) has no authority grant in the rule for its exact account, side, unit and dimension set",
+            book.unit_code(*unit)
+        ),
+        EvalError::Authority(AuthorityError::CeilingExceeded {
+            account,
+            requested,
+            ceiling,
+            ..
+        }) => format!(
+            "the rule's authority on {account} permits at most {}, but its legs there total {}; splitting them does not raise the ceiling",
+            book.shown(ceiling.unit, ceiling.mantissa),
+            book.shown(ceiling.unit, *requested)
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// The refusal for an evaluation that cannot be computed over an event
 /// (FA-REF-196).
 #[must_use]
-pub fn evaluation_refusal(rule: &CompiledRule, event: &str, error: &EvalError) -> Refusal {
+pub fn evaluation_refusal(
+    book: &BookContext,
+    rule: &CompiledRule,
+    event: &str,
+    error: &EvalError,
+) -> Refusal {
     let fix = match error {
         EvalError::WrongEventKind { rule, .. } => {
             format!("evaluate the rule over a {} event (fa event list)", rule.name())
@@ -116,9 +175,10 @@ pub fn evaluation_refusal(rule: &CompiledRule, event: &str, error: &EvalError) -
         code::CANON_RULE,
         exit::REFUSAL,
         format!(
-            "rule {} v{} cannot be evaluated over event {event}: {error}",
+            "rule {} v{} cannot be evaluated over event {event}: {}",
             rule.name(),
-            rule.version()
+            rule.version(),
+            evaluation_words(book, error)
         ),
         EVAL_CITE,
         fix,
@@ -995,7 +1055,7 @@ pub fn prepare_automatic_rules_with_inputs_in_draft<V: Vfs + Clone>(
         Ok((versions, _, _)) => versions,
         Err(_) => return Ok(Err(draft_automatic_refusal())),
     };
-    if validate_automatic_inputs(&versions, &source.code, supplied).is_err() {
+    if validate_automatic_inputs(book, &versions, &source.code, supplied).is_err() {
         return Ok(Err(draft_automatic_refusal()));
     }
     let empty = fa_canon::Inputs::new();
@@ -1215,15 +1275,19 @@ pub fn automatic_rules_with_inputs_at<V: Vfs + Clone>(
             )));
         }
     }
-    if let Err(refusal) =
-        validate_automatic_inputs(&selected.versions, &selected.event.spec.code, &remaining)
-    {
+    if let Err(refusal) = validate_automatic_inputs(
+        book,
+        &selected.versions,
+        &selected.event.spec.code,
+        &remaining,
+    ) {
         return Ok(Err(refusal));
     }
     Ok(Ok(selected))
 }
 
 fn validate_automatic_inputs(
+    book: &BookContext,
     versions: &[RuleVersionRow],
     event: &str,
     supplied: &RuleBatchInputs,
@@ -1250,9 +1314,10 @@ fn validate_automatic_inputs(
                 code::CANON_RULE,
                 exit::REFUSAL,
                 format!(
-                    "rule {} v{} cannot be evaluated over event {event}: {error}",
+                    "rule {} v{} cannot be evaluated over event {event}: {}",
                     rule.name(),
                     rule.version(),
+                    evaluation_words(book, &error)
                 ),
                 EVAL_CITE,
                 "supply each declared input once using --input <rule-name>.<input>=<value> in its declared type; omit unknown rules and input names",
@@ -2707,7 +2772,12 @@ pub fn rule_derived_proposal(
     // commit-time reproduction; constructing a proposal is not a way around
     // the rule's account, dimension, unit or aggregate-cell ceiling.
     fa_canon::validate_authority(derived.rule, derived.derivation).map_err(|error| {
-        evaluation_refusal(derived.rule, &format!("{:032x}", derived.event.0), &error)
+        evaluation_refusal(
+            book,
+            derived.rule,
+            &format!("{:032x}", derived.event.0),
+            &error,
+        )
     })?;
     if derived.derivation.legs.is_empty() {
         return Err(derivation_refusal(
@@ -3230,7 +3300,7 @@ fn reproduces_no_entry<V: Vfs + Clone>(
         .and_then(|inputs| fa_canon::evaluate(rule, &event, &inputs))
     {
         Ok(derivation) => derivation,
-        Err(error) => return Ok(Err(evaluation_refusal(rule, &event.code, &error))),
+        Err(error) => return Ok(Err(evaluation_refusal(book, rule, &event.code, &error))),
     };
     if let Err(refusal) = require_in_force(rule, &bindings, derivation.effective) {
         return Ok(Err(refusal));
@@ -3309,7 +3379,7 @@ pub(crate) fn verify_rule_origin<V: Vfs + Clone>(
         .and_then(|inputs| fa_canon::evaluate(rule, &event, &inputs));
     let derivation = match derivation {
         Ok(derivation) => derivation,
-        Err(error) => return Ok(Err(evaluation_refusal(rule, &event.code, &error))),
+        Err(error) => return Ok(Err(evaluation_refusal(book, rule, &event.code, &error))),
     };
     // The kernel's own account checks know only leg numbers and addresses.
     // Here the rule and its account codes are at hand, so the refusal names

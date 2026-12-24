@@ -1384,12 +1384,12 @@ an expectation (W-NOTE-01).
   - for other read kinds, the replay that §12.1 names.
 - **Kernel-attested T** (`per_account` kinds, and `bridge` kinds whose A and Δ sit on one leaf account in
   one period, on a `statement` variant). `fa assert-balance` and `recon.assertion_drift` work on a single
-  (account, unit, period, entity) cell (`crates/fa-cli/src/document.rs:1942-1958`;
-  `crates/fa-lantern/src/assertion_drift.rs:83-95`). A multi-account footing total cannot be asserted. B is also recorded with
-  `fa assert-balance --account <a> --period <p> --balance "<B> <UNIT>" --evidence <filing stub>`
-  (`registries/verbs.toml:487-497`). The kernel records a RegisterEquals attestation only if B equals the
-  fold, and refuses any other amount with `FA-REF-140` (exit 3). The T requires the attestation to be
-  recorded, and its twin (B ± 1 minor unit) to be refused.
+  account, unit and entity: the closing balance at the end of the period, or with `--activity` the
+  period's movement (fa-doxv). A multi-account footing total cannot be asserted. B is also recorded with
+  `fa assert-balance --account <a> --period <p> --balance "<B> <UNIT>" [--activity] --evidence <filing stub>`,
+  with `--activity` for a flow account. The kernel records a ClosingBalance (or RegisterEquals) attestation
+  only if B equals the fold, and refuses any other amount with `FA-REF-140` (exit 3). The T requires the
+  attestation to be recorded, and its twin (B ± 1 minor unit) to be refused.
 - **Two read-backs on the same book** are typed R:
   - **As filed.** Before the case, A is asserted, citing the as-filed stub.
   - **Drift.** After the case, `recon.assertion_drift` must report exactly the A assertion, citing the
@@ -3263,7 +3263,7 @@ Adopted:
   - T is an exact observation, never `proof` (`constitution.toml:17-22`).
   - The contributing-entry witness replaces fold sensitivity, which was vacuous on all-published
     bridges.
-  - Kernel-attested T via `fa assert-balance` and RegisterEquals, with a `FA-REF-140` twin.
+  - Kernel-attested T via `fa assert-balance` (ClosingBalance or RegisterEquals), with a `FA-REF-140` twin.
   - `recon.assertion_drift` R rows; `case diff --statements --certify`; issuance to `sec` with
     `--as-reported-in`; `gl detail --certify` and account bundles for BLMIS; optional M-T-03 migration
     tie-out.

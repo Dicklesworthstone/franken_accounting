@@ -178,6 +178,15 @@ pub struct Alias {
     pub expands: Vec<String>,
 }
 
+/// Words people and agents type first for something this program calls by
+/// another name (plan §15.3). Unlike an [`Alias`] they never run anything:
+/// the usage error names `command`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstGuess {
+    pub words: Vec<String>,
+    pub command: String,
+}
+
 /// The top-level fields every robot-mode line carries beside its `event`
 /// and its `data` (plan Appendix D), in the order the binary writes them.
 pub const ENVELOPE_FIELDS: &[&str] = &[
@@ -409,6 +418,7 @@ pub struct Registry {
     pub daemon: Daemon,
     pub verbs: Vec<Verb>,
     pub aliases: Vec<Alias>,
+    pub first_guesses: Vec<FirstGuess>,
     pub dangerous: Vec<Dangerous>,
     pub next_actions: Vec<NextAction>,
     pub tool_routes: Vec<ToolRoute>,
@@ -603,6 +613,17 @@ impl Registry {
             let expands = get_strs(t, "expands", &format!("alias {name}"))?;
             aliases.push(Alias { name, expands });
         }
+        let mut first_guesses = Vec::new();
+        for t in doc
+            .arrays
+            .get("first_guess")
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let command = get_str(t, "command", "first_guess")?.to_string();
+            let words = get_strs(t, "words", &format!("first_guess {command}"))?;
+            first_guesses.push(FirstGuess { words, command });
+        }
         let mut dangerous = Vec::new();
         for t in doc
             .arrays
@@ -769,6 +790,7 @@ impl Registry {
             daemon,
             verbs,
             aliases,
+            first_guesses,
             dangerous,
             next_actions,
             tool_routes,
@@ -983,6 +1005,39 @@ impl Registry {
                         a.name
                     ));
                 }
+            }
+        }
+        // A first guess is one or two words that no verb or alias answers
+        // first (it would never be reached), and names a command that exists.
+        let mut guesses = BTreeSet::new();
+        for g in &self.first_guesses {
+            for phrase in &g.words {
+                let words: Vec<&str> = phrase.split(' ').collect();
+                if words.len() > 2
+                    || !words.iter().all(|w| ok_word(w))
+                    || names.contains(words[0])
+                    || alias_names.contains(words[0])
+                    || alias_names.contains(phrase.as_str())
+                    || !guesses.insert(phrase.as_str())
+                {
+                    return Err(format!(
+                        "verbs.toml: first guess `{phrase}` is a verb or alias, repeats, or is not one or two lowercase words"
+                    ));
+                }
+            }
+            if g.words.is_empty() {
+                return Err(format!(
+                    "verbs.toml: first guess `{}` has no words",
+                    g.command
+                ));
+            }
+            self.check_command(&g.command)
+                .map_err(|why| format!("verbs.toml: first guess `{}`: {why}", g.command))?;
+            if !g.command.contains('<') && !self.only_reads(&g.command) {
+                return Err(format!(
+                    "verbs.toml: first guess `{}` could write if it ran as printed; keep a <placeholder> in it",
+                    g.command
+                ));
             }
         }
         for e in &self.global.events {
@@ -1305,6 +1360,83 @@ impl Registry {
                 .collect(),
             None => words.iter().map(|w| w.as_ref().to_string()).collect(),
         }
+    }
+
+    /// The command to name for words that are no verb and no alias but have a
+    /// usual meaning here (`init`, `list accounts`, `balance_sheet`). Two
+    /// words are looked up before one. The caller prints it, never runs it.
+    #[must_use]
+    pub fn first_guess<S: AsRef<str>>(&self, words: &[S]) -> Option<&str> {
+        let spell = |w: &S| w.as_ref().to_ascii_lowercase().replace('_', "-");
+        let lookup = |phrase: &str| {
+            self.first_guesses
+                .iter()
+                .find(|g| g.words.iter().any(|w| w == phrase))
+                .map(|g| g.command.as_str())
+        };
+        let (first, rest) = words.split_first()?;
+        let first = spell(first);
+        rest.first()
+            .and_then(|second| lookup(&format!("{first} {}", spell(second))))
+            .or_else(|| lookup(&first))
+    }
+
+    /// Whether `line` is an `fa` command this registry has: its verb, its
+    /// subcommand and each flag. Placeholders (`<code>`) are not checked.
+    fn check_command(&self, line: &str) -> Result<(), String> {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("fa") {
+            return Err("an `fa …` command".into());
+        }
+        let words: Vec<&str> = words.collect();
+        let first = *words.first().ok_or("names no command")?;
+        let verb = if first.starts_with("--") {
+            None
+        } else {
+            let verb = self
+                .verb(first)
+                .ok_or_else(|| format!("`{first}` is not a verb"))?;
+            let sub = words.get(1).copied().unwrap_or_default();
+            if !verb.subcommands.is_empty() && !verb.subcommands.iter().any(|s| s == sub) {
+                return Err(format!("`{first}` has no subcommand `{sub}`"));
+            }
+            Some(verb)
+        };
+        for flag in words.iter().filter(|w| w.starts_with("--")) {
+            let global = &self.global;
+            if !global
+                .flags
+                .iter()
+                .chain(&global.switches)
+                .any(|f| f == flag)
+                && !verb.is_some_and(|v| v.accepts(flag))
+            {
+                return Err(format!("`{flag}` is not a flag of `fa {first}`"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `line` needs nothing but read or verify on the bound route. A
+    /// command that names no verb (`fa --version`) reads nothing.
+    fn only_reads(&self, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+        let positional = |i: usize| words.get(i).copied().filter(|w| !w.starts_with("--"));
+        let Some(verb) = positional(0) else {
+            return true;
+        };
+        let value = |flag: &str| {
+            let at = words.iter().position(|w| *w == flag)?;
+            words.get(at + 1).map(ToString::to_string)
+        };
+        self.bound_rule(
+            verb,
+            positional(1),
+            positional(2),
+            &|flag| words.contains(&flag),
+            &value,
+        )
+        .is_some_and(|(_, rule)| rule.ops.iter().all(|op| op == "read" || op == "verify"))
     }
 
     /// The registered flag a flag alias stands for.
@@ -1741,6 +1873,25 @@ mod tests {
     }
 
     #[test]
+    fn a_first_guess_names_a_registered_command_two_words_first() {
+        let r = registry().expect("verbs.toml");
+        let guess = |line: &str| r.first_guess(&line.split(' ').collect::<Vec<_>>());
+        assert_eq!(guess("status"), Some("fa triage"));
+        assert_eq!(guess("accounts"), Some("fa chart list"));
+        // Two words before one, and the spelling an agent carries over from
+        // a field name or another program.
+        assert_eq!(guess("list accounts"), Some("fa chart list"));
+        assert_eq!(guess("list"), None);
+        assert_eq!(guess("balance_sheet"), guess("Balance-Sheet"));
+        assert!(guess("balance_sheet").is_some_and(|c| c.contains("statement balance-sheet")));
+        // Only the verb position counts, and nothing is guessed from a near
+        // spelling.
+        assert_eq!(guess("frobnicate status"), None);
+        assert_eq!(guess("statsu"), None);
+        assert_eq!(r.first_guess::<&str>(&[]), None);
+    }
+
+    #[test]
     fn registry_names_are_lowercase_words_with_digits_after_the_first_letter() {
         for good in ["gate_g1", "fad_request", "v", "next_actions"] {
             assert!(is_name(good), "{good}");
@@ -1942,6 +2093,44 @@ mod tests {
             (
                 "a malformed flag alias spelling",
                 with(|s| s.replace("\"--robot=--json\"", "\"--=--json\"")),
+            ),
+            (
+                "a first guess that is a verb, so it is never reached",
+                with(|s| s.replace("words = [\"status\"", "words = [\"triage\"")),
+            ),
+            (
+                "a first guess that is an alias, so it is never reached",
+                with(|s| s.replace("words = [\"status\"", "words = [\"journal\"")),
+            ),
+            (
+                "a first guess with two meanings",
+                with(|s| s.replace("words = [\"status\"", "words = [\"accounts\"")),
+            ),
+            (
+                "a first guess naming a missing verb",
+                with(|s| s.replace("command = \"fa triage\"", "command = \"fa traige\"")),
+            ),
+            (
+                "a first guess naming a missing subcommand",
+                with(|s| s.replace("command = \"fa chart list\"", "command = \"fa chart lst\"")),
+            ),
+            (
+                "a first guess naming a flag the command does not take",
+                with(|s| {
+                    s.replace(
+                        "command = \"fa tb --period <code>\"",
+                        "command = \"fa tb --periods <code>\"",
+                    )
+                }),
+            ),
+            (
+                "a first guess that would write if it ran as printed",
+                with(|s| {
+                    s.replace(
+                        "command = \"fa triage\"",
+                        "command = \"fa registers advance\"",
+                    )
+                }),
             ),
         ];
         for (what, result) in cases {

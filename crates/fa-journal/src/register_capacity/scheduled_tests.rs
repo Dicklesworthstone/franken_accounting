@@ -323,7 +323,9 @@ fn scheduled_capacity_refuses_cumulative_native_and_functional_overflow_exactly(
                 let refusal = prepared.unwrap_err();
                 assert_eq!(refusal.code, code::REGISTER_CAPACITY);
                 assert_eq!(
-                    refusal.message.contains("functional stock"),
+                    refusal
+                        .message
+                        .contains("in the book's functional currency"),
                     functional_only
                 );
             }

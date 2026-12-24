@@ -1085,10 +1085,6 @@ fn equity_roll_forward_ties_issuances_distributions_and_net_income_through_a_yea
             "an asset is not an equity account",
             &["--issuance", "1000"][..],
         ),
-        (
-            "an account the chart does not have",
-            &["--issuance", "3999"][..],
-        ),
         ("one account in two roles", &["--distribution", "3100"][..]),
         (
             "a date window, not a period code",
@@ -1110,6 +1106,15 @@ fn equity_roll_forward_ties_issuances_distributions_and_net_income_through_a_yea
         assert_eq!(code, 2, "{why}: {}", line.render());
         assert_eq!(text(&line, "event"), "error", "{why}");
     }
+    let mut unknown = base.to_vec();
+    unknown.extend_from_slice(&["--issuance", "3999"]);
+    let (code, line) = run(&f.book, &unknown);
+    assert_eq!(code, 3, "{}", line.render());
+    assert!(
+        line.render().contains("\"refusal_id\":\"FA-REF-004\""),
+        "{}",
+        line.render()
+    );
     assert_eq!(
         head(&f.book),
         after_close,

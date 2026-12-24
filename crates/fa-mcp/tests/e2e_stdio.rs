@@ -1664,7 +1664,7 @@ fn the_server_over_stdio_matches_the_cli_byte_for_byte_on_data() {
             is_error,
             "{wire}: unknown account cannot become an empty certified report"
         );
-        assert_eq!(structured_error(&text)["exit"], json!(2), "{text}");
+        assert_eq!(structured_error(&text)["exit"], json!(3), "{text}");
     }
 
     // The typed reversal is the same law-enforced correction as the CLI:
@@ -6657,9 +6657,9 @@ fn historical_query_tokens_bind_cli_and_mcp_to_the_selected_snapshot() {
         &b,
         "--json",
     ]);
-    assert_eq!(exit, 3, "{failed}");
+    assert_eq!(exit, 7, "{failed}");
     let failed = parse(failed.trim());
-    assert_eq!(failed["data"]["refusal_id"], "FA-REF-188");
+    assert_eq!(failed["data"]["refusal_id"], "FA-REF-021");
     assert_eq!(failed["coordinate"]["known_at"], json!(pin));
     let (error, text, _) = call_tool(
         &mut mcp,
@@ -6670,7 +6670,7 @@ fn historical_query_tokens_bind_cli_and_mcp_to_the_selected_snapshot() {
         error,
         "the period was created after the selected snapshot: {text}"
     );
-    assert_eq!(structured_error(&text)["refusal_id"], "FA-REF-188");
+    assert_eq!(structured_error(&text)["refusal_id"], "FA-REF-021");
     assert_eq!(
         access_receipts_since(&b, before_failed_read, "historical-reader"),
         ["query", "query"]

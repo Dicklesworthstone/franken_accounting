@@ -11,7 +11,7 @@ use fa_registry::reason_codes::ReasonCodes;
 use fa_time::{DateDay, PeriodState, PeriodTransition};
 use fgdb_types::VId;
 
-use crate::args::{Args, UsageError, nearest};
+use crate::args::{Args, UsageError};
 use crate::json::{self, Json, obj, s};
 use crate::recurring::scheduled;
 use crate::templates;
@@ -559,14 +559,8 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let chart = book.chart_at(head, &capability)??;
             let accounts = chart.accounts();
             let Some(account) = accounts.values().find(|a| &a.code == code) else {
-                let codes: Vec<&str> = accounts.values().map(|a| a.code.as_str()).collect();
-                return Err(usage(
-                    format!("no account `{code}` in the chart"),
-                    nearest(code, &codes).map_or_else(
-                        || "fa chart list --json lists every code".to_string(),
-                        |n| format!("did you mean `fa chart show {n}`? (fa chart list --json lists every code)"),
-                    ),
-                ));
+                let account = fa_model::account_vid(book.context().book_id, code);
+                return Err(fa_journal::Refusal::unknown_account(account, head).into());
             };
             let code_of = |vid: &VId| accounts.get(vid).map(|a| a.code.clone());
             let parent = chart.parents().get(&account.vid).and_then(code_of);

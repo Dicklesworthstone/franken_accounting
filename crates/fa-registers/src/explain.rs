@@ -239,10 +239,7 @@ fn explain_balance_inner<V: asupersync::fs::Vfs + Clone>(
         .map(|r| AccountRow::decode(&r))
         .transpose()?
         .ok_or_else(|| {
-            RegisterError::InvalidSelection(format!(
-                "unknown account {:032x} at sequence {}",
-                account.0, seq.0
-            ))
+            RegisterError::Missing(Box::new(fa_journal::Refusal::unknown_account(account, seq)))
         })?;
     if !account_row.is_leaf {
         return Err(RegisterError::InvalidSelection(format!(

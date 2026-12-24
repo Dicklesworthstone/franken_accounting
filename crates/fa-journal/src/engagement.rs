@@ -1651,7 +1651,8 @@ pub async fn open_engagement<V: asupersync::fs::Vfs + Clone>(
                 format!("scope period `{code_text}` does not exist in this book"),
                 "plan §7.2 (periods are created per fiscal year), §11.12 (an engagement's scope periods)",
                 "list the book's periods with `fa period list --json`",
-            )));
+            )
+            .at("period", code_text.as_str())));
         };
         PeriodRow::decode(&row)?;
     }
@@ -3214,8 +3215,9 @@ pub async fn carry_forward_qualified<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(carry_forward_refused(
             prior,
             format!(
-                "engagement `{prior}` states its misstatements in unit {}, `{engagement}` in unit {}",
-                prior_profile.unit.0, profile.unit.0
+                "engagement `{prior}` states its misstatements in {}, `{engagement}` in {}",
+                book.unit_code(prior_profile.unit),
+                book.unit_code(profile.unit)
             ),
         )));
     }

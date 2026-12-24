@@ -709,7 +709,7 @@ impl Book {
         }
         let view = match self.close_run_status(name, &capability)? {
             Ok(Some(view)) => view,
-            Ok(None) => return Ok(Err(invalid("the close run does not exist"))),
+            Ok(None) => return Ok(Err(fa_journal::close_run::unknown_run(name))),
             Err(refusal) => return Ok(Err(refusal)),
         };
         let Some(selected) = view.tasks.iter().find(|selected| selected.id == task) else {
@@ -1191,7 +1191,7 @@ impl Book {
         }
         let mut run = match self.close_run_status(name, &capability)? {
             Ok(Some(run)) => run,
-            Ok(None) => return Ok(Err(invalid("the close run does not exist"))),
+            Ok(None) => return Ok(Err(fa_journal::close_run::unknown_run(name))),
             Err(refusal) => return Ok(Err(refusal)),
         };
         if description.len() > fa_model::limits::MAX_DESCRIPTION_BYTES {

@@ -1228,7 +1228,8 @@ fn drift_read_back(
 
 /// A T row (§5.3): its certified read equals its published value; a
 /// `per_account` T is kernel-attested, so its `assert_balance` step must
-/// have recorded B as a RegisterEquals attestation that holds, and its twins
+/// have recorded B as an attestation that holds (a ClosingBalance for a stock
+/// account, a RegisterEquals for a flow), and its twins
 /// (B plus and minus one minor unit) been refused `FA-REF-140`. A T that
 /// holds passes only with its contributing-entry witness (A11b) and the
 /// outsider check of its read kind (A12): never PASS before both.
@@ -1244,9 +1245,8 @@ fn t_row(run: &BookRun<'_>, e: &Expectation, t: Option<&Target>, mut row: RowLin
     }
     // Kernel-attested (§5.3): a per_account T, and a bridge whose A and
     // deltas sit on the one leaf account it reads in one period, on a
-    // statement book. `fa assert-balance` attests one period's register
-    // cell, so a stock read that folds several periods has no cell that
-    // holds B.
+    // statement book. A bridge whose stock read folds several periods is not
+    // required to carry the attestation, though a closing claim could.
     let account = super::reads::field(e, t, "read_target").unwrap_or("-");
     let coordinate = super::reads::field(e, t, "read_coordinate").unwrap_or("-");
     let one_leaf_bridge = kind == "bridge"
@@ -1265,10 +1265,14 @@ fn t_row(run: &BookRun<'_>, e: &Expectation, t: Option<&Target>, mut row: RowLin
                 "expected an assert_balance step for {step} (a {kind} T is kernel-attested) observed none"
             )),
             Some(a) => {
-                // Recorded: admitted, as a RegisterEquals attestation that
-                // holds at the fold it was recorded against.
-                let held =
-                    a.claim.as_deref() == Some("RegisterEquals") && a.holds == Some(true);
+                // Recorded: admitted, as the account's kind of claim, and
+                // holding at the fold it was recorded against.
+                let claim = if is_stock(run.book, account) {
+                    "ClosingBalance"
+                } else {
+                    "RegisterEquals"
+                };
+                let held = a.claim.as_deref() == Some(claim) && a.holds == Some(true);
                 let token = match (a.asserted.exit, held) {
                     (0, true) => "recorded",
                     (0, false) => "unheld",
@@ -1284,7 +1288,7 @@ fn t_row(run: &BookRun<'_>, e: &Expectation, t: Option<&Target>, mut row: RowLin
                     ));
                 } else if !held {
                     fails.push(format!(
-                        "expected assert-balance {} recorded as a RegisterEquals attestation that holds observed claim={} holds={}",
+                        "expected assert-balance {} recorded as a {claim} attestation that holds observed claim={} holds={}",
                         a.balance,
                         a.claim.as_deref().unwrap_or("none"),
                         a.holds.map_or("none", |h| if h { "true" } else { "false" })

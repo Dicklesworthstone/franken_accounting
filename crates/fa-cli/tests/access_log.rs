@@ -1326,7 +1326,17 @@ fn export_and_verify_export_commit_access_before_observation_and_preserve_time_e
         "--as-known-at",
         &pin_str,
     ]);
-    assert_eq!(exit, 2, "{}", pinned_err.render());
+    assert_eq!(exit, 3, "{}", pinned_err.render());
+    assert!(
+        text(data(&pinned_err), "message").contains("no account `NO_SUCH_ACCT` as known at"),
+        "{}",
+        pinned_err.render()
+    );
+    assert!(
+        pinned_err.render().contains(r#""code":"FA-REF-004""#),
+        "{}",
+        pinned_err.render()
+    );
     assert_eq!(f.head(), before_pinned_err + 1);
     assert_eq!(
         number(pinned_err.get("coordinate").unwrap(), "known_at"),

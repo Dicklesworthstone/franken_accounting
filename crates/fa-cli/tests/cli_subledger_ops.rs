@@ -2835,9 +2835,9 @@ fn toon_robot_output_format_and_differential_oracle() -> std::io::Result<()> {
         Some(&book),
         &["tb", "--period", "UNKNOWN", "--format", "toon"],
     );
-    assert_eq!(c_err_toon, 2, "{out_err_toon}");
+    assert_eq!(c_err_toon, 7, "{out_err_toon}");
     assert!(out_err_toon.contains("event: error\n"), "{out_err_toon}");
-    assert!(out_err_toon.contains("  exit: 2\n"), "{out_err_toon}");
+    assert!(out_err_toon.contains("  exit: 7\n"), "{out_err_toon}");
 
     // Verify conflicting `--json` and `--format toon` refuses with exit code 2
     let (c_conflict, out_conflict, _) = fa(
@@ -3031,7 +3031,7 @@ fn capability_revocation_journals_policy_control_and_refuses_revoked_tokens_idem
         "{post_refused}"
     );
     assert!(
-        text(&post_err, "fix").contains("fa capabilities"),
+        text(&post_err, "fix").contains("fa capability issue"),
         "{post_refused}"
     );
 
@@ -3051,7 +3051,7 @@ fn capability_revocation_journals_policy_control_and_refuses_revoked_tokens_idem
         "{period_refused}"
     );
     assert!(
-        text(&period_err, "fix").contains("fa capabilities"),
+        text(&period_err, "fix").contains("fa capability issue"),
         "{period_refused}"
     );
 

@@ -542,6 +542,186 @@ fn book_open_reports_the_selected_book_and_refuses_a_missing_one() {
     assert!(!missing.exists());
 }
 
+/// The value `key` of the last event of `run`.
+fn field(run: &Run, key: &str) -> Option<String> {
+    json::parse(run.stdout.lines().last()?)
+        .ok()?
+        .get("data")?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// fa-r8zg.48: the first words people and agents type are answered with the
+/// command that does it, not with the nearest spelling (`fa init` used to
+/// suggest `fa unit`). Every `[[first_guess]]` row of `verbs.toml` is checked
+/// twice: each of its phrases is refused as usage with exactly its command,
+/// and that command, its placeholders filled in, does the job on a book.
+#[test]
+fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
+    let (dir, book) = posted_book("first-guess");
+    let reg = fa_cli::verbs::registry().expect("verbs.toml");
+    let unregistered = book.with_file_name("never-created");
+    for guess in &reg.first_guesses {
+        for phrase in guess.words.iter().filter(|w| *w != "version") {
+            let mut args: Vec<&str> = phrase.split(' ').collect();
+            args.push("--json");
+            // A directory that is no book: the answer needs none, and nothing
+            // is created there.
+            let run = fa(Some(&unregistered), &args);
+            log("first-guess", &args, &run);
+            assert_eq!(run.code, 2, "{phrase}\n{}\n{}", run.stdout, run.stderr);
+            assert_eq!(events(&run.stdout), ["error"], "{phrase}");
+            assert_eq!(field(&run, "fix"), Some(guess.command.clone()), "{phrase}");
+            assert!(!unregistered.exists(), "`fa {phrase}` created a book");
+        }
+    }
+    // The bead's own cases, by name: a row that lost its word would otherwise
+    // shorten the loop above in silence.
+    for (phrase, expected) in [
+        ("init", "fa book create"),
+        ("status", "fa triage"),
+        ("accounts", "fa chart list"),
+        ("list accounts", "fa chart list"),
+        ("ledger", "fa gl detail"),
+        ("balance-sheet", "fa statement balance-sheet"),
+        ("income-statement", "fa statement income-statement"),
+    ] {
+        let named = reg.first_guess(&phrase.split(' ').collect::<Vec<_>>());
+        assert!(
+            named.is_some_and(|c| c.starts_with(expected)),
+            "{phrase}: {named:?}"
+        );
+    }
+    // `fa version` answers itself, exactly as `fa --version`, with and
+    // without a book; `fa help <word>` gives the same command.
+    for book in [None, Some(book.as_path())] {
+        for json in [&["--json"][..], &[]] {
+            let word = fa(book, &[&["version"][..], json].concat());
+            let switch = fa(book, &[&["--version"][..], json].concat());
+            assert_eq!(word.code, 0, "{}\n{}", word.stdout, word.stderr);
+            assert_eq!(word.stdout, switch.stdout);
+        }
+    }
+    let extra = fa(None, &["version", "extra", "--json"]);
+    assert_eq!(extra.code, 2, "{}", extra.stdout);
+    let help = fa(None, &["help", "status", "--json"]);
+    assert_eq!(help.code, 2, "{}", help.stdout);
+    assert_eq!(field(&help, "fix").as_deref(), Some("fa triage"));
+    // A misspelling with no meaning of its own still gets the nearest verb.
+    let near = fa(None, &["triag", "--json"]);
+    assert_eq!(near.code, 2, "{}", near.stdout);
+    assert_eq!(
+        field(&near, "fix").as_deref(),
+        Some("did you mean `fa triage`?")
+    );
+
+    let entry = |key: &str, amount: &str| {
+        write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-17","idempotency_key":"{key}","description":"{key} rent","legs":[{{"side":"debit","account":"6000","amount":"{amount}"}},{{"side":"credit","account":"1000","amount":"{amount}"}}]}}"#
+            ),
+        )
+    };
+    let source = write(&dir, "guess.txt", "INVOICE (first guess fixture)");
+    let added = fa(
+        Some(&book),
+        &[
+            "document",
+            "add",
+            &source,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    let oid = field(&added, "oid").expect("document oid");
+    let posted = |key: &str| {
+        let run = fa(
+            Some(&book),
+            &[
+                "post",
+                "--intent",
+                &entry(key, "4.00 USD"),
+                "--evidence",
+                &oid,
+                "--json",
+            ],
+        );
+        assert_eq!(run.code, 0, "{key}\n{}\n{}", run.stdout, run.stderr);
+        field(&run, "vid").expect("entry vid")
+    };
+    let (wrong, corrected) = (posted("wrong"), posted("corrected"));
+    let receipt = write(&dir, "receipt.txt", "RECEIPT (first guess fixture)");
+    let created = dir.join("created").display().to_string();
+    let supplies = write(
+        &dir,
+        "supplies.json",
+        r#"{"code":"6100","name":"Office supplies","type":"Expense","unit":"USD"}"#,
+    );
+    let (fresh, right) = (entry("fresh", "5.00 USD"), entry("right", "3.50 USD"));
+    let word = |text: &str| -> String {
+        // Placeholders by the command that uses them; anything else in angle
+        // brackets has no value here and fails the row below.
+        match text {
+            "<dir>" => created.clone(),
+            "\"My" => "My Co".into(),
+            "<account.json>" => supplies.clone(),
+            "<entry.json>" => fresh.clone(),
+            "<corrected.json>" => right.clone(),
+            "<document>" => oid.clone(),
+            "<file>" => receipt.clone(),
+            "<words>" => "rent".into(),
+            "<period>" => "FY2026-P03".into(),
+            other => other.into(),
+        }
+    };
+    for guess in &reg.first_guesses {
+        let command = guess.command.as_str();
+        let mut args: Vec<String> = Vec::new();
+        for text in command.split(' ').skip(1).filter(|t| *t != "Co\"") {
+            let after = args.last().map_or("", String::as_str);
+            let value = match (text, after) {
+                ("<code>", "--account") => "6000".into(),
+                ("<code>", "--period") => "FY2026-P03".into(),
+                ("<code>", "--reason") if command.starts_with("fa reverse") => "Duplicate".into(),
+                ("<code>", "--reason") => "WrongAmount".into(),
+                ("<entry>", "reverse") => wrong.clone(),
+                ("<entry>", "replace") => corrected.clone(),
+                ("<YYYY-MM-DD>", "--to") => "2026-03-31".into(),
+                ("<YYYY-MM-DD>", _) => "2026-03-01".into(),
+                _ => word(text),
+            };
+            args.push(value);
+        }
+        assert!(
+            !args.iter().any(|a| a.starts_with('<')),
+            "{command}: give the new placeholder a value here: {args:?}"
+        );
+        if !args.iter().any(|a| a == "--json") {
+            args.push("--json".into());
+        }
+        // Registers change as entries are added above; `verify book` checks
+        // the stored cells, so bring them up to date first.
+        if command.starts_with("fa verify") {
+            let run = fa(
+                Some(&book),
+                &["registers", "advance", "--period", "FY2026-P03", "--json"],
+            );
+            assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let own_book = args.contains(&"--book");
+        let run = fa((!own_book).then_some(book.as_path()), &args);
+        log("first-guess-command", &args, &run);
+        assert_eq!(run.code, 0, "{command}\n{}\n{}", run.stdout, run.stderr);
+    }
+}
+
 /// Plan §15.3 spells some verbs shorter than the registry names them (`fa
 /// cap`, `fa doc`, `fa revalue`) or verb-first (`fa book verify`, `fa chart
 /// open-account`, `fa export csv`, `fa sample random`); each is a

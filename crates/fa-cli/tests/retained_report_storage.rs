@@ -1632,7 +1632,6 @@ fn aging_portfolio_equals_each_single_leaf_reconciliation_and_replays_only_again
 
     for (selection, why) in [
         (vec!["--account", "1000,1000"], "a repeated leaf"),
-        (vec!["--account", "1000,9999"], "an unknown leaf"),
         (vec!["--account", "1000,"], "an empty code"),
         (
             vec!["--account", "1000,2000", "--all-posting"],
@@ -1645,6 +1644,27 @@ fn aging_portfolio_equals_each_single_leaf_reconciliation_and_replays_only_again
         assert_eq!(errors.len(), 1, "{why}: {errors:?}");
         assert_eq!(text(&errors[0], "event"), "error");
     }
+    // An unknown leaf is the book's answer, not a usage error: the typed
+    // refusal every read of an account gives (FA-REF-004), naming the code.
+    let (exit, errors) = f.run(&portfolio_args(&at, &["--account", "1000,9999"]));
+    assert_eq!(exit, 3, "an unknown leaf: {errors:?}");
+    let [error] = errors.as_slice() else {
+        panic!("an unknown leaf: {errors:?}");
+    };
+    assert_eq!(text(error, "event"), "error");
+    let refusal = error
+        .get("data")
+        .and_then(|data| data.get("refusal"))
+        .unwrap_or_else(|| panic!("{error:?}"));
+    assert_eq!(text(refusal, "code"), "FA-REF-004", "{error:?}");
+    assert_eq!(
+        refusal
+            .get("where")
+            .and_then(|at| at.get("account"))
+            .and_then(Json::as_str),
+        Some("9999"),
+        "{error:?}"
+    );
     let (exit, errors) = f.run(&["gl", "aging", "--as-of", "2026-01-31", "--all-posting"]);
     assert_eq!(exit, 2, "--all-posting without --reconcile: {errors:?}");
     for accounts in [

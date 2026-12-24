@@ -2,7 +2,7 @@
 
 use asupersync::fs::Vfs;
 use fa_journal::{Approved, Refusal, exit};
-use fa_model::{ApprovalRef, Id128};
+use fa_model::ApprovalRef;
 use fa_policy::{Capability, Op};
 use fgdb_types::context::PurposeContexts;
 
@@ -28,13 +28,13 @@ fn refusal(error: AllocationReviewError) -> Refusal {
 // coordinate and exact posting equality are still judged by the shared native
 // source workflow below, under the same supplied capability and book handle.
 fn checked_review_digest(
-    book: Id128,
+    book: &fa_journal::BookContext,
     artifact: &BalanceAllocationReview,
     expected: [u8; 32],
     op: Op,
     capability: &Capability,
 ) -> Result<[u8; 32], Refusal> {
-    fa_policy::admit_read(capability, capability.holder(), book)
+    fa_policy::admit_read(capability, capability.holder(), book.book_id)
         .map_err(|denial| fa_journal::policy::refusal(&denial))?;
     let proposal = artifact.review().proposal();
     let explicit: Vec<_> = proposal
@@ -53,11 +53,11 @@ fn checked_review_digest(
             principal,
             trunk: true,
             op,
-            book,
+            book: book.book_id,
             legs: &explicit,
         },
     )
-    .map_err(|denial| fa_journal::policy::refusal(&denial))?;
+    .map_err(|denial| fa_journal::policy::refusal_in(book, &denial))?;
     artifact.verify_for(&expected).map_err(refusal)?;
     artifact.review().digest().map_err(refusal)
 }
@@ -97,7 +97,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<PostPlan> {
         cx.txn().checkpoint().map_err(BookError::Context)?;
         let inner_digest = match checked_review_digest(
-            self.context().book_id,
+            self.context(),
             review,
             expected_digest,
             Op::Post,
@@ -140,7 +140,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<Approved> {
         cx.commit().checkpoint().map_err(BookError::Context)?;
         let inner_digest = match checked_review_digest(
-            self.context().book_id,
+            self.context(),
             review,
             expected_digest,
             Op::Approve,

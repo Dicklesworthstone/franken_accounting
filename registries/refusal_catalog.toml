@@ -221,7 +221,7 @@ name = "REVOKED"
 owners = ["fa-policy"]
 exit = "safety"
 cite = "plan §14.2 (revocation is a journaled control entry; authority is evaluated against current policy at commit)"
-fix = "obtain a fresh capability from the book's steward (`fa capabilities --as <principal> --json` inspects the bound capability; embedded posture: --as <principal> --grant <op>); a revoked token is never reinstated"
+fix = "ask the book's steward to issue a new capability (`fa capability issue --holder <principal>`); a revoked one is never reinstated"
 
 # ---- Concurrency, identity and posting plans (030–034) --------------------
 [[refusal]]
@@ -1369,6 +1369,14 @@ owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §4.4; FA-INV-02.unit-version (posting into a superseded unit version on or after its successor's effective date is refused)"
 fix = "post using the successor unit version `{successor}` (effective {effective_from}), or choose an effective date before {effective_from}"
+
+[[refusal]]
+code = "FA-REF-215"
+name = "CLOSE_RUN_UNKNOWN"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §7.5 (a close run is opened once, under the name every later command gives)"
+fix = "check the name given to --run, or open the run with `fa close start --run <name> --period <code> --tasks <file>`"
 
 # ---- Proof export (145–146) ---
 [[refusal]]

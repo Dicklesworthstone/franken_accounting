@@ -2543,6 +2543,8 @@ pub(crate) fn post_document(
     forced: Option<EntryClass>,
     doc: Json,
 ) -> Result<(), Fail> {
+    let doc = std::rc::Rc::new(doc);
+    ctx.typed = Some(std::rc::Rc::clone(&doc));
     if let Some(name) = args.flag("--scenario") {
         let name = name.to_string();
         return plan_document_into_scenario(ctx, args, &name, forced, &doc);
@@ -2916,7 +2918,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 intent.proposal().class,
             )
         })
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal_in(book.context(), &denial)))?;
         book.admit_current(&capability)??;
         Ok(())
     })?;

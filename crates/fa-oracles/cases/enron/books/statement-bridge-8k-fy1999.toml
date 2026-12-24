@@ -639,8 +639,8 @@ kind = "case_close"
 ref = "enr-8k-fy1999"
 principal = "case-poster-1"
 
-# The kernel-attested B (plan §5.3) of every leaf read: the restated FY1999 cell asserted as a
-# RegisterEquals attestation, its twins one cent above and below refused FA-REF-140.
+# The kernel-attested B (plan §5.3) of every leaf read: the restated FY1999 figure asserted (net income
+# as a RegisterEquals, a stock as a ClosingBalance), its twins a cent above and below refused FA-REF-140.
 
 [[step]]
 seq = 20

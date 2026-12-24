@@ -146,13 +146,14 @@ impl RuleWithoutEntry {
 
 /// What `rule` derives from the event: its canonical inputs and the result.
 fn derive_from(
+    book: &BookContext,
     rule: &CompiledRule,
     event: &fa_journal::rea::EventRow,
     inputs: &Inputs,
 ) -> Result<(Vec<u8>, fa_canon::Derivation), Refusal> {
     encode_inputs(rule, inputs)
         .and_then(|bytes| Ok((bytes, evaluate(rule, &event.spec, inputs)?)))
-        .map_err(|error| evaluation_refusal(rule, &event.spec.code, &error))
+        .map_err(|error| evaluation_refusal(book, rule, &event.spec.code, &error))
 }
 
 /// Stable member identity shared by explicit and automatic derivation.
@@ -667,10 +668,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(selected) => selected,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        let (inputs_bytes, derivation) = match derive_from(&rule, &event_row, inputs) {
-            Ok(derived) => derived,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let (inputs_bytes, derivation) =
+            match derive_from(self.context(), &rule, &event_row, inputs) {
+                Ok(derived) => derived,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         self.prepare_selected_rule_entry(
             cx,
             capability,
@@ -699,7 +701,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(selected) => selected,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        let (inputs, derivation) = match derive_from(&rule, &event_row, inputs) {
+        let (inputs, derivation) = match derive_from(self.context(), &rule, &event_row, inputs) {
             Ok(derived) => derived,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -943,16 +945,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(key) => key,
                 Err(error) => {
                     return Ok(Err(evaluation_refusal(
+                        self.context(),
                         rule,
                         &selected.event.spec.code,
                         &error,
                     )));
                 }
             };
-            let (inputs_bytes, derivation) = match derive_from(rule, &selected.event, inputs) {
-                Ok(derived) => derived,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+            let (inputs_bytes, derivation) =
+                match derive_from(self.context(), rule, &selected.event, inputs) {
+                    Ok(derived) => derived,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             if derivation.legs.is_empty() {
                 let admitted = self.query(cx, |db, book| {
                     Ok(fa_journal::rule::admits_no_entry_at(

@@ -634,7 +634,7 @@ fn a_capability_authorizes_only_its_holder_and_refusals_precede_any_read() {
         .unwrap();
     let r = h.post(proposal, capped.clone(), Vec::new()).unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-015", exit::SAFETY));
-    assert!(r.message.contains("ceiling 10000"), "{}", r.message);
+    assert!(r.message.contains("ceiling of 100.00 USD"), "{}", r.message);
     // Under the ceiling the same unknown account is the account refusal.
     let mut small = h.proposal(PREPARER, 9_000, b"x-4", EntryClass::ORIGINAL);
     small.legs[0].account_ref = account_vid(h.book.book_id, "9999");

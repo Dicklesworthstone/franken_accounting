@@ -253,7 +253,7 @@ pub use policy::{
     security_policy_epoch,
 };
 pub use post::{
-    Capability, CarriedHistory, PostPreparation, PostRequest, Posted, PreparedPost,
+    Capability, CarriedHistory, PostPreparation, PostRequest, Posted, PreparedPost, admits_unit,
     decide_admissibility_cell, explain_entry_lineage, post, post_carrying, post_replacement_pair,
     prepare_post, superseded_by,
 };

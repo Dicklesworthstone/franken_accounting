@@ -348,7 +348,7 @@ pub fn fa_with_authority(
             return cli::usage_error_with_authority(
                 argv,
                 format!("{flag} cannot be supplied by a launch-bound request"),
-                "identity, permissions, book and keys are fixed when the server starts; ask the operator to start a server with the required authority",
+                "identity, permissions, book and keys are fixed by this session's token or server; ask the operator for one with the required authority",
                 authority,
                 capture,
             );
@@ -401,7 +401,7 @@ fn discovery(parsed: &args::Args, reg: &verbs::Registry) -> bool {
     let words = command_words(parsed, reg);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     parsed.switch("--help")
-        || parsed.switch("--version")
+        || parsed.asks_version()
         || matches!(
             words.as_slice(),
             [] | ["help" | "capabilities" | "robot-docs", ..] | ["chart", "templates", ..]

@@ -246,7 +246,13 @@ fn normalize(
 }
 
 fn selected(chart: &ChartSnapshot, scope: &AgingAccountScope) -> Result<BTreeSet<VId>, Refusal> {
-    selected_accounts(chart.accounts(), scope)
+    let accounts = chart.accounts();
+    if let AgingAccountScope::Selected(ids) = scope
+        && let Some(missing) = ids.iter().find(|id| !accounts.contains_key(*id))
+    {
+        return Err(Refusal::unknown_account(*missing, chart.known_at()));
+    }
+    selected_accounts(accounts, scope)
 }
 
 fn selected_accounts(
@@ -550,6 +556,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(report) => report,
             Err(BookError::Registers(RegisterError::InvalidSelection(message))) => {
                 return Ok(Err(selection_error(message)));
+            }
+            Err(BookError::Registers(RegisterError::Missing(refusal))) => {
+                return Ok(Err(*refusal));
             }
             Err(error) => return Err(error),
         };

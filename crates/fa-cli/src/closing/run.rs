@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 
 use fa::{CloseRunStop, CloseRunTransition, ReviewedCloseAction, ReviewedCloseTask};
-use fa_journal::close_run::{CloseRunView, CloseTaskReceipt};
+use fa_journal::close_run::{CloseRunView, CloseTaskReceipt, unknown_run};
 use fa_model::{ApprovalRef, CloseTaskBodyAction};
 use fa_time::PeriodTransition;
 
@@ -1009,7 +1009,7 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let view = book
         .close_run_status(name, &capability)??
-        .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
+        .ok_or_else(|| unknown_run(name))?;
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));
     ctx.out.event(
@@ -1178,7 +1178,7 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(CloseRunTransitionInput::Prepare { task, key, reason }) => {
             let view = book
                 .close_run_status(name, &capability)??
-                .ok_or_else(|| usage(format!("close run {name} does not exist"), RUN_EXAMPLE))?;
+                .ok_or_else(|| unknown_run(name))?;
             let to = transition_for_task(&view, task)?;
             Some(CloseRunTransition::Review {
                 task: task.into(),
@@ -1438,7 +1438,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some((key, reason_text)) = preview {
         let view = book
             .close_run_status(name, &capability)??
-            .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
+            .ok_or_else(|| unknown_run(name))?;
         let transition = match view
             .body
             .tasks
@@ -1527,7 +1527,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if embedded_system_step {
         let view = book
             .close_run_status(name, &capability)??
-            .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
+            .ok_or_else(|| unknown_run(name))?;
         if view.body.tasks.iter().any(|body| {
             body.id == task && matches!(body.action, CloseTaskBodyAction::PostRecurring(_))
         }) {

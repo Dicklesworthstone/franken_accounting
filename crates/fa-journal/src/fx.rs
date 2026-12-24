@@ -46,7 +46,7 @@ use fgdb::{Database, VertexRow, WriteTxn};
 use fgdb_types::{CommitSeq, VId};
 
 use crate::evidence::{Document, DocumentRecord, Storage, doc_commit, document_oid, document_vid};
-use crate::genesis::BookSpec;
+use crate::genesis::{BookSpec, unit_code};
 use crate::refusal::{Outcome, Refusal, code, exit};
 
 /// Registered `Document.kind` tag for `Rate` (`registries/evidence_policy.toml`).
@@ -1046,7 +1046,7 @@ pub(crate) fn admit_structure(
                 exit::REFUSAL,
                 format!(
                     "leg {idx} is already in base_unit ({}) so its base_amount must equal its native amount at par",
-                    spec.base_unit.0
+                    unit_code(units, spec.base_unit)
                 ),
                 "plan §5.2, FA-INV-01.base (base-unit legs retain their 1:1 par amount)",
                 "set leg.base_amount equal to leg.amount for legs in the book's base_unit",
@@ -1080,14 +1080,14 @@ pub(crate) fn admit_structure(
             "base_totals debits/credits do not match the sum of leg.base_amount across the entry",
         ));
     }
+    let show = |m: i128| {
+        if units.get(spec.base_unit).is_some() {
+            Amount::new(spec.base_unit, m).render(units)
+        } else {
+            format!("{m}")
+        }
+    };
     if bt.debits != bt.credits {
-        let show = |m: i128| {
-            if units.get(spec.base_unit).is_some() {
-                Amount::new(spec.base_unit, m).render(units)
-            } else {
-                format!("{m}")
-            }
-        };
         return Err(Refusal::new(
             code::UNBALANCED,
             exit::REFUSAL,
@@ -1109,7 +1109,9 @@ pub(crate) fn admit_structure(
                 code::UNBALANCED,
                 exit::REFUSAL,
                 format!(
-                    "entity `{entity_label}` base debits {ed} != base credits {ec} under FX law {}",
+                    "entity `{entity_label}` base debits {} != base credits {} under FX law {}",
+                    show(*ed),
+                    show(*ec),
                     law.name()
                 ),
                 "FA-INV-01 (`base`: base debits equal base credits per legal entity in multi-entity books)",
@@ -1324,8 +1326,8 @@ fn verify_claim(
             return Ok(Err(fx_structure(format!(
                 "rate document {} has base_unit {}, expected book base_unit {}",
                 crate::evidence::hex(&oid.0),
-                decoded.base_unit.0,
-                spec.base_unit.0
+                unit_code(units, decoded.base_unit),
+                unit_code(units, spec.base_unit)
             ))));
         }
         let purpose_ok = match claim.law {
@@ -1917,7 +1919,8 @@ fn compute_entity_valuations(
         if doc.base_unit != base_unit {
             return Err(fx_structure(format!(
                 "rate document base_unit {} does not match book base_unit {}",
-                doc.base_unit.0, base_unit.0
+                unit_code(units, doc.base_unit),
+                unit_code(units, base_unit)
             )));
         }
         if Some(doc.purpose) != law.required_purpose() {
@@ -1939,7 +1942,7 @@ fn compute_entity_valuations(
         if by_quote.insert(doc.quote_unit, doc).is_some() {
             return Err(fx_structure(format!(
                 "multiple rate documents supplied for quote_unit {}",
-                doc.quote_unit.0
+                unit_code(units, doc.quote_unit)
             )));
         }
     }
@@ -1984,7 +1987,7 @@ fn compute_entity_valuations(
             let Some(&doc) = by_quote.get(&f_unit) else {
                 return Err(fx_structure(format!(
                     "no FxRateDocument supplied for foreign unit {}",
-                    f_unit.0
+                    unit_code(units, f_unit)
                 )));
             };
             let rate = doc.to_rate(budget)?;

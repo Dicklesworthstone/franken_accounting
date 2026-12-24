@@ -1465,7 +1465,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 legs,
             },
         )
-        .map_err(|denial| fa_journal::policy::refusal(&denial))
+        .map_err(|denial| fa_journal::policy::refusal_in(self.context(), &denial))
     }
 
     fn precheck_leg(

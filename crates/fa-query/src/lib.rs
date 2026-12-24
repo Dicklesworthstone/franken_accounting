@@ -1152,6 +1152,49 @@ pub(crate) fn clause_word(lexed: &Lexed<'_>, i: usize) -> bool {
     lexed.root(i) && !is_name_position(lexed, i) && CLAUSES.iter().any(|c| lexed.word(i, c))
 }
 
+/// A label or relationship name in a statement's patterns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternName {
+    pub name: String,
+    /// `[:NAME]`, not `(:Name)`.
+    pub relationship: bool,
+}
+
+/// Every label and relationship name `text`'s patterns use, in order: the
+/// names after the `:` that opens `(v:Label …)` or `[r:NAME …]`. It explains
+/// a statement the native read already refused; it admits nothing.
+#[must_use]
+pub fn pattern_names(text: &str) -> Vec<PatternName> {
+    let Ok(lexed) = lex::lex(text) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for open in 0..lexed.tokens.len() {
+        let relationship = lexed.punct(open, '[');
+        if !relationship && !lexed.punct(open, '(') {
+            continue;
+        }
+        let mut at = open + 1;
+        if lexed.kind(at) == Some(Kind::Word) {
+            at += 1; // The optional binding.
+        }
+        if !lexed.punct(at, ':') {
+            continue;
+        }
+        while [':', '|', '&'].iter().any(|p| lexed.punct(at, *p)) {
+            at += 1;
+            if lexed.kind(at) == Some(Kind::Word) {
+                names.push(PatternName {
+                    name: lexed.str(at).to_string(),
+                    relationship,
+                });
+                at += 1;
+            }
+        }
+    }
+    names
+}
+
 fn native(
     lexed: &Lexed<'_>,
     selectors: &Selectors,

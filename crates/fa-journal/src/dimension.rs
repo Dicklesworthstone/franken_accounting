@@ -661,13 +661,11 @@ pub(crate) fn admit_leg_dimensions(
 }
 
 fn unknown_value(kind: DimensionKind, value: VId, i: usize) -> Refusal {
+    let said = format!("a {} value", kind.code.replace('_', " "));
     Refusal::new(
         code::STRUCTURE,
         exit::USAGE,
-        format!(
-            "leg {i} names {} value {:032x}, which does not exist in this book",
-            kind.code, value.0
-        ),
+        format!("leg {i} names {said}, which does not exist in this book"),
         "plan §4.1 (a leg's DimensionSet references created values)",
         format!(
             "fa dimension list {0} lists them; fa dimension add {0} <code> --name <name> creates one",
@@ -675,6 +673,7 @@ fn unknown_value(kind: DimensionKind, value: VId, i: usize) -> Refusal {
         ),
     )
     .at("leg", i)
+    .at_missing(kind.code, value, said)
 }
 
 /// One requirement control's canonical body: from now on `account`'s legs
@@ -914,14 +913,9 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
     let account = match txn.vertex(db, spec.account)? {
         Some(row) if row.labels.contains(&label::ACCOUNT) => AccountRow::decode(&row)?,
         _ => {
+            let basis = txn.basis();
             txn.abort();
-            return Ok(Err(Refusal::new(
-                code::UNKNOWN_ACCOUNT,
-                exit::REFUSAL,
-                "the account does not exist",
-                "plan §4.3 (the chart of accounts)",
-                "name an account of this book's chart (fa chart list)",
-            )));
+            return Ok(Err(Refusal::unknown_account(spec.account, basis)));
         }
     };
     if !account.is_leaf {

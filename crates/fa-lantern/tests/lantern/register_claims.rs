@@ -3,10 +3,11 @@
 
 use super::*;
 use fa_journal::attestation::{
-    Attestation, AttestationClaim, CapabilityBinding, RegisterEqualsClaim, StoredAttestation,
-    Subject,
+    Attestation, AttestationClaim, CapabilityBinding, ClosingBalanceClaim, RegisterEqualsClaim,
+    StoredAttestation, Subject,
 };
-use fa_lantern::cutoff::{DamagesAttestedBaseline, ReconAttestedRegisterCompare};
+use fa_lantern::assertion_drift::AssertionDrift;
+use fa_lantern::cutoff::{ConfirmCoverage, DamagesAttestedBaseline, ReconAttestedRegisterCompare};
 use fa_lantern::snapshot::SnapshotEntry;
 
 fn procedures() -> [Box<dyn Procedure>; 2] {
@@ -127,6 +128,154 @@ fn attest(h: &Harness, snapshot: &mut Snapshot, id: u128, claim: RegisterEqualsC
             },
             signature: None,
         },
+    );
+}
+
+/// An entry migrated from another system counts once its run is finalized,
+/// not when it was staged. A closing balance made in between did not count
+/// it: it is what moved the balance since, and the claim confirms neither it
+/// nor another entity's posting to the same account.
+#[test]
+fn a_closing_claim_covers_what_counted_for_its_entity_when_it_was_made() {
+    let mut h = harness();
+    h.assign_role("1000", "cash");
+    let mut snapshot = h.snapshot();
+    let alpha = declare(&h, &mut snapshot, "ALPHA");
+    let beta = declare(&h, &mut snapshot, "BETA");
+    let (usd, run) = (h.usd, VId(900));
+    let date = day(2026, 1, 5);
+    let january = h.period_code(date);
+    let migrated = EntryOrigin::Migration {
+        run_ref: run,
+        source_system: "legacy_erp".into(),
+        source_id: h.seal("row 1"),
+        source_recorded_at_ns: None,
+        source_entered_by: None,
+        source_approved_by: None,
+        batch_oid: Oid([9; 32]),
+    };
+    let mut receipt =
+        |id: u128, seq: u64, cents: i128, entity: VId, origin: Option<EntryOrigin>| {
+            let class = if origin.is_some() {
+                EntryClass::MIGRATION
+            } else {
+                EntryClass::ORIGINAL
+            };
+            let mut entry = make_snapshot_entry(
+                &mut h,
+                VId(id),
+                CommitSeq(seq),
+                date,
+                &january,
+                class,
+                vec![
+                    ("1000", Side::Debit, usd, cents),
+                    ("2000", Side::Credit, usd, cents),
+                ],
+                Vec::new(),
+                None,
+                None,
+                origin,
+                Vec::new(),
+            );
+            let mut proposal = entry.entry.proposal;
+            for leg in &mut proposal.legs {
+                leg.dimension_set = vec![(fa_model::LEGAL_ENTITY_DIMENSION, entity)];
+            }
+            entry.entry = proposal.seal(Vec::new(), None).unwrap();
+            entry
+        };
+    let own = receipt(96_201, 10, 10_000, alpha, None);
+    let other = receipt(96_202, 10, 7_000, beta, None);
+    let staged = receipt(96_203, 20, 5_000, alpha, Some(migrated));
+    let mut proposal = own.entry.proposal.clone();
+    proposal.class = EntryClass::MIGRATION_CONTROL;
+    proposal.legs.clear();
+    proposal.unit_totals.clear();
+    proposal.control = Some(fa_model::ControlPayload::MigrationControl {
+        run_ref: run,
+        kind: fa_journal::migration::kind::FINALIZE,
+        tie_out_digest: [4; 32],
+    });
+    let finalized = SnapshotEntry {
+        vid: VId(96_204),
+        entry: proposal.seal(Vec::new(), None).unwrap(),
+        recorded_at: CommitSeq(30),
+        period: january.clone(),
+        approvals: Vec::new(),
+    };
+
+    let cash = h.account("1000");
+    let claim = ClosingBalanceClaim {
+        account: cash,
+        entity: Some("ALPHA".into()),
+        balance: Amount::new(usd, 10_000),
+        as_of_effective: day(2026, 1, 31),
+        evaluated_known_at: CommitSeq(25),
+        fold_digest: [0xAB; 32],
+    };
+    snapshot.attestations = [(
+        VId(97_201),
+        StoredAttestation {
+            attestation: Attestation {
+                book_id: h.book.book_id,
+                subject: Subject::Cell(claim.cell_digest()),
+                claim: AttestationClaim::ClosingBalance(claim),
+                principal: REVIEWER,
+                evidence_refs: Vec::new(),
+            },
+            signed_digest: [0xCD; 32],
+            binding: CapabilityBinding {
+                profile: Profile::Human,
+                capability_commitment: [0xEF; 32],
+            },
+            signature: None,
+        },
+    )]
+    .into();
+
+    snapshot.entries = vec![own.clone(), other.clone()];
+    let drift: [Box<dyn Procedure>; 3] = [
+        Box::new(AssertionDrift::new().unwrap()),
+        Box::new(ReconAttestedRegisterCompare::new().unwrap()),
+        Box::new(DamagesAttestedBaseline::new().unwrap()),
+    ];
+    for procedure in &drift {
+        let run = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
+        assert!(run.findings.is_empty(), "{:?}", run.findings);
+    }
+
+    snapshot.entries = vec![own, other, staged, finalized];
+    for procedure in &drift {
+        let run = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
+        let [finding] = run.findings.as_slice() else {
+            panic!("{:?}", run.findings);
+        };
+        assert_eq!(finding.statistic.value, 5_000, "{finding:?}");
+        assert_eq!(
+            finding.cites,
+            vec![
+                Cite::Attestation(VId(97_201)),
+                Cite::Account(cash),
+                Cite::Period(january.clone()),
+                Cite::Entry(VId(96_203)),
+            ]
+        );
+    }
+    let run = run_over(&snapshot, &h.book, &ConfirmCoverage::new().unwrap()).unwrap();
+    let finding = run
+        .findings
+        .iter()
+        .find(|finding| finding.cites[0] == Cite::Account(cash))
+        .expect("most of the cash is unconfirmed");
+    assert!(
+        finding.narrative.contains("(10000/22000)"),
+        "{}",
+        finding.narrative
+    );
+    assert_eq!(
+        finding.cites[1..],
+        [Cite::Entry(VId(96_202)), Cite::Entry(VId(96_203))]
     );
 }
 

@@ -5,7 +5,7 @@
 # cross-checks the separately tagged Assets B. The adjustments post through the
 # Restatement case `spwr-bs2022-restatement`. LiabilitiesAndStockholdersEquity and the equity total
 # including the noncontrolling interest are statement lines, read and never posted. The
-# book has one period, because the kernel attests one period's cell (RegisterEquals).
+# book has one period, so each closing balance is that period's own movement too.
 
 [book]
 variant = "statement-sunpower"
@@ -399,7 +399,7 @@ ref = "spwr-bs2022-restatement"
 principal = "case-poster-1"
 
 # The kernel-attested B (plan §5.3) of every leaf read: the restated year-end balance
-# asserted as a RegisterEquals attestation, its twins one cent above and below refused
+# asserted as a ClosingBalance attestation, its twins one cent above and below refused
 # FA-REF-140.
 
 [[step]]

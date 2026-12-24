@@ -1012,6 +1012,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) files: Files,
     authority: Option<LaunchAuthority>,
     daemon_files: Option<DaemonFiles>,
+    /// The intent document being posted: a refusal quotes the codes in it.
+    pub(crate) typed: Option<Rc<Json>>,
 }
 
 impl Ctx<'_> {
@@ -1508,7 +1510,7 @@ fn run_scoped_with(
                 return usage_error_with_authority(
                     argv,
                     format!("{flag} cannot override launch-bound authority"),
-                    "identity, authority, book, keys and transport are fixed when the server starts; ask the operator to start a server with the profile you need",
+                    "identity, authority, book, keys and transport are fixed by this session's token or server; ask the operator for one with the profile you need",
                     authority,
                     capture,
                 );
@@ -1630,8 +1632,10 @@ fn run_scoped_with(
         files,
         authority: authority.cloned(),
         daemon_files,
+        typed: None,
     };
-    let result = dispatch(&mut ctx, reg, &args);
+    let result = dispatch(&mut ctx, reg, &args)
+        .map_err(|fail| crate::typed_codes::name(&mut ctx, &args, fail));
     finish_into(ctx.out, result)
 }
 
@@ -1917,7 +1921,7 @@ fn finish(out: &Out, result: Result<(), Fail>) -> u8 {
     };
     let refused = |mut r: Refusal, detail: Json| {
         if out.is_bound() && r.fix.contains("--grant") {
-            r.fix = "identity and authority are fixed when the server starts; ask the operator to start a server with the profile and operations you need".to_string();
+            r.fix = "this session's identity and authority are fixed by its token or its server; ask the book's steward for one with the profile and operations you need".to_string();
         }
         // Operator tokens may confirm with --yes, but no bound caller can
         // add operations. MCP tokens cannot confirm at all.
@@ -2144,7 +2148,7 @@ fn dispatch_with(
     execute: impl FnOnce(&mut Ctx<'_>, &Verb, &Args, Handler) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
     let out = &ctx.out;
-    if args.switch("--version") {
+    if args.asks_version() {
         let text = version_text("fa");
         out.event("version", vec![("version", s(VERSION))], &text);
         return Ok(());
@@ -2179,18 +2183,7 @@ fn dispatch_with(
         return Ok(());
     };
     let Some(verb) = reg.verb(word) else {
-        if let Some(fix) = help_docs::discovery_hint(reg, word) {
-            return Err(usage(format!("unknown command `{word}`"), fix));
-        }
-        let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
-        known.extend(reg.aliases.iter().map(|a| a.name.as_str()));
-        return Err(usage(
-            format!("unknown command `{word}`"),
-            match nearest(word, &known) {
-                Some(n) => format!("did you mean `fa {n}`?"),
-                None => "run `fa --help`".to_string(),
-            },
-        ));
+        return Err(help_docs::unknown_command(reg, &args.positional).into());
     };
     // A bare verb with a registered default subcommand runs it (plan §15.3:
     // `fa gl` is `fa gl detail`).

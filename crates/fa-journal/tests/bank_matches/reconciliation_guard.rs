@@ -142,12 +142,22 @@ fn cutoff_requires_reconcile_preserves_retry_and_keeps_authorized_drift_citation
         (refusal.code, refusal.exit),
         (code::CAPABILITY, exit::SAFETY)
     );
+    // The id is a field for the machine; the sentence says what a person can
+    // read: through which day the account is reconciled.
+    let attestation = format!("{:032x}", recorded.attestation_vid.0);
+    assert!(
+        refusal
+            .location()
+            .contains(&("attestation", attestation.clone().into())),
+        "{refusal:?}"
+    );
+    assert!(!refusal.message.contains(&attestation), "{refusal}");
     assert!(
         refusal
             .message
-            .contains(&format!("{:032x}", recorded.attestation_vid.0))
+            .contains(&format!("is reconciled through {}", day())),
+        "{refusal}"
     );
-    assert!(refusal.message.contains(&day().to_string()));
     assert_eq!(h.head(), head, "a refused late post changes no native rows");
 
     let mut future = request(
@@ -1100,7 +1110,9 @@ fn scheduled_reversal_is_blocked_without_reconcile_then_cites_the_close_when_aut
             assert!(
                 batch.blocked[0]
                     .1
-                    .contains(&format!("{:032x}", recorded.attestation_vid.0))
+                    .contains(&format!("is reconciled through {}", day())),
+                "{}",
+                batch.blocked[0].1
             );
             assert!(h.db.vertex(reversal_vid(target.vid)).unwrap().is_none());
         }

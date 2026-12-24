@@ -12,16 +12,23 @@
 //! citations than one finding carries refuses the run rather than omit one.
 //! Entries in other cells (another account, unit, entity, period, or dated
 //! after the cell's as-of day) never contribute.
+//!
+//! A `ClosingBalance` attestation (fa-doxv) states the account's balance at
+//! the end of a day instead, so an entry in any earlier period moves it too.
+//! The registered summary names only `RegisterEquals`: certificates bind the
+//! text of `registries/procedures.toml`, so it cannot be reworded without
+//! making the ones already issued unreplayable.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa_journal::attestation::AttestationClaim;
+use fa_journal::attestation::{AttestationClaim, ClosingBalanceClaim};
 use fa_journal::genesis::BookContext;
 use fa_model::LegPayload;
 use fa_money::{Amount, Side, UnitId};
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
+use crate::cutoff::register_claim::{CellScope, ClosingFold, cites};
 use crate::jet::{finding, procedure_boilerplate};
 use crate::snapshot::SnapshotEntry;
 use crate::{
@@ -74,12 +81,22 @@ impl Procedure for AssertionDrift {
                 _ => None,
             })
             .collect();
-        let population = u64::try_from(claims.len()).unwrap_or(u64::MAX).max(1);
+        let closing: Vec<_> = snapshot
+            .attestations
+            .iter()
+            .filter_map(|(vid, stored)| match &stored.attestation.claim {
+                AttestationClaim::ClosingBalance(claim) => Some((*vid, claim)),
+                _ => None,
+            })
+            .collect();
+        let population = u64::try_from(claims.len() + closing.len())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let mut out = closing_drift(snapshot, book, &closing, population, work)?;
         if claims.is_empty() {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let cells = indexed_cells(snapshot, &declared_values, implicit_entity, work)?;
-        let mut out = Vec::new();
         for (attestation, claim) in claims {
             work.compare(1)?;
             let entity = match &claim.entity {
@@ -137,16 +154,7 @@ impl Procedure for AssertionDrift {
                 });
             }
             let later = later.entries;
-            let cause = if later.is_empty() {
-                "no entry recorded after the evaluated prefix moves this cell; this run compares the selected fold and does not re-evaluate the original prefix".to_string()
-            } else {
-                format!(
-                    "{} entr{} recorded after the attestation move{} the cell",
-                    later.len(),
-                    if later.len() == 1 { "y" } else { "ies" },
-                    if later.len() == 1 { "s" } else { "" }
-                )
-            };
+            let cause = cause(later.len(), "cell");
             cites.extend(later.into_iter().map(Cite::Entry));
             let shown =
                 |mantissa: i128| Amount::new(UnitId(claim.unit_id), mantissa).render(&book.units);
@@ -180,6 +188,88 @@ impl Procedure for AssertionDrift {
         }
         Ok(out)
     }
+}
+
+/// Why an attested figure no longer equals the fold: `later` entries recorded
+/// since move it.
+fn cause(later: usize, what: &str) -> String {
+    if later == 0 {
+        return format!(
+            "no entry recorded after the evaluated prefix moves this {what}; this run compares the selected fold and does not re-evaluate the original prefix"
+        );
+    }
+    format!(
+        "{later} entr{} recorded after the attestation move{} the {what}",
+        if later == 1 { "y" } else { "ies" },
+        if later == 1 { "s" } else { "" }
+    )
+}
+
+/// Every `ClosingBalance` claim whose account no longer holds the attested
+/// balance at the end of its day. An entry in any earlier period moves it.
+fn closing_drift(
+    snapshot: &Snapshot,
+    book: &BookContext,
+    claims: &[(VId, &ClosingBalanceClaim)],
+    population: u64,
+    work: &mut Meter<'_>,
+) -> Result<Vec<Finding>, LanternError> {
+    let scope = CellScope::new(snapshot);
+    let Some(balances) = ClosingFold::read(snapshot, book, &scope, work)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (attestation, claim) in claims {
+        work.compare(1)?;
+        let at = balances.at(&scope, AssertionDrift::ID, *attestation, claim, work)?;
+        if at.net == at.claimed {
+            continue;
+        }
+        let drift = at
+            .net
+            .checked_sub(at.claimed)
+            .ok_or(LanternError::Overflow("assertion_drift drift"))?;
+        let magnitude = i128::try_from(drift.unsigned_abs())
+            .map_err(|_| LanternError::Overflow("assertion_drift drift magnitude"))?;
+        let later = at.later(claim.evaluated_known_at, work)?;
+        let cause = cause(later.len(), "balance");
+        let cites = cites(
+            AssertionDrift::ID,
+            snapshot,
+            &at.key(snapshot, claim),
+            Some(*attestation),
+            later,
+        )?;
+        let shown = |mantissa: i128| Amount::new(at.unit, mantissa).render(&book.units);
+        let code = snapshot
+            .accounts
+            .get(&claim.account)
+            .map_or("?", |a| a.code.as_str());
+        out.push(finding(
+            AssertionDrift::ID,
+            Severity::Critical,
+            Statistic {
+                name: "assertion_drift".into(),
+                value: magnitude,
+                scale: crate::unit_scale(book, at.unit.0)?,
+                population,
+            },
+            cites,
+            format!(
+                "account {code}{} at the end of {}: attested a balance of {} at sequence {}; the posted balance at this snapshot is {} (drift {}); {cause}",
+                claim
+                    .entity
+                    .as_ref()
+                    .map_or_else(String::new, |e| format!(" entity {e}")),
+                claim.as_of_effective,
+                claim.balance.render(&book.units),
+                claim.evaluated_known_at.0,
+                shown(at.net),
+                shown(drift)
+            ),
+        ));
+    }
+    Ok(out)
 }
 
 type DriftKey<'a> = (VId, &'a str, u32, Option<VId>);

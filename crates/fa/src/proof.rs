@@ -507,15 +507,9 @@ pub(crate) fn export<V: Vfs + Clone>(
                 .vertex_at(account, checkpoint.state.through_seq)
                 .map_err(KernelError::from)?;
             if !row.is_some_and(|row| row.labels.contains(&label::ACCOUNT)) {
-                return Ok(Err(Refusal::new(
-                    fa_journal::refusal::code::UNKNOWN_ACCOUNT,
-                    exit::REFUSAL,
-                    format!(
-                        "account {:032x} does not exist at the selected checkpoint",
-                        account.0
-                    ),
-                    "plan §4.3 (the claimed account must exist at the proof coordinate)",
-                    "select an account present at this checkpoint, or checkpoint after its chart installation",
+                return Ok(Err(Refusal::unknown_account(
+                    account,
+                    checkpoint.state.through_seq,
                 )));
             }
             if book.units.get(unit).is_none() {

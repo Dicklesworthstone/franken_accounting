@@ -153,7 +153,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
                 })
         {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(&self.context, &denial)));
         }
         if let Err(refusal) = self
             .prepare_report_history(cx, template.principal_ref, capability, None)
@@ -295,7 +295,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
                 })
         {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(&self.context, &denial)));
         }
         if let Err(refusal) = self
             .prepare_report_history(cx, template.principal_ref, capability, None)

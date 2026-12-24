@@ -1770,13 +1770,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         if let Some(acc) = account
             && !accounts.contains_key(&acc)
         {
-            return Err(
-                BookError::Registers(fa_registers::RegisterError::InvalidSelection(format!(
-                    "unknown account {:032x} at sequence {}",
-                    acc.0, snapshot.known_at.0
-                )))
-                .into(),
-            );
+            return Err(fa_journal::Refusal::unknown_account(acc, snapshot.known_at).into());
         }
         (
             fa_registers::open_items::OpenItemsReport {
@@ -2426,13 +2420,7 @@ pub(crate) fn render_aging(
     if let Some(account) = aging.account
         && !accounts.contains_key(&account)
     {
-        return Err(
-            BookError::Registers(fa_registers::RegisterError::InvalidSelection(format!(
-                "unknown account {:032x} at sequence {}",
-                account.0, aging.known_at.0
-            )))
-            .into(),
-        );
+        return Err(fa_journal::Refusal::unknown_account(account, aging.known_at).into());
     }
     let code_of = |vid: VId| -> Result<&str, Fail> {
         accounts

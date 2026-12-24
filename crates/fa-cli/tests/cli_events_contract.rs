@@ -579,6 +579,7 @@ fn robot_docs_schema_prints_the_envelope_and_every_event_from_the_registry() {
     let shapes: BTreeSet<&str> = names(arr(&one, "shapes")).into_iter().collect();
     let want: BTreeSet<&str> = [
         "explained_cell",
+        "closing_cell",
         "contribution",
         "lineage",
         "evidence_head",
@@ -608,6 +609,122 @@ fn robot_docs_schema_prints_the_envelope_and_every_event_from_the_registry() {
             && human.contains("shape contribution"),
         "{human}"
     );
+}
+
+/// fa-t7qx: the explanation called April's movement, -100.00, the "balance of
+/// 1000 Cash", while the trial balance for April showed 900.00.
+#[test]
+fn explain_balance_names_the_movement_and_shows_the_closing_balance_the_trial_balance_shows()
+-> std::io::Result<()> {
+    let dir = tmp("explain-closing")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Closing Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    ok(&["period", "open", "FY2026-P04", "--json"]);
+    let ev = source_doc(&dir, &book);
+    let post = |key: &str, date: &str, debit: &str, credit: &str, amount: &str| -> i128 {
+        let path = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} USD"}},{{"side":"credit","account":"{credit}","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let posted = doc(&ok(&[
+            "post",
+            "--intent",
+            &path,
+            "--evidence",
+            &ev,
+            "--json",
+        ]));
+        int(&posted, "recorded_at").expect("recorded sequence")
+    };
+    let march_at = post("capital", "2026-03-05", "1000", "3000", "1000.00");
+    post("rent", "2026-04-07", "6000", "1000", "100.00");
+
+    // (period, known at, the period's movement, the balance at its end)
+    let at_march = march_at.to_string();
+    for (period, at, movement, balance) in [
+        ("FY2026-P02", "HEAD", None, None),
+        (
+            "FY2026-P03",
+            "HEAD",
+            Some("1000.00 USD"),
+            Some("1000.00 USD"),
+        ),
+        (
+            "FY2026-P04",
+            "HEAD",
+            Some("-100.00 USD"),
+            Some("900.00 USD"),
+        ),
+        ("FY2026-P05", "HEAD", None, Some("900.00 USD")),
+        ("FY2026-P04", at_march.as_str(), None, Some("1000.00 USD")),
+    ] {
+        let explain = [
+            "explain",
+            "balance",
+            "1000",
+            "--period",
+            period,
+            "--as-known-at",
+            at,
+        ];
+        let ex = doc(&ok(&[&explain[..], &["--json"]].concat()));
+        let net = |rows: &[Json]| -> Option<String> {
+            assert!(rows.len() <= 1, "one unit in this book: {rows:?}");
+            rows.first().map(|row| text(row, "net").to_string())
+        };
+        assert_eq!(net(arr(&ex, "cells")).as_deref(), movement, "{period} {at}");
+        assert_eq!(
+            net(arr(&ex, "closing")).as_deref(),
+            balance,
+            "{period} {at}"
+        );
+
+        let tb = doc(&ok(&[
+            "tb",
+            "--period",
+            period,
+            "--as-known-at",
+            at,
+            "--json",
+        ]));
+        let shown: Vec<Json> = arr(&tb, "rows")
+            .iter()
+            .filter(|row| text(row, "code") == "1000")
+            .cloned()
+            .collect();
+        assert_eq!(net(&shown).as_deref(), balance, "{period} {at}: fa tb");
+
+        let human = ok(&explain);
+        assert!(
+            human.starts_with(&format!("movement of 1000 Cash (Asset) in {period} ")),
+            "{human}"
+        );
+        let line = match balance {
+            Some(amount) => format!(
+                "balance at the end of {period}, every earlier period included: {amount} (debits"
+            ),
+            None => format!("balance at the end of {period}: none, nothing is posted by then"),
+        };
+        assert!(human.contains(&line), "{line}\n{human}");
+        assert!(!human.contains("balance of 1000"), "{human}");
+    }
+    Ok(())
 }
 
 /// Parse an explanation's single USD cell into
@@ -987,19 +1104,36 @@ fn explain_balance_lists_every_leg_re_adds_to_the_cell_and_replays_its_history()
         "{human}"
     );
 
+    // A missing object is a refusal and names the nearest one the book has.
+    for (account, period, exit, id, near) in [
+        (
+            "100",
+            "FY2026-P03",
+            3,
+            "FA-REF-004",
+            "did you mean 1000 Cash?",
+        ),
+        (
+            "1000",
+            "FY2027-P03",
+            7,
+            "FA-REF-021",
+            "did you mean FY2026-P03",
+        ),
+    ] {
+        let (code, out, err) = fa(
+            Some(&book),
+            &["explain", "balance", account, "--period", period, "--json"],
+        );
+        assert_eq!(code, exit, "{out}\n{err}");
+        assert_eq!(text(&doc(&out), "refusal_id"), id, "{out}");
+        assert!(out.contains(near) && err.contains(near), "{out}\n{err}");
+    }
     // Refusals name the fix.
     for (args, needle) in [
         (
-            vec!["explain", "balance", "100", "--period", "FY2026-P03"],
-            "did you mean `1000`?",
-        ),
-        (
             vec!["explain", "balance", "1", "--period", "FY2026-P03"],
             "summary account",
-        ),
-        (
-            vec!["explain", "balance", "1000", "--period", "FY2027-P03"],
-            "--period FY2026-P03",
         ),
         (vec!["explain", "balance", "1000"], "--period"),
         (
@@ -1781,7 +1915,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(text(&account, "code"), "1000", "{out}");
     assert_eq!(text(&account, "normal_side"), "debit", "{out}");
     assert!(int(&account, "created_at").is_some(), "{out}");
-    assert_eq!(run(true, &["chart", "show", "1001"]).0, 2);
+    assert_eq!(run(true, &["chart", "show", "1001"]).0, 3);
     assert_eq!(run(true, &["chart", "show"]).0, 2);
     assert_eq!(
         run(true, &["period", "create", "--fiscal-year", "2026"]).0,
@@ -6619,7 +6753,8 @@ fn chart_import_reads_a_contra_accounts_normal_balance() -> std::io::Result<()> 
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("normal_balance"), "{out}");
     let (code, out, _) = fa(Some(&book), &["chart", "show", "1590", "--json"]);
-    assert_eq!(code, 2, "a refused chart installs nothing: {out}");
+    assert_eq!(code, 3, "a refused chart installs nothing: {out}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-004", "{out}");
     let chart = write(
         &dir,
         "chart.json",
@@ -6829,9 +6964,9 @@ fn explain_balance_resolves_the_account_as_known_at_the_requested_sequence() -> 
             "--json",
         ],
     );
-    assert_eq!(code, 2, "{out}\n{err}");
+    assert_eq!(code, 3, "{out}\n{err}");
     let refused = doc(&out);
-    assert_eq!(text(&refused, "class"), "usage", "{out}");
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-004", "{out}");
     assert!(
         text(&refused, "message").contains(&format!("as known at {before_chart}"))
             && text(&refused, "fix").contains(&format!("--as-known-at {with_chart}")),

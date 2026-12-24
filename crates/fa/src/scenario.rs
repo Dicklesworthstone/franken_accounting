@@ -354,7 +354,7 @@ impl Book {
                 )
             })
         {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
+            return Ok(Err(fa_journal::policy::refusal_in(self.context(), &denial)));
         }
         if let Err(refusal) = self.admit_current(capability)? {
             return Ok(Err(refusal));

@@ -303,19 +303,7 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let Some(summary) = book
-        .documents(&cap, None)??
-        .into_iter()
-        .find(|d| d.oid == oid)
-    else {
-        return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
-            fa_journal::refusal::code::EVIDENCE_UNKNOWN,
-            fa_journal::refusal::exit::REFUSAL,
-            format!("document {} is not held by this book", hex(&oid.0)),
-            "plan §9 (a document is held once fa document add records it)",
-            "list the documents the book holds with `fa document list --json`",
-        )));
-    };
+    let summary = held_document(&book, &cap, &oid)?;
     let custody = custody_events(&book.custody_chain(&cap, &oid)??)?;
     let holds = book.legal_holds_on(&cap, document_vid(&oid))??;
     let bates = book.document_bates_ranges(&cap, &oid)??;
@@ -1595,6 +1583,9 @@ fn custody_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let chain = book.custody_chain(&cap, &oid)??;
+    if chain.is_empty() {
+        held_document(&book, &cap, &oid)?;
+    }
     ctx.out.at_book(&book)?;
     let events = custody_events(&chain)?;
     ctx.out.event(
@@ -1603,6 +1594,26 @@ fn custody_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &format!("document {oid_hex}: {} custody event(s)", chain.len()),
     );
     Ok(())
+}
+
+/// The document `oid` names, or the refusal for one this book does not hold.
+fn held_document(
+    book: &fa::Book,
+    cap: &fa::Capability,
+    oid: &Oid,
+) -> Result<fa_journal::evidence::DocumentSummary, Fail> {
+    book.documents(cap, None)??
+        .into_iter()
+        .find(|d| d.oid == *oid)
+        .ok_or_else(|| {
+            Fail::Refusal(fa_journal::refusal::Refusal::new(
+                fa_journal::refusal::code::EVIDENCE_UNKNOWN,
+                fa_journal::refusal::exit::REFUSAL,
+                format!("document {} is not held by this book", hex(&oid.0)),
+                "plan §9 (a document is held once fa document add records it)",
+                "list the documents the book holds with `fa document list --json`",
+            ))
+        })
 }
 
 /// A custody chain as `document custody` and `document show` report it.
@@ -2889,26 +2900,34 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let book = ctx
                     .books
                     .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-                let Some(holds) = book.assertion_holds(&cap, vid)?? else {
+                let Some(checked) = book.assertion_holds(&cap, vid)?? else {
                     return Err(usage(
-                        format!("no RegisterEquals attestation {:032x} in this book", vid.0),
-                        "pass the attestation_vid printed by `fa attest register-equals --account ...`",
+                        format!(
+                            "no ClosingBalance or RegisterEquals attestation {:032x} in this book",
+                            vid.0
+                        ),
+                        "pass the attestation_vid printed by `fa assert-balance` or `fa attest register-equals --account ...`",
                     ));
                 };
                 ctx.out.at_book(&book)?;
                 let vid_hex = format!("{:032x}", vid.0);
+                let (subject, states) = assertion_words(&book, &checked.claim)?;
                 ctx.out.event(
                     "attestation_recorded",
                     vec![
                         ("attestation_vid", s(&vid_hex)),
-                        ("claim", s("RegisterEquals")),
-                        ("subject", s(&vid_hex)),
+                        ("claim", s(checked.claim.name())),
+                        ("subject", s(&subject)),
                         ("signed_digest", Json::Null),
                         ("recorded_at", Json::Int(i128::from(book.head(&cap)??.0))),
                         ("already_recorded", Json::Bool(true)),
-                        ("holds", Json::Bool(holds)),
+                        ("holds", Json::Bool(checked.holds)),
                     ],
-                    &format!("RegisterEquals attestation {vid_hex}: holds = {holds}"),
+                    &format!(
+                        "{} attestation {vid_hex}: {states} (holds = {})",
+                        checked.claim.name(),
+                        checked.holds
+                    ),
                 );
                 return Ok(());
             }
@@ -2956,7 +2975,8 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let claim = book.evaluate_register_equals(&capability, &cell, known_at)??;
             crate::principal::sign_with(&mut book, key);
-            record_register_equals(&ctx.out, &mut book, &capability, &claim, evidence)
+            let attested = book.record_register_equals(&capability, &claim, evidence)??;
+            report_assertion(&ctx.out, &book, &capability, &attested)
         }
         other => Err(usage(
             format!(
@@ -3002,36 +3022,65 @@ fn sorted_evidence(args: &Args) -> Result<Vec<Oid>, Fail> {
     Ok(evidence)
 }
 
-/// Record `claim` through the RegisterEquals law (fa-registers
-/// record_register_equals: the cell is folded again and any difference is
-/// FA-REF-140) and report the attestation.
-fn record_register_equals(
+/// A balance assertion's subject (its cell's digest) and what it states: a
+/// balance at the end of a day, or one period's movement.
+fn assertion_words(
+    book: &fa::Book,
+    claim: &fa_journal::AttestationClaim,
+) -> Result<(String, String), Fail> {
+    use fa_journal::AttestationClaim;
+    let shown = |unit, mantissa| book.context().shown(unit, mantissa);
+    match claim {
+        AttestationClaim::ClosingBalance(c) => Ok((
+            hex(&c.cell_digest()),
+            format!(
+                "a balance of {} at the end of {}",
+                shown(c.balance.unit, c.balance.mantissa),
+                c.as_of_effective
+            ),
+        )),
+        AttestationClaim::RegisterEquals(c) => Ok((
+            hex(&c.cell_digest()),
+            format!(
+                "a movement of {} in {}",
+                shown(fa_money::UnitId(c.unit_id), c.mantissa),
+                c.period
+            ),
+        )),
+        other => Err(Fail::Internal(format!(
+            "a {} is not a balance assertion",
+            other.name()
+        ))),
+    }
+}
+
+/// Re-check a balance assertion just recorded, and report it.
+fn report_assertion(
     out: &crate::cli::Out,
-    book: &mut fa::Book,
+    book: &fa::Book,
     capability: &fa_journal::Capability,
-    claim: &fa::RegisterEquals,
-    evidence: Vec<Oid>,
+    attested: &fa_journal::Attested,
 ) -> Result<(), Fail> {
-    let attested = book.record_register_equals(capability, claim, evidence)??;
-    let holds = book
+    let checked = book
         .assertion_holds(capability, attested.vid)??
-        .unwrap_or(true);
+        .ok_or_else(|| Fail::Internal("a recorded balance assertion is missing".into()))?;
     out.at_book(book)?;
     let vid_hex = format!("{:032x}", attested.vid.0);
-    let cell_hex = hex(&claim.fold_digest);
+    let (subject, states) = assertion_words(book, &checked.claim)?;
+    let (claim, holds) = (checked.claim.name(), checked.holds);
     out.event(
         "attestation_recorded",
         vec![
             ("attestation_vid", s(&vid_hex)),
-            ("claim", s("RegisterEquals")),
-            ("subject", s(&cell_hex)),
+            ("claim", s(claim)),
+            ("subject", s(&subject)),
             ("signed_digest", s(hex(&attested.signed_digest))),
             ("recorded_at", Json::Int(i128::from(attested.recorded_at.0))),
             ("already_recorded", Json::Bool(attested.already_recorded)),
             ("holds", Json::Bool(holds)),
         ],
         &format!(
-            "recorded RegisterEquals attestation {vid_hex} at {} (holds = {holds})",
+            "recorded {claim} attestation {vid_hex} at {}: {states} (holds = {holds})",
             attested.recorded_at.0
         ),
     );
@@ -3039,13 +3088,15 @@ fn record_register_equals(
 }
 
 /// `fa assert-balance --account <code> --period <code> --balance "<amount>
-/// <UNIT>" [--entity <id>] [--evidence <oid>]... [--as-known-at HEAD|<seq>]`
-/// (plan §9.4, Appendix B AssertBalance): plain-text accounting's balance
-/// assertion as an attestation. The asserted amount is the cell's net,
-/// debits minus credits, at the period's end; its unit names the cell's
-/// unit. The RegisterEquals law folds the cell again: an assertion equal to
-/// the fold is recorded, and any other is refused (FA-REF-140, exit 3)
-/// naming both amounts. Nothing is written for a false assertion.
+/// <UNIT>" [--activity] [--entity <id>] [--evidence <oid>]...
+/// [--as-known-at HEAD|<seq>]` (plan §9.4, Appendix B AssertBalance):
+/// plain-text accounting's balance assertion as an attestation. The asserted
+/// amount is the net, debits minus credits, that `fa tb --period` shows for
+/// the account: its balance at the end of the period's last day. With
+/// `--activity` it is what `fa tb --period --activity` shows: the net of the
+/// period's own postings. The book is folded again: an assertion equal to the
+/// fold is recorded, and any other is refused (FA-REF-140, exit 3) naming
+/// both amounts. Nothing is written for a false assertion.
 pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "fa assert-balance --account 1000 --period FY2026-P03 --balance \"-1500.00 USD\" [--evidence <oid>]... --book <dir> --json";
     if args.positional.len() != 1 {
@@ -3081,16 +3132,32 @@ pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
     })?;
     let balance =
         balance.ok_or_else(|| Fail::Internal("asserted balance missing after admission".into()))?;
-    let cell = fa::EntityCellKey {
-        account: account_vid(book.context().book_id, account_code),
-        unit_id: balance.unit.0,
-        period,
-        entity,
+    let account = account_vid(book.context().book_id, account_code);
+    let attested = if args.switch("--activity") {
+        let cell = fa::EntityCellKey {
+            account,
+            unit_id: balance.unit.0,
+            period,
+            entity,
+        };
+        let mut claim = book.evaluate_register_equals(&capability, &cell, known_at)??;
+        claim.amount = balance;
+        crate::principal::sign_with(&mut book, key);
+        book.record_register_equals(&capability, &claim, evidence)??
+    } else {
+        let mut claim = book.evaluate_closing_balance(
+            &capability,
+            account,
+            balance.unit,
+            entity.as_deref(),
+            &period,
+            known_at,
+        )??;
+        claim.balance = balance;
+        crate::principal::sign_with(&mut book, key);
+        book.record_closing_balance(&capability, &claim, evidence)??
     };
-    let mut claim = book.evaluate_register_equals(&capability, &cell, known_at)??;
-    claim.amount = balance;
-    crate::principal::sign_with(&mut book, key);
-    record_register_equals(&ctx.out, &mut book, &capability, &claim, evidence)
+    report_assertion(&ctx.out, &book, &capability, &attested)
 }
 
 fn parse_intake_source(raw: Option<&str>, who: VId) -> fa_model::IntakeSource {

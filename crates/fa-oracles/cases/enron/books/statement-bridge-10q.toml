@@ -1548,9 +1548,9 @@ ref = "enr-10q"
 principal = "case-poster-1"
 
 # The kernel-attested B (plan §5.3) of each read whose A and adjustments sit in one period:
-# FY1997's stocks and each year's net income, asserted as RegisterEquals attestations, their
-# twins one cent above and below refused FA-REF-140. A later year's stock folds several periods,
-# and no one period's cell holds it.
+# FY1997's stocks (ClosingBalance) and each year's net income (RegisterEquals), asserted, their
+# twins one cent above and below refused FA-REF-140. A later year's stock folds several periods;
+# a ClosingBalance could attest it too, and no step here does.
 
 [[step]]
 seq = 44

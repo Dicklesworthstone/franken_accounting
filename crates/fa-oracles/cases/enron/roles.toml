@@ -51,7 +51,7 @@ description = "opens, rehearses, posts, discloses and closes a restatement case"
 [[role]]
 label = "case-reconciler-1"
 kind = "harness"
-description = "asserts a restated balance as a RegisterEquals attestation"
+description = "attests a restated balance or movement (fa assert-balance)"
 
 [[role]]
 label = "defendant-1"

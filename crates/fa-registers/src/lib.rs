@@ -57,8 +57,9 @@ pub use availability::{
 };
 pub use entity::{
     EntityActivity, EntityBalance, EntityCell, EntityCellKey, EntityFold, EntityStock,
-    EntityVerification, RegisterEquals, check_register_equals, fold_period_by_entity,
-    period_activity_by_entity, register_equals, stock_by_entity, verify_entities,
+    EntityVerification, RegisterEquals, check_register_equals, closing_balance,
+    fold_period_by_entity, period_activity_by_entity, period_last_day, register_equals,
+    stock_by_entity, verify_entities,
 };
 pub use explain::{BalanceExplanation, explain_balance, explain_balance_with_context};
 pub use fx::functional_maintainer;
@@ -216,6 +217,9 @@ pub enum RegisterError {
         count: usize,
     },
     InvalidSelection(String),
+    /// The read names an account, period or entity this book does not have at
+    /// the read's sequence; the refusal says which.
+    Missing(Box<fa_journal::Refusal>),
     Encoding(fa_model::EncodeError),
     /// A caller supplied an old or modified projection instead of the current fold.
     StaleFold,
@@ -237,6 +241,7 @@ impl fmt::Display for RegisterError {
                 fa_model::limits::MAX_BATCH_ENTRIES
             ),
             Self::InvalidSelection(e) => write!(f, "invalid report selection: {e}"),
+            Self::Missing(refusal) => write!(f, "{}", refusal.message),
             Self::Encoding(e) => write!(f, "register encoding: {e}"),
             Self::StaleFold => write!(
                 f,
@@ -461,10 +466,7 @@ pub(crate) fn period_at<V: asupersync::fs::Vfs + Clone>(
         .vertex_at(period_vid(&book.calendar.id, code), seq)?
         .filter(|r| r.labels.contains(&label::PERIOD))
         .ok_or_else(|| {
-            RegisterError::InvalidSelection(format!(
-                "unknown period `{code}` at sequence {}",
-                seq.0
-            ))
+            RegisterError::Missing(Box::new(fa_journal::Refusal::unknown_period(code, seq)))
         })?;
     Ok(PeriodRow::decode(&row)?)
 }
@@ -587,19 +589,25 @@ fn entries_from_rows_at_counted_with_context<V: asupersync::fs::Vfs + Clone>(
     Ok(entries)
 }
 
-/// Visibility changes are contributions too. Resolve them from immutable
-/// control payloads without changing any entry's real creation sequence.
 pub(crate) fn migration_activations(
     entries: &[(VId, Entry, CommitSeq)],
 ) -> Result<BTreeMap<VId, CommitSeq>, RegisterError> {
+    migration_finalizations(entries.iter().map(|(_, entry, seq)| (entry, *seq)))
+}
+
+/// Visibility changes are contributions too. Resolve them from immutable
+/// control payloads without changing any entry's real creation sequence.
+pub fn migration_finalizations<'e>(
+    entries: impl IntoIterator<Item = (&'e Entry, CommitSeq)>,
+) -> Result<BTreeMap<VId, CommitSeq>, RegisterError> {
     let mut activated = BTreeMap::new();
-    for (_, entry, seq) in entries {
+    for (entry, seq) in entries {
         if let Some(ControlPayload::MigrationControl {
             run_ref,
             kind: fa_journal::migration::kind::FINALIZE,
             ..
         }) = &entry.proposal.control
-            && activated.insert(*run_ref, *seq).is_some()
+            && activated.insert(*run_ref, seq).is_some()
         {
             return Err(KernelError::Corrupt("duplicate migration finalization".into()).into());
         }
@@ -607,7 +615,9 @@ pub(crate) fn migration_activations(
     Ok(activated)
 }
 
-pub(crate) fn contribution_seq(
+/// The sequence from which `entry` counts: a migrated one from its run's
+/// finalization ([`migration_finalizations`]), any other from its creation.
+pub fn contribution_seq(
     entry: &Entry,
     created_at: CommitSeq,
     activated: &BTreeMap<VId, CommitSeq>,

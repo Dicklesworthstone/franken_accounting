@@ -391,6 +391,12 @@ fn complete_gross_debits_share_a_root_across_calls_descendants_and_retries() {
         (refusal.code, refusal.exit),
         (refusal::code::DAILY_CEILING, exit::SAFETY)
     );
+    assert!(
+        refusal.message.contains(
+            ": 600.00 USD used and 500.00 USD requested, against a limit of 1000.00 USD;"
+        ),
+        "{refusal}"
+    );
     assert_eq!(h.head(), at);
     h.post(h.proposal(bob.holder(), 40_000, b"remaining"), &bob)
         .unwrap();

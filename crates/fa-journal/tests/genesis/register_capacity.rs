@@ -254,6 +254,11 @@ fn cumulative_gross_capacity_is_admitted_before_publication() {
     let refusal = h.post(h.request(proposal, &["post"])).unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-198", 3), "{refusal}");
     assert!(refusal.message.contains("posted"), "{refusal}");
+    assert!(
+        refusal.message.starts_with("account 6000 ")
+            && refusal.message.contains(": adding 0.01 USD to the "),
+        "the account by its code and the amount in its unit: {refusal}"
+    );
     assert_eq!(
         h.db.frontier().unwrap(),
         head,

@@ -610,6 +610,7 @@ fn a_preparers_manual_assertion_stands_in_for_a_document_only_where_registered()
         } => Some((*reason_code, statement.clone())),
         AttestationClaim::Reviewed { .. }
         | AttestationClaim::RegisterEquals(_)
+        | AttestationClaim::ClosingBalance(_)
         | AttestationClaim::Reconciled(_)
         | AttestationClaim::Confirmed { .. }
         | AttestationClaim::Represented { .. }

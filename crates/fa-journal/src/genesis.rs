@@ -6,7 +6,7 @@ use fa_model::{
     DecodeError, Entry, Erasable, Id128, Reader, SealKey, SymbolTable, Writer, account_vid,
     entry_vid, unit_vid,
 };
-use fa_money::{UnitId, UnitRegistry};
+use fa_money::{Amount, UnitId, UnitRegistry};
 use fa_time::{
     CalendarKind, CustomYear, DateDay, FiscalCalendar, MAX_CUSTOM_PERIODS, MAX_CUSTOM_YEARS,
     PeriodDef, PeriodKind, PeriodState, WeekPattern, Weekday, YearEndRule,
@@ -28,6 +28,32 @@ pub struct BookContext {
     /// The book key erasable fields without a subject are sealed under.
     pub seal_key: SealKey,
     pub symbols: SymbolTable,
+}
+
+impl BookContext {
+    /// An exact amount as this book writes it ("500.00 USD"), for refusal
+    /// text, so a fix that names an amount can be pasted back. The raw
+    /// mantissa only when the unit is not registered.
+    #[must_use]
+    pub fn shown(&self, unit: UnitId, mantissa: i128) -> String {
+        Amount::new(unit, mantissa)
+            .try_render(&self.units)
+            .unwrap_or_else(|_| format!("{mantissa} of unregistered unit {}", unit.0))
+    }
+
+    /// A unit's code ("USD") for refusal text.
+    #[must_use]
+    pub fn unit_code(&self, unit: UnitId) -> String {
+        unit_code(&self.units, unit)
+    }
+}
+
+/// A unit's code ("USD") for refusal text, where there is no book context.
+pub(crate) fn unit_code(units: &UnitRegistry, unit: UnitId) -> String {
+    units.get(unit).map_or_else(
+        || format!("unregistered unit {}", unit.0),
+        |u| u.code.clone(),
+    )
 }
 
 /// Genesis parameters; journaled canonically on the book's root vertex so a

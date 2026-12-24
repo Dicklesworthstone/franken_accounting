@@ -1104,6 +1104,36 @@ impl Capability {
         self.periods.as_ref()
     }
 
+    /// What the scope caveat a denial names lets this capability reach, in
+    /// its holder's words: "accounts 1000, 4000". None for a caveat it does
+    /// not carry, or one that is not a list or a bound.
+    #[must_use]
+    pub fn scope_in_words(&self, caveat: &str) -> Option<String> {
+        let list = |codes: &BTreeSet<String>| {
+            let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+            codes.join(", ")
+        };
+        match caveat {
+            "accounts" => self.accounts().map(|a| format!("accounts {}", list(a))),
+            "periods" => self.periods().map(|p| format!("periods {}", list(p))),
+            "entities" => self.entities().map(|e| format!("entities {}", list(e))),
+            "dimensions" => self.dimensions().map(|dimensions| {
+                let each: Vec<String> = dimensions
+                    .iter()
+                    .map(|(dimension, values)| format!("{dimension} {}", list(values)))
+                    .collect();
+                each.join(" and ")
+            }),
+            "effective" => self
+                .effective_bound()
+                .map(|day| format!("effective dates up to {day}")),
+            "known_at" => self
+                .known_at_pin()
+                .map(|seq| format!("the book as recorded at sequence {}", seq.0)),
+            _ => None,
+        }
+    }
+
     /// The `effective ≤ date` caveat, when the capability carries one.
     #[must_use]
     pub fn effective_bound(&self) -> Option<DateDay> {

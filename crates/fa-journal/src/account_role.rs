@@ -397,14 +397,9 @@ pub async fn record_account_role<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let Some(account) = txn.vertex(db, spec.account)? else {
+        let basis = txn.basis();
         txn.abort();
-        return Ok(Err(Refusal::new(
-            code::UNKNOWN_ACCOUNT,
-            exit::REFUSAL,
-            "the account does not exist",
-            "plan §4.3 (the chart of accounts)",
-            "name an account of this book's chart (fa chart list)",
-        )));
+        return Ok(Err(Refusal::unknown_account(spec.account, basis)));
     };
     if !account.labels.contains(&label::ACCOUNT) {
         txn.abort();

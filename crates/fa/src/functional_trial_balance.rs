@@ -330,9 +330,8 @@ fn report_filtered_at<V: Vfs + Clone>(
                             .map_err(fa_journal::KernelError::from)?
                             .filter(|row| row.labels.contains(&label::PERIOD))
                             .ok_or_else(|| {
-                                RegisterError::InvalidSelection(format!(
-                                    "unknown period {code} at sequence {}",
-                                    at.0
+                                RegisterError::Missing(Box::new(
+                                    fa_journal::Refusal::unknown_period(code, at),
                                 ))
                             })?;
                         let period = PeriodRow::decode(&row)?;

@@ -1460,30 +1460,53 @@ fn assertion_drift_uses_declared_entity_cells_including_implicit_and_none() {
         ))
         .unwrap()
         .unwrap();
-    let mut alpha_attestation = None;
-    for (entity, expected) in [(Some("ALPHA".to_string()), 1_000), (None, 0)] {
+    let account = f.id("1000");
+    let evaluate = |f: &Fixture, entity: Option<&str>| {
         let key = fa_registers::EntityCellKey {
-            account: f.id("1000"),
+            account,
             unit_id: usd.0,
             period: "FY2026-P01".into(),
-            entity,
+            entity: entity.map(str::to_string),
         };
-        let claim = f.book.evaluate_register_equals(&cx, &key, None).unwrap();
-        assert_eq!(claim.amount.mantissa, expected);
-        let attested = f
-            .runtime
-            .block_on(f.book.record_register_equals(
-                &cx,
-                &cap(&["reconcile"]),
-                &claim,
-                f.evidence.iter().map(|e| e.document_oid).collect(),
-            ))
-            .unwrap()
-            .unwrap();
-        if key.entity.is_some() {
-            alpha_attestation = Some(attested.vid);
-        }
-    }
+        f.book.evaluate_register_equals(&cx, &key, None).unwrap()
+    };
+    let claim = evaluate(&f, Some("ALPHA"));
+    assert_eq!(claim.amount.mantissa, 1_000);
+    let unnamed = evaluate(&f, None);
+    assert_eq!(
+        (unnamed.cell_key.entity.as_deref(), unnamed.amount.mantissa),
+        (Some("ALPHA"), 1_000),
+        "the only declared entity is meant"
+    );
+    let evidence: Vec<_> = f.evidence.iter().map(|e| e.document_oid).collect();
+    let alpha_attestation = f
+        .runtime
+        .block_on(f.book.record_register_equals(
+            &cx,
+            &cap(&["reconcile"]),
+            &claim,
+            evidence.clone(),
+        ))
+        .unwrap()
+        .unwrap()
+        .vid;
+    // Before fa-wuvw a book could record zero for the cell without an entity,
+    // which no leg of this book can have. Only the journal still commits it.
+    let mut unassigned = fa_registers::assertion::claim_of(&claim);
+    unassigned.entity = None;
+    unassigned.mantissa = 0;
+    f.runtime
+        .block_on(fa_journal::attestation::commit_register_equals(
+            &mut f.book.db,
+            &cx,
+            &f.book.context,
+            &cap(&["reconcile"]),
+            None,
+            unassigned,
+            evidence,
+        ))
+        .unwrap()
+        .unwrap();
     let snapshot = Snapshot::read(&f.book.db, &cx.query(), f.book.context(), None, None).unwrap();
     assert_eq!(snapshot.declared_entities.len(), 1);
     assert!(snapshot.declared_entities.contains_key("ALPHA"));
@@ -1502,7 +1525,7 @@ fn assertion_drift_uses_declared_entity_cells_including_implicit_and_none() {
     assert_eq!(
         changed.report.findings[0].cites,
         vec![
-            Cite::Attestation(alpha_attestation.unwrap()),
+            Cite::Attestation(alpha_attestation),
             Cite::Account(f.id("1000")),
             Cite::Period("FY2026-P01".into()),
             Cite::Entry(later),

@@ -202,11 +202,11 @@ pub(super) fn bound_scope_refusal(
         // Confined `branch = Draft(id)` readers inspect only their own draft
         // container; unbranched scoped tokens still reach the whole book on
         // `draft list` and `draft show` and are refused before opening the book.
-        let unbranched_draft_read = matches!(command, "draft list" | "draft show")
+        let unbranched_draft_read = matches!(command, "fa draft list" | "fa draft show")
             && (capability.branch().is_none()
                 || capability.branch() == Some(fa_model::Id128::TRUNK)
                 || capability.known_at_pin().is_some());
-        let invalid_draft_promote = command == "draft promote"
+        let invalid_draft_promote = command == "fa draft promote"
             && (capability
                 .branch()
                 .is_some_and(|b| b != fa_model::Id128::TRUNK)
@@ -297,15 +297,6 @@ pub(super) fn bound_scope_refusal(
                 }
             );
         let mut refusal = fa_journal::policy::refusal(&denial);
-        let judging: std::collections::BTreeSet<&str> = crate::verbs::registry()
-            .map(|reg| {
-                reg.bound
-                    .iter()
-                    .filter(|rule| rule.judged)
-                    .flat_map(|rule| rule.verbs.iter().map(String::as_str))
-                    .collect()
-            })
-            .unwrap_or_default();
         let frontier = match reach.observes {
             fa_policy::Observes::Head => "its head".to_string(),
             fa_policy::Observes::At(seq) => format!("recorded sequence {}", seq.0),
@@ -315,13 +306,51 @@ pub(super) fn bound_scope_refusal(
             refusal.message
         );
         if !known_class_refusal && reach.observes == fa_policy::Observes::Head {
+            let covers = match &denial {
+                fa_policy::Denial::OutOfScope { caveat, .. } => capability.scope_in_words(caveat),
+                _ => None,
+            };
+            let verb = args.positional.first().map_or("", String::as_str);
             refusal.fix = format!(
-                "a scoped capability runs only the commands that judge their own reach (fa {}); ask the book's steward for a capability without scope caveats to run `{command}`",
-                judging.into_iter().collect::<Vec<_>>().join(", fa ")
+                "ask the book's steward for a capability without that scope{}; a scoped capability runs only commands that check their own reach: {}",
+                covers.map_or_else(String::new, |covers| format!(" (this one covers {covers})")),
+                commands_judging_reach(verb).join(", ")
             );
         }
         refusal
     })
+}
+
+/// The commands a scoped capability may run, without the `fa` in front, so
+/// that none reads as the fix's own command. `verb` is the refused one: its
+/// judged forms are named with the subcommand or flags that make them so.
+fn commands_judging_reach(verb: &str) -> Vec<String> {
+    let Ok(reg) = crate::verbs::registry() else {
+        return Vec::new();
+    };
+    let mut commands = std::collections::BTreeSet::new();
+    for rule in reg.bound.iter().filter(|rule| rule.judged) {
+        for judged in &rule.verbs {
+            if judged != verb {
+                commands.insert(judged.clone());
+                continue;
+            }
+            let flags: String = rule
+                .when_all
+                .iter()
+                .map(|flag| format!(" {flag}"))
+                .collect();
+            if rule.subcommands.is_empty() && !flags.is_empty() {
+                commands.insert(format!("{verb}{flags}"));
+            }
+            commands.extend(
+                rule.subcommands
+                    .iter()
+                    .map(|sub| format!("{verb} {sub}{flags}")),
+            );
+        }
+    }
+    commands.into_iter().collect()
 }
 
 /// These handlers always construct their registered control payload. Naming its class
@@ -589,7 +618,7 @@ pub(super) fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Re
         fa_policy::require(authority.capability(), *op, &command_name(&verb.name, sub))
             .map_err(|denial| {
                 let mut refusal = fa_journal::policy::refusal(&denial);
-                refusal.fix = "identity and authority are fixed when the server starts; ask the operator to start a server with the profile and operations you need".into();
+                refusal.fix = "this session's identity and authority are fixed by its token or its server; ask the book's steward for one with the profile and operations you need".into();
                 Fail::Refusal(refusal)
             })?;
     }

@@ -19,18 +19,23 @@ use std::collections::BTreeMap;
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
 use fa_journal::attestation::{
-    Attestation, AttestationClaim, CapabilityBinding, Subject, read_attestation,
+    Attestation, AttestationClaim, CapabilityBinding, ClosingBalanceClaim, RegisterEqualsClaim,
+    Subject, read_attestation,
 };
 use fa_journal::evidence::{Document, add_document};
+use fa_journal::genesis::LegalEntitySpec;
 use fa_journal::*;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
-    EntryClass, EntryOrigin, EntryPayload, Erasable, EvidenceRef, Id128, LegPayload, Oid, SealKey,
-    SymbolTable,
+    EntryClass, EntryOrigin, EntryPayload, Erasable, EvidenceRef, Id128, LegPayload, Oid, Pending,
+    PeriodRef, ScaleConversionLaw, SealKey, SymbolTable,
 };
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
-use fa_registers::assertion::{assertion_holds, claim_of, record_register_equals};
-use fa_registers::entity::{EntityCellKey, RegisterEquals, register_equals};
+use fa_registers::RegisterError;
+use fa_registers::assertion::{
+    assertion_holds, claim_of, record_closing_balance, record_register_equals,
+};
+use fa_registers::entity::{EntityCellKey, RegisterEquals, closing_balance, register_equals};
 use fa_time::{DateDay, FiscalCalendar, PeriodKind, PeriodTransition};
 use fgdb::{Database, DatabaseKeys, MemVfs, WriteBatch};
 use fgdb_types::context::PurposeContexts;
@@ -46,7 +51,9 @@ struct Book {
     root: Cx,
     db: Database<MemVfs>,
     book: BookContext,
-    usd: UnitId,
+    /// The unit of the book's two accounts: USD, the base, unless the book
+    /// was made with [`book_in`].
+    unit: UnitId,
     cash: VId,
     revenue: VId,
     march: String,
@@ -64,16 +71,39 @@ impl Book {
 
     /// Post `cents` debit to cash, credit to revenue, citing the statement.
     fn post(&mut self, key: &[u8], cents: i128) -> Posted {
+        self.post_on(DateDay::from_ymd(2026, 3, 15).unwrap(), key, cents)
+    }
+
+    /// [`Self::post`] on `day`; negative `cents` credit cash instead.
+    fn post_on(&mut self, day: DateDay, key: &[u8], cents: i128) -> Posted {
+        self.post_as(day, key, cents, EntryClass::ORIGINAL, None)
+    }
+
+    /// [`Self::post_on`] as `class`, in the period named `special` when given.
+    fn post_as(
+        &mut self,
+        day: DateDay,
+        key: &[u8],
+        cents: i128,
+        class: EntryClass,
+        special: Option<&str>,
+    ) -> Posted {
+        let (cash, revenue) = if cents < 0 {
+            (Side::Credit, Side::Debit)
+        } else {
+            (Side::Debit, Side::Credit)
+        };
+        let amount = Amount::new(self.unit, cents.abs());
         let legs = vec![
-            LegPayload::simple(Side::Debit, self.cash, Amount::new(self.usd, cents)),
-            LegPayload::simple(Side::Credit, self.revenue, Amount::new(self.usd, cents)),
+            LegPayload::simple(cash, self.cash, amount),
+            LegPayload::simple(revenue, self.revenue, amount),
         ];
         let proposal = EntryPayload {
             schema_minor: 0,
             book_id: self.book.book_id,
             branch_id: Id128::TRUNK,
-            class: EntryClass::ORIGINAL,
-            effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+            class,
+            effective_date: day,
             document_date: None,
             description: Erasable::seal(
                 &"receipt".to_string(),
@@ -82,7 +112,10 @@ impl Book {
                 [3; 32],
                 [3; 24],
             ),
-            effective_period: None,
+            effective_period: special.map(|code| PeriodRef {
+                calendar: self.book.calendar.id.clone(),
+                code: code.into(),
+            }),
             unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
             legs,
             control: None,
@@ -96,7 +129,11 @@ impl Book {
             session_ref: None,
             evidence: vec![self.statement],
             supersession: Vec::new(),
-            pending: None,
+            pending: (class == EntryClass::PENDING).then_some(Pending {
+                timeout_ns: None,
+                resolution_of: None,
+                disposition: None,
+            }),
             external_ids: Vec::new(),
             extensions: Vec::new(),
             tags: Vec::new(),
@@ -115,10 +152,53 @@ impl Book {
             .expect("a balanced Original in an Open period posts")
     }
 
+    fn open(&mut self, period: &str) {
+        let ctx = self.ctx();
+        let (db, book) = (&mut self.db, &self.book);
+        self.runtime
+            .block_on(async {
+                transition_period(
+                    db,
+                    &ctx,
+                    book,
+                    period,
+                    PeriodTransition::Open,
+                    PREPARER,
+                    1,
+                    period.as_bytes(),
+                    Erasable::seal(&"open".to_string(), None, &book.seal_key, [3; 32], [4; 24]),
+                    &Capability::embedded(PREPARER, &["close"]).expect("close"),
+                    &[],
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("opens");
+    }
+
+    fn cash_on(&self, day: DateDay, known_at: Option<CommitSeq>) -> ClosingBalanceClaim {
+        closing_balance(
+            &self.db, &self.book, self.cash, self.unit, None, day, known_at,
+        )
+        .expect("evaluates")
+    }
+
+    fn record_closing(&mut self, claim: &ClosingBalanceClaim) -> Result<Attested, Refusal> {
+        let ctx = self.ctx();
+        let evidence = vec![self.statement.document_oid];
+        let (db, book) = (&mut self.db, &self.book);
+        self.runtime
+            .block_on(async move {
+                let cap = controller(CONTROLLER);
+                record_closing_balance(db, &ctx, book, &cap, None, claim, evidence).await
+            })
+            .expect("no foundation failure")
+    }
+
     fn cash_cell(&self) -> EntityCellKey {
         EntityCellKey {
             account: self.cash,
-            unit_id: self.usd.0,
+            unit_id: self.unit.0,
             period: self.march.clone(),
             entity: None,
         }
@@ -144,7 +224,9 @@ impl Book {
     }
 
     fn holds(&self, vid: VId) -> Option<bool> {
-        assertion_holds(&self.db, &self.book, vid).expect("evaluates")
+        assertion_holds(&self.db, &self.book, vid)
+            .expect("evaluates")
+            .map(|checked| checked.holds)
     }
 }
 
@@ -153,6 +235,15 @@ fn controller(holder: VId) -> Capability {
 }
 
 fn book() -> Book {
+    book_declaring(&[])
+}
+
+fn book_declaring(entities: &[&str]) -> Book {
+    book_in(entities, "USD")
+}
+
+/// A book whose base currency is USD and whose accounts are in `code`.
+fn book_in(entities: &[&str], code: &str) -> Book {
     let runtime = RuntimeBuilder::new().build().expect("runtime");
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let ctx = PurposeContexts::narrow_runtime_root(&root);
@@ -166,6 +257,7 @@ fn book() -> Book {
         .expect("open");
     let units = UnitRegistry::with_defaults();
     let usd = units.lookup("USD").unwrap();
+    let unit = units.lookup(code).unwrap();
     let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
     let book_id = Id128([0x6e; 16]);
     let spec = BookSpec {
@@ -174,7 +266,14 @@ fn book() -> Book {
         base_unit: usd,
         calendar: calendar.clone(),
         time_zone_policy: None,
-        entities: Vec::new(),
+        entities: entities
+            .iter()
+            .map(|code| LegalEntitySpec {
+                code: (*code).into(),
+                name: (*code).into(),
+                functional_unit: usd,
+            })
+            .collect(),
         opening_date: None,
     };
     let symbols = SymbolTable::compiled();
@@ -194,7 +293,7 @@ fn book() -> Book {
         account_type,
         normal_balance,
         is_leaf: true,
-        unit_policy: UnitPolicy::Single(usd),
+        unit_policy: UnitPolicy::Single(unit),
         parent_code: None,
         limit: None,
     };
@@ -283,7 +382,7 @@ fn book() -> Book {
         cash: fa_model::account_vid(book_id, "1000"),
         revenue: fa_model::account_vid(book_id, "4000"),
         book,
-        usd,
+        unit,
         march,
         statement: statement.evidence_ref(1),
     }
@@ -470,11 +569,346 @@ fn a_false_claim_written_outside_the_recorder_does_not_hold() {
     let claim = b.evaluate(None);
     let mut forged = claim_of(&claim);
     forged.mantissa += 1_000;
+    let vid = write_unchecked(&mut b, CONTROLLER, forged);
+    eprintln!("g21p2: a forged claim (+1000) holds? {:?}", b.holds(vid));
+    assert_eq!(b.holds(vid), Some(false));
+    // A vertex that is no RegisterEquals is not an assertion.
+    assert_eq!(b.holds(VId(12_345)), None);
+}
+
+/// fa-wuvw: `None` names no cell of a book that declares entities, and an
+/// unknown account or entity names none of any book. Such a key nets to zero,
+/// so a claim of zero used to be recorded and to hold.
+#[test]
+fn a_cell_no_leg_can_have_is_refused_and_an_old_claim_on_it_does_not_hold() {
+    let cap = controller(CONTROLLER);
+    let refused = |b: &Book, key: &EntityCellKey| match register_equals(&b.db, &b.book, key, None) {
+        Err(RegisterError::Missing(refusal)) => refusal.code,
+        other => panic!("{key:?} evaluates: {other:?}"),
+    };
+
+    for (entities, unnamed) in [
+        (&[][..], Ok(None)),
+        (&["HOLD"][..], Ok(Some("HOLD"))),
+        (&["HOLD", "SUBCO"][..], Err("FA-REF-005")),
+    ] {
+        let b = book_declaring(entities);
+        let cell = b.cash_cell();
+        match unnamed {
+            Ok(entity) => assert_eq!(
+                b.evaluate(None).cell_key.entity.as_deref(),
+                entity,
+                "{entities:?}"
+            ),
+            Err(code) => assert_eq!(refused(&b, &cell), code, "{entities:?}"),
+        }
+        let mut stranger = cell.clone();
+        stranger.entity = Some("NOPE".into());
+        assert_eq!(refused(&b, &stranger), "FA-REF-104", "{entities:?}");
+        let mut foreign = cell.clone();
+        foreign.unit_id = b.book.units.lookup("EUR").unwrap().0;
+        assert_eq!(refused(&b, &foreign), "FA-REF-003", "{entities:?}");
+        let mut ghost = cell;
+        ghost.account = VId(0xdead);
+        assert_eq!(refused(&b, &ghost), "FA-REF-004", "{entities:?}");
+    }
+
+    let mut b = book_declaring(&["HOLD"]);
+    b.post(b"w-1", 40_000);
+    let claim = b.evaluate(None);
+    assert_eq!(claim.amount.mantissa, 40_000, "the only entity is meant");
+    let statement = vec![b.statement.document_oid];
+    assert!(b.record(&cap, &claim, statement.clone()).is_ok());
+
+    // What the old rule recorded and the drift monitors would read as the
+    // empty cell: no entity, with zero or with the true amount.
+    for (mantissa, attester) in [(0, CONTROLLER), (40_000, SECOND_CONTROLLER)] {
+        let mut old = claim.clone();
+        old.cell_key.entity = None;
+        old.amount.mantissa = mantissa;
+        let refusal = b.record(&cap, &old, statement.clone()).unwrap_err();
+        assert_eq!(refusal.code, "FA-REF-140", "{refusal}");
+        assert!(
+            refusal.message.contains("every posting belongs to HOLD"),
+            "{refusal}"
+        );
+        let vid = write_unchecked(&mut b, attester, claim_of(&old));
+        assert_eq!(b.holds(vid), Some(false), "a claim of {mantissa} holds");
+    }
+}
+
+/// fa-doxv: the balance at a day counts every period through it, where a
+/// `RegisterEquals` states one period's movement and keeps doing so.
+#[test]
+fn a_closing_claim_counts_every_earlier_period_and_an_old_claim_still_replays() {
+    let day = |m, d| DateDay::from_ymd(2026, m, d).unwrap();
+    let mut b = book();
+    let april = "FY2026-P04";
+    b.open(april);
+    b.post(b"receipt", 100_000);
+    let payment = b.post_on(day(4, 20), b"payment", -10_000);
+
+    // The literal running sum on each day, and the trial balance's own net.
+    for (on, net) in [
+        (day(3, 14), 0),
+        (day(3, 15), 100_000),
+        (day(3, 31), 100_000),
+        (day(4, 19), 100_000),
+        (day(4, 20), 90_000),
+        (day(4, 30), 90_000),
+    ] {
+        assert_eq!(b.cash_on(on, None).balance.mantissa, net, "{on}");
+        let shown: i128 = fa_registers::balance_as_of(&b.db, &b.book, on, None)
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.account == b.cash)
+            .map(|row| row.debits - row.credits)
+            .sum();
+        assert_eq!(shown, net, "{on}: the trial balance");
+    }
+
+    let april_cell = EntityCellKey {
+        period: april.into(),
+        ..b.cash_cell()
+    };
+    let movement = register_equals(&b.db, &b.book, &april_cell, None).unwrap();
+    assert_eq!(movement.amount.mantissa, -10_000);
+    let statement = vec![b.statement.document_oid];
+    let old = b
+        .record(&controller(CONTROLLER), &movement, statement)
+        .expect("April moved cash by exactly that");
+
+    // The movement, and zero, are not the balance.
+    let truth = b.cash_on(day(4, 30), None);
+    for (mantissa, words) in [
+        (
+            -10_000,
+            "is 900.00 USD, not -100.00 USD (off by -1000.00 USD)",
+        ),
+        (0, "is 900.00 USD, not 0.00 USD (off by -900.00 USD)"),
+    ] {
+        let mut wrong = truth.clone();
+        wrong.balance.mantissa = mantissa;
+        let refusal = b.record_closing(&wrong).unwrap_err();
+        assert_eq!(refusal.code, "FA-REF-140", "{refusal}");
+        assert!(refusal.message.contains(words), "{refusal}");
+    }
+    let mut foreign_fold = truth.clone();
+    foreign_fold.fold_digest[0] ^= 1;
+    let refusal = b.record_closing(&foreign_fold).unwrap_err();
+    assert!(refusal.message.contains("fold digest"), "{refusal}");
+    let recorded = b.record_closing(&truth).expect("the closing balance");
+    assert!(!recorded.already_recorded);
+    assert!(b.record_closing(&truth).unwrap().already_recorded);
+
+    // Both are what the book reads back, and an entry backdated into March
+    // moves the April balance without making either claim false.
+    let before = b.head();
+    b.post_on(day(3, 20), b"late receipt", 5_000);
+    assert_eq!(b.cash_on(day(4, 30), None).balance.mantissa, 95_000);
+    assert_eq!(b.cash_on(day(4, 30), Some(before)).balance, truth.balance);
+    assert_eq!(
+        b.cash_on(day(4, 30), Some(payment.recorded_at()))
+            .balance
+            .mantissa,
+        90_000
+    );
+    for (vid, claim) in [
+        (recorded.vid, AttestationClaim::ClosingBalance(truth)),
+        (
+            old.vid,
+            AttestationClaim::RegisterEquals(claim_of(&movement)),
+        ),
+    ] {
+        let checked = assertion_holds(&b.db, &b.book, vid).unwrap().unwrap();
+        assert_eq!(checked.claim, claim);
+        assert!(checked.holds, "{claim:?}");
+    }
+}
+
+/// One cell holds one precision version of a unit. After a cutover "EUR"
+/// means `EUR@v1`, so a month posted in `EUR@v0` read as an empty cell, and
+/// "0.00 EUR" was recorded as what the account moved that month. The accounts
+/// are in EUR because a book's base currency cannot be versioned (fa-r8zg.18).
+#[test]
+fn a_movement_is_claimed_only_in_the_one_unit_version_it_was_posted_in() {
+    let day = |d| DateDay::from_ymd(2026, 3, d).unwrap();
+    let cap = controller(CONTROLLER);
+    let mut b = book_in(&[], "EUR");
+    let old = b.unit;
+    b.post(b"before", 40_000);
+    let request = VersionUnitRequest {
+        code: "EUR".into(),
+        new_scale: 4,
+        effective_from: day(20),
+        rounding_default: None,
+        law: ScaleConversionLaw::ExactPowerOfTen,
+    };
+    let ctx = b.ctx();
+    let (db, book) = (&mut b.db, &b.book);
+    let new = b
+        .runtime
+        .block_on(async {
+            version_unit(
+                db,
+                &ctx,
+                book,
+                &request,
+                PREPARER,
+                b"eur-v1",
+                Erasable::seal(&"v1".to_string(), None, &book.seal_key, [7; 32], [8; 24]),
+                &Capability::embedded(PREPARER, &["schema_change"]).unwrap(),
+            )
+            .await
+        })
+        .expect("kernel")
+        .expect("a finer scale")
+        .spec
+        .definition
+        .id;
+    b.book.units = read_unit_evolution(&b.db, b.book.book_id, &b.book.units)
+        .unwrap()
+        .units;
+    let moved = |b: &Book, unit: UnitId| {
+        let cell = EntityCellKey {
+            unit_id: unit.0,
+            ..b.cash_cell()
+        };
+        register_equals(&b.db, &b.book, &cell, None).unwrap()
+    };
+    let statement = vec![b.statement.document_oid];
+
+    let nothing = moved(&b, new);
+    assert_eq!(nothing.amount.mantissa, 0, "that cell is empty");
+    let refusal = b
+        .record(&cap, &nothing, statement.clone())
+        .expect_err("the account moved 400.00 that month");
+    assert_eq!(refusal.code, "FA-REF-214", "{refusal}");
+    assert!(
+        refusal.message.contains("in EUR@v0, not in EUR@v1") && refusal.fix.contains("EUR@v0"),
+        "{refusal}"
+    );
+    let movement = moved(&b, old);
+    assert_eq!(movement.amount.mantissa, 40_000);
+    let recorded = b.record(&cap, &movement, statement.clone()).unwrap();
+
+    // Both versions in one month: no single cell states the movement.
+    b.unit = new;
+    b.post_on(day(25), b"after", 10_000);
+    for unit in [old, new] {
+        let part = moved(&b, unit);
+        let refusal = b.record(&cap, &part, statement.clone()).unwrap_err();
+        assert_eq!(refusal.code, "FA-REF-214", "{refusal}");
+        assert!(refusal.message.contains("in both"), "{refusal}");
+    }
+    // 400.00 at two decimals and 1.0000 at four.
+    let whole = b.cash_on(day(31), None);
+    assert_eq!(whole.balance, Amount::new(new, 4_010_000));
+    b.record_closing(&whole).expect("every version counts");
+
+    // A claim already on record stays a statement about its one cell.
+    assert_eq!(b.holds(recorded.vid), Some(true));
+    let old_zero = write_unchecked(&mut b, SECOND_CONTROLLER, claim_of(&nothing));
+    assert_eq!(b.holds(old_zero), Some(true));
+}
+
+/// A leaf promoted to a summary keeps its postings, and the trial balance
+/// keeps showing them, so what it holds and moved can still be claimed.
+#[test]
+fn a_leaf_promoted_to_a_summary_can_still_be_claimed_for_what_it_holds() {
+    let day = |m, d| DateDay::from_ymd(2026, m, d).unwrap();
+    let mut b = book();
+    b.open("FY2026-P04");
+    b.post(b"receipt", 40_000);
+    let statement = vec![b.statement.document_oid];
+    let movement = b.evaluate(None);
+    let before = b
+        .record(&controller(CONTROLLER), &movement, statement.clone())
+        .unwrap();
+    let ctx = b.ctx();
+    let (db, book) = (&mut b.db, &b.book);
+    b.runtime
+        .block_on(async {
+            promote_to_summary(
+                db,
+                &ctx,
+                book,
+                "1000",
+                day(3, 31),
+                PREPARER,
+                day(3, 31),
+                b"promote-cash",
+                Erasable::seal(&"up".to_string(), None, &book.seal_key, [7; 32], [8; 24]),
+                &Capability::embedded(PREPARER, &["schema_change"]).unwrap(),
+            )
+            .await
+        })
+        .expect("kernel")
+        .expect("nothing is posted after that day");
+
+    let shown: i128 = fa_registers::balance_as_of(&b.db, &b.book, day(4, 30), None)
+        .unwrap()
+        .rows
+        .iter()
+        .filter(|row| row.account == b.cash)
+        .map(|row| row.debits - row.credits)
+        .sum();
+    let closing = b.cash_on(day(4, 30), None);
+    assert_eq!((shown, closing.balance.mantissa), (40_000, 40_000));
+    b.record_closing(&closing).expect("the balance shown");
+    let again = b.evaluate(None);
+    assert_eq!(again.amount.mantissa, 40_000);
+    b.record(&controller(SECOND_CONTROLLER), &again, statement)
+        .expect("what March moved");
+    assert_eq!(b.holds(before.vid), Some(true));
+}
+
+/// December, the adjustment periods and the closing period end on one day.
+/// Each one's trial balance runs through that day, and so does the claim; a
+/// pending hold is in neither.
+#[test]
+fn a_closing_claim_at_year_end_counts_adjustments_and_no_pending_hold() {
+    let day = |m, d| DateDay::from_ymd(2026, m, d).unwrap();
+    let mut b = book();
+    for period in ["FY2026-P12", "FY2026-A1"] {
+        b.open(period);
+    }
+    b.post(b"march", 40_000);
+    b.post_on(day(12, 31), b"december", 3_000);
+    b.post_as(
+        day(12, 31),
+        b"adjustment",
+        -500,
+        EntryClass::ADJUSTING,
+        Some("FY2026-A1"),
+    );
+    b.post_as(day(12, 31), b"hold", 70_000, EntryClass::PENDING, None);
+    let at = b.head();
+    for period in ["FY2026-P12", "FY2026-A1", "FY2026-CLOSE"] {
+        let shown: i128 = fa_registers::trial_balance(&b.db, &b.book, &[period.to_string()])
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.account == b.cash)
+            .map(|row| row.debits - row.credits)
+            .sum();
+        assert_eq!(shown, 42_500, "{period}: the trial balance");
+        let last = fa_registers::period_last_day(&b.db, &b.book, period, at).unwrap();
+        assert_eq!(last, day(12, 31), "{period}");
+    }
+    let claim = b.cash_on(day(12, 31), None);
+    assert_eq!(claim.balance.mantissa, 42_500);
+    b.record_closing(&claim).expect("the balance shown");
+}
+
+/// Store `claim` as `attester`'s attestation without asking the recorder.
+fn write_unchecked(b: &mut Book, attester: VId, claim: RegisterEqualsClaim) -> VId {
     let a = Attestation {
         book_id: b.book.book_id,
-        subject: Subject::Cell(forged.cell_digest()),
-        claim: AttestationClaim::RegisterEquals(forged),
-        principal: CONTROLLER,
+        subject: Subject::Cell(claim.cell_digest()),
+        claim: AttestationClaim::RegisterEquals(claim),
+        principal: attester,
         evidence_refs: Vec::new(),
     };
     let vid = a.vid().expect("an identity");
@@ -508,10 +942,7 @@ fn a_false_claim_written_outside_the_recorder_does_not_hold() {
     b.runtime
         .block_on(async move { db.write(&ctx.commit(), batch).await })
         .expect("raw write");
-    eprintln!("g21p2: a forged claim (+1000) holds? {:?}", b.holds(vid));
-    assert_eq!(b.holds(vid), Some(false));
-    // A vertex that is no RegisterEquals is not an assertion.
-    assert_eq!(b.holds(VId(12_345)), None);
+    vid
 }
 
 struct Rng(u64);

@@ -40,7 +40,7 @@ pub(super) fn approve_any_review_bytes(
             &[fa_policy::Op::Read, fa_policy::Op::Approve],
             false,
             None,
-            "approve",
+            "fa approve",
             args,
         )?;
     }
@@ -176,15 +176,10 @@ fn approve_post_review_bytes(
 ) -> Result<(), Fail> {
     let review = checked_entry_approval_review(bytes, expected_digest)?;
     let capability = ctx.capability(args, &["read", "approve"])?;
-    // Judge the supplied proposal's actor, operation, book, class and amount
-    // ceilings before opening storage. Account subtrees and calendar periods
-    // are resolved by the native preflight before a signing-key file is read.
-    let legs: Vec<_> = review
-        .proposal()
-        .legs
-        .iter()
-        .map(|leg| (leg.amount.unit, leg.amount.mantissa))
-        .collect();
+    // Judge the supplied proposal's actor, operation, book and class before
+    // opening storage. Amount ceilings (named in the book's units), account
+    // subtrees and calendar periods are resolved by the native preflight
+    // before a signing-key file is read.
     fa_policy::admit_base(
         &capability,
         &fa_policy::Intent {
@@ -192,7 +187,7 @@ fn approve_post_review_bytes(
             trunk: true,
             op: fa_policy::Op::Approve,
             book: review.proposal().book_id,
-            legs: &legs,
+            legs: &[],
         },
     )
     .and_then(|()| fa_policy::require_class(&capability, Some(review.proposal().class)))
@@ -408,7 +403,7 @@ pub(super) fn admit_allocation_restore(
             legs: &legs,
         },
     )
-    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal_in(book.context(), &denial)))?;
     if proposal.book_id != book.context().book_id || proposal.branch_id != Id128::TRUNK {
         return Err(usage(
             "the saved allocation review belongs to a different book or branch",

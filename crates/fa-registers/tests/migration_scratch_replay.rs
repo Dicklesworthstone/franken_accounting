@@ -747,7 +747,12 @@ fn replay_verification_rechecks_periods_even_without_new_entries() {
         scratch_seq: scratch.frontier().unwrap(),
     });
     let expected = literal_replay_pairs(&k, &scratch, &map);
-    assert!(expected.as_ref().unwrap_err().contains("unknown period"));
+    assert!(
+        expected
+            .as_ref()
+            .unwrap_err()
+            .contains("this book has no period `")
+    );
     assert_eq!(
         replay_result(fa_registers::replay::verify_replay(
             &k.db, &scratch, &k.book, &map

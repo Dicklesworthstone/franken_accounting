@@ -594,7 +594,7 @@ pub async fn commit_plan<V: Vfs + Clone>(
             proposal.class,
         )
     }) {
-        return Ok(Err(policy::refusal(&denial)));
+        return Ok(Err(policy::refusal_in(book, &denial)));
     }
     if let Err(denial) = fa_policy::current(&capability, db.frontier()?) {
         return Ok(Err(policy::refusal(&denial)));
@@ -1195,7 +1195,7 @@ pub async fn commit_replacement_plan<V: Vfs + Clone>(
                 proposal.class,
             )
         }) {
-            return Ok(Err(policy::refusal(&denial)));
+            return Ok(Err(policy::refusal_in(book, &denial)));
         }
     }
     let commitment = capability

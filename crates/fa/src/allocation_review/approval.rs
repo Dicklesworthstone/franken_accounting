@@ -12,7 +12,7 @@ use crate::{AsyncBook, Book, BookError, Outcome};
 // No storage observation occurs here. Both adapters then record the same
 // proposal digest through their existing native approval implementation.
 fn checked_digest(
-    book: Id128,
+    book: &fa_journal::BookContext,
     review: &AllocationReview,
     expected: [u8; 32],
     capability: &Capability,
@@ -29,12 +29,12 @@ fn checked_digest(
             principal: capability.holder(),
             trunk: true,
             op: Op::Approve,
-            book,
+            book: book.book_id,
             legs: &explicit,
         },
     )
-    .map_err(|denial| fa_journal::policy::refusal(&denial))?;
-    if proposal.book_id != book || proposal.branch_id != Id128::TRUNK {
+    .map_err(|denial| fa_journal::policy::refusal_in(book, &denial))?;
+    if proposal.book_id != book.book_id || proposal.branch_id != Id128::TRUNK {
         return Err(Refusal::new(
             fa_journal::refusal::code::COORDINATE,
             exit::USAGE,
@@ -83,15 +83,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
     ) -> Outcome<Approved> {
         cx.commit().checkpoint().map_err(BookError::Context)?;
-        let digest = match checked_digest(
-            self.context().book_id,
-            review,
-            expected_review_digest,
-            capability,
-        ) {
-            Ok(digest) => digest,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let digest =
+            match checked_digest(self.context(), review, expected_review_digest, capability) {
+                Ok(digest) => digest,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         // This retains precisely the supplied authority. The native operation
         // witnesses revocation/current policy; this adapter adds no Post grant.
         self.approve(cx, capability.clone(), digest).await
@@ -108,15 +104,11 @@ impl Book {
         expected_review_digest: [u8; 32],
         capability: &Capability,
     ) -> Outcome<Approved> {
-        let digest = match checked_digest(
-            self.context().book_id,
-            review,
-            expected_review_digest,
-            capability,
-        ) {
-            Ok(digest) => digest,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let digest =
+            match checked_digest(self.context(), review, expected_review_digest, capability) {
+                Ok(digest) => digest,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         self.approve(capability.clone(), digest)
     }
 }

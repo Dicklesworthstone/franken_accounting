@@ -4317,6 +4317,23 @@ fn fx_customs_basis_and_purchase_flow_enforce_authority_and_support_confined_dra
     );
     assert_eq!(head(&book), head_before);
 
+    // fa-r8zg.48: a rate for another currency is refused in currency codes.
+    let pounds_json = write_file(
+        "customs-pounds.json",
+        &format!(r#"{{"foreign_invoice":"10000.00 GBP","rate":"{customs_rate}"}}"#),
+    );
+    let (_, pounds) = run(
+        &book,
+        &["fx", "customs-basis", "--from-json", &pounds_json],
+        None,
+    );
+    let said = text(data(&pounds), "message");
+    assert!(
+        said.contains("foreign invoice unit GBP does not match customs rate quote_unit EUR"),
+        "{said}"
+    );
+    assert_eq!(head(&book), head_before);
+
     // Planted negative: post-only token refuses customs-basis BEFORE reading a nonexistent file.
     let post_only_token = dir.join("post-only.token");
     ok(

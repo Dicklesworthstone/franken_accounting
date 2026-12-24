@@ -712,6 +712,52 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// The balance of `account` in `unit` for `entity` at the end of
+    /// `period`'s last day, as known at `known_at` (head when `None`).
+    pub fn evaluate_closing_balance(
+        &self,
+        cx: &PurposeContexts,
+        account: VId,
+        unit: fa_money::UnitId,
+        entity: Option<&str>,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Result<fa_journal::attestation::ClosingBalanceClaim, BookError> {
+        self.query(cx, |db, book| {
+            let at = fa_registers::resolve_known_at(db, known_at)?;
+            let day = fa_registers::period_last_day(db, book, period, at)?;
+            Ok(fa_registers::closing_balance(
+                db,
+                book,
+                account,
+                unit,
+                entity,
+                day,
+                Some(at),
+            )?)
+        })
+    }
+
+    pub async fn record_closing_balance(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        claim: &fa_journal::attestation::ClosingBalanceClaim,
+        evidence: Vec<fa_model::Oid>,
+    ) -> Outcome<fa_journal::Attested> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_registers::assertion::record_closing_balance(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            signer(&self.principal_key),
+            claim,
+            evidence,
+        )
+        .await?)
+    }
+
     pub async fn record_register_equals(
         &mut self,
         cx: &PurposeContexts,
@@ -736,7 +782,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         &self,
         cx: &PurposeContexts,
         vid: VId,
-    ) -> Result<Option<bool>, BookError> {
+    ) -> Result<Option<fa_registers::assertion::CheckedAssertion>, BookError> {
         self.query(cx, |db, book| {
             Ok(fa_registers::assertion::assertion_holds(db, book, vid)?)
         })

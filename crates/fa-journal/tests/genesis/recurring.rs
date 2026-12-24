@@ -500,8 +500,8 @@ fn recurring_close_inputs_refuse_missing_stale_and_uncorroborated_time() {
         close_inputs(&h, &no_read, "absent", before_tick, 1).unwrap_err(),
     );
     let absent = close_inputs(&h, &cap, "absent", before_tick, 1).unwrap_err();
-    assert_eq!(absent.code, code::STRUCTURE);
-    assert!(absent.message.contains("not installed"));
+    assert_eq!(absent.code, code::PERIOD_UNKNOWN);
+    assert!(absent.message.contains("no period `absent`"), "{absent}");
 
     tick_on(&mut h, "2026-03-30");
     let before_cutoff = h.db.frontier().unwrap();

@@ -14,13 +14,17 @@
 //!   satisfies the minimum, in place of a document, only for the classes
 //!   whose `evidence_policy.toml` row says `manual_assertion = true`.
 //!
-//! - **`RegisterEquals`** (§9.4, fa-g21 part 2): a balance assertion — the
-//!   posted net of one per-entity register cell, bound to the fold digest at
-//!   the sequence it was evaluated at, with the evidence it rests on (a bank
-//!   statement) in `evidence_refs`. Its subject is the cell (a digest of the
-//!   cell key, not a vertex). The attester holds `reconcile`; the analytics
-//!   layer (fa-registers) refolds the claim before it is committed, and
-//!   re-verifies a stored one by refold wherever it is relied on.
+//! - **`ClosingBalance`** (§9.4, tag 12, fa-doxv): a balance assertion — an
+//!   account's balance at the end of a day, over every posting effective on
+//!   or before it, bound to the fold digest at the sequence it was evaluated
+//!   at, with the evidence it rests on (a bank statement) in `evidence_refs`.
+//!   Its subject is the cell (a digest of the cell key, not a vertex). The
+//!   attester holds `reconcile`; the analytics layer (fa-registers) refolds
+//!   the claim before it is committed, and re-verifies a stored one by refold
+//!   wherever it is relied on.
+//! - **`RegisterEquals`** (§9.4, tag 4, fa-g21 part 2): the same for one
+//!   period's movement — the net of that period's own postings, which is the
+//!   balance only where nothing was posted before the period.
 //!
 //! - **`Reconciled`** (§5.7 / §9.4): a statement close, evaluated natively
 //!   from cumulative posted cash and active immutable bank matches. Tag 3
@@ -112,8 +116,9 @@ pub const MANUAL_ASSERTION_SCOPE: &str = "manual_assertion";
 /// `AttestationClaim` tags, in Appendix A's order; 8 is §9.2's
 /// ManualAssertion, 9 §11.12's Represented, and 10 §13.2's ExhibitMarked.
 /// [`claim::REVIEWED`], [`claim::RECONCILED`], [`claim::REGISTER_EQUALS`],
-/// [`claim::CONFIRMED`], [`claim::MANUAL_ASSERTION`], [`claim::REPRESENTED`]
-/// and [`claim::EXHIBIT_MARKED`] are implemented.
+/// [`claim::CONFIRMED`], [`claim::MANUAL_ASSERTION`], [`claim::REPRESENTED`],
+/// [`claim::EXHIBIT_MARKED`], [`claim::RECONCILED_OUTSTANDING`] and
+/// [`claim::CLOSING_BALANCE`] are implemented.
 pub mod claim {
     pub const PREPARED: u8 = 1;
     pub const REVIEWED: u8 = 2;
@@ -128,6 +133,9 @@ pub mod claim {
     /// The additive, explicitly selected outstanding-items statement close.
     /// Empty selections retain the original `RECONCILED` bytes and digest.
     pub const RECONCILED_OUTSTANDING: u8 = 11;
+    /// An account's balance at a day. `REGISTER_EQUALS` states one period's
+    /// movement; its bytes and meaning are unchanged.
+    pub const CLOSING_BALANCE: u8 = 12;
 }
 
 /// The claims one management representation may carry.
@@ -319,21 +327,13 @@ impl RegisterEqualsClaim {
     /// claim's subject.
     #[must_use]
     pub fn cell_digest(&self) -> [u8; 32] {
-        let entity: Vec<u8> = match &self.entity {
-            None => vec![0],
-            Some(e) => {
-                let mut v = vec![1];
-                v.extend_from_slice(e.as_bytes());
-                v
-            }
-        };
         domain_digest(
             b"fa:register-cell:v1",
             &[
                 &self.account.0.to_le_bytes(),
                 &self.unit_id.to_le_bytes(),
                 self.period.as_bytes(),
-                &entity,
+                &entity_bytes(self.entity.as_deref()),
             ],
         )
     }
@@ -388,6 +388,107 @@ impl RegisterEqualsClaim {
     }
 }
 
+/// A `ClosingBalance` claim (fa-doxv): the balance of one account, in one
+/// unit, for one legal entity, at the end of a day: debits minus credits of
+/// every posting effective on or before it, whichever period it fell in.
+/// `fa tb --period` shows the same net for the period's last day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosingBalanceClaim {
+    pub account: VId,
+    /// The legal entity's code (at most `max_period_ref_bytes`); `None` in a
+    /// book that declares none.
+    pub entity: Option<String>,
+    pub balance: Amount,
+    pub as_of_effective: DateDay,
+    pub evaluated_known_at: CommitSeq,
+    /// Digest of the whole stock fold the balance was read from.
+    pub fold_digest: [u8; 32],
+}
+
+impl ClosingBalanceClaim {
+    /// `H("fa:closing-balance-cell:v1" ‖ account ‖ unit ‖ entity ‖ day)`: the
+    /// claim's subject.
+    #[must_use]
+    pub fn cell_digest(&self) -> [u8; 32] {
+        domain_digest(
+            b"fa:closing-balance-cell:v1",
+            &[
+                &self.account.0.to_le_bytes(),
+                &self.balance.unit.0.to_le_bytes(),
+                &entity_bytes(self.entity.as_deref()),
+                &self.as_of_effective.0.to_le_bytes(),
+            ],
+        )
+    }
+
+    /// The entity's code is 1..=`max_period_ref_bytes` bytes.
+    #[must_use]
+    pub fn within_bounds(&self) -> bool {
+        self.entity
+            .as_deref()
+            .is_none_or(|e| !e.is_empty() && e.len() <= fa_model::limits::MAX_PERIOD_REF_BYTES)
+    }
+
+    /// `u128 account ‖ u32 unit ‖ u8 has_entity [‖ str entity] ‖ i128 mantissa
+    /// ‖ i32 as_of ‖ u64 evaluated_known_at ‖ fold_digest`.
+    fn encode(&self, w: &mut Writer) {
+        w.u128(self.account.0).u32(self.balance.unit.0);
+        match &self.entity {
+            None => {
+                w.u8(0);
+            }
+            Some(e) => {
+                w.u8(1).str(e);
+            }
+        }
+        w.i128(self.balance.mantissa)
+            .i32(self.as_of_effective.0)
+            .u64(self.evaluated_known_at.0)
+            .fixed(&self.fold_digest);
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let account = VId(r.u128("closing_balance.account")?);
+        let unit = UnitId(r.u32("closing_balance.unit_id")?);
+        let entity = match r.u8("closing_balance.entity")? {
+            0 => None,
+            1 => Some(
+                r.str(
+                    fa_model::limits::MAX_PERIOD_REF_BYTES,
+                    "closing_balance.entity",
+                )?
+                .to_string(),
+            ),
+            t => return Err(r.bad_tag("closing_balance.entity", t)),
+        };
+        let claim = Self {
+            account,
+            entity,
+            balance: Amount::new(unit, r.i128("closing_balance.mantissa")?),
+            as_of_effective: DateDay(r.i32("closing_balance.as_of_effective")?),
+            evaluated_known_at: CommitSeq(r.u64("closing_balance.evaluated_known_at")?),
+            fold_digest: r.fixed("closing_balance.fold_digest")?,
+        };
+        if !claim.within_bounds() {
+            return Err(r.invalid("closing_balance.bounds"));
+        }
+        Ok(claim)
+    }
+}
+
+/// An optional entity code as a cell digest binds it: `0`, or `1` then its
+/// bytes.
+fn entity_bytes(entity: Option<&str>) -> Vec<u8> {
+    match entity {
+        None => vec![0],
+        Some(e) => {
+            let mut v = vec![1];
+            v.extend_from_slice(e.as_bytes());
+            v
+        }
+    }
+}
+
 /// What an attestation claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttestationClaim {
@@ -401,8 +502,12 @@ pub enum AttestationClaim {
         reason_code: u16,
         statement: Erasable<String>,
     },
-    /// "This register cell equals this amount at this sequence" (§9.4).
+    /// "This period moved this register cell by this amount, as known at this
+    /// sequence" (§9.4).
     RegisterEquals(RegisterEqualsClaim),
+    /// "This account's balance at the end of this day is this amount, as known
+    /// at this sequence" (§9.4, fa-doxv).
+    ClosingBalance(ClosingBalanceClaim),
     /// "Every statement line is confirmed and cumulative cash equals its close."
     Reconciled(Box<ReconciledClaim>),
     /// "This party confirmed this balance as of this date" (plan §11.12,
@@ -433,6 +538,7 @@ impl AttestationClaim {
             Self::Reviewed { .. } => claim::REVIEWED,
             Self::ManualAssertion { .. } => claim::MANUAL_ASSERTION,
             Self::RegisterEquals(_) => claim::REGISTER_EQUALS,
+            Self::ClosingBalance(_) => claim::CLOSING_BALANCE,
             Self::Reconciled(c) if !c.outstanding.is_empty() => claim::RECONCILED_OUTSTANDING,
             Self::Reconciled(_) => claim::RECONCILED,
             Self::Confirmed { .. } => claim::CONFIRMED,
@@ -448,6 +554,7 @@ impl AttestationClaim {
             Self::Reviewed { .. } => "Reviewed",
             Self::ManualAssertion { .. } => "ManualAssertion",
             Self::RegisterEquals(_) => "RegisterEquals",
+            Self::ClosingBalance(_) => "ClosingBalance",
             Self::Reconciled(_) => "Reconciled",
             Self::Confirmed { .. } => "Confirmed",
             Self::Represented { .. } => "Represented",
@@ -463,7 +570,8 @@ pub enum Subject {
     Document(Oid),
     /// An entry's `proposal_digest` (a ManualAssertion's subject).
     Proposal([u8; 32]),
-    /// A register cell's digest (a RegisterEquals' subject).
+    /// A register cell's digest (a RegisterEquals' or ClosingBalance's
+    /// subject).
     Cell([u8; 32]),
 }
 
@@ -476,7 +584,8 @@ pub struct Attestation {
     /// The attesting principal.
     pub principal: VId,
     /// The documents the claim rests on, strictly ascending; non-empty only
-    /// for `RegisterEquals` in this build (its bank statement).
+    /// for `RegisterEquals`, `ClosingBalance` (their bank statement) and
+    /// `Reconciled` in this build.
     pub evidence_refs: Vec<Oid>,
 }
 
@@ -621,6 +730,14 @@ impl Attestation {
                     self.principal,
                 ))
             }
+            (AttestationClaim::ClosingBalance(c), Subject::Cell(d)) if *d == c.cell_digest() => {
+                Some(register_equals_vid(
+                    self.book_id,
+                    d,
+                    c.evaluated_known_at,
+                    self.principal,
+                ))
+            }
             (AttestationClaim::Reconciled(c), Subject::Document(oid))
                 if *oid == c.manifest_oid && c.manifest.book_id == self.book_id =>
             {
@@ -656,6 +773,7 @@ impl Attestation {
                 statement.encode(&mut w);
             }
             AttestationClaim::RegisterEquals(c) => c.encode(&mut w),
+            AttestationClaim::ClosingBalance(c) => c.encode(&mut w),
             AttestationClaim::Reconciled(c) => c.encode(&mut w)?,
             // `u128 by_party ‖ u32 unit ‖ i128 mantissa ‖ i32 as_of`.
             AttestationClaim::Confirmed {
@@ -804,6 +922,9 @@ impl StoredAttestation {
                     claim::REGISTER_EQUALS => {
                         AttestationClaim::RegisterEquals(RegisterEqualsClaim::decode(&mut r)?)
                     }
+                    claim::CLOSING_BALANCE => {
+                        AttestationClaim::ClosingBalance(ClosingBalanceClaim::decode(&mut r)?)
+                    }
                     claim::RECONCILED | claim::RECONCILED_OUTSTANDING => {
                         AttestationClaim::Reconciled(Box::new(ReconciledClaim::decode(
                             &mut r,
@@ -860,11 +981,14 @@ impl StoredAttestation {
                     return Err(r.invalid("attestation.subject_refs"));
                 };
                 let principal = VId(r.u128("attestation.principal")?);
-                // RegisterEquals and Reconciled retain document evidence; for
-                // the other implemented claims a count above 0 is refused.
+                // RegisterEquals, ClosingBalance and Reconciled retain document
+                // evidence; for the other implemented claims a count above 0
+                // is refused.
                 let evidence_refs = if matches!(
                     claim,
-                    AttestationClaim::RegisterEquals(_) | AttestationClaim::Reconciled(_)
+                    AttestationClaim::RegisterEquals(_)
+                        | AttestationClaim::ClosingBalance(_)
+                        | AttestationClaim::Reconciled(_)
                 ) {
                     let refs = r.list(
                         fa_model::limits::MAX_EVIDENCE_PER_ENTRY,
@@ -1113,6 +1237,7 @@ pub fn witness_manual_assertion<V: asupersync::fs::Vfs + Clone>(
         }))),
         AttestationClaim::Reviewed { .. }
         | AttestationClaim::RegisterEquals(_)
+        | AttestationClaim::ClosingBalance(_)
         | AttestationClaim::Reconciled(_)
         | AttestationClaim::Confirmed { .. }
         | AttestationClaim::Represented { .. }
@@ -1408,12 +1533,24 @@ fn recorded_or_conflict(row: &VertexRow, ours: &Attestation, key: &SealKey) -> O
             already_recorded: true,
         }));
     }
+    if let (AttestationClaim::ExhibitMarked { matter, label }, Subject::Document(oid)) =
+        (&stored.attestation.claim, &stored.attestation.subject)
+    {
+        return Ok(Err(Refusal::new(
+            code::IDEMPOTENCY_CONFLICT,
+            exit::CONFLICT,
+            format!(
+                "exhibit label `{label}` is already in use in matter `{matter}`, for another document (recorded at sequence {})",
+                row.created_at.0
+            ),
+            "plan Appendix A Attestation (immutable; a matter's exhibit label marks one document)",
+            "mark this document with a label the matter does not use yet: fa exhibit mark <document> --label <new-label> --matter <matter>; `fa production show <matter>` lists the labels in use",
+        )
+        .at("label", label.clone())
+        .at("matter", matter.clone())
+        .at("document", hex(&oid.0))));
+    }
     let what = match (&stored.attestation.claim, &stored.attestation.subject) {
-        (AttestationClaim::ExhibitMarked { matter, label }, Subject::Document(oid)) => format!(
-            "exhibit `{label}` in matter `{matter}` already marks document {} (by principal {:032x})",
-            hex(&oid.0),
-            stored.attestation.principal.0
-        ),
         (_, Subject::Document(oid)) => format!(
             "document {} already carries a {} attestation by principal {:032x}",
             hex(&oid.0),
@@ -1425,8 +1562,9 @@ fn recorded_or_conflict(row: &VertexRow, ours: &Attestation, key: &SealKey) -> O
             hex(d)
         ),
         (_, Subject::Cell(d)) => format!(
-            "register cell {} already carries this principal's RegisterEquals at this sequence with different content",
-            hex(d)
+            "register cell {} already carries this principal's {} at this sequence with different content",
+            hex(d),
+            stored.attestation.claim.name()
         ),
     };
     Ok(Err(Refusal::new(
@@ -1943,11 +2081,7 @@ pub async fn commit_register_equals<V: asupersync::fs::Vfs + Clone>(
     claim: RegisterEqualsClaim,
     evidence: Vec<Oid>,
 ) -> Outcome<Attested> {
-    let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
-    if !claim.within_bounds()
-        || evidence.len() > fa_model::limits::MAX_EVIDENCE_PER_ENTRY
-        || !evidence.windows(2).all(|w| w[0] < w[1])
-    {
+    if !claim.within_bounds() || !citable(&evidence) {
         return Ok(Err(Refusal::new(
             code::STRUCTURE,
             exit::USAGE,
@@ -1956,6 +2090,56 @@ pub async fn commit_register_equals<V: asupersync::fs::Vfs + Clone>(
             "fix the named field",
         )));
     }
+    let cell = claim.cell_digest();
+    let claim = AttestationClaim::RegisterEquals(claim);
+    commit_cell_claim(db, ctx, book, capability, signer, claim, cell, evidence).await
+}
+
+/// Commit a `ClosingBalance` attestation, as [`commit_register_equals`]
+/// commits a `RegisterEquals`: fa-registers' `record_closing_balance` refolds
+/// the claim before it calls this.
+pub async fn commit_closing_balance<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    signer: Option<&dyn PrincipalSigner>,
+    claim: ClosingBalanceClaim,
+    evidence: Vec<Oid>,
+) -> Outcome<Attested> {
+    if !claim.within_bounds() || !citable(&evidence) {
+        return Ok(Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            "a ClosingBalance names an entity of 1..=max_period_ref_bytes and its evidence once each, strictly ascending",
+            "Appendix A AttestationClaim::ClosingBalance; plan §9.4",
+            "fix the named field",
+        )));
+    }
+    let cell = claim.cell_digest();
+    let claim = AttestationClaim::ClosingBalance(claim);
+    commit_cell_claim(db, ctx, book, capability, signer, claim, cell, evidence).await
+}
+
+/// Whether `evidence` names at most the registered number of documents, once
+/// each, strictly ascending.
+fn citable(evidence: &[Oid]) -> bool {
+    evidence.len() <= fa_model::limits::MAX_EVIDENCE_PER_ENTRY
+        && evidence.windows(2).all(|w| w[0] < w[1])
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_cell_claim<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    signer: Option<&dyn PrincipalSigner>,
+    claim: AttestationClaim,
+    cell: [u8; 32],
+    evidence: Vec<Oid>,
+) -> Outcome<Attested> {
+    let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     if let Err(r) = admit_reconciler(capability, book.book_id) {
         return Ok(Err(r));
     }
@@ -1966,10 +2150,9 @@ pub async fn commit_register_equals<V: asupersync::fs::Vfs + Clone>(
         binding: binding(capability)?,
         signer,
     };
-    let cell = claim.cell_digest();
     let attestation = Attestation {
         book_id: book.book_id,
-        claim: AttestationClaim::RegisterEquals(claim),
+        claim,
         subject: Subject::Cell(cell),
         principal: capability.holder(),
         evidence_refs: evidence.clone(),
@@ -2449,6 +2632,113 @@ mod tests {
             }
             .within_bounds()
         );
+    }
+
+    fn closing_claim(entity: Option<&str>) -> ClosingBalanceClaim {
+        ClosingBalanceClaim {
+            account: VId(42),
+            entity: entity.map(str::to_string),
+            balance: Amount::new(UnitId(1), -150_000),
+            as_of_effective: DateDay(20_543),
+            evaluated_known_at: CommitSeq(9),
+            fold_digest: [0x0f; 32],
+        }
+    }
+
+    /// Fixed vectors from the `b3sum` program over hand-framed bytes (never
+    /// from this code); fa-verify pins the same cells.
+    #[test]
+    fn closing_balance_cells_and_identities_match_fixed_vectors() {
+        for (entity, cell, vid) in [
+            (
+                Some("US"),
+                "95fbcb4c72ba08b54d3ca274bffef1c3a9ff5d4b83f5c255f5e419b4ddda30c4",
+                0x1cab_e5cb_b066_3a9b_7740_6489_fd08_09a8,
+            ),
+            (
+                None,
+                "77e9bea597b5181b2ea54206018627942781f76aaf1aebf4b31010cb65ba49bd",
+                0xcaa7_da64_e224_8784_bd0c_ee87_c9ea_265d,
+            ),
+        ] {
+            let claim = closing_claim(entity);
+            assert_eq!(hex(&claim.cell_digest()), cell);
+            let a = Attestation {
+                book_id: Id128([5; 16]),
+                subject: Subject::Cell(claim.cell_digest()),
+                claim: AttestationClaim::ClosingBalance(claim),
+                principal: VId(8),
+                evidence_refs: Vec::new(),
+            };
+            assert_eq!(a.vid(), Some(VId(vid)), "{entity:?}");
+        }
+        // A closing balance and a period's movement never share a cell.
+        assert_ne!(
+            closing_claim(Some("US")).cell_digest(),
+            register_claim(Some("US")).cell_digest()
+        );
+    }
+
+    #[test]
+    fn a_closing_claim_round_trips_and_binds_every_byte_day_and_entity() {
+        for entity in [Some("US"), None] {
+            let claim = closing_claim(entity);
+            let a = Attestation {
+                book_id: Id128([5; 16]),
+                subject: Subject::Cell(claim.cell_digest()),
+                claim: AttestationClaim::ClosingBalance(claim.clone()),
+                principal: VId(8),
+                evidence_refs: vec![Oid([1; 32]), Oid([2; 32])],
+            };
+            let bytes = a.canonical_bytes(&binding()).unwrap();
+            assert_eq!(StoredAttestation::decode(&bytes).unwrap().attestation, a);
+            let signed = bytes.len() - 32 - 34;
+            for i in 0..signed {
+                let mut t = bytes.clone();
+                t[i] ^= 0x01;
+                assert!(StoredAttestation::decode(&t).is_err(), "byte {i}");
+            }
+            // The subject is the claim's own account, unit, entity and day.
+            for other in [
+                ClosingBalanceClaim {
+                    as_of_effective: DateDay(20_542),
+                    ..claim.clone()
+                },
+                ClosingBalanceClaim {
+                    entity: Some("DE".into()),
+                    ..claim.clone()
+                },
+                ClosingBalanceClaim {
+                    account: VId(43),
+                    ..claim.clone()
+                },
+                ClosingBalanceClaim {
+                    balance: Amount::new(UnitId(2), -150_000),
+                    ..claim.clone()
+                },
+            ] {
+                let moved = Attestation {
+                    claim: AttestationClaim::ClosingBalance(other),
+                    ..a.clone()
+                };
+                assert_eq!(moved.vid(), None);
+                let bytes = moved.canonical_bytes(&binding()).unwrap();
+                assert!(StoredAttestation::decode(&bytes).is_err());
+            }
+        }
+        for entity in [String::new(), "x".repeat(33)] {
+            let claim = closing_claim(Some(&entity));
+            assert!(!claim.within_bounds());
+            let a = Attestation {
+                book_id: Id128([5; 16]),
+                subject: Subject::Cell(claim.cell_digest()),
+                claim: AttestationClaim::ClosingBalance(claim),
+                principal: VId(8),
+                evidence_refs: Vec::new(),
+            };
+            let bytes = a.canonical_bytes(&binding()).unwrap();
+            assert!(StoredAttestation::decode(&bytes).is_err(), "{entity:?}");
+        }
     }
 
     #[test]

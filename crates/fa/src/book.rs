@@ -550,6 +550,10 @@ impl BookError {
                 | fa_lantern::LanternError::Register(fa_registers::RegisterError::Kernel(error)),
             ) => kernel_refusal(error),
             Self::CertifiedRead(error) => certified_read_budget_refusal(error),
+            Self::Registers(fa_registers::RegisterError::Missing(refusal))
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Missing(refusal),
+            )) => Some((**refusal).clone()),
             Self::Registers(fa_registers::RegisterError::Capacity(diagnosis))
             | Self::Lantern(fa_lantern::LanternError::Register(
                 fa_registers::RegisterError::Capacity(diagnosis),
