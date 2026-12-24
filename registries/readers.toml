@@ -209,7 +209,7 @@ description = "Self-contained evidence/report bundle production, replay, and off
 id = "lantern_snapshot"
 category = "lantern"
 owner_crate = "fa-lantern"
-entry_points = ["run_procedure", "run_procedure_detailed", "run_procedure_with_power", "run_procedure_with_history", "certify_procedure", "certify_procedure_with_history", "replay_procedure_with_history", "procedure_certificate_status", "procedure_certificate_status_with_history", "flow_of_funds_exhibit", "fiscal_receivables", "fiscal_procedures"]
+entry_points = ["run_procedure", "run_procedure_detailed", "run_procedure_with_power", "run_procedure_with_threshold_card", "run_procedure_with_history", "run_procedure_with_history_and_threshold_card", "certify_procedure", "certify_procedure_with_history", "certify_procedure_with_history_and_threshold_card", "replay_procedure_with_history", "procedure_certificate_status", "procedure_certificate_status_with_history", "flow_of_funds_exhibit", "fiscal_receivables", "fiscal_procedures"]
 description = "Lantern forensic procedure execution, flow-of-funds exhibits, and fiscal procedures."
 
 [[reader]]
