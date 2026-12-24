@@ -92,7 +92,7 @@ fn approving_a_saved_review_requires_its_independently_retained_digest_and_curre
                     .approve_settlement_review(&cx, &review, digest, authority),
             )
             .unwrap()
-            .unwrap_err();
+            .expect_err("this authority may not approve");
         assert_ne!(
             refused.code,
             fa_journal::refusal::code::APPROVAL_SIGNATURE,
@@ -169,7 +169,7 @@ fn internally_valid_but_false_target_handles_and_dimensions_do_not_receive_appro
                 &approver(),
             ))
             .unwrap()
-            .unwrap_err();
+            .expect_err("false target observations are not approved");
         assert_ne!(
             refused.code,
             fa_journal::refusal::code::APPROVAL_SIGNATURE,

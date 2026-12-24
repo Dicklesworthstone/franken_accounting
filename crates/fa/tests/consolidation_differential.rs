@@ -211,7 +211,7 @@ impl GeneratedGroup {
             let rounding = ALL_ROUNDING[splitmix64(rng) as usize % ALL_ROUNDING.len()];
             let capital = 10_000 + i128::from(splitmix64(rng) % 40_000);
             let reserve = i128::from(splitmix64(rng) % 8_000) - 2_000;
-            let (revenue, expense) = if force_loss || (splitmix64(rng) % 3 == 0) {
+            let (revenue, expense) = if force_loss || splitmix64(rng).is_multiple_of(3) {
                 let rev = 1_000 + i128::from(splitmix64(rng) % 5_000);
                 let exp = rev + 501 + i128::from(splitmix64(rng) % 6_000);
                 (rev, exp)
@@ -220,13 +220,13 @@ impl GeneratedGroup {
                 let rev = exp + 501 + i128::from(splitmix64(rng) % 9_000);
                 (rev, exp)
             };
-            let has_acq = splitmix64(rng) % 3 == 0;
+            let has_acq = splitmix64(rng).is_multiple_of(3);
             let goodwill = if has_acq {
                 500 + i128::from(splitmix64(rng) % 3_000)
             } else {
                 0
             };
-            let ppe_step_up = if has_acq && (splitmix64(rng) % 2 == 0) {
+            let ppe_step_up = if has_acq && splitmix64(rng).is_multiple_of(2) {
                 200 + i128::from(splitmix64(rng) % 1_500)
             } else {
                 0
@@ -262,9 +262,9 @@ impl GeneratedGroup {
         let parent_revenue = 15_000 + i128::from(splitmix64(&mut rng) % 25_000);
         let parent_expense = 8_000 + i128::from(splitmix64(&mut rng) % 15_000);
 
-        let ic_ar_ap = if splitmix64(&mut rng) % 2 == 0 {
+        let ic_ar_ap = if splitmix64(&mut rng).is_multiple_of(2) {
             let base = 1_000 + i128::from(splitmix64(&mut rng) % 6_000);
-            let fx_diff = if splitmix64(&mut rng) % 2 == 0 {
+            let fx_diff = if splitmix64(&mut rng).is_multiple_of(2) {
                 i128::from(splitmix64(&mut rng) % 15) - 7
             } else {
                 0
@@ -273,7 +273,7 @@ impl GeneratedGroup {
         } else {
             None
         };
-        let ic_rev_exp = if splitmix64(&mut rng) % 2 == 0 {
+        let ic_rev_exp = if splitmix64(&mut rng).is_multiple_of(2) {
             Some(500 + i128::from(splitmix64(&mut rng) % 3_000))
         } else {
             None
@@ -860,14 +860,13 @@ fn shrink_failing_group(initial: &GeneratedGroup, mutant: NciMutant) -> Generate
             cand.subs[i].capital = (cand.subs[i].capital / 2).max(100);
             cand.subs[i].revenue /= 2;
             cand.subs[i].expense /= 2;
-            if cand.subs[i].capital != cur.subs[i].capital
+            if (cand.subs[i].capital != cur.subs[i].capital
                 || cand.subs[i].revenue != cur.subs[i].revenue
-                || cand.subs[i].expense != cur.subs[i].expense
+                || cand.subs[i].expense != cur.subs[i].expense)
+                && still_fails(&cand)
             {
-                if still_fails(&cand) {
-                    cur = cand;
-                    progressed = true;
-                }
+                cur = cand;
+                progressed = true;
             }
         }
         if !progressed {

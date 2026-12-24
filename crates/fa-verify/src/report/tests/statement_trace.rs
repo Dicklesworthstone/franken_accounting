@@ -284,6 +284,68 @@ fn resealed_trace_cannot_forge_or_omit_publications_principals_and_lineage() {
     }
 }
 
+/// A refusal says which entry differs and what each side holds, so a reader
+/// can tell a changed entry from one this verifier cannot check.
+#[test]
+fn resealed_trace_names_the_first_differing_entry_and_both_identities() {
+    let (f, sources, expected) = fixture_trace();
+    let refuse = |changed: &VerifiedStatementTrace| {
+        let error = check_trace(&f, &sources, &trace_output(changed)).unwrap_err();
+        assert_eq!(error.predicate, "statement_trace_recomputation", "{error}");
+        error.detail
+    };
+    // Sequence 6 is a hold and sequence 7 a closing entry.
+    let (hold, closing) = (key_id(b"reservation"), key_id(b"closing"));
+
+    let mut renamed = expected.clone();
+    renamed.publications[1].entries[0].entry = closing;
+    let detail = refuse(&renamed);
+    assert!(
+        detail.contains("the entry recorded at sequence 6 (class 2)")
+            && detail.contains(&format!("expected {hold:032x}, found {closing:032x}")),
+        "{detail}"
+    );
+
+    let mut dropped = expected.clone();
+    dropped.publications[2].entries.clear();
+    let detail = refuse(&dropped);
+    assert!(
+        detail.contains("the entry recorded at sequence 7 (class 8) is missing")
+            && detail.contains(&format!("{closing:032x}")),
+        "{detail}"
+    );
+
+    let mut added = expected.clone();
+    let mut extra = added.publications[1].entries[0].clone();
+    extra.entry ^= 1;
+    extra.digest[0] ^= 1;
+    added.publications[1].entries.push(extra);
+    let detail = refuse(&added);
+    assert!(
+        detail.contains(&format!("{:032x}", hold ^ 1)) && detail.contains("sequence 6"),
+        "{detail}"
+    );
+
+    let mut relinked = expected.clone();
+    relinked.publications[3].entries[0].references[0].0 ^= 1;
+    let detail = refuse(&relinked);
+    assert!(
+        detail.contains("the entry recorded at sequence 8 (class 4)")
+            && detail.contains("other lineage"),
+        "{detail}"
+    );
+
+    // Nothing is wrong with the entries, so none is blamed.
+    let mut commitment = expected;
+    commitment.publications[2].before_source_digest[0] ^= 1;
+    let detail = refuse(&commitment);
+    assert!(
+        detail.contains("publication recorded at sequence 7")
+            && !detail.contains("the entry recorded"),
+        "{detail}"
+    );
+}
+
 #[test]
 fn resealed_intermediate_amount_root_and_missing_zero_effect_source_are_rejected() {
     let (f, sources, expected) = fixture_trace();

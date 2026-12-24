@@ -163,3 +163,217 @@ appendix_a = "Allocated carrying relief and exact restoration (plan §5.2, §5.7
 code_type = "fa-model::revaluation::FxSettlementValuationBasis; FX_SETTLEMENT_VALUATION_EXTENSION=37"
 rationale = "Entry minor 4 admits version-1 FA-FX-RELIEF bytes containing ordered unique applying-leg ordinals, source digests, exact historical/total/signed valuation relief, and original route identity, digest and destination accounts. Historical plus valuation relief must equal total relief in one functional unit. The native kernel derives every value from the complete item history and emits the explicit valuation/unrealized reversal pair; exact settlement reversals restore the recorded effects. The existing max_extension_bytes frame bound and entry-derived item count bounds apply before decoding. This is a checked computation basis, not a signature or an independently verified report profile; portable functional export of these laws requires a separate verifier implementation."
 tracking_bead = "fa-pvt7"
+
+# ---- Stored identities (plan §4.9; fa-r8zg.29) -------------------------------
+# How the kernel derives the vertex each entry is stored at, and which function
+# in `fa-verify` derives it again. `identity` is the low 16 bytes, read as a
+# little-endian u128, of BLAKE3 over `domain` and then `inputs` in order.
+# `raw` inputs have fixed widths and are joined as they are; `framed` inputs
+# each carry a u32 length first. Identities are 16-byte little-endian values.
+# `case` says which entries of the class and control payload the rule covers.
+#
+# `registry-check` fails when a kernel site stores an entry at an identity with
+# no row here, or when a row's functions do not use its domain. Without a row
+# the verifier would rebuild such an entry at the wrong vertex and call honest
+# evidence altered.
+
+[[stored_identity]]
+name = "idempotency_key"
+case = "every entry no other row names"
+domain = "fa:vid:entry:v1"
+framing = "framed"
+inputs = ["book", "principal", "idempotency key"]
+kernel = ["crates/fa-model/src/ids.rs::entry_vid", "crates/fa-journal/src/draft.rs::record_vid", "crates/fa-journal/src/scenario.rs::record_vid", "crates/fa-journal/src/migration.rs::control_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "resolution"
+class = "Resolution"
+case = "every resolution"
+domain = "fa:vid:resolution:v1"
+framing = "raw"
+inputs = ["pending entry"]
+kernel = ["crates/fa-journal/src/rows.rs::resolution_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "reversal"
+class = "Reversal"
+case = "every reversal"
+domain = "fa:vid:reversal:v1"
+framing = "raw"
+inputs = ["reversed entry"]
+kernel = ["crates/fa-journal/src/rows.rs::reversal_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "replacement"
+class = "Replacement"
+case = "every replacement; an early one kept its idempotency key's identity"
+domain = "fa:vid:replacement:v1"
+framing = "raw"
+inputs = ["replaced entry"]
+kernel = ["crates/fa-journal/src/rows.rs::replacement_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "migration_entry"
+class = "Migration"
+case = "every migrated entry"
+domain = "fa:vid:migration-entry:v1"
+framing = "framed"
+inputs = ["book", "migration run", "idempotency key"]
+kernel = ["crates/fa-model/src/ids.rs::migration_entry_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "recurring_occurrence"
+case = "an entry whose origin is a recurring schedule"
+domain = "fa:vid:recurring:v1"
+framing = "framed"
+inputs = ["schedule", "occurrence index as u64"]
+kernel = ["crates/fa-journal/src/recurring.rs::recurring_occurrence_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::entry_info_with_shape"
+
+[[stored_identity]]
+name = "period_creation"
+class = "SchemaControl"
+control_payload = "SchemaChange"
+case = "schema kind 13"
+domain = "fa:vid:period-creation:v1"
+framing = "framed"
+inputs = ["book", "calendar", "fiscal year as i32"]
+kernel = ["crates/fa-journal/src/period_creation.rs::creation_vid"]
+verifier = "crates/fa-verify/src/report/metadata.rs::period_creation_identity"
+
+[[stored_identity]]
+name = "principal_metadata"
+class = "PolicyControl"
+control_payload = "SchemaChange"
+case = "schema kind 29"
+domain = "fa:vid:principal-gen:v1"
+framing = "raw"
+inputs = ["book", "principal", "generation as u32"]
+kernel = ["crates/fa-journal/src/principal.rs::principal_generation_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::principal_metadata"
+
+[[stored_identity]]
+name = "principal_key"
+class = "PolicyControl"
+control_payload = "SchemaChange"
+case = "a principal-key registration"
+domain = "fa:vid:principal-key:v1"
+framing = "raw"
+inputs = ["book", "principal", "generation as u32"]
+kernel = ["crates/fa-journal/src/principal_key.rs::principal_key_vid"]
+verifier = "crates/fa-verify/src/principal_keys.rs::entry_vid"
+
+[[stored_identity]]
+name = "principal_key_retirement"
+class = "PolicyControl"
+control_payload = "SchemaChange"
+case = "a principal-key retirement"
+domain = "fa:vid:principal-key-retirement:v1"
+framing = "raw"
+inputs = ["book", "principal", "generation as u32"]
+kernel = ["crates/fa-journal/src/principal_key.rs::principal_key_retirement_vid"]
+verifier = "crates/fa-verify/src/principal_keys.rs::entry_vid"
+
+[[stored_identity]]
+name = "external_evidence_policy"
+class = "PolicyControl"
+control_payload = "SchemaChange"
+case = "schema kind 30"
+domain = "fa:vid:external-evidence-policy:v1"
+framing = "raw"
+inputs = ["book", "generation as u32"]
+kernel = ["crates/fa-journal/src/external_evidence_policy.rs::external_evidence_policy_slot_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::external_evidence_policy"
+
+[[stored_identity]]
+name = "witness_policy"
+class = "PolicyControl"
+control_payload = "SchemaChange"
+case = "schema kind 31"
+domain = "fa:vid:witness-policy:v1"
+framing = "raw"
+inputs = ["book", "generation as u32"]
+kernel = ["crates/fa-journal/src/witness_policy.rs::witness_policy_slot_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::witness_policy"
+
+[[stored_identity]]
+name = "capability_issuance"
+class = "PolicyControl"
+control_payload = "CapabilityEvent"
+case = "event kind 0"
+domain = "fa:vid:capability-issuance:v1"
+framing = "raw"
+inputs = ["book", "capability commitment"]
+kernel = ["crates/fa-journal/src/policy.rs::issuance_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "capability_revocation"
+class = "PolicyControl"
+control_payload = "CapabilityEvent"
+case = "event kind 1"
+domain = "fa:vid:capability-revocation:v1"
+framing = "raw"
+inputs = ["book", "capability commitment"]
+kernel = ["crates/fa-journal/src/policy.rs::revocation_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "expiry_sweep_cursor"
+class = "SweepControl"
+control_payload = "SweepCursor"
+case = "sweep kind 1"
+domain = "fa:vid:sweep-cursor:v1"
+framing = "raw"
+inputs = ["time tick", "last pending entry"]
+kernel = ["crates/fa-journal/src/rows.rs::sweep_cursor_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "reversal_sweep_cursor"
+class = "SweepControl"
+control_payload = "SweepCursor"
+case = "sweep kind 2"
+domain = "fa:vid:schedule-cursor:v1"
+framing = "raw"
+inputs = ["time tick", "last scheduled target"]
+kernel = ["crates/fa-journal/src/rows.rs::schedule_cursor_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "schedule_cancellation"
+class = "ScheduleControl"
+control_payload = "ScheduleCancelled"
+case = "control kind 5"
+domain = "fa:vid:schedule-cancel:v1"
+framing = "raw"
+inputs = ["schedule"]
+kernel = ["crates/fa-journal/src/rows.rs::schedule_cancel_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "recurring_cancellation"
+class = "ScheduleControl"
+control_payload = "ScheduleCancelled"
+case = "control kind 18"
+domain = "fa:vid:recurring-cancel:v1"
+framing = "framed"
+inputs = ["schedule"]
+kernel = ["crates/fa-journal/src/recurring.rs::cancel_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"
+
+[[stored_identity]]
+name = "legal_hold_release"
+class = "HoldControl"
+control_payload = "HoldEvent"
+case = "event kind 1"
+domain = "fa:vid:legal-hold-release:v1"
+framing = "framed"
+inputs = ["book", "legal hold"]
+kernel = ["crates/fa-journal/src/legal_hold.rs::release_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::control_identity"

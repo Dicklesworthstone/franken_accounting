@@ -153,6 +153,13 @@ fn int_to_i128(v: &Int, what: &str) -> Result<i128, String> {
         .ok_or_else(|| format!("{what}: overflowed i128"))
 }
 
+/// Credit-normal stock at one date: per unit, the equity accounts and the
+/// unclosed revenue and expense accounts; then the same credits per component.
+type EquityStock = (
+    BTreeMap<u32, (Int, Int)>,
+    BTreeMap<(u32, EquityComponent), Int>,
+);
+
 /// Independent naive equity roll-forward oracle using pure `Int` limb arithmetic.
 pub fn evaluate_equity_roll_forward(
     input: &OracleEquityRollForwardInput,
@@ -176,15 +183,7 @@ pub fn evaluate_equity_roll_forward(
         return Err("duplicate account in equity roll-forward".into());
     }
 
-    let fold_stock = |rows: &[OracleEquityBalance],
-                      which: &str|
-     -> Result<
-        (
-            BTreeMap<u32, (Int, Int)>,
-            BTreeMap<(u32, EquityComponent), Int>,
-        ),
-        String,
-    > {
+    let fold_stock = |rows: &[OracleEquityBalance], which: &str| -> Result<EquityStock, String> {
         let mut totals: BTreeMap<u32, (Int, Int)> = units
             .iter()
             .map(|&u| (u, (Int::zero(), Int::zero())))

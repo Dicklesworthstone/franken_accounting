@@ -12,6 +12,8 @@ mod aging_portfolio;
 mod cash_flow;
 #[path = "proofs/dimension_report.rs"]
 mod dimension_report;
+#[path = "proofs/entry_kinds.rs"]
+mod entry_kinds;
 #[path = "proofs/explanation_report.rs"]
 mod explanation_report;
 #[path = "proofs/indirect_cash_flow_basis.rs"]

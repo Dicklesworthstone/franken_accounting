@@ -1321,7 +1321,17 @@ fn verify_report_with_subledger_inputs(
         let payload = r.bytes(MAX_RECORD_BYTES, "record.payload")?;
         legs.push(
             check_record(envelope, payload, len)
-                .map_err(|e| failed("record_derivation", format!("{e:?}")))?,
+                .map_err(|e| {
+                    failed(
+                        "record_derivation",
+                        format!(
+                            "the payload of the record at sequence {} (class {}) is not the one its envelope commits: {}",
+                            envelope.commit_seq,
+                            envelope.class,
+                            VerifyError::Record(e)
+                        ),
+                    )
+                })?,
         );
         records.push((len, payload));
     }

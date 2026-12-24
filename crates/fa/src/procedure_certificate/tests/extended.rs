@@ -919,6 +919,10 @@ fn all_additional_procedures_round_trip_with_complete_native_populations() {
         saved.push(c);
     }
     f.post(1, "3000", "1000", 300, false);
+    // The reviewer approved the first entry, so their key is registered and
+    // a review counts only when it is signed with it.
+    let cx = f.cx();
+    f.runtime.block_on(f.book.hold_key_of(&cx, VId(74)));
     review(&mut f);
     let after = f.head();
     for c in saved {

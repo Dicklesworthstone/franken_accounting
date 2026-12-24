@@ -125,6 +125,27 @@ fn document(name: &str, text: &str) -> Result<Document, Refusal> {
     Ok(doc)
 }
 
+/// Whether an archived entry-class registry gives every class it lists the
+/// accounting meaning it has today. A report fold reads only the `class`
+/// rows. Classes are appended and never renumbered, so an older registry's
+/// rows are a prefix of today's, and no entry known at the certificate can
+/// have a class added later. The other tables say how a control is written:
+/// adding one, or a rule to one, changes no retained report. A table this
+/// interpreter does not know is still refused.
+fn same_class_meanings(name: &str, archived: &Document, supported: &Document) -> bool {
+    let classes = |doc: &Document| doc.arrays.get("class").cloned().unwrap_or_default();
+    let known = classes(archived);
+    name == "entry_classes"
+        && archived.root == supported.root
+        && archived.tables == supported.tables
+        && archived
+            .arrays
+            .keys()
+            .all(|table| supported.arrays.contains_key(table))
+        && !known.is_empty()
+        && classes(supported).starts_with(&known)
+}
+
 /// Additive statement-line, FX difference and dividend roles and new consumers
 /// preserve the older consolidation meanings. Accept only the exact published documents,
 /// reversing each known transition in order. Every retained role meaning,
@@ -346,7 +367,7 @@ impl Epoch {
             let archived = document(name, text)?;
             if index < 2 {
                 let supported = document(name, REPORT_REGISTRIES[index].1)?;
-                if archived != supported {
+                if archived != supported && !same_class_meanings(name, &archived, &supported) {
                     return Err(unavailable(format!(
                         "registry epoch {name} differs from this interpreter's supported accounting semantics"
                     )));
@@ -1009,6 +1030,112 @@ mod tests {
                 .contains("b323bd17ceaf81e97ce89e43d8d9f6d5151695cf")
         );
         Epoch::new(book, sources).unwrap()
+    }
+
+    /// Today's entry-class registry cut back to its first `classes` classes
+    /// and, unless `controls`, without the two control payload tables that
+    /// c7fabeb51 added: the text a certificate retained before then carries.
+    fn earlier_entry_classes(classes: usize, controls: bool) -> String {
+        let mut seen = 0;
+        let mut text = String::new();
+        for (index, block) in REPORT_REGISTRIES[1].1.split("\n[[").enumerate() {
+            let table = block.split("]]").next().unwrap();
+            seen += usize::from(index > 0 && table == "class");
+            if index > 0
+                && (table == "class" && seen > classes
+                    || !controls && table.ends_with("control_payload"))
+            {
+                continue;
+            }
+            if index > 0 {
+                text.push_str("\n[[");
+            }
+            text.push_str(block);
+        }
+        text
+    }
+
+    /// Two additive edits to `entry_classes.toml` (class 31, and the control
+    /// payload tables) made every certificate retained before them refuse to
+    /// replay, although no accounting meaning had changed.
+    #[test]
+    fn a_certificate_retained_before_a_class_or_control_table_was_added_still_replays() {
+        let (mut h, _) = Harness::with_posts(1);
+        let original = certificate(&h, false);
+        let book = h.book.context().book_id;
+        let rows = |text: &str| document("entry_classes", text).unwrap();
+        assert_eq!(
+            rows(REPORT_REGISTRIES[1].1),
+            rows(&earlier_entry_classes(usize::MAX, true)),
+            "the cut must keep what it does not name"
+        );
+        for (classes, controls, tables) in [(31, false, 2), (30, false, 2), (30, true, 4)] {
+            let mut sources = Epoch::current(book).unwrap().sources;
+            sources[1].1 = earlier_entry_classes(classes, controls);
+            let cut = rows(&sources[1].1);
+            assert_eq!(cut.arrays["class"].len(), classes);
+            assert_eq!(cut.arrays.len(), tables);
+            let epoch = Epoch::new(book, sources).unwrap();
+            let historical = original.resealed_under(epoch.closure);
+            assert_ne!(historical.registry_digest, original.registry_digest);
+            publish_epoch(&mut h, &epoch);
+            h.retain(&historical).unwrap();
+            let stored = h.read(&historical.digest).unwrap();
+            let replay = h.book.replay_report(&h.cx(), &stored).unwrap().unwrap();
+            assert_eq!(replay.canonical_bytes().unwrap(), original.output);
+        }
+    }
+
+    /// Only an addition is tolerated: a class this interpreter lacks, a class
+    /// missing from the middle, no classes at all, or a table it does not
+    /// know could each carry a meaning its folds would miss.
+    #[test]
+    fn an_entry_class_registry_that_is_not_an_earlier_one_is_refused() {
+        let book = Id128([7; 16]);
+        let units = fa_money::UnitRegistry::embedded().unwrap();
+        let text = REPORT_REGISTRIES[1].1;
+        let last = {
+            let at = text.rfind("\n[[class]]").unwrap();
+            let end = text[at + 1..].find("\n[[").unwrap();
+            &text[at..=at + end]
+        };
+        let second = {
+            let at = text.match_indices("\n[[class]]").nth(1).unwrap().0;
+            let end = text[at + 1..].find("\n[[").unwrap();
+            &text[at..=at + end]
+        };
+        for (what, changed) in [
+            (
+                "a later class",
+                text.replacen(last, &format!("{last}{}", last.replace("= 31", "= 32")), 1),
+            ),
+            ("a missing class", text.replacen(second, "", 1)),
+            ("no classes", earlier_entry_classes(0, true)),
+            (
+                "an unknown table",
+                format!("{text}\n[[posting_rule]]\nname = \"x\"\n"),
+            ),
+            (
+                "a changed class in an earlier registry",
+                earlier_entry_classes(30, false).replacen(
+                    "carries_open_items = true",
+                    "carries_open_items = false",
+                    1,
+                ),
+            ),
+        ] {
+            assert_ne!(changed, text, "{what}");
+            let mut sources = Epoch::current(book).unwrap().sources;
+            sources[1].1 = changed;
+            assert_eq!(
+                Epoch::new(book, sources)
+                    .unwrap()
+                    .admit(&units)
+                    .expect_err(what)
+                    .code,
+                code::CERTIFICATE_REGISTRY_UNAVAILABLE
+            );
+        }
     }
 
     #[test]

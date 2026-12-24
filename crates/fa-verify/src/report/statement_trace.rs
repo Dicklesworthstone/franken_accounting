@@ -11,7 +11,7 @@ use super::{
     statement_diff,
 };
 use crate::blake3::hash_parts;
-use crate::codec::{Reader, Writer};
+use crate::codec::{DecodeError, Reader, Writer};
 use crate::envelope::{KIND_ENTRY, LeafEnvelope, Leg, proposal_leg_details};
 
 const FORMAT: &[u8] = b"fa:statement-trace-certificate:v1";
@@ -498,6 +498,157 @@ fn mapping(w: &mut Writer, mapping: &super::StatementMapping) {
         .bytes(mapping.line_code.as_bytes());
 }
 
+fn encode_entry(w: &mut Writer, entry: &VerifiedStatementEntryLink) {
+    w.u8(match entry.event {
+        VerifiedStatementEntryEvent::Recorded => 0,
+        VerifiedStatementEntryEvent::BecameVisible => 1,
+    })
+    .u64(entry.recorded_at)
+    .u128(entry.entry)
+    .fixed(&entry.digest)
+    .u16(entry.class)
+    .u8(u8::from(entry.posting_date.is_some()));
+    if let Some(day) = entry.posting_date {
+        w.i32(day);
+    }
+    w.u128(entry.principal).count(entry.references.len());
+    for (id, digest) in &entry.references {
+        w.u128(*id).fixed(digest);
+    }
+    w.u8(u8::from(entry.migration_run.is_some()));
+    if let Some(run) = entry.migration_run {
+        w.u128(run);
+    }
+}
+
+/// One entry as a trace certificate claims it.
+struct ClaimedEntry<'a> {
+    identity: u128,
+    digest: [u8; 32],
+    bytes: &'a [u8],
+}
+
+/// Every publication a trace output claims, after its format and summary.
+fn claimed_publications(output: &[u8]) -> Result<&[u8], DecodeError> {
+    let mut r = Reader::new(output);
+    r.bytes(64, "statement_trace.output_format")?;
+    r.bytes(MAX_REPORT_BUNDLE_BYTES, "statement_trace.summary")?;
+    r.u32("statement_trace.publications")?;
+    Ok(&output[output.len() - r.remaining()..])
+}
+
+/// The entries claimed by the publication at the start of `bytes`.
+fn claimed_entries(bytes: &[u8]) -> Result<Vec<ClaimedEntry<'_>>, DecodeError> {
+    let mut r = Reader::new(bytes);
+    r.u64("statement_trace.recorded_at")?;
+    r.fixed::<64>("statement_trace.source_digests")?;
+    let n = r.count(MAX_LINKS, 81, "statement_trace.entries")?;
+    let mut entries = Vec::with_capacity(n);
+    for _ in 0..n {
+        let start = bytes.len() - r.remaining();
+        r.u8("statement_trace.entry.event")?;
+        r.u64("statement_trace.entry.recorded_at")?;
+        let identity = r.u128("statement_trace.entry.identity")?;
+        let digest = r.fixed("statement_trace.entry.digest")?;
+        r.u16("statement_trace.entry.class")?;
+        if r.present("statement_trace.entry.posting_date")? {
+            r.i32("statement_trace.entry.posting_date")?;
+        }
+        r.u128("statement_trace.entry.principal")?;
+        for _ in 0..r.count(MAX_REFERENCES, 48, "statement_trace.entry.references")? {
+            r.fixed::<48>("statement_trace.entry.reference")?;
+        }
+        if r.present("statement_trace.entry.migration_run")? {
+            r.u128("statement_trace.entry.migration_run")?;
+        }
+        entries.push(ClaimedEntry {
+            identity,
+            digest,
+            bytes: &bytes[start..bytes.len() - r.remaining()],
+        });
+    }
+    Ok(entries)
+}
+
+/// The first entry whose claimed lineage differs from its replay, described
+/// for the reader of a refusal: which entry, and which identity each side has.
+fn entry_difference(
+    step: &VerifiedStatementPublication,
+    claimed: &[u8],
+    envelopes: &[LeafEnvelope],
+    records: &[(usize, &[u8])],
+) -> Option<String> {
+    let at = step.recorded_at;
+    let Ok(claims) = claimed_entries(claimed) else {
+        return Some(format!(
+            "the certificate has no readable entry list for the publication recorded at sequence {at}"
+        ));
+    };
+    let label = |entry: &VerifiedStatementEntryLink| {
+        envelopes
+            .iter()
+            .position(|envelope| {
+                envelope.kind == KIND_ENTRY
+                    && envelope.commit_seq == entry.recorded_at
+                    && envelope.record_digest == entry.digest
+            })
+            .map_or_else(
+                || format!("the entry recorded at sequence {}", entry.recorded_at),
+                |index| {
+                    let (len, payload) = records[index];
+                    metadata::entry_label(&payload[..len], &envelopes[index])
+                },
+            )
+    };
+    for entry in &step.entries {
+        let Some(claim) = claims
+            .iter()
+            .find(|claim| claim.digest == entry.digest)
+            .or_else(|| claims.iter().find(|claim| claim.identity == entry.entry))
+        else {
+            return Some(format!(
+                "{} is missing from the certificate: expected identity {:032x}, found none",
+                label(entry),
+                entry.entry
+            ));
+        };
+        if claim.identity != entry.entry {
+            return Some(format!(
+                "{} has another identity in the certificate: expected {:032x}, found {:032x}",
+                label(entry),
+                entry.entry,
+                claim.identity
+            ));
+        }
+        let mut expected = Writer::default();
+        encode_entry(&mut expected, entry);
+        if claim.bytes != expected.buf {
+            return Some(format!(
+                "{} with identity {:032x} has other lineage in the certificate than in its record",
+                label(entry),
+                entry.entry
+            ));
+        }
+    }
+    if claims.len() == step.entries.len() {
+        return None;
+    }
+    let extra = claims.iter().find(|claim| {
+        step.entries
+            .iter()
+            .all(|entry| entry.digest != claim.digest)
+    });
+    Some(extra.map_or_else(
+        || format!("the certificate repeats an entry of the publication recorded at sequence {at}"),
+        |claim| {
+            format!(
+                "the certificate lists an entry with identity {:032x} that the publication recorded at sequence {at} does not contain",
+                claim.identity
+            )
+        },
+    ))
+}
+
 fn encode_publication(
     step: &VerifiedStatementPublication,
     budget: usize,
@@ -551,26 +702,7 @@ fn encode_publication(
         .fixed(&step.after_source_digest)
         .count(step.entries.len());
     for entry in &step.entries {
-        w.u8(match entry.event {
-            VerifiedStatementEntryEvent::Recorded => 0,
-            VerifiedStatementEntryEvent::BecameVisible => 1,
-        })
-        .u64(entry.recorded_at)
-        .u128(entry.entry)
-        .fixed(&entry.digest)
-        .u16(entry.class)
-        .u8(u8::from(entry.posting_date.is_some()));
-        if let Some(day) = entry.posting_date {
-            w.i32(day);
-        }
-        w.u128(entry.principal).count(entry.references.len());
-        for (id, digest) in &entry.references {
-            w.u128(*id).fixed(digest);
-        }
-        w.u8(u8::from(entry.migration_run.is_some()));
-        if let Some(run) = entry.migration_run {
-            w.u128(run);
-        }
+        encode_entry(&mut w, entry);
     }
     w.count(step.changes.len());
     for line in &step.changes {
@@ -638,6 +770,7 @@ pub(super) fn replay(
     let mut previous_bytes = first_bytes.clone();
     let mut publications = Vec::with_capacity(request.sources.len() - 1);
     let mut encoded_steps = Vec::new();
+    let claimed = claimed_publications(request.output)?;
     let mut link_count = 0usize;
     for raw in request.sources.iter().skip(1) {
         let next_certificate = super::certificate(raw)?;
@@ -690,12 +823,28 @@ pub(super) fn replay(
                 .collect(),
             mapping_changes: diff.mapping_changes,
         };
+        // Name the entry before the size budget or the final byte comparison
+        // can refuse the same certificate without saying where it differs.
+        let claimed_step = claimed.get(encoded_steps.len()..).unwrap_or_default();
+        if let Some(difference) = entry_difference(&publication, claimed_step, envelopes, records) {
+            return Err(failed("statement_trace_recomputation", difference));
+        }
         let budget = request
             .output
             .len()
             .checked_sub(encoded_steps.len())
             .ok_or_else(|| failed("bounded_input", "trace output budget exhausted"))?;
-        encoded_steps.extend_from_slice(&encode_publication(&publication, budget)?);
+        let encoded = encode_publication(&publication, budget)?;
+        if !claimed_step.starts_with(&encoded) {
+            return Err(failed(
+                "statement_trace_recomputation",
+                format!(
+                    "the entry order, source commitments or statement lines of the publication recorded at sequence {} differ from independent replay",
+                    publication.recorded_at
+                ),
+            ));
+        }
+        encoded_steps.extend_from_slice(&encoded);
         publications.push(publication);
         previous_certificate = next_certificate;
         previous = next;

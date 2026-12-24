@@ -364,3 +364,208 @@ fn statement_diff_exports_by_oid_file_and_bound_stdin_and_verifies_offline() {
     assert_eq!(refused.exit, 8, "{}{}", refused.stdout, refused.stderr);
     fixture.assert_proof_accesses_since(head, "statement-diff-reader", 1);
 }
+
+/// Log every kind, then fail on the ones whose `reports` were refused.
+fn all_verify(reports: &[&str]) {
+    let mut refused = Vec::new();
+    for case in entry_kinds::swept() {
+        let (class, expected) = case.derived.unwrap_or(("-", 0));
+        let exits: Vec<_> = case
+            .reports
+            .iter()
+            .map(|(report, exit, _)| (report, exit))
+            .collect();
+        eprintln!(
+            "{}: {} of {expected} {class} entries listed, exits {exits:?}, {:?}",
+            case.name, case.listed, case.elapsed
+        );
+        if case.listed != expected {
+            refused.push(format!(
+                "{}: the trace lists {} of the {expected} {class} entries this case is about",
+                case.name, case.listed
+            ));
+        }
+        for (report, exit, output) in &case.reports {
+            let verified = *exit == 0 && output.contains(r#""verdict":"verified""#);
+            if reports.contains(report) && !verified {
+                refused.push(format!("{} / {report}: exit {exit}\n{output}", case.name));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+#[test]
+fn trace_with_each_entry_kind_in_range_verifies_offline() {
+    all_verify(&["trace", "functional"]);
+}
+
+/// The one failed check of a refused bundle, and its reason.
+fn refusal(output: &str) -> (String, String) {
+    let report = json::parse(output.trim()).expect("one JSON report");
+    let Some(Json::Arr(checks)) = report.get("checks") else {
+        panic!("{output}");
+    };
+    let [check] = checks.as_slice() else {
+        panic!("one failed check: {output}");
+    };
+    let field = |value: &Json, key: &str| match value.get(key) {
+        Some(Json::Str(value)) => value.clone(),
+        other => panic!("{key}: {other:?}"),
+    };
+    assert_eq!(field(&report, "verdict"), "failed", "{output}");
+    (field(check, "check"), field(check, "reason"))
+}
+
+/// A book whose range holds one capability issue and its revocation.
+fn capability_case() -> (entry_kinds::Case, u64, String) {
+    let case = entry_kinds::Case::new();
+    let before = case.fixture.head();
+    let commitment = case.capability();
+    case.revoke(&commitment);
+    case.post("closing-sale", "4000", "3.00", &[]);
+    (case, before, commitment)
+}
+
+/// The issue and the revocation as the trace lists them.
+fn issue_and_revoke(trace: &Json) -> (Json, Json) {
+    let policy: Vec<Json> = entry_kinds::entries(trace)
+        .into_iter()
+        .filter(|entry| text(entry, "class") == "PolicyControl")
+        .collect();
+    let [issue, revoke] = policy.as_slice() else {
+        panic!("one issue and one revocation: {policy:?}");
+    };
+    (issue.clone(), revoke.clone())
+}
+
+/// The bundle with one byte of the commitment changed in the issue's record.
+fn with_other_commitment(bundle: &[u8], commitment: &str) -> Vec<u8> {
+    let commitment = unhex(commitment);
+    let at = bundle
+        .windows(commitment.len())
+        .position(|window| window == commitment)
+        .expect("the bundle carries the issue's record");
+    let mut changed = bundle.to_vec();
+    changed[at] ^= 1;
+    changed
+}
+
+/// The only place `needle` occurs in `bytes`.
+fn only_place(bytes: &[u8], needle: &[u8]) -> usize {
+    let places: Vec<usize> = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(at, window)| (window == needle).then_some(at))
+        .collect();
+    assert_eq!(places.len(), 1, "{places:?}");
+    places[0]
+}
+
+#[test]
+fn altered_authority_entry_fails_offline_and_is_named() {
+    let (case, before, commitment) = capability_case();
+    let (issue, revoke) = issue_and_revoke(&case.trace("trace", before, &[]));
+    let issued_at = integer(&issue, "recorded_at");
+    let (state, key) = case.checkpointed();
+    let (exit, output) = case.verify_offline("trace", &state, &key);
+    assert_eq!(exit, 0, "{output}");
+    let bundle = std::fs::read(case.path("trace.bundle")).unwrap();
+
+    let changed = with_other_commitment(&bundle, &commitment);
+    let (exit, output) = case.check_bundle("trace", &changed, &key);
+    assert_eq!(exit, 8, "{output}");
+    let (check, reason) = refusal(&output);
+    assert_eq!(check, "record_derivation");
+    assert!(
+        reason.contains(&format!("sequence {issued_at} (class 18)")),
+        "{reason}"
+    );
+
+    // Swap the two identities in the certificate and seal it again, as a
+    // forger would, and pin the forged digest. Only replaying the entries can
+    // refuse it then.
+    let identity = |entry: &Json| {
+        let mut identity = unhex(text(entry, "vid"));
+        identity.reverse();
+        identity
+    };
+    let honest = std::fs::read(case.path("trace.certificate")).unwrap();
+    let issued = only_place(&honest, &identity(&issue));
+    let revoked = only_place(&honest, &identity(&revoke));
+    let mut forged = honest.clone();
+    forged[issued..issued + 16].copy_from_slice(&identity(&revoke));
+    forged[revoked..revoked + 16].copy_from_slice(&identity(&issue));
+    let body = forged.len() - 32;
+    let length = u32::try_from(body).unwrap().to_le_bytes();
+    let sealed = fa_verify::blake3::hash_parts(
+        b"fa:statement-trace-certificate-digest:v1",
+        &[&length, &forged[..body]],
+    );
+    forged[body..].copy_from_slice(&sealed);
+    let at = only_place(&bundle, &honest);
+    let mut swapped = bundle;
+    swapped[at..at + forged.len()].copy_from_slice(&forged);
+    let path = case.path("swapped.bundle");
+    std::fs::write(&path, &swapped).unwrap();
+    let pin = fa_verify::blake3::hex(&sealed);
+    let args = ["report", &path, "--key", &key, "--expect", &pin, "--json"].map(str::to_string);
+    let refused = fa_verify::cli::run(&args, &|path| std::fs::read(path));
+    assert_eq!(refused.exit, 8, "{}{}", refused.stdout, refused.stderr);
+    let (check, reason) = refusal(&refused.stdout);
+    assert_eq!(check, "statement_trace_recomputation");
+    let identities = format!(
+        "expected {}, found {}",
+        text(&issue, "vid"),
+        text(&revoke, "vid")
+    );
+    assert!(
+        reason.contains(&format!("sequence {issued_at} (class 18")) && reason.contains(&identities),
+        "{reason}"
+    );
+}
+
+/// The setting of a book run with agents: a capability and a signing key.
+#[test]
+fn procedure_certificates_verify_offline_after_a_capability_and_a_key() {
+    let (case, ..) = capability_case();
+    signing_key(&case.fixture.book, "controller");
+    let procedures = ["jet.round_amounts", "jet.weekend", "jet.period_end_timing"];
+    for procedure in procedures {
+        case.certify(procedure, &["procedure", "run", procedure]);
+    }
+    let (state, key) = case.checkpointed();
+    for procedure in procedures {
+        let (exit, output) = case.verify_offline(procedure, &state, &key);
+        assert_eq!(exit, 0, "{procedure}: {output}");
+        assert!(
+            output.contains(r#""verdict":"verified""#),
+            "{procedure}: {output}"
+        );
+    }
+}
+
+/// A procedure certificate commits every entry identity through one digest,
+/// so only the altered record can say which entry was changed.
+#[test]
+fn procedure_certificates_verify_with_each_entry_kind_and_name_an_altered_one() {
+    all_verify(&["procedure"]);
+
+    let (case, before, commitment) = capability_case();
+    let (issue, _) = issue_and_revoke(&case.trace("trace", before, &[]));
+    case.certify("procedure", &["procedure", "run", "jet.round_amounts"]);
+    let (state, key) = case.checkpointed();
+    let (exit, output) = case.verify_offline("procedure", &state, &key);
+    assert_eq!(exit, 0, "{output}");
+    let bundle = std::fs::read(case.path("procedure.bundle")).unwrap();
+    let changed = with_other_commitment(&bundle, &commitment);
+    let (exit, output) = case.check_bundle("procedure", &changed, &key);
+    assert_eq!(exit, 8, "{output}");
+    let (check, reason) = refusal(&output);
+    assert_eq!(check, "record_derivation");
+    let issued_at = integer(&issue, "recorded_at");
+    assert!(
+        reason.contains(&format!("sequence {issued_at} (class 18)")),
+        "{reason}"
+    );
+}

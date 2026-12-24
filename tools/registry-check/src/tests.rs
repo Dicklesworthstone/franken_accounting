@@ -2259,3 +2259,93 @@ fn every_pair_of_routine_features_meets_in_one_company_year() {
         "expected unknown feature id in error, got: {err_unk}"
     );
 }
+
+/// A kernel site that stores an entry at an identity `fa-verify` has no rule
+/// for would make honest evidence read as altered (fa-r8zg.29).
+#[test]
+fn every_stored_entry_identity_has_a_registered_rule_in_the_verifier() {
+    let root = default_workspace_root();
+    let class_text = fs::read_to_string(root.join("registries/entry_classes.toml")).unwrap();
+    let classes = EntryClasses::parse(&class_text).unwrap();
+    let payloads = ControlPayloads::parse(&classes, &class_text).unwrap();
+    let text = fs::read_to_string(root.join("registries/object_schemas/entry.toml")).unwrap();
+    let check =
+        |text: &str| stored_identity::check_stored_identities(&root, text, &classes, &payloads);
+    let sites = check(&text).expect("every stored entry identity is registered");
+    assert!(sites >= 80, "only {sites} entry-writing sites were found");
+
+    let row = |name: &str| {
+        let start = text
+            .find(&format!("[[stored_identity]]\nname = \"{name}\""))
+            .unwrap_or_else(|| panic!("no row {name}"));
+        let end = text[start + 1..]
+            .find("\n[[")
+            .map_or(text.len(), |at| start + 1 + at);
+        start..end
+    };
+    // Without a row, the check names the kernel function that would be left
+    // with no rule. A recurring occurrence is not listed: its writer takes
+    // the identity from an admission step this check does not follow.
+    for (name, function) in [
+        ("resolution", "resolution_vid"),
+        ("reversal", "reversal_vid"),
+        ("replacement", "replacement_vid"),
+        ("migration_entry", "migration_entry_vid"),
+        ("period_creation", "creation_vid"),
+        ("principal_metadata", "principal_generation_vid"),
+        ("principal_key", "principal_key_vid"),
+        ("principal_key_retirement", "principal_key_retirement_vid"),
+        (
+            "external_evidence_policy",
+            "external_evidence_policy_slot_vid",
+        ),
+        ("witness_policy", "witness_policy_slot_vid"),
+        ("capability_issuance", "issuance_vid"),
+        ("capability_revocation", "revocation_vid"),
+        ("expiry_sweep_cursor", "sweep_cursor_vid"),
+        ("reversal_sweep_cursor", "schedule_cursor_vid"),
+        ("schedule_cancellation", "schedule_cancel_vid"),
+        ("recurring_cancellation", "cancel_vid"),
+        ("legal_hold_release", "release_vid"),
+    ] {
+        let mut pruned = text.clone();
+        pruned.replace_range(row(name), "");
+        let error = check(&pruned).expect_err(name);
+        assert!(
+            error.contains(&format!("`{function}`"))
+                && error.contains("no [[stored_identity]] row"),
+            "{name}: {error}"
+        );
+    }
+
+    // A row the verifier does not implement, or the kernel does not use.
+    let revocation = text[row("capability_revocation")].to_string();
+    for (from, to, says) in [
+        (
+            "metadata/stored_identity.rs::control_identity",
+            "metadata/stored_identity.rs::principal_metadata",
+            "fa-verify has no implementation",
+        ),
+        (
+            "metadata/stored_identity.rs::control_identity",
+            "metadata/stored_identity.rs::absent",
+            "names no function",
+        ),
+        (
+            "capability-revocation:v1",
+            "capability-revocation:v2",
+            "does not use",
+        ),
+        ("\"raw\"", "\"loose\"", "neither `raw` nor `framed`"),
+        (
+            "class = \"PolicyControl\"",
+            "class = \"NoSuchClass\"",
+            "unregistered class",
+        ),
+    ] {
+        assert!(revocation.contains(from), "{from}");
+        let planted = text.replace(&revocation, &revocation.replace(from, to));
+        let error = check(&planted).expect_err(to);
+        assert!(error.contains(says), "{to}: {error}");
+    }
+}

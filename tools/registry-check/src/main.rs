@@ -7,6 +7,7 @@
 
 mod docs_and_costs;
 mod schemas;
+mod stored_identity;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -313,6 +314,12 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
         }
     }
     if root.join("crates").is_dir() {
+        stored_identity::check_stored_identities(
+            root,
+            &read("object_schemas/entry.toml")?,
+            &classes,
+            &disk_control_payloads,
+        )?;
         for (owner, checker) in disk_control_kinds
             .rows
             .iter()

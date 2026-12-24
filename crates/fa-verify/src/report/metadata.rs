@@ -6,6 +6,9 @@ mod cash_policy;
 #[cfg(test)]
 mod cutoff_tests;
 pub(super) mod intercompany;
+mod stored_identity;
+#[cfg(test)]
+mod tests;
 
 use super::{ReportError, Selection, failed, text};
 use crate::codec::Reader;
@@ -139,6 +142,8 @@ pub(super) struct EntrySourceShape {
     /// Every extension is one of [`DESCRIPTIVE_EXTENSIONS`].
     pub descriptive_only: bool,
     pub valuation_adjustment: bool,
+    /// The `ControlPayload` tag, and the origin's registered control kind.
+    pub control: Option<(u8, Option<u16>)>,
 }
 
 pub(super) fn entry_source_shape(
@@ -148,6 +153,22 @@ pub(super) fn entry_source_shape(
     let mut shape = EntrySourceShape::default();
     entry_info_with_shape(proposal, envelope, Some(&mut shape))?;
     Ok(shape)
+}
+
+/// How a refusal names an entry: its sequence, class and control kind.
+pub(super) fn entry_label(proposal: &[u8], envelope: &LeafEnvelope) -> String {
+    let control = entry_source_shape(proposal, envelope)
+        .ok()
+        .and_then(|shape| shape.control);
+    let control = match control {
+        None => String::new(),
+        Some((tag, None)) => format!(", control payload {tag}"),
+        Some((tag, Some(kind))) => format!(", control payload {tag}, control kind {kind}"),
+    };
+    format!(
+        "the entry recorded at sequence {} (class {}{control})",
+        envelope.commit_seq, envelope.class
+    )
 }
 
 pub(super) fn entry_info<'a>(
@@ -214,13 +235,17 @@ fn entry_info_with_shape<'a>(
     let mut r = proposal_after_legs(proposal)?;
     let mut schema = None;
     let mut principal_key_control = None;
+    let mut principal_metadata_raw: Option<&'a [u8]> = None;
+    let mut control_payload: Option<&'a [u8]> = None;
     let mut external_evidence_policy_raw: Option<&'a [u8]> = None;
     let mut witness_policy_raw: Option<&'a [u8]> = None;
     let mut time_tick = None;
     let mut cash_policy_control = false;
     let has_control = r.present("entry.control")?;
     if has_control {
-        let mut probe = Reader::new(&proposal[proposal.len() - r.remaining()..]);
+        let payload = &proposal[proposal.len() - r.remaining()..];
+        control_payload = Some(payload);
+        let mut probe = Reader::new(payload);
         let tag = probe.u8("control.tag")?;
         if tag == 1 {
             let kind = probe.u16("control.kind")?;
@@ -230,7 +255,9 @@ fn entry_info_with_shape<'a>(
                     principal_key_control = Some((key_kind, body));
                 }
                 // Principal metadata (29) is a non-monetary PolicyControl schema control.
-                None if envelope.class == 18 && kind == 29 => {}
+                None if envelope.class == 18 && kind == 29 => {
+                    principal_metadata_raw = Some(body);
+                }
                 // ExternalEvidencePolicy (30) is parsed and cross-checked against v16 downgrades.
                 None if envelope.class == 18 && kind == 30 => {
                     external_evidence_policy_raw = Some(body);
@@ -300,7 +327,8 @@ fn entry_info_with_shape<'a>(
             "TimeTick identity requires a key of 1..=64 bytes",
         ));
     }
-    let mut probe = Reader::new(&proposal[proposal.len() - r.remaining()..]);
+    let origin_source = &proposal[proposal.len() - r.remaining()..];
+    let mut probe = Reader::new(origin_source);
     let origin = probe.u8("origin.tag")?;
     let post_intent = if origin == 0 {
         probe.fixed::<32>("origin.intent_oid")?;
@@ -453,18 +481,16 @@ fn entry_info_with_shape<'a>(
                 "external evidence policy control has an unrelated book or control origin",
             ));
         }
-        let slot_hash = crate::blake3::hash_parts(
-            b"fa:vid:external-evidence-policy:v1",
-            &[&book_id, &generation.to_le_bytes()],
-        );
-        let mut lo = [0u8; 16];
-        lo.copy_from_slice(&slot_hash[..16]);
-        let slot_vid = u128::from_le_bytes(lo);
-        Some((slot_vid, policy_digest, accepted_by, mode))
+        Some((
+            stored_identity::external_evidence_policy(&book_id, generation),
+            policy_digest,
+            accepted_by,
+            mode,
+        ))
     } else {
         None
     };
-    if let Some(body) = witness_policy_raw {
+    let witness_policy_slot = if let Some(body) = witness_policy_raw {
         if envelope.branch_id != [0; 16]
             || period.is_some()
             || !envelope.account_vids.is_empty()
@@ -494,7 +520,16 @@ fn entry_info_with_shape<'a>(
                 "witness policy control has an unrelated book or control origin",
             ));
         }
-    }
+        Some(stored_identity::witness_policy(
+            &decoded.book_id,
+            decoded.generation,
+        ))
+    } else {
+        None
+    };
+    let principal_metadata_slot = principal_metadata_raw
+        .map(|body| stored_identity::principal_metadata(envelope, body, origin_source))
+        .transpose()?;
     skip_origin(&mut r)?;
     let principal = r.u128("entry.principal")?;
     if let Some((expected_principal, _)) = principal_key_checked
@@ -582,6 +617,7 @@ fn entry_info_with_shape<'a>(
     let mut prior_period_adjustment = None;
     let mut external_subledger = None;
     let mut cash_policy_body = false;
+    let mut hold_scope: Option<&'a [u8]> = None;
     let mut aggregate_basis = false;
     let mut descriptive_only = true;
     let mut valuation_adjustment = false;
@@ -658,6 +694,9 @@ fn entry_info_with_shape<'a>(
                     ));
                 }
                 fx_settlement_terms = Some(bytes);
+            }
+            if tag == 4 {
+                hold_scope = Some(bytes);
             }
             if tag == 33 {
                 obligation_maturity = Some(bytes);
@@ -797,11 +836,22 @@ fn entry_info_with_shape<'a>(
             Some((13, body)) => (period_creation_identity(&envelope.book_id, body)?, None),
             _ => (key_identity, None),
         },
-        18 => (
-            principal_key_checked.map_or(key_identity, |(_, slot)| slot),
-            None,
-        ),
-        _ => (key_identity, None),
+        _ => {
+            let derived = stored_identity::control_identity(
+                envelope,
+                &stored_identity::ControlSource {
+                    payload: control_payload,
+                    origin: origin_source,
+                    hold_scope,
+                    generation_slot: principal_key_checked
+                        .map(|(_, slot)| slot)
+                        .or(principal_metadata_slot)
+                        .or(external_evidence_policy.map(|(slot, ..)| slot))
+                        .or(witness_policy_slot),
+                },
+            )?;
+            (derived.unwrap_or(key_identity), None)
+        }
     };
     if let Some(occurrence) = recurring {
         identity = occurrence;
@@ -811,6 +861,15 @@ fn entry_info_with_shape<'a>(
         shape.aggregate_basis = aggregate_basis;
         shape.descriptive_only = descriptive_only;
         shape.valuation_adjustment = valuation_adjustment;
+        shape.control = control_payload
+            .map(|payload| -> Result<_, ReportError> {
+                let mut from = Reader::new(origin_source);
+                let kind = (from.u8("origin.tag")? == 3)
+                    .then(|| from.u16("origin.control_kind"))
+                    .transpose()?;
+                Ok((Reader::new(payload).u8("control.tag")?, kind))
+            })
+            .transpose()?;
     }
     Ok(EntryInfo {
         schema,

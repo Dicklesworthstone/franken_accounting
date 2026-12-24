@@ -779,7 +779,7 @@ fn source_approval_enforces_read_approve_separation_expiry_scope_and_ceilings() 
                 &authority,
             ))
             .unwrap()
-            .unwrap_err();
+            .expect_err("this authority may not approve");
         assert_ne!(refused.code, code::APPROVAL_SIGNATURE, "{refused}");
         assert_eq!(h.head(), at);
     }
