@@ -47,6 +47,19 @@ fn rows<'a>(value: &'a Json, key: &str) -> &'a [Json] {
     value.get(key).and_then(Json::as_arr).expect(key)
 }
 
+/// The commitment of the recorded group-transaction amount a translation line
+/// takes (fa-zx30). Every line carries the field; it is null on a line
+/// translated at its rate.
+fn recorded_source(line: &Json) -> Option<&str> {
+    match line
+        .get("transaction_amount_source")
+        .expect("transaction_amount_source")
+    {
+        Json::Null => None,
+        source => Some(source.as_str().expect("transaction_amount_source")),
+    }
+}
+
 fn set(value: &mut Json, key: &str, replacement: Json) {
     let Json::Obj(fields) = value else {
         panic!("object")
@@ -501,7 +514,7 @@ impl Fixture {
         rate: &str,
     ) -> Json {
         let book = (&*self.parent, "LOCAL-P", &*self.parent_evidence);
-        self.post_fx(book, date, key, legs, rate)
+        self.post_legs(book, date, key, legs, Some(rate))
     }
 
     /// A subsidiary entry in a transaction currency at its own rate.
@@ -513,22 +526,31 @@ impl Fixture {
         rate: &str,
     ) -> Json {
         let book = (&*self.subsidiary, "LOCAL-S", &*self.subsidiary_evidence);
-        self.post_fx(book, date, key, legs, rate)
+        self.post_legs(book, date, key, legs, Some(rate))
     }
 
-    fn post_fx(
+    /// A subsidiary entry in the units its legs name, with no rate.
+    fn post_subsidiary_native(&self, date: &str, key: &str, legs: &[(&str, &str, &str)]) -> Json {
+        let book = (&*self.subsidiary, "LOCAL-S", &*self.subsidiary_evidence);
+        self.post_legs(book, date, key, legs, None)
+    }
+
+    fn post_legs(
         &self,
         (book, entity, evidence): (&Path, &str, &str),
         date: &str,
         key: &str,
         legs: &[(&str, &str, &str)],
-        rate: &str,
+        rate: Option<&str>,
     ) -> Json {
         let legs = legs.iter().map(|(side, account, amount)| {
             format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}","entity":"{entity}"}}"#)
         }).collect::<Vec<_>>().join(",");
+        let fx = rate.map_or_else(String::new, |rate| {
+            format!(r#","fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#)
+        });
         let input = self.file(&format!("{key}.json"), &format!(
-            r#"{{"idempotency_key":"{key}","effective_date":"{date}","evidence":["{evidence}"],"legs":[{legs}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#,
+            r#"{{"idempotency_key":"{key}","effective_date":"{date}","evidence":["{evidence}"],"legs":[{legs}]{fx}}}"#,
         ));
         self.ok(book, &["post", "--intent", &input])
     }
@@ -679,7 +701,7 @@ impl Fixture {
         let lines = rows(translation(original), "lines");
         let recorded = lines
             .iter()
-            .filter(|line| line.get("transaction_amount_source").is_some())
+            .filter(|line| recorded_source(line).is_some())
             .count();
         let count = lines.len() - recorded;
         assert!(
@@ -2665,8 +2687,9 @@ impl GroupSale {
     }
 
     /// The parent bills the subsidiary USD 100.70 on 10 March, in the group's
-    /// own currency. The subsidiary owes dollars: it books CAD 143.86 at its
-    /// spot rate of 10/7 and keeps the payable in dollars.
+    /// own currency. The subsidiary books the purchase in dollars, which its
+    /// spot rate of 10/7 values at CAD 143.86, and keeps the payable in
+    /// dollars: an entry's legs balance in each unit before they are valued.
     fn in_dollars() -> Self {
         let f = Fixture::with_accounts([
             GROUP_PAIR_ACCOUNTS,
@@ -2675,7 +2698,7 @@ impl GroupSale {
             r#",{"code":"S281","name":"Due to group, USD","type":"Liability","unit":"USD","roles":["payable"]},
 {"code":"S282","name":"Due to group, valuation","type":"Liability","unit":"CAD","roles":["payable"]},
 {"code":"S470","name":"Exchange differences","type":"Revenue","unit":"CAD"},
-{"code":"S580","name":"Bought from group","type":"Expense","unit":"CAD"}"#,
+{"code":"S580","name":"Bought from group","type":"Expense","unit":"any-currency"}"#,
         ]);
         f.ok(
             &f.subsidiary,
@@ -2710,7 +2733,7 @@ impl GroupSale {
             "2026-03-10",
             "group-purchase",
             &[
-                ("debit", "S580", "143.86 CAD"),
+                ("debit", "S580", "100.70 USD"),
                 ("credit", "S281", "100.70 USD"),
             ],
             &spot,
@@ -2727,19 +2750,19 @@ impl GroupSale {
     }
 
     /// The parent bills the subsidiary EUR 100.00 on 10 March, a currency of
-    /// neither book. The parent books USD 110.00 at 11/10, the subsidiary CAD
-    /// 150.00 at 3/2, and both keep the item in euros.
+    /// neither book. Both book it in euros: the parent's spot rate of 11/10
+    /// values it at USD 110.00, the subsidiary's 3/2 at CAD 150.00.
     fn in_euros() -> Self {
         let f = Fixture::with_accounts([
             GROUP_PAIR_ACCOUNTS,
             r#",{"code":"P173","name":"Due from group, EUR","type":"Asset","unit":"EUR","roles":["receivable"]},
 {"code":"P174","name":"Due from group, valuation","type":"Asset","unit":"USD","roles":["receivable"]},
 {"code":"P471","name":"Exchange differences","type":"Revenue","unit":"USD"},
-{"code":"P482","name":"Sales to group","type":"Revenue","unit":"USD"}"#,
+{"code":"P482","name":"Sales to group","type":"Revenue","unit":"any-currency"}"#,
             r#",{"code":"S283","name":"Due to group, EUR","type":"Liability","unit":"EUR","roles":["payable"]},
 {"code":"S284","name":"Due to group, valuation","type":"Liability","unit":"CAD","roles":["payable"]},
 {"code":"S470","name":"Exchange differences","type":"Revenue","unit":"CAD"},
-{"code":"S580","name":"Bought from group","type":"Expense","unit":"CAD"}"#,
+{"code":"S580","name":"Bought from group","type":"Expense","unit":"any-currency"}"#,
         ]);
         for (book, route, key) in [
             (&f.parent, "P173:P174:P471", "group-receivable-routes"),
@@ -2774,7 +2797,7 @@ impl GroupSale {
             "group-sale",
             &[
                 ("debit", "P173", "100.00 EUR"),
-                ("credit", "P482", "110.00 USD"),
+                ("credit", "P482", "100.00 EUR"),
             ],
             &spot,
         );
@@ -2790,7 +2813,7 @@ impl GroupSale {
             "2026-03-10",
             "group-purchase",
             &[
-                ("debit", "S580", "150.00 CAD"),
+                ("debit", "S580", "100.00 EUR"),
                 ("credit", "S283", "100.00 EUR"),
             ],
             &spot,
@@ -2975,7 +2998,7 @@ fn a_credit_sale_inside_the_group_is_eliminated_at_its_own_rate() {
     );
     let mut recorded: Vec<_> = rows(member, "lines")
         .iter()
-        .filter(|line| line.get("transaction_amount_source").is_some())
+        .filter(|line| recorded_source(line).is_some())
         .map(|line| {
             (
                 text(line, "kind"),
@@ -3157,8 +3180,8 @@ fn a_dollar_invoice_to_the_subsidiary_is_eliminated_to_the_cent_at_the_reciproca
     let (mut recorded, mut converted) = (Vec::new(), Vec::new());
     for line in rows(member, "lines") {
         let row = (text(line, "kind"), text(line, "reporting_amount"));
-        if line.get("transaction_amount_source").is_some() {
-            assert_eq!(text(line, "transaction_amount_source").len(), 64);
+        if let Some(source) = recorded_source(line) {
+            assert_eq!(source.len(), 64);
             recorded.push(row);
         } else {
             converted.push(row);
@@ -3252,7 +3275,7 @@ fn a_euro_invoice_inside_the_group_eliminates_only_when_both_books_measure_it_al
     let (mut recorded, mut converted) = (Vec::new(), Vec::new());
     for line in rows(member, "lines") {
         let row = (text(line, "kind"), text(line, "reporting_amount"));
-        if line.get("transaction_amount_source").is_some() {
+        if recorded_source(line).is_some() {
             recorded.push(row);
         } else {
             converted.push(row);
@@ -3267,6 +3290,129 @@ fn a_euro_invoice_inside_the_group_eliminates_only_when_both_books_measure_it_al
     let packet = std::fs::read(f.dir.join("euro-sale.json.sources")).unwrap();
     let checked = verify_translated_multi_book_cocycle(&packet, &Default::default()).unwrap();
     assert_eq!(checked.members[0].recorded_line_count, 1);
+}
+
+/// Subsidiary accounts in units that carry no money (`fa-j3tm`).
+const QUANTITY_ACCOUNTS: &str = r#",{"code":"S160","name":"Shares held","type":"Asset","unit":"SHARE"},
+{"code":"S360","name":"Share quantity offset","type":"Equity","unit":"SHARE"},
+{"code":"S610","name":"Volunteer hours","type":"Expense","unit":"HOUR"},
+{"code":"S620","name":"Donated hours","type":"Revenue","unit":"HOUR"}"#;
+
+/// Subsidiary accounts in euros, a currency the subsidiary has no rate for.
+const EURO_ACCOUNTS: &str = r#",{"code":"S105","name":"Cash in euros","type":"Asset","unit":"EUR"},
+{"code":"S405","name":"Revenue in euros","type":"Revenue","unit":"EUR"}"#;
+
+/// The March snapshot at the books' current heads.
+fn march_now(f: &Fixture) -> Snapshot {
+    let mut march = f.march.clone();
+    [march.group_at, march.parent_at, march.subsidiary_at] = f.heads();
+    march
+}
+
+#[test]
+fn a_member_book_that_records_hours_and_shares_is_consolidated() {
+    // Hours and a lot of shares carry no amount in any currency. The
+    // functional folds leave them out and so must the native sources, the
+    // share lot's equity offset included (`fa-j3tm`). Having no money in
+    // them, the accounts need no mapping.
+    let f = Fixture::with_accounts(["", "", QUANTITY_ACCOUNTS]);
+    f.post_subsidiary_native(
+        "2026-03-12",
+        "volunteer-hours",
+        &[
+            ("debit", "S610", "40.00 HOUR"),
+            ("credit", "S620", "40.00 HOUR"),
+        ],
+    );
+    f.post_subsidiary_native(
+        "2026-03-13",
+        "share-lot",
+        &[
+            ("debit", "S160", "25.000000 SHARE"),
+            ("credit", "S360", "25.000000 SHARE"),
+        ],
+    );
+    let report = f.report("march-quantities.json", &march_now(&f), &[]);
+    assert_group(&report, "13400.00 USD", "1800.00 USD", "1152.00 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "translated_net_income"), "1440.00 USD");
+    assert_eq!(rows(member, "lines").len(), 4);
+}
+
+#[test]
+fn an_unvalued_foreign_entry_reversed_or_dated_later_leaves_the_consolidation_alone() {
+    // An entry in euros with no rate carries nothing the group can know.
+    // With its exact reversal both count as zero at any rate, as the
+    // functional folds count them; dated after the period, no fold of the
+    // period reaches it (`fa-j3tm`).
+    let f = Fixture::with_accounts(["", "", EURO_ACCOUNTS]);
+    let unvalued = f.post_subsidiary_native(
+        "2026-03-12",
+        "unvalued-euros",
+        &[
+            ("debit", "S105", "50.00 EUR"),
+            ("credit", "S405", "50.00 EUR"),
+        ],
+    );
+    f.ok(
+        &f.subsidiary,
+        &[
+            "reverse",
+            text(&unvalued, "vid"),
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-03-20",
+            "--period",
+            "FY2026-P03",
+            "--key",
+            "reverse-unvalued-euros",
+            "--grant",
+            "read",
+        ],
+    );
+    f.post_subsidiary_native(
+        "2026-04-05",
+        "april-euros",
+        &[
+            ("debit", "S105", "20.00 EUR"),
+            ("credit", "S405", "20.00 EUR"),
+        ],
+    );
+    let report = f.report("march-unvalued.json", &march_now(&f), &[]);
+    assert_group(&report, "13400.00 USD", "1800.00 USD", "1152.00 USD");
+    assert_eq!(
+        text(translation(&report), "translated_net_income"),
+        "1440.00 USD"
+    );
+}
+
+#[test]
+fn an_unvalued_foreign_entry_in_the_period_is_refused_with_the_way_to_value_it() {
+    // Without its reversal the euro entry is refused, not left out. The
+    // member's books are what is refused (exit 3, not a usage error), with the
+    // entry named and the way to post it again with a rate.
+    let f = Fixture::with_accounts(["", "", EURO_ACCOUNTS]);
+    f.post_subsidiary_native(
+        "2026-03-12",
+        "unvalued-euros",
+        &[
+            ("debit", "S105", "50.00 EUR"),
+            ("credit", "S405", "50.00 EUR"),
+        ],
+    );
+    let march = march_now(&f);
+    let heads = f.heads();
+    let (exit, refusal) = f.consolidate("march-unvalued.json", &march, &manifest(&march, &[]));
+    assert_eq!(exit, 3, "{refusal}");
+    for needle in [
+        "is in EUR with no amount in CAD, so the group cannot know what it carries",
+        "--fx-rate <rate_oid>",
+    ] {
+        assert!(refusal.contains(needle), "{needle}: {refusal}");
+    }
+    assert!(!refusal.contains("corrupt"), "{refusal}");
+    assert_eq!(f.heads(), heads);
 }
 
 /// Cents of a rendered amount such as `750.00 USD`.
@@ -3419,7 +3565,7 @@ fn a_settled_group_invoice_leaves_nothing_behind_in_later_months() {
     // The invoice and the payment each take the parent's 700 and cancel.
     let mut fixed: Vec<_> = rows(member, "lines")
         .iter()
-        .filter(|line| line.get("transaction_amount_source").is_some())
+        .filter(|line| recorded_source(line).is_some())
         .map(|line| {
             (
                 text(line, "kind"),

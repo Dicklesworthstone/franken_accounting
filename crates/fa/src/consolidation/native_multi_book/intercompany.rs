@@ -19,7 +19,7 @@ use fa_model::{
     Entry, EntryClass, EntryRef, FxRevaluationBasis, FxSettlementValuationBasis, Id128, Oid,
     Settlement, Writer, YearEndCloseBasis, domain_digest,
 };
-use fa_money::{Amount, Side, UnitId};
+use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::Capability;
 use fa_statements::Account;
 use fa_time::DateDay;
@@ -665,11 +665,11 @@ fn pair_kind(account_type: u8) -> Option<IntercompanyPairKind> {
 /// Normalize only native, retained evidence. The period resolver is the native
 /// calendar resolver, supplied by the source loader to avoid a second calendar.
 fn observations(
-    functional_unit: UnitId,
+    (functional_unit, units): (UnitId, &UnitRegistry),
     accounts: &[Account],
-    entries: &[(VId, Entry, CommitSeq)],
+    (entries, cancelled, through): (&[(VId, Entry, CommitSeq)], &BTreeSet<VId>, DateDay),
     mut entry_period: impl FnMut(&Entry) -> Result<String, BookError>,
-) -> Result<Vec<Observation>, BookError> {
+) -> Result<Result<Vec<Observation>, Refusal>, BookError> {
     let accounts: BTreeMap<_, _> = accounts.iter().map(|row| (row.id, row)).collect();
     let by_id: BTreeMap<_, _> = entries
         .iter()
@@ -716,16 +716,17 @@ fn observations(
                     "a retained leg has an invalid posting account or amount",
                 ));
             }
-            let functional_mantissa = match leg.base_amount {
-                Some(base)
-                    if base.unit == functional_unit
-                        && base.mantissa >= 0
-                        && (leg.amount.unit != functional_unit || base == leg.amount) =>
-                {
-                    base.mantissa
-                }
-                None if leg.amount.unit == functional_unit => leg.amount.mantissa,
-                _ => {
+            let functional_mantissa = match super::functional_carrying(
+                (*vid, entry),
+                (usize::from(ordinal), leg),
+                (functional_unit, units),
+                (cancelled, through),
+            ) {
+                Ok(Some(amount)) => amount,
+                // The functional folds leave it out (`fa-j3tm`).
+                Ok(None) => continue,
+                Err(super::Unfit::Unvalued(refusal)) => return Ok(Err(refusal)),
+                Err(super::Unfit::Invalid) => {
                     return Err(corrupt(
                         "a retained leg has no authenticated functional carrying amount",
                     ));
@@ -752,7 +753,7 @@ fn observations(
         }
     }
     rows.sort_by_key(|row| (row.recorded_at, row.entry.vid, row.ordinal));
-    Ok(rows)
+    Ok(Ok(rows))
 }
 
 /// Inputs bundled for [`prepare`] to authenticate intercompany selections against
@@ -760,6 +761,9 @@ fn observations(
 pub(super) struct PrepareInput<'a> {
     pub(super) book_id: Id128,
     pub(super) functional_unit: UnitId,
+    pub(super) units: &'a UnitRegistry,
+    /// Unvalued foreign entries retained with their exact reversals.
+    pub(super) cancelled: &'a BTreeSet<VId>,
     pub(super) period: &'a str,
     pub(super) through: DateDay,
     pub(super) source_digest: Oid,
@@ -779,6 +783,8 @@ pub(super) fn prepare(
     let PrepareInput {
         book_id,
         functional_unit,
+        units,
+        cancelled,
         period,
         through,
         source_digest,
@@ -801,7 +807,15 @@ pub(super) fn prepare(
             "native intercompany pair keys must be nonempty, bounded and have no surrounding whitespace",
         )));
     }
-    let rows = observations(functional_unit, accounts, entries, entry_period)?;
+    let rows = match observations(
+        (functional_unit, units),
+        accounts,
+        (entries, cancelled, through),
+        entry_period,
+    )? {
+        Ok(rows) => rows,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     if closings.selected_income
         && rows.iter().any(|row| {
             row.effective_date <= through

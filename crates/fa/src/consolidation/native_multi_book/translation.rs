@@ -356,7 +356,15 @@ fn native_basis<V: Vfs + Clone>(
         .checked_sub(1)
         .map(DateDay)
         .ok_or_else(|| corrupt("opening cutoff underflow"))?;
-    let opening_stock = fa_registers::fold_functional_stock(db, book, opening_day, Some(at))?;
+    let opening_stock = match super::member_fold(
+        fa_registers::fold_functional_stock(db, book, opening_day, Some(at)),
+        (db, book, at),
+        (&spec, opening_day),
+        |_| Ok(true),
+    )? {
+        Ok(stock) => stock,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let opening_history = posted_history_digest(&spec, opening_day, &entries)?;
     let units_digest = fa_model::unit::unit_table_digest(&source.units).map_err(encoding)?;
     let chart: BTreeMap<_, _> = source
@@ -451,6 +459,16 @@ fn native_basis<V: Vfs + Clone>(
             )
         }
     };
+    let in_scope: Vec<_> = entries
+        .iter()
+        .filter(|(_, entry, _)| {
+            entry.proposal.class != EntryClass::PENDING
+                && entry.proposal.effective_date <= source.effective_through()
+        })
+        .map(|(vid, entry, _)| (*vid, entry))
+        .collect();
+    let cancelled =
+        fa_registers::fx::collect_cancelled_unvalued_pairs(&spec, &source.units, &in_scope);
     let mut layers = Vec::new();
     let mut origins = BTreeMap::new();
     for (vid, entry, recorded_at) in &entries {
@@ -469,16 +487,17 @@ fn native_basis<V: Vfs + Clone>(
             if account.account_type != 3 {
                 continue;
             }
-            let amount = match leg.base_amount {
-                Some(base)
-                    if base.unit == source.functional_unit
-                        && base.mantissa >= 0
-                        && (leg.amount.unit != source.functional_unit || base == leg.amount) =>
-                {
-                    base.mantissa
-                }
-                None if leg.amount.unit == source.functional_unit => leg.amount.mantissa,
-                _ => {
+            let amount = match super::functional_carrying(
+                (*vid, entry),
+                (ordinal, leg),
+                (source.functional_unit, &source.units),
+                (&cancelled, source.effective_through()),
+            ) {
+                Ok(Some(amount)) => amount,
+                // A share lot's offset, for one, is not money (`fa-j3tm`).
+                Ok(None) => continue,
+                Err(super::Unfit::Unvalued(refusal)) => return Ok(Err(refusal)),
+                Err(super::Unfit::Invalid) => {
                     return Err(corrupt(
                         "equity leg lacks its verified functional carrying amount",
                     ));

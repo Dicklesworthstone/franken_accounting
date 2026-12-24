@@ -254,7 +254,9 @@ fn entry_has_unvalued_foreign_monetary(
 /// exact `EntryClass::REVERSAL` when BOTH are present inside `selected` (`fa-r8zg.32`).
 /// Under any exchange rate an entry and its exact opposite cancel to zero, so a
 /// report covering both treats them as zero; a report covering only one refuses.
-fn collect_cancelled_unvalued_pairs(
+/// Native consolidation leaves the same legs out (`fa-j3tm`).
+#[must_use]
+pub fn collect_cancelled_unvalued_pairs(
     spec: &BookSpec,
     units: &UnitRegistry,
     selected: &[(VId, &Entry)],

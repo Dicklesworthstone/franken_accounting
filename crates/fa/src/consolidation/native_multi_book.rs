@@ -44,13 +44,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_concordat::OwnershipSpec;
-use fa_journal::genesis::BookContext;
+use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::rows::PeriodRow;
 use fa_journal::{KernelError, Refusal};
 use fa_model::symbols::label;
-use fa_model::{Id128, Oid, RelationshipKind, Writer, domain_digest, legal_entity_vid, period_vid};
+use fa_model::{
+    Entry, EntryClass, Id128, LegPayload, Oid, RelationshipKind, Writer, domain_digest,
+    legal_entity_vid, period_vid,
+};
 use fa_money::{UnitId, UnitRegistry};
 use fa_policy::Capability;
+use fa_registers::fx::{FunctionalUnitRole, unit_functional_role};
 use fa_statements::{Account, AccountBalance};
 use fa_time::{DateDay, PeriodKind};
 use fgdb::Database;
@@ -226,6 +230,114 @@ pub struct NativeMultiBookConsolidation {
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
+/// Why a retained leg has no amount in its member's functional currency.
+enum Unfit {
+    /// Its stored carrying amount is not one the leg allows.
+    Invalid,
+    /// A foreign-currency leg without a functional amount whose entry is not
+    /// cancelled by its exact reversal: the functional folds refuse it too.
+    Unvalued(Refusal),
+}
+
+/// A retained leg's amount in its member's functional currency, as the
+/// functional folds count it (`fa-r8zg.32`, `fa-j3tm`). `None` for a leg they
+/// leave out: a quantity such as hours or shares without a functional amount;
+/// an unvalued foreign leg of an entry that `cancelled` pairs with its exact
+/// reversal, which cancel at any rate; or one dated after `through`, which no
+/// fold of the period reaches. The folds refuse any other unvalued foreign
+/// leg before a source is bound; this refuses it as well.
+fn functional_carrying(
+    (vid, entry): (VId, &Entry),
+    (ordinal, leg): (usize, &LegPayload),
+    (functional_unit, units): (UnitId, &UnitRegistry),
+    (cancelled, through): (&BTreeSet<VId>, DateDay),
+) -> Result<Option<i128>, Unfit> {
+    match leg.base_amount {
+        Some(base)
+            if base.unit == functional_unit
+                && base.mantissa >= 0
+                && (leg.amount.unit != functional_unit || base == leg.amount) =>
+        {
+            Ok(Some(base.mantissa))
+        }
+        Some(_) => Err(Unfit::Invalid),
+        None if leg.amount.unit == functional_unit => Ok(Some(leg.amount.mantissa)),
+        None => {
+            let unit = units.get(leg.amount.unit).ok_or(Unfit::Invalid)?;
+            match unit_functional_role(unit.kind) {
+                FunctionalUnitRole::Quantity => Ok(None),
+                FunctionalUnitRole::Monetary
+                    if cancelled.contains(&vid) || entry.proposal.effective_date > through =>
+                {
+                    Ok(None)
+                }
+                FunctionalUnitRole::Monetary => {
+                    let digest: String = entry
+                        .entry_digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    let functional = units
+                        .get(functional_unit)
+                        .map_or_else(|| functional_unit.to_string(), |unit| unit.code.clone());
+                    Err(Unfit::Unvalued(super::refusal(
+                        format!(
+                            "entry {digest} leg {ordinal} is in {} with no amount in {functional}, so the group cannot know what it carries; only its exact reversal cancels it",
+                            unit.code
+                        ),
+                        format!(
+                            "reverse entry {digest} in its own period and post it again with a registered FX rate (--fx-rate <rate_oid>); fa entry show {digest} shows it"
+                        ),
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// A member fold refuses an unvalued foreign leg as an invalid selection, a
+/// usage error. In a consolidation it is the member's books that are refused, so
+/// the refusal is rebuilt from the native sources over the fold's own range,
+/// where the same pairs cancel (`fa-j3tm`): exit 3, naming the entry and the
+/// fix. Any other invalid selection passes through as it was.
+fn member_fold<T, V: Vfs + Clone>(
+    fold: Result<T, fa_registers::RegisterError>,
+    (db, book, at): (&Database<V>, &BookContext, CommitSeq),
+    (spec, through): (&BookSpec, DateDay),
+    in_range: impl Fn(&Entry) -> Result<bool, BookError>,
+) -> Outcome<T> {
+    let message = match fold {
+        Ok(value) => return Ok(Ok(value)),
+        Err(fa_registers::RegisterError::InvalidSelection(message)) => message,
+        Err(error) => return Err(error.into()),
+    };
+    let entries = fa_registers::entries_at(db, book, at)?;
+    let mut scope = Vec::new();
+    for (vid, entry, _) in &entries {
+        if entry.proposal.class != EntryClass::PENDING
+            && entry.proposal.effective_date <= through
+            && in_range(entry)?
+        {
+            scope.push((*vid, entry));
+        }
+    }
+    let cancelled = fa_registers::fx::collect_cancelled_unvalued_pairs(spec, &book.units, &scope);
+    for &(vid, entry) in &scope {
+        for leg in entry.proposal.legs.iter().enumerate() {
+            let unfit = functional_carrying(
+                (vid, entry),
+                leg,
+                (spec.base_unit, &book.units),
+                (&cancelled, through),
+            );
+            if let Err(Unfit::Unvalued(refusal)) = unfit {
+                return Ok(Err(refusal));
+            }
+        }
+    }
+    Err(fa_registers::RegisterError::InvalidSelection(message).into())
+}
+
 fn refused(message: impl Into<String>) -> Refusal {
     super::refusal(
         message,
@@ -344,16 +456,32 @@ fn source_at<V: Vfs + Clone>(
     };
     let end = through(&period_row)?;
     let accounts = chart_at(db, book, at)?;
-    let stock = fa_registers::fold_functional_stock(db, book, end, Some(at))?;
+    let stock = match member_fold(
+        fa_registers::fold_functional_stock(db, book, end, Some(at)),
+        (db, book, at),
+        (&spec, end),
+        |_| Ok(true),
+    )? {
+        Ok(stock) => stock,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let income_definition = fa_statements::StatementDefinition::embedded("income-statement")
         .map_err(|error| KernelError::Corrupt(format!("income definition: {error}")))?;
-    let income = fa_registers::fold_period_functional_excluding_classes(
-        db,
-        book,
-        period,
-        Some(at),
-        income_definition.excluded_classes(),
-    )?;
+    let income = match member_fold(
+        fa_registers::fold_period_functional_excluding_classes(
+            db,
+            book,
+            period,
+            Some(at),
+            income_definition.excluded_classes(),
+        ),
+        (db, book, at),
+        (&spec, end),
+        |entry| Ok(fa_registers::entry_period(book, entry)? == period),
+    )? {
+        Ok(income) => income,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     if stock.base_unit != spec.base_unit || income.base_unit != spec.base_unit {
         return Err(KernelError::Corrupt("native member functional unit drift".into()).into());
     }
@@ -427,10 +555,22 @@ fn source_at<V: Vfs + Clone>(
         Ok(closings) => closings,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The pairs the functional stock fold cancels: both inside its range.
+    let in_scope: Vec<_> = entries
+        .iter()
+        .filter(|(_, entry, _)| {
+            entry.proposal.class != EntryClass::PENDING && entry.proposal.effective_date <= end
+        })
+        .map(|(vid, entry, _)| (*vid, entry))
+        .collect();
+    let cancelled =
+        fa_registers::fx::collect_cancelled_unvalued_pairs(&spec, &book.units, &in_scope);
     let intercompany = match intercompany::prepare(
         &intercompany::PrepareInput {
             book_id: book.book_id,
             functional_unit: spec.base_unit,
+            units: &book.units,
+            cancelled: &cancelled,
             period,
             through: end,
             source_digest,
