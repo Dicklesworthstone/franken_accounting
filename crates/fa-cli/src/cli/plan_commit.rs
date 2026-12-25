@@ -549,6 +549,14 @@ pub(crate) fn emit_post_plan(
         Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
         Err(refusal) => return Err(refusal.into()),
     };
+    // fa-o9b7: the deadline this exact plan commits, from the book's latest
+    // clock record at its snapshot.
+    let (deadline, deadline_utc_ns) = hold_deadline(
+        book,
+        reader,
+        timeout_of(proposal),
+        CommitSeq(certificate.snapshot_seq.0.saturating_add(1)),
+    )?;
     let mut human_legs = Vec::new();
     let legs = proposal
         .legs
@@ -709,6 +717,11 @@ pub(crate) fn emit_post_plan(
     if let Some(date) = reverse_on {
         human.push_str(&format!("\nScheduled exact reversal on {}", date.render()));
     }
+    if let Some(deadline) = deadline.as_str() {
+        human.push_str(&format!(
+            "\nHeld until {deadline} if this plan is committed (fa commit --plan, with --no-tick on a host that records no clock): the deadline counts from the book's latest clock record. Posted without --dry-run, the deadline counts from a clock record made for that posting."
+        ));
+    }
     if let Some((ordinal, requested, moved)) = &balancing {
         human.push_str(&format!(
             "\nBalancing leg {ordinal}: requested {requested}, planned {moved}"
@@ -783,6 +796,8 @@ pub(crate) fn emit_post_plan(
                 "reverse_on",
                 reverse_on.map_or(Json::Null, |date| s(date.render())),
             ),
+            ("deadline", deadline),
+            ("deadline_utc_ns", deadline_utc_ns),
             ("period", s(&certificate.period)),
             ("principal", s(format!("{:032x}", certificate.principal.0))),
             ("idempotency_key", s(hex(&proposal.idempotency_key))),
@@ -1127,6 +1142,7 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         CommitPlan::Replacement(plan) => return commit_replacement_cmd(ctx, args, *plan),
         CommitPlan::Batch(plan) => return batch_plan::commit(ctx, args, *plan),
     };
+    saved_plan_clock(ctx, args, &[plan.proposal()])?;
     let plan_digest = hex(&plan.digest().map_err(|e| {
         usage(
             format!("cannot identify plan: {e}"),
@@ -1366,6 +1382,113 @@ pub(super) fn stale_plan(
     Fail::RefusalDetail(Box::new((refusal, detail)))
 }
 
+/// The `timeout_ns` of a timed hold (a Pending that releases itself).
+pub(crate) fn timeout_of(proposal: &EntryPayload) -> Option<u64> {
+    proposal
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.timeout_ns)
+}
+
+/// A timed hold's deadline (plan §5.4, fa-o9b7) as `(deadline,
+/// deadline_utc_ns)`: the instant of the clock record a hold committed at
+/// `seq` counts from, plus its timeout. Both are null without a timeout,
+/// before the book's first clock record, and when `reader` may not read the
+/// book's clock: showing the deadline never fails a posting.
+pub(crate) fn hold_deadline(
+    book: &Book,
+    reader: &Capability,
+    timeout: Option<u64>,
+    seq: CommitSeq,
+) -> Result<(Json, Json), Fail> {
+    let Some(timeout) = timeout else {
+        return Ok((Json::Null, Json::Null));
+    };
+    let Ok(Some(anchor)) = book.hold_anchor(reader, seq)? else {
+        return Ok((Json::Null, Json::Null));
+    };
+    Ok(match anchor.observed_utc_ns.checked_add(timeout) {
+        Some(deadline) => (
+            s(fa_time::UtcInstant::from_unix_ns(deadline).to_string()),
+            Json::Int(i128::from(deadline)),
+        ),
+        None => (Json::Null, Json::Null),
+    })
+}
+
+/// The capability that reads what a result shows beside its effect (chart
+/// names, a hold's deadline). A launch-bound session's own token decides
+/// whether it may; the embedded posture's operator reads as the acting
+/// principal without widening the capability that wrote.
+pub(crate) fn display_reader(out: &Out, capability: &Capability) -> Result<Capability, Fail> {
+    if out.is_bound() {
+        Ok(capability.clone())
+    } else {
+        Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))
+    }
+}
+
+/// What `fa post` and `fa reserve` show about a timed hold (fa-o9b7): when
+/// it releases itself, and the clock record this command journaled first.
+pub(crate) struct HoldTiming {
+    deadline: Json,
+    deadline_utc_ns: Json,
+    clock_entry: Json,
+}
+
+impl HoldTiming {
+    /// An entry that is not a timed hold, or a command that recorded no clock.
+    pub(crate) fn none() -> Self {
+        Self {
+            deadline: Json::Null,
+            deadline_utc_ns: Json::Null,
+            clock_entry: Json::Null,
+        }
+    }
+
+    pub(crate) fn of(
+        book: &Book,
+        reader: &Capability,
+        timeout: Option<u64>,
+        posted: &Posted,
+        clock: Option<&fa_journal::Ticked>,
+    ) -> Result<Self, Fail> {
+        let (deadline, deadline_utc_ns) =
+            hold_deadline(book, reader, timeout, posted.recorded_at())?;
+        Ok(Self {
+            deadline,
+            deadline_utc_ns,
+            clock_entry: clock.map_or(Json::Null, |ticked| {
+                s(format!("{:032x}", ticked.tick.entry.0))
+            }),
+        })
+    }
+}
+
+/// fa-o9b7: a saved plan's timed hold counts from the clock record of the
+/// book it was planned on. A fresh record at commit would invalidate the plan
+/// (it witnesses the latest record), so on a host that records no clock the
+/// plan commits only under `--no-tick`, which keeps the deadline it shows.
+pub(super) fn saved_plan_clock(
+    ctx: &Ctx<'_>,
+    args: &Args,
+    proposals: &[&EntryPayload],
+) -> Result<(), Fail> {
+    if ctx.time_already_recorded()
+        || args.switch("--no-tick")
+        || proposals
+            .iter()
+            .all(|proposal| timeout_of(proposal).is_none())
+    {
+        return Ok(());
+    }
+    Err(usage(
+        "this plan holds amounts until a deadline that counts from the clock record of the book it was planned on, which may be weeks old; nothing was posted",
+        "commit it with --no-tick to keep the deadline the plan shows, or post the intent with fa reserve or fa post (no --dry-run), which records this host's clock first",
+    ))
+}
+
 pub(crate) fn emit_posted(
     out: &Out,
     posted: Posted,
@@ -1373,6 +1496,26 @@ pub(crate) fn emit_posted(
     typed_reversal: bool,
     reversal_detail: Option<(String, Reason)>,
     amounts: Option<(String, String)>,
+) -> Result<(), Fail> {
+    emit_posted_timed(
+        out,
+        posted,
+        class_name,
+        typed_reversal,
+        reversal_detail,
+        amounts,
+        HoldTiming::none(),
+    )
+}
+
+pub(crate) fn emit_posted_timed(
+    out: &Out,
+    posted: Posted,
+    class_name: &str,
+    typed_reversal: bool,
+    reversal_detail: Option<(String, Reason)>,
+    amounts: Option<(String, String)>,
+    timing: HoldTiming,
 ) -> Result<(), Fail> {
     let (requested, moved) = match &amounts {
         Some((r, m)) => (s(r), s(m)),
@@ -1409,6 +1552,15 @@ pub(crate) fn emit_posted(
                 );
                 return Ok(());
             }
+            let mut timing_text = String::new();
+            if let Some(deadline) = timing.deadline.as_str() {
+                timing_text.push_str(&format!(" · held until {deadline}"));
+            }
+            if let Some(clock) = timing.clock_entry.as_str() {
+                timing_text.push_str(&format!(
+                    ", counted from this host's clock, recorded first as {clock}"
+                ));
+            }
             out.event(
                 "posted",
                 vec![
@@ -1419,9 +1571,12 @@ pub(crate) fn emit_posted(
                     ("period", s(&period)),
                     ("requested", requested),
                     ("moved", moved),
+                    ("deadline", timing.deadline),
+                    ("deadline_utc_ns", timing.deadline_utc_ns),
+                    ("clock_entry", timing.clock_entry),
                 ],
                 &format!(
-                    "posted {:032x} in {period}, recorded at {} (entry_digest {}){balancing_text}",
+                    "posted {:032x} in {period}, recorded at {} (entry_digest {}){balancing_text}{timing_text}",
                     entry_ref.vid.0,
                     recorded_at.0,
                     hex(&entry_ref.entry_digest)

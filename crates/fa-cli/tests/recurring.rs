@@ -14,7 +14,16 @@ mod signing_key;
 use signing_key::signing_key;
 
 fn run(book: &Path, args: &[&str]) -> (i32, Json) {
-    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+    run_at(None, book, args)
+}
+
+/// `run` from `cwd`: a token confines host paths to the directory it runs in.
+fn run_at(cwd: Option<&Path>, book: &Path, args: &[&str]) -> (i32, Json) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fa"));
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let output = command
         .arg("--book")
         .arg(book)
         .args(["--via", "direct"])
@@ -1734,4 +1743,298 @@ fn exercise_reviewed_recurring_close(
         assert_eq!(get(&preview, "complete_on_trunk"), &Json::Bool(true));
         assert_eq!(head(book), before_bank + 1);
     }
+}
+
+const DAY_NS: u64 = 86_400_000_000_000;
+
+/// This host's clock, as the command under test reads it.
+fn now_ns() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970");
+    u64::try_from(since.as_nanos()).expect("nanoseconds fit u64")
+}
+
+fn instant(ns: u64) -> String {
+    fa_time::UtcInstant::from_unix_ns(ns).to_string()
+}
+
+/// A 10.00 USD hold on the reserve bank account, without its timeout.
+fn hold_intent(dir: &Path, key: &str) -> String {
+    write(
+        dir,
+        &format!("{key}.json"),
+        &format!(
+            r#"{{"class":"Pending","effective_date":"2026-03-15","idempotency_key":"{key}","legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1010","amount":"10.00 USD"}}]}}"#
+        ),
+    )
+}
+
+/// The reserve bank account's pending credits in March; none before any
+/// entry names it.
+fn reserved(book: &Path) -> Option<String> {
+    let tb = ok(book, &["tb", "--period", "FY2026-P03"]);
+    let rows = get(&tb, "rows").as_arr().unwrap();
+    rows.iter()
+        .find(|row| text(row, "code") == "1010")
+        .map(|row| text(row, "credits_pending").to_owned())
+        .filter(|pending| pending != "0.00 USD")
+}
+
+/// The book's latest clock record, read through the library.
+fn latest_tick(book: &Path) -> Option<fa_journal::Tick> {
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let opened = fa::Book::open_dir(book, keys, fa::Entropy::production()).unwrap();
+    let reader = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    opened.latest_tick(&reader).unwrap().unwrap()
+}
+
+/// fa-o9b7: in a book without the daemon whose last clock record is 20 days
+/// old, a 7-day hold counts from the moment it is posted. `fa reserve`
+/// records this host's clock first and shows the deadline as an instant; the
+/// next `fa sweep now` keeps the hold, and an exact retry writes nothing, not
+/// even a clock record. Planted: the old behaviour, which `--no-tick` keeps
+/// on request, counts from the 20-day-old record, so that hold is 13 days
+/// past its deadline when it is posted and the same sweep releases it.
+#[test]
+fn a_timed_hold_counts_from_the_moment_it_is_posted() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let recorded = now_ns() - 20 * DAY_NS;
+    record_tick(&book, &instant(recorded));
+    let week = (7 * DAY_NS).to_string();
+
+    let stale = hold_intent(&dir, "stale");
+    let planted = ok(
+        &book,
+        &[
+            "reserve",
+            "--intent",
+            &stale,
+            "--evidence",
+            &evidence,
+            "--timeout-ns",
+            &week,
+            "--no-tick",
+        ],
+    );
+    assert_eq!(
+        integer(&planted, "deadline_utc_ns"),
+        i128::from(recorded + 7 * DAY_NS),
+        "{}",
+        planted.render()
+    );
+    assert_eq!(get(&planted, "clock_entry"), &Json::Null);
+
+    let fresh = hold_intent(&dir, "fresh");
+    let args = [
+        "reserve",
+        "--intent",
+        &fresh,
+        "--evidence",
+        &evidence,
+        "--timeout-ns",
+        &week,
+    ];
+    let before = now_ns();
+    let posted = ok(&book, &args);
+    let after = now_ns();
+    let deadline = u64::try_from(integer(&posted, "deadline_utc_ns")).unwrap();
+    assert!(
+        (before + 7 * DAY_NS..=after + 7 * DAY_NS).contains(&deadline),
+        "the deadline counts from the posting: {}",
+        posted.render()
+    );
+    assert_eq!(text(&posted, "deadline"), instant(deadline));
+    let clock = text(&posted, "clock_entry").to_owned();
+    let tick = latest_tick(&book).expect("the command's clock record");
+    assert_eq!(format!("{:032x}", tick.entry.0), clock);
+    assert_eq!(tick.observed_utc_ns + 7 * DAY_NS, deadline);
+    assert_eq!(reserved(&book).as_deref(), Some("20.00 USD"));
+
+    let at = head(&book);
+    let again = ok(&book, &args);
+    assert_eq!(text(&again, "vid"), text(&posted, "vid"));
+    assert_eq!(head(&book), at, "a retry records no clock either");
+
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "expired"), 1, "{}", swept.render());
+    assert_eq!(integer(&swept, "due_holds_remaining"), 0);
+    assert_eq!(
+        reserved(&book).as_deref(),
+        Some("10.00 USD"),
+        "the fresh hold is still held"
+    );
+}
+
+/// fa-o9b7: recording the clock takes the witness op. A clerk's token
+/// without it is refused before anything is written, and the refusal names
+/// the ways out; `--no-tick`, one of them, posts the hold, counted from the
+/// latest record.
+#[test]
+fn a_timed_hold_without_witness_is_refused_before_anything_is_written() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let recorded = now_ns() - 20 * DAY_NS;
+    record_tick(&book, &instant(recorded));
+    let token = dir.join("clerk.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "clerk",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "post",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &token,
+        ],
+    );
+    hold_intent(&dir, "clerk-hold");
+    let week = (7 * DAY_NS).to_string();
+    let reserve = [
+        "--token",
+        &token,
+        "reserve",
+        "--intent",
+        "clerk-hold.json",
+        "--evidence",
+        &evidence,
+        "--timeout-ns",
+        &week,
+    ];
+    let (code, refused) = run_at(Some(&dir), &book, &reserve);
+    assert_eq!(code, 7, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-011");
+    let rendered = refused.render();
+    assert!(rendered.contains("witness"), "{rendered}");
+    assert!(rendered.contains("--no-tick"), "{rendered}");
+    assert!(rendered.contains("--bootstrap-system"), "{rendered}");
+    let tick = latest_tick(&book).unwrap();
+    assert_eq!(tick.observed_utc_ns, recorded, "no clock record was made");
+    assert_eq!(reserved(&book), None, "no hold was posted");
+
+    let mut counted = reserve.to_vec();
+    counted.push("--no-tick");
+    let (code, posted) = run_at(Some(&dir), &book, &counted);
+    assert_eq!(code, 0, "{}", posted.render());
+    assert_eq!(get(&posted, "clock_entry"), &Json::Null);
+    assert_eq!(
+        integer(&posted, "deadline_utc_ns"),
+        i128::from(recorded + 7 * DAY_NS)
+    );
+    assert_eq!(reserved(&book).as_deref(), Some("10.00 USD"));
+}
+
+/// fa-o9b7 with fa-r8zg.56: a book with no clock record yet anchors its
+/// first timed hold on the record the command makes; a book whose clock has
+/// stopped for more than a year refuses the hold (FA-REF-217) and posts
+/// nothing, as the sweep does.
+#[test]
+fn a_timed_hold_needs_a_running_clock_and_starts_one_in_a_new_book() {
+    let week = (7 * DAY_NS).to_string();
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    assert!(latest_tick(&book).is_none());
+    let intent = hold_intent(&dir, "first");
+    let before = now_ns();
+    let posted = ok(
+        &book,
+        &[
+            "reserve",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--timeout-ns",
+            &week,
+        ],
+    );
+    let deadline = u64::try_from(integer(&posted, "deadline_utc_ns")).unwrap();
+    assert!(deadline >= before + 7 * DAY_NS, "{}", posted.render());
+    assert_eq!(reserved(&book).as_deref(), Some("10.00 USD"));
+
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    // More than 366 days before this test can run.
+    record_tick(&book, "2025-06-01T12:00:00Z");
+    let intent = hold_intent(&dir, "stopped");
+    let at = head(&book);
+    let (code, refused) = run(
+        &book,
+        &[
+            "reserve",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--timeout-ns",
+            &week,
+        ],
+    );
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-217");
+    assert!(refused.render().contains("fa schedule confirm-clock"));
+    assert_eq!(head(&book), at + 1, "only the reading is recorded");
+    assert_eq!(reserved(&book), None);
+}
+
+/// fa-o9b7: a saved plan witnesses the book's latest clock record, so a
+/// fresh record at commit would invalidate it. The plan shows the deadline
+/// it commits, counted from that record, and on a host that records no clock
+/// `fa commit --plan` keeps it only when told to with `--no-tick`.
+#[test]
+fn a_saved_plan_of_a_timed_hold_commits_its_shown_deadline_only_with_no_tick() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let recorded = now_ns() - 20 * DAY_NS;
+    record_tick(&book, &instant(recorded));
+    let intent = hold_intent(&dir, "planned");
+    let week = (7 * DAY_NS).to_string();
+    let file = dir.join("hold.plan").display().to_string();
+    let at = head(&book);
+    let planned = ok(
+        &book,
+        &[
+            "reserve",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--timeout-ns",
+            &week,
+            "--dry-run",
+            "--plan-out",
+            &file,
+        ],
+    );
+    assert_eq!(
+        integer(&planned, "deadline_utc_ns"),
+        i128::from(recorded + 7 * DAY_NS),
+        "{}",
+        planned.render()
+    );
+    assert_eq!(head(&book), at, "a rehearsal records no clock");
+
+    let (code, refused) = run(&book, &["commit", "--plan", &file]);
+    assert_eq!(code, 2, "{}", refused.render());
+    assert!(
+        refused.render().contains("--no-tick"),
+        "{}",
+        refused.render()
+    );
+    assert_eq!(head(&book), at);
+    ok(&book, &["commit", "--plan", &file, "--no-tick"]);
+    assert_eq!(reserved(&book).as_deref(), Some("10.00 USD"));
 }

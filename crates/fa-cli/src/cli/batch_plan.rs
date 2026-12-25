@@ -596,6 +596,17 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
     let plan_digest = hex(&plan.digest().map_err(encode)?);
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     verify_confirm_plan(args, &certificate_digest, "batch plan")?;
+    let proposals: Vec<_> = plan
+        .prepared_entries()
+        .iter()
+        .map(|entry| &entry.proposal)
+        .collect();
+    super::plan_commit::saved_plan_clock(ctx, args, &proposals)?;
+    let timeouts: Vec<_> = proposals
+        .iter()
+        .copied()
+        .map(super::plan_commit::timeout_of)
+        .collect();
     let classes: Vec<_> = plan
         .prepared_entries()
         .iter()
@@ -632,12 +643,19 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         }
         Err(refusal) => return Err(refusal.into()),
     };
+    let reader = super::plan_commit::display_reader(&ctx.out, &capability)?;
     let members = posted
         .entries
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            obj(vec![
+            let (deadline, deadline_utc_ns) = super::plan_commit::hold_deadline(
+                &book,
+                &reader,
+                timeouts.get(index).copied().flatten(),
+                posted.recorded_at,
+            )?;
+            Ok(obj(vec![
                 ("index", Json::Int(index as i128)),
                 ("vid", s(format!("{:032x}", entry.vid.0))),
                 ("entry_digest", s(hex(&entry.entry_digest))),
@@ -649,9 +667,11 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
                         .map_or(Json::Null, s),
                 ),
                 ("period", posted.periods.get(index).map_or(Json::Null, s)),
-            ])
+                ("deadline", deadline),
+                ("deadline_utc_ns", deadline_utc_ns),
+            ]))
         })
-        .collect();
+        .collect::<Result<Vec<Json>, Fail>>()?;
     ctx.out
         .at_write(&book, posted.recorded_at, posted.already_recorded)?;
     super::document_claim::note_repeated_batch(&ctx.out, &book, &capability, &posted)?;

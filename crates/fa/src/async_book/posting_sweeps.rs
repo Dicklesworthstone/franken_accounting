@@ -390,6 +390,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// The clock record a timed hold committed at `seq` counts from (plan
+    /// §5.4): the latest corroborated tick of the strictly preceding prefix,
+    /// else its latest tick. Its deadline is this tick's instant plus the
+    /// hold's `timeout_ns`.
+    pub fn hold_anchor(
+        &self,
+        cx: &PurposeContexts,
+        seq: CommitSeq,
+    ) -> Result<Option<fa_journal::Tick>, BookError> {
+        self.query(cx, |db, _| Ok(fa_journal::sweep::tick_before(db, seq)?))
+    }
+
     /// Journal the caller's daemon-clock observation as TimeEvidence.
     /// The capability's holder is the principal; the kernel enforces the
     /// `witness` authority and monotonicity law. This adapter reads no clock.

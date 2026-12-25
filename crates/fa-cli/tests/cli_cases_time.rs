@@ -3934,7 +3934,17 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
         ("post-hold", "post", "", Some("9"), 9),
     ] {
         let path = intent(key, "Pending", extra);
-        let mut args = vec![verb, "--intent", &path, "--evidence", &evidence, "--json"];
+        // These deadlines count from the recorded ANCHOR_NS tick, not from
+        // this host's clock (fa-o9b7).
+        let mut args = vec![
+            verb,
+            "--intent",
+            &path,
+            "--evidence",
+            &evidence,
+            "--no-tick",
+            "--json",
+        ];
         if let Some(value) = flag {
             args.extend(["--timeout-ns", value]);
         }
@@ -4210,6 +4220,8 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
             &evidence,
             "--timeout-ns",
             timeout,
+            // Counted from the recorded ANCHOR_NS tick (fa-o9b7).
+            "--no-tick",
             "--json",
         ]);
     }
@@ -4551,7 +4563,10 @@ fn two_phase_reserve_and_resolve_follow_the_contract() -> std::io::Result<()> {
     assert!(out.contains("--as-of"), "{out}");
 
     // A requested timeout needs committed clock evidence, never a silently
-    // permanent hold; `source_ordinal` outside a Resolution(Posts) is refused.
+    // permanent hold: counted from the book's latest record (--no-tick), a
+    // book with none refuses; without --no-tick the command would record
+    // this host's clock first (fa-o9b7). `source_ordinal` outside a
+    // Resolution(Posts) is refused.
     let timed = write(
         &dir,
         "timed.json",
@@ -4559,7 +4574,15 @@ fn two_phase_reserve_and_resolve_follow_the_contract() -> std::io::Result<()> {
     );
     let (code, out, _) = fa(
         Some(&book),
-        &["reserve", "--intent", &timed, "--evidence", &ev, "--json"],
+        &[
+            "reserve",
+            "--intent",
+            &timed,
+            "--evidence",
+            &ev,
+            "--no-tick",
+            "--json",
+        ],
     );
     assert_eq!(code, 3, "{out}");
     assert_eq!(field(&out, "refusal_id"), Some("FA-REF-095"), "{out}");

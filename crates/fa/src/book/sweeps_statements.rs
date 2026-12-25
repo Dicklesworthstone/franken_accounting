@@ -454,6 +454,23 @@ impl Book {
         ))
     }
 
+    /// The clock record a timed hold committed at `seq` counts from (plan
+    /// §5.4, fa-o9b7): its deadline is this tick's instant plus the hold's
+    /// `timeout_ns`. `None` only before the book's first tick.
+    pub fn hold_anchor(
+        &self,
+        capability: &fa_policy::Capability,
+        seq: CommitSeq,
+    ) -> Outcome<Option<fa_journal::Tick>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.hold_anchor(&scope.purposes, seq))?,
+        ))
+    }
+
     /// Journal the caller's clock observation under its context and
     /// capability. This adapter reads no clock and creates no runtime.
     pub async fn record_tick(

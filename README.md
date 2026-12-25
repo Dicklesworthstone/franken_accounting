@@ -530,8 +530,22 @@ may carry an unsigned integer `timeout_ns`, or the caller may supply
 `--timeout-ns`. An Adjusting intent may carry a civil-date `reverse_on`, or
 the caller may supply `--reverse-on`. Supplying a value twice, using a float
 or a negative timeout, or attaching either field to the wrong entry class
-refuses before opening the book. A timeout requires an existing committed
-TimeEvidence anchor; it never reads the caller's wall clock.
+refuses before opening the book.
+
+A timeout counts from the book's latest clock record (plan §5.4). A daemon
+with timed work records its clock for every command. Run directly on the
+book, `fa reserve` and `fa post` first record this host's clock, so the
+hold's deadline counts from the moment it is posted, not from the last
+`fa sweep now`, which may be weeks old. That record needs the `witness` and
+`read` ops; a capability without them is refused before anything is
+written, and so is a hold the kernel would refuse. `--no-tick` counts from
+the latest record instead. The result shows the deadline as an instant
+(`deadline`, `deadline_utc_ns`) and names the clock record it made
+(`clock_entry`). A saved plan (`--dry-run --plan-out`) shows the deadline it
+commits, counted from the record it was planned on. A fresh record would
+invalidate the plan, so on a host that records no clock `fa commit --plan`
+commits it only with `--no-tick`. A clock stopped for more than 366 days
+refuses the hold with `FA-REF-217`, as it refuses the sweep.
 
 Scheduled reversals require an explicit book civil-day policy. Set the
 currently supported UTC policy when creating a book:
@@ -566,7 +580,7 @@ After the daemon has recorded an anchor, submit ordinary evidence-backed
 intent files through the same CLI:
 
 ```bash
-# A Pending intent: reserve for 60 seconds from the latest committed tick.
+# A Pending intent: reserve for 60 seconds from the clock record made for it.
 fa reserve --book ./books/acme --intent hold.json --timeout-ns 60000000000 --json
 # An Adjusting intent: journal a reversal schedule for the declared civil day.
 fa post --book ./books/acme --intent adjustment.json --reverse-on 2026-11-01 --json

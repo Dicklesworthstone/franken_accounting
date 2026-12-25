@@ -745,6 +745,8 @@ pub(super) const ENTRY_KINDS: &[Kind] = &[
             &c.evidence,
             "--timeout-ns",
             "5",
+            // Counted from the recorded MARCH_NS tick (fa-o9b7).
+            "--no-tick",
         ]);
         c.tick(MARCH_NS + 10);
         assert_eq!(integer(&c.ok(&["sweep", "now"]), "expired"), 1);

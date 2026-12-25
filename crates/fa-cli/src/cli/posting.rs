@@ -18,10 +18,11 @@ use crate::document;
 use crate::json::{Json, obj, s};
 
 use super::{
-    Ctx, Fail, Files, Out, RetainedReview, batch_plan, build_scenario_source_request,
-    correction_review, document_claim, emit_post_plan, emit_posted, gate, hex, parse_json,
-    plan_batch_into_draft, plan_document_into_draft, plan_document_into_scenario,
-    read_review_bytes, render_amount, req_str, scenario_batch, usage, write_review_file,
+    Ctx, Fail, Files, HoldTiming, Out, RetainedReview, batch_plan, build_scenario_source_request,
+    correction_review, display_reader, document_claim, emit_post_plan, emit_posted_timed, gate,
+    hex, hold_deadline, parse_json, plan_batch_into_draft, plan_document_into_draft,
+    plan_document_into_scenario, read_review_bytes, render_amount, req_str, scenario_batch,
+    timeout_of, usage, write_review_file,
 };
 
 /// A 64-hex digest from a flag.
@@ -755,6 +756,9 @@ pub(super) fn post_batch_document(
     let who = ctx.principal(args);
     let capability = ctx.capability(args, crate::fx::request_ops(args, doc))?;
     let with_read = ctx.capability(args, &["read", "post"])?;
+    // Records this host's clock before a timed hold (fa-o9b7).
+    let clock = ctx.capability(args, &["post", "read", "witness"])?;
+    let time_recorded = ctx.time_already_recorded();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
@@ -819,6 +823,14 @@ pub(super) fn post_batch_document(
     }
     let batch = fa::PostBatch::new(key.as_bytes().to_vec(), intents)
         .map_err(|e| usage(format!("batch intent: {e}; nothing was posted"), FIX))?;
+    // submit_post_batch commits unless this is a rehearsal or a draft.
+    if draft.is_none() && !args.switch("--dry-run") && !out.is_bound_agent() {
+        let proposals: Vec<_> = batch.members().iter().map(PostIntent::proposal).collect();
+        record_clock_for_holds(&mut book, args, time_recorded, &clock, &proposals, |book| {
+            let _ = book.plan_batch(batch.clone(), &capability)??;
+            Ok(())
+        })?;
+    }
     submit_post_batch(
         out, &mut book, &ctx.files, args, batch, capability, &classes, draft,
     )
@@ -854,15 +866,27 @@ pub(crate) fn submit_post_batch(
             })?;
         return batch_plan::emit(out, book, files, args, &plan, &capability);
     }
+    let timeouts: Vec<_> = batch
+        .members()
+        .iter()
+        .map(|member| timeout_of(member.proposal()))
+        .collect();
     let posted = book.post_batch(batch, &capability)??;
     out.at_write(book, posted.recorded_at, posted.already_recorded)?;
     document_claim::note_repeated_batch(out, book, &capability, &posted)?;
-    let members_json: Vec<Json> = posted
+    let reader = display_reader(out, &capability)?;
+    let members_json = posted
         .entries
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            obj(vec![
+            let (deadline, deadline_utc_ns) = hold_deadline(
+                book,
+                &reader,
+                timeouts.get(i).copied().flatten(),
+                posted.recorded_at,
+            )?;
+            Ok(obj(vec![
                 ("index", Json::Int(i as i128)),
                 ("vid", s(format!("{:032x}", e.vid.0))),
                 ("entry_digest", s(hex(&e.entry_digest))),
@@ -874,9 +898,11 @@ pub(crate) fn submit_post_batch(
                     "period",
                     posted.periods.get(i).map_or(Json::Null, |p| s(p.as_str())),
                 ),
-            ])
+                ("deadline", deadline),
+                ("deadline_utc_ns", deadline_utc_ns),
+            ]))
         })
-        .collect();
+        .collect::<Result<Vec<Json>, Fail>>()?;
     let human = if posted.already_recorded {
         format!(
             "Batch `{key}` is already recorded as outcome {:032x} at sequence {}: {} entries; nothing new was written.",
@@ -2537,6 +2563,78 @@ pub(crate) fn check_similar_entries(
     Ok(())
 }
 
+/// What a capability without `witness` or `read` can do instead of
+/// recording this host's clock before a timed hold.
+const NO_CLOCK_FIX: &str = "post the hold through fad serve --bootstrap-system, whose clock record the deadline then counts from; use a capability that also holds witness and read; or pass --no-tick to count the deadline from the book's latest clock record, which may be weeks old";
+
+/// fa-o9b7 (plan §5.4): a timed hold's deadline counts from the book's
+/// latest clock record. A daemon with timed work records its clock for every
+/// command; any other host records it here, just before the hold is posted,
+/// so that the deadline counts from now and not from the last `fa sweep
+/// now`, which may be weeks old. Nothing is recorded for proposals without a
+/// timeout, under `--no-tick` (the deadline then counts from the latest
+/// record, as the result shows), or for an exact retry, which writes
+/// nothing. A capability without `witness` or `read` is refused before
+/// anything is written, and so is a book whose clock is in a gap (fa-r8zg.56,
+/// FA-REF-217). `rehearse` plans the posting first, writing nothing, so a
+/// hold the kernel refuses leaves no clock record either (a book with no
+/// record yet is the exception the new record answers); it can still refuse
+/// after the record only where the later reading changes the verdict (a
+/// timeout that overflows from the new record). A reading that opens a gap
+/// refuses the hold with FA-REF-217; the reading stays recorded, as after
+/// `fa sweep now`.
+fn record_clock_for_holds(
+    book: &mut Book,
+    args: &Args,
+    time_recorded: bool,
+    clock: &Capability,
+    proposals: &[&EntryPayload],
+    rehearse: impl FnOnce(&mut Book) -> Result<(), Fail>,
+) -> Result<Option<fa_journal::Ticked>, Fail> {
+    let timed: Vec<&EntryPayload> = proposals
+        .iter()
+        .copied()
+        .filter(|proposal| timeout_of(proposal).is_some())
+        .collect();
+    if timed.is_empty() || time_recorded || args.switch("--no-tick") {
+        return Ok(None);
+    }
+    for op in [fa_policy::Op::Witness, fa_policy::Op::Read] {
+        if !clock.holds(op) {
+            let mut refusal = fa_journal::policy::refusal(&fa_policy::Denial::MissingOp {
+                op,
+                what: "recording this host's clock before a timed hold".into(),
+            });
+            refusal.fix = NO_CLOCK_FIX.into();
+            return Err(Fail::Refusal(refusal));
+        }
+    }
+    for proposal in &timed {
+        // A lookup this reader may not make proves nothing either way.
+        if let Ok(Some(_)) = book.lookup_posted_entry_at_head(
+            clock.holder(),
+            clock,
+            proposal.principal_ref,
+            &proposal.idempotency_key,
+        )? {
+            return Ok(None);
+        }
+    }
+    if let Some(gap) = book.clock_gap(clock)?? {
+        return Err(Fail::Refusal(gap.refusal()));
+    }
+    match rehearse(book) {
+        // The record about to be made is the missing anchor.
+        Err(Fail::Refusal(refusal)) if refusal.code == fa_journal::refusal::code::TICK_MISSING => {}
+        rehearsed => rehearsed?,
+    }
+    let ticked = book.record_command_tick(clock)??;
+    if let Some(gap) = book.clock_gap(clock)?? {
+        return Err(Fail::Refusal(gap.refusal()));
+    }
+    Ok(Some(ticked))
+}
+
 pub(crate) fn post_document(
     ctx: &mut Ctx<'_>,
     args: &Args,
@@ -2573,6 +2671,9 @@ pub(crate) fn post_document(
     let who = ctx.principal(args);
     let capability = ctx.capability(args, crate::fx::request_ops(args, &doc))?;
     let with_read = ctx.capability(args, &["read", "post"])?;
+    // Records this host's clock before a timed hold (fa-o9b7).
+    let clock = ctx.capability(args, &["post", "read", "witness"])?;
+    let time_recorded = ctx.time_already_recorded();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
@@ -2629,6 +2730,29 @@ pub(crate) fn post_document(
     }
     check_similar_entries(out, &book, args, &req.proposal, &with_read, &[])?;
     let capability = req.capability.clone();
+    let timeout = timeout_of(&req.proposal);
+    let clock_record = record_clock_for_holds(
+        &mut book,
+        args,
+        time_recorded,
+        &clock,
+        &[&req.proposal],
+        |book| {
+            // A recorded refusal is a write of its own.
+            if args.switch("--record-refusal") {
+                return Ok(());
+            }
+            let rehearsal = prepare_balancing_request(args, req.clone())?;
+            let intent = PostIntent::new(rehearsal.proposal, rehearsal.approvals).map_err(|e| {
+                usage(
+                    format!("cannot plan this entry: {e}"),
+                    "check the entry intent",
+                )
+            })?;
+            let _ = book.plan(intent, &rehearsal.capability)??;
+            Ok(())
+        },
+    )?;
     // `--balancing <leg>` (post and reserve): the leg moves at most what its
     // account's limit admits, decided inside the posting transaction; the
     // event names what was asked and what moved.
@@ -2690,13 +2814,15 @@ pub(crate) fn post_document(
         matches!(posted, fa_journal::Posted::AlreadyRecorded { .. }),
     )?;
     document_claim::note_repeat(out, &book, &capability, &posted)?;
-    emit_posted(
+    let timing = HoldTiming::of(&book, &with_read, timeout, &posted, clock_record.as_ref())?;
+    emit_posted_timed(
         out,
         posted,
         &class_name,
         typed_reversal,
         reversal_detail,
         amounts,
+        timing,
     )
 }
 
@@ -2890,6 +3016,9 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         approvals,
     )
     .map_err(|e| usage(format!("post review approvals: {e}"), POST_REVIEW_EXAMPLE))?;
+    // Records this host's clock before a timed hold (fa-o9b7).
+    let clock = ctx.capability(args, &["post", "read", "witness"])?;
+    let time_recorded = ctx.time_already_recorded();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         let explicit: Vec<_> = intent
@@ -2922,6 +3051,23 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    // Before planning: the plan then witnesses the new clock record.
+    let timeout = timeout_of(intent.proposal());
+    let clock_record = if dry_run {
+        None
+    } else {
+        record_clock_for_holds(
+            &mut book,
+            args,
+            time_recorded,
+            &clock,
+            &[intent.proposal()],
+            |book| {
+                let _ = book.plan(intent.clone(), &capability)??;
+                Ok(())
+            },
+        )?
+    };
     let plan = book.plan(intent.clone(), &capability)?.map_err(|refusal| {
         document_claim::explained(out, &capability, refusal, |reader| {
             book.plan(intent, reader)
@@ -2947,7 +3093,9 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     document_claim::note_repeat(out, &book, &capability, &posted)?;
     let amounts = balancing_review_amounts(&book, review.proposal())?;
-    emit_posted(out, posted, &class_name, false, None, amounts)
+    let reader = display_reader(out, &capability)?;
+    let timing = HoldTiming::of(&book, &reader, timeout, &posted, clock_record.as_ref())?;
+    emit_posted_timed(out, posted, &class_name, false, None, amounts, timing)
 }
 
 /// Restores an unchanged `fa post` review from `--review <file|hex|->` and
