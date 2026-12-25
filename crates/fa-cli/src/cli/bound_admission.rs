@@ -1143,7 +1143,7 @@ pub(crate) fn verify_confirm_plan(
     )))
 }
 
-pub(super) fn quoted_argument(word: &str) -> String {
+pub(crate) fn quoted_argument(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 

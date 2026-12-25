@@ -4,8 +4,10 @@
 //! be refused with advice that leads to its success. `dead_ends.txt` holds the
 //! states, as short runs of commands called shapes, and the tasks. The shapes
 //! are dealt into books, every book is asked for the tasks, and a refusal is
-//! answered with the command it gives and nothing else. A book that gets stuck
-//! is reduced to the shapes it takes, and printed as a script.
+//! answered with the command it gives and nothing else. Where that command only
+//! prepares a change, the commands the prepared review prints complete it. A
+//! book that gets stuck is reduced to the shapes it takes, and printed as a
+//! script.
 //!
 //! What advice may leave open is in a fixed kit: a paper for an `<oid>`, a
 //! reviewer who signs an `fa approve`, and the equity account a year closes to
@@ -346,7 +348,7 @@ impl Book {
                 }
             }
             let next = if code == 0 {
-                Ok(())
+                Self::complete(&mut todo, &last)
             } else if !told.insert((command.clone(), said("message"))) {
                 Err("the same refusal came again")
             } else {
@@ -414,6 +416,43 @@ impl Book {
             next.extend(words("--as controller --sign-key controller.key"));
         }
         todo.push(next);
+        Ok(())
+    }
+
+    /// Put on top of `todo` what an advised command leaves to be done. A change
+    /// that needs approval is only prepared by it, and the prepared review
+    /// names the commands that complete it. The reviewer signs; the approval
+    /// goes where the command that records the change left it open.
+    fn complete(todo: &mut Vec<Vec<String>>, said: &Json) -> Result<(), &'static str> {
+        if let Some(approval) = field(said, "approval_vid").as_str() {
+            for word in todo.iter_mut().flatten() {
+                if word == "<approval-vid>" {
+                    *word = approval.to_string();
+                }
+            }
+        }
+        if *field(said, "review_digest") == Json::Null {
+            return Ok(());
+        }
+        for step in list(said, "next_actions").iter().rev() {
+            let command = field(step, "command").as_str().unwrap_or_default();
+            let mut next = words(command.strip_prefix("fa ").unwrap_or(command));
+            next.retain(|word| word != "--json");
+            for word in &mut next {
+                match word.as_str() {
+                    "<approver>" => *word = "controller".to_string(),
+                    "<key-file>" => *word = "controller.key".to_string(),
+                    _ => {}
+                }
+            }
+            if next
+                .iter()
+                .any(|word| SKIPS_A_CHECK.contains(&word.as_str()))
+            {
+                return Err("the advice skips a check");
+            }
+            todo.push(next);
+        }
         Ok(())
     }
 

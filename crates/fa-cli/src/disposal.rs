@@ -14,7 +14,7 @@ use fa_time::DateDay;
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, Out, RetainedReview, check_post_planning_options, decode_hex_bytes,
-    emit_post_plan, emit_posted, hex, known_at_read_flag, parse_digest, parse_vid,
+    emit_post_plan, emit_posted, hex, known_at_read_flag, parse_digest, parse_vid, quoted_argument,
     read_review_bytes, render_amount, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
@@ -272,14 +272,15 @@ pub(crate) fn restore<R: RetainedReview>(
 }
 
 /// Print, and with `--review-out` save, the exact bytes approvers bind.
-/// `summary` is the human text above the digests of `event`.
+/// `summary` is the human text above the digests of `event`. A change that
+/// always needs approval names the command that will `record` it.
 pub(crate) fn emit_review<R: RetainedReview>(
     out: &Out,
     files: &Files,
     args: &Args,
     book: &Book,
     intent: &R,
-    (event, summary): (&str, &str),
+    (event, summary, record): (&str, &str, Option<&str>),
     mut fields: Vec<(&str, Json)>,
 ) -> Result<(), Fail> {
     let bytes = intent
@@ -302,8 +303,29 @@ pub(crate) fn emit_review<R: RetainedReview>(
         ("file", args.flag("--review-out").map_or(Json::Null, s)),
     ]);
     out.at_book(book)?;
-    let proposal_digest = hex(&proposal_digest);
-    out.event(event, fields, &format!("{summary}\nReview {}\nProposal {proposal_digest}\nNothing was written to the book. Keep these exact bytes. An approver who did not prepare them runs `fa approve --proposal {proposal_digest} --sign-key <key file>`.", hex(&digest)));
+    let (digest, proposal_digest) = (hex(&digest), hex(&proposal_digest));
+    // Without a file the review is this event's own `bytes` field.
+    let review = args
+        .flag("--review-out")
+        .map_or_else(|| "<bytes>".to_string(), quoted_argument);
+    let actions = record.map(|record| {
+        [
+            (
+                format!("fa approve --review {review} --digest {digest} --as <approver> --sign-key <key-file> --json"),
+                "someone who did not prepare the change reads it and signs it; where two approvals are needed, another person does the same".to_string(),
+            ),
+            (
+                format!("{record} --review {review} --digest {digest} --approval <approval-vid> --json"),
+                "record the approved change, with one --approval for each approval".to_string(),
+            ),
+        ]
+    });
+    out.event_with_actions(
+        event,
+        fields,
+        &format!("{summary}\nReview {digest}\nProposal {proposal_digest}\nNothing was written to the book. Keep these exact bytes. An approver who did not prepare them runs `fa approve --proposal {proposal_digest} --sign-key <key file>`."),
+        actions.as_ref().map_or(&[][..], |actions| &actions[..]),
+    );
     Ok(())
 }
 
@@ -539,7 +561,11 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             args,
             &book,
             &intent,
-            ("lot_policy_review", "Lot policy change, not recorded yet"),
+            (
+                "lot_policy_review",
+                "Lot policy change, not recorded yet",
+                Some("fa chart lot-policy set"),
+            ),
             vec![
                 ("account_vid", s(format!("{:032x}", policy.account.0))),
                 ("law", s(policy.law.name())),
@@ -851,7 +877,7 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             args,
             &book,
             &intent,
-            ("lot_disposal_review", "Lot disposal, not posted yet"),
+            ("lot_disposal_review", "Lot disposal, not posted yet", None),
             vec![
                 ("account_vid", s(format!("{:032x}", basis.account.0))),
                 ("known_at", Json::Int(i128::from(basis.known_at.0))),

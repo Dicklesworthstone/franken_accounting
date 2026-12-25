@@ -942,7 +942,7 @@ fn judge_limits<V: Vfs + Clone>(
             refusal.message = format!("year-end close: {}", refusal.message);
             if !matches!(breach, Breach::Ceiling) {
                 refusal.fix = format!(
-                    "the close moves the account's whole balance, so its limit has to give way first: `fa chart limit clear {} --reason year-end-close --review-out year-end-limit.review` prepares that change; have it approved, record it, prepare the close again, then set the limit again",
+                    "a close can move no other amount, so the limit has to give way first: `fa chart limit clear {} --reason year-end-close --review-out year-end-limit.review` prepares that change and names the approval it needs and the command that records it; then prepare the close again. Set the limit again afterwards, with --allow-existing-breach if the balance is still outside it",
                     account.code
                 );
             }

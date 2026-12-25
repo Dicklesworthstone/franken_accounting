@@ -32,7 +32,10 @@ description = "Close an accounting month after clearing blockers"
 [[required_task]]
 id = "close_year"
 known_good_steps = 4
-max_steps = 6
+# Every command counts, a refused close too. A book can lack its closing map
+# and hold a balance limit that the year's loss breaks: close, record the map,
+# close, prepare the limit's removal, approve it, record it, close.
+max_steps = 7
 description = "Execute mechanical year-end close and verify nominal accounts zero"
 
 [[required_task]]

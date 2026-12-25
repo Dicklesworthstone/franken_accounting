@@ -249,7 +249,15 @@ fn review(ctx: &mut Ctx<'_>, args: &Args, code: &str, clear: bool) -> Result<(),
         args,
         &book,
         &intent,
-        ("account_limit_review", &summary),
+        (
+            "account_limit_review",
+            &summary,
+            Some(if clear {
+                "fa chart limit clear"
+            } else {
+                "fa chart limit set"
+            }),
+        ),
         fields,
     )
 }

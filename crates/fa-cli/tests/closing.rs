@@ -1498,6 +1498,24 @@ fn a_close_that_breaks_a_limit_is_refused_before_review_and_names_the_way_out() 
         ],
     );
     let digest = text(&review, "review_digest");
+    // The prepared change names what completes it.
+    let steps: Vec<_> = get(&review, "next_actions")
+        .as_arr()
+        .expect("next_actions")
+        .iter()
+        .map(|step| text(step, "command"))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            format!(
+                "fa approve --review '{path}' --digest {digest} --as <approver> --sign-key <key-file> --json"
+            ),
+            format!(
+                "fa chart limit clear --review '{path}' --digest {digest} --approval <approval-vid> --json"
+            ),
+        ]
+    );
     let approval = ok(
         &f.book,
         &[
