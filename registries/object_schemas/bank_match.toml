@@ -1,18 +1,22 @@
-# Native exact bank confirmations and exclusive cash-leg claims (fa-zbne).
+# Native bank confirmations, exact and selected by a person, and their
+# cash-leg claims (fa-zbne, fa-r8zg.34).
 schema_version = 1
 name = "BankMatchConfirmation"
 owner = "fa-journal::bank"
-major = 1
-minor = 1
+major = 2
+minor = 0
+versions = ["1:exact-one-to-one", "2:person-selected"]
 externally_verifiable = false
 
 format = "FA-BANK-MATCH"
 digest_domain = "fa:bank-match-confirmation:v1"
 line_identity = "Generation 0 preserves book_id + original statement Document OID + one-based source line ordinal; later identities also bind the independent line generation under fa:vid:bank-match-generation:v1"
 leg_identity = "Generation 0 preserves book_id + original cash Entry VID + actual leg ordinal; later identities also bind the independent leg generation under fa:vid:bank-matched-leg-generation:v1; Entry digest is not an identity input"
-method = "pinned-exact-one-to-one"
-source_fields = ["manifest_oid:bytes32", "manifest_commit:bytes32", "statement_oid:bytes32", "statement_commit:bytes32", "import_run:u128", "import_receipt_hash:bytes32", "import_recorded_at:u64", "account:u128", "line_document_oid:bytes32", "bank_line_oid:bytes32", "line_ordinal:u32", "entry_ref:EntryRef", "leg_ordinal:u16"]
-decision_fields = ["source_known_at:u64", "date_window_days:u32", "candidate_ordinal:u64", "proposer:u128", "proposal_digest:bytes32", "decision_card:DecisionCard"]
+methods = ["1.0 and 1.1: pinned-exact-one-to-one", "2.0: person-selected"]
+source_fields = ["manifest_oid:bytes32", "manifest_commit:bytes32", "statement_oid:bytes32", "statement_commit:bytes32", "import_run:u128", "import_receipt_hash:bytes32", "import_recorded_at:u64", "account:u128", "line_document_oid:bytes32", "bank_line_oid:bytes32", "line_ordinal:u32"]
+exact_fields_v1 = ["entry_ref:EntryRef", "leg_ordinal:u16", "source_known_at:u64", "date_window_days:u32", "candidate_ordinal:u64", "proposer:u128", "proposal_digest:bytes32", "decision_card:DecisionCard"]
+selected_fields_v2 = ["source_known_at:u64", "proposer:u128", "proposal_digest:bytes32", "proposal_entry:u128", "proposal_document:optional bytes32", "unit:u32", "line_amount:i128", "legs:list<SelectedBankLeg>", "line_generation:u64", "previous_line_unmatch:optional BankDecisionRef", "self_confirmed_under:optional u128"]
+selected_leg_fields = ["entry_ref:EntryRef", "leg_ordinal:u16", "leg_amount:i128", "taken:i128", "leg_generation:u64", "previous_leg_unmatch:optional BankDecisionRef"]
 confirmation_fields = ["confirmed_by:u128", "confirming_profile:Human", "capability_commitment:bytes32", "security_policy_epoch:u64"]
 lineage_fields_v1_1 = ["line_generation:u64", "leg_generation:u64", "previous_line_unmatch:optional BankDecisionRef", "previous_leg_unmatch:optional BankDecisionRef"]
 
@@ -27,7 +31,7 @@ tracking_bead = "fa-zbne"
 field = "BankMatchedLeg"
 appendix_a = "One-to-one bank reconciliation claims; plan §5.7 / FA-INV-04"
 code_type = "fa-journal::bank::bank_matched_leg_vid; label BankMatchedLeg=48"
-rationale = "The unique cash-leg claim and source-line confirmation publish together with MATCHES, CITES and IN_BOOK edges. Native creation records bind both immutable payloads and strong edges to the original transaction; changing, relabelling or deleting them cannot reset a spent source or leg. Exact retries preserve the original confirming principal and publication sequence. A later reversal does not erase the historical confirmation. An exact BankUnmatch release frees both resources for independent later generations. A rematch cites each distinct prior release and uses a MATCHES edge identity bound to the new confirmation. A reconciled-through lock still requires its own balance-assertion laws. Resumable reviews authenticate the complete decision history at the selected prefix and exclude actively occupied source lines and physical cash legs before calculating bidirectional eligibility. Candidate ordinals remain indices into the complete original candidate list; filtering never renumbers a saved selection or manufactures uniqueness through greedy proposal consumption. Confirmed totals, remaining inflows/outflows and cumulative closing equality are separate observations, never a balance attestation."
+rationale = "The unique cash-leg claim and source-line confirmation publish together with MATCHES, CITES and IN_BOOK edges. Native creation records bind both immutable payloads and strong edges to the original transaction; changing, relabelling or deleting them cannot reset a spent source or leg. A selected match that takes part of a leg claims the leg's next generation and leaves the rest; the parts that active matches hold never exceed the leg. Exact retries preserve the original confirming principal and publication sequence. A later reversal does not erase the historical confirmation. An exact BankUnmatch release frees both resources for independent later generations. A rematch cites each distinct prior release and uses a MATCHES edge identity bound to the new confirmation. A reconciled-through lock still requires its own balance-assertion laws. Resumable reviews authenticate the complete decision history at the selected prefix and exclude actively occupied source lines and physical cash legs before calculating bidirectional eligibility. Candidate ordinals remain indices into the complete original candidate list; filtering never renumbers a saved selection or manufactures uniqueness through greedy proposal consumption. Confirmed totals, remaining inflows/outflows and cumulative closing equality are separate observations, never a balance attestation."
 tracking_bead = "fa-zbne"
 [[decision]]
 field = "BankMatchLineage"
@@ -35,3 +39,17 @@ appendix_a = "Append-only reconciliation correction and replay; plan §5.7 / §9
 code_type = "fa-journal::bank::BankMatchLineage"
 rationale = "Version 1.0 retains its exact bytes, digest domain and generation-zero identities. Version 1.1 records independent line and cash-leg generations and exact references to their immediately preceding immutable releases. Both line and leg must be unoccupied at the chosen source prefix and at publication. A retry of an earlier selection returns its original generation and cannot resurrect a released decision. Complete native creation history authenticates every generation, release and strong edge; current capability admission precedes historical reads. Metadata history checks those native facts without reopening source-document bytes."
 tracking_bead = "fa-zbne"
+
+[[decision]]
+field = "BankMatch 2.0 (person-selected)"
+appendix_a = "PersonSelected bank matches with their reason and second person; plan §5.7"
+code_type = "fa-journal::bank::SelectedBankMatch; fa-policy::bank_matching::PersonSelectedMatch"
+rationale = "Bank text seldom equals ledger text, one deposit covers several receipts, and one receipt can arrive in parts. A person names up to 64 lines or legs in one of three shapes (one line and one leg, one line and several legs, several lines and one leg) with a reason. The proposal is a retained document of type application/vnd.frankenaccounting.bank-match-proposal, brought in by an ordinary one-document import run; it claims nothing. Its confirmation publishes one record per bank line in one commit, after the kernel has rebuilt every line and leg from the book and checked the exact sum, the unit and what other active matches left of each leg. The legs of one line may have opposite signs, as takings less a fee do; lines that share one leg all move the account as the leg does. Every record is exact by itself: the parts it takes add up to its line. The confirmer is a Human who is not the proposer and shares no key with them, or self_confirmed_under names the book's recorded setting (SchemaChange subkind 35). A record keeps the proposal's entry, document and digest and no bank or ledger text. The matcher's decision card does not exist here, so none is stored. 1.0 and 1.1 bytes, digests and identities are unchanged."
+tracking_bead = "fa-r8zg.34"
+
+[[decision]]
+field = "AttestationClaim tag 13 ReconciledSelected"
+appendix_a = "Statement close over selected matches; plan §5.7 / §9.4"
+code_type = "fa-journal::attestation::ReconciledClaim.selected: fa-journal::bank::SelectedMatchCounts"
+rationale = "A statement close in which at least one match was selected by a person has tag 13. It is the tag-11 body, whose outstanding list may be empty here, followed by selected:u32 and self_confirmed:u32: how many of the listed matches a person selected, and how many of those one person proposed and confirmed. The kernel counts them from the match records at the evaluated prefix and the offline decoder checks self_confirmed <= selected <= matches and selected > 0. A close without a selected match keeps its tag-3 or tag-11 bytes. It is described here and not in attestation.toml because every external-feed certificate binds that file's text, and an edit would refuse the certificates already issued."
+tracking_bead = "fa-r8zg.34"

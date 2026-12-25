@@ -77,8 +77,8 @@ fn fx_close_batch_bytes(
 /// reviewed entries. V6 additionally retains the automatic event selection;
 /// decoding rechecks its original AutomaticRules profile. V7 retains the
 /// source witness alongside a complete V3 allocation. V8 binds the complete
-/// selected FX inventory. V9 is a bank source with no posting members.
-/// The outer record is
+/// selected FX inventory. V9 is a bank source and V10 a proposed bank match,
+/// neither with posting members. The outer record is
 /// the publication/identity boundary for wrapped intents.
 pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, KernelError> {
     if bytes.len() > fa_model::limits::MAX_EXTENSION_BYTES {
@@ -91,6 +91,9 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
     }
     if bytes.starts_with(&bank::VERSION.to_le_bytes()) {
         return bank::decode_record(bytes);
+    }
+    if bank_match::is_record(bytes) {
+        return bank_match::decode_record(bytes);
     }
     if bytes.get(..2) == Some(BALANCE_PLAN_VERSION.to_le_bytes().as_slice()) {
         let mut r = Reader::new(bytes);
@@ -637,10 +640,8 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
         ));
     }
     if view
-        .intents
-        .len()
+        .held()
         .checked_add(batch.members().len())
-        .and_then(|n| n.checked_add(view.bank_sources.len()))
         .is_none_or(|n| n > fa_model::limits::MAX_BATCH_ENTRIES)
     {
         return Ok(Err(usage(

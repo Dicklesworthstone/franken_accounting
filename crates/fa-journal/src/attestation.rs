@@ -117,8 +117,9 @@ pub const MANUAL_ASSERTION_SCOPE: &str = "manual_assertion";
 /// ManualAssertion, 9 §11.12's Represented, and 10 §13.2's ExhibitMarked.
 /// [`claim::REVIEWED`], [`claim::RECONCILED`], [`claim::REGISTER_EQUALS`],
 /// [`claim::CONFIRMED`], [`claim::MANUAL_ASSERTION`], [`claim::REPRESENTED`],
-/// [`claim::EXHIBIT_MARKED`], [`claim::RECONCILED_OUTSTANDING`] and
-/// [`claim::CLOSING_BALANCE`] are implemented.
+/// [`claim::EXHIBIT_MARKED`], [`claim::RECONCILED_OUTSTANDING`],
+/// [`claim::CLOSING_BALANCE`] and [`claim::RECONCILED_SELECTED`] are
+/// implemented.
 pub mod claim {
     pub const PREPARED: u8 = 1;
     pub const REVIEWED: u8 = 2;
@@ -136,6 +137,19 @@ pub mod claim {
     /// An account's balance at a day. `REGISTER_EQUALS` states one period's
     /// movement; its bytes and meaning are unchanged.
     pub const CLOSING_BALANCE: u8 = 12;
+    /// A statement close where a person selected at least one of the matches.
+    /// It says how many. A close without one keeps its bytes under
+    /// `RECONCILED` or `RECONCILED_OUTSTANDING`.
+    pub const RECONCILED_SELECTED: u8 = 13;
+
+    /// Whether a claim with this tag closes a bank statement.
+    #[must_use]
+    pub const fn closes_statement(tag: u8) -> bool {
+        matches!(
+            tag,
+            RECONCILED | RECONCILED_OUTSTANDING | RECONCILED_SELECTED
+        )
+    }
 }
 
 /// The claims one management representation may carry.
@@ -184,6 +198,18 @@ pub struct ReconciledClaim {
     /// strictly by `(entry VID, leg ordinal)`. Amounts are derived from their
     /// immutable sources at `evaluated_known_at`, in debit sign.
     pub outstanding: Vec<crate::bank::BankOutstandingItem>,
+    /// How many of `matches` a person selected.
+    pub selected: SelectedMatchCounts,
+}
+
+/// The matches of a statement close that rest on a person's selection instead
+/// of the matcher's exact law.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectedMatchCounts {
+    pub selected: u32,
+    /// Those of them that one person both proposed and confirmed, under the
+    /// book's setting for that.
+    pub self_confirmed: u32,
 }
 
 impl ReconciledClaim {
@@ -199,6 +225,16 @@ impl ReconciledClaim {
     #[must_use]
     pub fn adjusted_cash_balance(&self) -> Option<i128> {
         self.cash_balance.checked_sub(self.outstanding_amount()?)
+    }
+
+    fn tag(&self) -> u8 {
+        if self.selected.selected > 0 {
+            claim::RECONCILED_SELECTED
+        } else if self.outstanding.is_empty() {
+            claim::RECONCILED
+        } else {
+            claim::RECONCILED_OUTSTANDING
+        }
     }
 
     fn encode(&self, w: &mut Writer) -> Result<(), KernelError> {
@@ -221,7 +257,8 @@ impl ReconciledClaim {
             .list(&self.matches, |w, reference| {
                 w.u128(reference.vid.0).fixed(&reference.digest);
             });
-        if !self.outstanding.is_empty() {
+        let tag = self.tag();
+        if tag != claim::RECONCILED {
             w.list(&self.outstanding, |w, item| {
                 w.u128(item.entry_ref.vid.0)
                     .fixed(&item.entry_ref.entry_digest)
@@ -229,10 +266,15 @@ impl ReconciledClaim {
                     .i128(item.signed_amount);
             });
         }
+        if tag == claim::RECONCILED_SELECTED {
+            w.u32(self.selected.selected)
+                .u32(self.selected.self_confirmed);
+        }
         Ok(())
     }
 
-    fn decode(r: &mut Reader<'_>, with_outstanding: bool) -> Result<Self, DecodeError> {
+    /// The body of a claim whose tag satisfies [`claim::closes_statement`].
+    fn decode(r: &mut Reader<'_>, tag: u8) -> Result<Self, DecodeError> {
         let claim = Self {
             manifest_oid: Oid(r.fixed("reconciled.manifest_oid")?),
             manifest: BankImportManifest::decode(
@@ -263,7 +305,9 @@ impl ReconciledClaim {
                     })
                 },
             )?,
-            outstanding: if with_outstanding {
+            outstanding: if tag == claim::RECONCILED {
+                Vec::new()
+            } else {
                 r.list(
                     fa_model::limits::MAX_BANK_OUTSTANDING_ITEMS,
                     "reconciled.outstanding",
@@ -278,8 +322,14 @@ impl ReconciledClaim {
                         })
                     },
                 )?
+            },
+            selected: if tag == claim::RECONCILED_SELECTED {
+                SelectedMatchCounts {
+                    selected: r.u32("reconciled.selected")?,
+                    self_confirmed: r.u32("reconciled.self_confirmed")?,
+                }
             } else {
-                Vec::new()
+                SelectedMatchCounts::default()
             },
         };
         if claim.import_recorded_at.0 == 0
@@ -287,7 +337,10 @@ impl ReconciledClaim {
             || claim.adjusted_cash_balance() != Some(claim.manifest.closing_balance)
             || claim.matches.len() != claim.manifest.line_oids.len()
             || !claim.matches.windows(2).all(|pair| pair[0] < pair[1])
-            || (with_outstanding && claim.outstanding.is_empty())
+            // One claim has one encoding: the tag it was read under is its own.
+            || claim.tag() != tag
+            || claim.selected.self_confirmed > claim.selected.selected
+            || claim.selected.selected as usize > claim.matches.len()
             || claim
                 .outstanding
                 .iter()
@@ -539,8 +592,7 @@ impl AttestationClaim {
             Self::ManualAssertion { .. } => claim::MANUAL_ASSERTION,
             Self::RegisterEquals(_) => claim::REGISTER_EQUALS,
             Self::ClosingBalance(_) => claim::CLOSING_BALANCE,
-            Self::Reconciled(c) if !c.outstanding.is_empty() => claim::RECONCILED_OUTSTANDING,
-            Self::Reconciled(_) => claim::RECONCILED,
+            Self::Reconciled(c) => c.tag(),
             Self::Confirmed { .. } => claim::CONFIRMED,
             Self::Represented { .. } => claim::REPRESENTED,
             Self::ExhibitMarked { .. } => claim::EXHIBIT_MARKED,
@@ -925,12 +977,9 @@ impl StoredAttestation {
                     claim::CLOSING_BALANCE => {
                         AttestationClaim::ClosingBalance(ClosingBalanceClaim::decode(&mut r)?)
                     }
-                    claim::RECONCILED | claim::RECONCILED_OUTSTANDING => {
-                        AttestationClaim::Reconciled(Box::new(ReconciledClaim::decode(
-                            &mut r,
-                            tag == claim::RECONCILED_OUTSTANDING,
-                        )?))
-                    }
+                    tag if claim::closes_statement(tag) => AttestationClaim::Reconciled(Box::new(
+                        ReconciledClaim::decode(&mut r, tag)?,
+                    )),
                     claim::CONFIRMED => AttestationClaim::Confirmed {
                         by_party: VId(r.u128("confirmed.by_party")?),
                         balance: Amount::new(

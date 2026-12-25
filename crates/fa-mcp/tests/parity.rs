@@ -94,7 +94,14 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
             // publication still requires Close outside launch-profile ceilings.
             || (e.verb == "close" && e.subcommand.as_deref() == Some("map"))
             // Releasing a bank claim requires explicit Human host confirmation.
-            || (e.verb == "bank" && e.subcommand.as_deref() == Some("unmatch"))
+            // fa-r8zg.34: whether one person may confirm their own selection
+            // is the book's setting, decided on the host. Proposing one is
+            // open to sessions, in their own draft.
+            || (e.verb == "bank"
+                && matches!(
+                    e.subcommand.as_deref(),
+                    Some("unmatch" | "self-confirmation")
+                ))
             // fa-lzrn: a fetch runs the host's `fwc` connector subprocess with
             // the host's connector credentials; MCP imports a saved payload
             // inline through fa_bank_import (bank_format plaid-sync).
@@ -1520,6 +1527,54 @@ fn bank_match_draft_round_trips_without_changing_the_launch_grants() {
         json!({"import": manifest, "draft": true}),
         json!({"import": manifest, "draft":"march", "grant":"privileged"}),
     ] {
+        assert!(tool.invocation(&mcp, reg, &bad).is_err());
+    }
+}
+
+#[test]
+fn a_session_proposes_a_bank_match_only_in_a_draft() {
+    let (mcp, reg) = embedded();
+    let tool = mcp.tool_for("bank", Some("propose")).unwrap();
+    assert_eq!(tool.wire_name(), "fa_draft_propose_bank_match");
+    assert!(!tool.is_dangerous(reg));
+    let manifest = "ab".repeat(32);
+    let legs = [
+        format!("{}:0", "1".repeat(32)),
+        format!("{}:1=2.50 USD", "2".repeat(32)),
+    ];
+    let args = json!({
+        "draft": "march", "import": manifest, "line": ["3"], "entry": legs,
+        "reason": "the processor paid the day's card sales less its fee",
+    });
+    let invocation = tool.invocation(&mcp, reg, &args).unwrap();
+    assert!(invocation.stdin.is_none());
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(parsed.positional, vec!["bank", "propose"]);
+    assert_eq!(parsed.flag("--draft"), Some("march"));
+    assert_eq!(parsed.flag_all("--line"), ["3"]);
+    assert_eq!(parsed.flag_all("--entry"), legs);
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("bank", &parsed)
+            .map(|ops| ops.iter().map(|op| op.name()).collect::<Vec<_>>()),
+        Some(vec!["read", "post", "reconcile"]),
+    );
+    // The command that a draft review prints is this call.
+    let printed = format!(
+        "fa bank propose --import {manifest} --line 3 --entry {} --entry \"{}\" --reason \"the \
+         processor paid the day's card sales less its fee\" --draft march --json",
+        legs[0], legs[1],
+    );
+    let translated = mcp.command_to_call(reg, &printed).unwrap();
+    assert_eq!(translated.tool, "fa_draft_propose_bank_match");
+    assert_eq!(translated.arguments, args);
+    // Without a draft it would be a write to trunk, which a session cannot
+    // do; nor can it add the authority that write needs.
+    let mut on_trunk = args.clone();
+    on_trunk.as_object_mut().unwrap().remove("draft");
+    let mut granted = args;
+    granted["grant"] = json!("privileged");
+    for bad in [on_trunk, granted] {
         assert!(tool.invocation(&mcp, reg, &bad).is_err());
     }
 }

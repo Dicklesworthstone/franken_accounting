@@ -10,6 +10,7 @@ use fa_model::symbols::{label, relation};
 use fa_model::{ControlPayload, Entry, entry_mirrors, entry_vid};
 use fa_policy::{Capability, Intent, Party};
 use fa_registry::evidence_policy::EvidencePolicy;
+use fa_registry::sod_policy::SodKey;
 use fgdb::{Database, WriteBatch, WriteTxn, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
@@ -434,6 +435,37 @@ impl AdmittedImport {
     }
 }
 
+/// The authority `principal` needs to record an import run on trunk, admitted
+/// before anything the run would read. Returns the rule it is admitted under.
+pub(crate) fn admit_run<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    principal: VId,
+) -> Outcome<SodKey> {
+    let steward = steward()?;
+    let key = fa_policy::sod::control_key("ImportControl", None, "Import");
+    let Some(op) = steward.preparer_op(&key) else {
+        return Err(KernelError::Corrupt(
+            "sod_policy.toml has no import-run rule".into(),
+        ));
+    };
+    if let Err(denial) = fa_policy::admit_class(
+        capability,
+        &Intent {
+            principal,
+            trunk: true,
+            op,
+            book: book.book_id,
+            legs: &[],
+        },
+        fa_model::EntryClass::IMPORT_CONTROL,
+    ) {
+        return Ok(Err(refusal(&denial)));
+    }
+    Ok(crate::policy::current_at(db, book, capability)?.map(|_| key))
+}
+
 /// Admit before hashing, reading document metadata or writing any blob.
 /// `None` means the existing inline-only API; a store supplies its own bound.
 pub(super) fn admit<V: Vfs + Clone>(
@@ -445,29 +477,10 @@ pub(super) fn admit<V: Vfs + Clone>(
     store_bound: Option<u64>,
 ) -> Outcome<Admission> {
     cx.txn().checkpoint().map_err(WriteTxnError::Interrupted)?;
-    let steward = steward()?;
-    let key = fa_policy::sod::control_key("ImportControl", None, "Import");
-    let Some(op) = steward.preparer_op(&key) else {
-        return Err(KernelError::Corrupt(
-            "sod_policy.toml has no import-run rule".into(),
-        ));
+    let key = match admit_run(db, book, capability, req.principal)? {
+        Ok(key) => key,
+        Err(refused) => return Ok(Err(refused)),
     };
-    if let Err(denial) = fa_policy::admit_class(
-        capability,
-        &Intent {
-            principal: req.principal,
-            trunk: true,
-            op,
-            book: book.book_id,
-            legs: &[],
-        },
-        fa_model::EntryClass::IMPORT_CONTROL,
-    ) {
-        return Ok(Err(refusal(&denial)));
-    }
-    if let Err(refused) = crate::policy::current_at(db, book, capability)? {
-        return Ok(Err(refused));
-    }
     let policy =
         EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;
     let derived_grade = crate::upload::upload_grade(&policy, capability.sod_profile())?;

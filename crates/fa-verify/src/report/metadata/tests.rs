@@ -117,6 +117,16 @@ fn external_evidence_policy(generation: u32) -> Control {
     schema_change(30, &body.buf, origin(3, digest))
 }
 
+fn bank_self_confirmation(generation: u32, reason: &[u8]) -> Control {
+    let mut body = Writer::default();
+    body.fixed(b"fa:bank-self-confirmation:v1").u32(generation);
+    body.u8(1).bytes(reason);
+    Control {
+        class: 17,
+        ..schema_change(35, &body.buf, origin(1, [0x2e; 32]))
+    }
+}
+
 fn sweep_cursor(kind: u8) -> Control {
     let mut w = Writer::default();
     w.u8(5).u8(kind).u128(LAST).u128(TICK);
@@ -190,6 +200,21 @@ fn policy_controls_have_their_stored_identity() {
         }
         let control = Control::new(18, w, origin(3, [0x28; 32]));
         assert_eq!(control.identity().unwrap(), key_identity(), "tag {tag}");
+    }
+}
+
+#[test]
+fn a_bank_self_confirmation_setting_has_its_stored_identity() {
+    assert_eq!(
+        bank_self_confirmation(2, b"one person").identity().unwrap(),
+        0xb383_5252_4ff1_61e5_49eb_d877_fe66_158c
+    );
+    for (generation, reason) in [(64, b"one person".as_slice()), (2, b" ")] {
+        assert!(
+            bank_self_confirmation(generation, reason)
+                .identity()
+                .is_err()
+        );
     }
 }
 

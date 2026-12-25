@@ -36,7 +36,7 @@ fn post_request(
         .unwrap()
 }
 
-fn cash(h: &mut Harness, signed: i128, reference: &str, key: &[u8]) -> EntryRef {
+pub(super) fn cash(h: &mut Harness, signed: i128, reference: &str, key: &[u8]) -> EntryRef {
     let mut proposal = h.entry_payload(&[signed.abs()], reference, key);
     if signed < 0 {
         for leg in &mut proposal.legs {
@@ -57,7 +57,7 @@ fn selected(entry_ref: EntryRef) -> BankOutstandingLeg {
     }
 }
 
-fn close_request(h: &Harness, import: BankImportWitness) -> BankReconciliationRequest {
+pub(super) fn close_request(h: &Harness, import: BankImportWitness) -> BankReconciliationRequest {
     BankReconciliationRequest {
         import,
         predecessors: Vec::new(),
@@ -65,7 +65,7 @@ fn close_request(h: &Harness, import: BankImportWitness) -> BankReconciliationRe
     }
 }
 
-fn close(
+pub(super) fn close(
     h: &mut Harness,
     request: BankReconciliationRequest,
     outstanding: Vec<BankOutstandingLeg>,

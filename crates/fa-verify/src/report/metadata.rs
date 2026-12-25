@@ -844,6 +844,10 @@ fn entry_info_with_shape<'a>(
         ),
         17 => match schema {
             Some((13, body)) => (period_creation_identity(&envelope.book_id, body)?, None),
+            Some((35, body)) => (
+                stored_identity::bank_self_confirmation(&envelope.book_id, body)?,
+                None,
+            ),
             _ => (key_identity, None),
         },
         _ => {
@@ -1643,10 +1647,11 @@ impl Schema {
             }
             // Existing REA controls, role/closing/FX declarations,
             // dimension values (17), requirements (18) and closes (19),
-            // Canon rule versions (20), deposit profiles (23) and rule runs
-            // without an entry (34) change neither the immutable account
-            // labels nor period boundaries.
-            5..=12 | 14 | 16..=20 | 23 | 34 => return Ok(()),
+            // Canon rule versions (20), deposit profiles (23), rule runs
+            // without an entry (34) and the bank self-confirmation setting
+            // (35) change neither the immutable account labels nor period
+            // boundaries.
+            5..=12 | 14 | 16..=20 | 23 | 34 | 35 => return Ok(()),
             _ => {
                 return Err(failed(
                     "schema_history",

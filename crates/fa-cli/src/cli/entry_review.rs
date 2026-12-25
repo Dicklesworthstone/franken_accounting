@@ -36,22 +36,39 @@ const MAX_ATTENTION_LINES: usize = 50;
 /// characters the screen spells out can't be copied from it: `<name>` stands
 /// in for it.
 pub(crate) fn command(command: &str, name: &str, flags: &str) -> String {
-    let printable = plain(name).replace("\\\\", "\\") == name;
-    let name = if printable { name } else { "<name>" };
+    let word = printed_name(name);
+    let dashed = word.is_some() && name.starts_with('-');
     let mut line = format!("fa {command}");
-    for word in [flags, if name.starts_with('-') { "--" } else { "" }] {
+    for word in [flags, if dashed { "--" } else { "" }] {
         if !word.is_empty() {
             line.push(' ');
             line.push_str(word);
         }
     }
     line.push(' ');
-    if !printable || fa_journal::refusal::command_word(name) == name {
-        line.push_str(name);
-    } else {
-        line.push_str(&super::bound_admission::quoted_argument(name));
-    }
+    line.push_str(word.as_deref().unwrap_or("<name>"));
     line
+}
+
+/// `name` as the value of a flag in a printed command, on the same terms. A
+/// name that starts with a dash would read as the next flag there.
+pub(crate) fn flag_name(name: &str) -> String {
+    printed_name(name)
+        .filter(|_| !name.starts_with('-'))
+        .unwrap_or_else(|| "<name>".into())
+}
+
+/// `name` as one word of a command, unless the screen spells out a character
+/// of it.
+fn printed_name(name: &str) -> Option<String> {
+    let printable = plain(name).replace("\\\\", "\\") == name;
+    printable.then(|| {
+        if fa_journal::refusal::command_word(name) == name {
+            name.to_string()
+        } else {
+            super::bound_admission::quoted_argument(name)
+        }
+    })
 }
 
 /// The entries of a plan of `total` this command shows: `--all`, or

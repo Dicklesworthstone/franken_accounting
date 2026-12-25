@@ -264,7 +264,7 @@ mod bank_draft {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn preview(f: &Fixture, args: &[&str], input: &str, expected: i32) -> Json {
+    pub(super) fn preview(f: &Fixture, args: &[&str], input: &str, expected: i32) -> Json {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -6442,6 +6442,8 @@ fn an_unlinked_import_recorded_before_its_statement_was_linked_retries_to_its_re
     assert_eq!(head(&f.book), recorded);
 }
 
+const RELEASE_REASON: &str = "the receipt belongs to another statement line";
+
 fn unmatch_args(confirmed: &Json) -> Vec<String> {
     let recorded = data(confirmed);
     vec![
@@ -6451,6 +6453,8 @@ fn unmatch_args(confirmed: &Json) -> Vec<String> {
         text(recorded, "match_vid").into(),
         "--digest".into(),
         text(recorded, "match_digest").into(),
+        "--reason".into(),
+        RELEASE_REASON.into(),
     ]
 }
 
@@ -6541,6 +6545,25 @@ fn explicit_unmatch_retains_history_retries_and_allows_a_fresh_confirmation() {
     assert_ne!(status, 0, "unmatch must be explicitly acknowledged");
     assert!(refusal.render().contains("--yes"));
     assert_eq!(head(&f.book), before);
+    let (status, refusal) = run(
+        &f.book,
+        &[
+            "bank",
+            "unmatch",
+            "--match",
+            text(data(&first), "match_vid"),
+            "--digest",
+            text(data(&first), "match_digest"),
+            "--yes",
+        ],
+    );
+    assert_ne!(status, 0, "a release says why the match was wrong");
+    assert!(
+        refusal.render().contains("--reason"),
+        "{}",
+        refusal.render()
+    );
+    assert_eq!(head(&f.book), before);
     let wrong_digest = "ab".repeat(32);
     let (status, _) = run(
         &f.book,
@@ -6551,6 +6574,8 @@ fn explicit_unmatch_retains_history_retries_and_allows_a_fresh_confirmation() {
             text(data(&first), "match_vid"),
             "--digest",
             &wrong_digest,
+            "--reason",
+            RELEASE_REASON,
             "--yes",
         ],
     );
@@ -8179,6 +8204,1114 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
         2,
         "pre-cutover adjustment proposal must reject 4 fractional digits: {}",
         bad_out.render()
+    );
+}
+
+/// One bank account's March, opened at zero: what each line moved, in cents,
+/// and the bank's own words for it.
+fn march_statement(lines: &[(i64, &str)]) -> String {
+    use std::fmt::Write as _;
+
+    let written = |cents: i64| {
+        let sign = if cents < 0 { "-" } else { "" };
+        format!("{sign}{}.{:02}", cents.abs() / 100, cents.abs() % 100)
+    };
+    let closing: i64 = lines.iter().map(|(cents, _)| cents).sum();
+    let mut csv = CSV_HEADER.to_string();
+    for (cents, words) in lines {
+        let side = if *cents < 0 { "DBIT" } else { "CRDT" };
+        writeln!(
+            csv,
+            "1,BANK-123,USD,2026-03-31,0.00,{},2026-03-10,2026-03-10,{side},{},Bank feed,{words}",
+            written(closing),
+            written(cents.abs()),
+        )
+        .unwrap();
+    }
+    csv
+}
+
+const WHY: (&str, &str) = (
+    "<why this cash explains the line>",
+    "the remittance advice names these receipts",
+);
+const SECOND_PERSON: (&str, &str) = ("<confirmer>", "controller");
+
+/// A printed command as its reader types it: the placeholders filled in and
+/// the quotes taken off. [`run`] adds `fa` and `--json` itself.
+fn typed(command: &str, filled: &[(&str, &str)]) -> Vec<String> {
+    let mut command = command.strip_prefix("fa ").expect(command).to_string();
+    for (placeholder, value) in filled {
+        assert!(command.contains(placeholder), "{placeholder} in {command}");
+        command = command.replace(placeholder, value);
+    }
+    assert!(!command.contains('<'), "nothing is left open in {command}");
+    let mut words = Vec::new();
+    for (index, part) in command.split('"').enumerate() {
+        if index % 2 == 1 {
+            words.push(part.to_string());
+        } else {
+            words.extend(part.split_ascii_whitespace().map(str::to_string));
+        }
+    }
+    words.retain(|word| word != "--json");
+    words
+}
+
+fn run_typed(book: &Path, command: &str, filled: &[(&str, &str)]) -> (i32, Json) {
+    let words = typed(command, filled);
+    run(book, &words.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn obey(book: &Path, command: &str, filled: &[(&str, &str)]) -> Json {
+    let (status, output) = run_typed(book, command, filled);
+    assert_eq!(status, 0, "{command}: {}", output.render());
+    output
+}
+
+fn bank_match(book: &Path, manifest: &str) -> Json {
+    ok_privileged(book, &["bank", "match", "--import", manifest])
+}
+
+/// What the report offers for the open line at `index`.
+fn offered(matched: &Json, index: usize) -> &Json {
+    let line = &rows(data(matched), "proposals")[index];
+    assert_eq!(text(line, "status"), "unmatched", "{}", line.render());
+    line.get("suggestions").expect("an open line")
+}
+
+/// The one selection that `offered` prints a command for.
+fn only_command<'a>(offered: &'a Json, key: &str) -> &'a str {
+    let [only] = rows(offered, key) else {
+        panic!("one {key}: {}", offered.render());
+    };
+    text(only, "proposal_command")
+}
+
+/// The recorded proposal of a `bank propose`.
+fn proposal(recorded: &Json) -> &Json {
+    assert_eq!(text(recorded, "event"), "bank_proposal_recorded");
+    data(recorded).get("proposal").expect("the proposal")
+}
+
+/// The matches of a confirmed proposal, each selected by a person.
+fn selected_matches(confirmed: &Json) -> &[Json] {
+    assert_eq!(text(confirmed, "event"), "bank_proposal_confirmed");
+    let matches = rows(data(confirmed), "matches");
+    for one in matches {
+        assert_eq!(text(one, "method"), "person_selected");
+        assert_eq!(one.get("entry_ref"), Some(&Json::Null));
+    }
+    matches
+}
+
+fn propose_and_confirm(f: &Fixture, command: &str) -> Json {
+    let recorded = obey(&f.book, command, &[WHY]);
+    let confirmation = text(proposal(&recorded), "confirmation_command");
+    obey(&f.book, confirmation, &[SECOND_PERSON])
+}
+
+fn selection(confirmed: &Json) -> &Json {
+    confirmed.get("selection").expect("a selected match")
+}
+
+/// Each leg of a selected match: the whole leg, and the part its line takes.
+fn parts(confirmed: &Json) -> Vec<(&str, &str)> {
+    rows(selection(confirmed), "legs")
+        .iter()
+        .map(|leg| (text(leg, "leg_amount"), text(leg, "amount")))
+        .collect()
+}
+
+/// A month as banks write it: one line in the ledger's words, one payment in
+/// the bank's, three receipts paid in as one deposit, and a card payout short
+/// by the processor's fee. Every command but the payout's is the printed one,
+/// and no entry is reworded to please the statement.
+#[test]
+fn a_statement_with_different_text_a_batch_deposit_and_a_fee_reconciles() {
+    let f = Fixture::new();
+    f.post("sale", "2026-03-09", "debit", "150.00", "SALE-1");
+    f.post(
+        "chairs",
+        "2026-03-09",
+        "credit",
+        "61.20",
+        "Office chairs inv 88",
+    );
+    f.post("receipt-1", "2026-03-08", "debit", "20.00", "RCPT 41");
+    f.post("receipt-2", "2026-03-09", "debit", "30.00", "RCPT 42");
+    f.post("receipt-3", "2026-03-09", "debit", "45.50", "RCPT 43");
+    let cards = f.post("cards", "2026-03-10", "debit", "100.00", "CARD SALES 0310");
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[
+            (15_000, "SALE-1"),
+            (-6_120, "ACH DEBIT ACME CHAIRS 0088"),
+            (9_550, "COUNTER DEPOSIT 7731"),
+            (9_750, "MERCHANT PAYOUT 5512"),
+        ]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let money = ok(&f.book, &["tb", "--period", "FY2026-P03"]);
+    let matched = bank_match(&f.book, manifest);
+    assert_eq!(integer(data(&matched), "proposed_count"), 1);
+    confirm_selection(&f.book, &confirmation_args(&matched, 0, "controller"));
+
+    // The same payment in the bank's words.
+    let chairs = offered(&matched, 1);
+    assert_eq!(integer(chairs, "same_amount_count"), 1);
+    let why_not = rows(chairs, "same_amount")[0].get("why_not_exact").unwrap();
+    for words in ["ACH DEBIT ACME CHAIRS 0088", "Office chairs inv 88"] {
+        assert!(why_not.render().contains(words), "{}", why_not.render());
+    }
+    let recorded = obey(&f.book, only_command(chairs, "same_amount"), &[WHY]);
+    let chairs = proposal(&recorded);
+    assert!(chairs.get("reason").unwrap().render().contains(WHY.1));
+    assert_eq!(text(&rows(chairs, "lines")[0], "amount"), "-61.20 USD");
+    assert_eq!(text(&rows(chairs, "legs")[0], "amount"), "-61.20 USD");
+    let waiting = bank_match(&f.book, manifest);
+    assert_eq!(
+        rows(data(&waiting), "open_proposals"),
+        std::slice::from_ref(chairs)
+    );
+    assert_eq!(
+        integer(data(&waiting), "confirmed_count"),
+        1,
+        "a proposal matches nothing by itself"
+    );
+    let confirmation = text(chairs, "confirmation_command");
+    let confirmed = obey(&f.book, confirmation, &[SECOND_PERSON]);
+    let [chairs_match] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(parts(chairs_match), [("-61.20 USD", "-61.20 USD")]);
+
+    // Three receipts, paid in together.
+    let deposit = offered(&matched, 2);
+    assert_eq!(integer(deposit, "same_amount_count"), 0);
+    assert_eq!(text(deposit, "combination_search"), "unique");
+    assert_eq!(integer(deposit, "combination_count"), 1);
+    let confirmed = propose_and_confirm(&f, only_command(deposit, "combinations"));
+    let [deposit_match] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    let mut receipts = parts(deposit_match);
+    receipts.sort_unstable();
+    let receipt = |amount| (amount, amount);
+    assert_eq!(
+        receipts,
+        ["20.00 USD", "30.00 USD", "45.50 USD"].map(receipt)
+    );
+    assert_eq!(
+        data(&ok(&f.book, &["tb", "--period", "FY2026-P03"])).get("rows"),
+        data(&money).get("rows"),
+        "a match posts nothing"
+    );
+
+    // The payout names no receipt and is 2.50 short. The refusal says so to
+    // the cent; the fee is posted from its own evidence, not assumed.
+    let payout = &rows(data(&matched), "proposals")[3];
+    let line = integer(payout, "line_ordinal").to_string();
+    let payout = offered(&matched, 3);
+    assert_eq!(integer(payout, "same_amount_count"), 0);
+    let cash_leg = |posted: &Json| format!("{}:0", text(data(posted), "vid"));
+    let sales = cash_leg(&cards);
+    let mut propose = vec![
+        "bank", "propose", "--import", manifest, "--line", &line, "--reason", WHY.1, "--entry",
+        &sales,
+    ];
+    let before = head(&f.book);
+    let (status, refused) = run_privileged(&f.book, &propose);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-168");
+    let message = text(data(&refused), "message");
+    for amount in ["97.50 USD", "100.00 USD", "-2.50 USD is unexplained"] {
+        assert!(message.contains(amount), "{message}");
+    }
+    let close = |f: &Fixture| {
+        let args = reconciliation_args(manifest, head(&f.book));
+        run_privileged(
+            &f.book,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    let (status, open) = close(&f);
+    assert_eq!(status, 3, "a line is still open: {}", open.render());
+    assert_eq!(head(&f.book), before);
+    let fee = cash_leg(&f.post(
+        "fee",
+        "2026-03-10",
+        "credit",
+        "2.50",
+        "Card processor fee 0310",
+    ));
+    propose.extend(["--entry", &fee]);
+    let recorded = ok_privileged(&f.book, &propose);
+    let confirmation = text(proposal(&recorded), "confirmation_command");
+    let confirmed = obey(&f.book, confirmation, &[SECOND_PERSON]);
+    let [payout_match] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(
+        parts(payout_match),
+        [("100.00 USD", "100.00 USD"), ("-2.50 USD", "-2.50 USD")]
+    );
+
+    let (status, closed) = close(&f);
+    assert_eq!(status, 0, "{}", closed.render());
+    let record = data(&closed).get("reconciliation").unwrap();
+    assert_eq!(text(record, "scope"), "exact_statement_close");
+    assert_eq!(text(record, "cash_balance"), "281.80 USD");
+    assert_eq!(rows(record, "matches").len(), 4);
+    let status = ok(&f.book, &["bank", "reconciliation", "--import", manifest]);
+    assert_eq!(text(data(&status), "reconciled_through"), "2026-03-31");
+    let verified = reconciliation_state(&status);
+    assert_eq!(
+        verified.get("historical_claim_verified"),
+        Some(&Json::Bool(true))
+    );
+    for claim in [record, verified.get("reconciliation").unwrap()] {
+        assert_eq!(integer(claim, "selected_matches"), 3);
+        assert_eq!(integer(claim, "self_confirmed_matches"), 0);
+    }
+}
+
+/// A March with one line in the bank's words, whose payment the operator has
+/// selected. It returns the import and the recorded proposal.
+fn selected_payment(f: &Fixture) -> (String, Json) {
+    f.post("sale", "2026-03-09", "debit", "150.00", "SALE-1");
+    f.post(
+        "chairs",
+        "2026-03-09",
+        "credit",
+        "61.20",
+        "Office chairs inv 88",
+    );
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[(15_000, "SALE-1"), (-6_120, "ACH DEBIT ACME CHAIRS 0088")]),
+    );
+    let manifest = text(data(&imported), "manifest_oid").to_string();
+    let matched = bank_match(&f.book, &manifest);
+    let command = only_command(offered(&matched, 1), "same_amount");
+    let recorded = obey(&f.book, command, &[WHY]);
+    (manifest, recorded)
+}
+
+#[test]
+fn neither_the_proposer_nor_an_agent_can_confirm_a_selected_match() {
+    let f = Fixture::new();
+    let (manifest, recorded) = selected_payment(&f);
+    let chairs = proposal(&recorded);
+    let vid_of = |name| format!("{:032x}", fa_model::principal_vid(name).0);
+    assert_eq!(text(chairs, "proposer"), vid_of("operator"));
+    let confirmation = text(chairs, "confirmation_command");
+    let before = head(&f.book);
+
+    let itself = [("<confirmer>", "operator")];
+    let (status, refused) = run_typed(&f.book, confirmation, &itself);
+    assert_eq!(status, 7, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-008");
+    assert!(
+        text(data(&refused), "fix").contains("fa bank self-confirmation --allow true"),
+        "a book kept by one person learns its way out: {}",
+        refused.render()
+    );
+
+    let agent = LaunchAuthority::new(
+        f.book.clone(),
+        None,
+        "reconciliation-preparer",
+        LaunchProfile::Agent,
+        &["read", "post", "reconcile"],
+    )
+    .unwrap();
+    let payment = &rows(chairs, "legs")[0];
+    let payment = format!(
+        "{}:{}",
+        text(payment.get("entry_ref").unwrap(), "vid"),
+        integer(payment, "leg_ordinal")
+    );
+    let confirm = ["bank", "confirm", "--proposal", text(chairs, "proposal")];
+    let propose = [
+        "bank", "propose", "--import", &manifest, "--line", "2", "--entry", &payment, "--reason",
+        WHY.1,
+    ];
+    for (words, refusal) in [(&confirm[..], "FA-REF-008"), (&propose[..], "FA-REF-013")] {
+        let mut args: Vec<_> = words.iter().map(|word| (*word).to_string()).collect();
+        args.push("--json".into());
+        let files = Files {
+            cwd: Some(f.dir.clone()),
+            stdin: Stdin::Missing,
+        };
+        let (status, captured) = fa_with_authority(&args, files, &agent, true);
+        assert_eq!(status, 7, "{captured:?}");
+        let refused = json::parse(captured.stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(text(data(&refused), "refusal_id"), refusal);
+        assert!(
+            !captured.stdout.contains("ACME"),
+            "a refusal quotes no statement: {captured:?}"
+        );
+    }
+
+    // A cent less than the line is no match, whoever proposes it.
+    let short = format!("{payment}=61.19 USD");
+    let mut off_by_a_cent = propose;
+    off_by_a_cent[7] = &short;
+    let (status, refused) = run_privileged(&f.book, &off_by_a_cent);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-168");
+    assert!(text(data(&refused), "message").contains("0.01 USD is unexplained"));
+    assert_eq!(head(&f.book), before, "no refusal wrote anything");
+
+    let confirmed = obey(&f.book, confirmation, &[SECOND_PERSON]);
+    let [chairs_match] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(text(chairs_match, "proposer"), vid_of("operator"));
+    assert_eq!(text(chairs_match, "confirmed_by"), vid_of("controller"));
+    assert_eq!(
+        selection(chairs_match).get("self_confirmed_under"),
+        Some(&Json::Null)
+    );
+    let recorded_at = head(&f.book);
+    let again = obey(&f.book, confirmation, &[SECOND_PERSON]);
+    assert_eq!(
+        data(&again).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(data(&again).get("matches"), data(&confirmed).get("matches"));
+    assert_eq!(head(&f.book), recorded_at);
+}
+
+/// The bank showed a cheque come and go after the books had taken it back, and
+/// a payment whose entry was replaced. Equal words alone match neither: the
+/// month closes with the cheque as the two movements it was, and with the
+/// entry that took the other's place.
+#[test]
+fn a_returned_deposit_and_a_replaced_payment_reconcile_by_the_printed_commands() {
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"6000","name":"Expenses","type":"Expense","unit":"USD"},{"code":"6100","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    f.post("sale", "2026-03-09", "debit", "150.00", "SALE-1");
+    let vid = |said: &Json| text(data(said), "vid").to_string();
+    let cheque = vid(&f.post("cheque", "2026-03-10", "debit", "60.00", "CHEQUE 118"));
+    let taken_back = vid(&ok(
+        &f.book,
+        &[
+            "reverse",
+            &cheque,
+            "--reason",
+            "Other",
+            "--description",
+            "the bank returned the cheque",
+        ],
+    ));
+    let rent = vid(&f.post("rent", "2026-03-10", "credit", "40.00", "RENT MARCH"));
+    let corrected = f.file(
+        "rent-again.json",
+        r#"{"legs":[{"side":"credit","account":"1000","amount":"40.00 USD","memo":"RENT MARCH"},{"side":"debit","account":"6100","amount":"40.00 USD"}]}"#,
+    );
+    ok(
+        &f.book,
+        &[
+            "replace",
+            &rent,
+            "--reason",
+            "WrongAccount",
+            "--intent",
+            &corrected,
+            "--evidence",
+            &f.evidence,
+        ],
+    );
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[
+            (15_000, "SALE-1"),
+            (6_000, "CHEQUE 118"),
+            (-6_000, "RETURNED CHEQUE"),
+            (-4_000, "RENT MARCH"),
+        ]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    confirm_selection(&f.book, &confirmation_args(&matched, 0, "controller"));
+
+    let line = |index: usize| &rows(data(&matched), "proposals")[index];
+    let only_leg = |index: usize| {
+        let offered = line(index).get("suggestions").expect("an open line");
+        let [leg] = rows(offered, "same_amount") else {
+            panic!("one way to match: {}", offered.render());
+        };
+        leg
+    };
+    let entry = |leg: &Json| text(leg.get("entry_ref").unwrap(), "vid").to_string();
+    // The words agree, and nothing offers the match that would be refused.
+    assert_eq!(line(1).get("confirmation_command"), Some(&Json::Null));
+    assert_eq!(entry(only_leg(1)), cheque);
+    assert_eq!(text(only_leg(1), "reversed_by"), taken_back);
+    let why_not = only_leg(1).get("why_not_exact").unwrap().render();
+    assert!(why_not.contains("the entry was reversed"), "{why_not}");
+    assert_eq!(entry(only_leg(2)), taken_back);
+    assert_eq!(only_leg(2).get("reversed_by"), Some(&Json::Null));
+    let now = entry(only_leg(3));
+    assert_ne!(now, rent, "the entry that took its place explains the line");
+    assert_eq!(only_leg(3).get("reversed_by"), Some(&Json::Null));
+
+    let before = head(&f.book);
+    for index in [1, 3] {
+        let exact = confirmation_args(&matched, index, "controller");
+        let exact: Vec<_> = exact.iter().map(String::as_str).collect();
+        let (status, refused) = run_privileged(&f.book, &exact);
+        assert_eq!(status, 3, "{}", refused.render());
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-168");
+    }
+    assert_eq!(head(&f.book), before);
+
+    for index in [1, 2, 3] {
+        let command = text(only_leg(index), "proposal_command");
+        let recorded = obey(&f.book, command, &[WHY]);
+        let [leg] = rows(proposal(&recorded), "legs") else {
+            panic!("one leg: {}", recorded.render());
+        };
+        assert_eq!(leg.get("reversed_by"), only_leg(index).get("reversed_by"));
+        let confirmation = text(proposal(&recorded), "confirmation_command");
+        let confirmed = obey(&f.book, confirmation, &[SECOND_PERSON]);
+        assert_eq!(selected_matches(&confirmed).len(), 1);
+    }
+    let args = reconciliation_args(manifest, head(&f.book));
+    let closed = reconcile_selection(&f.book, &args);
+    let record = data(&closed).get("reconciliation").unwrap();
+    assert_eq!(text(record, "scope"), "exact_statement_close");
+    assert_eq!(text(record, "cash_balance"), "110.00 USD");
+    assert_eq!(rows(record, "matches").len(), 4);
+    assert_eq!(integer(record, "selected_matches"), 3);
+    // Only the replaced entry and what reversed it are left, and say so.
+    let after = bank_match(&f.book, manifest);
+    let mut left: Vec<_> = rows(data(&after), "outstanding").iter().collect();
+    left.sort_by_key(|leg| entry(leg) != rent);
+    let [original, reversal] = left[..] else {
+        panic!("two legs: {}", after.render());
+    };
+    assert_eq!(entry(original), rent);
+    assert_eq!(text(original, "reversed_by"), entry(reversal));
+    assert_eq!(reversal.get("reversed_by"), Some(&Json::Null));
+}
+
+/// A book that keeps its cash by fund books one card payout as two cash legs of
+/// one entry. The bank shows one line, and both legs together explain it.
+#[test]
+fn one_payout_for_two_funds_is_matched_to_both_cash_legs_of_its_entry() {
+    let f = Fixture::new();
+    for (code, name) in [("GEN", "General"), ("ROOF", "Roof appeal")] {
+        ok(&f.book, &["dimension", "add", "fund", code, "--name", name]);
+    }
+    let gifts = f.file(
+        "gifts.json",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"gifts","legs":[{"side":"debit","account":"1000","amount":"60.00 USD","memo":"Card gifts","dimensions":{"fund":"GEN"}},{"side":"debit","account":"1000","amount":"40.00 USD","memo":"Card gifts","dimensions":{"fund":"ROOF"}},{"side":"credit","account":"4000","amount":"60.00 USD","dimensions":{"fund":"GEN"}},{"side":"credit","account":"4000","amount":"40.00 USD","dimensions":{"fund":"ROOF"}}]}"#,
+    );
+    let posted = ok(
+        &f.book,
+        &["post", "--intent", &gifts, "--evidence", &f.evidence],
+    );
+    let entry = text(data(&posted), "vid");
+    let statement = march_statement(&[(10_000, "PAYOUT 7731")]);
+    let imported = f.import("march.csv", "csv", &statement);
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    let payout = offered(&matched, 0);
+    assert_eq!(text(payout, "combination_search"), "unique");
+    let command = only_command(payout, "combinations");
+    for leg in 0..2 {
+        assert!(command.contains(&format!("{entry}:{leg}")), "{command}");
+    }
+    let confirmed = propose_and_confirm(&f, command);
+    let [payout] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    let mut funds = parts(payout);
+    funds.sort_unstable();
+    assert_eq!(
+        funds,
+        [("40.00 USD", "40.00 USD"), ("60.00 USD", "60.00 USD")]
+    );
+    let args = reconciliation_args(manifest, head(&f.book));
+    let closed = reconcile_selection(&f.book, &args);
+    let record = data(&closed).get("reconciliation").unwrap();
+    assert_eq!(text(record, "scope"), "exact_statement_close");
+    assert_eq!(text(record, "cash_balance"), "100.00 USD");
+    assert_eq!(integer(record, "selected_matches"), 1);
+}
+
+/// Cheques clear when their payees bank them. The report finds the cash behind
+/// a late line and prints the way: the wider window where the words agree, and
+/// a person's selection where they do not.
+#[test]
+fn a_cheque_that_cleared_weeks_later_is_named_with_the_command_that_matches_it() {
+    let f = Fixture::new();
+    let vid = |said: &Json| text(data(said), "vid").to_string();
+    let rent = vid(&f.post("rent", "2026-03-01", "credit", "40.00", "CHEQUE 118"));
+    let repair = vid(&f.post("repair", "2026-03-02", "credit", "25.00", "Roof repair"));
+    // Same amount as the rent, inside the window, for another payee.
+    f.post("fuel", "2026-03-10", "credit", "40.00", "FUEL");
+    f.post("sale", "2026-03-10", "debit", "150.00", "SALE-1");
+    let statement = march_statement(&[
+        (15_000, "SALE-1"),
+        (-4_000, "CHEQUE 118"),
+        (-2_500, "CHQ 0000119"),
+        (-1_000, "UNKNOWN"),
+    ]);
+    let imported = f.import("march.csv", "csv", &statement);
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    let named = |leg: &Json| text(leg.get("entry_ref").unwrap(), "vid").to_string();
+    let why_not = |leg: &Json| leg.get("why_not_exact").unwrap().render();
+
+    let late = offered(&matched, 1);
+    let [cheque, fuel] = rows(late, "same_amount") else {
+        panic!("the cheque and the fuel: {}", late.render());
+    };
+    assert_eq!(named(cheque), rent);
+    assert_eq!(integer(cheque, "date_delta_days"), 9);
+    let why = why_not(cheque);
+    assert!(
+        why.contains("9 days away and the date window is 3"),
+        "{why}"
+    );
+    assert!(!why.contains("reference differs"), "{why}");
+    assert_eq!(cheque.get("proposal_command"), Some(&Json::Null));
+    assert!(why_not(fuel).contains("reference differs"));
+    assert_eq!(fuel.get("match_command"), Some(&Json::Null));
+
+    // The bank gave the roofer's cheque its own words, so no window helps.
+    let [roof] = rows(offered(&matched, 2), "same_amount") else {
+        panic!("one leg: {}", matched.render());
+    };
+    assert_eq!(named(roof), repair);
+    assert_eq!(roof.get("match_command"), Some(&Json::Null));
+    let why = why_not(roof);
+    assert!(why.contains("8 days away"), "{why}");
+    assert!(why.contains("reference differs"), "{why}");
+    assert_eq!(integer(offered(&matched, 3), "same_amount_count"), 0);
+
+    let confirmed = propose_and_confirm(&f, text(roof, "proposal_command"));
+    assert_eq!(selected_matches(&confirmed).len(), 1);
+    // The printed command carries its own grant.
+    let wider = obey(&f.book, text(cheque, "match_command"), &[]);
+    let exact = &rows(data(&wider), "proposals")[1];
+    assert_eq!(text(exact, "status"), "proposed", "{}", exact.render());
+    assert_eq!(named(exact), rent);
+    let confirmed = obey(
+        &f.book,
+        &format!("{} --as controller", text(exact, "confirmation_command")),
+        &[],
+    );
+    assert_eq!(text(&confirmed, "event"), "bank_match_confirmed");
+
+    // Matched cash is offered to no other line, whatever its date.
+    let after = bank_match(&f.book, manifest);
+    for (index, status) in ["proposed", "confirmed", "confirmed", "unmatched"]
+        .into_iter()
+        .enumerate()
+    {
+        let line = &rows(data(&after), "proposals")[index];
+        assert_eq!(text(line, "status"), status, "{}", line.render());
+    }
+}
+
+/// An agent may not write to trunk or reopen the statement. It reads what might
+/// fit, records its choice in its own draft, and a person confirms it there.
+#[test]
+fn an_agents_selected_match_is_recorded_in_a_draft_and_never_on_trunk() {
+    let f = Fixture::new();
+    close_run::register_bank(&f, "OPERATING", "1000");
+    for (key, amount, words) in [
+        ("chairs", "61.20", "Office chairs inv 88"),
+        ("hosting", "19.99", "Hosting, March"),
+    ] {
+        f.post(key, "2026-03-09", "credit", amount, words);
+    }
+    let statement = march_statement(&[
+        (-6_120, "ACH DEBIT ACME CHAIRS 0088"),
+        (-1_999, "SUBSCRIPTION 4471"),
+    ]);
+    let imported = f.import("march.csv", "csv", &statement);
+    let manifest = text(data(&imported), "manifest_oid");
+    let token = f.dir.join("reconciler.token");
+    let token = token.to_str().unwrap();
+    let mut issue = vec![
+        "capability",
+        "issue",
+        "--holder",
+        "reconciler",
+        "--profile",
+        "agent",
+        "--grant",
+        "issue_capability",
+        "--out",
+        token,
+    ];
+    for op in ["read", "post", "reconcile"] {
+        issue.extend(["--op", op, "--grant", op]);
+    }
+    ok(&f.book, &issue);
+    let agent = |words: &[&str]| {
+        let mut args = vec!["--token", token];
+        args.extend(words);
+        run(&f.book, &args)
+    };
+    let done = |words: &[&str]| {
+        let (status, output) = agent(words);
+        assert_eq!(status, 0, "{words:?}: {}", output.render());
+        output
+    };
+    for draft in ["march", "second-thoughts"] {
+        done(&["draft", "new", draft]);
+    }
+    let money = ok(&f.book, &["tb", "--period", "FY2026-P03"]);
+
+    // The preview reads the agent's own copy of the statement. The book holds
+    // the same interpretation, so each line comes with a command that works.
+    let select = ["--bank-format", "csv", "--instrument", "OPERATING"];
+    let preview = |draft: &str| {
+        let mut args = select.to_vec();
+        args.extend(["--draft", draft, "--token", token]);
+        bank_draft::preview(&f, &args, &statement, 0)
+    };
+    let review = preview("march");
+    assert_eq!(text(data(&review), "manifest_oid"), manifest);
+    let chairs = only_command(offered(&review, 0), "same_amount");
+    assert!(chairs.contains("--draft march"), "{chairs}");
+    assert!(!chairs.contains("--grant"), "{chairs}");
+    let elsewhere = preview("second-thoughts");
+    let hosting = only_command(offered(&elsewhere, 1), "same_amount");
+    let propose = |command: &str| {
+        let words = typed(command, &[WHY]);
+        done(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+
+    // The same selection without the draft would write to trunk.
+    let words = typed(chairs, &[WHY]);
+    let on_trunk: Vec<_> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| !["--draft", "march"].contains(word))
+        .collect();
+    let before = head(&f.book);
+    let (status, refused) = agent(&on_trunk);
+    assert_eq!(status, 7, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-013");
+    assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
+
+    let recorded = propose(chairs);
+    let chairs = proposal(&recorded);
+    let vid_of = |name| format!("{:032x}", fa_model::principal_vid(name).0);
+    assert_eq!(text(chairs, "draft"), "march");
+    assert_eq!(chairs.get("document_oid"), Some(&Json::Null));
+    assert_eq!(text(chairs, "proposer"), vid_of("reconciler"));
+    let again = propose(only_command(offered(&review, 0), "same_amount"));
+    assert_eq!(
+        data(&again).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(proposal(&again), chairs);
+
+    // Nothing is matched, and the draft shows what waits.
+    let matched = bank_match(&f.book, manifest);
+    assert_eq!(integer(data(&matched), "confirmed_count"), 0);
+    assert_eq!(
+        rows(data(&matched), "open_proposals"),
+        std::slice::from_ref(chairs)
+    );
+    let shown = ok(&f.book, &["draft", "show", "march"]);
+    let [waiting] = rows(data(&shown), "bank_proposals") else {
+        panic!("one proposal: {}", shown.render());
+    };
+    for key in ["proposal", "proposal_digest", "reason", "legs"] {
+        assert_eq!(waiting.get(key), chairs.get(key), "{key}");
+    }
+    assert_eq!(
+        rows(waiting, "lines")[0].get("line_ordinal"),
+        Some(&Json::Null),
+        "a draft review does not open the statement"
+    );
+    assert_eq!(
+        data(&shown).get("source_digest"),
+        Some(&Json::Null),
+        "there is nothing to promote"
+    );
+    let before = head(&f.book);
+    let promote = [
+        "draft",
+        "promote",
+        "march",
+        "--as",
+        "controller",
+        "--grant",
+        "approve",
+        "--yes",
+    ];
+    let (status, refused) = run(&f.book, &promote);
+    assert_ne!(status, 0, "{}", refused.render());
+    assert!(text(data(&refused), "message").contains("proposes bank matches"));
+    let confirm = ["bank", "confirm", "--proposal", text(chairs, "proposal")];
+    let (status, refused) = agent(&confirm);
+    assert_eq!(status, 7, "{}", refused.render());
+    assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
+
+    // A person confirms the draft's proposal like any other.
+    let confirmation = text(chairs, "confirmation_command");
+    let confirmed = obey(&f.book, confirmation, &[SECOND_PERSON]);
+    let [chairs_match] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(text(chairs_match, "proposer"), vid_of("reconciler"));
+    assert_eq!(text(chairs_match, "confirmed_by"), vid_of("controller"));
+
+    // The active match does not stop the agent from proposing the next line,
+    // and a discarded draft takes its proposal with it.
+    let recorded = propose(hosting);
+    let hosting = proposal(&recorded);
+    done(&["draft", "discard", "second-thoughts"]);
+    let before = head(&f.book);
+    let withdrawn = text(hosting, "confirmation_command");
+    let (status, refused) = run_typed(&f.book, withdrawn, &[SECOND_PERSON]);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert!(text(data(&refused), "message").contains("`second-thoughts` was discarded"));
+    assert_eq!(head(&f.book), before);
+    let matched = bank_match(&f.book, manifest);
+    assert!(rows(data(&matched), "open_proposals").is_empty());
+    let shown = ok(&f.book, &["draft", "show", "second-thoughts"]);
+    let [left] = rows(data(&shown), "bank_proposals") else {
+        panic!("what was proposed stays on record: {}", shown.render());
+    };
+    assert_eq!(left.get("confirmation_command"), Some(&Json::Null));
+
+    // Discarding the other draft does not undo what a person confirmed.
+    done(&["draft", "discard", "march"]);
+    let matched = bank_match(&f.book, manifest);
+    assert_eq!(integer(data(&matched), "confirmed_count"), 1);
+    assert_eq!(
+        data(&ok(&f.book, &["tb", "--period", "FY2026-P03"])).get("rows"),
+        data(&money).get("rows"),
+        "no proposal and no match posts anything"
+    );
+}
+
+/// The setting is the book's own record: absent at first, given with a reason,
+/// taken back when a second person arrives. Each match says which rule it was
+/// confirmed under, and the statement close counts them apart.
+#[test]
+fn a_one_person_book_confirms_its_own_selection_only_under_the_book_setting_and_it_is_counted() {
+    let f = Fixture::new();
+    f.post("till", "2026-03-10", "debit", "20.00", "Till 10 March");
+    f.post("rent", "2026-03-10", "debit", "75.00", "Sublet, March");
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[(2_000, "CASH PAID IN 22"), (7_500, "BANK GIRO CREDIT 9")]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    let commands = [0, 1].map(|index| {
+        let command = only_command(offered(&matched, index), "same_amount");
+        let recorded = obey(&f.book, command, &[WHY]);
+        text(proposal(&recorded), "confirmation_command").to_string()
+    });
+    let itself = [("<confirmer>", "operator")];
+    let setting = |args: &[&str]| {
+        let mut words = vec!["bank", "self-confirmation"];
+        words.extend(args);
+        ok(&f.book, &words)
+    };
+    let refused_alone = |command: &str| {
+        let before = head(&f.book);
+        let (status, refused) = run_typed(&f.book, command, &itself);
+        assert_eq!(status, 7, "{}", refused.render());
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-008");
+        assert_eq!(head(&f.book), before);
+    };
+
+    let none = setting(&[]);
+    assert_eq!(text(&none, "event"), "bank_self_confirmations");
+    assert_eq!(data(&none).get("allowed"), Some(&Json::Bool(false)));
+    assert!(rows(data(&none), "settings").is_empty());
+    refused_alone(&commands[0]);
+
+    let alone = ["--allow", "true", "--reason", "one person keeps this book"];
+    let allowed = setting(&alone);
+    assert_eq!(text(&allowed, "event"), "bank_self_confirmation_recorded");
+    let control = data(&allowed).get("setting").unwrap();
+    assert!(control.get("reason").unwrap().render().contains(alone[3]));
+    let allowed_at = head(&f.book);
+    let repeated = setting(&alone);
+    assert_eq!(
+        data(&repeated).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(head(&f.book), allowed_at);
+
+    let confirmed = obey(&f.book, &commands[0], &itself);
+    let [till] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(till.get("proposer"), till.get("confirmed_by"));
+    assert_eq!(
+        selection(till).get("self_confirmed_under"),
+        control.get("control_entry")
+    );
+
+    setting(&["--allow", "false", "--reason", "a bookkeeper joined"]);
+    refused_alone(&commands[1]);
+    let confirmed = obey(&f.book, &commands[1], &[SECOND_PERSON]);
+    let [rent] = selected_matches(&confirmed) else {
+        panic!("one line: {}", confirmed.render());
+    };
+    assert_eq!(
+        selection(rent).get("self_confirmed_under"),
+        Some(&Json::Null)
+    );
+    let settings = setting(&[]);
+    assert_eq!(data(&settings).get("allowed"), Some(&Json::Bool(false)));
+    assert_eq!(rows(data(&settings), "settings").len(), 2);
+    let then = setting(&["--as-known-at", &allowed_at.to_string()]);
+    assert_eq!(data(&then).get("allowed"), Some(&Json::Bool(true)));
+    assert_eq!(rows(data(&then), "settings"), std::slice::from_ref(control));
+
+    let closed = reconcile_selection(&f.book, &reconciliation_args(manifest, head(&f.book)));
+    let record = data(&closed).get("reconciliation").unwrap();
+    let status = ok(&f.book, &["bank", "reconciliation", "--import", manifest]);
+    let verified = reconciliation_state(&status).get("reconciliation").unwrap();
+    for claim in [record, verified] {
+        assert_eq!(rows(claim, "matches").len(), 2);
+        assert_eq!(integer(claim, "selected_matches"), 2);
+        assert_eq!(
+            integer(claim, "self_confirmed_matches"),
+            1,
+            "taking the setting back does not rewrite what rested on it"
+        );
+    }
+}
+
+/// One customer cheque that the bank credited in two parts, here named last
+/// part first. Releasing one part frees that part of the leg and nothing else,
+/// and both the match and its release stay in the history.
+#[test]
+fn undoing_a_match_keeps_its_history_and_frees_its_legs() {
+    let f = Fixture::new();
+    let cheque = f.post("cheque", "2026-03-10", "debit", "100.00", "Cheque Oak Ltd");
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[(6_000, "CHQ PART 1 OF 2"), (4_000, "CHQ PART 2 OF 2")]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    for index in [0, 1] {
+        assert_eq!(integer(offered(&matched, index), "same_amount_count"), 0);
+    }
+    let leg = format!("{}:0", text(data(&cheque), "vid"));
+    let recorded = ok_privileged(
+        &f.book,
+        &[
+            "bank", "propose", "--import", manifest, "--line", "2", "--line", "1", "--entry", &leg,
+            "--reason", WHY.1,
+        ],
+    );
+    let old_command = text(proposal(&recorded), "confirmation_command");
+    let confirmed = obey(&f.book, old_command, &[SECOND_PERSON]);
+    let [first, second] = selected_matches(&confirmed) else {
+        panic!("two lines: {}", confirmed.render());
+    };
+    assert_eq!(parts(first), [("100.00 USD", "60.00 USD")]);
+    assert_eq!(parts(second), [("100.00 USD", "40.00 USD")]);
+    let confirmed_at = head(&f.book);
+
+    let mut release = unmatch_args(&Json::Obj(vec![("data".into(), first.clone())]));
+    release.push("--yes".into());
+    let released = ok(
+        &f.book,
+        &release.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let released = data(&released);
+    let released_at = head(&f.book);
+    let history = |extra: &[&str]| {
+        let mut words = vec!["bank", "history", "--import", manifest];
+        words.extend(extra);
+        ok(&f.book, &words)
+    };
+    let kept = history(&[]);
+    let kept = data(&kept);
+    assert_eq!(integer(kept, "confirmation_count"), 2);
+    assert_eq!(integer(kept, "active_count"), 1);
+    assert_eq!(
+        rows(kept, "active")[0].get("match_vid"),
+        second.get("match_vid")
+    );
+    let original = rows(kept, "confirmations")
+        .iter()
+        .find(|row| row.get("match_vid") == first.get("match_vid"))
+        .expect("the released match is still there");
+    assert_eq!(original.get("selection"), first.get("selection"));
+    let [undone] = rows(kept, "unmatches") else {
+        panic!("one release: {}", kept.render());
+    };
+    assert!(
+        undone
+            .get("reason")
+            .unwrap()
+            .render()
+            .contains(RELEASE_REASON)
+    );
+    let earlier = history(&["--as-known-at", &confirmed_at.to_string()]);
+    assert_eq!(integer(data(&earlier), "active_count"), 2);
+
+    // An old command only returns what it did then.
+    let again = obey(&f.book, old_command, &[SECOND_PERSON]);
+    assert_eq!(
+        data(&again).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(head(&f.book), released_at);
+
+    // The part that is free again, and only that, explains the open line.
+    let matched = bank_match(&f.book, manifest);
+    let open = offered(&matched, 0);
+    let [free] = rows(open, "same_amount") else {
+        panic!("one leg: {}", open.render());
+    };
+    assert_eq!(text(free, "leg_amount"), "100.00 USD");
+    assert_eq!(text(free, "amount"), "60.00 USD");
+    let command = only_command(open, "same_amount");
+    assert!(command.contains("=60.00 USD\""), "{command}");
+    let anew = propose_and_confirm(&f, command);
+    let [anew] = selected_matches(&anew) else {
+        panic!("one line: {}", anew.render());
+    };
+    assert_eq!(parts(anew), [("100.00 USD", "60.00 USD")]);
+    assert_ne!(anew.get("match_vid"), first.get("match_vid"));
+    assert_eq!(integer(anew, "line_generation"), 1);
+    let citation = anew.get("previous_line_unmatch").unwrap();
+    assert_eq!(citation.get("vid"), released.get("unmatch_vid"));
+    let leg = &rows(selection(anew), "legs")[0];
+    assert_eq!(integer(leg, "leg_generation"), 2);
+    assert_eq!(leg.get("previous_leg_unmatch"), Some(citation));
+}
+
+/// A recipient with only the bundle, its receipt and the book's key reads the
+/// close: it names how many matches a person selected and how many of those
+/// one person confirmed alone.
+#[test]
+fn a_reconciliation_with_selected_and_self_confirmed_matches_verifies_offline() {
+    let f = Fixture::new();
+    f.post("till", "2026-03-10", "debit", "20.00", "Till 10 March");
+    f.post("rent", "2026-03-10", "debit", "75.00", "Sublet, March");
+    let unpaid = f.post("unpaid", "2026-03-30", "credit", "5.00", "Cheque 118");
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[(2_000, "CASH PAID IN 22"), (7_500, "BANK GIRO CREDIT 9")]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    propose_and_confirm(&f, only_command(offered(&matched, 0), "same_amount"));
+    let alone = [
+        "bank",
+        "self-confirmation",
+        "--allow",
+        "true",
+        "--reason",
+        "the controller is away",
+    ];
+    ok(&f.book, &alone);
+    let command = only_command(offered(&matched, 1), "same_amount");
+    let recorded = obey(&f.book, command, &[WHY]);
+    let confirmation = text(proposal(&recorded), "confirmation_command");
+    obey(&f.book, confirmation, &[("<confirmer>", "operator")]);
+    let mut close = reconciliation_args(manifest, head(&f.book));
+    close.extend([
+        "--outstanding".into(),
+        format!(
+            "{}:0:{}",
+            text(data(&unpaid), "vid"),
+            text(data(&unpaid), "entry_digest")
+        ),
+    ]);
+    let closed = reconcile_selection(&f.book, &close);
+    let record = data(&closed).get("reconciliation").unwrap();
+    assert_eq!(integer(record, "selected_matches"), 2);
+    assert_eq!(integer(record, "self_confirmed_matches"), 1);
+    assert_eq!(text(record, "outstanding_total"), "-5.00 USD");
+
+    let checkpoint = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let key = text(data(&checkpoint), "public_key");
+    let [bundle, receipt] = ["march.fab", "march.receipt"].map(|name| {
+        let path = f.dir.join(name);
+        path.display().to_string()
+    });
+    ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let recipient = |bundle: &str| {
+        let read = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+            .args(["bundle", bundle, "--key", key, "--receipt", &receipt])
+            .arg("--json")
+            .output()
+            .unwrap();
+        let verdict = json::parse(std::str::from_utf8(&read.stdout).unwrap()).unwrap();
+        (read.status.code(), verdict)
+    };
+    let (status, verified) = recipient(&bundle);
+    assert_eq!(status, Some(0), "{}", verified.render());
+    assert_eq!(text(&verified, "verdict"), "verified");
+    let mut damaged = std::fs::read(&bundle).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    let copy = f.dir.join("damaged.fab");
+    std::fs::write(&copy, &damaged).unwrap();
+    assert_eq!(recipient(copy.to_str().unwrap()).0, Some(8));
+
+    // The claim itself, as the independent reader decodes it from the record.
+    let exported = ok(&f.book, &["proof", "prefix", "--with-record"]);
+    let unhex = |field: &str| -> Vec<u8> {
+        text(data(&exported), field)
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    };
+    let anchor = fa_verify::Checkpoint::decode(&unhex("checkpoint_bytes")).unwrap();
+    let prefix = fa_verify::proof::production::derivation::verify_prefix_with_records(
+        &unhex("bytes"),
+        &anchor,
+    )
+    .unwrap();
+    let closes: Vec<_> = prefix
+        .envelopes
+        .iter()
+        .filter(|leaf| leaf.kind == fa_verify::envelope::KIND_ATTESTATION)
+        .map(|leaf| leaf.class)
+        .collect();
+    assert_eq!(
+        closes,
+        [u16::from(
+            fa_journal::attestation::claim::RECONCILED_SELECTED
+        )],
+        "one statement close, of the kind that counts selected matches"
     );
 }
 

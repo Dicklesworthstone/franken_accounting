@@ -19,6 +19,8 @@ pub const BANK_LINE_DOC_DOMAIN: &[u8] = b"fa:bank-line-doc:v1";
 pub const RECON_MATCH_DOMAIN: &[u8] = b"fa:reconciliation-match:v1";
 pub const PERSON_SELECTED_DOMAIN: &[u8] = b"fa:bank-match:person-selected:v1";
 pub const PERSON_SELECTED_LAW_VERSION: u16 = 1;
+/// A counterparty and a reference of 512 bytes each, joined by " | ".
+const MAX_SELECTED_TEXT_BYTES: usize = 2 * 512 + 3;
 /// Maximum open legs searched for multi-leg exact subset sums via Horowitz &
 /// Sahni meet-in-the-middle (`fa-r8zg.34`). Larger windows ask the caller to
 /// narrow the date window.
@@ -1152,6 +1154,9 @@ impl PersonSelectedLedgerLeg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersonSelectedMatch {
     pub law_version: u16,
+    /// The retained import whose lines these are. A line's id is the same in
+    /// every import of its statement; the account it moves is not.
+    pub bank_import: Oid,
     pub bank_lines: Vec<PersonSelectedBankLine>,
     pub ledger_legs: Vec<PersonSelectedLedgerLeg>,
     pub proposer: VId,
@@ -1232,10 +1237,14 @@ impl PersonSelectedMatch {
             {
                 return Err(ReconciliationError::InvalidField("matched_amount"));
             }
-            if shape == PersonSelectedShape::ManyToOneSplit && leg.matched_amount != leg.leg_amount
+            // Each line of a split payment takes its own part of the leg, so a
+            // line that runs the other way has no part to take.
+            if shape == PersonSelectedShape::ManyToOneSplit
+                && self.bank_lines.iter().any(|line| line.side == leg.side)
             {
-                // A split payment may match a stated portion of a leg, or the full leg.
-                // Both are admitted as long as matched_amount <= leg_amount and exact sum holds.
+                return Err(ReconciliationError::InvalidField(
+                    "every bank line of a split payment must run in its leg's direction",
+                ));
             }
             book_net = book_net
                 .checked_add(leg.signed_cash_delta())
@@ -1259,6 +1268,7 @@ impl PersonSelectedMatch {
         let mut w = Writer::with_capacity(256);
         w.bytes(PERSON_SELECTED_DOMAIN)
             .u16(self.law_version)
+            .fixed(&self.bank_import.0)
             .list(&self.bank_lines, |w, line| {
                 w.fixed(&line.line_id.0)
                     .str(&line.bank_text)
@@ -1299,11 +1309,14 @@ impl PersonSelectedMatch {
             ));
         }
         let law_version = r.u16("person_selected.law_version")?;
+        let bank_import = Oid(r.fixed("person_selected.bank_import")?);
         let bank_count = r.count(256, "person_selected.bank_lines")?;
         let mut bank_lines = Vec::with_capacity(bank_count);
         for _ in 0..bank_count {
             let line_id = Oid(r.fixed("person_selected.line_id")?);
-            let bank_text = r.str(1024, "person_selected.bank_text")?.to_string();
+            let bank_text = r
+                .str(MAX_SELECTED_TEXT_BYTES, "person_selected.bank_text")?
+                .to_string();
             let booking_date = DateDay(r.i32("person_selected.booking_date")?);
             let unit = UnitId(r.u32("person_selected.bank_unit")?);
             let mantissa = r.i128("person_selected.bank_mantissa")?;
@@ -1331,7 +1344,9 @@ impl PersonSelectedMatch {
             let digest = r.fixed("person_selected.entry_digest")?;
             let leg_ordinal = r.u16("person_selected.leg_ordinal")?;
             let entry_ordinal = r.u64("person_selected.entry_ordinal")?;
-            let ledger_text = r.str(1024, "person_selected.ledger_text")?.to_string();
+            let ledger_text = r
+                .str(MAX_SELECTED_TEXT_BYTES, "person_selected.ledger_text")?
+                .to_string();
             let effective_date = DateDay(r.i32("person_selected.effective_date")?);
             let date_delta_days = r.i64("person_selected.date_delta_days")?;
             let leg_unit = UnitId(r.u32("person_selected.leg_unit")?);
@@ -1367,6 +1382,7 @@ impl PersonSelectedMatch {
         r.finish()?;
         Ok(Self {
             law_version,
+            bank_import,
             bank_lines,
             ledger_legs,
             proposer,
@@ -1477,14 +1493,17 @@ pub struct BankLineSuggestions {
 /// an unmatched `line` within `max_date_window_days` (`fa-r8zg.34`).
 ///
 /// Multi-leg combinations (`len >= 2`) use Horowitz & Sahni (1974) meet-in-the-middle
-/// exact subset-sum counting for up to `MAX_COMBINATION_CANDIDATES` (40) eligible
-/// legs, returning `Unique` only when the total exact count is 1, `Ambiguous`
-/// with the total count and first 3 combinations when >= 2, and
-/// `TooManyCandidates` above 40 so the caller can narrow the date window.
+/// exact subset-sum counting for up to `max_combination_candidates` eligible
+/// legs, and never more than `MAX_COMBINATION_CANDIDATES` (40): the work doubles
+/// with every second leg, so a caller with many lines sets a lower limit. It
+/// returns `Unique` only when the total exact count is 1, `Ambiguous` with the
+/// total count and first 3 combinations when >= 2, and `TooManyCandidates`
+/// above the limit so the caller can narrow the date window.
 pub fn suggest_matches_for_unmatched_line(
     line: &BankStatementLine,
     open_entries: &[BookCandidateEntry],
     max_date_window_days: i32,
+    max_combination_candidates: usize,
 ) -> Result<BankLineSuggestions, ReconciliationError> {
     if line.amount.mantissa <= 0 {
         return Err(ReconciliationError::InvalidField("bank line amount"));
@@ -1532,7 +1551,8 @@ pub fn suggest_matches_for_unmatched_line(
     exact_amount_near_misses.sort_by_key(|c| c.entry_ordinal);
     eligible_for_combo.sort_by_key(|e| e.entry_ordinal);
 
-    let combinations = find_exact_combinations(target, &eligible_for_combo);
+    let limit = max_combination_candidates.min(MAX_COMBINATION_CANDIDATES);
+    let combinations = find_exact_combinations(target, &eligible_for_combo, limit);
     Ok(BankLineSuggestions {
         exact_amount_near_misses,
         combinations,
@@ -1545,16 +1565,14 @@ pub fn suggest_matches_for_unmatched_line(
 fn find_exact_combinations(
     target: i128,
     entries: &[&BookCandidateEntry],
+    limit: usize,
 ) -> CombinationSearchOutcome {
     let n = entries.len();
     if n < 2 {
         return CombinationSearchOutcome::None;
     }
-    if n > MAX_COMBINATION_CANDIDATES {
-        return CombinationSearchOutcome::TooManyCandidates {
-            count: n,
-            limit: MAX_COMBINATION_CANDIDATES,
-        };
+    if n > limit {
+        return CombinationSearchOutcome::TooManyCandidates { count: n, limit };
     }
     let amounts: Vec<i128> = entries.iter().map(|e| e.amount.mantissa).collect();
     let ordinals: Vec<u64> = entries.iter().map(|e| e.entry_ordinal).collect();
@@ -2290,8 +2308,10 @@ mod tests {
         assert!(!pinned_bank_candidate(&b_line, &e_leg, 3).unwrap());
 
         // 1:1 PersonSelected v1 succeeds and records both texts, dates, delta, proposer, reason.
+        let bank_import = Oid([7; 32]);
         let one_to_one = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![PersonSelectedBankLine::from_line(&b_line).unwrap()],
             ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
                 &e_leg,
@@ -2351,6 +2371,7 @@ mod tests {
         let r3 = entry(23, 25_000, 105, "Receipt C");
         let batch = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![PersonSelectedBankLine::from_line(&batch_line).unwrap()],
             ledger_legs: vec![
                 PersonSelectedLedgerLeg::from_candidate(&r1, 0, batch_line.booking_date, None),
@@ -2369,6 +2390,7 @@ mod tests {
         let big_receipt = entry(30, 100_000, 109, "Customer settlement");
         let split = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![
                 PersonSelectedBankLine::from_line(&split_a).unwrap(),
                 PersonSelectedBankLine::from_line(&split_b).unwrap(),
@@ -2392,6 +2414,7 @@ mod tests {
         tracker.apply(&batch).unwrap();
         let part1 = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![PersonSelectedBankLine::from_line(&split_a).unwrap()],
             ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
                 &big_receipt,
@@ -2404,6 +2427,7 @@ mod tests {
         };
         let part2 = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![PersonSelectedBankLine::from_line(&split_b).unwrap()],
             ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
                 &big_receipt,
@@ -2428,6 +2452,7 @@ mod tests {
         let extra_line = line(5, 1, 112, "OVERCLAIM");
         let overclaim = PersonSelectedMatch {
             law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_import,
             bank_lines: vec![PersonSelectedBankLine::from_line(&extra_line).unwrap()],
             ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
                 &big_receipt,
@@ -2456,7 +2481,11 @@ mod tests {
             entry(40, 41_000, 100, "R4"),
             entry(50, 53_000, 100, "R5"),
         ];
-        let s1 = suggest_matches_for_unmatched_line(&deposit, &open_unique, 5).unwrap();
+        let suggest = |line, legs: &[BookCandidateEntry], window| {
+            suggest_matches_for_unmatched_line(line, legs, window, MAX_COMBINATION_CANDIDATES)
+                .unwrap()
+        };
+        let s1 = suggest(&deposit, &open_unique, 5);
         assert_eq!(
             s1.combinations,
             CombinationSearchOutcome::Unique {
@@ -2472,7 +2501,7 @@ mod tests {
             .enumerate()
             .map(|(i, amt)| entry((i + 1) as u64, amt, 100, &format!("E{i}")))
             .collect();
-        let s2 = suggest_matches_for_unmatched_line(&ambig_line, &open_ambig, 5).unwrap();
+        let s2 = suggest(&ambig_line, &open_ambig, 5);
         // Brute-force verify exact count of subsets of size >= 2 summing to 100.
         let mut brute_count = 0u64;
         for mask in 0u32..(1u32 << open_ambig.len()) {
@@ -2519,7 +2548,7 @@ mod tests {
         //    not offered as a multi-leg combination.
         let single_diff = line(3, 50_000, 100, "ACH ACME 88");
         let open_near = vec![entry(77, 50_000, 100, "Office chairs inv 88")];
-        let s3 = suggest_matches_for_unmatched_line(&single_diff, &open_near, 5).unwrap();
+        let s3 = suggest(&single_diff, &open_near, 5);
         assert_eq!(s3.combinations, CombinationSearchOutcome::None);
         assert_eq!(s3.exact_amount_near_misses.len(), 1);
         assert_eq!(s3.exact_amount_near_misses[0].entry_ordinal, 77);
@@ -2534,13 +2563,20 @@ mod tests {
         let too_many: Vec<BookCandidateEntry> = (1..=41)
             .map(|i| entry(i, i128::from(i) * 100, 100, &format!("L{i}")))
             .collect();
-        let s4 = suggest_matches_for_unmatched_line(&big_line, &too_many, 30).unwrap();
+        let s4 = suggest(&big_line, &too_many, 30);
         assert_eq!(
             s4.combinations,
             CombinationSearchOutcome::TooManyCandidates {
                 count: 41,
                 limit: MAX_COMBINATION_CANDIDATES,
             }
+        );
+
+        // 5. A caller with many lines lowers the limit, and is told the one used.
+        let lowered = suggest_matches_for_unmatched_line(&deposit, &open_unique, 5, 4).unwrap();
+        assert_eq!(
+            lowered.combinations,
+            CombinationSearchOutcome::TooManyCandidates { count: 5, limit: 4 }
         );
     }
 }

@@ -3240,6 +3240,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
             text(&confirmed, "match_vid"),
             "--digest",
             text(&confirmed, "match_digest"),
+            "--reason",
+            "the receipt belongs to another line",
             "--yes",
         ],
     );
@@ -3259,6 +3261,62 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(int(&history, "confirmation_count"), Some(1));
     assert_eq!(int(&history, "unmatch_count"), Some(1));
     assert_eq!(int(&history, "active_count"), Some(0));
+    // The released line is matched again, this time by a person's selection.
+    let cash_leg = format!(
+        "{}:{}",
+        text(
+            confirmed.get("entry_ref").expect("the exact match's entry"),
+            "vid"
+        ),
+        int(&confirmed, "leg_ordinal").expect("the exact match's leg")
+    );
+    let (code, out) = run(
+        true,
+        &[
+            "bank",
+            "propose",
+            "--import",
+            &manifest,
+            "--line",
+            "1",
+            "--entry",
+            &cash_leg,
+            "--reason",
+            "the payer confirmed this receipt",
+            "--grant",
+            "privileged",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(field(&out, "event"), Some("bank_proposal_recorded"));
+    let selected = doc(&out);
+    let selected = text(selected.get("proposal").expect("the proposal"), "proposal").to_string();
+    let (code, out) = run(
+        true,
+        &[
+            "bank",
+            "confirm",
+            "--proposal",
+            &selected,
+            "--grant",
+            "privileged",
+            "--as",
+            "event-bank-reviewer",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(field(&out, "event"), Some("bank_proposal_confirmed"));
+    let setting = ["bank", "self-confirmation"];
+    let mut allow = setting.to_vec();
+    allow.extend(["--allow", "true", "--reason", "one person keeps this book"]);
+    for (words, event) in [
+        (&allow[..], "bank_self_confirmation_recorded"),
+        (&setting[..], "bank_self_confirmations"),
+    ] {
+        let (code, out) = run(true, words);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(field(&out, "event"), Some(event));
+    }
     let certificate = dir.join("events.cert").display().to_string();
     assert_eq!(
         run(

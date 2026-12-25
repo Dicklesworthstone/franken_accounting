@@ -511,6 +511,15 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::rule::RuleNoEntrySpec::decode(canonical_bytes)?;
                 continue;
             }
+            // Nor does the setting that lets one person confirm bank matches.
+            Some(ControlPayload::SchemaChange {
+                kind: crate::bank::SCHEMA_CHANGE_BANK_SELF_CONFIRMATION,
+                canonical_bytes,
+            }) => {
+                crate::bank::BankSelfConfirmation::decode(canonical_bytes)
+                    .map_err(|error| corrupt(format!("control {:032x}: {error}", row.vid.0)))?;
+                continue;
+            }
             // A journaled unit registration or precision upgrade changes the
             // unit table (verified by unit_evolution), not accounts.
             Some(ControlPayload::SchemaChange {

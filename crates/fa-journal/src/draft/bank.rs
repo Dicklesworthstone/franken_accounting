@@ -362,7 +362,7 @@ pub async fn append<V: asupersync::fs::Vfs + Clone>(
             already_recorded: true,
         }));
     }
-    if view.bank_sources.len() + view.intents.len() >= fa_model::limits::MAX_BATCH_ENTRIES {
+    if view.held() >= fa_model::limits::MAX_BATCH_ENTRIES {
         return Ok(Err(usage(
             "the draft has reached its review bound",
             "open a separate draft",

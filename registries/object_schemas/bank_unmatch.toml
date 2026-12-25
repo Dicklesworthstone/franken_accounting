@@ -3,22 +3,23 @@ schema_version = 1
 name = "BankUnmatch"
 owner = "fa-journal::bank"
 major = 1
-minor = 0
+minor = 1
 externally_verifiable = false
 
 format = "FA-BANK-UNMATCH"
-canonical_bytes = 140
+canonical_bytes_v1_0 = 140
 digest_domain = "fa:bank-unmatch-record:v1"
 identity_domain = "fa:vid:bank-unmatch:v1"
 identity = "book_id + exact target BankMatch VID + target digest; the retry holder is not an identity input"
 target_fields = ["book_id:u128", "target:BankDecisionRef"]
 attribution_fields = ["unmatched_by:u128", "unmatching_profile:Human", "capability_commitment:bytes32", "security_policy_epoch:u64"]
+reason_field_v1_1 = "reason:string"
 
 [[decision]]
 field = "BankUnmatch"
 appendix_a = "Immutable bank-match correction and human attribution; plan §5.7 / §9.5"
 code_type = "fa-journal::bank::BankUnmatch; label BankUnmatch=49"
-rationale = "Current Human Read and Reconcile authority admits an exact match VID and digest. One new native object, its SUPERSEDES edge to that confirmation, its CITES edge to the corresponding cash-leg claim and its IN_BOOK edge publish together. The prior confirmation and claim remain unchanged and verifiable. An exact retry returns the original releasing principal and commit, even after another generation claims either resource. This decision releases matching resources only; it posts no money and asserts no reconciled-through date."
+rationale = "Current Human Read and Reconcile authority admits an exact match VID and digest. One new native object, its SUPERSEDES edge to that confirmation, its CITES edges to the corresponding cash-leg claims and its IN_BOOK edge publish together. The prior confirmation and claim remain unchanged and verifiable. Version 1.1 appends the releasing person's reason, 1 to 1024 bytes, which every new release needs; 1.0 records keep their bytes and digest and have none. The release frees every leg its target holds. An exact retry returns the original releasing principal and commit, even after another generation claims either resource. This decision releases matching resources only; it posts no money and asserts no reconciled-through date."
 tracking_bead = "fa-zbne"
 
 [[decision]]

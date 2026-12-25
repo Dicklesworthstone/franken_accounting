@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use fa_cli::json::{self, Json};
 use fa_registry::known_dead_ends::KnownDeadEndsRegistry;
 
-use super::firm::{field, list, words};
+use super::firm::{field, list, word, words};
 use super::{FA_BIN, FA_VERIFY_BIN, short_tmp, write_file};
 
 /// The gate's size: this many books of this many shapes. A longer campaign
@@ -518,6 +518,7 @@ impl Book {
                     self.line(task, &format!("fa reverse {entry} --reason DataEntryError"))?;
                 }
             }
+            "match" => self.match_lines(task, &self.fill(rest))?,
             "check" => {
                 let output = Command::new(FA_VERIFY_BIN)
                     .args(words(&self.fill(rest)))
@@ -547,6 +548,63 @@ impl Book {
                 self.kept.insert(name.to_string(), self.fill(value));
             }
             _ => panic!("not a line of dead_ends.txt: {line}"),
+        }
+        Ok(())
+    }
+
+    /// Match every open line of a bank import by the commands the program
+    /// prints: an exact match is confirmed. For any other line there has to be
+    /// one selection to propose, which the reviewer then confirms.
+    fn match_lines(&mut self, task: Option<&str>, import: &str) -> Result<(), DeadEnd> {
+        // A printed command quotes with `"`, and `words` reads only `'`.
+        let typed = |printed: &str| {
+            let command = printed
+                .replace("<why this cash explains the line>", "the deposit slip")
+                .replace("<confirmer>", "controller")
+                .replace('"', "'");
+            let mut typed = words(command.strip_prefix("fa ").unwrap_or(&command));
+            typed.retain(|word| word != "--json");
+            typed
+        };
+        let said = self.reach(
+            task,
+            words(&format!(
+                "bank match --import {import} --date-window 0 --grant privileged"
+            )),
+        )?;
+        let report = said.last().cloned().unwrap_or(Json::Null);
+        for line in list(&report, "proposals") {
+            if ["confirmed", "occupied"]
+                .map(Some)
+                .contains(&field(line, "status").as_str())
+            {
+                continue;
+            }
+            if let Some(exact) = field(line, "confirmation_command").as_str() {
+                self.reach(task, typed(exact))?;
+                continue;
+            }
+            let offered = field(line, "suggestions");
+            let ways: Vec<&str> = ["same_amount", "combinations"]
+                .iter()
+                .flat_map(|kind| list(offered, kind))
+                .filter_map(|way| field(way, "proposal_command").as_str())
+                .collect();
+            let [way] = ways[..] else {
+                return Err(DeadEnd {
+                    task: task.unwrap_or("-").to_string(),
+                    why: "the answer does not say how to go on",
+                    refusal: String::new(),
+                    trail: vec![
+                        format!("{} ways to match this line", ways.len()),
+                        line.render(),
+                    ],
+                });
+            };
+            let said = self.reach(task, typed(way))?;
+            let recorded = said.last().cloned().unwrap_or(Json::Null);
+            let confirm = word(field(&recorded, "proposal"), "confirmation_command");
+            self.reach(task, typed(&confirm))?;
         }
         Ok(())
     }
@@ -782,6 +840,11 @@ fn by_hand(shapes: &[&'static str], tasks: &[&'static Section]) -> String {
                 "for entry in $entries; do run reverse $entry --reason DataEntryError; done\n"
                     .to_string()
             }
+            // Which commands follow depends on the lines the answer shows.
+            "match" => format!(
+                "run bank match --import {rest} --date-window 0 --grant privileged\n\
+                 jq '.data.proposals[] | .confirmation_command // .suggestions' last.json\n"
+            ),
             "check" => format!("fa-verify {rest}\n"),
             "file" => {
                 let (name, text) = rest.split_once(": ").expect("file NAME: TEXT");

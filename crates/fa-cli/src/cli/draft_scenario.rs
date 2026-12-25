@@ -533,8 +533,11 @@ fn show_draft(
     let legs: usize = proposals.iter().map(|proposal| proposal.legs.len()).sum();
 
     let own_draft = capability.holder() == view.body.owner;
+    // Bank matches take effect when someone confirms them. A draft that only
+    // proposes some has nothing to promote.
+    let only_proposes = total == 0 && !view.bank_proposals.is_empty();
     let mut attention = entry_review::attention(book, &entries, own_draft)?;
-    if own_draft && open {
+    if own_draft && open && !only_proposes {
         attention.insert(
             0,
             Attention::whole_plan(
@@ -559,6 +562,7 @@ fn show_draft(
         entry_review::effects(book, capability, name, &mut attention)?
     };
     let promotable = open
+        && !only_proposes
         && !matches!(
             effects,
             Effects::NoLongerApplies(_) | Effects::NotRehearsed(_)
@@ -578,6 +582,13 @@ fn show_draft(
             .filter(|_| !whole_book)
             .and_then(|review| review.entries_only_digest),
     };
+    let proposed = if whole_book && !view.bank_proposals.is_empty() {
+        book.draft_bank_proposals(capability, name)??
+    } else {
+        Vec::new()
+    };
+    let discarded = view.state == fa_journal::DraftState::Discarded;
+    let (proposed_lines, proposed) = crate::bank::drafted_proposals(&proposed, discarded, book)?;
 
     out.at_book(book)?;
     let mut lines = vec![format!(
@@ -601,6 +612,7 @@ fn show_draft(
             )
         }));
     }
+    lines.extend(proposed_lines);
     let mut intents = Vec::with_capacity(page.len());
     for index in page.clone() {
         let (json, text) = draft_intent(book, index, &view.intents[index], &entries[index])?;
@@ -642,6 +654,14 @@ fn show_draft(
                     .map(crate::bank::draft_source_json)
                     .collect(),
             )
+        } else {
+            Json::Null
+        },
+    ));
+    fields.push((
+        "bank_proposals",
+        if whole_book {
+            Json::Arr(proposed)
         } else {
             Json::Null
         },

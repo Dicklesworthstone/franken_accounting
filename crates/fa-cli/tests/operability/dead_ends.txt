@@ -13,6 +13,8 @@
 #                   write the intent and post it
 #   sign DIGEST     both reviewers approve it; $votes holds the approvals
 #   undo            reverse every $entry the book holds, newest first
+#   match IMPORT    match every open line of a bank import with the command
+#                   that `fa bank match` prints for it
 #   check ...       run fa-verify
 #   file NAME: ...  write a file; \n is a line break
 #   let NAME=VALUE  and `-> name, name=field` after a command keep a value for
@@ -428,10 +430,17 @@ shape bank_line_not_yet_matched
   file card-layout.json: {"version":1,"name":"b","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-1","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"-147.00"}}
   fa bank import card.csv --bank-format csv --account 1010 --layout card-layout.json
 
-shape bank_line_in_other_words
+# One line in the bank's words, two receipts paid in together, and a cheque that
+# the books had already taken back when the bank showed it come and go.
+shape bank_lines_in_other_words
   post supplies 2025-01-16 | debit 6100 25.00 USD; credit 1017 25.00 USD memo=OFFICE-WORLD
-  file other-layout.json: {"version":1,"name":"feed","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-17","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"75.00"}}
-  file other.csv: Date,Text,Amount\n01/08/2025,DEPOSIT-4411,100.00\n01/16/2025,CARD 8812 1631 PORTLAND,-25.00\n
+  post receipt-a 2025-01-20 | debit 1017 40.00 USD memo=RCPT-A; credit 4100 40.00 USD
+  post receipt-b 2025-01-20 | debit 1017 30.00 USD memo=RCPT-B; credit 4100 30.00 USD
+  file cheque.json: {"effective_date":"2025-01-22","idempotency_key":"cheque","evidence":["$evidence"],"legs":[{"side":"debit","account":"1017","amount":"60.00 USD","entity":"MAIN","memo":"CHEQUE-118"},{"side":"credit","account":"4100","amount":"60.00 USD","entity":"MAIN"}]}
+  fa post --intent cheque.json -> wrong=vid
+  fa reverse $wrong --reason Other --description 'the bank returned the cheque'
+  file other-layout.json: {"version":1,"name":"feed","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-17","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"145.00"}}
+  file other.csv: Date,Text,Amount\n01/08/2025,DEPOSIT-4411,100.00\n01/16/2025,CARD 8812 1631 PORTLAND,-25.00\n01/20/2025,COUNTER DEPOSIT,70.00\n01/22/2025,CHEQUE-118,60.00\n01/22/2025,RETURNED CHEQUE,-60.00\n
   let statement=other.csv
   let layout=other-layout.json
 
@@ -468,8 +477,7 @@ sometimes depreciate_asset
 
 sometimes reconcile_bank
   fa bank import $statement --bank-format csv --account 1017 --layout $layout -> manifest_oid
-  fa bank match --import $manifest_oid --date-window 0 --grant privileged -> confirm=proposals.0.confirmation_command
-  fa $confirm
+  match $manifest_oid
   fa bank match --import $manifest_oid --date-window 0 --grant privileged -> known_at
   fa bank reconcile --import $manifest_oid --source-known-at $known_at --grant privileged --yes
 

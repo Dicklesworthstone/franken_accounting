@@ -22,6 +22,10 @@ use crate::json::{Json, obj, s};
 
 mod layout;
 mod outstanding;
+mod selection;
+
+pub(crate) use selection::drafted_proposals;
+use selection::{PROPOSE_EXAMPLE, SETTING_EXAMPLE};
 
 const DRAFT_IMPORT_EXAMPLE: &str = "fa bank import - --draft march --instrument OPERATING --bank-format camt053 --json < march.xml";
 const DRAFT_READ_EXAMPLE: &str = "fa bank match --draft march --instrument OPERATING --import draft:<manifest_oid> --grant privileged --json";
@@ -33,7 +37,7 @@ const PREVIEW_EXAMPLE: &str = "fa bank match - --bank-format camt053 --draft <na
 const CONFIRM_EXAMPLE: &str = "fa bank confirm --import <manifest_oid> --line-ordinal <ordinal> --proposal-digest <hex64> --source-known-at <seq> --proposer <hex32> --date-window <days> --grant privileged --json (use the exact confirmation_command printed by bank match)";
 const STATUS_EXAMPLE: &str = "fa bank status --import <manifest_oid> --grant privileged [--as-known-at HEAD|<seq>|<RFC3339>] --json";
 const HISTORY_EXAMPLE: &str = "fa bank history [--account <code>] [--import <manifest_oid>] [--as-known-at HEAD|<seq>] --json";
-const UNMATCH_EXAMPLE: &str = "fa bank unmatch --match <hex32> --digest <hex64> --yes --json";
+const UNMATCH_EXAMPLE: &str = "fa bank unmatch --match <hex32> --digest <hex64> --reason \"<why the match is wrong>\" --yes --json";
 const RECONCILE_EXAMPLE: &str = "fa bank reconcile --import <manifest_oid> --source-known-at <reviewed-seq> [--outstanding <entry-vid>:<leg-ordinal>:<entry-digest>]... --grant privileged --yes --json";
 const RECONCILIATION_EXAMPLE: &str =
     "fa bank reconciliation --import <manifest_oid> [--as-known-at HEAD|<seq>] --json";
@@ -83,6 +87,10 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "--connector",
         "--connector-account",
         "--since",
+        "--reason",
+        "--proposal",
+        "--allow",
+        "--key",
     ] {
         one_flag(
             args,
@@ -91,6 +99,9 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some("fetch") => FETCH_EXAMPLE,
                 Some("match") if args.flag("--bank-format").is_some() => PREVIEW_EXAMPLE,
                 Some("match") => MATCH_EXAMPLE,
+                Some("propose") => PROPOSE_EXAMPLE,
+                Some("self-confirmation") => SETTING_EXAMPLE,
+                Some("confirm") if args.flag("--proposal").is_some() => selection::CONFIRM_EXAMPLE,
                 Some("confirm") => CONFIRM_EXAMPLE,
                 Some("status") => STATUS_EXAMPLE,
                 Some("history") => HISTORY_EXAMPLE,
@@ -111,14 +122,17 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("import") => import(ctx, args),
         Some("fetch") => fetch(ctx, args),
         Some("match") => match_statement(ctx, args),
+        Some("propose") => selection::propose(ctx, args),
+        Some("confirm") if args.flag("--proposal").is_some() => selection::confirm(ctx, args),
         Some("confirm") => confirm_statement(ctx, args),
+        Some("self-confirmation") => selection::self_confirmation(ctx, args),
         Some("status") => confirmation_status(ctx, args),
         Some("history") => match_history(ctx, args),
         Some("unmatch") => unmatch_statement(ctx, args),
         Some("reconcile") => reconcile_statement(ctx, args),
         Some("reconciliation") => reconciliation_status(ctx, args),
         _ => Err(usage(
-            "bank has the subcommands import, fetch, match, confirm, unmatch, history, status, reconcile and reconciliation",
+            "bank has the subcommands import, fetch, match, propose, confirm, self-confirmation, unmatch, history, status, reconcile and reconciliation",
             IMPORT_EXAMPLE,
         )),
     }
@@ -135,6 +149,36 @@ fn required<'a>(args: &'a Args, flag: &str, example: &str) -> Result<&'a str, Fa
     one_flag(args, flag, example)?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| usage(format!("bank requires {flag}"), example))
+}
+
+/// A complete 32-hex identity, never a shortened one.
+fn exact_vid(
+    text: &str,
+    flag: &str,
+    message: &str,
+    example: &str,
+) -> Result<fgdb_types::VId, Fail> {
+    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(usage(message, example));
+    }
+    crate::cli::parse_vid(text, flag)
+}
+
+/// The numeric prefix of a metadata read, parsed before the book opens; such
+/// a read needs no timestamp resolver. `None` is the head.
+fn metadata_prefix(args: &Args, example: &str) -> Result<Option<fgdb_types::CommitSeq>, Fail> {
+    match one_flag(args, "--as-known-at", example)? {
+        None | Some("HEAD") => Ok(None),
+        Some(value) => value
+            .parse::<u64>()
+            .map(|seq| Some(fgdb_types::CommitSeq(seq)))
+            .map_err(|_| {
+                usage(
+                    "--as-known-at must be HEAD or a numeric commit sequence",
+                    example,
+                )
+            }),
+    }
 }
 
 fn admit(capability: &fa_policy::Capability, import: bool) -> Result<(), Fail> {
@@ -849,7 +893,18 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     // Only native active claims can remove resources from eligibility. Greedy
     // proposals must not manufacture uniqueness for another statement line.
-    let consumed_cash_legs: BTreeSet<_> = report.consumed_cash_legs.iter().copied().collect();
+    let suggestions = report.suggestions()?;
+    let mut suggested_count = 0_usize;
+    let records = match review {
+        None => selection::Records::Trunk,
+        Some(review) if review.retained && review.source.body().owner == capability.holder() => {
+            selection::Records::Draft {
+                name: &review.source.body().name,
+                planned: &review.draft_entries,
+            }
+        }
+        Some(_) => selection::Records::Nowhere,
+    };
     let occupied_bank_lines: BTreeSet<_> = report.occupied_bank_lines.iter().copied().collect();
     let confirmed_by_line: BTreeMap<_, _> = report
         .confirmed_matches
@@ -901,9 +956,10 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             unmatched_count += 1;
             "unmatched"
         };
-        let decision_card = recorded.map_or(&proposal.decision_card, |recorded| {
-            &recorded.confirmation.decision_card
-        });
+        // A selected match has its reason instead of a card and may hold many
+        // legs; its row shows what the exact law says about the line today.
+        let exact = recorded.and_then(|recorded| recorded.confirmation.exact());
+        let decision_card = exact.map_or(&proposal.decision_card, |exact| &exact.decision_card);
         let card = decision_card
             .canonical_bytes()
             .map_err(|e| Fail::Internal(format!("bank decision card: {e}")))?;
@@ -918,20 +974,21 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             recorded.confirmation.proposer
         });
         let proposer = format!("{:032x}", proposal_principal.0);
-        let entry_ref = recorded
-            .map(|recorded| recorded.confirmation.entry_ref)
+        let entry_ref = exact
+            .map(|exact| exact.entry_ref)
             .or_else(|| selected.map(|candidate| candidate.candidate.entry_ref));
-        let leg_ordinal = recorded
-            .map(|recorded| recorded.confirmation.leg_ordinal)
+        let leg_ordinal = exact
+            .map(|exact| exact.leg_ordinal)
             .or_else(|| selected.map(|candidate| candidate.leg_ordinal));
-        let candidate_ordinal = recorded
-            .map(|recorded| recorded.confirmation.candidate_ordinal)
+        let candidate_ordinal = exact
+            .map(|exact| exact.candidate_ordinal)
             .or_else(|| selected.map(|candidate| candidate.candidate.entry_ordinal));
         if let (Some(entry), Some(leg)) = (&entry_ref, leg_ordinal) {
             link("proposals", rows.len(), entry, leg);
         }
-        let confirmation_command = if review.is_none() && selected.is_some() && eligible.is_unique()
-        {
+        // Of a reversed entry the suggestions say how a person matches it.
+        let confirmable = selected.is_some_and(|candidate| candidate.reversed_by.is_none());
+        let confirmation_command = if review.is_none() && confirmable && eligible.is_unique() {
             s(format!(
                 "fa bank confirm --import {} --line-ordinal {} --proposal-digest {proposal_digest} --source-known-at {} --date-window {} --proposer {proposer} --grant privileged --json",
                 hex(&report.manifest_oid.0),
@@ -950,6 +1007,19 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             format!("D:{line_oid}")
         };
+        let suggested = suggestions[index]
+            .as_ref()
+            .map(|found| {
+                suggested_count += usize::from(selection::suggests(found));
+                let shown = selection::Suggested {
+                    report,
+                    line,
+                    source: &source,
+                    records,
+                };
+                shown.json(found, &book)
+            })
+            .transpose()?;
         rows.push(obj(vec![
             ("line_ordinal", Json::Int(i128::from(line.line_ordinal))),
             (
@@ -1021,16 +1091,19 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("confirmation_command", confirmation_command),
             (
                 "confirmed_match",
-                recorded.map_or(Json::Null, |recorded| obj(confirmation_fields(recorded))),
+                recorded
+                    .map(|recorded| confirmation_fields(recorded, &book).map(obj))
+                    .transpose()?
+                    .unwrap_or(Json::Null),
             ),
+            ("suggestions", suggested.unwrap_or(Json::Null)),
         ]));
     }
     let mut outstanding = Vec::new();
     for candidate in &report.candidates {
-        if consumed.contains(&candidate.candidate.entry_ordinal)
-            || consumed_cash_legs
-                .contains(&(candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
-        {
+        // What matches of other lines left of the leg is still outstanding.
+        let left = report.left_of(candidate);
+        if consumed.contains(&candidate.candidate.entry_ordinal) || left == 0 {
             continue;
         }
         link(
@@ -1068,12 +1141,17 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             (
                 "amount",
+                money(left, candidate.candidate.amount.unit, &book)?,
+            ),
+            (
+                "leg_amount",
                 money(
                     candidate.candidate.amount.mantissa,
                     candidate.candidate.amount.unit,
                     &book,
                 )?,
             ),
+            selection::reversed_by(candidate.reversed_by),
         ]));
     }
     let matched = consumed.len();
@@ -1168,6 +1246,10 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ),
         ("proposals", Json::Arr(rows)),
         ("outstanding", Json::Arr(outstanding)),
+        (
+            "open_proposals",
+            Json::Arr(selection::open_proposals_json(report, &book)?),
+        ),
     ];
     let mut suggestion_count = 0;
     if let Some(review) = review {
@@ -1331,15 +1413,27 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return Ok(());
     }
     ctx.out.event_with_actions("bank_matches_proposed", fields, &format!(
-        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; candidate search: {candidate_window}; outstanding inventory completeness is unestablished",
-        report.account_code, report.known_at.0,
+        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; {suggested_count} open lines have cash that might explain them, which a person selects with `fa bank propose`; {} recorded proposals wait for a second person; candidate search: {candidate_window}; outstanding inventory completeness is unestablished",
+        report.account_code, report.known_at.0, report.open_proposals.len(),
     ), &actions);
     Ok(())
 }
 
-fn confirmation_fields(recorded: &BankMatchRecorded) -> Vec<(&'static str, Json)> {
+/// The `bank_confirmation` shape. A selected match can hold many legs, so what
+/// describes one leg is null there and `selection` lists them all.
+fn confirmation_fields(
+    recorded: &BankMatchRecorded,
+    book: &fa::Book,
+) -> Result<Vec<(&'static str, Json)>, Fail> {
     let confirmation = &recorded.confirmation;
-    vec![
+    let exact = confirmation.exact();
+    let lineage = exact.and_then(|exact| exact.lineage.as_ref());
+    let selected = confirmation.selected();
+    let previous_line_unmatch = match selected {
+        Some(selected) => selected.previous_line_unmatch.as_ref(),
+        None => lineage.and_then(|lineage| lineage.previous_line_unmatch.as_ref()),
+    };
+    Ok(vec![
         ("match_vid", s(format!("{:032x}", recorded.match_vid.0))),
         ("match_digest", s(hex(&recorded.match_digest))),
         ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
@@ -1357,14 +1451,11 @@ fn confirmation_fields(recorded: &BankMatchRecorded) -> Vec<(&'static str, Json)
         ("account_ref", s(format!("{:032x}", confirmation.account.0))),
         (
             "entry_ref",
-            obj(vec![
-                ("vid", s(format!("{:032x}", confirmation.entry_ref.vid.0))),
-                ("entry_digest", s(hex(&confirmation.entry_ref.entry_digest))),
-            ]),
+            exact.map_or(Json::Null, |exact| entry_ref_json(&exact.entry_ref)),
         ),
         (
             "leg_ordinal",
-            Json::Int(i128::from(confirmation.leg_ordinal)),
+            exact.map_or(Json::Null, |exact| Json::Int(i128::from(exact.leg_ordinal))),
         ),
         ("proposer", s(format!("{:032x}", confirmation.proposer.0))),
         (
@@ -1385,45 +1476,49 @@ fn confirmation_fields(recorded: &BankMatchRecorded) -> Vec<(&'static str, Json)
         ),
         (
             "date_window",
-            Json::Int(i128::from(confirmation.date_window_days)),
+            exact.map_or(Json::Null, |exact| {
+                Json::Int(i128::from(exact.date_window_days))
+            }),
         ),
         ("proposal_digest", s(hex(&confirmation.proposal_digest))),
         (
             "line_generation",
-            Json::Int(i128::from(
-                confirmation
-                    .lineage
-                    .as_ref()
-                    .map_or(0, |lineage| lineage.line_generation),
-            )),
+            Json::Int(i128::from(confirmation.line_generation())),
         ),
         (
             "leg_generation",
-            Json::Int(i128::from(
-                confirmation
-                    .lineage
-                    .as_ref()
-                    .map_or(0, |lineage| lineage.leg_generation),
-            )),
+            exact.map_or(Json::Null, |_| {
+                Json::Int(i128::from(
+                    lineage.map_or(0, |lineage| lineage.leg_generation),
+                ))
+            }),
         ),
         (
             "previous_line_unmatch",
-            confirmation
-                .lineage
-                .as_ref()
-                .and_then(|lineage| lineage.previous_line_unmatch.as_ref())
-                .map_or(Json::Null, decision_ref_json),
+            previous_line_unmatch.map_or(Json::Null, decision_ref_json),
         ),
         (
             "previous_leg_unmatch",
-            confirmation
-                .lineage
-                .as_ref()
+            lineage
                 .and_then(|lineage| lineage.previous_leg_unmatch.as_ref())
                 .map_or(Json::Null, decision_ref_json),
         ),
-        ("method", s("pinned_exact_one_to_one")),
-    ]
+        (
+            "method",
+            s(if selected.is_some() {
+                "person_selected"
+            } else {
+                "pinned_exact_one_to_one"
+            }),
+        ),
+        (
+            "selection",
+            selected
+                .map(|selected| selection::selection_json(selected, book))
+                .transpose()?
+                .unwrap_or(Json::Null),
+        ),
+    ])
 }
 
 fn confirm_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -1461,14 +1556,12 @@ fn confirm_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 CONFIRM_EXAMPLE,
             )
         })?;
-    let proposer_text = required(args, "--proposer", CONFIRM_EXAMPLE)?;
-    if proposer_text.len() != 32 || !proposer_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(usage(
-            "--proposer must be the exact 32-hex principal in the proposal",
-            CONFIRM_EXAMPLE,
-        ));
-    }
-    let proposer = crate::cli::parse_vid(proposer_text, "--proposer")?;
+    let proposer = exact_vid(
+        required(args, "--proposer", CONFIRM_EXAMPLE)?,
+        "--proposer",
+        "--proposer must be the exact 32-hex principal in the proposal",
+        CONFIRM_EXAMPLE,
+    )?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -1485,14 +1578,18 @@ fn confirm_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             proposer,
         },
     )??;
-    let mut fields = confirmation_fields(&recorded);
+    let mut fields = confirmation_fields(&recorded, &book)?;
     fields.push(("already_recorded", Json::Bool(recorded.already_recorded)));
+    let exact = recorded
+        .confirmation
+        .exact()
+        .ok_or_else(|| Fail::Internal("an exact confirmation recorded a selection".into()))?;
     ctx.out.at_book(&book)?;
     ctx.out.event("bank_match_confirmed", fields, &format!(
         "{} bank line {} as match {:032x}; cash entry {:032x} leg {}, confirmed by {:032x} at {}; monetary entries are unchanged",
         if recorded.already_recorded { "already confirmed" } else { "confirmed" },
         recorded.confirmation.line_ordinal, recorded.match_vid.0,
-        recorded.confirmation.entry_ref.vid.0, recorded.confirmation.leg_ordinal,
+        exact.entry_ref.vid.0, exact.leg_ordinal,
         recorded.confirmation.confirmed_by.0, recorded.recorded_at.0,
     ));
     Ok(())
@@ -1599,8 +1696,8 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 status
                     .confirmations
                     .iter()
-                    .map(|recorded| obj(confirmation_fields(recorded)))
-                    .collect(),
+                    .map(|recorded| confirmation_fields(recorded, &book).map(obj))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
         ),
     ];
@@ -1678,6 +1775,14 @@ fn reconciliation_record_json(
         (
             "matches",
             Json::Arr(claim.matches.iter().map(decision_ref_json).collect()),
+        ),
+        (
+            "selected_matches",
+            Json::Int(i128::from(claim.selected.selected)),
+        ),
+        (
+            "self_confirmed_matches",
+            Json::Int(i128::from(claim.selected.self_confirmed)),
         ),
         (
             "scope",
@@ -1774,11 +1879,13 @@ fn reconcile_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         reconciliation_record_json(&recorded, &book)?,
     )];
     ctx.out.at_book(&book)?;
+    let selected = recorded.claim.selected;
     ctx.out.event("bank_reconciled", fields, &format!(
-        "{} statement close {:032x} through {} at reviewed prefix {}, with {} declared outstanding cash legs; backdated cash postings require reconcile authority and retain this attestation",
+        "{} statement close {:032x} through {} at reviewed prefix {}, with {} matches, of which a person selected {} ({} confirmed by the same person), and {} declared outstanding cash legs; backdated cash postings require reconcile authority and retain this attestation",
         if recorded.already_recorded { "already recorded" } else { "recorded" },
         recorded.attestation_vid.0, recorded.claim.manifest.statement_date.render(),
         recorded.claim.evaluated_known_at.0,
+        recorded.claim.matches.len(), selected.selected, selected.self_confirmed,
         recorded.claim.outstanding.len(),
     ));
     Ok(())
@@ -1795,17 +1902,7 @@ fn reconciliation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         required(args, "--import", RECONCILIATION_EXAMPLE)?,
         "--import",
     )?);
-    let known_at = match one_flag(args, "--as-known-at", RECONCILIATION_EXAMPLE)? {
-        None | Some("HEAD") => None,
-        Some(value) => Some(fgdb_types::CommitSeq(value.parse::<u64>().map_err(
-            |_| {
-                usage(
-                    "--as-known-at must be HEAD or a numeric commit sequence",
-                    RECONCILIATION_EXAMPLE,
-                )
-            },
-        )?)),
-    };
+    let known_at = metadata_prefix(args, RECONCILIATION_EXAMPLE)?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     let mut admitted_at = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
@@ -1879,6 +1976,14 @@ fn unmatch_fields(recorded: &BankUnmatchRecorded) -> Vec<(&'static str, Json)> {
         ("unmatch_digest", s(hex(&recorded.unmatch_digest))),
         ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
         ("target", decision_ref_json(&unmatch.target)),
+        // Null for a release from before reasons were kept.
+        (
+            "reason",
+            untrusted_text_json(
+                unmatch.reason.clone(),
+                format!("E:{:032x}", recorded.unmatch_vid.0),
+            ),
+        ),
         (
             "unmatched_by",
             s(format!("{:032x}", unmatch.unmatched_by.0)),
@@ -1903,23 +2008,23 @@ fn unmatch_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             UNMATCH_EXAMPLE,
         ));
     }
-    let match_text = required(args, "--match", UNMATCH_EXAMPLE)?;
-    if match_text.len() != 32 || !match_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(usage(
+    let target = BankDecisionRef {
+        vid: exact_vid(
+            required(args, "--match", UNMATCH_EXAMPLE)?,
+            "--match",
             "--match must be the confirmation's 32-hex VID",
             UNMATCH_EXAMPLE,
-        ));
-    }
-    let target = BankDecisionRef {
-        vid: crate::cli::parse_vid(match_text, "--match")?,
+        )?,
         digest: crate::document::hex32(required(args, "--digest", UNMATCH_EXAMPLE)?, "--digest")?,
     };
+    let reason = required(args, "--reason", UNMATCH_EXAMPLE)?.to_string();
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_human_writer(book, &capability, "bank_match_corrector")
     })?;
-    let recorded = book.unmatch_bank_match(&capability, BankUnmatchRequest { target })??;
+    let recorded =
+        book.unmatch_bank_match(&capability, BankUnmatchRequest { target, reason })??;
     ctx.out.at_book(&book)?;
     ctx.out.event("bank_match_unmatched", unmatch_fields(&recorded), &format!(
         "{} release {:032x} for bank match {:032x}; released by {:032x} at {}; the original decision remains in history",
@@ -1947,19 +2052,7 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let manifest_oid = one_flag(args, "--import", HISTORY_EXAMPLE)?
         .map(|value| crate::document::hex32(value, "--import").map(Oid))
         .transpose()?;
-    // Parse the numeric prefix before opening the book. Unlike source replay,
-    // decision history needs no timestamp resolver or governed document reads.
-    let known_at = match one_flag(args, "--as-known-at", HISTORY_EXAMPLE)? {
-        None | Some("HEAD") => None,
-        Some(value) => Some(fgdb_types::CommitSeq(value.parse::<u64>().map_err(
-            |_| {
-                usage(
-                    "--as-known-at must be HEAD or a numeric commit sequence",
-                    HISTORY_EXAMPLE,
-                )
-            },
-        )?)),
-    };
+    let known_at = metadata_prefix(args, HISTORY_EXAMPLE)?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     let mut admitted_at = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
@@ -2021,8 +2114,8 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Json::Arr(
                 confirmations
                     .into_iter()
-                    .map(|recorded| obj(confirmation_fields(recorded)))
-                    .collect(),
+                    .map(|recorded| confirmation_fields(recorded, &book).map(obj))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
         ),
         (
@@ -2039,8 +2132,8 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Json::Arr(
                 active
                     .into_iter()
-                    .map(|recorded| obj(confirmation_fields(recorded)))
-                    .collect(),
+                    .map(|recorded| confirmation_fields(recorded, &book).map(obj))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
         ),
     ];

@@ -29,7 +29,7 @@ use fa_model::{
 use fgdb::{Database, VertexRow};
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
-use crate::bank::BankMatchConfirmation;
+use crate::bank::{BankMatchConfirmation, BankMatchedLeg};
 use crate::evidence::{document_vid, stored_supplement};
 use crate::genesis::BookContext;
 use crate::rea::{ReaSnapshot, read_rea_at};
@@ -843,19 +843,25 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
 
             // `BankMatch --CITES--> leg_vid` (legacy/direct leg citation if present).
             for match_vid in sorted_neighbours(db, leg_vid, relation::CITES, at, false)? {
-                record_bank_match_citation(
-                    db,
-                    book_id,
-                    evid,
-                    leg_vid,
-                    match_vid,
-                    at,
-                    first_visit,
-                    &path,
-                    &mut bank_lines,
-                    &mut subject_paths,
-                    &mut subject_kinds,
-                )?;
+                let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
+                    continue;
+                };
+                for matched in conf.legs() {
+                    if crate::rows::leg_vid(matched.entry_ref.vid, matched.leg_ordinal) != leg_vid {
+                        continue;
+                    }
+                    record_bank_match_citation(
+                        db,
+                        (match_vid, &conf),
+                        &matched,
+                        at,
+                        first_visit,
+                        &path,
+                        &mut bank_lines,
+                        &mut subject_paths,
+                        &mut subject_kinds,
+                    )?;
+                }
             }
 
             // Open-item settlements on legs directly tagged with this Party.
@@ -911,30 +917,30 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
 
         // `BankMatch --CITES--> entry_vid` (native bank confirmation wiring in
         // `crates/fa-journal/src/bank.rs`): records the exact confirmed bank
-        // line & cash leg and pulls the statement, line, and manifest documents
-        // into the party's hold closure without widening to other parties.
+        // line & cash leg and pulls the statement, line, manifest and any
+        // proposal documents into the party's hold closure. A match may hold
+        // legs of several entries; only this entry's belong to the party.
         for match_vid in sorted_neighbours(db, evid, relation::CITES, at, false)? {
             let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
                 continue;
             };
-            if conf.entry_ref.vid != evid {
-                continue;
+            for matched in conf.legs() {
+                if matched.entry_ref.vid != evid {
+                    continue;
+                }
+                covered_legs.insert(crate::rows::leg_vid(evid, matched.leg_ordinal));
+                record_bank_match_citation(
+                    db,
+                    (match_vid, &conf),
+                    &matched,
+                    at,
+                    first_visit,
+                    &path,
+                    &mut bank_lines,
+                    &mut subject_paths,
+                    &mut subject_kinds,
+                )?;
             }
-            let cash_leg = crate::rows::leg_vid(conf.entry_ref.vid, conf.leg_ordinal);
-            covered_legs.insert(cash_leg);
-            record_bank_match_citation(
-                db,
-                book_id,
-                evid,
-                cash_leg,
-                match_vid,
-                at,
-                first_visit,
-                &path,
-                &mut bank_lines,
-                &mut subject_paths,
-                &mut subject_kinds,
-            )?;
         }
     }
 
@@ -993,10 +999,8 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
 #[allow(clippy::too_many_arguments)]
 fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
-    book_id: Id128,
-    evid: VId,
-    leg_vid: VId,
-    match_vid: VId,
+    (match_vid, conf): (VId, &BankMatchConfirmation),
+    matched: &BankMatchedLeg,
     at: CommitSeq,
     first_visit: bool,
     path: &[ClosureStep],
@@ -1004,9 +1008,8 @@ fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
     subject_paths: &mut BTreeMap<VId, Vec<ClosureStep>>,
     subject_kinds: &mut BTreeMap<VId, &'static str>,
 ) -> Result<(), KernelError> {
-    let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
-        return Ok(());
-    };
+    let evid = matched.entry_ref.vid;
+    let leg_vid = crate::rows::leg_vid(evid, matched.leg_ordinal);
     let stmt_vid = document_vid(&conf.statement_oid);
     if first_visit {
         bank_lines.insert(PartyBankLineCitation {
@@ -1016,12 +1019,13 @@ fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
             line_document_oid: conf.line_document_oid,
             bank_line_oid: conf.bank_line_oid,
             line_ordinal: conf.line_ordinal,
-            entry_vid: conf.entry_ref.vid,
+            entry_vid: evid,
             leg_vid,
-            leg_ordinal: conf.leg_ordinal,
+            leg_ordinal: matched.leg_ordinal,
         });
     }
-    for (doc_oid, role_detail) in [
+    let proposal = conf.selected().and_then(|value| value.proposal_document);
+    let documents = [
         (
             conf.statement_oid,
             format!("bank_statement:line:{}", conf.line_ordinal),
@@ -1034,7 +1038,13 @@ fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
             conf.manifest_oid,
             format!("bank_manifest:line:{}", conf.line_ordinal),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(proposal.map(|oid| {
+        let line = conf.line_ordinal;
+        (oid, format!("bank_match_proposal:line:{line}"))
+    }));
+    for (doc_oid, role_detail) in documents {
         let doc_vid = document_vid(&doc_oid);
         if is_document_at(db, doc_vid, at)? {
             let mut doc_path = path.to_vec();
@@ -1042,7 +1052,7 @@ fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
                 relation: "HAS_LEG".to_string(),
                 from_vid: evid,
                 to_vid: leg_vid,
-                detail: format!("leg:{}", conf.leg_ordinal),
+                detail: format!("leg:{}", matched.leg_ordinal),
             });
             doc_path.push(ClosureStep {
                 relation: "BANK_MATCH".to_string(),

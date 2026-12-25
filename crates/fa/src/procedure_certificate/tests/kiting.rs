@@ -265,6 +265,7 @@ fn kiting_unmatch_changes_current_population_without_rewriting_saved_evidence() 
                     vid: target.match_vid,
                     digest: target.match_digest,
                 },
+                reason: "this line belongs to another transfer".into(),
             },
         ))
         .unwrap()

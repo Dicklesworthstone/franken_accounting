@@ -133,6 +133,11 @@ const HOST_ONLY: &[(&str, Option<&str>, &str)] = &[
         "always dangerous: a statement close is confirmed on the host",
     ),
     (
+        "bank",
+        Some("self-confirmation"),
+        "whether one person may confirm their own matches needs schema_change on the host (fa-r8zg.34)",
+    ),
+    (
         "recover",
         Some("projections"),
         "needs schema_change on trunk and --yes, outside every launch ceiling",
@@ -1446,6 +1451,40 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
         row(
             &["bank", "match", "--import", ZERO_DIGEST],
             &[Op::Read, Op::Reconcile],
+            Reaches,
+        ),
+        row(
+            &[
+                "bank",
+                "propose",
+                "--import",
+                ZERO_DIGEST,
+                "--line",
+                "1",
+                "--entry",
+                "00000000000000000000000000000001:0",
+                "--reason",
+                "matrix",
+            ],
+            &[Op::Read, Op::Post, Op::Reconcile],
+            Reaches,
+        ),
+        row(
+            &[
+                "bank",
+                "propose",
+                "--draft",
+                "no-such-draft",
+                "--import",
+                ZERO_DIGEST,
+                "--line",
+                "1",
+                "--entry",
+                "00000000000000000000000000000001:0",
+                "--reason",
+                "matrix",
+            ],
+            &[Op::Read, Op::Post, Op::Reconcile],
             Reaches,
         ),
         row(

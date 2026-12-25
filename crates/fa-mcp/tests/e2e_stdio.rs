@@ -4564,6 +4564,8 @@ fn bank_history_over_stdio_preserves_releases_and_source_authority() {
         confirmed["match_vid"].as_str().unwrap(),
         "--digest",
         confirmed["match_digest"].as_str().unwrap(),
+        "--reason",
+        "the receipt belongs to another line",
         "--yes",
         "--as",
         "bank-reviewer",

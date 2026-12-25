@@ -3643,6 +3643,28 @@ fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --account 1010 --b
 # The statement must use the instrument currency, even on a multicurrency account.
 # The external account identifier remains a separate field in the source.
 fa bank match --import <manifest_oid> --grant privileged --book acme.fabook --json
+# A line whose words, date or number of items differ from the books stays unmatched.
+# Its suggestions list the cash that adds up to it. One person names that cash and says why,
+# and a second person confirms it. Every sum is exact, so post a fee the bank kept first
+# and then name both legs. For a cheque that cleared weeks later, match_command repeats the
+# match with the --date-window that admits it.
+fa bank propose --import <manifest_oid> --line 2 --entry <entry-vid>:<leg-ordinal> --reason "the bank prints its own text for this payment" --grant privileged --book acme.fabook --json
+fa bank confirm --proposal <proposal-vid> --grant privileged --as controller --book acme.fabook --json
+# An agent proposes in its own open draft instead, without --grant privileged. fa draft show lists
+# what the draft proposes, and a person confirms it with the same command. In MCP use
+# fa_draft_propose_bank_match. Discarding the draft withdraws what nobody has confirmed.
+fa bank propose --draft close-03 --import <manifest_oid> --line 2 --entry <entry-vid>:<leg-ordinal> --reason "the bank prints its own text for this payment" --book acme.fabook --json
+# A deposit of several receipts takes one --entry for each receipt. A receipt that arrived
+# in parts takes one --line for each part. <entry-vid>:<leg-ordinal>=<amount> names part of a leg.
+# A book that one person keeps records that fact. Its statement closes then count the matches
+# that person confirmed alone (self_confirmed_matches) among the selected ones (selected_matches).
+fa bank self-confirmation --allow true --reason "one person keeps this book" --book acme.fabook --json
+# A match says what the bank did, so reversing an entry later leaves its match in place. A deposit
+# that the bank returned is matched twice: the entry to the line that brought the money in, and
+# its reversal to the line that took it out. Suggestions mark a reversed entry with reversed_by.
+# Undoing a match needs a reason. The history keeps the match and its release, and the line
+# and its cash legs can be matched again.
+fa bank unmatch --match <match_vid> --digest <match_digest> --reason "the receipt belongs to another line" --yes --book acme.fabook --json
 
 # Before intake, compare the statement with an open draft, even before planning the first entry.
 fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --book acme.fabook --json < stmt-2026-03.camt053.xml

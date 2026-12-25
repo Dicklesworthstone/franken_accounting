@@ -196,8 +196,9 @@ pub use balance_allocation::{
 pub use balance_allocation_review::{BalanceAllocationReview, MAX_BALANCE_ALLOCATION_REVIEW_BYTES};
 pub use bank::{
     BankConfirmationRequest, BankConfirmationStatus, BankDecisionRef, BankMatchConfirmation,
-    BankMatchHistory, BankMatchLineage, BankMatchRecorded, BankStatusRequest, BankUnmatchRecorded,
-    BankUnmatchRequest,
+    BankMatchDecision, BankMatchHistory, BankMatchLineage, BankMatchRecorded, BankProposal,
+    BankProposalLeg, BankProposalRecorded, BankProposalRequest, BankSelfConfirmationRecorded,
+    BankStatusRequest, BankUnmatchRecorded, BankUnmatchRequest,
 };
 pub use book::{
     ApprovalSigningRequest, Book, BookError, BookKeys, BundleExtras, DocumentStanding, Entropy,

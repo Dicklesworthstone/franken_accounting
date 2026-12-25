@@ -240,6 +240,11 @@ consumer = "crates/fa-notary/tests/notary.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-notary/tests/notary.rs."
 
 [[verification_item]]
+path = "fa_policy::bank_matching::LedgerLegClaimTracker"
+consumer = "crates/fa-journal/tests/bank_matches.rs"
+reason = "The law's own count of claims on bank lines and cash legs, which checks the kernel's."
+
+[[verification_item]]
 path = "fa_registers::entity::check_register_equals"
 consumer = "crates/fa-registers/tests/differential/entities_authority.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/entities_authority.rs."
@@ -603,56 +608,3 @@ owner_bead = "fa-r8zg.54"
 reason = "Sequential sampling seed verification helper; CLI engagement surface lands under fa-r8zg.54."
 expires = "2027-01-21"
 
-[[unwired_item]]
-path = "fa_policy::bank_matching::BankLineSuggestions"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching suggestion type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::CombinationSearchOutcome"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching subset-sum outcome type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::LedgerLegClaimTracker"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching leg-claim tracker; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::NearMissCandidate"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching near-miss type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::PersonSelectedBankLine"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching input type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::PersonSelectedLedgerLeg"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching input type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::PersonSelectedMatch"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching record type; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::PersonSelectedShape"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching shape enum; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_policy::bank_matching::suggest_matches_for_unmatched_line"
-owner_bead = "fa-r8zg.34"
-reason = "Person-selected bank-matching suggestion entrypoint; CLI/journal surface lands under fa-r8zg.34."
-expires = "2027-01-21"

@@ -1600,19 +1600,18 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
     );
 
     // Planted negative 2: closed owner bead fails naming the bead and dead end.
-    let mut open_without_34 = open.clone();
-    open_without_34.remove("fa-r8zg.34");
+    let mut open_without_owner = open.clone();
+    open_without_owner.remove("fa-75j4");
     let closed_err = reg
-        .validate("2026-12-22", Some(&open_without_34))
+        .validate("2026-12-22", Some(&open_without_owner))
         .expect_err("dead end owned by closed bead must fail");
     assert!(
-        closed_err.contains("fa-r8zg.34")
-            && closed_err.contains("bank_wording_mismatch_blocks_reconciliation"),
+        closed_err.contains("fa-75j4") && closed_err.contains("early_closed_month_reopen_workflow"),
         "expected closed owner error, got: {closed_err}"
     );
 
     // Planted negative 3: missing owner_bead fails parse.
-    let no_owner = text.replacen("owner_bead = \"fa-r8zg.34\"\n", "", 1);
+    let no_owner = text.replacen("owner_bead = \"fa-75j4\"\n", "", 1);
     let no_owner_err =
         KnownDeadEndsRegistry::parse(&no_owner).expect_err("missing owner_bead must fail");
     assert!(
@@ -1634,7 +1633,7 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
     // Planted negative 5: unregistered newly discovered dead end fails check.
     let unreg_err = reg
         .check_discovered_dead_ends(&[
-            "bank_wording_mismatch_blocks_reconciliation",
+            "early_closed_month_reopen_workflow",
             "brand_new_unregistered_dead_end",
         ])
         .expect_err("unregistered dead end must fail");
@@ -1645,7 +1644,7 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
 
     // Positive control: registered dead end + final_by_design pass.
     reg.check_discovered_dead_ends(&[
-        "bank_wording_mismatch_blocks_reconciliation",
+        "early_closed_month_reopen_workflow",
         "locked_period_without_case",
     ])
     .expect("known dead end and final_by_design must be admitted");
@@ -2304,6 +2303,7 @@ fn every_stored_entry_identity_has_a_registered_rule_in_the_verifier() {
             "external_evidence_policy_slot_vid",
         ),
         ("witness_policy", "witness_policy_slot_vid"),
+        ("bank_self_confirmation", "self_confirmation_slot_vid"),
         ("capability_issuance", "issuance_vid"),
         ("capability_revocation", "revocation_vid"),
         ("expiry_sweep_cursor", "sweep_cursor_vid"),

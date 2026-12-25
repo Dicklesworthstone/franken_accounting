@@ -186,6 +186,7 @@ impl Harness {
                         vid: recorded.match_vid,
                         digest: recorded.match_digest,
                     },
+                    reason: "matched to the wrong receipt".into(),
                 },
             ))
             .unwrap()
@@ -220,6 +221,11 @@ fn selection(report: &BankMatchReport, index: usize) -> BankConfirmationRequest 
     }
 }
 
+/// An exact match leaves nothing of its cash leg.
+fn all_of(entry: EntryRef, leg: u16) -> BTreeMap<(VId, u16), i128> {
+    BTreeMap::from([((entry.vid, leg), 0)])
+}
+
 #[test]
 fn immutable_unmatch_reopens_releases_and_reconfirms_without_changing_money() {
     let mut h = Harness::with_cash(171);
@@ -241,14 +247,15 @@ fn immutable_unmatch_reopens_releases_and_reconfirms_without_changing_money() {
     let before = h.head();
     let first = h.confirm(original_request.clone());
     assert_eq!(first.recorded_at.0, before.0 + 1);
-    assert_eq!(first.confirmation.entry_ref, entry);
-    assert_eq!(first.confirmation.leg_ordinal, 0);
+    let exact = first.confirmation.exact().unwrap();
+    assert_eq!((exact.entry_ref, exact.leg_ordinal), (entry, 0));
 
     h = h.reopened();
     let active = h.history(None);
     assert_eq!(active.active.len(), 1);
     assert_eq!(active.active[0].match_vid, first.match_vid);
-    assert_eq!(active.active[0].confirmation.decision_card, original_card);
+    let reread = active.active[0].confirmation.exact().unwrap();
+    assert_eq!(reread.decision_card, original_card);
     let before_retry = h.head();
     let retry = h.confirm(original_request.clone());
     assert!(retry.already_recorded);
@@ -263,15 +270,15 @@ fn immutable_unmatch_reopens_releases_and_reconfirms_without_changing_money() {
         2,
         "full candidate ordinals are retained"
     );
-    assert_eq!(remaining.consumed_cash_legs, vec![(entry.vid, 0)]);
+    assert_eq!(remaining.claimed_cash_legs, all_of(entry, 0));
     assert_eq!(remaining.confirmed_matches.len(), 1);
     assert_eq!(remaining.confirmed_matches[0].match_vid, first.match_vid);
     assert_eq!(remaining.proposals[0].matched_entry_ordinal, None);
     assert_eq!(remaining.proposals[1].matched_entry_ordinal, Some(1));
     let second = h.confirm(selection(&remaining, 1));
-    assert_eq!(second.confirmation.entry_ref, entry);
-    assert_eq!(second.confirmation.leg_ordinal, 1);
-    assert_eq!(second.confirmation.candidate_ordinal, 1);
+    let exact = second.confirmation.exact().unwrap();
+    assert_eq!((exact.entry_ref, exact.leg_ordinal), (entry, 1));
+    assert_eq!(exact.candidate_ordinal, 1);
 
     let release = h.unmatch(&first);
     let released_at = h.head();
@@ -300,7 +307,8 @@ fn immutable_unmatch_reopens_releases_and_reconfirms_without_changing_money() {
     assert_eq!(fresh.proposals[1].matched_entry_ordinal, None);
     let reconfirmed = h.confirm(selection(&fresh, 0));
     assert_ne!(reconfirmed.match_vid, first.match_vid);
-    let lineage = reconfirmed.confirmation.lineage.as_ref().unwrap();
+    let exact = reconfirmed.confirmation.exact().unwrap();
+    let lineage = exact.lineage.as_ref().unwrap();
     assert_eq!(lineage.line_generation, 1);
     assert_eq!(lineage.leg_generation, 1);
     let release_ref = BankDecisionRef {
@@ -382,10 +390,7 @@ fn cash_claims_are_global_and_reuse_requires_a_review_after_the_release() {
         None
     );
     assert!(second_while_occupied.confirmed_matches.is_empty());
-    assert_eq!(
-        second_while_occupied.consumed_cash_legs,
-        vec![(entry.vid, 0)]
-    );
+    assert_eq!(second_while_occupied.claimed_cash_legs, all_of(entry, 0));
     assert_eq!(
         second_while_occupied.occupied_bank_lines,
         vec![(
@@ -423,9 +428,10 @@ fn cash_claims_are_global_and_reuse_requires_a_review_after_the_release() {
 
     let fresh = h.report(second_import.manifest_oid, None);
     assert_eq!(fresh.proposals[0].matched_entry_ordinal, Some(0));
-    assert!(fresh.consumed_cash_legs.is_empty());
+    assert!(fresh.claimed_cash_legs.is_empty());
     let second = h.confirm(selection(&fresh, 0));
-    let lineage = second.confirmation.lineage.as_ref().unwrap();
+    let exact = second.confirmation.exact().unwrap();
+    let lineage = exact.lineage.as_ref().unwrap();
     assert_eq!(lineage.line_generation, 0);
     assert_eq!(lineage.leg_generation, 1);
     assert_eq!(lineage.previous_line_unmatch, None);
@@ -474,7 +480,7 @@ fn matching_replays_other_statements_external_sources_until_their_claims_are_rel
     assert!(h.book.db.delta_since(CommitSeq(0)).is_err());
     let second = h.report(second_import.manifest_oid, Some(active_at));
     assert!(h.book.db.delta_since(CommitSeq(0)).is_ok());
-    assert_eq!(second.consumed_cash_legs, vec![(entry.vid, 0)]);
+    assert_eq!(second.claimed_cash_legs, all_of(entry, 0));
     assert!(second.confirmed_matches.is_empty());
     assert_eq!(second.proposals[0].matched_entry_ordinal, None);
     assert_eq!(second.book_closing_balance, 5000);
@@ -518,7 +524,7 @@ fn matching_replays_other_statements_external_sources_until_their_claims_are_rel
             .unwrap();
         let restored = h.report(second_import.manifest_oid, Some(active_at));
         assert_eq!(restored.proposals[0].matched_entry_ordinal, None);
-        assert_eq!(restored.consumed_cash_legs, vec![(entry.vid, 0)]);
+        assert_eq!(restored.claimed_cash_legs, all_of(entry, 0));
     }
 
     let record = document_record(&h.book.db, &first_import.manifest.statement_oid)
@@ -535,7 +541,7 @@ fn matching_replays_other_statements_external_sources_until_their_claims_are_rel
     let release = h.unmatch(&first);
     let current = h.report(second_import.manifest_oid, None);
     assert_eq!(current.proposals[0].matched_entry_ordinal, Some(0));
-    assert!(current.consumed_cash_legs.is_empty());
+    assert!(current.claimed_cash_legs.is_empty());
     assert_eq!(current.book_closing_balance, second.book_closing_balance);
     assert_eq!(h.head(), release.recorded_at);
     assert_eq!(
@@ -559,7 +565,7 @@ fn matching_replays_other_statements_external_sources_until_their_claims_are_rel
         .block_on(h.book.blobs.put(&cx.commit(), &locator, &originals[1].1))
         .unwrap();
     let historical = h.report(second_import.manifest_oid, Some(active_at));
-    assert_eq!(historical.consumed_cash_legs, vec![(entry.vid, 0)]);
+    assert_eq!(historical.claimed_cash_legs, all_of(entry, 0));
     assert_eq!(historical.proposals[0].matched_entry_ordinal, None);
     assert_eq!(h.head(), release.recorded_at);
 }
@@ -575,7 +581,7 @@ fn matching_checks_unclaimed_entry_history_before_folding_cash() {
     let original = h.report(imported.manifest_oid, None);
     assert_eq!(original.book_closing_balance, 5000);
     assert_eq!(original.proposals[0].matched_entry_ordinal, Some(0));
-    assert!(original.consumed_cash_legs.is_empty());
+    assert!(original.claimed_cash_legs.is_empty());
     let cx = h.cx();
     let mut hidden = fgdb::WriteBatch::new(fa_model::symbols::relation::HAS_LEG);
     hidden.set_vertex_label(entry.vid, fa_model::symbols::label::ENTRY, false);

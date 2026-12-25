@@ -18,8 +18,8 @@ use super::wire::{
     BankLine, claim_props, match_edge_props, match_props, proposal_digest, validate_card,
 };
 use super::{
-    BankMatchConfirmation, BankMatchHistory, BankMatchRecorded, BankMatchRequest, checkpoint,
-    drift, invalid,
+    BankMatchConfirmation, BankMatchDecision, BankMatchHistory, BankMatchRecorded,
+    BankMatchRequest, BankMatchedLeg, checkpoint, drift, invalid,
 };
 use crate::evidence::{Document, DocumentRecord, Storage, doc_commit, document_vid, verify_row};
 use crate::genesis::{BookContext, UnitPolicy};
@@ -28,11 +28,11 @@ use crate::import::{BankImportManifest, BankImportWitness, RunReceipt};
 use crate::refusal::{KernelError, Outcome};
 use crate::rows::{AccountRow, book_root, edge_id, leg_vid, prop, same_props};
 
-fn policy() -> Result<EvidencePolicy, KernelError> {
+pub(super) fn policy() -> Result<EvidencePolicy, KernelError> {
     EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))
 }
 
-fn kind(policy: &EvidencePolicy, name: &str) -> Result<u8, KernelError> {
+pub(super) fn kind(policy: &EvidencePolicy, name: &str) -> Result<u8, KernelError> {
     policy
         .kind_by_name(name)
         .map(|kind| kind.tag)
@@ -136,6 +136,32 @@ pub(super) struct SourceEntry {
     pub row: VertexRow,
 }
 
+/// What a posted leg did to its statement account: positive where money came
+/// in. `None` when the leg carries no positive amount.
+pub(super) fn posted_cash_effect(leg: &fa_model::LegPayload) -> Option<i128> {
+    match leg.side {
+        _ if leg.amount.mantissa <= 0 => None,
+        Side::Debit => Some(leg.amount.mantissa),
+        Side::Credit => leg.amount.mantissa.checked_neg(),
+    }
+}
+
+/// The words the book has for a cash leg: its memo, or nothing.
+pub(super) fn leg_reference(
+    book: &BookContext,
+    leg: &fa_model::LegPayload,
+) -> Result<String, KernelError> {
+    let Some(memo) = &leg.memo else {
+        return Ok(String::new());
+    };
+    memo.open(&book.seal_key, fa_model::limits::MAX_MEMO_BYTES)
+        .map_err(|error| {
+            KernelError::Corrupt(format!(
+                "cannot open the retained cash-leg reference: {error}"
+            ))
+        })
+}
+
 pub(super) fn source_entry<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -183,7 +209,8 @@ pub(super) fn current_entry<V: Vfs + Clone>(
     txn: &WriteTxn,
     book: &BookContext,
     source: &SourceEntry,
-    request: &BankMatchRequest,
+    account: VId,
+    leg_ordinal: u16,
 ) -> Outcome<()> {
     let Some(current) = txn.vertex(db, source.row.vid)? else {
         return Ok(Err(drift(
@@ -200,21 +227,16 @@ pub(super) fn current_entry<V: Vfs + Clone>(
         db,
         source.row.vid,
         &source.entry,
-        usize::from(request.leg_ordinal),
+        usize::from(leg_ordinal),
     )? {
         return Ok(Err(refusal));
     }
-    let Some(leg) = source
-        .entry
-        .proposal
-        .legs
-        .get(usize::from(request.leg_ordinal))
-    else {
+    let Some(leg) = source.entry.proposal.legs.get(usize::from(leg_ordinal)) else {
         return Ok(Err(invalid(
             "the selected actual cash-leg ordinal does not exist",
         )));
     };
-    let Some(row) = txn.vertex(db, leg_vid(source.row.vid, request.leg_ordinal))? else {
+    let Some(row) = txn.vertex(db, leg_vid(source.row.vid, leg_ordinal))? else {
         return Ok(Err(drift(
             "the selected native cash-leg projection is absent",
         )));
@@ -222,7 +244,7 @@ pub(super) fn current_entry<V: Vfs + Clone>(
     if !row.labels.contains(&label::LEG)
         || leg_mirrors(
             leg,
-            request.leg_ordinal,
+            leg_ordinal,
             source.entry.proposal.effective_date,
             &book.units,
         )?
@@ -233,7 +255,7 @@ pub(super) fn current_entry<V: Vfs + Clone>(
             "the selected native cash leg differs from its immutable Entry",
         )));
     }
-    let Some(account_row) = txn.vertex(db, request.import.manifest().account)? else {
+    let Some(account_row) = txn.vertex(db, account)? else {
         return Ok(Err(invalid(
             "the bank manifest's cash account does not exist",
         )));
@@ -274,16 +296,7 @@ pub(super) fn exact_cash_leg(
     };
     let days = (i64::from(source.entry.proposal.effective_date.0) - i64::from(line.booking_date.0))
         .unsigned_abs();
-    let reference = match &leg.memo {
-        Some(memo) => memo
-            .open(&book.seal_key, fa_model::limits::MAX_MEMO_BYTES)
-            .map_err(|error| {
-                KernelError::Corrupt(format!(
-                    "cannot open the retained cash-leg reference: {error}"
-                ))
-            })?,
-        None => String::new(),
-    };
+    let reference = leg_reference(book, leg)?;
     let bank_reference = line.reference.trim().to_ascii_lowercase();
     if leg.account_ref != request.import.manifest().account
         || leg.amount != line.amount
@@ -404,16 +417,7 @@ pub(super) fn unique_selection<V: Vfs + Clone>(
             if leg.account_ref != manifest.account || leg.amount.unit != manifest.unit {
                 continue;
             }
-            let reference = match &leg.memo {
-                Some(memo) => memo
-                    .open(&book.seal_key, fa_model::limits::MAX_MEMO_BYTES)
-                    .map_err(|error| {
-                        KernelError::Corrupt(format!(
-                            "cannot open a retained bank candidate reference: {error}"
-                        ))
-                    })?,
-                None => String::new(),
-            };
+            let reference = leg_reference(book, leg)?;
             candidates.push(Candidate {
                 entry_ref: entry.entry_ref(row.vid),
                 ordinal: u16::try_from(ordinal).map_err(|_| {
@@ -429,15 +433,12 @@ pub(super) fn unique_selection<V: Vfs + Clone>(
     // Only already recorded active claims at the reviewed prefix remove a
     // resource. Earlier greedy proposals in this report cannot create
     // uniqueness; the complete candidate vector and ordinals stay unchanged.
+    // A leg of which only a part is taken is no longer an exact candidate.
     let claimed_cash: BTreeSet<_> = availability
         .active
         .iter()
-        .map(|recorded| {
-            (
-                recorded.confirmation.entry_ref.vid,
-                recorded.confirmation.leg_ordinal,
-            )
-        })
+        .flat_map(|recorded| recorded.confirmation.legs())
+        .map(|leg| (leg.entry_ref.vid, leg.leg_ordinal))
         .collect();
     let claimed_lines: BTreeSet<_> = availability
         .active
@@ -609,7 +610,7 @@ pub(super) fn import_birth<V: Vfs + Clone>(
     Ok(Ok(()))
 }
 
-fn document_at<V: Vfs + Clone>(
+pub(super) fn document_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     oid: Oid,
@@ -699,6 +700,9 @@ fn sources<V: Vfs + Clone>(
                 || line.statement_oid != value.statement_oid
                 || line.statement_seq != manifest.sequence_number
                 || line.amount.unit != manifest.unit
+                || value
+                    .selected()
+                    .is_some_and(|selected| line.cash_effect() != Some(selected.line_amount))
             {
                 return Ok(Err(drift(
                     "the confirmed line differs from its committed source bytes",
@@ -760,18 +764,17 @@ fn sources<V: Vfs + Clone>(
     ) {
         return Ok(Err(drift(refusal.message)));
     }
-    let source = match confirmed_entry(db, cx, book, value, at)? {
-        Ok(source) => source,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    if source.entry.proposal.legs[usize::from(value.leg_ordinal)]
-        .amount
-        .unit
-        != manifest.unit
-    {
-        return Ok(Err(drift(
-            "the confirmed cash leg differs from its retained statement unit",
-        )));
+    for matched in value.legs() {
+        checkpoint(cx)?;
+        let amount = match confirmed_leg(db, cx, book, value, &matched, at)? {
+            Ok(amount) => amount,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if amount.unit != manifest.unit {
+            return Ok(Err(drift(
+                "the confirmed cash leg differs from its retained statement unit",
+            )));
+        }
     }
     Ok(Ok(()))
 }
@@ -779,21 +782,23 @@ fn sources<V: Vfs + Clone>(
 /// The native occupied cash leg can be verified without fetching an external
 /// manifest. The complete source closure is verified by read_record once its
 /// caller supplies that original retained interpretation.
-fn confirmed_entry<V: Vfs + Clone>(
+fn confirmed_leg<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
     book: &BookContext,
     value: &BankMatchConfirmation,
+    matched: &BankMatchedLeg,
     at: CommitSeq,
-) -> Outcome<SourceEntry> {
-    let source = match source_entry(db, cx, book, value.entry_ref, value.source_known_at)? {
+) -> Outcome<Amount> {
+    let entry_ref = matched.entry_ref;
+    let source = match source_entry(db, cx, book, entry_ref, value.source_known_at)? {
         Ok(source) => source,
         Err(refusal) => return Ok(Err(drift(refusal.message))),
     };
     // Both rows are seen at their own sequence, so only a change or a
     // retirement at or before `at` differs from the source.
     if db
-        .vertex_at(value.entry_ref.vid, at)?
+        .vertex_at(entry_ref.vid, at)?
         .map(|row| row.seen_at(at))
         .as_ref()
         != Some(&source.row)
@@ -823,20 +828,23 @@ fn confirmed_entry<V: Vfs + Clone>(
         .entry
         .proposal
         .legs
-        .get(usize::from(value.leg_ordinal))
+        .get(usize::from(matched.leg_ordinal))
     else {
         return Ok(Err(drift(
             "the confirmation names a nonexistent actual cash-leg ordinal",
         )));
     };
-    let Some(row) = db.vertex_at(leg_vid(value.entry_ref.vid, value.leg_ordinal), at)? else {
+    let Some(row) = db.vertex_at(leg_vid(entry_ref.vid, matched.leg_ordinal), at)? else {
         return Ok(Err(drift("the confirmed cash-leg projection is absent")));
     };
     if leg.account_ref != value.account
+        || matched
+            .part
+            .is_some_and(|part| posted_cash_effect(leg) != Some(part.leg))
         || !row.labels.contains(&label::LEG)
         || leg_mirrors(
             leg,
-            value.leg_ordinal,
+            matched.leg_ordinal,
             source.entry.proposal.effective_date,
             &book.units,
         )?
@@ -847,7 +855,7 @@ fn confirmed_entry<V: Vfs + Clone>(
             "the confirmed cash leg differs from its retained Entry",
         )));
     }
-    Ok(Ok(source))
+    Ok(Ok(leg.amount))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -935,56 +943,83 @@ pub(super) fn read_metadata_record<V: Vfs + Clone>(
         || value.vid() != row.vid
         || !same_props(&row.props, &match_props(&value)?)
         || value.source_known_at >= row.created_at
-        || value.proposal_digest
-            != proposal_digest(
+    {
+        return Ok(Err(drift(
+            "the confirmed match identity or coordinates disagree",
+        )));
+    }
+    match &value.decision {
+        BankMatchDecision::Exact(exact) => {
+            let proposed = proposal_digest(
                 value.bank_line_oid,
-                value.entry_ref,
-                value.candidate_ordinal,
+                exact.entry_ref,
+                exact.candidate_ordinal,
                 value.proposer,
-                &value.decision_card,
-            )?
-    {
-        return Ok(Err(drift(
-            "the confirmed match identity, proposal or coordinates disagree",
-        )));
-    }
-    if let Err(error) = validate_card(&value.decision_card, value.bank_line_oid) {
-        return Ok(Err(drift(error.to_string())));
-    }
-    let claim = value.leg_claim_vid();
-    let Some(claim_row) = db.vertex_at(claim, at)?.map(|row| row.seen_at(at)) else {
-        return Ok(Err(drift(
-            "the confirmed match's unique cash-leg claim is absent",
-        )));
-    };
-    if !same_props(&claim_row.props, &claim_props(&value)?)
-        || claim_row.created_at != row.created_at
-    {
-        return Ok(Err(drift(
-            "the confirmed match and cash-leg claim were changed or published separately",
-        )));
-    }
-    if let Err(refusal) = native_birth(db, cx, &claim_row, label::BANK_MATCHED_LEG)? {
-        return Ok(Err(refusal));
+                &exact.decision_card,
+            )?;
+            if proposed != value.proposal_digest {
+                return Ok(Err(drift("the confirmed match and its proposal disagree")));
+            }
+            if let Err(error) = validate_card(&exact.decision_card, value.bank_line_oid) {
+                return Ok(Err(drift(error.to_string())));
+            }
+        }
+        BankMatchDecision::Selected(selected) => {
+            if let Err(refusal) =
+                super::selection::verify_share(db, cx, book, &value, selected, row.created_at, at)?
+            {
+                return Ok(Err(refusal));
+            }
+        }
     }
     let mut edges = vec![(
-        relation::MATCHES,
-        document_vid(&value.line_document_oid),
-        leg_vid(value.entry_ref.vid, value.leg_ordinal),
-        match_edge_props(&value)?,
+        edge_id(relation::IN_BOOK, value.vid(), book_root()),
+        (relation::IN_BOOK, value.vid(), book_root()),
+        vec![],
     )];
-    for target in value.source_vertices() {
-        edges.push((relation::CITES, value.vid(), target, vec![]));
-    }
-    edges.push((relation::CITES, claim, value.vid(), vec![]));
-    edges.push((relation::IN_BOOK, claim, book_root(), vec![]));
-    edges.push((relation::IN_BOOK, value.vid(), book_root(), vec![]));
-    for (relation, src, dst, props) in edges {
-        let eid = if relation == relation::MATCHES {
-            value.match_edge_id()
-        } else {
-            edge_id(relation, src, dst)
+    let mut cites: Vec<_> = value
+        .source_vertices()
+        .into_iter()
+        .map(|target| (value.vid(), target))
+        .collect();
+    for leg in value.legs() {
+        let claim = value.leg_claim_vid(&leg);
+        let Some(claim_row) = db.vertex_at(claim, at)?.map(|row| row.seen_at(at)) else {
+            return Ok(Err(drift(
+                "the confirmed match's unique cash-leg claim is absent",
+            )));
         };
+        if !same_props(&claim_row.props, &claim_props(&value, &leg)?)
+            || claim_row.created_at != row.created_at
+        {
+            return Ok(Err(drift(
+                "the confirmed match and cash-leg claim were changed or published separately",
+            )));
+        }
+        if let Err(refusal) = native_birth(db, cx, &claim_row, label::BANK_MATCHED_LEG)? {
+            return Ok(Err(refusal));
+        }
+        edges.push((
+            value.match_edge_id(&leg),
+            (
+                relation::MATCHES,
+                document_vid(&value.line_document_oid),
+                leg_vid(leg.entry_ref.vid, leg.leg_ordinal),
+            ),
+            match_edge_props(&value)?,
+        ));
+        cites.push((claim, value.vid()));
+        edges.push((
+            edge_id(relation::IN_BOOK, claim, book_root()),
+            (relation::IN_BOOK, claim, book_root()),
+            vec![],
+        ));
+    }
+    edges.extend(cites.into_iter().map(|(src, dst)| {
+        let eid = edge_id(relation::CITES, src, dst);
+        (eid, (relation::CITES, src, dst), vec![])
+    }));
+    for (eid, (relation, src, dst), props) in edges {
         if let Err(refusal) = edge(db, cx, relation, src, dst, &props, row.created_at, at, eid)? {
             return Ok(Err(refusal));
         }
@@ -1086,11 +1121,12 @@ pub(super) fn verify_active_entries<V: Vfs + Clone>(
     history: &BankMatchHistory,
 ) -> Outcome<()> {
     for recorded in &history.active {
-        checkpoint(cx)?;
-        if let Err(refusal) =
-            confirmed_entry(db, cx, book, &recorded.confirmation, history.known_at)?
-        {
-            return Ok(Err(refusal));
+        let value = &recorded.confirmation;
+        for matched in value.legs() {
+            checkpoint(cx)?;
+            if let Err(refusal) = confirmed_leg(db, cx, book, value, &matched, history.known_at)? {
+                return Ok(Err(refusal));
+            }
         }
     }
     Ok(Ok(()))

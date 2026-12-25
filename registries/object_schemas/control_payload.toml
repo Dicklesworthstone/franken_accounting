@@ -119,6 +119,13 @@ rationale = "One immutable canonical version-1 body (fa:rule-no-entry:v1) names 
 tracking_bead = "fa-r8zg.37"
 
 [[decision]]
+field = "SchemaChange.kind=35"
+appendix_a = "Who may confirm a person-selected bank match (plan §5.7, bead fa-r8zg.34)"
+code_type = "fa-journal::bank::BankSelfConfirmation; SchemaChange subkind 35"
+rationale = "One immutable canonical version-1 body (fa:bank-self-confirmation:v1) holds a u32 generation, whether one person may select and confirm this book's bank matches, and a reason of 1 to 1024 bytes that is not blank. A book without one needs two people for every selected match. One Human holding whole-book schema authority records it: the setting is for a book that has nobody else, so a second approval would defeat it, and the reason, the author and the count of matches that rest on it stay visible. Each control is stored at the slot of its generation, so a confirmation finds the setting in force with point reads and a setting recorded at the same time conflicts with it. Generations start at 0 with a permission and alternate, at most 64 of them; a request for the state already in force writes nothing. It changes no account, period or posting rule; chart replay decodes and skips it, and fa-verify's fold skips it after checking its body and identity."
+tracking_bead = "fa-r8zg.34"
+
+[[decision]]
 field = "SchemaChange.kind=21"
 appendix_a = "Journaled account lot cost-flow policy (plan §6.5)"
 code_type = "fa-model::lot_disposal::LotPolicy; fa-journal::chart::lots; SchemaChange subkind 21"

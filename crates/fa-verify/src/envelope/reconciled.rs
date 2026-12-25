@@ -5,6 +5,9 @@
 //! Tag 3 preserves the exact-close wire bytes. Tag 11 additionally checks the
 //! canonical outstanding-leg list and checked cash-minus-outstanding equation;
 //! it does not independently establish those legs' existence or eligibility.
+//! Tag 13 is a close where a person selected at least one match: tag 11's
+//! bytes, whose list may be empty here, and then how many of the matches a
+//! person selected and how many of those one person confirmed alone.
 
 use std::collections::BTreeSet;
 
@@ -20,6 +23,11 @@ const MAX_BANK_LINES: usize = 1022;
 const MAX_PREDECESSORS: usize = 4096;
 const MAX_BANK_OUTSTANDING_ITEMS: usize = 1024;
 const WORKPAPER_KIND: u8 = 21;
+
+// The claim tags this module reads.
+const EXACT: u8 = 3;
+const OUTSTANDING: u8 = 11;
+const SELECTED: u8 = 13;
 
 pub(super) struct Source {
     pub manifest_oid: [u8; 32],
@@ -157,7 +165,7 @@ pub(super) fn read(
     r: &mut Reader<'_>,
     book: [u8; 16],
     commit_seq: u64,
-    with_outstanding: bool,
+    claim_tag: u8,
 ) -> Result<Source, DecodeError> {
     let manifest_oid = r.fixed::<32>("reconciled.manifest_oid")?;
     let current = manifest(r.bytes(MAX_RECORD_BYTES, "reconciled.manifest")?)?;
@@ -215,17 +223,17 @@ pub(super) fn read(
     }
     let cash = r.i128("reconciled.cash_balance")?;
     r.fixed::<32>("reconciled.cash_fold_digest")?;
-    let count = r.count(MAX_BANK_LINES, 48, "reconciled.matches")?;
+    let matches = r.count(MAX_BANK_LINES, 48, "reconciled.matches")?;
     if imported == 0
         || imported > evaluated
         || first_import.is_some_and(|previous| previous >= imported)
-        || (!with_outstanding && cash != closing)
-        || count != line_count
+        || (claim_tag == EXACT && cash != closing)
+        || matches != line_count
     {
         return Err(r.error("reconciled.exact_close", Reason::BadTag(0)));
     }
     let mut previous = None;
-    for _ in 0..count {
+    for _ in 0..matches {
         let matched = (
             r.u128("reconciled.match.vid")?,
             r.fixed::<32>("reconciled.match.digest")?,
@@ -235,9 +243,10 @@ pub(super) fn read(
         }
         previous = Some(matched);
     }
-    if with_outstanding {
+    if claim_tag != EXACT {
         let count = r.count(MAX_BANK_OUTSTANDING_ITEMS, 66, "reconciled.outstanding")?;
-        if count == 0 {
+        // Without outstanding items and selected matches a close is exact.
+        if count == 0 && claim_tag == OUTSTANDING {
             return Err(r.error("reconciled.outstanding", Reason::BadTag(0)));
         }
         let mut previous = None;
@@ -263,6 +272,16 @@ pub(super) fn read(
         }
         if cash.checked_sub(outstanding) != Some(closing) {
             return Err(r.error("reconciled.adjusted_close", Reason::BadTag(0)));
+        }
+    }
+    if claim_tag == SELECTED {
+        let selected = r.u32("reconciled.selected")?;
+        let self_confirmed = r.u32("reconciled.self_confirmed")?;
+        if selected == 0 || selected as usize > matches {
+            return Err(r.error("reconciled.selected", Reason::BadTag(0)));
+        }
+        if self_confirmed > selected {
+            return Err(r.error("reconciled.self_confirmed", Reason::BadTag(0)));
         }
     }
     Ok(source)

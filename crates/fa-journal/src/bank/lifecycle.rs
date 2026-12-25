@@ -18,11 +18,11 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use super::{
-    BankDecisionRef, BankMatchLineage, BankMatchRecorded, checkpoint, conflict, drift, invalid,
-    short_id, verify,
+    BankDecisionRef, BankLegPart, BankMatchConfirmation, BankMatchRecorded, checkpoint, conflict,
+    drift, invalid, short_id, verify,
 };
 use crate::genesis::BookContext;
-use crate::refusal::{KernelError, Outcome, Refusal};
+use crate::refusal::{KernelError, Outcome, Refusal, exit};
 use crate::rows::{book_root, edge_id, same_props, scalar_bytes, scalar_text};
 
 pub const UNMATCH_SCHEMA_REGISTRY: &str =
@@ -30,12 +30,13 @@ pub const UNMATCH_SCHEMA_REGISTRY: &str =
 
 const UNMATCH_MAGIC: &[u8; 15] = b"FA-BANK-UNMATCH";
 const UNMATCH_DOMAIN: &[u8] = b"fa:bank-unmatch-record:v1";
-const UNMATCH_BYTES: usize = 140;
 const UNMATCH_METHOD: &str = "explicit-unmatch";
+pub const MAX_BANK_REASON_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BankUnmatchRequest {
     pub target: BankDecisionRef,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,14 @@ pub struct BankUnmatch {
     pub unmatching_profile: Profile,
     pub capability_commitment: [u8; 32],
     pub security_policy_epoch: u64,
+    /// None encodes the exact published v1.0 value, which had no reason.
+    /// Every new release states one (v1.1).
+    pub reason: Option<String>,
+}
+
+/// A reason a reader can use: not blank, and small enough to record.
+pub(super) fn is_reason(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_BANK_REASON_BYTES
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +86,7 @@ impl BankUnmatch {
         let mut w = Writer::new();
         w.fixed(UNMATCH_MAGIC)
             .u16(1)
-            .u16(0)
+            .u16(u16::from(self.reason.is_some()))
             .fixed(&self.book_id.0)
             .u128(self.target.vid.0)
             .fixed(&self.target.digest)
@@ -85,18 +94,18 @@ impl BankUnmatch {
             .u8(self.unmatching_profile.tag())
             .fixed(&self.capability_commitment)
             .u64(self.security_policy_epoch);
+        if let Some(reason) = &self.reason {
+            w.str(reason);
+        }
         w.finish().map_err(corrupt)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, KernelError> {
-        if bytes.len() != UNMATCH_BYTES {
-            return Err(corrupt("invalid exact Unmatch record length"));
-        }
         let mut r = Reader::new(bytes);
-        if r.fixed::<15>("bank_unmatch.magic").map_err(corrupt)? != *UNMATCH_MAGIC
-            || r.u16("bank_unmatch.major").map_err(corrupt)? != 1
-            || r.u16("bank_unmatch.minor").map_err(corrupt)? != 0
-        {
+        let magic = r.fixed::<15>("bank_unmatch.magic").map_err(corrupt)?;
+        let major = r.u16("bank_unmatch.major").map_err(corrupt)?;
+        let minor = r.u16("bank_unmatch.minor").map_err(corrupt)?;
+        if magic != *UNMATCH_MAGIC || major != 1 || minor > 1 {
             return Err(corrupt("unknown Unmatch record version"));
         }
         let result = Self {
@@ -110,10 +119,25 @@ impl BankUnmatch {
                 .ok_or_else(|| corrupt("unknown Unmatch principal profile"))?,
             capability_commitment: r.fixed("bank_unmatch.capability").map_err(corrupt)?,
             security_policy_epoch: r.u64("bank_unmatch.policy_epoch").map_err(corrupt)?,
+            reason: if minor == 0 {
+                None
+            } else {
+                let reason = r
+                    .str(MAX_BANK_REASON_BYTES, "bank_unmatch.reason")
+                    .map_err(corrupt)?;
+                Some(reason.to_string())
+            },
         };
         r.finish().map_err(corrupt)?;
         if result.unmatching_profile != Profile::Human || result.canonical_bytes()? != bytes {
             return Err(corrupt("Unmatch lacks a canonical Human attribution"));
+        }
+        if result
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !is_reason(reason))
+        {
+            return Err(corrupt("Unmatch states a blank reason"));
         }
         Ok(result)
     }
@@ -431,13 +455,17 @@ pub(super) fn history_at<V: Vfs + Clone>(
                 claims.insert(vid);
             }
         }
-        confirmations.sort_by_key(|recorded| (recorded.recorded_at, recorded.match_vid));
+        confirmations.sort_by_key(|recorded| {
+            let line = recorded.confirmation.line_ordinal;
+            (recorded.recorded_at, line, recorded.match_vid)
+        });
         unmatches.sort_by_key(|recorded| (recorded.recorded_at, recorded.unmatch_vid));
-        let expected_claims: BTreeSet<_> = confirmations
+        let named: Vec<_> = confirmations
             .iter()
-            .map(|recorded| recorded.confirmation.leg_claim_vid())
+            .flat_map(|recorded| recorded.confirmation.leg_claim_vids())
             .collect();
-        if claims != expected_claims || expected_claims.len() != confirmations.len() {
+        let expected_claims: BTreeSet<_> = named.iter().copied().collect();
+        if claims != expected_claims || expected_claims.len() != named.len() {
             return Ok(Err(drift(
                 "the immutable bank claim population does not match its confirmations",
             )));
@@ -455,34 +483,302 @@ pub(super) fn history_at<V: Vfs + Clone>(
     })
 }
 
-fn preceding(
-    latest: Option<&BankMatchRecorded>,
-    released: &BTreeMap<VId, &BankUnmatchRecorded>,
-    leg: bool,
-) -> Result<(u64, Option<BankDecisionRef>, CommitSeq), Refusal> {
-    let Some(latest) = latest else {
-        return Ok((0, None, CommitSeq(0)));
-    };
-    let Some(release) = released.get(&latest.match_vid) else {
-        return Err(drift(
-            "one bank line or cash leg has competing active confirmation generations",
-        ));
-    };
-    let generation = if leg {
-        latest.confirmation.leg_generation()
-    } else {
-        latest.confirmation.line_generation()
+/// What the confirmations up to a prefix did with one bank line or cash leg.
+#[derive(Default)]
+struct Claims {
+    /// All of them, released or not, so this is the next one's generation.
+    count: u64,
+    last_release: Option<(CommitSeq, BankDecisionRef)>,
+    /// By confirmation; `None` claims the whole line or leg.
+    active: BTreeMap<VId, Option<BankLegPart>>,
+}
+
+impl Claims {
+    /// How much of a leg of `whole` the active claims leave, in the leg's
+    /// own direction. A leg claimed whole has nothing left.
+    fn left_of(&self, whole: i128) -> i128 {
+        self.active
+            .values()
+            .try_fold(whole, |left, claim| match claim {
+                Some(part) if part.leg == whole => left.checked_sub(part.taken),
+                _ => None,
+            })
+            .unwrap_or(0)
     }
-    .checked_add(1)
-    .ok_or_else(|| drift("bank confirmation generation overflow"))?;
-    Ok((
-        generation,
-        Some(BankDecisionRef {
-            vid: release.unmatch_vid,
-            digest: release.unmatch_digest,
-        }),
-        release.recorded_at,
-    ))
+
+    fn admits(&self, part: Option<BankLegPart>) -> bool {
+        part.map_or(self.active.is_empty(), |part| {
+            part.taken.unsigned_abs() <= self.left_of(part.leg).unsigned_abs()
+        })
+    }
+
+    fn release_ref(&self) -> Option<BankDecisionRef> {
+        self.last_release.map(|(_, release)| release)
+    }
+
+    fn reviewed_by(&self, source_known_at: CommitSeq) -> bool {
+        self.last_release
+            .is_none_or(|(at, _)| source_known_at >= at)
+    }
+
+    fn keeps(
+        &self,
+        generation: u64,
+        previous_unmatch: Option<BankDecisionRef>,
+        source_known_at: CommitSeq,
+        part: Option<BankLegPart>,
+    ) -> bool {
+        self.admits(part)
+            && generation == self.count
+            && previous_unmatch == self.release_ref()
+            && self.reviewed_by(source_known_at)
+    }
+
+    fn release(&mut self, confirmation: VId, at: CommitSeq, release: BankDecisionRef) -> bool {
+        self.last_release = Some((at, release));
+        self.active.remove(&confirmation).is_some()
+    }
+}
+
+/// Every claim on every bank line and cash leg at one prefix: the fold that
+/// authenticates a history, and the state a publication adds to.
+#[derive(Default)]
+pub(super) struct ClaimState<'a> {
+    confirmed: BTreeMap<VId, &'a BankMatchRecorded>,
+    lines: BTreeMap<(Oid, u32), Claims>,
+    legs: BTreeMap<(VId, u16), Claims>,
+    /// The commit that confirmed each proposal. There is only one.
+    proposals: BTreeMap<VId, CommitSeq>,
+}
+
+#[derive(Clone, Copy)]
+enum Event<'a> {
+    Confirmed(&'a BankMatchRecorded),
+    Released(&'a BankUnmatchRecorded),
+}
+
+/// Every decision in the order it took effect. The lines of one selection
+/// share a commit and claim their leg in line order.
+fn events<'a>(
+    confirmations: &'a [BankMatchRecorded],
+    unmatches: &'a [BankUnmatchRecorded],
+) -> Vec<Event<'a>> {
+    let mut events: Vec<_> = confirmations
+        .iter()
+        .map(|recorded| {
+            let line = recorded.confirmation.line_ordinal;
+            let key = (recorded.recorded_at, line, recorded.match_vid);
+            (key, Event::Confirmed(recorded))
+        })
+        .chain(unmatches.iter().map(|recorded| {
+            let key = (recorded.recorded_at, 0, recorded.unmatch_vid);
+            (key, Event::Released(recorded))
+        }))
+        .collect();
+    events.sort_by_key(|(key, _)| *key);
+    events.into_iter().map(|(_, event)| event).collect()
+}
+
+impl<'a> ClaimState<'a> {
+    pub(super) fn of(history: &'a BankMatchHistory) -> Result<Self, Refusal> {
+        let mut state = Self::default();
+        for event in events(&history.confirmations, &history.unmatches) {
+            state.apply(event)?;
+        }
+        Ok(state)
+    }
+
+    fn apply(&mut self, event: Event<'a>) -> Result<(), Refusal> {
+        match event {
+            Event::Confirmed(recorded) => {
+                let value = &recorded.confirmation;
+                self.claim(value)?;
+                if let Some(selected) = value.selected()
+                    && self
+                        .proposals
+                        .insert(selected.proposal_entry, recorded.recorded_at)
+                        .is_some_and(|at| at != recorded.recorded_at)
+                {
+                    return Err(drift("one bank match proposal was confirmed twice"));
+                }
+                self.confirmed.insert(recorded.match_vid, recorded);
+                Ok(())
+            }
+            Event::Released(correction) => self.release(correction),
+        }
+    }
+
+    /// Add one confirmation, whether recorded or about to be.
+    pub(super) fn claim(&mut self, value: &BankMatchConfirmation) -> Result<(), Refusal> {
+        let vid = value.vid();
+        let line = self
+            .lines
+            .entry((value.statement_oid, value.line_ordinal))
+            .or_default();
+        let mut kept = line.keeps(
+            value.line_generation(),
+            value.previous_line_unmatch(),
+            value.source_known_at,
+            None,
+        );
+        line.count += 1;
+        line.active.insert(vid, None);
+        for leg in value.legs() {
+            let claims = self
+                .legs
+                .entry((leg.entry_ref.vid, leg.leg_ordinal))
+                .or_default();
+            kept &= claims.keeps(
+                leg.generation,
+                leg.previous_unmatch,
+                value.source_known_at,
+                leg.part,
+            );
+            claims.count += 1;
+            claims.active.insert(vid, leg.part);
+        }
+        if kept {
+            Ok(())
+        } else {
+            Err(drift(
+                "a bank confirmation claims a line or cash leg that is taken, skips a generation, or reviews a prefix before the release it needs",
+            ))
+        }
+    }
+
+    fn release(&mut self, correction: &BankUnmatchRecorded) -> Result<(), Refusal> {
+        let target = correction.unmatch.target;
+        let Some(prior) = self.confirmed.get(&target.vid).copied() else {
+            return Err(drift(
+                "an Unmatch does not target an earlier native confirmation",
+            ));
+        };
+        let value = &prior.confirmation;
+        let at = correction.recorded_at;
+        let release = BankDecisionRef {
+            vid: correction.unmatch_vid,
+            digest: correction.unmatch_digest,
+        };
+        let mut held = target.digest == prior.match_digest && prior.recorded_at < at;
+        let line = self
+            .lines
+            .entry((value.statement_oid, value.line_ordinal))
+            .or_default();
+        held &= line.release(target.vid, at, release);
+        for leg in value.legs() {
+            let claims = self
+                .legs
+                .entry((leg.entry_ref.vid, leg.leg_ordinal))
+                .or_default();
+            held &= claims.release(target.vid, at, release);
+        }
+        if held {
+            Ok(())
+        } else {
+            Err(drift(
+                "an Unmatch repeats or differs from an active earlier confirmation",
+            ))
+        }
+    }
+
+    fn active(&self) -> BTreeSet<VId> {
+        self.lines
+            .values()
+            .flat_map(|claims| claims.active.keys().copied())
+            .collect()
+    }
+
+    /// What is left of a cash leg of `whole` for another selection.
+    pub(super) fn left_of_leg(&self, entry: VId, leg_ordinal: u16, whole: i128) -> i128 {
+        self.legs
+            .get(&(entry, leg_ordinal))
+            .map_or(whole, |claims| claims.left_of(whole))
+    }
+
+    /// Where the releases of a leg's active claims would be recorded. A new
+    /// part of the leg names the leg's latest release, so its publication
+    /// reads each of these as absent: a release that commits first is then a
+    /// conflict instead of a claim with an outdated lineage.
+    pub(super) fn unrecorded_releases(
+        &self,
+        book: Id128,
+        entry: VId,
+        leg_ordinal: u16,
+    ) -> Vec<VId> {
+        self.legs
+            .get(&(entry, leg_ordinal))
+            .into_iter()
+            .flat_map(|claims| claims.active.keys())
+            .filter_map(|claim| self.confirmed.get(claim))
+            .map(|recorded| {
+                let target = BankDecisionRef {
+                    vid: recorded.match_vid,
+                    digest: recorded.match_digest,
+                };
+                unmatch_vid(book, target)
+            })
+            .collect()
+    }
+
+    /// The latest release of a claim on any of these lines or legs, or zero.
+    /// Whoever selects them again after it makes a new proposal.
+    pub(super) fn latest_release(&self, lines: &[(Oid, u32)], legs: &[(VId, u16)]) -> CommitSeq {
+        let lines = lines.iter().filter_map(|line| self.lines.get(line));
+        let legs = legs.iter().filter_map(|leg| self.legs.get(leg));
+        lines
+            .chain(legs)
+            .filter_map(|claims| claims.last_release)
+            .map(|(at, _)| at)
+            .max()
+            .unwrap_or(CommitSeq(0))
+    }
+
+    /// The generation and release a new confirmation of this line names.
+    pub(super) fn next_line(
+        &self,
+        statement: Oid,
+        line_ordinal: u32,
+        source_known_at: CommitSeq,
+    ) -> Result<(u64, Option<BankDecisionRef>), Refusal> {
+        next(
+            self.lines.get(&(statement, line_ordinal)),
+            None,
+            source_known_at,
+        )
+    }
+
+    /// The same for a cash leg, or for a part of one.
+    pub(super) fn next_leg(
+        &self,
+        entry: VId,
+        leg_ordinal: u16,
+        part: Option<BankLegPart>,
+        source_known_at: CommitSeq,
+    ) -> Result<(u64, Option<BankDecisionRef>), Refusal> {
+        next(self.legs.get(&(entry, leg_ordinal)), part, source_known_at)
+    }
+}
+
+/// An exact retry is looked up before this occupancy and fresh-review check.
+fn next(
+    claims: Option<&Claims>,
+    part: Option<BankLegPart>,
+    source_known_at: CommitSeq,
+) -> Result<(u64, Option<BankDecisionRef>), Refusal> {
+    let Some(claims) = claims else {
+        return Ok((0, None));
+    };
+    if !claims.admits(part) {
+        return Err(conflict(
+            "the bank line or exact cash leg already has an active confirmation",
+        ));
+    }
+    if !claims.reviewed_by(source_known_at) {
+        return Err(invalid(
+            "a new confirmation must review a source prefix that includes every release permitting reuse",
+        ));
+    }
+    Ok((claims.count, claims.release_ref()))
 }
 
 fn fold<V: Vfs + Clone>(
@@ -493,105 +789,43 @@ fn fold<V: Vfs + Clone>(
     confirmations: &[BankMatchRecorded],
     unmatches: &[BankUnmatchRecorded],
 ) -> Outcome<Vec<BankMatchRecorded>> {
-    let by_id: BTreeMap<_, _> = confirmations
-        .iter()
-        .map(|recorded| (recorded.match_vid, recorded))
-        .collect();
-    let mut events: Vec<_> = confirmations
-        .iter()
-        .enumerate()
-        .map(|(index, recorded)| (recorded.recorded_at, recorded.match_vid, false, index))
-        .collect();
-    events.extend(
-        unmatches
-            .iter()
-            .enumerate()
-            .map(|(index, recorded)| (recorded.recorded_at, recorded.unmatch_vid, true, index)),
-    );
-    events.sort_by_key(|event| (event.0, event.1));
-    let mut lines = BTreeMap::new();
-    let mut cash = BTreeMap::new();
-    let mut released = BTreeMap::new();
-    let mut active = BTreeSet::new();
-    for (_, _, is_unmatch, index) in events {
+    let mut state = ClaimState::default();
+    for event in events(confirmations, unmatches) {
         checkpoint(cx)?;
-        if is_unmatch {
-            let correction = &unmatches[index];
-            let target = correction.unmatch.target;
-            let Some(prior) = by_id.get(&target.vid).copied() else {
-                return Ok(Err(drift(
-                    "an Unmatch does not target a native confirmation",
-                )));
-            };
-            if target.digest != prior.match_digest
-                || prior.recorded_at >= correction.recorded_at
-                || !active.remove(&target.vid)
-                || released.insert(target.vid, correction).is_some()
-            {
-                return Ok(Err(drift(
-                    "an Unmatch repeats or differs from an active earlier confirmation",
-                )));
+        if let Err(refusal) = state.apply(event) {
+            return Ok(Err(refusal));
+        }
+        let correction = match event {
+            Event::Confirmed(recorded) if recorded.confirmation.book_id != book.book_id => {
+                return Ok(Err(drift("a bank confirmation names another book")));
             }
-            for (kind, destination) in [
-                (relation::SUPERSEDES, target.vid),
-                (relation::CITES, prior.confirmation.leg_claim_vid()),
-                (relation::IN_BOOK, book_root()),
-            ] {
-                if let Err(refusal) = verify::edge(
-                    db,
-                    cx,
-                    kind,
-                    correction.unmatch_vid,
-                    destination,
-                    &[],
-                    correction.recorded_at,
-                    at,
-                    edge_id(kind, correction.unmatch_vid, destination),
-                )? {
-                    return Ok(Err(refusal));
-                }
+            Event::Confirmed(_) => continue,
+            Event::Released(correction) => correction,
+        };
+        let target = correction.unmatch.target.vid;
+        let mut links = vec![(relation::SUPERSEDES, target)];
+        if let Some(prior) = state.confirmed.get(&target) {
+            let claims = prior.confirmation.leg_claim_vids();
+            links.extend(claims.into_iter().map(|claim| (relation::CITES, claim)));
+        }
+        links.push((relation::IN_BOOK, book_root()));
+        for (kind, destination) in links {
+            if let Err(refusal) = verify::edge(
+                db,
+                cx,
+                kind,
+                correction.unmatch_vid,
+                destination,
+                &[],
+                correction.recorded_at,
+                at,
+                edge_id(kind, correction.unmatch_vid, destination),
+            )? {
+                return Ok(Err(refusal));
             }
-        } else {
-            let recorded = &confirmations[index];
-            let value = &recorded.confirmation;
-            let line = (value.statement_oid, value.line_ordinal);
-            let leg = (value.entry_ref.vid, value.leg_ordinal);
-            let (line_generation, previous_line_unmatch, line_at) =
-                match preceding(lines.get(&line).copied(), &released, false) {
-                    Ok(value) => value,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
-            let (leg_generation, previous_leg_unmatch, leg_at) =
-                match preceding(cash.get(&leg).copied(), &released, true) {
-                    Ok(value) => value,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
-            let expected = BankMatchLineage {
-                line_generation,
-                leg_generation,
-                previous_line_unmatch,
-                previous_leg_unmatch,
-            };
-            let actual = value.lineage.clone().unwrap_or(BankMatchLineage {
-                line_generation: 0,
-                leg_generation: 0,
-                previous_line_unmatch: None,
-                previous_leg_unmatch: None,
-            });
-            if actual != expected
-                || value.source_known_at < line_at
-                || value.source_known_at < leg_at
-                || value.book_id != book.book_id
-            {
-                return Ok(Err(drift(
-                    "bank confirmation lineage skips a generation or reviews a prefix before its explicit releases",
-                )));
-            }
-            lines.insert(line, recorded);
-            cash.insert(leg, recorded);
-            active.insert(recorded.match_vid);
         }
     }
+    let active = state.active();
     Ok(Ok(confirmations
         .iter()
         .filter(|recorded| active.contains(&recorded.match_vid))
@@ -599,63 +833,13 @@ fn fold<V: Vfs + Clone>(
         .collect()))
 }
 
-/// Compute the next independent resources from complete authenticated history.
-/// An exact retry is looked up before this occupancy/fresh-review check.
-pub(super) fn next_lineage(
-    history: &BankMatchHistory,
-    statement: Oid,
-    line_ordinal: u32,
-    entry: VId,
-    leg_ordinal: u16,
-    source_known_at: CommitSeq,
-) -> Result<BankMatchLineage, Refusal> {
-    if history.active.iter().any(|recorded| {
-        let value = &recorded.confirmation;
-        (value.statement_oid == statement && value.line_ordinal == line_ordinal)
-            || (value.entry_ref.vid == entry && value.leg_ordinal == leg_ordinal)
-    }) {
-        return Err(conflict(
-            "the bank line or exact cash leg already has an active confirmation",
-        ));
-    }
-    let released: BTreeMap<_, _> = history
-        .unmatches
-        .iter()
-        .map(|recorded| (recorded.unmatch.target.vid, recorded))
-        .collect();
-    let line = history.confirmations.iter().rev().find(|recorded| {
-        recorded.confirmation.statement_oid == statement
-            && recorded.confirmation.line_ordinal == line_ordinal
-    });
-    let leg = history.confirmations.iter().rev().find(|recorded| {
-        recorded.confirmation.entry_ref.vid == entry
-            && recorded.confirmation.leg_ordinal == leg_ordinal
-    });
-    let (line_generation, previous_line_unmatch, line_at) = preceding(line, &released, false)?;
-    let (leg_generation, previous_leg_unmatch, leg_at) = preceding(leg, &released, true)?;
-    if source_known_at < line_at || source_known_at < leg_at {
-        return Err(invalid(
-            "a new confirmation must review a source prefix that includes every release permitting reuse",
-        ));
-    }
-    Ok(BankMatchLineage {
-        line_generation,
-        leg_generation,
-        previous_line_unmatch,
-        previous_leg_unmatch,
-    })
-}
-
-pub(super) fn witness_lineage<V: Vfs + Clone>(
+/// Hold every release that a new confirmation rests on until it commits.
+pub(super) fn witness_releases<V: Vfs + Clone>(
     db: &Database<V>,
     txn: &WriteTxn,
-    lineage: &BankMatchLineage,
+    releases: &BTreeSet<BankDecisionRef>,
 ) -> Outcome<()> {
-    let references: BTreeSet<_> = [lineage.previous_line_unmatch, lineage.previous_leg_unmatch]
-        .into_iter()
-        .flatten()
-        .collect();
-    for reference in references {
+    for reference in releases {
         let Some(row) = txn.vertex(db, reference.vid)? else {
             return Ok(Err(drift(
                 "a required bank release disappeared before reconfirmation",
@@ -706,6 +890,15 @@ pub async fn unmatch_bank_match<V: Vfs + Clone>(
             },
         )));
     }
+    if !is_reason(&request.reason) {
+        return Ok(Err(Refusal {
+            exit: exit::USAGE,
+            fix: format!(
+                "say why the match is wrong with `--reason <text>`, in 1 to {MAX_BANK_REASON_BYTES} bytes"
+            ),
+            ..invalid("a released bank match needs a reason")
+        }));
+    }
     checkpoint(cx)?;
     if let Err(refusal) = crate::scratch::ensure_history(db, cx).await? {
         return Ok(Err(refusal));
@@ -741,12 +934,9 @@ pub async fn unmatch_bank_match<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let epoch = crate::policy::epoch_witness(&txn, db)?;
-    for source in [
-        target.match_vid,
-        target.confirmation.leg_claim_vid(),
-        book_root(),
-    ] {
-        if txn.vertex(db, source)?.is_none() {
+    let claims = target.confirmation.leg_claim_vids();
+    for source in [target.match_vid, book_root()].iter().chain(&claims) {
+        if txn.vertex(db, *source)?.is_none() {
             txn.abort();
             return Ok(Err(drift(
                 "an Unmatch target or original claim disappeared before publication",
@@ -764,8 +954,8 @@ pub async fn unmatch_bank_match<V: Vfs + Clone>(
         unmatching_profile: profile,
         capability_commitment: capability.commitment().map_err(corrupt)?,
         security_policy_epoch: epoch,
+        reason: Some(request.reason),
     };
-    // This fixed canonical record has no decision-card or source-text growth.
     if BankUnmatch::decode(&value.canonical_bytes()?)? != value {
         return Err(corrupt("the new Unmatch does not round-trip"));
     }
@@ -777,9 +967,10 @@ pub async fn unmatch_bank_match<V: Vfs + Clone>(
         target.match_vid,
         vec![],
     );
-    let claim = target.confirmation.leg_claim_vid();
     let mut sources = WriteBatch::new(relation::CITES);
-    sources.add_edge(edge_id(relation::CITES, vid, claim), vid, claim, vec![]);
+    for claim in claims {
+        sources.add_edge(edge_id(relation::CITES, vid, claim), vid, claim, vec![]);
+    }
     let mut membership = WriteBatch::new(relation::IN_BOOK);
     membership.add_edge(
         edge_id(relation::IN_BOOK, vid, book_root()),

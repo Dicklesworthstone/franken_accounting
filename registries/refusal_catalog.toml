@@ -1043,8 +1043,8 @@ code = "FA-REF-168"
 name = "BANK_MATCH"
 owners = ["fa-journal"]
 exit = "refusal"
-cite = "plan §5.7 / §9.5 (one exact retained bank line and immutable cash leg per confirmation)"
-fix = "replay bank match under current full-source authority and confirm its exact unambiguous selection; occupied lines and cash legs cannot be reused or implicitly replaced"
+cite = "plan §5.7 / §9.5 (a confirmation binds one exact retained bank line to immutable cash legs that add up to it)"
+fix = "replay bank match under current full-source authority and confirm its exact unambiguous proposal, or have one person select the cash that explains the line and another confirm it; occupied lines and cash legs are never reused or implicitly replaced"
 
 [[refusal]]
 code = "FA-REF-169"

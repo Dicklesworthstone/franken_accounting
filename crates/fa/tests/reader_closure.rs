@@ -28,8 +28,9 @@ use fa_model::entry::INTERCOMPANY_PAIRS_EXTENSION;
 use fa_model::intercompany::{IntercompanyPair, IntercompanyPairs};
 use fa_model::reader_closure::{
     CAPABILITY_EVENT_ISSUE, CAPABILITY_EVENT_REVOKE, EntryShape, ReaderSupport, RegisteredReader,
-    SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY, SCHEMA_CHANGE_PRINCIPAL_KEY,
-    SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT, SCHEMA_CHANGE_WITNESS_POLICY, classify_proposal,
+    SCHEMA_CHANGE_BANK_SELF_CONFIRMATION, SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY,
+    SCHEMA_CHANGE_PRINCIPAL_KEY, SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+    SCHEMA_CHANGE_WITNESS_POLICY, classify_proposal,
 };
 use fa_model::{
     AccountType, BaseTotals, ControlPayload, EntryClass, EntryOrigin, EntryPayload, EntryRef,
@@ -513,6 +514,17 @@ fn every_reader_declares_support_for_every_shape() {
                 Vec::new(),
                 Some(ControlPayload::SchemaChange {
                     kind: SCHEMA_CHANGE_WITNESS_POLICY,
+                    canonical_bytes: vec![1],
+                }),
+            ),
+        ),
+        (
+            EntryShape::ControlBankSelfConfirmation,
+            base_prop(
+                EntryClass::SCHEMA_CONTROL,
+                Vec::new(),
+                Some(ControlPayload::SchemaChange {
+                    kind: SCHEMA_CHANGE_BANK_SELF_CONFIRMATION,
                     canonical_bytes: vec![1],
                 }),
             ),

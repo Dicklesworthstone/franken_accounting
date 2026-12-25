@@ -40,6 +40,9 @@ pub const SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY: u16 = 30;
 /// `ControlPayload::SchemaChange.kind` wire tag for book-level `WitnessPolicy` (`TrustAnchorSet`).
 pub const SCHEMA_CHANGE_WITNESS_POLICY: u16 = 31;
 
+/// `ControlPayload::SchemaChange.kind` wire tag for a book's bank self-confirmation setting.
+pub const SCHEMA_CHANGE_BANK_SELF_CONFIRMATION: u16 = 35;
+
 /// Closed enumeration of every admitted journal entry shape across entry class,
 /// unit family, functional valuation, intercompany pairs, entities,
 /// settlements, lots, holds, migrations, and control stored-identity rules.
@@ -97,6 +100,8 @@ pub enum EntryShape {
     ControlExternalEvidencePolicy,
     /// `SchemaChange { kind: 31 }` witness policy (`TrustAnchorSet`) stored at its generation slot vid.
     ControlWitnessPolicy,
+    /// `SchemaChange { kind: 35 }` bank self-confirmation setting stored at its generation slot vid.
+    ControlBankSelfConfirmation,
     /// Other policy, hold, principal-metadata, or authority control stored at ordinary key identity.
     ControlPolicyOrAuthorityOther,
     /// Supplemental evidence attachment / import-run / issuance control entry.
@@ -132,6 +137,7 @@ impl EntryShape {
         Self::ControlPrincipalKeyRetirement,
         Self::ControlExternalEvidencePolicy,
         Self::ControlWitnessPolicy,
+        Self::ControlBankSelfConfirmation,
         Self::ControlPolicyOrAuthorityOther,
         Self::ControlSupplementalEvidence,
     ];
@@ -167,6 +173,7 @@ impl EntryShape {
             Self::ControlPrincipalKeyRetirement => "control_principal_key_retirement",
             Self::ControlExternalEvidencePolicy => "control_external_evidence_policy",
             Self::ControlWitnessPolicy => "control_witness_policy",
+            Self::ControlBankSelfConfirmation => "control_bank_self_confirmation",
             Self::ControlPolicyOrAuthorityOther => "control_policy_or_authority_other",
             Self::ControlSupplementalEvidence => "control_supplemental_evidence",
         }
@@ -215,6 +222,10 @@ pub fn classify_proposal(
                     kind: SCHEMA_CHANGE_WITNESS_POLICY,
                     ..
                 } => return EntryShape::ControlWitnessPolicy,
+                ControlPayload::SchemaChange {
+                    kind: SCHEMA_CHANGE_BANK_SELF_CONFIRMATION,
+                    ..
+                } => return EntryShape::ControlBankSelfConfirmation,
                 _ => {}
             }
         }
@@ -561,6 +572,7 @@ const fn support_native_fold(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -603,6 +615,7 @@ const fn support_offline_bundle_and_report(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -636,6 +649,7 @@ const fn support_functional_fold(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -669,6 +683,7 @@ const fn support_consolidation_native(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -702,6 +717,7 @@ const fn support_consolidation_functional(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -735,6 +751,7 @@ const fn support_gl_export(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -772,6 +789,7 @@ const fn support_close_plan(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -807,6 +825,7 @@ const fn support_scenario_replay(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }
@@ -842,6 +861,7 @@ const fn support_bank_reconciliation(shape: EntryShape) -> ReaderSupport {
         EntryShape::ControlPrincipalKeyRetirement => ReaderSupport::Supported,
         EntryShape::ControlExternalEvidencePolicy => ReaderSupport::Supported,
         EntryShape::ControlWitnessPolicy => ReaderSupport::Supported,
+        EntryShape::ControlBankSelfConfirmation => ReaderSupport::Supported,
         EntryShape::ControlPolicyOrAuthorityOther => ReaderSupport::Supported,
         EntryShape::ControlSupplementalEvidence => ReaderSupport::Supported,
     }

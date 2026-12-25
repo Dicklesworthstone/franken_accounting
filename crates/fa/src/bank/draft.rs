@@ -86,6 +86,19 @@ impl BankDraftMatchReview {
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
+    /// Whether the holder may add bank records to their open draft `name`.
+    pub fn admit_draft_bank(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+    ) -> Outcome<()> {
+        self.query(cx, |db, book| {
+            let view = fa_journal::draft::bank::admit_input(db, cx, book, capability, name)?;
+            Ok(view.map(|_| ()))
+        })
+    }
+
     async fn draft_destination(
         &mut self,
         cx: &PurposeContexts,
@@ -93,12 +106,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         name: &str,
         instrument: &str,
     ) -> Outcome<(VId, BankImportTarget)> {
-        let admitted = self.query(cx, |db, book| {
-            Ok(fa_journal::draft::bank::admit_input(
-                db, cx, book, capability, name,
-            )?)
-        })?;
-        if let Err(refusal) = admitted {
+        if let Err(refusal) = self.admit_draft_bank(cx, capability, name)? {
             return Ok(Err(refusal));
         }
         Ok(self

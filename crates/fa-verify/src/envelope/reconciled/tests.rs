@@ -77,6 +77,8 @@ struct Fixture {
     cash: i128,
     matches: Vec<(u128, [u8; 32])>,
     outstanding: Vec<(u128, [u8; 32], u16, i128)>,
+    /// Matches a person selected, and those of them confirmed alone.
+    selected: (u32, u32),
     subject: [u8; 32],
     evidence: Vec<[u8; 32]>,
     profile: u8,
@@ -99,6 +101,7 @@ impl Fixture {
             cash: 60_000,
             matches: vec![(100, [0x41; 32]), (101, [0x42; 32])],
             outstanding: Vec::new(),
+            selected: (0, 0),
             subject: [0; 32],
             evidence: Vec::new(),
             profile: 0,
@@ -136,11 +139,14 @@ impl Fixture {
         for (vid, digest) in &self.matches {
             w.u128(*vid).fixed(digest);
         }
-        if self.claim_tag == 11 {
+        if self.claim_tag != 3 {
             w.count(self.outstanding.len());
             for (vid, digest, ordinal, amount) in &self.outstanding {
                 w.u128(*vid).fixed(digest).u16(*ordinal).i128(*amount);
             }
+        }
+        if self.claim_tag == 13 {
+            w.u32(self.selected.0).u32(self.selected.1);
         }
         w.count(1)
             .u8(1)
@@ -450,6 +456,50 @@ fn reconciled_v3_layouts_are_independently_decoded_with_and_without_predecessors
     let mut oversized = Fixture::new(false);
     declare_layout(&mut oversized, &vec![0; 16 * 1024 + 1]);
     assert!(oversized.verify().is_err());
+}
+
+#[test]
+fn a_close_with_selected_matches_says_how_many_and_cannot_overstate_them() {
+    let refused_at = |fixture: &Fixture| match fixture.verify() {
+        Err(RecordError::Decode(error)) => error.what,
+        other => panic!("accepted a forged close: {other:?}"),
+    };
+    // With an outstanding cheque and without one: both name two lines.
+    for cheque in [None, Some((200, [0x61; 32], 1, -4_000))] {
+        let mut fixture = Fixture::new(false);
+        fixture.claim_tag = 13;
+        fixture.selected = (2, 1);
+        fixture.cash += cheque.map_or(0, |item| item.3);
+        fixture.outstanding.extend(cheque);
+        let (record, split) = fixture.record();
+        let envelope = fixture.verify().unwrap();
+        assert_eq!(envelope.class, 13);
+        assert!(check_record(&envelope, &record, split).unwrap().is_empty());
+
+        for (selected, field) in [
+            ((0, 0), "reconciled.selected"),
+            ((3, 0), "reconciled.selected"),
+            ((1, 2), "reconciled.self_confirmed"),
+        ] {
+            let mut forged = fixture.clone();
+            forged.selected = selected;
+            assert_eq!(refused_at(&forged), field, "{selected:?}");
+        }
+        let mut forged = fixture.clone();
+        forged.cash += 1;
+        assert_eq!(refused_at(&forged), "reconciled.adjusted_close");
+        let mut forged = fixture.clone();
+        forged.profile = 1;
+        assert_eq!(refused_at(&forged), "reconciled.profile");
+
+        // The counts cannot travel under a tag that does not carry them.
+        let mut body = record[..split].to_vec();
+        body[18] = 11;
+        let digest = framed_digest(ATTESTATION_DIGEST_DOMAIN, &body);
+        let mut w = Writer::default();
+        w.fixed(&body).fixed(&digest).u8(0).u8(0).fixed(&[0x55; 32]);
+        assert!(envelope_of_record(KIND_ATTESTATION, &w.buf, split, 9, 2).is_err());
+    }
 }
 
 #[test]

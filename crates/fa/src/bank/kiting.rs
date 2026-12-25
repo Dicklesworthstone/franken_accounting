@@ -1,9 +1,11 @@
 //! Source-authenticated inputs for temporal bank-instrument screening.
 //!
 //! Only native active matches on both original cash legs of an exact transfer
-//! can contribute. Instrument identities and dates are reread from the retained
-//! statement parse; neither journal descriptions nor caller-supplied pairs are
-//! accepted as bank evidence.
+//! can contribute, and each must pair one whole leg with one bank line: a line
+//! that covers several legs, or a part of one, dates no single transfer.
+//! Instrument identities and dates are reread from the retained statement
+//! parse; neither journal descriptions nor caller-supplied pairs are accepted
+//! as bank evidence.
 
 use super::*;
 use fa_journal::bank::{self as native, BankMatchRecorded};
@@ -73,11 +75,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })?;
         let mut active = BTreeMap::new();
         for recorded in history.active {
-            let key = (
-                recorded.confirmation.entry_ref.vid,
-                recorded.confirmation.leg_ordinal,
-            );
-            if active.insert(key, recorded).is_some() {
+            let legs = recorded.confirmation.legs();
+            let [leg] = legs.as_slice() else {
+                continue;
+            };
+            if leg.part.is_some_and(|part| part.taken != part.leg) {
+                continue;
+            }
+            let key = (leg.entry_ref.vid, leg.leg_ordinal);
+            if active.insert(key, (leg.entry_ref, recorded)).is_some() {
                 return Ok(Err(closure_drift(
                     "more than one active bank confirmation occupies a cash leg",
                 )));
@@ -102,16 +108,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             let source_ordinal = u16::from(legs[0].side != Side::Credit);
             let destination_ordinal = 1 - source_ordinal;
-            let Some(source) = active.get(&(entry.vid, source_ordinal)) else {
+            let Some((source_entry, source)) = active.get(&(entry.vid, source_ordinal)) else {
                 continue;
             };
-            let Some(destination) = active.get(&(entry.vid, destination_ordinal)) else {
+            let Some((destination_entry, destination)) =
+                active.get(&(entry.vid, destination_ordinal))
+            else {
                 continue;
             };
             let entry_ref = entry.entry.entry_ref(entry.vid);
-            if source.confirmation.entry_ref != entry_ref
-                || destination.confirmation.entry_ref != entry_ref
-            {
+            if *source_entry != entry_ref || *destination_entry != entry_ref {
                 return Ok(Err(closure_drift(
                     "an active transfer confirmation differs from its original Entry",
                 )));

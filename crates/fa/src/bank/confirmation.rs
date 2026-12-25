@@ -133,16 +133,13 @@ impl BankMatchReport {
     pub fn pinned_eligibility(&self) -> Result<Vec<BankLineEligibility>, BookError> {
         let window = i32::try_from(self.date_window_days)
             .map_err(|_| corrupt("the admitted bank date window exceeds i32"))?;
-        let consumed: BTreeSet<_> = self.consumed_cash_legs.iter().copied().collect();
         let occupied = self.occupied_bank_lines.iter().copied().collect();
         pinned_eligibility(
             &self.lines,
             &occupied,
             self.candidates
                 .iter()
-                .filter(|item| {
-                    !consumed.contains(&(item.candidate.entry_ref.vid, item.leg_ordinal))
-                })
+                .filter(|item| !self.claimed_cash_legs.contains_key(&item.key()))
                 .map(|item| &item.candidate),
             self.manifest.unit,
             window,
@@ -211,10 +208,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
         let (manifest_oid, manifest) = selected_import;
         let context = self.context().clone();
-        let candidate_legs: BTreeSet<_> = candidates
-            .iter()
-            .map(|candidate| (candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
-            .collect();
+        let candidate_legs: BTreeSet<_> = candidates.iter().map(BankMatchCandidate::key).collect();
         // Only a retained import has already passed full governed replay.
         // Supplied bytes cannot stand in for evidence of an existing claim,
         // even when the caller supplied a byte-identical statement.
@@ -226,7 +220,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         for claim in claims {
             let confirmation = &claim.confirmation;
             if confirmation.statement_oid != manifest.statement_oid
-                && !candidate_legs.contains(&(confirmation.entry_ref.vid, confirmation.leg_ordinal))
+                && !confirmation
+                    .legs()
+                    .iter()
+                    .any(|leg| candidate_legs.contains(&(leg.entry_ref.vid, leg.leg_ordinal)))
             {
                 continue;
             }
@@ -359,7 +356,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 && prior.line_ordinal == request.line_ordinal
                 && prior.proposal_digest == request.proposal_digest
                 && prior.source_known_at == request.source_known_at
-                && prior.date_window_days == request.date_window_days
+                && prior
+                    .exact()
+                    .is_some_and(|exact| exact.date_window_days == request.date_window_days)
                 && prior.proposer == request.proposer
         }) {
             match native::read_bank_match(
@@ -417,7 +416,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let proposal = &report.proposals[index];
         let Some(candidate_ordinal) = proposal.matched_entry_ordinal else {
             return Ok(Err(selection_refusal(
-                "the selected bank line has no exact cash-leg proposal",
+                "the selected bank line has no exact cash-leg proposal; a person selects what explains it with `fa bank propose`, and a second person confirms that",
             )));
         };
         if proposal

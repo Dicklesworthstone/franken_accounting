@@ -26,7 +26,7 @@ use fgdb::{Database, WriteBatch, WriteTxn, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
-use crate::evidence::{Document, document_vid};
+use crate::evidence::{Document, document_vid, hex};
 use crate::genesis::BookContext;
 use crate::import::{BankImportManifest, BankImportWitness};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
@@ -34,6 +34,8 @@ use crate::rows::{AccountRow, book_root, edge_id, leg_vid, reversal_vid};
 
 mod lifecycle;
 mod reconciliation;
+mod selection;
+mod self_confirmation;
 mod verify;
 mod wire;
 
@@ -41,9 +43,9 @@ mod wire;
 pub const SCHEMA_REGISTRY: &str =
     include_str!("../../../registries/object_schemas/bank_match.toml");
 
-pub use crate::attestation::ReconciledClaim;
+pub use crate::attestation::{ReconciledClaim, SelectedMatchCounts};
 pub use lifecycle::{
-    BankMatchHistory, BankUnmatch, BankUnmatchRecorded, BankUnmatchRequest,
+    BankMatchHistory, BankUnmatch, BankUnmatchRecorded, BankUnmatchRequest, MAX_BANK_REASON_BYTES,
     UNMATCH_SCHEMA_REGISTRY, admit_bank_match_history, bank_match_history, unmatch_bank_match,
 };
 pub(crate) use reconciliation::active_reconciliation_locks;
@@ -59,8 +61,25 @@ pub use reconciliation::{
     reconcile_bank_statement_with_outstanding, verify_bank_reconciliation_history,
     witness_reconciliation_locks,
 };
-pub use wire::BankMatchConfirmation;
-use wire::{BankLine, claim_props, match_props};
+pub(crate) use selection::ProposedTerms;
+pub use selection::{
+    BANK_PROPOSAL_MIME, BankProposal, BankProposalLeg, BankProposalRecorded, BankProposalRequest,
+    BankSelectionRequest, confirm_bank_proposal, draft_bank_proposals, open_bank_proposals,
+    propose_bank_match, propose_bank_match_in_draft, read_bank_proposal,
+};
+pub(crate) use self_confirmation::setting_of as self_confirmation_setting_of;
+pub use self_confirmation::{
+    BankSelfConfirmation, BankSelfConfirmationRecorded, SCHEMA_CHANGE_BANK_SELF_CONFIRMATION,
+    bank_self_confirmations_at, record_bank_self_confirmation,
+};
+pub use wire::{
+    BankLegPart, BankMatchConfirmation, BankMatchDecision, BankMatchedLeg, ExactBankMatch,
+    MAX_SELECTED_BANK_ITEMS, SelectedBankLeg, SelectedBankMatch,
+};
+use wire::{BankLine, Decided, claim_props, match_props};
+
+/// The rule a refusal names when the confirmer is not one a match admits.
+const CONFIRMER_RULE: &str = "bank_match_confirmer";
 
 /// Whether an account's chart shape admits bank-statement reconciliation.
 ///
@@ -264,7 +283,7 @@ fn admit_confirmation<V: Vfs + Clone>(
     if profile != Profile::Human {
         return Ok(Err(crate::policy::refusal(
             &fa_policy::Denial::ApproverProfile {
-                rule: "bank_match_confirmer".into(),
+                rule: CONFIRMER_RULE.into(),
                 approver: capability.holder(),
                 profile,
                 allowed: vec!["Human".into()],
@@ -324,39 +343,220 @@ impl PreparedBankMatch {
         cx: &PurposeContexts,
     ) -> Outcome<BankMatchRecorded> {
         let Self {
-            mut txn,
+            txn,
             confirmation,
             capability,
         } = *self;
-        if let Err(denial) = fa_policy::current(&capability, db.frontier()?) {
-            txn.abort();
-            return Ok(Err(crate::policy::refusal(&denial)));
-        }
-        match txn.commit(db, &cx.commit()).await {
-            Ok(recorded_at) => Ok(Ok(confirmation.recorded(recorded_at, false)?)),
-            Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
-                Ok(Err(Refusal::new(
-                    code::CONFLICT,
-                    exit::CONFLICT,
-                    format!("a bank confirmation witness changed before publication: {detail}"),
-                    "FG-LAW-FCW-01 (current authority, source and unique line/leg claims)",
-                    "retry the complete original confirmation under current authority",
-                )))
-            }
-            Err(WriteTxnError::Write(
-                fgdb::WriteError::AlreadyLive { .. }
-                | fgdb::WriteError::IdentitySpent { .. }
-                | fgdb::WriteError::CompareAndSetMismatch(_),
-            )) => Ok(Err(Refusal::new(
+        let recorded_at = match publish(db, cx, txn, &capability).await? {
+            Ok(recorded_at) => recorded_at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(confirmation.recorded(recorded_at, false)?))
+    }
+}
+
+/// Commit staged confirmations while the capability is still current. The
+/// transaction keeps every witness its preparation took.
+async fn publish<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    mut txn: WriteTxn,
+    capability: &Capability,
+) -> Outcome<CommitSeq> {
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    match txn.commit(db, &cx.commit()).await {
+        Ok(recorded_at) => Ok(Ok(recorded_at)),
+        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+            Ok(Err(Refusal::new(
                 code::CONFLICT,
                 exit::CONFLICT,
-                "a bank confirmation claim or witness changed concurrently before publication",
+                format!("a bank confirmation witness changed before publication: {detail}"),
                 "FG-LAW-FCW-01 (current authority, source and unique line/leg claims)",
                 "retry the complete original confirmation under current authority",
-            ))),
-            Err(error) => Err(error.into()),
+            )))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. }
+            | fgdb::WriteError::IdentitySpent { .. }
+            | fgdb::WriteError::CompareAndSetMismatch(_),
+        )) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "a bank confirmation claim or witness changed concurrently before publication",
+            "FG-LAW-FCW-01 (current authority, source and unique line/leg claims)",
+            "retry the complete original confirmation under current authority",
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Stage confirmations as one publication: each with its claims, its edges to
+/// what it cites, and one edge from the bank line to every leg it matches.
+/// Each identity is read as absent first, so a concurrent claim conflicts.
+fn stage<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    txn: &mut WriteTxn,
+    confirmations: &[BankMatchConfirmation],
+) -> Outcome<()> {
+    let mut batch = WriteBatch::new(relation::MATCHES);
+    let mut references = WriteBatch::new(relation::CITES);
+    let mut membership = WriteBatch::new(relation::IN_BOOK);
+    for confirmation in confirmations {
+        let vid = confirmation.vid();
+        let source = document_vid(&confirmation.line_document_oid);
+        batch.create_vertex(vid, vec![label::BANK_MATCH], match_props(confirmation)?);
+        for target in confirmation.source_vertices() {
+            references.add_edge(edge_id(relation::CITES, vid, target), vid, target, vec![]);
+        }
+        let mut created = vec![vid];
+        for leg in confirmation.legs() {
+            let claim = confirmation.leg_claim_vid(&leg);
+            batch.create_vertex(
+                claim,
+                vec![label::BANK_MATCHED_LEG],
+                claim_props(confirmation, &leg)?,
+            );
+            batch.add_edge(
+                confirmation.match_edge_id(&leg),
+                source,
+                leg_vid(leg.entry_ref.vid, leg.leg_ordinal),
+                wire::match_edge_props(confirmation)?,
+            );
+            references.add_edge(edge_id(relation::CITES, claim, vid), claim, vid, vec![]);
+            created.push(claim);
+        }
+        for vid in created {
+            if txn.vertex(db, vid)?.is_some() {
+                return Ok(Err(drift(
+                    "the next line or cash-leg generation already exists; no claim can be reset",
+                )));
+            }
+            membership.add_edge(
+                edge_id(relation::IN_BOOK, vid, book_root()),
+                vid,
+                book_root(),
+                vec![],
+            );
         }
     }
+    // All relation partitions form one staging operation and publication.
+    match txn.write_ordered(db, vec![batch, references, membership]) {
+        Ok(()) => Ok(Ok(())),
+        Err(WriteTxnError::Write(fgdb::WriteError::IdentitySpent { .. })) => Ok(Err(drift(
+            "a retired native line or cash-leg identity cannot be reused for confirmation",
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The line `document` holds, if it is the one `manifest` committed there.
+fn retained_line(manifest: &BankImportManifest, document: &Document) -> Result<BankLine, Refusal> {
+    let line = BankLine::decode(&document.bytes)
+        .map_err(|error| invalid(format!("invalid retained bank line: {error}")))?;
+    let committed = line
+        .line_ordinal
+        .checked_sub(1)
+        .and_then(|ordinal| usize::try_from(ordinal).ok())
+        .and_then(|ordinal| manifest.line_oids.get(ordinal));
+    if line.statement_oid != manifest.statement_oid
+        || line.statement_seq != manifest.sequence_number
+        || line.amount.unit != manifest.unit
+        || committed != Some(&document.oid())
+    {
+        return Err(invalid(
+            "the selected line differs from its retained bank manifest",
+        ));
+    }
+    Ok(line)
+}
+
+/// Witness the import that holds the confirmed lines and every statement
+/// before it, back to the one that names no predecessor.
+fn retained_sources<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    txn: &WriteTxn,
+    import: &BankImportWitness,
+    predecessors: &[BankImportWitness],
+) -> Outcome<()> {
+    if let Err(refusal) = import.retain(txn, db, book.book_id)? {
+        return Ok(Err(refusal));
+    }
+    if predecessors.len() > fa_model::limits::MAX_BANK_PREDECESSOR_DEPTH {
+        return Ok(Err(invalid(
+            "bank confirmation predecessor history exceeds its registered bound",
+        )));
+    }
+    let mut previous = import.manifest();
+    for witness in predecessors {
+        checkpoint(cx)?;
+        if let Err(refusal) = previous.verify_predecessor(witness) {
+            return Ok(Err(refusal));
+        }
+        if witness.receipt().recorded_at >= import.receipt().recorded_at {
+            return Ok(Err(invalid(
+                "a bank confirmation predecessor was not published before this import",
+            )));
+        }
+        if let Err(refusal) = witness.retain(txn, db, book.book_id)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = verify::import_birth(db, cx, book, witness)? {
+            return Ok(Err(refusal));
+        }
+        previous = witness.manifest();
+    }
+    if previous.predecessor.is_some() {
+        return Ok(Err(invalid(
+            "the complete retained bank predecessor history is required for confirmation",
+        )));
+    }
+    verify::import_birth(db, cx, book, import)
+}
+
+/// When the book reversed a cash entry, if it did. The transaction then also
+/// conflicts with a reversal that is not there yet.
+fn reversed_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    txn: &WriteTxn,
+    entry: VId,
+    head: CommitSeq,
+) -> Outcome<Option<CommitSeq>> {
+    let reversal = reversal_vid(entry);
+    if let Some(row) = txn.vertex(db, reversal)? {
+        let born = verify::native_birth(db, cx, &row, label::ENTRY)?;
+        return Ok(born.map(|()| Some(row.created_at)));
+    }
+    if verify::was_created(db, cx, reversal, head)? {
+        return Ok(Err(drift(
+            "a previously published cash reversal is absent; absence cannot revive bank-match eligibility",
+        )));
+    }
+    Ok(Ok(None))
+}
+
+fn next_exact_lineage(
+    state: &BankMatchHistory,
+    line: &BankLine,
+    request: &BankMatchRequest,
+) -> Result<BankMatchLineage, Refusal> {
+    let claims = lifecycle::ClaimState::of(state)?;
+    let at = request.source_known_at;
+    let (line_generation, previous_line_unmatch) =
+        claims.next_line(line.statement_oid, line.line_ordinal, at)?;
+    let (leg_generation, previous_leg_unmatch) =
+        claims.next_leg(request.entry_ref.vid, request.leg_ordinal, None, at)?;
+    Ok(BankMatchLineage {
+        line_generation,
+        leg_generation,
+        previous_line_unmatch,
+        previous_leg_unmatch,
+    })
 }
 
 pub fn prepare_bank_match<V: Vfs + Clone>(
@@ -370,28 +570,19 @@ pub fn prepare_bank_match<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     checkpoint(cx)?;
-    let line = match BankLine::decode(&request.line.bytes) {
-        Ok(line) => line,
-        Err(error) => return Ok(Err(invalid(format!("invalid retained bank line: {error}")))),
-    };
     let manifest = request.import.manifest();
+    let line = match retained_line(manifest, &request.line) {
+        Ok(line) => line,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let head = db.frontier()?;
     if request.source_known_at > head
         || request.source_known_at < request.import.receipt().recorded_at
         || request.date_window_days > i32::MAX as u32
         || manifest.book_id != book.book_id
-        || line.statement_oid != manifest.statement_oid
-        || line.statement_seq != manifest.sequence_number
-        || line.amount.unit != manifest.unit
-        || line
-            .line_ordinal
-            .checked_sub(1)
-            .and_then(|ordinal| usize::try_from(ordinal).ok())
-            .and_then(|ordinal| manifest.line_oids.get(ordinal))
-            != Some(&request.line.oid())
     {
         return Ok(Err(invalid(
-            "the selected line, source sequence or window differs from its retained bank manifest",
+            "the source sequence, date window or book differs from the retained bank import",
         )));
     }
     if let Err(refusal) = wire::validate_proposal(&request, &line)? {
@@ -430,76 +621,25 @@ pub fn prepare_bank_match<V: Vfs + Clone>(
             recorded,
         ))));
     }
-    let lineage = match lifecycle::next_lineage(
-        &state,
-        line.statement_oid,
-        line.line_ordinal,
-        request.entry_ref.vid,
-        request.leg_ordinal,
-        request.source_known_at,
-    ) {
+    let lineage = match next_exact_lineage(&state, &line, &request) {
         Ok(lineage) => lineage,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if let Err(refusal) = lifecycle::witness_lineage(db, &txn, &lineage)? {
+    let releases = lineage
+        .previous_line_unmatch
+        .into_iter()
+        .chain(lineage.previous_leg_unmatch)
+        .collect();
+    if let Err(refusal) = lifecycle::witness_releases(db, &txn, &releases)? {
         return Ok(Err(refusal));
     }
-    let vid = match_generation_vid(
-        book.book_id,
-        line.statement_oid,
-        line.line_ordinal,
-        lineage.line_generation,
-    );
-    let claim = leg_generation_vid(
-        book.book_id,
-        request.entry_ref.vid,
-        request.leg_ordinal,
-        lineage.leg_generation,
-    );
-    if txn.vertex(db, vid)?.is_some() || txn.vertex(db, claim)?.is_some() {
-        txn.abort();
-        return Ok(Err(drift(
-            "the next line or cash-leg generation already exists; no claim can be reset",
-        )));
-    }
-    if let Err(refusal) = request.import.retain(&txn, db, book.book_id)? {
+    if let Err(refusal) =
+        retained_sources(db, cx, book, &txn, &request.import, &request.predecessors)?
+    {
         txn.abort();
         return Ok(Err(refusal));
-    }
-    if request.predecessors.len() > fa_model::limits::MAX_BANK_PREDECESSOR_DEPTH {
-        return Ok(Err(invalid(
-            "bank confirmation predecessor history exceeds its registered bound",
-        )));
-    }
-    let mut previous = request.import.manifest();
-    for witness in &request.predecessors {
-        checkpoint(cx)?;
-        if let Err(refusal) = previous.verify_predecessor(witness) {
-            return Ok(Err(refusal));
-        }
-        if witness.receipt().recorded_at >= request.import.receipt().recorded_at {
-            return Ok(Err(invalid(
-                "a bank confirmation predecessor was not published before this import",
-            )));
-        }
-        if let Err(refusal) = witness.retain(&txn, db, book.book_id)? {
-            return Ok(Err(refusal));
-        }
-        if let Err(refusal) = verify::import_birth(db, cx, book, witness)? {
-            return Ok(Err(refusal));
-        }
-        previous = witness.manifest();
-    }
-    if previous.predecessor.is_some() {
-        return Ok(Err(invalid(
-            "the complete retained bank predecessor history is required for confirmation",
-        )));
     }
     if let Err(refusal) = verify::line_document(db, &txn, book, &request.line)? {
-        txn.abort();
-        return Ok(Err(refusal));
-    }
-    if let Err(refusal) = verify::import_birth(db, cx, book, &request.import)? {
         txn.abort();
         return Ok(Err(refusal));
     }
@@ -508,22 +648,32 @@ pub fn prepare_bank_match<V: Vfs + Clone>(
             Ok(entry) => entry,
             Err(refusal) => return Ok(Err(refusal)),
         };
-    if let Err(refusal) = verify::current_entry(db, &txn, book, &entry, &request)? {
+    let account = request.import.manifest().account;
+    if let Err(refusal) =
+        verify::current_entry(db, &txn, book, &entry, account, request.leg_ordinal)?
+    {
         txn.abort();
         return Ok(Err(refusal));
     }
-    let reversal = reversal_vid(request.entry_ref.vid);
-    if txn.vertex(db, reversal)?.is_some() {
+    // Equal words do not say that the bank moved money which the book has
+    // taken back. A returned deposit did move, so a person may still say so.
+    let undone = match reversed_at(db, cx, &txn, request.entry_ref.vid, head)? {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(Refusal {
+            fix: format!(
+                "match the entry that replaced it; or, if the bank did move this money, as with a deposit it later returned, propose the match with the reason: `fa bank match --import {} --grant privileged --json` prints the command",
+                hex(&request.import.manifest_oid().0),
+            ),
+            ..invalid(format!(
+                "cash entry {:032x} was reversed, so its words alone cannot match it to a bank line",
+                request.entry_ref.vid.0,
+            ))
+        }),
+        Err(refusal) => Some(refusal),
+    };
+    if let Some(refusal) = undone {
         txn.abort();
-        return Ok(Err(invalid(
-            "a cash Entry with reversal lineage cannot receive a new confirmation in the one-to-one bank profile",
-        )));
-    }
-    if verify::was_created(db, cx, reversal, head)? {
-        txn.abort();
-        return Ok(Err(drift(
-            "a previously published cash reversal is absent; absence cannot revive bank-match eligibility",
-        )));
+        return Ok(Err(refusal));
     }
     if let Err(refusal) = verify::exact_cash_leg(book, &entry, &request, &line)? {
         txn.abort();
@@ -543,46 +693,31 @@ pub fn prepare_bank_match<V: Vfs + Clone>(
         txn.abort();
         return Ok(Err(refusal));
     }
-    let confirmation =
-        BankMatchConfirmation::from_request(book, capability, epoch, request, line, lineage)?;
-    let mut batch = WriteBatch::new(relation::MATCHES);
-    batch.create_vertex(vid, vec![label::BANK_MATCH], match_props(&confirmation)?);
-    batch.create_vertex(
-        claim,
-        vec![label::BANK_MATCHED_LEG],
-        claim_props(&confirmation)?,
-    );
-    let source = document_vid(&confirmation.line_document_oid);
-    let cash_leg = leg_vid(confirmation.entry_ref.vid, confirmation.leg_ordinal);
-    batch.add_edge(
-        confirmation.match_edge_id(),
-        source,
-        cash_leg,
-        wire::match_edge_props(&confirmation)?,
-    );
-    let mut references = WriteBatch::new(relation::CITES);
-    for target in confirmation.source_vertices() {
-        references.add_edge(edge_id(relation::CITES, vid, target), vid, target, vec![]);
-    }
-    references.add_edge(edge_id(relation::CITES, claim, vid), claim, vid, vec![]);
-    let mut membership = WriteBatch::new(relation::IN_BOOK);
-    for source in [vid, claim] {
-        membership.add_edge(
-            edge_id(relation::IN_BOOK, source, book_root()),
-            source,
-            book_root(),
-            vec![],
-        );
-    }
-    // All relation partitions form one staging operation and publication.
-    if let Err(error) = txn.write_ordered(db, vec![batch, references, membership]) {
+    let decided = Decided {
+        source_known_at: request.source_known_at,
+        proposer: request.proposer,
+        proposal_digest: request.proposal_digest,
+        decision: BankMatchDecision::Exact(Box::new(ExactBankMatch {
+            entry_ref: request.entry_ref,
+            leg_ordinal: request.leg_ordinal,
+            date_window_days: request.date_window_days,
+            candidate_ordinal: request.candidate_ordinal,
+            decision_card: request.decision_card,
+            lineage: Some(lineage),
+        })),
+    };
+    let confirmation = BankMatchConfirmation::new(
+        book,
+        capability,
+        epoch,
+        &request.import,
+        request.line.oid(),
+        &line,
+        decided,
+    )?;
+    if let Err(refusal) = stage(db, &mut txn, std::slice::from_ref(&confirmation))? {
         txn.abort();
-        return match error {
-            WriteTxnError::Write(fgdb::WriteError::IdentitySpent { .. }) => Ok(Err(drift(
-                "a retired native line or cash-leg identity cannot be reused for confirmation",
-            ))),
-            other => Err(other.into()),
-        };
+        return Ok(Err(refusal));
     }
     Ok(Ok(BankMatchPreparation::Ready(Box::new(
         PreparedBankMatch {

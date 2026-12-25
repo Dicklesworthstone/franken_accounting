@@ -751,7 +751,7 @@ fn approver_keys<V: asupersync::fs::Vfs + Clone>(
 /// Every key-chain point read is a transaction witness. [`witness_approvals`]
 /// yields one signer per cited approval, so this runs whenever an approval is
 /// cited; with none there is no signer to compare and no preparer key is read.
-fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
+pub(crate) fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,

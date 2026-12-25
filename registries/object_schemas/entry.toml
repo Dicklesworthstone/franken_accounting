@@ -309,6 +309,17 @@ kernel = ["crates/fa-journal/src/witness_policy.rs::witness_policy_slot_vid"]
 verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::witness_policy"
 
 [[stored_identity]]
+name = "bank_self_confirmation"
+class = "SchemaControl"
+control_payload = "SchemaChange"
+case = "schema kind 35"
+domain = "fa:vid:bank-self-confirmation:v1"
+framing = "raw"
+inputs = ["book", "generation as u32"]
+kernel = ["crates/fa-journal/src/bank/self_confirmation.rs::self_confirmation_slot_vid"]
+verifier = "crates/fa-verify/src/report/metadata/stored_identity.rs::bank_self_confirmation"
+
+[[stored_identity]]
 name = "capability_issuance"
 class = "PolicyControl"
 control_payload = "CapabilityEvent"

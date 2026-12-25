@@ -544,9 +544,9 @@ fn contains_reconciled_claim(batches: &[LogicalDeltaBatch]) -> bool {
     }
     let reconciled = |value: &StoredValue| {
         matches!(stored_scalar(value), CanonicalScalar::Bytes(bytes)
-            if matches!(bytes.as_slice().get(18),
-                Some(&crate::attestation::claim::RECONCILED)
-                    | Some(&crate::attestation::claim::RECONCILED_OUTSTANDING)))
+        if bytes.as_slice().get(18).is_some_and(|tag| {
+            crate::attestation::claim::closes_statement(*tag)
+        }))
     };
     batches.iter().any(|batch| {
         batch.coordinate_entries().iter().any(|coordinate| {

@@ -1559,6 +1559,39 @@ pub(crate) fn verify_witness_policy_recorded_at<V: Vfs + Clone>(
     verify_control_claim_at(db, row, entry, at)
 }
 
+/// Called only by `bank::self_confirmation` after admitting the one Human
+/// who changes the setting and reading the whole chain.
+pub(crate) fn stage_bank_self_confirmation(
+    batch: &mut WriteBatch,
+    entry: &Entry,
+    vid: VId,
+) -> Result<(), KernelError> {
+    if crate::bank::self_confirmation_setting_of(entry, vid).is_none() {
+        return Err(KernelError::Corrupt(
+            "bank self-confirmation outcome claim requires its registered control at its slot"
+                .into(),
+        ));
+    }
+    stage_claim(batch, entry, vid).map(|_| ())
+}
+
+/// Check the atomic claim after authenticating a self-confirmation setting.
+pub(crate) fn verify_bank_self_confirmation_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    if crate::bank::self_confirmation_setting_of(entry, row.vid).is_none()
+        || db
+            .vertex_at(entry_outcome_vid(&entry.proposal), at)?
+            .is_none()
+    {
+        return Ok(false);
+    }
+    verify_control_claim_at(db, row, entry, at)
+}
+
 fn verify_control_claim<V: Vfs + Clone>(
     db: &Database<V>,
     row: &VertexRow,

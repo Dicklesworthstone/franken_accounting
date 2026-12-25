@@ -4,10 +4,10 @@
 //! principal and the idempotency key. Some controls are stored at an identity
 //! derived from what they record instead, so the kernel finds them with one
 //! point read and a second one conflicts: a capability's issue and revocation,
-//! a principal's metadata and key generations, the two policy chains, a sweep
-//! cursor, a cancellation and a legal hold's release. A lineage rebuilt with
-//! the wrong rule names a vertex that does not exist, and honest evidence
-//! then reads as altered.
+//! a principal's metadata and key generations, the two policy chains, the bank
+//! self-confirmation setting, a sweep cursor, a cancellation and a legal
+//! hold's release. A lineage rebuilt with the wrong rule names a vertex that
+//! does not exist, and honest evidence then reads as altered.
 //!
 //! The formulas are written here from the plan, not shared with the kernel.
 //! `registries/object_schemas/entry.toml` lists them as `[[stored_identity]]`
@@ -67,6 +67,32 @@ pub(super) fn witness_policy(book: &[u8; 16], generation: u32) -> u128 {
         b"fa:vid:witness-policy:v1",
         &[book, &generation.to_le_bytes()],
     )
+}
+
+/// The slot of a book's bank self-confirmation setting (`SchemaChange` kind
+/// 35), from its canonical `fa:bank-self-confirmation:v1` body.
+pub(super) fn bank_self_confirmation(book: &[u8; 16], body: &[u8]) -> Result<u128, ReportError> {
+    let mut r = Reader::new(body);
+    if &r.fixed::<28>("bank_self_confirmation.format")? != b"fa:bank-self-confirmation:v1" {
+        return Err(failed(
+            "schema_history",
+            "unknown bank self-confirmation setting",
+        ));
+    }
+    let generation = r.u32("bank_self_confirmation.generation")?;
+    r.present("bank_self_confirmation.allowed")?;
+    let reason = text(&mut r, 1024, "bank_self_confirmation.reason")?;
+    r.finish("bank self-confirmation setting")?;
+    if generation >= 64 || reason.trim().is_empty() {
+        return Err(failed(
+            "schema_history",
+            "a bank self-confirmation setting has no reason or exceeds its bound",
+        ));
+    }
+    Ok(slot(
+        b"fa:vid:bank-self-confirmation:v1",
+        &[book, &generation.to_le_bytes()],
+    ))
 }
 
 /// The slot of a principal-metadata generation (`SchemaChange` kind 29), from

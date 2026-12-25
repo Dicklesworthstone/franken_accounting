@@ -1380,7 +1380,8 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use fa_journal::attestation::{
-        Attestation, AttestationClaim, CapabilityBinding, ReconciledClaim, Subject,
+        Attestation, AttestationClaim, CapabilityBinding, ReconciledClaim, SelectedMatchCounts,
+        Subject,
     };
     use fa_journal::import::{BankFormat, BankImportManifest};
     use fa_model::{AccessRecord, EntryRef, EvidenceRef, Oid};
@@ -1500,7 +1501,7 @@ mod tests {
         })
     }
 
-    fn reconciled(declared_csv: bool, with_outstanding: bool) -> Record {
+    fn reconciled(declared_csv: bool, with_outstanding: bool, selected: u32) -> Record {
         let account = VId(19);
         let unit = fa_money::UnitId(1);
         let closing = fa_time::DateDay::from_ymd(2026, 3, 31).expect("statement date");
@@ -1517,7 +1518,7 @@ mod tests {
             statement_date: closing,
             opening_balance: 0,
             closing_balance: 0,
-            line_oids: Vec::new(),
+            line_oids: (0..selected).map(|line| Oid([line as u8; 32])).collect(),
             csv_layout: declared_csv.then(|| fa_model::bank_csv::BankCsvLayout {
                 name: "notary-declared-v1".into(),
                 headers: vec!["Date".into(), "Amount".into()],
@@ -1564,7 +1565,12 @@ mod tests {
                         &closing.0.to_le_bytes(),
                     ],
                 ),
-                matches: Vec::new(),
+                matches: (0..selected)
+                    .map(|line| fa_journal::bank::BankDecisionRef {
+                        vid: VId(300 + u128::from(line)),
+                        digest: [0x91; 32],
+                    })
+                    .collect(),
                 outstanding: if with_outstanding {
                     vec![fa_journal::bank::BankOutstandingItem {
                         entry_ref: EntryRef {
@@ -1576,6 +1582,10 @@ mod tests {
                     }]
                 } else {
                     Vec::new()
+                },
+                selected: SelectedMatchCounts {
+                    selected,
+                    self_confirmed: selected / 2,
                 },
             })),
             subject: Subject::Document(manifest_oid),
@@ -1598,10 +1608,12 @@ mod tests {
     fn every_evidence_kind_matches_the_verifier_byte_for_byte() {
         for (record, kind, class) in [
             (review(), KIND_ATTESTATION, 2),
-            (reconciled(false, false), KIND_ATTESTATION, 3),
-            (reconciled(true, false), KIND_ATTESTATION, 3),
-            (reconciled(false, true), KIND_ATTESTATION, 11),
-            (reconciled(true, true), KIND_ATTESTATION, 11),
+            (reconciled(false, false, 0), KIND_ATTESTATION, 3),
+            (reconciled(true, false, 0), KIND_ATTESTATION, 3),
+            (reconciled(false, true, 0), KIND_ATTESTATION, 11),
+            (reconciled(true, true, 0), KIND_ATTESTATION, 11),
+            (reconciled(false, false, 2), KIND_ATTESTATION, 13),
+            (reconciled(true, true, 1), KIND_ATTESTATION, 13),
             (confirmed(), KIND_ATTESTATION, 5),
             (represented(), KIND_ATTESTATION, 9),
             (receipt(1, 7), KIND_IMPORT_RECEIPT, 3),

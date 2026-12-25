@@ -22,8 +22,8 @@ use super::{
     BankDecisionRef, BankMatchRecorded, admit_confirmation, checkpoint, lifecycle, verify,
 };
 use crate::attestation::{
-    Attestation, AttestationClaim, CapabilityBinding, ReconciledClaim, Subject, reconciled_vid,
-    verify_attestation_row,
+    Attestation, AttestationClaim, CapabilityBinding, ReconciledClaim, SelectedMatchCounts,
+    Subject, reconciled_vid, verify_attestation_row,
 };
 use crate::evidence::{document_vid, verify_row};
 use crate::genesis::{BookContext, UnitPolicy};
@@ -408,6 +408,13 @@ fn cash_fold<V: Vfs + Clone>(
     }))
 }
 
+/// The active confirmations of one statement's lines, and how many of them a
+/// person selected.
+struct StatementMatches {
+    references: Vec<BankDecisionRef>,
+    counts: SelectedMatchCounts,
+}
+
 fn selected_matches<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -416,7 +423,7 @@ fn selected_matches<V: Vfs + Clone>(
     manifest_oid: Oid,
     at: CommitSeq,
     require_complete: bool,
-) -> Outcome<Vec<BankDecisionRef>> {
+) -> Outcome<StatementMatches> {
     let active = match verify::claims_at(db, cx, book, at)? {
         Ok(active) => active,
         Err(refusal) => return Ok(Err(refusal)),
@@ -443,7 +450,7 @@ fn selected_matches_with_basis<V: Vfs + Clone>(
     at: CommitSeq,
     require_complete: bool,
     basis: &VerifiedBasis,
-) -> Outcome<Vec<BankDecisionRef>> {
+) -> Outcome<StatementMatches> {
     if at > basis.at {
         return Err(KernelError::Corrupt(
             "bank match selection prefix exceeds its verified basis".into(),
@@ -481,7 +488,7 @@ fn selected_matches_from_active<V: Vfs + Clone>(
     at: CommitSeq,
     require_complete: bool,
     active: &[BankMatchRecorded],
-) -> Outcome<Vec<BankDecisionRef>> {
+) -> Outcome<StatementMatches> {
     let selected: Vec<&BankMatchRecorded> = active
         .iter()
         .filter(|recorded| {
@@ -493,6 +500,7 @@ fn selected_matches_from_active<V: Vfs + Clone>(
         .collect();
     let mut ordinals = BTreeSet::new();
     let mut references = Vec::with_capacity(selected.len());
+    let mut counts = SelectedMatchCounts::default();
     for recorded in selected {
         checkpoint(cx)?;
         let c = &recorded.confirmation;
@@ -502,24 +510,36 @@ fn selected_matches_from_active<V: Vfs + Clone>(
         if let Err(refusal) = verify::read_record(db, cx, book, &row, at, Some(manifest))? {
             return Ok(Err(refusal));
         }
-        let source = match verify::source_entry(db, cx, book, c.entry_ref, at)? {
-            Ok(source) => source,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let Some(leg) = source.entry.proposal.legs.get(usize::from(c.leg_ordinal)) else {
+        for matched in c.legs() {
+            let source = match verify::source_entry(db, cx, book, matched.entry_ref, at)? {
+                Ok(source) => source,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let proposal = &source.entry.proposal;
+            let Some(leg) = proposal.legs.get(usize::from(matched.leg_ordinal)) else {
+                return Ok(Err(drift(
+                    "a statement confirmation has no actual cash leg",
+                )));
+            };
+            if leg.amount.unit != manifest.unit {
+                return Ok(Err(drift(
+                    "the statement's active confirmations change its currency",
+                )));
+            }
+            if require_complete && proposal.effective_date > manifest.statement_date {
+                return Ok(Err(invalid(
+                    "a confirmed cash leg is effective after the statement close date",
+                )));
+            }
+        }
+        if !ordinals.insert(c.line_ordinal) {
             return Ok(Err(drift(
-                "a statement confirmation has no actual cash leg",
-            )));
-        };
-        if leg.amount.unit != manifest.unit || !ordinals.insert(c.line_ordinal) {
-            return Ok(Err(drift(
-                "the statement's active confirmations repeat a line or change its currency",
+                "the statement's active confirmations repeat a line",
             )));
         }
-        if require_complete && source.entry.proposal.effective_date > manifest.statement_date {
-            return Ok(Err(invalid(
-                "a confirmed cash leg is effective after the statement close date",
-            )));
+        if let Some(selected) = c.selected() {
+            counts.selected += 1;
+            counts.self_confirmed += u32::from(selected.self_confirmed_under.is_some());
         }
         references.push(BankDecisionRef {
             vid: recorded.match_vid,
@@ -535,7 +555,7 @@ fn selected_matches_from_active<V: Vfs + Clone>(
         )));
     }
     references.sort();
-    Ok(Ok(references))
+    Ok(Ok(StatementMatches { references, counts }))
 }
 
 /// Verify retained source metadata and the complete original receipt at one
@@ -810,15 +830,15 @@ fn strong_edges(recorded: &BankReconciliationRecorded) -> Vec<(RelationId, VId)>
 /// The native v1 Attestation header is u16 version, Id128 book, then its
 /// reserved claim tag. Classification uses the original CreateVertex bytes,
 /// never the mutable code mirror or a current live-label scan. Full decoding
-/// follows for every protected birth, including malformed payloads with either
-/// exact-close tag 3 or outstanding-adjusted tag 11.
+/// follows for every protected birth, including malformed payloads with any
+/// tag that closes a statement.
 fn is_reconciled_payload(props: &[(PropertyKeyId, StoredValue)]) -> bool {
     props.iter().any(|(key, value)| {
         *key == property::FA_PAYLOAD
             && matches!(stored_scalar(value), CanonicalScalar::Bytes(bytes)
-                if matches!(bytes.as_slice().get(18),
-                    Some(&crate::attestation::claim::RECONCILED)
-                        | Some(&crate::attestation::claim::RECONCILED_OUTSTANDING)))
+            if bytes.as_slice().get(18).is_some_and(|tag| {
+                crate::attestation::claim::closes_statement(*tag)
+            }))
     })
 }
 
@@ -1026,7 +1046,8 @@ fn history_at_with_basis<V: Vfs + Clone>(
         };
         if cash.balance != claim.cash_balance
             || cash.digest != claim.cash_fold_digest
-            || matches != claim.matches
+            || matches.references != claim.matches
+            || matches.counts != claim.selected
             || outstanding != claim.outstanding
         {
             return Ok(Err(drift(
@@ -1359,8 +1380,9 @@ pub fn prepare_bank_reconciliation_with_outstanding<V: Vfs + Clone>(
         evaluated_known_at: head,
         cash_balance: cash.balance,
         cash_fold_digest: cash.digest,
-        matches,
+        matches: matches.references,
         outstanding,
+        selected: matches.counts,
     };
     let Some(adjusted_cash) = claim.adjusted_cash_balance() else {
         return Ok(Err(invalid(
@@ -1412,14 +1434,15 @@ pub fn prepare_bank_reconciliation_with_outstanding<V: Vfs + Clone>(
             "the complete statement-close attestation exceeds its native payload bound; no predecessor, match or outstanding item may be omitted",
         )));
     }
-    if !claim.outstanding.is_empty()
+    // A plain exact close keeps the bound it was published with.
+    if (!claim.outstanding.is_empty() || claim.selected.selected > 0)
         && payload.len() > fa_model::limits::MAX_BANK_RECONCILIATION_PAYLOAD_BYTES
     {
         return Ok(Err(Refusal::new(
             code::BANK_MATCH,
             exit::REFUSAL,
             format!(
-                "the complete outstanding-adjusted attestation is {} bytes, exceeding max_bank_reconciliation_payload_bytes={}",
+                "the complete statement-close attestation is {} bytes, exceeding max_bank_reconciliation_payload_bytes={}",
                 payload.len(),
                 fa_model::limits::MAX_BANK_RECONCILIATION_PAYLOAD_BYTES,
             ),
@@ -1929,7 +1952,7 @@ pub(crate) fn states_at<V: Vfs + Clone>(
             false,
             &basis,
         )? {
-            Ok(matches) => matches,
+            Ok(matches) => matches.references,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let changed_entries = current
@@ -2151,6 +2174,7 @@ mod index_tests {
                 cash_fold_digest: [6; 32],
                 matches: Vec::new(),
                 outstanding: Vec::new(),
+                selected: SelectedMatchCounts::default(),
             },
         }
     }

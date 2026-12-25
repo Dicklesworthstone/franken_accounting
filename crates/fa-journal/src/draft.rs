@@ -27,6 +27,7 @@
 //!   against the active catalog without flattening away its selection claim.
 //!   V9 retains a sealed bank statement and its interpretation commitment.
 //!   It participates in membership and review, never in the posting batch.
+//!   V10 likewise retains a bank match that the owner proposes.
 //! - **Promote** (`Open → Promoted`) replays the planned intents to trunk in
 //!   one `PostBatch`, or through the native correction-pair protocol, in the same transaction as the
 //!   record (FA-INV-09). The promoter holds `approve` (the `draft-promote`
@@ -66,6 +67,7 @@ use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 pub mod bank;
+pub(crate) mod bank_match;
 mod batch;
 mod correction;
 mod rehearsal;
@@ -656,8 +658,22 @@ pub struct DraftView {
     pub intents: Vec<PlannedIntent>,
     /// Authenticated, non-posting source records. No statement contents.
     pub bank_sources: Vec<DraftSourceRecord>,
+    /// Bank matches its owner proposes, which post nothing either.
+    pub bank_proposals: Vec<DraftSourceRecord>,
     /// The Promote or Discard record, and the principal who made it.
     pub closed: Option<DraftClosure>,
+}
+
+impl DraftView {
+    /// Its records that post nothing.
+    fn bank_records(&self) -> impl Iterator<Item = &DraftSourceRecord> {
+        self.bank_sources.iter().chain(&self.bank_proposals)
+    }
+
+    /// How much of the bound on one review it takes.
+    fn held(&self) -> usize {
+        self.intents.len() + self.bank_records().count()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -791,6 +807,7 @@ enum Kind {
     PlanBatch,
     PlanCorrection,
     PlanBank,
+    PlanBankMatch,
     Promote,
     Discard,
 }
@@ -799,7 +816,11 @@ impl Kind {
     fn transition(self) -> &'static str {
         match self {
             Self::Open => "Open",
-            Self::Plan | Self::PlanBatch | Self::PlanCorrection | Self::PlanBank => "Plan",
+            Self::Plan
+            | Self::PlanBatch
+            | Self::PlanCorrection
+            | Self::PlanBank
+            | Self::PlanBankMatch => "Plan",
             Self::Promote => "Promote",
             Self::Discard => "Discard",
         }
@@ -814,15 +835,18 @@ impl Kind {
             Self::PlanBatch => 4,
             Self::PlanCorrection => 5,
             Self::PlanBank => 6,
+            Self::PlanBankMatch => 7,
         }
     }
 
     fn states(self) -> (u8, DraftState) {
         match self {
             Self::Open => (0, DraftState::Open),
-            Self::Plan | Self::PlanBatch | Self::PlanCorrection | Self::PlanBank => {
-                (DraftState::Open.tag(), DraftState::Open)
-            }
+            Self::Plan
+            | Self::PlanBatch
+            | Self::PlanCorrection
+            | Self::PlanBank
+            | Self::PlanBankMatch => (DraftState::Open.tag(), DraftState::Open),
             Self::Promote => (DraftState::Open.tag(), DraftState::Promoted),
             Self::Discard => (DraftState::Open.tag(), DraftState::Discarded),
         }
@@ -1364,7 +1388,7 @@ fn witness_membership<V: asupersync::fs::Vfs + Clone>(
     );
     let expected: std::collections::BTreeSet<_> = std::iter::once(open)
         .chain(view.intents.iter().map(|member| member.record))
-        .chain(view.bank_sources.iter().map(|source| source.entry_ref.vid))
+        .chain(view.bank_records().map(|record| record.entry_ref.vid))
         .collect();
     let actual: std::collections::BTreeSet<_> = txn
         .in_neighbours(db, view.vid, relation::IN_CASE)?
@@ -1922,7 +1946,12 @@ fn transition_view<V: asupersync::fs::Vfs + Clone>(
                 what: format!("discarding draft `{name}`, which another principal owns"),
             })));
         }
-        Kind::Plan | Kind::PlanBatch | Kind::PlanCorrection | Kind::PlanBank | Kind::Open
+        Kind::Plan
+        | Kind::PlanBatch
+        | Kind::PlanCorrection
+        | Kind::PlanBank
+        | Kind::PlanBankMatch
+        | Kind::Open
             if !owner =>
         {
             return Ok(Err(Refusal::new(
@@ -2021,6 +2050,7 @@ async fn verify_plan_history<V: asupersync::fs::Vfs + Clone>(
         || original.opened_at != view.opened_at
         || original.intents != view.intents
         || original.bank_sources != view.bank_sources
+        || original.bank_proposals != view.bank_proposals
     {
         return Err(KernelError::Corrupt(
             "draft membership differs from the retained control history".into(),
@@ -2334,11 +2364,11 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
             evid.0
         )));
     }
-    if view.intents.len() + view.bank_sources.len() >= fa_model::limits::MAX_BATCH_ENTRIES {
+    if view.held() >= fa_model::limits::MAX_BATCH_ENTRIES {
         return Ok(Err(usage(
             format!(
                 "draft `{name}` already holds {} planned members, the most one review can bind",
-                view.intents.len() + view.bank_sources.len()
+                view.held()
             ),
             "promote this draft, then plan the rest into a new one",
         )));
@@ -2745,6 +2775,14 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     }
     let source = match verify_plan_history(db, ctx, book, &view).await? {
         Err(refusal) => return Ok(Err(refusal)),
+        Ok(None) if !view.bank_proposals.is_empty() => {
+            return Ok(Err(usage(
+                format!(
+                    "draft `{name}` posts nothing: it proposes bank matches, which take effect when a second person confirms them"
+                ),
+                "find them under open_proposals in `fa bank match --import <manifest-oid>`, whose confirmation_command confirms one; to withdraw them, discard the draft",
+            )));
+        }
         Ok(None) => {
             return Ok(Err(usage(
                 format!("draft `{name}` has no planned intent to promote"),
@@ -3104,6 +3142,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     let seq = db.frontier()?;
     let mut intents = Vec::new();
     let mut bank_sources = Vec::new();
+    let mut bank_proposals = Vec::new();
     let mut opened_at = None;
     let mut closed = None;
     for src_vid in db.in_neighbours_at(draft, relation::IN_CASE, seq)? {
@@ -3170,11 +3209,16 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     )));
                 };
                 let decoded = decode_plan_record(ext)?;
-                if matches!(decoded.kind, Kind::PlanBank) {
+                let bank_records = match decoded.kind {
+                    Kind::PlanBank => Some(&mut bank_sources),
+                    Kind::PlanBankMatch => Some(&mut bank_proposals),
+                    _ => None,
+                };
+                if let Some(records) = bank_records {
                     if entry.proposal.principal_ref != body.owner {
-                        return Err(KernelError::Corrupt("wrong draft bank source owner".into()));
+                        return Err(KernelError::Corrupt("wrong draft bank record owner".into()));
                     }
-                    bank_sources.push(DraftSourceRecord {
+                    records.push(DraftSourceRecord {
                         entry_ref: entry.entry_ref(src_vid),
                         recorded_at,
                     });
@@ -3236,6 +3280,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     // and sequence, and their authenticated inner order is their execution order.
     intents.sort_by_key(|i| (i.recorded_at, i.record.0));
     bank_sources.sort_by_key(|record| record.recorded_at);
+    bank_proposals.sort_by_key(|record| record.recorded_at);
     // The row's own created_at starts its current version, which a
     // promotion or discard moves; the Open record is the draft's birth.
     let opened_at = opened_at.ok_or_else(|| {
@@ -3253,6 +3298,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         opened_at,
         intents,
         bank_sources,
+        bank_proposals,
         closed,
     };
     correction::validate_view(&view)?;
@@ -3566,6 +3612,7 @@ mod tests {
             record_key(Kind::Plan, a, b"k2"),
             record_key(Kind::Plan, b, b"k1"),
             record_key(Kind::PlanBank, a, b"k1"),
+            record_key(Kind::PlanBankMatch, a, b"k1"),
             record_key(Kind::Promote, a, &[]),
             record_key(Kind::Discard, a, &[]),
         ];

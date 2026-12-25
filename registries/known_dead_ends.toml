@@ -138,15 +138,6 @@ expires_on = "2027-01-31"
 reproduction_summary = "Foreign entry without rate -> fa close year-end refused, and the functional trial balance and statements after it"
 
 [[known_dead_end]]
-id = "bank_wording_mismatch_blocks_reconciliation"
-task = "reconcile_bank"
-accepted_state = "Bank statement line whose wording differs from ledger entry or pays multiple entries"
-shape = "bank_line_in_other_words"
-owner_bead = "fa-r8zg.34"
-expires_on = "2027-01-31"
-reproduction_summary = "Statement line with different memo or batch deposit -> no matching route"
-
-[[known_dead_end]]
 id = "replaced_entry_keeps_a_procedure_in_the_book"
 task = "verify_trace_and_procedure_offline"
 accepted_state = "Entry corrected with fa replace, and no later entry that refers to the correction"

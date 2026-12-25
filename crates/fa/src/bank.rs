@@ -10,6 +10,8 @@
 //! Teller's pinned deterministic fallback produces reproducible proposals.
 //! Exact confirmations retain the original source and actual cash-leg identity
 //! under current authority. They do not post money or establish a period lock.
+//! Where the bank's words and the ledger's differ, a person selects the cash
+//! that explains a line and a second person confirms it (`selection`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +20,7 @@ use fa_formats::bank::BankStatementExtract;
 use fa_journal::custody::CustodyBody;
 use fa_journal::evidence::Document;
 use fa_journal::refusal::{Refusal, code, exit};
+use fa_journal::rows::{replacement_vid, reversal_vid};
 use fa_journal::{DocumentRead, ImportRecorded, KernelError, RunReceipt, UnitPolicy};
 #[cfg(test)]
 use fa_model::AccountType;
@@ -45,17 +48,25 @@ mod confirmation;
 mod draft;
 mod kiting;
 mod reconciliation;
+mod selection;
 pub use confirmation::{
     BankConfirmationRequest, BankConfirmationStatus, BankLineEligibility, BankStatusRequest,
 };
 pub use fa_journal::bank::{
-    BankDecisionRef, BankMatchConfirmation, BankMatchHistory, BankMatchLineage, BankMatchRecorded,
-    BankOutstandingItem, BankOutstandingLeg, BankReconciliationRecorded, BankReconciliationState,
-    BankReconciliationStatus, BankUnmatchRecorded, BankUnmatchRequest,
+    BankDecisionRef, BankLegPart, BankMatchConfirmation, BankMatchDecision, BankMatchHistory,
+    BankMatchLineage, BankMatchRecorded, BankMatchedLeg, BankOutstandingItem, BankOutstandingLeg,
+    BankProposal, BankProposalLeg, BankProposalRecorded, BankReconciliationRecorded,
+    BankReconciliationState, BankReconciliationStatus, BankSelfConfirmation,
+    BankSelfConfirmationRecorded, BankUnmatchRecorded, BankUnmatchRequest, ExactBankMatch,
+    MAX_SELECTED_BANK_ITEMS, SelectedBankLeg, SelectedBankMatch, SelectedMatchCounts,
+};
+pub use fa_policy::bank_matching::{
+    BankLineSuggestions, CombinationSearchOutcome, NearMissCandidate,
 };
 pub use fa_registers::reconciliation::{ReconciliationRegister, UnpostedResidualFinding};
 pub(crate) use kiting::PreparedBankTransfers;
 pub use reconciliation::BankReconciliationRequest;
+pub use selection::BankProposalRequest;
 
 /// A statement and its manifest occupy the two remaining slots of the
 /// registered atomic Docket import bound. No partial statement is admitted.
@@ -129,6 +140,51 @@ pub struct BankMatchCandidate {
     pub candidate: BookCandidateEntry,
     pub leg_ordinal: u16,
     pub recorded_at: CommitSeq,
+    /// The entry that had reversed this one. The bank may have moved the
+    /// money all the same, so only a person can match it now.
+    pub reversed_by: Option<VId>,
+    /// Another entry took its place, which is then what explains a bank line.
+    pub replaced: bool,
+}
+
+impl BankMatchCandidate {
+    fn key(&self) -> (VId, u16) {
+        (self.candidate.entry_ref.vid, self.leg_ordinal)
+    }
+}
+
+/// How much of each cash leg that `claims` hold is still free, in the leg's
+/// own positive amount: nothing, unless a person split it over bank lines.
+fn claimed_cash_legs(
+    claims: &[BankMatchRecorded],
+) -> Result<BTreeMap<(VId, u16), i128>, BookError> {
+    let mut claimed = BTreeMap::<(VId, u16), i128>::new();
+    for leg in claims
+        .iter()
+        .flat_map(|recorded| recorded.confirmation.legs())
+    {
+        let key = (leg.entry_ref.vid, leg.leg_ordinal);
+        let left = match leg.part {
+            None => 0,
+            Some(part) => claimed
+                .get(&key)
+                .copied()
+                .or_else(|| part.leg.checked_abs())
+                .zip(part.taken.checked_abs())
+                .and_then(|(left, taken)| left.checked_sub(taken))
+                .filter(|left| *left >= 0)
+                .ok_or_else(|| corrupt("active bank matches take more of a cash leg than it is"))?,
+        };
+        claimed.insert(key, left);
+    }
+    Ok(claimed)
+}
+
+fn left_of(claimed: &BTreeMap<(VId, u16), i128>, leg: &BankMatchCandidate) -> i128 {
+    claimed
+        .get(&leg.key())
+        .copied()
+        .unwrap_or(leg.candidate.amount.mantissa)
 }
 
 /// Gross cash movements in the retained statement's unit. Inflows and
@@ -193,16 +249,25 @@ pub struct BankMatchReport {
     pub decision_epoch: [u8; 32],
     pub lines: Vec<BankStatementLine>,
     pub candidates: Vec<BankMatchCandidate>,
+    /// Legs before the candidate search with the exact amount of some line, for
+    /// `suggestions` only: a cheque can take weeks to clear. Their ordinals go
+    /// on where those of `candidates` end.
+    pub distant: Vec<BankMatchCandidate>,
     /// Active immutable confirmations for this exact retained interpretation.
     /// Their original proposal and attribution remain in the native record.
     pub confirmed_matches: Vec<BankMatchRecorded>,
-    /// Every active cash-leg claim in the book at `known_at`, including claims
-    /// from other statements. Candidate ordinals still index the full vector.
-    pub consumed_cash_legs: Vec<(VId, u16)>,
+    /// Every cash leg that an active match in the book holds at `known_at`,
+    /// including matches of other statements, and how much of it is still
+    /// free: zero, unless a person split the leg over several bank lines.
+    /// Candidate ordinals still index the full vector.
+    pub claimed_cash_legs: BTreeMap<(VId, u16), i128>,
     /// Every active source-line claim at `known_at`, independent of parser or
     /// account remapping. Keys are original statement identities and ordinals.
     pub occupied_bank_lines: Vec<(Oid, u32)>,
     pub proposals: Vec<ReconciliationMatch>,
+    /// What people selected for lines of this import and nobody has confirmed
+    /// yet, oldest first. A statement outside the book has none.
+    pub open_proposals: Vec<BankProposal>,
     pub unposted_residuals: Vec<UnpostedResidualFinding>,
     pub book_closing_balance: i128,
     /// Statement closing less posted book closing, in the bound unit.
@@ -351,6 +416,9 @@ pub struct BankDraftMatchReview {
     /// True for caller-supplied bytes. The document identifiers then
     /// describe the interpretation only, never a receipt or publication.
     pub supplied: bool,
+    /// Whether the book itself held this interpretation of the statement at
+    /// the reviewed prefix. Only then can a selection name its lines.
+    pub retained: bool,
     /// Set only when a sealed draft source was authenticated and reparsed.
     pub draft_source: Option<fa_journal::DraftSourceRecord>,
     pub source: BankDraftSource,
@@ -560,6 +628,10 @@ impl crate::Book {
         trunk: BankMatchReport,
         preview: Option<&BankPreview>,
     ) -> Outcome<BankDraftMatchReview> {
+        let retained = match preview {
+            Some(input) => self.bank_import_retained(input, trunk.known_at)?,
+            None => true,
+        };
         // Most first reviews happen before the preparer knows what needs
         // posting. With a verified Open alone the exact effect is identity.
         // Never invent a scratch publication or an empty PostBatch.
@@ -576,6 +648,7 @@ impl crate::Book {
                 };
                 return Ok(Ok(BankDraftMatchReview {
                     supplied: preview.is_some(),
+                    retained,
                     draft_source: None,
                     instrument,
                     source_digest: source.digest()?,
@@ -619,7 +692,7 @@ impl crate::Book {
             || rehearsed.decision_epoch != trunk.decision_epoch
             || rehearsed.confirmed_matches != trunk.confirmed_matches
             || rehearsed.occupied_bank_lines != trunk.occupied_bank_lines
-            || rehearsed.consumed_cash_legs != trunk.consumed_cash_legs
+            || rehearsed.claimed_cash_legs != trunk.claimed_cash_legs
         {
             return Ok(Err(closure_drift(
                 "draft rehearsal changed the statement, matching policy or active claims",
@@ -627,6 +700,7 @@ impl crate::Book {
         }
         Ok(Ok(BankDraftMatchReview {
             supplied: preview.is_some(),
+            retained,
             draft_source: None,
             instrument,
             source_digest: rehearsal.source.digest()?,
@@ -675,7 +749,7 @@ fn reconciliation_progress(
     candidates: &[BankMatchCandidate],
     confirmed_matches: &[BankMatchRecorded],
     occupied_bank_lines: &BTreeSet<(Oid, u32)>,
-    consumed_cash_legs: &BTreeSet<(VId, u16)>,
+    claimed_cash_legs: &BTreeMap<(VId, u16), i128>,
     closing_difference: i128,
 ) -> Result<BankReconciliationProgress, BookError> {
     if lines.len() != proposals.len() {
@@ -739,8 +813,7 @@ fn reconciliation_progress(
                 )
                 .ok_or_else(|| corrupt("missing progress candidate"))?;
             if candidate.candidate.entry_ordinal != ordinal
-                || consumed_cash_legs
-                    .contains(&(candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
+                || claimed_cash_legs.contains_key(&candidate.key())
                 || !selected_ordinals.insert(ordinal)
             {
                 return Err(corrupt(
@@ -753,14 +826,11 @@ fn reconciliation_progress(
         }
     }
     for candidate in candidates {
-        if selected_ordinals.contains(&candidate.candidate.entry_ordinal)
-            || consumed_cash_legs
-                .contains(&(candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
-        {
+        if selected_ordinals.contains(&candidate.candidate.entry_ordinal) {
             continue;
         }
         progress.outstanding.add(
-            candidate.candidate.amount.mantissa,
+            left_of(claimed_cash_legs, candidate),
             candidate.candidate.side == Side::Debit,
         )?;
     }
@@ -1628,16 +1698,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Capture native publication witnesses before replaying the complete
-    /// governed source and every canonical line. This is shared by matching
-    /// and explicit continuity; no caller-supplied prior balance is accepted.
-    async fn load_bank_import(
+    /// A retained manifest and the native witnesses of its publication. The
+    /// governed statement behind it is not read.
+    async fn witnessed_bank_import(
         &mut self,
         cx: &PurposeContexts,
         capability: &Capability,
         manifest_oid: Oid,
         seq: CommitSeq,
-    ) -> Outcome<VerifiedBankImport> {
+    ) -> Outcome<(BankImportManifest, BankImportWitness)> {
         let document = match self
             .full_bank_document(cx, capability, manifest_oid)
             .await?
@@ -1676,17 +1745,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 format!("select --as-known-at {} or later", receipt.recorded_at.0),
             )));
         }
-        let witness = match self.query(cx, |db, book| {
+        let witness = self.query(cx, |db, book| {
             Ok(BankImportWitness::capture(
                 db,
                 book.book_id,
                 &document,
                 &receipt,
             )?)
-        })? {
-            Ok(witness) => witness,
+        })?;
+        Ok(witness.map(|witness| (manifest, witness)))
+    }
+
+    /// Capture native publication witnesses before replaying the complete
+    /// governed source and every canonical line. This is shared by matching
+    /// and explicit continuity; no caller-supplied prior balance is accepted.
+    async fn load_bank_import(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        manifest_oid: Oid,
+        seq: CommitSeq,
+    ) -> Outcome<VerifiedBankImport> {
+        let (manifest, witness) = match self
+            .witnessed_bank_import(cx, capability, manifest_oid, seq)
+            .await?
+        {
+            Ok(import) => import,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let policy = EvidencePolicy::embedded()?;
         let source = match self
             .full_bank_document(cx, capability, manifest.statement_oid)
             .await?
@@ -1950,15 +2037,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(claims) => claims,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let consumed_cash_legs: BTreeSet<_> = active_claims
-            .iter()
-            .map(|recorded| {
-                (
-                    recorded.confirmation.entry_ref.vid,
-                    recorded.confirmation.leg_ordinal,
-                )
-            })
-            .collect();
+        let claimed_cash_legs = claimed_cash_legs(&active_claims)?;
         let occupied_bank_lines: BTreeSet<_> = active_claims
             .iter()
             .map(|recorded| {
@@ -2015,10 +2094,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         if let Err(refusal) = self.authorize_bank(cx, capability)? {
             return Ok(Err(refusal));
         }
-        let (candidates, book_closing_balance, epoch) = self.query(cx, |db, book| {
+        let line_amounts: BTreeSet<_> = lines
+            .iter()
+            .map(|line| (line.amount.mantissa, line.side as u8))
+            .collect();
+        let (candidates, distant, book_closing_balance, epoch) = self.query(cx, |db, book| {
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(seq))?;
             let entries = fa_registers::entries_at(db, book, seq)?;
+            let recorded: BTreeSet<_> = entries.iter().map(|(vid, _, _)| *vid).collect();
             let mut candidates = Vec::new();
+            let mut distant = Vec::new();
             let mut balance = 0_i128;
             for (vid, entry, recorded_at) in entries {
                 if entry.proposal.class == EntryClass::PENDING {
@@ -2039,20 +2124,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     let within_range = candidate_from
                         .zip(candidate_through)
                         .is_some_and(|(from, through)| from <= day && day <= through);
-                    if !within_range {
+                    // A bank line and the cash leg it shows have opposite sides.
+                    let bank_side = match leg.side {
+                        Side::Debit => Side::Credit,
+                        Side::Credit => Side::Debit,
+                    };
+                    let group = if within_range {
+                        &mut candidates
+                    } else if day <= manifest.statement_date
+                        && line_amounts.contains(&(leg.amount.mantissa, bank_side as u8))
+                    {
+                        &mut distant
+                    } else {
                         continue;
-                    }
+                    };
                     let reference = match &leg.memo {
                         Some(memo) => memo
                             .open(&book.seal_key, fa_model::limits::MAX_MEMO_BYTES)
                             .map_err(|e| corrupt(format!("cannot open cash-leg reference: {e}")))?,
                         None => String::new(),
                     };
-                    candidates.push(BankMatchCandidate {
+                    let entry_ordinal = u64::try_from(group.len())
+                        .map_err(|_| corrupt("too many cash candidates"))?;
+                    group.push(BankMatchCandidate {
                         candidate: BookCandidateEntry {
                             entry_ref: entry.entry_ref(vid),
-                            entry_ordinal: u64::try_from(candidates.len())
-                                .map_err(|_| corrupt("too many cash candidates"))?,
+                            entry_ordinal,
                             effective_date: day,
                             side: leg.side,
                             amount: leg.amount,
@@ -2062,11 +2159,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         leg_ordinal: u16::try_from(ordinal)
                             .map_err(|_| corrupt("cash leg ordinal exceeds the Entry schema"))?,
                         recorded_at,
+                        reversed_by: Some(reversal_vid(vid)).filter(|vid| recorded.contains(vid)),
+                        replaced: recorded.contains(&replacement_vid(vid)),
                     });
                 }
             }
+            // One numbering over both, so that an ordinal names one leg.
+            for leg in &mut distant {
+                leg.candidate.entry_ordinal = u64::try_from(candidates.len())
+                    .ok()
+                    .and_then(|before| before.checked_add(leg.candidate.entry_ordinal))
+                    .ok_or_else(|| corrupt("too many cash candidates"))?;
+            }
             let epoch = fa_journal::policy::security_policy_epoch(db)?;
-            Ok((candidates, balance, epoch))
+            Ok((candidates, distant, balance, epoch))
         })?;
         if let Err(refusal) = self
             .verify_bank_match_claim_sources(
@@ -2091,10 +2197,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         );
         let native: Vec<_> = candidates
             .iter()
-            .filter(|candidate| {
-                !consumed_cash_legs
-                    .contains(&(candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
-            })
+            .filter(|candidate| !claimed_cash_legs.contains_key(&candidate.key()))
             .map(|candidate| candidate.candidate.clone())
             .collect();
         let config = MatcherConfig {
@@ -2221,9 +2324,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &candidates,
             &confirmed_matches,
             &occupied_bank_lines,
-            &consumed_cash_legs,
+            &claimed_cash_legs,
             closing_difference,
         )?;
+        let open_proposals = if preview.is_some() {
+            Vec::new()
+        } else {
+            match fa_journal::bank::open_bank_proposals(
+                &mut self.db,
+                cx,
+                &context,
+                capability,
+                request.manifest_oid,
+                Some(seq),
+            )
+            .await?
+            {
+                Ok(proposals) => proposals,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        };
         Ok(Ok(BankMatchReport {
             manifest_oid: request.manifest_oid,
             manifest,
@@ -2237,10 +2357,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             decision_epoch,
             lines,
             candidates,
+            distant,
             confirmed_matches,
-            consumed_cash_legs: consumed_cash_legs.into_iter().collect(),
+            claimed_cash_legs,
             occupied_bank_lines: occupied_bank_lines.into_iter().collect(),
             proposals,
+            open_proposals,
             unposted_residuals: register.unposted_residuals,
             book_closing_balance,
             closing_difference,
@@ -2323,7 +2445,7 @@ mod tests {
         let proposals = match_bank_lines(&lines, &[], &config, VId(12)).unwrap();
         let empty = BTreeSet::new();
         let progress =
-            reconciliation_progress(&lines, &proposals, &[], &[], &empty, &BTreeSet::new(), 0)
+            reconciliation_progress(&lines, &proposals, &[], &[], &empty, &BTreeMap::new(), 0)
                 .unwrap();
         assert_eq!(
             progress.remaining,
@@ -2338,7 +2460,7 @@ mod tests {
 
         let occupied = BTreeSet::from([(lines[0].statement_oid, lines[0].line_ordinal)]);
         let remapped =
-            reconciliation_progress(&lines, &proposals, &[], &[], &occupied, &BTreeSet::new(), 0)
+            reconciliation_progress(&lines, &proposals, &[], &[], &occupied, &BTreeMap::new(), 0)
                 .unwrap();
         assert_eq!(
             remapped.occupied,
@@ -2369,7 +2491,7 @@ mod tests {
                 &[],
                 &[],
                 &empty,
-                &BTreeSet::new(),
+                &BTreeMap::new(),
                 0,
             )
             .is_err()

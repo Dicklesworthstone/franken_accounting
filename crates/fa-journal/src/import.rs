@@ -57,6 +57,7 @@ pub use derived::{
     document_sources, encode_derivation, encode_extraction_derivation,
 };
 pub use external::{import_run_in_store, prepare_import_in_store};
+pub(crate) use prepared::admit_run;
 pub use prepared::{ImportPreparation, PreparedImport, prepare_import};
 
 /// Domain of `receipt_hash`.
@@ -317,7 +318,7 @@ fn prepare(
     Ok((proposal, docs))
 }
 
-fn receipt_of(entry: &Entry, run: VId, recorded_at: CommitSeq) -> Option<RunReceipt> {
+pub(crate) fn receipt_of(entry: &Entry, run: VId, recorded_at: CommitSeq) -> Option<RunReceipt> {
     match (&entry.proposal.class, &entry.proposal.control) {
         (
             &EntryClass::IMPORT_CONTROL,

@@ -83,6 +83,8 @@ fn post_on(h: &mut Harness, amount: i128, reference: &str, key: &[u8], date: Dat
         .entry_ref()
 }
 
+/// A statement whose lines are these signed amounts: money that came in, or
+/// below zero, money that went out.
 pub(super) fn statement(
     h: &mut Harness,
     reference: &str,
@@ -109,6 +111,11 @@ pub(super) fn statement(
     };
     let mut lines = Vec::new();
     for (index, amount) in amounts.iter().enumerate() {
+        let side = if *amount < 0 {
+            Side::Debit
+        } else {
+            Side::Credit
+        };
         let mut w = Writer::new();
         w.bytes(LINE_DOMAIN)
             .fixed(&source.oid().0)
@@ -116,9 +123,9 @@ pub(super) fn statement(
             .u32((index + 1) as u32)
             .i32(booking.0)
             .i32(booking.0)
-            .u8(1)
+            .u8(side as u8)
             .u32(h.usd.0)
-            .i128(*amount)
+            .i128(amount.abs())
             .str("Bank customer")
             .str(reference);
         lines.push(Document {

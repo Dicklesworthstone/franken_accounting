@@ -862,8 +862,8 @@ pub(super) fn capture<V: Vfs + Clone>(
 }
 
 /// Check whether an open draft still has no posting members. A sealed
-/// statement alone has no monetary effect. Verify every control and mirror
-/// before returning the opening, even in that case.
+/// statement and a proposed bank match have no monetary effect. Verify every
+/// control and mirror before returning the opening, even in that case.
 pub fn empty_draft_opening<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -878,7 +878,9 @@ pub fn empty_draft_opening<V: Vfs + Clone>(
         Ok(captured) => captured,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if !view.intents.is_empty() || source.plans != view.bank_sources {
+    let mut bank_records: Vec<_> = view.bank_records().collect();
+    bank_records.sort_by_key(|record| record.recorded_at);
+    if !view.intents.is_empty() || !source.plans.iter().eq(bank_records) {
         return Ok(Ok(None));
     }
     Ok(Ok(Some((source.body, source.open))))
@@ -1006,6 +1008,7 @@ fn fold_open<V: Vfs + Clone>(
     let mut intents = Vec::new();
     let mut plans = Vec::new();
     let mut bank_sources = Vec::new();
+    let mut bank_proposals = Vec::new();
     let mut member_keys = BTreeSet::new();
     for record in &records {
         checkpoint(cx)?;
@@ -1057,11 +1060,16 @@ fn fold_open<V: Vfs + Clone>(
                     ));
                 }
                 let decoded = decode_plan_record(bytes)?;
-                if matches!(decoded.kind, Kind::PlanBank) {
+                let bank_records = match decoded.kind {
+                    Kind::PlanBank => Some(&mut bank_sources),
+                    Kind::PlanBankMatch => Some(&mut bank_proposals),
+                    _ => None,
+                };
+                if let Some(records) = bank_records {
                     if proposal.principal_ref != body.owner {
-                        return Err(corrupt("bank source belongs to a different draft owner"));
+                        return Err(corrupt("bank record belongs to a different draft owner"));
                     }
-                    bank_sources.push(record.reference.clone());
+                    records.push(record.reference.clone());
                 }
                 for (intent, capability, resolved_entry_digest, resolved_entry) in decoded.members {
                     let planned = intent.proposal();
@@ -1111,9 +1119,6 @@ fn fold_open<V: Vfs + Clone>(
         }
         previous = record.reference.recorded_at;
     }
-    if bank_sources.len() + intents.len() > fa_model::limits::MAX_BATCH_ENTRIES {
-        return Err(corrupt("draft exceeds the complete review bound"));
-    }
     let state = state.ok_or_else(|| corrupt("draft has no Open lifecycle"))?;
     if state != DraftState::Open {
         return Ok(Err(not_open(&body, state, None)));
@@ -1132,8 +1137,12 @@ fn fold_open<V: Vfs + Clone>(
         opened_at: source.open.recorded_at,
         intents,
         bank_sources,
+        bank_proposals,
         closed: None,
     };
+    if view.held() > fa_model::limits::MAX_BATCH_ENTRIES {
+        return Err(corrupt("draft exceeds the complete review bound"));
+    }
     correction::validate_view(&view)?;
     Ok(Ok((source, view)))
 }

@@ -141,6 +141,19 @@ impl Book {
         Ok(target.map(|(at, instrument, _)| (at, instrument)))
     }
 
+    /// Admit the open draft's owner before a bank record is added to it.
+    pub fn admit_draft_bank(&self, capability: &fa_journal::Capability, name: &str) -> Outcome<()> {
+        with_store!(&self.store, core => core.admit_draft_bank(&self.purposes(), capability, name))
+    }
+
+    pub(crate) fn bank_import_retained(
+        &self,
+        input: &crate::bank::BankPreview,
+        at: CommitSeq,
+    ) -> Result<bool, crate::BookError> {
+        with_store!(&self.store, core => core.bank_import_retained(&self.purposes(), input, at))
+    }
+
     /// Admit the open draft's owner and resolve its bank before opening
     /// an input stream. A draft append does not require trunk write authority.
     pub fn draft_bank_target(
@@ -394,6 +407,86 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.unmatch_bank_match(
             &purposes, capability, request,
         )))
+    }
+
+    /// Record which cash legs a person says explain one or more bank lines,
+    /// with a reason, for a second person to confirm. It claims nothing.
+    pub fn propose_bank_match(
+        &mut self,
+        capability: &fa_journal::Capability,
+        request: crate::bank::BankProposalRequest,
+    ) -> Outcome<crate::bank::BankProposalRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.propose_bank_match(
+            &purposes, capability, request,
+        )))
+    }
+
+    /// Record the same in the holder's own open draft, which is how an agent
+    /// proposes. A draft append does not require trunk write authority.
+    pub fn propose_bank_match_in_draft(
+        &mut self,
+        capability: &fa_journal::Capability,
+        draft: &str,
+        request: crate::bank::BankProposalRequest,
+    ) -> Outcome<crate::bank::BankProposalRecorded> {
+        let cx = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.propose_bank_match_in_draft(
+            &cx, capability, draft, request,
+        )))
+    }
+
+    /// Every selection that the draft `name` proposes, confirmed or not,
+    /// oldest first, for a whole-book reader who may see the draft.
+    pub fn draft_bank_proposals(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+    ) -> Outcome<Vec<crate::bank::BankProposal>> {
+        let cx = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.draft_bank_proposals(
+            &cx, capability, name,
+        )))
+    }
+
+    /// Confirm a recorded selection as its second person, one match per bank
+    /// line in one commit. An exact retry returns the original matches.
+    pub fn confirm_bank_proposal(
+        &mut self,
+        capability: &fa_journal::Capability,
+        proposal: VId,
+    ) -> Outcome<Vec<crate::bank::BankMatchRecorded>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.confirm_bank_proposal(
+            &purposes, capability, proposal,
+        )))
+    }
+
+    /// Let one person confirm the bank matches they selected themselves, or
+    /// stop letting them, under a Human's SchemaChange authority.
+    pub fn record_bank_self_confirmation(
+        &mut self,
+        capability: &fa_journal::Capability,
+        allowed: bool,
+        reason: &str,
+        idempotency_key: &[u8],
+    ) -> Outcome<crate::bank::BankSelfConfirmationRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_bank_self_confirmation(
+            &purposes, capability, allowed, reason, idempotency_key,
+        )))
+    }
+
+    /// Every such setting recorded by `known_at` (the head when `None`),
+    /// oldest first, with the prefix it was read at.
+    pub fn bank_self_confirmations(
+        &self,
+        capability: &fa_journal::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, Vec<crate::bank::BankSelfConfirmationRecorded>)> {
+        with_store!(&self.store, core => core.bank_self_confirmations(
+            &self.purposes(), capability, known_at,
+        ))
     }
 
     /// The receipt of the import run whose control entry is `run`.
