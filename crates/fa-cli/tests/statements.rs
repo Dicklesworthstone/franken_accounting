@@ -312,6 +312,211 @@ fn a_statement_stays_checkable_after_accounts_are_opened_imported_and_closed() {
     assert_eq!(status(&certify("income-statement")), current);
 }
 
+/// Turning an account that has postings into a summary used to refuse every
+/// later statement (exit 3), and the statement of changes in equity left its
+/// amounts out without a word.
+#[test]
+fn a_promoted_account_stays_in_every_statement_and_verifies_offline() {
+    let fixture = Fixture::new();
+    let path = |name: &str| fixture.dir.join(name).to_str().unwrap().to_string();
+    // 6000 has rent in both months; 6300 never gets an entry.
+    let postage = path("postage.json");
+    std::fs::write(
+        &postage,
+        r#"{"code":"6300","name":"Postage","type":"Expense","unit":"USD"}"#,
+    )
+    .unwrap();
+    ok(
+        &fixture.book,
+        &["chart", "open", &postage, "--opened", "2026-01-01"],
+    );
+    // This company layout names its expense accounts one by one.
+    let mut layout = fa::CustomStatementDefinition::from_builtin(
+        &fa::StatementDefinition::embedded("income-statement").unwrap(),
+    );
+    layout.name = "company-income".into();
+    let expense = layout.lines.iter_mut().find(|line| line.code == "expense");
+    let Some(fa::CustomLineSource::AccountSet { expr, .. }) = expense.map(|line| &mut line.source)
+    else {
+        panic!("expense mapping")
+    };
+    *expr = fa::AccountSetExpr::AccountCodes(["6000", "6100", "6300"].map(String::from).into());
+    let layout_file = path("company-income.toml");
+    std::fs::write(&layout_file, layout.to_toml().unwrap()).unwrap();
+    let (plan, a, b) = custom::approved_review(
+        &fixture,
+        Path::new(&layout_file),
+        "2026-01-01",
+        "company-income",
+    );
+    custom::activate(&fixture, &plan, &a, &b);
+
+    let oid = |events: &[Json]| text(custom::event(events, "report_certificate"), "oid").to_owned();
+    let statements = || {
+        [
+            &["statement", "income-statement"][..],
+            &["statement", "balance-sheet"],
+            &["statement", "custom", "--definition", "company-income"],
+        ]
+        .map(|statement| {
+            let columns = ["--for", "FY2026-P03", "--compare", "FY2026-P02"];
+            let events = ok(
+                &fixture.book,
+                &[statement, &columns, &["--certify"]].concat(),
+            );
+            (custom::event(&events, "statement").clone(), oid(&events))
+        })
+    };
+    let equity = || {
+        let events = ok(
+            &fixture.book,
+            &[
+                "statement",
+                "equity-roll-forward",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+            ],
+        );
+        let report = custom::event(&events, "equity_roll_forward");
+        (array(report, "units").to_vec(), oid(&events))
+    };
+    let status = |oid: &str| {
+        let events = ok(&fixture.book, &["certificate", "status", oid]);
+        let status = data(&events[0]);
+        (
+            text(status, "status").to_string(),
+            array(status, "later_entries").to_vec(),
+        )
+    };
+    let (before, (equity_before, _)) = (statements(), equity());
+    let promoted = ["6000", "6300"].map(|code| {
+        let events = ok(
+            &fixture.book,
+            &["chart", "promote", code, "--on", "2026-03-20"],
+        );
+        custom::event(&events, "account_lifecycle")
+            .get("control_entry")
+            .unwrap()
+            .clone()
+    });
+    for (_, oid) in &before {
+        assert_eq!(
+            status(oid),
+            ("SupersededBy".to_string(), promoted.to_vec()),
+            "the statement prints whether an account takes postings"
+        );
+    }
+
+    // Every amount stays. The account without one leaves the built-in
+    // statements like any summary; the layout that names it keeps it.
+    let (after, (equity_after, equity_oid)) = (statements(), equity());
+    for ((old, _), (new, _)) in before.iter().zip(&after) {
+        assert_eq!(array(new, "lines"), array(old, "lines"));
+    }
+    assert_eq!(
+        line(&after[0].0, "expense", "USD"),
+        &[Json::Str("10.00 USD".into()), Json::Str("25.00 USD".into())]
+    );
+    let printed = |statement: &Json, code: &str| {
+        array(statement, "mappings")
+            .iter()
+            .any(|mapping| text(mapping, "account") == code)
+    };
+    assert_eq!(
+        after
+            .each_ref()
+            .map(|(statement, _)| (printed(statement, "6000"), printed(statement, "6300"))),
+        [(true, false), (true, false), (true, true)]
+    );
+    assert_eq!(equity_after, equity_before);
+    assert_eq!(text(&equity_after[0], "net_income"), "80.00 USD");
+    let lint = ok(
+        &fixture.book,
+        &["statement", "lint", "--file", &layout_file],
+    );
+    assert_eq!(
+        custom::event(&lint, "statement_lint").get("clean"),
+        Some(&Json::Bool(true))
+    );
+    let ledger = ok(
+        &fixture.book,
+        &[
+            "gl",
+            "--account",
+            "6000",
+            "--from",
+            "2026-02-01",
+            "--to",
+            "2026-03-31",
+        ],
+    );
+    let cells = array(custom::event(&ledger, "general_ledger"), "cells");
+    assert_eq!(text(&cells[0], "closing"), "35.00 USD");
+
+    // It still takes no new posting.
+    let rent = path("more-rent.json");
+    std::fs::write(&rent, r#"{"idempotency_key":"more-rent","effective_date":"2026-03-12","legs":[{"side":"debit","account":"6000","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"1.00 USD"}]}"#).unwrap();
+    let (exit, refused, _) = run(
+        &fixture.book,
+        &["post", "--intent", &rent, "--evidence", &fixture.evidence],
+    );
+    assert_eq!(exit, 3, "{refused:?}");
+    assert_eq!(text(data(&refused[0]), "refusal_id"), "FA-REF-002");
+
+    // A recipient without the book reaches the same amounts.
+    ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
+    for (index, oid) in after
+        .iter()
+        .map(|(_, oid)| oid)
+        .chain([&equity_oid])
+        .enumerate()
+    {
+        let bundle = path(&format!("report-{index}.fab"));
+        let receipt = path(&format!("report-{index}.receipt"));
+        let produced = ok(
+            &fixture.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &format!("C:{oid}"),
+                "--out",
+                &bundle,
+                "--receipt-out",
+                &receipt,
+            ],
+        );
+        let produced = custom::event(&produced, "bundle_produced");
+        let mut argv = [
+            "report",
+            &bundle,
+            "--key",
+            text(produced, "checkpoint_public_key"),
+            "--receipt",
+            &receipt,
+            "--json",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        if let Some((_, digest)) = text(produced, "verify").split_once("--expect ") {
+            argv.extend(["--expect", digest].map(str::to_string));
+        }
+        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+        assert_eq!(
+            offline.exit, 0,
+            "report {index}: {}{}",
+            offline.stdout, offline.stderr
+        );
+    }
+    for (_, oid) in &after {
+        assert_eq!(status(oid), ("Current".to_string(), Vec::new()));
+    }
+}
+
 #[test]
 fn equity_roll_forward_shows_prior_period_adjustments_and_ties() {
     let dir = temporary();

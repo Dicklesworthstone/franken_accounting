@@ -784,8 +784,8 @@ impl Book {
         known_at: CommitSeq,
         capability: &fa_policy::Capability,
     ) -> Outcome<crate::StatementLintReport> {
-        let chart = match self.accounts_at(known_at, capability)? {
-            Ok(chart) => chart,
+        let chart = match self.chart_at(known_at, capability)? {
+            Ok(chart) => crate::statements::StatementChart::of(&chart),
             Err(refusal) => return Ok(Err(refusal)),
         };
         let roles = match self.account_roles(Some(known_at), capability)? {

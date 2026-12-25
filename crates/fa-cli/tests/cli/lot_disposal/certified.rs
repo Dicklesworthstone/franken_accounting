@@ -488,6 +488,37 @@ fn certified_weighted_lots_replay_and_verify_offline_across_cost_only_relief_and
         assert_eq!(cost_only.cost.mantissa, 4_000);
         assert_eq!(cost_only.live, live);
     }
+
+    // The share account becomes a summary and keeps the lots it had.
+    let promoted = doc(&ok(
+        &book,
+        "turn the lot account into a summary",
+        &["chart", "promote", "1400", "--on", "2026-03-31", "--json"],
+    ));
+    let changed = status(&book, &restored);
+    assert_eq!(text(&changed, "status"), "SupersededBy");
+    assert_eq!(
+        arr(&changed, "later_entries"),
+        &[Json::Str(text(&promoted, "control_entry").to_string())]
+    );
+    let summary_at = frontier(&book).render();
+    let summary = certify(&book, &dir, "summary", None, &summary_at)?;
+    assert_eq!(arr(&summary.report, "lots"), arr(&restored.report, "lots"));
+    ok(
+        &book,
+        "checkpoint the summary account",
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    portable(
+        &book,
+        &dir,
+        "summary",
+        &summary,
+        key,
+        base_unit,
+        quantity_unit,
+    )?;
+    assert_eq!(text(&status(&book, &summary), "status"), "Current");
     Ok(())
 }
 

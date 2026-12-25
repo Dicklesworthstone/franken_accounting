@@ -31,7 +31,7 @@ use fa_statements::cash_flow::{
     CashFlowClassification, CashFlowInput, CashFlowStatement, CashFlowUnitReport, CashLegMovement,
     IndirectAdjustmentCategory, IndirectAdjustmentLeg, evaluate_cash_flow,
 };
-use fa_statements::{AccountBalance, Statement};
+use fa_statements::{Account, AccountBalance, Statement};
 use fgdb_types::QueryCx;
 
 use crate::general_ledger::{GeneralLedger, MAX_GENERAL_LEDGER_LINES};
@@ -680,7 +680,7 @@ fn build_statement_cash_flow(
         || !source
             .accounts()
             .iter()
-            .all(|a| a.is_leaf && a.account_type == AccountType::ASSET.0)
+            .all(|a| a.account_type == AccountType::ASSET.0)
     {
         return Ok(None);
     }
@@ -703,14 +703,20 @@ fn build_statement_cash_flow(
         return Ok(None);
     }
 
+    // Every account of a ledger detail has entries of its own, a former posting
+    // account too, and the cross-check admits it as one.
+    let with_entries = |account: &Account| Account {
+        is_leaf: true,
+        ..account.clone()
+    };
     let mut account_map = BTreeMap::new();
     for account in source.accounts() {
-        account_map.insert(account.id, account.clone());
+        account_map.insert(account.id, with_entries(account));
     }
     let mut non_cash_legs = BTreeMap::new();
     if let Some(detail) = non_cash_source {
         for account in detail.accounts() {
-            account_map.insert(account.id, account.clone());
+            account_map.insert(account.id, with_entries(account));
         }
         for leg in detail.lines() {
             let Some(cell) = detail.cells().get(leg.cell_index as usize) else {
@@ -765,10 +771,7 @@ fn build_statement_cash_flow(
         let Some(&(leg, cell)) = non_cash_legs.get(&(adj.entry_digest, adj.leg_index)) else {
             return Ok(None);
         };
-        let Some(acct) = account_map.get(&cell.account_id) else {
-            return Ok(None);
-        };
-        if !acct.is_leaf
+        if !account_map.contains_key(&cell.account_id)
             || leg.recorded_seq == 0
             || leg.recorded_seq > source.known_at().0
             || leg.effective_day < source.effective_from()

@@ -82,6 +82,7 @@ pub(super) fn replay_trial_balance_and_compositions(
                 &ctx.historical.schema,
                 &ctx.envelopes,
                 &ctx.historical.infos,
+                &rows,
             )?;
             let (equity_roll_forward, equity_roll_forward_diff, output) =
                 if let Some(comparison) = inputs.equity_diff {

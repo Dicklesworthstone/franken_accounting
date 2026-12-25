@@ -208,6 +208,25 @@ fn charge(size: &mut usize, count: usize, width: usize, limit: usize) -> Result<
     Ok(())
 }
 
+/// The accounts that became summaries and still have a posted amount in one of
+/// `units`. `closing` is the verified gross stock at the end of the report. A
+/// source that claims to be complete has to carry them beside every leaf.
+pub(super) fn promoted_with_amounts(
+    schema: &Schema,
+    units: &[u32],
+    closing: &[ReportRow],
+) -> BTreeSet<u128> {
+    closing
+        .iter()
+        .filter(|row| {
+            (row.debits != 0 || row.credits != 0)
+                && units.contains(&row.unit)
+                && schema.promoted_accounts.contains(&row.account)
+        })
+        .map(|row| row.account)
+        .collect()
+}
+
 /// The native as-of source has already been completely recomputed. Its
 /// authenticated records and chart, not its claimed schedule, drive this fold.
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +304,10 @@ pub(super) fn recompute(
                 "roll-forward account is absent at its recorded prefix",
             )
         })?;
-        if !account.is_leaf || !(1..=5).contains(&account.account_type) {
+        // An account that became a summary keeps the entries it has.
+        if !(account.is_leaf || schema.promoted_accounts.contains(&id))
+            || !(1..=5).contains(&account.account_type)
+        {
             return Err(failed(
                 "roll_forward_selection",
                 "roll-forward requires monetary posting leaves",

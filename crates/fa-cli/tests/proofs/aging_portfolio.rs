@@ -3,6 +3,204 @@
 
 use super::*;
 
+/// Cash has an entry and becomes a summary, as do receivables that never had
+/// one. Every report that lists or explains cash keeps its amount and says that
+/// it is a summary now.
+#[test]
+fn a_promoted_account_stays_in_aging_and_explanations_and_verifies_offline() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    let idle = write(
+        &fixture.dir,
+        "promoted-idle-chart.json",
+        r#"{"accounts":[{"code":"1200","name":"Idle receivables","type":"Asset","unit":"USD"}]}"#,
+    );
+    ok(&fixture.book, &["chart", "import", &idle]);
+    let sale = fixture.post("promoted-sale", "2026-03-10", "12.34", &evidence);
+
+    let questions = [
+        (
+            vec!["aging", "--all-posting", "--reconcile"],
+            Some(r#""kind":"aging-portfolio","scope":"all-posting""#),
+        ),
+        (
+            vec!["aging", "--account", "1200,4000", "--reconcile"],
+            Some(r#""kind":"aging-portfolio","scope":"selected","accounts":["1200","4000"]"#),
+        ),
+        (
+            vec!["aging", "--account", "1000", "--reconcile"],
+            Some(r#""kind":"aging-reconciliation","account":"1000""#),
+        ),
+        (
+            vec![
+                "gl",
+                "aging",
+                "--basis",
+                "due-date",
+                "--reconcile",
+                "--account",
+                "1000",
+            ],
+            Some(r#""kind":"due-date-aging-reconciliation","account":"1000""#),
+        ),
+        (
+            vec!["explain", "balance", "1000", "--period", "FY2026-P03"],
+            None,
+        ),
+    ];
+    let certify = || {
+        let at = fixture.head().to_string();
+        questions
+            .iter()
+            .map(|(command, question)| {
+                let mut arguments = command.clone();
+                arguments.extend(["--as-known-at", at.as_str()]);
+                if question.is_some() {
+                    arguments.extend(["--as-of", "2026-03-31", "--bucket", "0", "--bucket", "30"]);
+                }
+                let metadata = aging::certify(&fixture, &arguments);
+                let expected = question.map(|question| {
+                    format!(
+                        r#"{{{question},"through":"2026-03-31","known_at":{at},"buckets":[0,30]}}"#
+                    )
+                });
+                (
+                    format!("C:{}", text(&metadata, "oid")),
+                    expected,
+                    fa::ReportArtifact::decode(&bytes(&metadata)).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // The controls and entries that supersede each certificate, in order.
+    let superseded = |certificates: &[(String, Option<String>, fa::ReportArtifact)]| {
+        certificates
+            .iter()
+            .map(|(locator, expected, _)| {
+                let mut arguments = vec!["certificate", "status", locator.as_str()];
+                if let Some(expected) = expected {
+                    arguments.extend(["--expect", expected.as_str()]);
+                }
+                let event = ok(&fixture.book, &arguments);
+                let later = get(&event, "later_entries").as_arr().unwrap().to_vec();
+                assert_eq!(
+                    text(&event, "status"),
+                    if later.is_empty() {
+                        "Current"
+                    } else {
+                        "SupersededBy"
+                    }
+                );
+                later
+            })
+            .collect::<Vec<_>>()
+    };
+    let chart = |action: &str, code: &str, day: &str| {
+        let event = ok(&fixture.book, &["chart", action, code, "--on", day]);
+        get(&event, "control_entry").clone()
+    };
+
+    let before = certify();
+    let cash = chart("promote", "1000", "2026-03-31");
+    let receivables = chart("promote", "1200", "2026-03-31");
+    let both = vec![cash.clone(), receivables];
+    assert_eq!(
+        superseded(&before),
+        [
+            both.clone(),
+            both,
+            vec![cash.clone()],
+            vec![cash.clone()],
+            vec![cash]
+        ]
+    );
+
+    let after = certify();
+    assert_eq!(superseded(&after), vec![Vec::<Json>::new(); 5]);
+    fixture.checkpoint();
+    let printed: [&[(&str, bool)]; 5] = [
+        &[("1000", false), ("4000", true)],
+        // The selection leaves cash out and has to say so.
+        &[("1200", false), ("4000", true), ("1000", false)],
+        &[("1000", false)],
+        &[("1000", false)],
+        &[("1000", false)],
+    ];
+    for ((locator, expected, certificate), printed) in after.iter().zip(printed) {
+        let mut arguments = vec!["bundle", "produce", "--certificate", locator.as_str()];
+        if let Some(expected) = expected {
+            arguments.extend(["--expect", expected.as_str()]);
+        }
+        let produced = ok(&fixture.book, &arguments);
+        let key = unhex(text(&produced, "checkpoint_public_key"))
+            .try_into()
+            .unwrap();
+        let verified = fa_verify::report::verify_report_expected(
+            &bytes(&produced),
+            &[key],
+            None,
+            Some(&unhex(text(&produced, "receipt"))),
+            Some(certificate.digest()),
+        )
+        .unwrap();
+        assert_eq!(verified.output, certificate.output());
+        let mut accounts: Vec<&fa_verify::report::VerifiedReportAccount> = Vec::new();
+        if let Some(portfolio) = &verified.aging_portfolio {
+            assert!(portfolio.is_reconciled());
+            accounts.extend(portfolio.accounts.iter().map(|account| &account.account));
+            accounts.extend(&portfolio.uncovered_accounts);
+        }
+        accounts.extend(verified.aging_reconciliation.iter().map(|r| &r.account));
+        accounts.extend(
+            verified
+                .due_date_aging_reconciliation
+                .iter()
+                .map(|r| &r.account),
+        );
+        accounts.extend(verified.explanation.iter().map(|e| &e.account_row));
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|account| (account.code.as_str(), account.is_leaf))
+                .collect::<Vec<_>>(),
+            printed
+        );
+    }
+
+    // Only the selection that names the unused account shows that it closed.
+    let closed = chart("close", "1200", "2026-04-30");
+    let nothing = Vec::new();
+    assert_eq!(
+        superseded(&after),
+        [
+            nothing.clone(),
+            vec![closed.clone()],
+            nothing.clone(),
+            nothing.clone(),
+            nothing
+        ]
+    );
+    // Undoing the sale still reaches cash, which can then be closed too.
+    let undone = ok(
+        &fixture.book,
+        &["reverse", text(&sale, "vid"), "--reason", "DataEntryError"],
+    );
+    let undone = vec![get(&undone, "vid").clone()];
+    assert_eq!(
+        superseded(&after),
+        [
+            undone.clone(),
+            vec![closed, undone[0].clone()],
+            undone.clone(),
+            undone.clone(),
+            undone
+        ]
+    );
+    let zero = certify();
+    let closed = vec![chart("close", "1000", "2026-04-30")];
+    assert_eq!(superseded(&zero), vec![closed; 5]);
+}
+
 #[test]
 fn retained_portfolios_export_all_posting_and_selected_coverage_with_outer_pins() {
     let fixture = Fixture::new();

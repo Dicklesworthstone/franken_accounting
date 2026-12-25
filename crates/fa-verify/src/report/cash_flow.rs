@@ -402,16 +402,18 @@ fn classify(
     definition: &CashFlowDefinition,
 ) -> Result<Vec<CashFlowUnit>, ReportError> {
     let cash: BTreeSet<_> = definition.cash_accounts.iter().copied().collect();
+    // The recomputed ledger holds only accounts with entries of their own:
+    // posting leaves, and accounts that became summaries later.
     if cash.len() != ledger.accounts.len()
         || definition.assignments.len() != ledger.lines.len()
         || ledger
             .accounts
             .iter()
-            .any(|a| !cash.contains(&a.id) || !a.is_leaf || !matches!(a.account_type, 1 | 2))
+            .any(|a| !cash.contains(&a.id) || !matches!(a.account_type, 1 | 2))
     {
         return Err(failed(
             "cash_flow_selection",
-            "cash scope must exactly cover selected asset/overdraft leaves and every movement",
+            "cash scope must exactly cover selected asset/overdraft accounts and every movement",
         ));
     }
     let mut assigned: BTreeMap<_, _> = definition

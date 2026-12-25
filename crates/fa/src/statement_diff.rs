@@ -256,16 +256,24 @@ fn validate_source(statement: &Statement) -> Result<Vec<u32>, Refusal> {
             }
         }
     }
+    // An account that became a summary is on the statement for the entries it
+    // kept, so it needs its one line like the posting accounts.
     let accounts: Vec<_> = statement
         .mappings
         .iter()
-        .map(|m| m.account.clone())
+        .map(|m| fa_statements::Account {
+            is_leaf: true,
+            ..m.account.clone()
+        })
         .collect();
-    let mappings = match &definition {
+    let mut mappings = match &definition {
         Definition::Embedded(value) => fa_statements::map_accounts(value, &accounts),
         Definition::Custom(value) => map_custom_accounts(value, &accounts),
     }
     .map_err(|e| invalid(e.to_string()))?;
+    for (mapping, printed) in mappings.iter_mut().zip(&statement.mappings) {
+        mapping.account.is_leaf = printed.account.is_leaf;
+    }
     if mappings != statement.mappings {
         return Err(invalid(
             "statement source mappings disagree with its definition or canonical order",

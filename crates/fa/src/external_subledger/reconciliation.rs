@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::{AccountRow, BookContext, KernelError, Refusal};
 use fa_model::{Entry, EntryClass, EntryRef, Id128, SupersessionKind, Writer};
 use fa_money::{Side, UnitId};
@@ -386,7 +387,7 @@ pub(super) fn assemble<V: Vfs + Clone>(
         .ok_or_else(|| KernelError::Corrupt("external report has no fixed prefix".into()))?;
     let historical = crate::certificate::context_at(db, book, at)?;
     let book = historical.book();
-    let Some(account) = db
+    let Some(row) = db
         .vertex_at(request.control_account, at)
         .map_err(KernelError::from)?
         .filter(|row| row.labels.contains(&fa_model::symbols::label::ACCOUNT))
@@ -395,12 +396,16 @@ pub(super) fn assemble<V: Vfs + Clone>(
             "control account is absent at the selected prefix",
         )));
     };
-    let account = AccountRow::decode(&account)?;
-    if !account.is_leaf
+    let account = AccountRow::decode(&row)?;
+    // An account that became a summary keeps the postings of its feed.
+    if !(account.is_leaf
+        || AccountEffectivity::decode_from_row(&row)?
+            .promoted_on
+            .is_some())
         || AccountRow::vid_for(book.book_id, &account.code) != request.control_account
     {
         return Ok(Err(invalid(
-            "external-feed reconciliation requires a valid posting leaf",
+            "external-feed reconciliation requires a valid posting account",
         )));
     }
     let entries: Entries = fa_registers::entries_at(db, book, at)?

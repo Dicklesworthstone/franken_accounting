@@ -22,11 +22,13 @@ pub use certificate::{AgingPortfolioCertificate, CertifiedAgingPortfolio};
 const OUTPUT_FORMAT: &[u8] = b"fa:aging-portfolio:v1";
 
 /// This is a report selection, never an authorization scope. AllPosting
-/// includes every historical posting leaf, not just nonzero or AR/AP accounts.
+/// includes every historical posting leaf, not just nonzero or AR/AP accounts,
+/// and every account that became a summary and still has an amount of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgingAccountScope {
     AllPosting,
-    /// Order is immaterial; duplicates, summaries and unknown IDs are refused.
+    /// Order is immaterial; duplicates, unknown IDs and summaries that never
+    /// were posting accounts are refused.
     /// An empty selection is allowed, but is not a complete nonempty chart.
     Selected(Vec<VId>),
 }
@@ -46,7 +48,8 @@ pub struct AgingPortfolio {
     request: AgingPortfolioRequest,
     /// Code order, including selected zero-activity accounts.
     accounts: Vec<AgingReconciliation>,
-    /// Every unselected posting leaf, including those with zero activity.
+    /// Every unselected posting leaf, including those with zero activity, and
+    /// every unselected former one that has an amount.
     uncovered: Vec<AccountRow>,
 }
 
@@ -245,6 +248,9 @@ fn normalize(
     })
 }
 
+/// Every posting leaf, or the named accounts. An account that became a summary
+/// later keeps its entries, so it can be named too; `partition` adds it to the
+/// whole selection while the sources have a row for it.
 fn selected(chart: &ChartSnapshot, scope: &AgingAccountScope) -> Result<BTreeSet<VId>, Refusal> {
     let accounts = chart.accounts();
     if let AgingAccountScope::Selected(ids) = scope
@@ -252,11 +258,24 @@ fn selected(chart: &ChartSnapshot, scope: &AgingAccountScope) -> Result<BTreeSet
     {
         return Err(Refusal::unknown_account(*missing, chart.known_at()));
     }
-    selected_accounts(accounts, scope)
+    selected_accounts(accounts, |id| chart.is_promoted(id), scope)
+}
+
+fn too_many_accounts() -> Refusal {
+    Refusal::new(
+        fa_journal::refusal::code::STRUCTURE,
+        fa_journal::refusal::exit::USAGE,
+        format!(
+            "aging portfolio: posting leaves exceed MAX_AGING_PORTFOLIO_ACCOUNTS ({MAX_AGING_PORTFOLIO_ACCOUNTS})"
+        ),
+        "plan §9.1 / §14.3, fa:aging-portfolio:v1, limits.toml",
+        "narrow the portfolio request with AgingAccountScope::Selected (at most 4096 posting leaves per report)",
+    )
 }
 
 fn selected_accounts(
     accounts: &BTreeMap<VId, AccountRow>,
+    promoted: impl Fn(VId) -> bool,
     scope: &AgingAccountScope,
 ) -> Result<BTreeSet<VId>, Refusal> {
     match scope {
@@ -264,15 +283,7 @@ fn selected_accounts(
             let mut ids = BTreeSet::new();
             for account in accounts.values().filter(|a| a.is_leaf) {
                 if ids.len() == MAX_AGING_PORTFOLIO_ACCOUNTS {
-                    return Err(Refusal::new(
-                        fa_journal::refusal::code::STRUCTURE,
-                        fa_journal::refusal::exit::USAGE,
-                        format!(
-                            "aging portfolio: posting leaves exceed MAX_AGING_PORTFOLIO_ACCOUNTS ({MAX_AGING_PORTFOLIO_ACCOUNTS})"
-                        ),
-                        "plan §9.1 / §14.3, fa:aging-portfolio:v1, limits.toml",
-                        "narrow the portfolio request with AgingAccountScope::Selected (at most 4096 posting leaves per report)",
-                    ));
+                    return Err(too_many_accounts());
                 }
                 ids.insert(account.vid);
             }
@@ -283,7 +294,10 @@ fn selected_accounts(
                 return Err(selection_error("portfolio selects more than 4096 accounts"));
             }
             for id in ids {
-                if !accounts.get(id).is_some_and(|a| a.is_leaf) {
+                if !accounts
+                    .get(id)
+                    .is_some_and(|a| a.is_leaf || promoted(a.vid))
+                {
                     return Err(selection_error(
                         "portfolio selection names a missing or summary account",
                     ));
@@ -302,15 +316,19 @@ struct Partition {
     control: Vec<TbRow>,
 }
 
-fn leaf<'a>(
-    accounts: &'a BTreeMap<VId, AccountRow>,
+/// The account of a source row: a posting leaf, or one of `retained`, the
+/// accounts that became summaries and still have rows of their own.
+fn posting<'a>(
+    chart: &'a ChartSnapshot,
+    retained: &BTreeSet<VId>,
     id: VId,
     unit: u32,
     units: &fa_money::UnitRegistry,
 ) -> Result<&'a AccountRow, BookError> {
-    let account = accounts
+    let account = chart
+        .accounts()
         .get(&id)
-        .filter(|a| a.is_leaf)
+        .filter(|a| a.is_leaf || retained.contains(&id))
         .ok_or_else(|| corruption("portfolio source names an absent or summary account"))?;
     if units.get(UnitId(unit)).is_none() {
         return Err(corruption(
@@ -327,7 +345,7 @@ fn leaf<'a>(
 fn partition(
     book_id: Id128,
     request: AgingPortfolioRequest,
-    chart: &BTreeMap<VId, AccountRow>,
+    chart: &ChartSnapshot,
     chosen: &BTreeSet<VId>,
     aging: EffectiveDateAging,
     control: TrialBalance,
@@ -345,6 +363,20 @@ fn partition(
         return Err(corruption(
             "portfolio sources disagree on book, coordinates or buckets",
         ));
+    }
+    let retained: BTreeSet<VId> = control
+        .rows
+        .iter()
+        .map(|row| row.account)
+        .chain(aging.totals.iter().map(|row| row.account))
+        .filter(|id| chart.is_promoted(*id))
+        .collect();
+    let mut chosen = chosen.clone();
+    if request.scope == AgingAccountScope::AllPosting {
+        chosen.extend(&retained);
+        if chosen.len() > MAX_AGING_PORTFOLIO_ACCOUNTS {
+            return Ok(Err(too_many_accounts()));
+        }
     }
     let mut selected_rows = 0usize;
     let mut add_selected = |count: usize| -> Option<()> {
@@ -399,7 +431,7 @@ fn partition(
         .collect();
     let mut seen = BTreeSet::new();
     for row in control.rows {
-        let account = leaf(chart, row.account, row.unit_id, units)?;
+        let account = posting(chart, &retained, row.account, row.unit_id, units)?;
         if account.code != row.code
             || account.name != row.name
             || account.account_type != row.account_type.0
@@ -421,7 +453,7 @@ fn partition(
     }
     seen.clear();
     for row in aging.totals {
-        leaf(chart, row.account, row.unit_id, units)?;
+        posting(chart, &retained, row.account, row.unit_id, units)?;
         if row.amounts.debits < 0
             || row.amounts.credits < 0
             || !seen.insert((row.account, row.unit_id))
@@ -434,7 +466,7 @@ fn partition(
     }
     let mut cells = BTreeSet::new();
     for row in aging.cells {
-        leaf(chart, row.account, row.unit_id, units)?;
+        posting(chart, &retained, row.account, row.unit_id, units)?;
         if row.bucket >= aging.bands.len()
             || row.amounts.debits < 0
             || row.amounts.credits < 0
@@ -448,7 +480,7 @@ fn partition(
     }
     let mut items = BTreeSet::new();
     for row in aging.items {
-        leaf(chart, row.item.account, row.item.unit_id, units)?;
+        posting(chart, &retained, row.item.account, row.item.unit_id, units)?;
         if row.bucket >= aging.bands.len()
             || row.item.open <= 0
             || !items.insert((row.item.entry, row.item.ordinal))
@@ -461,7 +493,7 @@ fn partition(
     }
     let mut accounts = Vec::with_capacity(chosen.len());
     let mut uncovered = Vec::new();
-    for a in chart.values().filter(|a| a.is_leaf) {
+    for a in chart.accounts().values() {
         if let Some(part) = parts.remove(&a.vid) {
             let source = EffectiveDateAging {
                 book_id,
@@ -484,7 +516,7 @@ fn partition(
                 pending_unit_totals: BTreeMap::new(),
             };
             accounts.push(assemble(a.clone(), source, control)?);
-        } else {
+        } else if a.is_leaf || retained.contains(&a.vid) {
             uncovered.push(a.clone());
         }
     }
@@ -574,7 +606,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let result = partition(
             self.context().book_id,
             request,
-            chart.accounts(),
+            &chart,
             &chosen,
             aging,
             control,

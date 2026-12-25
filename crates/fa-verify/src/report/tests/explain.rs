@@ -882,14 +882,98 @@ fn historical_account_lifecycle_is_reconstructed_and_summary_selection_refused()
         None,
         None,
     ));
+    // An account that became a summary is explained as the summary it is now.
     expected.known_at = 4;
+    expected.account_row.created_at = 4;
     assert_eq!(
         verify(&records, &expected).unwrap_err().predicate,
-        "account_metadata"
+        "report_recomputation"
     );
+    expected.account_row.is_leaf = false;
+    assert!(verify(&records, &expected).is_ok());
+    // One that never took a leg has nothing to explain.
+    let mut open = Writer::default();
+    open.bytes(b"2000")
+        .bytes(b"Liabilities")
+        .u8(2)
+        .u8(1)
+        .u8(0)
+        .fixed(&1i64.to_le_bytes())
+        .u8(0)
+        .u8(0)
+        .i32(0)
+        .u8(0);
+    records.push(record(
+        17,
+        5,
+        21,
+        b"open",
+        0,
+        Some((2, &open.buf)),
+        None,
+        None,
+    ));
+    let mut summary = expected.clone();
+    summary.known_at = 5;
+    summary.account = account_id("2000");
+    let refused = verify(&records, &summary).unwrap_err();
+    assert_eq!(refused.predicate, "account_metadata");
+    assert!(refused.detail.contains("2000"), "{}", refused.detail);
     expected.known_at = 2;
     expected.account_row.created_at = 1;
+    expected.account_row.is_leaf = true;
     assert!(verify(&records, &expected).is_ok());
+}
+
+#[test]
+fn an_account_that_became_a_summary_keeps_its_explanation() {
+    let mut records = schema();
+    let legs = vec![input_leg("1000", true, 100), input_leg("3000", false, 100)];
+    let original = posting(1, 3, 10, b"original", &legs, None, None, &[]);
+    let leg = contribution(
+        &original,
+        identity(b"original"),
+        0,
+        true,
+        100,
+        ExplanationColumn::Posted,
+    );
+    let mut promote = Writer::default();
+    promote.bytes(b"1000").i32(20);
+    records.extend([
+        original,
+        record(
+            17,
+            4,
+            20,
+            b"promote",
+            0,
+            Some((4, &promote.buf)),
+            None,
+            None,
+        ),
+    ]);
+    let digest = expected_fold(
+        "P1",
+        Some(3),
+        &[(3, identity(b"original"), legs)],
+        &[],
+        vec![cell("1000", 100, 0, 1), cell("3000", 0, 100, 1)],
+        vec![],
+    );
+    let mut report = expected(
+        4,
+        digest,
+        Some(3),
+        vec![cell("1000", 100, 0, 1)],
+        vec![],
+        vec![leg],
+        vec![change(3, 100, 0, 0)],
+    );
+    report.account_row.is_leaf = false;
+    report.account_row.created_at = 4;
+    let verified = verify(&records, &report).unwrap();
+    assert_eq!(verified.explanation.as_ref(), Some(&report));
 }
 
 #[test]

@@ -579,6 +579,22 @@ impl CustomStatementDefinition {
         })
     }
 
+    /// Every account code that a line names, whether to take the account or
+    /// to leave it to another line.
+    #[must_use]
+    pub fn named_codes(&self) -> BTreeSet<&str> {
+        let mut codes = BTreeSet::new();
+        let mut typed = Vec::new();
+        for line in &self.lines {
+            if let CustomLineSource::AccountSet { expr, .. } = &line.source {
+                expr.collect_explicit_codes(&mut codes);
+                expr.collect_typed_codes(&mut typed);
+            }
+        }
+        codes.extend(typed.into_iter().map(|entry| entry.code.as_str()));
+        codes
+    }
+
     /// Lift a built-in `StatementDefinition` into a `CustomStatementDefinition`.
     #[must_use]
     pub fn from_builtin(def: &StatementDefinition) -> Self {

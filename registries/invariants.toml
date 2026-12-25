@@ -129,7 +129,7 @@ cash_policy = ["FA-INV-02.control-record", "FA-INV-09.core", "FA-INV-15.limits"]
 [[invariant]]
 id = "FA-INV-01"
 name = "Balance law"
-statement = "**Balance law.** For every committed entry and every unit among its legs, debit and credit totals are exactly equal in that unit (`per-unit`); native balancing dimensions enforce equality per `(unit, legal_entity)` (`per-entity`); when base totals are present, base debits equal base credits under the named FX law, separately per legal entity in multi-entity books (`base`), with each representable valuation adjustment recorded and absorbed within its entity (`base-residual`); realized FX uses the paired postings of §5.2 (`realized-fx`); memo and statistical units balance separately (`memo`); every leg posts to a `Leaf` account effective at the entry's date whose unit policy admits the leg's unit (`leaf-only`, `unit-policy`); required dimensions are present (`dimensions`)."
+statement = "**Balance law.** For every committed entry and every unit among its legs, debit and credit totals are exactly equal in that unit (`per-unit`); native balancing dimensions enforce equality per `(unit, legal_entity)` (`per-entity`); when base totals are present, base debits equal base credits under the named FX law, separately per legal entity in multi-entity books (`base`), with each representable valuation adjustment recorded and absorbed within its entity (`base-residual`); realized FX uses the paired postings of §5.2 (`realized-fx`); memo and statistical units balance separately (`memo`); every leg posts to a `Leaf` account effective at the entry's date, or to a former `Leaf` when an earlier entry dictates the leg, and the account's unit policy admits the leg's unit (`leaf-only`, `unit-policy`); required dimensions are present (`dimensions`)."
 enforcement = "Kernel check at step 5 from the payload alone; Canon compiler proof per rule; reference-engine differential; Lean lane for reversal/replacement/reclassification preservation; fuzzed payload decoder."
 
 [[invariant]]
@@ -239,20 +239,20 @@ waiver = "forbidden"
 invariant = "FA-INV-01"
 id = "leaf-only"
 status = "live"
-statement = "Every leg posts to an existing Leaf account; a summary or unknown account is refused (account effectivity dates are tracked by FA-INV-01.account-effective)."
+statement = "Every leg posts to an existing Leaf account; a summary or unknown account is refused. An account that became a summary keeps the entries it has, and only the legs they dictate still reach it: an exact Reversal, the Resolution of a hold, and the year-end Closing of its own income or expense (account effectivity dates are tracked by FA-INV-01.account-effective)."
 evidence_class = "invariant"
 checker_strength = "negative_fixture"
 first_gate = "G1"
 owner = "fa-op5"
 checkers = ["fa-journal::tests/genesis.rs::balanced_entry_commits_with_mirrors_and_edges_in_one_transaction"]
-negatives = ["fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused"]
+negatives = ["fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused", "fa-journal::tests/genesis.rs::a_promoted_account_takes_only_the_legs_its_earlier_entries_dictate"]
 waiver = "forbidden"
 
 [[clause]]
 invariant = "FA-INV-01"
 id = "account-effective"
 status = "live"
-statement = "Every leg posts to a Leaf account whose effectivity interval covers the entry's effective date."
+statement = "Every leg posts to an account FA-INV-01.leaf-only admits, and the account's effectivity interval covers the entry's effective date."
 evidence_class = "invariant"
 checker_strength = "differential"
 first_gate = "G2"

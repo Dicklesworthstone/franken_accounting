@@ -55,6 +55,8 @@ pub struct OracleClosingAccount {
     pub is_flow: bool,
     pub is_equity: bool,
     pub is_leaf: bool,
+    /// A posting leaf once, a summary now. It keeps the entries it has.
+    pub promoted: bool,
     pub active_at_year_end: bool,
 }
 
@@ -300,7 +302,9 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
     for ((account_code, unit, entity, fund), cell) in cells {
         let row = &input.accounts[&account_code];
         let inactive = !row.is_leaf || !row.active_at_year_end;
-        if inactive && !cell.total.is_zero() {
+        // A promoted account closes the balance of the entries it kept.
+        let closable = row.active_at_year_end && (row.is_leaf || row.promoted);
+        if !closable && !cell.total.is_zero() {
             return Err(format!(
                 "inactive nominal account `{account_code}` retains a nonzero balance"
             ));
@@ -399,6 +403,7 @@ mod tests {
                     is_flow: false,
                     is_equity: true,
                     is_leaf: true,
+                    promoted: false,
                     active_at_year_end: true,
                 },
             ),
@@ -409,6 +414,7 @@ mod tests {
                     is_flow: true,
                     is_equity: false,
                     is_leaf: true,
+                    promoted: false,
                     active_at_year_end: true,
                 },
             ),
@@ -419,6 +425,7 @@ mod tests {
                     is_flow: true,
                     is_equity: false,
                     is_leaf: true,
+                    promoted: false,
                     active_at_year_end: true,
                 },
             ),
@@ -429,6 +436,7 @@ mod tests {
                     is_flow: true,
                     is_equity: false,
                     is_leaf: true,
+                    promoted: false,
                     active_at_year_end: true,
                 },
             ),

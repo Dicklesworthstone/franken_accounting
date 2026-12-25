@@ -1092,14 +1092,16 @@ impl Book {
         period: &str,
         at: CommitSeq,
     ) -> Outcome<bool> {
-        let accounts = match self.accounts_at(at, capability)? {
-            Ok(accounts) => accounts,
+        let chart = match self.chart_at(at, capability)? {
+            Ok(chart) => chart,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let has_equity_leaf = accounts.iter().any(|account| {
-            account.is_leaf && account.account_type == fa_model::AccountType::EQUITY.0
+        // An account that became a summary keeps the equity posted to it.
+        let has_equity_account = chart.accounts().values().any(|account| {
+            account.account_type == fa_model::AccountType::EQUITY.0
+                && (account.is_leaf || chart.is_promoted(account.vid))
         });
-        if !has_equity_leaf {
+        if !has_equity_account {
             return Ok(Ok(false));
         }
         let tb = match self.trial_balance_at(capability, &[period.to_string()], Some(at))? {

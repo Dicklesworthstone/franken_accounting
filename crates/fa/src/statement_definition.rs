@@ -24,7 +24,6 @@ use fa_model::{
     intent_outcome_vid, statement_definition_vid,
 };
 use fa_policy::{Approval, Capability, Intent, Op, Party, Profile, Reach};
-use fa_statements::Account;
 use fa_statements::custom::{
     CustomStatementDefinition, StatementLintReport, lint_custom_statement_definition,
 };
@@ -32,6 +31,7 @@ use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteBatch, WriteTxnError};
 use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId, context::PurposeContexts};
 
+use crate::statements::StatementChart;
 use crate::{AsyncBook, BookError, Outcome};
 
 pub const STATEMENT_DEFINITION_PLAN_FORMAT: &[u8] = b"fa:statement-definition-plan:v1";
@@ -251,20 +251,9 @@ pub(crate) fn accounts_and_basis<V: Vfs + Clone>(
     cx: &QueryCx,
     book: &BookContext,
     at: CommitSeq,
-) -> Result<(Vec<Account>, [u8; 32]), BookError> {
+) -> Result<(StatementChart, [u8; 32]), BookError> {
     checkpoint(cx)?;
-    let chart = fa_journal::chart::read_at(db, book, at)?;
-    let accounts = chart
-        .accounts()
-        .values()
-        .map(|account| Account {
-            id: account.vid.0,
-            code: account.code.clone(),
-            name: account.name.clone(),
-            account_type: account.account_type,
-            is_leaf: account.is_leaf,
-        })
-        .collect();
+    let accounts = StatementChart::of(&fa_journal::chart::read_at(db, book, at)?);
     // Bind all original schema controls: this includes account lifecycle,
     // hierarchy, dimensions, units, closing routes and calendar declarations.
     // An approval or monetary posting is not a schema change.
@@ -310,7 +299,7 @@ pub(crate) fn accounts_and_basis<V: Vfs + Clone>(
 /// verified from the certificate and is refused.
 fn lint(
     definition: &CustomStatementDefinition,
-    accounts: &[Account],
+    accounts: &StatementChart,
 ) -> Result<StatementLintReport, Refusal> {
     if definition.places_by_role() {
         return Err(invalid(format!(
@@ -318,7 +307,7 @@ fn lint(
             definition.name
         )));
     }
-    lint_custom_statement_definition(definition, accounts)
+    lint_custom_statement_definition(definition, &accounts.placed_by(definition))
         .map_err(|error| invalid(error.to_string()))
 }
 
@@ -1045,8 +1034,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "another activation already advanced this definition's name",
             )));
         }
-        for account in &accounts {
-            txn.vertex(&self.db, VId(account.id))
+        for account in accounts.ids() {
+            txn.vertex(&self.db, VId(account))
                 .map_err(KernelError::from)?;
         }
         let sod = fa_policy::sod::control_key("PolicyControl", None, "ActivateStatement");

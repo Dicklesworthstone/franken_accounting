@@ -343,9 +343,22 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Definition, ReportError>
     })
 }
 
+/// The line of every covered account before any amount is known, as the layout
+/// was reviewed.
 pub(in crate::report) fn mappings(
     definition: &Definition,
     schema: &metadata::Schema,
+) -> Result<Vec<statement::StatementMapping>, ReportError> {
+    mappings_with(definition, schema, &BTreeSet::new())
+}
+
+/// The line of every covered posting account, and of the covered accounts that
+/// became summaries and either are in `kept`, because they still have an
+/// amount, or are named by the layout.
+pub(in crate::report) fn mappings_with(
+    definition: &Definition,
+    schema: &metadata::Schema,
+    kept: &BTreeSet<u128>,
 ) -> Result<Vec<statement::StatementMapping>, ReportError> {
     if schema.accounts.len() > 1_000_000 {
         return Err(failed(
@@ -369,20 +382,23 @@ pub(in crate::report) fn mappings(
             ));
         }
     }
+    let can_have_entries = |id: &u128, account: &metadata::Account| {
+        account.is_leaf || schema.promoted_accounts.contains(id)
+    };
     let mut explicit = BTreeSet::new();
     for line in &definition.lines {
         if let Source::CustomAccounts { set, .. } = &line.source {
             set.explicit_codes(&mut explicit);
         }
     }
-    for code in explicit {
-        let Some((_, account)) = by_code.get(code) else {
+    for code in &explicit {
+        let Some((id, account)) = by_code.get(code) else {
             return Err(failed(
                 "statement_partition",
                 format!("custom definition names unknown account {code}"),
             ));
         };
-        if !account.is_leaf || !definition.covered(account.account_type) {
+        if !can_have_entries(id, account) || !definition.covered(account.account_type) {
             return Err(failed(
                 "statement_partition",
                 format!("custom definition explicitly names summary or uncovered account {code}"),
@@ -398,9 +414,11 @@ pub(in crate::report) fn mappings(
             set.typed_codes(&mut listed);
         }
     }
+    let mut named = explicit;
     for entry in listed {
         let code = &entry.code;
-        let Some((_, account)) = by_code.get(code.as_str()) else {
+        named.insert(code.as_str());
+        let Some((id, account)) = by_code.get(code.as_str()) else {
             if entry.optional {
                 continue;
             }
@@ -409,7 +427,7 @@ pub(in crate::report) fn mappings(
                 format!("the definition lists account {code}, which the chart does not have"),
             ));
         };
-        if !account.is_leaf || account.account_type != entry.account_type {
+        if !can_have_entries(id, account) || account.account_type != entry.account_type {
             return Err(failed(
                 "statement_partition",
                 format!(
@@ -422,8 +440,11 @@ pub(in crate::report) fn mappings(
     let mut remaining = MAX_MATCH_WORK;
     let mut output_bytes = 0usize;
     let mut mappings = Vec::new();
-    for (code, (id, account)) in by_code {
-        if !account.is_leaf || !definition.covered(account.account_type) {
+    for (code, (id, account)) in &by_code {
+        let placed = account.is_leaf
+            || kept.contains(id)
+            || (named.contains(code) && schema.promoted_accounts.contains(id));
+        if !placed || !definition.covered(account.account_type) {
             continue;
         }
         let mut mapped = None;
@@ -454,11 +475,11 @@ pub(in crate::report) fn mappings(
             ));
         }
         mappings.push(statement::StatementMapping {
-            account: id,
-            code: code.to_string(),
+            account: *id,
+            code: account.code.clone(),
             name: account.name.clone(),
             account_type: account.account_type,
-            is_leaf: true,
+            is_leaf: account.is_leaf,
             line_code: line.code.clone(),
         });
     }

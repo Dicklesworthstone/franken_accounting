@@ -191,6 +191,16 @@ impl ChartSnapshot {
         self.effectivity.get(&vid).copied()
     }
 
+    /// Whether the account became a summary (schema change 4) after it was
+    /// declared as a posting account. It takes no new postings, but every
+    /// report still has to count the entries it has.
+    #[must_use]
+    pub fn is_promoted(&self, vid: VId) -> bool {
+        self.effectivity
+            .get(&vid)
+            .is_some_and(|dates| dates.promoted_on.is_some())
+    }
+
     #[must_use]
     pub fn parents(&self) -> &BTreeMap<VId, VId> {
         &self.parents

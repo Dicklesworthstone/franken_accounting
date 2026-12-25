@@ -332,7 +332,17 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             .at("leg", i)));
         }
         let account = AccountRow::decode(&row)?;
-        if !account.is_leaf {
+        let effectivity = crate::chart::AccountEffectivity::decode_from_row(&row)?;
+        // An account that became a summary keeps the entries it has. Only the
+        // legs they dictate still reach it: an exact Reversal, the Resolution
+        // of a hold, and the year-end Closing of its own income or expense.
+        let dictated = effectivity.promoted_on.is_some()
+            && match class {
+                EntryClass::REVERSAL | EntryClass::RESOLUTION => true,
+                EntryClass::CLOSING => fa_model::AccountType(account.account_type).is_flow(),
+                _ => false,
+            };
+        if !account.is_leaf && !dictated {
             let leaves = leaf_suggestions(db, &account, effective_date)?;
             let fix = match leaves.first() {
                 Some(nearest) => format!(
@@ -343,6 +353,14 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
                     "post to a leaf under `{}`; none is open on {} (fa chart list --json)",
                     account.code, effective_date
                 ),
+            };
+            let fix = if effectivity.promoted_on.is_some() {
+                format!(
+                    "{fix}; an amount `{}` already has moves only with its entry: fa replace <vid>",
+                    account.code
+                )
+            } else {
+                fix
             };
             return Ok(Err(Refusal::new(
                 code::NOT_A_LEAF,
@@ -356,7 +374,6 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             .because(Why::Law("FA-INV-01.leaf-only".to_string()))
             .or_field_change(format!("legs[{i}].account"), leaves)));
         }
-        let effectivity = crate::chart::AccountEffectivity::decode_from_row(&row)?;
         if !effectivity.is_effective_at(effective_date) {
             return Ok(Err(Refusal::new(
                 code::NOT_A_LEAF,

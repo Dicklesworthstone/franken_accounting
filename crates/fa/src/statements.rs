@@ -5,9 +5,10 @@
 //! definition snapshot. Independent custom-definition activation, presentation
 //! rounding, translation and consolidation remain separate operations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::chart::{AccountEffectivity, ChartSnapshot};
 use fa_journal::genesis::BookContext;
 use fa_journal::refusal::{Refusal, exit};
 use fa_journal::rows::{AccountRow, PeriodRow, bytes};
@@ -20,7 +21,7 @@ use fa_statements::custom::{
 use fa_statements::regulatory::RegulatoryScheduleDefinition;
 use fa_statements::{
     Account, AccountBalance, Basis, ColumnInput, ExcludedQuantityUnit, Statement,
-    StatementDefinition, StatementInput, StatementKind,
+    StatementDefinition, StatementError, StatementInput, StatementKind,
 };
 use fa_time::DateDay;
 use fgdb::Database;
@@ -242,31 +243,100 @@ pub(crate) fn role_map(roles: &crate::account_role::AccountRoles) -> AccountRole
     held
 }
 
+/// The chart as a statement reads it. An account that became a summary (`fa
+/// chart promote`) takes no new postings but keeps the entries it has, so a
+/// statement places it on a line wherever they count.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatementChart {
+    accounts: BTreeMap<u128, Account>,
+    promoted: BTreeSet<u128>,
+}
+
+impl StatementChart {
+    pub(crate) fn of(chart: &ChartSnapshot) -> Self {
+        let mut read = Self::default();
+        for account in chart.accounts().values() {
+            read.push(account.clone(), chart.is_promoted(account.vid));
+        }
+        read
+    }
+
+    fn push(&mut self, account: AccountRow, promoted: bool) {
+        let id = account.vid.0;
+        if promoted {
+            self.promoted.insert(id);
+        }
+        self.accounts.insert(
+            id,
+            Account {
+                id,
+                code: account.code,
+                name: account.name,
+                account_type: account.account_type,
+                is_leaf: account.is_leaf,
+            },
+        );
+    }
+
+    pub(crate) fn account(&self, id: u128) -> Option<&Account> {
+        self.accounts.get(&id)
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u128> + '_ {
+        self.accounts.keys().copied()
+    }
+
+    /// Whether the account can have entries: a posting account or one that
+    /// became a summary later. A summary from the start has none.
+    pub(crate) fn can_have_entries(&self, account: &Account) -> bool {
+        account.is_leaf || self.promoted.contains(&account.id)
+    }
+
+    /// The accounts a definition is evaluated or checked over, in code order.
+    /// `is_leaf` marks those that need a line: the posting accounts, and a
+    /// promoted account that has an amount or whose code the definition names.
+    fn placed(&self, named: &BTreeSet<&str>, with_amount: &BTreeSet<u128>) -> Vec<Account> {
+        let mut accounts: Vec<Account> = self
+            .accounts
+            .values()
+            .map(|account| Account {
+                is_leaf: account.is_leaf
+                    || self.promoted.contains(&account.id)
+                        && (with_amount.contains(&account.id)
+                            || named.contains(account.code.as_str())),
+                ..account.clone()
+            })
+            .collect();
+        accounts.sort_by(|a, b| a.code.cmp(&b.code).then(a.id.cmp(&b.id)));
+        accounts
+    }
+
+    /// The accounts `definition` has to place before any amount is known.
+    pub(crate) fn placed_by(&self, definition: &CustomStatementDefinition) -> Vec<Account> {
+        self.placed(&definition.named_codes(), &BTreeSet::new())
+    }
+}
+
 /// Lint the named definition against a chart and the roles its accounts hold
 /// (plan §12.1, FA-INV-04 mapping partition): covered leaves no line maps or
 /// several lines map, listed accounts that are missing or of another type,
 /// and accounts a catch-all took although their role belongs on another line.
 pub(crate) fn lint(
     name: &str,
-    chart: &[AccountRow],
+    chart: &StatementChart,
     roles: &AccountRoleMap,
 ) -> Result<StatementLintReport, Refusal> {
-    let accounts: Vec<Account> = chart
-        .iter()
-        .map(|row| Account {
-            id: row.vid.0,
-            code: row.code.clone(),
-            name: row.name.clone(),
-            account_type: row.account_type,
-            is_leaf: row.is_leaf,
-        })
-        .collect();
     let linted = match named_custom(name) {
-        Some(definition) => {
-            lint_custom_statement_definition_with_roles(&definition, &accounts, roles)
-        }
+        Some(definition) => lint_custom_statement_definition_with_roles(
+            &definition,
+            &chart.placed_by(&definition),
+            roles,
+        ),
         None => match StatementDefinition::embedded(name) {
-            Ok(definition) => lint_statement_definition(&definition, &accounts),
+            Ok(definition) => lint_statement_definition(
+                &definition,
+                &chart.placed(&BTreeSet::new(), &BTreeSet::new()),
+            ),
             Err(_) => {
                 return Err(invalid(format!(
                     "unknown statement definition `{name}`; lint names {}",
@@ -424,9 +494,10 @@ pub(crate) fn mapping_definition(name: &str) -> Result<CustomStatementDefinition
 /// leg is not on an income statement). The definition must fit the whole
 /// chart, under the roles its accounts hold, exactly as `fa statement lint`
 /// checks it: a line that is wrong for one account is not evidence for another.
+/// A leg on an account that became a summary since is on that account's line.
 pub(crate) fn uncorrected_statement(
     definition: &CustomStatementDefinition,
-    accounts: &std::collections::BTreeMap<u128, Account>,
+    chart: &StatementChart,
     roles: &AccountRoleMap,
     legs: &[(u128, fa_money::Side, i128)],
 ) -> Result<UncorrectedStatement, Refusal> {
@@ -435,8 +506,11 @@ pub(crate) fn uncorrected_statement(
     use fa_statements::custom::CustomLineSource;
     let overflow = || invalid("the uncorrected misstatements overflow a statement line");
     let covered = definition.kind.covered_types();
-    let chart: Vec<Account> = accounts.values().cloned().collect();
-    let report = lint_custom_statement_definition_with_roles(definition, &chart, roles)
+    let with_amount = legs.iter().map(|(account, _, _)| *account).collect();
+    let placed = chart.placed(&definition.named_codes(), &with_amount);
+    let accounts: BTreeMap<u128, &Account> =
+        placed.iter().map(|account| (account.id, account)).collect();
+    let report = lint_custom_statement_definition_with_roles(definition, &placed, roles)
         .map_err(|error| invalid(error.to_string()))?;
     if !report.is_clean() {
         return Err(does_not_fit(&report));
@@ -752,22 +826,21 @@ pub(crate) fn regulatory_at<V: Vfs + Clone>(
     selection: &RegulatorySelection,
     at: CommitSeq,
 ) -> Outcome<Statement> {
-    // Native units: every unit has its own lines, so nothing is left out.
-    let (input, _) = match statement_input(
+    let definition = &selection.schedule.statement_definition;
+    let source = match statement_source(
         db,
         book,
-        selection.schedule.statement_definition.kind,
+        definition.kind,
         [&selection.periods, &selection.comparative],
         at,
         false,
     )? {
-        Ok(input) => input,
+        Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    Ok(selection
-        .schedule
-        .evaluate(&input)
-        .map_err(|error| invalid(error.to_string())))
+    Ok(source.evaluate(&definition.named_codes(), |input| {
+        selection.schedule.evaluate(input)
+    }))
 }
 
 fn report_at_basis<V: Vfs + Clone>(
@@ -777,7 +850,7 @@ fn report_at_basis<V: Vfs + Clone>(
     at: CommitSeq,
     functional: bool,
 ) -> Outcome<Statement> {
-    let (input, excluded_quantity_units) = match statement_input(
+    let source = match statement_source(
         db,
         book,
         selection.definition.kind(),
@@ -785,33 +858,77 @@ fn report_at_basis<V: Vfs + Clone>(
         at,
         functional,
     )? {
-        Ok(input) => input,
+        Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    Ok(fa_statements::evaluate(&selection.definition, &input)
-        .map(|statement| Statement {
-            excluded_quantity_units,
-            ..statement
-        })
-        .map_err(|error| invalid(error.to_string())))
+    Ok(source.evaluate(&BTreeSet::new(), |input| {
+        fa_statements::evaluate(&selection.definition, input)
+    }))
+}
+
+/// What a statement is evaluated from: the chart and the folded columns.
+pub(crate) struct StatementSource {
+    book_id: Id128,
+    known_at: CommitSeq,
+    chart: StatementChart,
+    pub(crate) units: Vec<u32>,
+    pub(crate) columns: Vec<ColumnInput>,
+    /// The hours, shares and other quantities that columns in the book's
+    /// currency leave out. `None` in native units, which leave nothing out.
+    excluded_quantity_units: Option<Vec<ExcludedQuantityUnit>>,
+}
+
+impl StatementSource {
+    /// Evaluate a definition that names the account codes `named`. A promoted
+    /// account is on the statement where it has an amount in some column or
+    /// the definition names it, and it is printed as the summary it is.
+    pub(crate) fn evaluate(
+        mut self,
+        named: &BTreeSet<&str>,
+        evaluate: impl FnOnce(&StatementInput) -> Result<Statement, StatementError>,
+    ) -> Result<Statement, Refusal> {
+        let promoted = &self.chart.promoted;
+        let mut with_amount = BTreeSet::new();
+        for column in &mut self.columns {
+            // A row can carry nothing but a hold, which no statement shows.
+            column.balances.retain(|row| {
+                row.debits != 0 || row.credits != 0 || !promoted.contains(&row.account_id)
+            });
+            with_amount.extend(column.balances.iter().map(|row| row.account_id));
+        }
+        let input = StatementInput {
+            book_id: self.book_id,
+            branch_id: Id128::TRUNK,
+            known_at: self.known_at.0,
+            accounts: self.chart.placed(named, &with_amount),
+            units: self.units,
+            columns: self.columns,
+        };
+        let mut statement = evaluate(&input).map_err(|error| invalid(error.to_string()))?;
+        for mapping in &mut statement.mappings {
+            if promoted.contains(&mapping.account.id) {
+                mapping.account.is_leaf = false;
+            }
+        }
+        statement.excluded_quantity_units = self.excluded_quantity_units;
+        Ok(statement)
+    }
 }
 
 /// The chart at `at` and one exact column per nonempty period list
 /// (`current`, then `comparative`), folded on `kind`'s basis: stock through
 /// the last selected period's end, or the selected periods' activity without
 /// the classes `kind` excludes. Every definition is evaluated over this one
-/// input, whether it maps accounts by type or by code. In the book's currency
-/// the second value names the hours, shares and other quantities that the
-/// columns leave out; in native units nothing is left out and it is `None`.
-pub(crate) fn statement_input<V: Vfs + Clone>(
+/// source, whether it maps accounts by type or by code.
+pub(crate) fn statement_source<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     kind: StatementKind,
     [periods, comparative]: [&Vec<String>; 2],
     at: CommitSeq,
     functional: bool,
-) -> Outcome<(StatementInput, Option<Vec<ExcludedQuantityUnit>>)> {
-    let mut accounts = Vec::new();
+) -> Outcome<StatementSource> {
+    let mut chart = StatementChart::default();
     for row in fa_journal::op_witness::vertices_at(db, at).map_err(fa_journal::KernelError::from)? {
         if !row.labels.contains(&label::ACCOUNT) {
             continue;
@@ -822,16 +939,11 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
             )
             .into());
         }
-        let account = AccountRow::decode(&row)?;
-        accounts.push(Account {
-            id: account.vid.0,
-            code: account.code,
-            name: account.name,
-            account_type: account.account_type,
-            is_leaf: account.is_leaf,
-        });
+        let promoted = AccountEffectivity::decode_from_row(&row)?
+            .promoted_on
+            .is_some();
+        chart.push(AccountRow::decode(&row)?, promoted);
     }
-    accounts.sort_by(|a, b| a.code.cmp(&b.code).then(a.id.cmp(&b.id)));
     let mut columns = Vec::new();
     let mut functional_unit = None;
     let mut excluded = Vec::new();
@@ -927,20 +1039,17 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
             balances,
         });
     }
-    Ok(Ok((
-        StatementInput {
-            book_id: book.book_id,
-            branch_id: Id128::TRUNK,
-            known_at: at.0,
-            accounts,
-            units: match functional_unit {
-                Some(unit) => vec![unit.0],
-                None => book.units.iter().map(|(id, _)| id.0).collect(),
-            },
-            columns,
+    Ok(Ok(StatementSource {
+        book_id: book.book_id,
+        known_at: at,
+        chart,
+        units: match functional_unit {
+            Some(unit) => vec![unit.0],
+            None => book.units.iter().map(|(id, _)| id.0).collect(),
         },
-        functional.then_some(excluded),
-    )))
+        columns,
+        excluded_quantity_units: functional.then_some(excluded),
+    }))
 }
 
 /// The quantity units one functional column leaves out, in unit-code order.

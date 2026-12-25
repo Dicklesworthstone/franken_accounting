@@ -16,8 +16,9 @@ pub use certificate::{
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::genesis::BookContext;
 use fa_journal::rows::AccountRow;
-use fa_journal::{KernelError, Refusal, exit};
+use fa_journal::{ChartSnapshot, KernelError, Refusal, exit};
 use fa_model::symbols::label;
 #[cfg(test)]
 use fa_model::symbols::property;
@@ -32,7 +33,7 @@ use fa_statements::roll_forward::{Bucket, Movement, RollForwardInput};
 use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb_types::context::PurposeContexts;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::{CommitSeq, QueryCx, VId};
 
 use crate::{AsyncBook, BookError, Outcome};
 pub use fa_statements::roll_forward::RollForward;
@@ -235,12 +236,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 let Some(account) = chart.accounts().get(id) else {
                     return Ok(Err(Refusal::unknown_account(*id, at)));
                 };
-                if !account.is_leaf || !(1..=5).contains(&account.account_type) {
+                // An account that became a summary keeps the entries it has.
+                if !(account.is_leaf || chart.is_promoted(*id))
+                    || !(1..=5).contains(&account.account_type)
+                {
                     return Ok(Err(invalid(
                         "roll-forward requires monetary posting leaves",
                     )));
                 }
-                accounts.push(as_account(account));
+                accounts.push(Account {
+                    is_leaf: true,
+                    ..as_account(account)
+                });
             }
             for unit in &units {
                 if book.units.get(UnitId(*unit)).is_none() {
@@ -334,8 +341,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 closing,
                 movements,
             };
-            let result = fa_statements::roll_forward::evaluate(&source)
+            let mut result = fa_statements::roll_forward::evaluate(&source)
                 .map_err(|error| invalid(error.to_string()));
+            // Every selected account has its own rows; the schedule still
+            // prints the ones that became summaries as what they are.
+            if let Ok(schedule) = &mut result {
+                for account in &mut schedule.accounts {
+                    account.is_leaf = !chart.is_promoted(VId(account.id));
+                }
+            }
             query.checkpoint().map_err(BookError::Context)?;
             Ok(result)
         })
@@ -511,7 +525,38 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Resolve the complete equity/income chart at the request's one prefix.
+    /// The accounts that became summaries and still have a posted amount in one
+    /// of `units` at the end of `through`. A source that claims to be complete
+    /// carries them beside every posting leaf.
+    pub(crate) fn promoted_with_amounts(
+        &self,
+        query: &QueryCx,
+        book: &BookContext,
+        chart: &ChartSnapshot,
+        units: &[u32],
+        through: DateDay,
+        at: CommitSeq,
+    ) -> Result<BTreeSet<VId>, BookError> {
+        if !chart.accounts().keys().any(|id| chart.is_promoted(*id)) {
+            return Ok(BTreeSet::new());
+        }
+        let stock =
+            fa_registers::balance_as_of_with_context(&self.db, query, book, through, Some(at))?;
+        Ok(stock
+            .rows
+            .iter()
+            .filter(|row| {
+                (row.debits != 0 || row.credits != 0)
+                    && units.contains(&row.unit_id)
+                    && chart.is_promoted(row.account)
+            })
+            .map(|row| row.account)
+            .collect())
+    }
+
+    /// Resolve the complete equity/income chart at the request's one prefix:
+    /// every posting leaf, and every account that became a summary while it
+    /// has an amount in a selected unit or carries a named role.
     /// Certification and ordinary reads must use the same selection law.
     pub(crate) fn equity_source_request(
         &self,
@@ -567,9 +612,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     let Some(account) = chart.accounts().get(id) else {
                         return Ok(Err(Refusal::unknown_account(*id, at)));
                     };
-                    if !account.is_leaf || account.account_type != AccountType::EQUITY.0 {
+                    if !(account.is_leaf || chart.is_promoted(*id))
+                        || account.account_type != AccountType::EQUITY.0
+                    {
                         return Ok(Err(invalid_equity(format!(
-                            "{role} account `{}` is not an equity posting leaf",
+                            "{role} account `{}` is not an equity posting account",
                             account.code
                         ))));
                     }
@@ -581,18 +628,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     }
                 }
             }
-            let accounts = chart
+            let covered: Vec<_> = chart
                 .accounts()
                 .values()
                 .filter(|a| {
-                    a.is_leaf
-                        && [
-                            AccountType::EQUITY,
-                            AccountType::REVENUE,
-                            AccountType::EXPENSE,
-                        ]
-                        .contains(&AccountType(a.account_type))
+                    [
+                        AccountType::EQUITY,
+                        AccountType::REVENUE,
+                        AccountType::EXPENSE,
+                    ]
+                    .contains(&AccountType(a.account_type))
                 })
+                .collect();
+            named.extend(self.promoted_with_amounts(
+                &query,
+                historical.book(),
+                &chart,
+                &request.units,
+                request.effective_through,
+                at,
+            )?);
+            let accounts = covered
+                .into_iter()
+                .filter(|a| a.is_leaf || named.contains(&a.vid))
                 .map(|a| a.vid)
                 .collect();
             Ok(Ok((at, accounts)))
@@ -745,7 +803,15 @@ pub(crate) fn equity_from_lead_schedule(
         label: source.label.clone(),
         effective_from: source.effective_from,
         effective_through: source.effective_through,
-        accounts: source.accounts.clone(),
+        // Every account here has its own rows, a former posting account too.
+        accounts: source
+            .accounts
+            .iter()
+            .map(|account| Account {
+                is_leaf: true,
+                ..account.clone()
+            })
+            .collect(),
         units: source.units.clone(),
         opening_balances,
         closing_balances,
@@ -771,7 +837,7 @@ fn invalid_equity(message: impl Into<String>) -> Refusal {
         exit::USAGE,
         message,
         "plan §12.1 (EquityRollForward: opening equity + net income + issuances + distributions + other equity movements = closing equity, at one coordinate)",
-        "name each issuance and distribution account once, as an equity posting leaf of the chart at the selected known-at; select native units and ordered inclusive dates; do not add a balancing entry",
+        "name each issuance and distribution account once, as an equity posting account of the chart at the selected known-at; select native units and ordered inclusive dates; do not add a balancing entry",
     )
 }
 

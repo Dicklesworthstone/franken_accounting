@@ -324,12 +324,13 @@ fn build(
         if index % 256 == 0 {
             checkpoint()?;
         }
+        // The ledger detail holds only accounts with entries of their own:
+        // posting leaves, and accounts that became summaries later.
         if !cash.contains(&account.id)
-            || !account.is_leaf
             || ![AccountType::ASSET.0, AccountType::LIABILITY.0].contains(&account.account_type)
         {
             return Err(invalid(
-                "declared cash accounts must exactly cover the selected asset/overdraft leaves",
+                "declared cash accounts must exactly cover the selected asset/overdraft accounts",
             )
             .into());
         }

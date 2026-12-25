@@ -26,7 +26,9 @@ use crate::{
 enum MetadataScope<'a> {
     None,
     Account(VId),
-    PostingLeaves,
+    /// Every posting account, and the accounts the report has printed: one of
+    /// them may be a summary that kept its entries.
+    PostingLeaves(&'a BTreeSet<VId>),
     MonetaryLeaves,
     EquityLeaves,
     Summary(&'a SummaryScope),
@@ -401,6 +403,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(unchanged(head, original == current))
     }
 
+    /// The accounts that were summaries by `at` and were posting accounts once,
+    /// with their types. A complete report has such an account only while it has
+    /// an amount; a later entry that gives it one brings it into the report.
+    fn promoted_accounts(
+        &self,
+        cx: &PurposeContexts,
+        at: CommitSeq,
+    ) -> Result<BTreeMap<VId, u8>, BookError> {
+        self.query(cx, |db, book| {
+            let chart = fa_journal::chart::read_at(db, book, at)?;
+            Ok(chart
+                .accounts()
+                .values()
+                .filter(|account| chart.is_promoted(account.vid))
+                .map(|account| (account.vid, account.account_type))
+                .collect())
+        })
+    }
+
     fn equity_artifact_status(
         &self,
         cx: &PurposeContexts,
@@ -410,13 +431,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<CertificateStatus> {
         let head = self.head(cx)?;
         let mut request = certificate.request().clone();
-        let accounts: BTreeSet<_> = certificate
+        let mut accounts: BTreeSet<_> = certificate
             .source_certificate()
             .request()
             .accounts
             .iter()
             .copied()
             .collect();
+        accounts.extend(
+            self.promoted_accounts(cx, certificate.known_at())?
+                .into_iter()
+                .filter(|(_, account_type)| (3..=5).contains(account_type))
+                .map(|(account, _)| account),
+        );
         let units: BTreeSet<_> = request.units.iter().copied().collect();
         let (later_entries, cases) = match self.later_artifact_entries(
             cx,
@@ -760,19 +787,38 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(request) => request,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let original =
+            match self.replay_aging_portfolio(cx, principal, capability, certificate, &request)? {
+                Ok(report) => report,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let printed: BTreeSet<_> = original
+            .accounts()
+            .iter()
+            .map(|account| account.account())
+            .chain(original.uncovered_accounts())
+            .map(|account| account.vid)
+            .collect();
         let head = self.head(cx)?;
+        let known_at = certificate.control_source().known_at;
+        // A former posting account without rows is not printed; an entry that
+        // gives it one brings it into the coverage of every selection.
+        let mut unprinted = self.promoted_accounts(cx, known_at)?;
+        unprinted.retain(|account, _| !printed.contains(account));
         let (later_entries, cases) = match self.later_artifact_entries(
             cx,
-            certificate.control_source().known_at,
+            known_at,
             head,
-            MetadataScope::PostingLeaves,
+            MetadataScope::PostingLeaves(&printed),
             |entry, _| {
                 Ok(stock_selected(
                     entry,
                     request.effective_through,
                     |account| match &request.scope {
                         AgingAccountScope::AllPosting => true,
-                        AgingAccountScope::Selected(accounts) => accounts.contains(&account),
+                        AgingAccountScope::Selected(accounts) => {
+                            accounts.contains(&account) || unprinted.contains_key(&account)
+                        }
                     },
                 ))
             },
@@ -787,11 +833,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 cases,
             }));
         }
-        let original =
-            match self.replay_aging_portfolio(cx, principal, capability, certificate, &request)? {
-                Ok(report) => report,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
         request.known_at = Some(head);
         let current = match self.reconcile_aging_portfolio(cx, principal, capability, &request)? {
             Ok(report) => report,
@@ -820,6 +861,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         };
         let head = self.head(cx)?;
         let source = original.cash().source();
+        let promoted = self.promoted_accounts(cx, certificate.known_at())?;
         let accounts: BTreeSet<_> = source
             .accounts()
             .iter()
@@ -830,6 +872,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     .flat_map(|detail| detail.accounts()),
             )
             .map(|account| VId(account.id))
+            .chain(
+                promoted
+                    .iter()
+                    .filter(|(_, account_type)| (1..=5).contains(*account_type))
+                    .map(|(account, _)| *account),
+            )
             .collect();
         let units: BTreeSet<_> = source.units().iter().copied().collect();
         let income_selection = ReportSelection::Statement(Box::new(crate::StatementSelection {
@@ -860,7 +908,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                             && units.contains(&leg.amount.unit.0)
                             && leg.amount.mantissa != 0
                     });
+                // Earnings cover every unit of the book, and a promoted income
+                // account that had no amount is not among their accounts.
+                let earnings = entry.proposal.class != EntryClass::PENDING
+                    && entry.proposal.effective_date >= request.cash.effective_from
+                    && stock_selected(entry, request.cash.effective_through, |account| {
+                        promoted.get(&account).is_some_and(|account_type| {
+                            fa_model::AccountType(*account_type).is_flow()
+                        })
+                    });
                 Ok(detail
+                    || earnings
                     || crate::certificate::selected(
                         self.context(),
                         &income_selection,
@@ -980,7 +1038,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     let include = match metadata_scope {
                         MetadataScope::None => false,
                         MetadataScope::Account(id) => account.vid == id,
-                        MetadataScope::PostingLeaves => account.is_leaf,
+                        MetadataScope::PostingLeaves(printed) => {
+                            account.is_leaf || printed.contains(&account.vid)
+                        }
                         MetadataScope::MonetaryLeaves => {
                             account.is_leaf && (1..=5).contains(&account.account_type)
                         }

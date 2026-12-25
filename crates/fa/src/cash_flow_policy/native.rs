@@ -93,7 +93,10 @@ pub(super) fn resolve<V: Vfs + Clone, B: Vfs + Clone>(
         let chart = fa_journal::chart::read_at(&book.db, book.context(), ledger.known_at()).map_err(BookError::from)?;
         for rule in &policy.account_rules {
             query.checkpoint().map_err(BookError::Context)?;
-            if !chart.accounts().get(&VId(rule.account_id)).is_some_and(|a| a.is_leaf && (1..=5).contains(&a.account_type)) {
+            // An account that became a summary keeps its entries, and its rule.
+            if !chart.accounts().get(&VId(rule.account_id)).is_some_and(|a| {
+                (a.is_leaf || chart.is_promoted(a.vid)) && (1..=5).contains(&a.account_type)
+            }) {
                 return Err(invalid(format!("policy counterpart {:032x} is not a historical monetary leaf", rule.account_id)).into());
             }
         }

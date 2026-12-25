@@ -816,22 +816,10 @@ impl Book {
             Ok(definition) => definition,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let accounts: std::collections::BTreeMap<u128, fa_statements::Account> =
-            with_store!(&self.store, core => core.accounts(&scope.purposes))?
-                .into_iter()
-                .map(|row| {
-                    (
-                        row.vid.0,
-                        fa_statements::Account {
-                            id: row.vid.0,
-                            code: row.code,
-                            name: row.name,
-                            account_type: row.account_type,
-                            is_leaf: row.is_leaf,
-                        },
-                    )
-                })
-                .collect();
+        let accounts = match self.chart_at(self.head_internal()?, capability)? {
+            Ok(chart) => crate::statements::StatementChart::of(&chart),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let uncorrected: std::collections::BTreeSet<u32> =
             summary.items.iter().map(|item| item.ordinal).collect();
         let legs: Vec<(u128, fa_money::Side, i128)> = view
@@ -897,7 +885,7 @@ impl Book {
             fa_journal::ProposedAdjustment,
         >,
         summary: &fa_journal::UncorrectedSummary,
-        accounts: &std::collections::BTreeMap<u128, fa_statements::Account>,
+        accounts: &crate::statements::StatementChart,
         capability: &fa_policy::Capability,
     ) -> Outcome<(
         Vec<(u128, fa_money::Side, i128)>,
@@ -923,7 +911,7 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let income_type = |id: u128| {
-            accounts.get(&id).is_some_and(|a| {
+            accounts.account(id).is_some_and(|a| {
                 a.account_type == fa_model::AccountType::REVENUE.0
                     || a.account_type == fa_model::AccountType::EXPENSE.0
             })
@@ -948,7 +936,7 @@ impl Book {
                             match routes.get(&leg.account) {
                                 Some(equity) => equity.0,
                                 None => {
-                                    let code = accounts.get(&leg.account.0).map_or_else(
+                                    let code = accounts.account(leg.account.0).map_or_else(
                                         || format!("{:032x}", leg.account.0),
                                         |a| a.code.clone(),
                                     );

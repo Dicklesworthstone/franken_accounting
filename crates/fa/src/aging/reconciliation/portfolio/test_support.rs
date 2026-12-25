@@ -431,6 +431,22 @@ impl Harness {
             .unwrap()
             .unwrap();
     }
+    /// `code` becomes a summary account at the end of March.
+    pub(super) fn promote(&mut self, code: &str) {
+        let cx = self.cx();
+        self.runtime
+            .block_on(self.book.promote_to_summary(
+                &cx,
+                code,
+                day("2026-03-31"),
+                PRINCIPAL,
+                day("2026-03-31"),
+                format!("promote:{code}").as_bytes(),
+                &fa_journal::Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+            ))
+            .unwrap()
+            .unwrap();
+    }
     pub(super) fn reopen(self) -> Self {
         let Self {
             runtime,

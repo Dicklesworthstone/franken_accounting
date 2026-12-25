@@ -317,11 +317,14 @@ fn account(
         .accounts
         .get(&id)
         .ok_or_else(|| invalid("closing route account is absent"))?;
+    // An income or expense account that became a summary still gives up the
+    // balance of the entries it keeps. Nothing new goes to an Equity one.
+    let takes_legs = row.is_leaf || nominal && schema.promoted_accounts.contains(&id);
     if (nominal && !matches!(row.account_type, 4 | 5))
         || (!nominal && row.account_type != 3)
         || row.limit.is_some()
         || unit.is_some_and(|unit| row.unit_policy >= 0 && row.unit_policy != i64::from(unit))
-        || posting && (!row.is_leaf || !effective(schema, id, day)?)
+        || posting && (!takes_legs || !effective(schema, id, day)?)
     {
         return Err(invalid(
             "closing requires effective nominal-to-equity routes accepting each source currency without balance limits",
@@ -539,7 +542,9 @@ impl History<'_> {
                             let row = schema.accounts.get(&id).ok_or_else(|| {
                                 invalid("closing-map declaration precedes its account")
                             })?;
-                            if !row.is_leaf
+                            let takes_legs =
+                                row.is_leaf || nominal && schema.promoted_accounts.contains(&id);
+                            if !takes_legs
                                 || nominal && !matches!(row.account_type, 4 | 5)
                                 || !nominal && row.account_type != 3
                                 || !effective(&schema, id, map.date)?
@@ -787,8 +792,11 @@ impl History<'_> {
         let mut bound_unrouted = BTreeSet::new();
         for ((id, unit, entity, fund), cell) in cells {
             let row = &schema.accounts[&id];
-            let inactive = !row.is_leaf || !effective(&schema, id, end)?;
-            if inactive && !cell.total.zero() {
+            let open = effective(&schema, id, end)?;
+            let inactive = !row.is_leaf || !open;
+            // An account that became a summary closes the balance it kept.
+            let closable = open && (row.is_leaf || schema.promoted_accounts.contains(&id));
+            if !closable && !cell.total.zero() {
                 return Err(invalid(
                     "inactive nominal account retains a nonzero native/functional balance",
                 ));

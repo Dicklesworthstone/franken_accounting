@@ -1536,6 +1536,18 @@ impl Oracle {
         Ok(())
     }
 
+    /// Whether an entry of `class` may still put a leg on `account` after it
+    /// became a summary (plan §4.3, §5.6). The account keeps its entries, and
+    /// only the legs they dictate reach it: an exact reversal and the
+    /// resolution of a hold. The year-end close is modelled in [`closing`].
+    fn promoted_takes(&self, account: &str, class: &str) -> bool {
+        matches!(class, "Reversal" | "Resolution")
+            && self
+                .account_effectivity
+                .get(account)
+                .is_some_and(|(_, _, promoted)| promoted.is_some())
+    }
+
     /// Give an account a balance limit (plan §5.4); the chart declares it.
     pub fn set_limit(&mut self, code: &str, limit: Limit) {
         self.limits.insert(code.to_string(), limit);
@@ -2186,7 +2198,7 @@ impl Oracle {
             let Some(a) = self.accounts.get(&l.account) else {
                 return false;
             };
-            if !a.is_leaf {
+            if !a.is_leaf && !self.promoted_takes(&l.account, "Reversal") {
                 return false;
             }
             if let Some(&(opened, closed, _)) = self.account_effectivity.get(&l.account)
@@ -3209,7 +3221,7 @@ impl Oracle {
                     code: code::UNKNOWN_ACCOUNT,
                 };
             };
-            if !a.is_leaf {
+            if !a.is_leaf && !self.promoted_takes(&l.account, &intent.class) {
                 return Verdict::Refused {
                     code: code::NOT_A_LEAF,
                 };
@@ -5808,6 +5820,142 @@ mod tests {
             assert_eq!(oracle.record_tick(recovered + 1), Ok(2));
             assert_eq!(oracle.latest_corroborated_tick(), Some(recovered + 1));
         }
+    }
+
+    /// An account that became a summary (plan §4.3, §5.6) admits only the legs
+    /// an earlier entry dictates, and the year still closes what it kept.
+    #[test]
+    fn a_promoted_account_closes_and_reverses_but_takes_no_new_leg() {
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let mut o = Oracle::new(FiscalCalendar::monthly("cal", 1, 1).unwrap());
+        for code in ["1000", "6000"] {
+            o.add_account(Account {
+                code: code.into(),
+                is_leaf: true,
+                unit: Some(1),
+            });
+        }
+        o.create_periods(2026);
+        o.transition("FY2026-P03", PeriodTransition::Open).unwrap();
+        let intent = |class: &str, debit: &str, credit: &str, mantissa: i128, key: &str| Intent {
+            class: class.into(),
+            date: day,
+            discriminator: None,
+            legs: [(Side::Debit, debit), (Side::Credit, credit)]
+                .into_iter()
+                .map(|(side, account)| Leg {
+                    side,
+                    account: account.into(),
+                    unit: 1,
+                    entity: None,
+                    mantissa,
+                })
+                .collect(),
+            key: key.as_bytes().to_vec(),
+            ops: vec!["post".into()],
+            approvals: 0,
+            reverses: None,
+            supersession_reason: 1,
+            resolves: None,
+            settles: Vec::new(),
+        };
+        let posted = |verdict: Verdict| matches!(verdict, Verdict::Posted { .. });
+        let refused = Verdict::Refused {
+            code: code::NOT_A_LEAF,
+        };
+
+        assert!(posted(
+            o.post(&intent("Original", "6000", "1000", 500, "a"))
+        ));
+        assert!(posted(
+            o.post(&intent("Original", "6000", "1000", 700, "b"))
+        ));
+        assert!(posted(o.post(&intent("Pending", "6000", "1000", 200, "h"))));
+        o.promote_to_summary("6000", day).unwrap();
+
+        for class in ["Original", "Pending", "Adjusting"] {
+            assert_eq!(
+                o.post(&intent(class, "6000", "1000", 10, class)),
+                refused,
+                "{class}"
+            );
+        }
+        let mut undo = intent("Reversal", "1000", "6000", 500, "undo");
+        undo.legs.reverse();
+        undo.reverses = Some(0);
+        assert!(posted(o.post(&undo)));
+        let mut settle = intent("Resolution", "6000", "1000", 200, "settle");
+        settle.resolves = Some(Resolve {
+            target: 2,
+            posts: Some(vec![0, 1]),
+        });
+        assert!(posted(o.post(&settle)));
+
+        // The year-end close gives up the 900 of the entries it kept.
+        let account = |code: &str, is_flow: bool, is_leaf: bool, promoted: bool| {
+            (
+                code.to_string(),
+                closing::OracleClosingAccount {
+                    code: code.into(),
+                    is_flow,
+                    is_equity: !is_flow,
+                    is_leaf,
+                    promoted,
+                    active_at_year_end: true,
+                },
+            )
+        };
+        let leg = |is_debit: bool, native: u128| closing::OracleClosingLeg {
+            account: "6000".into(),
+            unit: "USD".into(),
+            is_currency: true,
+            is_debit,
+            native: Int::from_u128(native),
+            base: None,
+            entity: None,
+            fund: None,
+            party: None,
+            analytic_dimensions: Vec::new(),
+            other_dimensions: Vec::new(),
+        };
+        let mut input = closing::OracleClosingInput {
+            version: None,
+            base_unit: "USD".into(),
+            entities: Vec::new(),
+            routes: BTreeMap::from([("6000".into(), "3000".into())]),
+            has_foreign_route: false,
+            accounts: BTreeMap::from([
+                account("3000", false, true, false),
+                account("6000", true, false, true),
+            ]),
+            legs: vec![
+                leg(true, 500),
+                leg(true, 700),
+                leg(false, 500),
+                leg(true, 200),
+            ],
+        };
+        let result = closing::compute_year_end_close(&input).unwrap();
+        let sides: Vec<_> = result
+            .legs
+            .iter()
+            .map(|l| (l.account.as_str(), l.is_debit, l.native.to_i128()))
+            .collect();
+        assert_eq!(
+            sides,
+            [("6000", false, Some(900)), ("3000", true, Some(900))]
+        );
+        // A promoted account that is no longer open at year-end, one that was
+        // always a summary, and a promoted destination do not close.
+        let mut ended = input.clone();
+        ended.accounts.get_mut("6000").unwrap().active_at_year_end = false;
+        assert!(closing::compute_year_end_close(&ended).is_err());
+        let mut summary = input.clone();
+        summary.accounts.get_mut("6000").unwrap().promoted = false;
+        assert!(closing::compute_year_end_close(&summary).is_err());
+        let equity = input.accounts.get_mut("3000").unwrap();
+        (equity.is_leaf, equity.promoted) = (false, true);
+        assert!(closing::compute_year_end_close(&input).is_err());
     }
 
     #[test]

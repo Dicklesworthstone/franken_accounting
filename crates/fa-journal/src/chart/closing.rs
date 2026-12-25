@@ -126,7 +126,12 @@ impl ClosingRoutesSpec {
             let to = accounts.get(target).ok_or_else(|| {
                 format!("closing target {:032x} is not a declared account", target.0)
             })?;
-            if !from.is_leaf
+            // An account that became a summary keeps its entries, and a map
+            // recorded afterwards still has to say where their balance goes.
+            let promoted = effectivity
+                .get(source)
+                .is_some_and(|dates| dates.promoted_on.is_some());
+            if !(from.is_leaf || promoted)
                 || !matches!(
                     AccountType(from.account_type),
                     AccountType::REVENUE | AccountType::EXPENSE
@@ -566,7 +571,7 @@ mod tests {
             closing_routes_at(&self.db, &self.book, date, known).unwrap()
         }
 
-        fn promote_revenue(&mut self) {
+        fn promote(&mut self, code: &str) {
             let cx = self.ctx();
             let description = self.description(99);
             self.runtime
@@ -574,11 +579,11 @@ mod tests {
                     &mut self.db,
                     &cx,
                     &self.book,
-                    "4000",
+                    code,
                     day(12, 31),
                     PRINCIPAL,
                     day(12, 31),
-                    b"promote-revenue",
+                    format!("promote-{code}").as_bytes(),
                     description,
                     &authority(),
                 ))
@@ -797,7 +802,7 @@ mod tests {
         let mut h = harness();
         let request = h.request(day(1, 1), "3000", b"routes-before-promotion");
         let recorded = h.install(request, &authority()).unwrap();
-        h.promote_revenue();
+        h.promote("4000");
         let head = h.db.frontier().unwrap();
         let selected = h.selected(day(12, 31), head).unwrap();
         assert_eq!(selected.control_entry, recorded.control_entry);
@@ -812,7 +817,17 @@ mod tests {
                 .accounts()[&h.vid("4000")]
                 .is_leaf
         );
+        // The promoted revenue account keeps its entries, so a complete map
+        // recorded afterwards still says where their balance goes.
         let request = h.request(day(1, 1), "3000", b"routes-after-promotion");
+        let after = h.install(request, &authority()).unwrap();
+        assert!(!after.already_recorded);
+        let selected = h.selected(day(12, 31), after.recorded_at).unwrap();
+        assert_eq!(selected.control_entry, after.control_entry);
+        // Nothing new goes to an equity account that became a summary.
+        h.promote("3100");
+        let head = h.db.frontier().unwrap();
+        let request = h.request(day(1, 1), "3100", b"routes-to-a-promoted-target");
         assert_eq!(
             h.install(request, &authority()).unwrap_err().code,
             code::STRUCTURE
@@ -834,7 +849,7 @@ mod tests {
                 Preparation::Recorded(_) => panic!("new map unexpectedly already recorded"),
             };
             if change_account {
-                h.promote_revenue();
+                h.promote("4000");
             } else {
                 // A real native write changes precisely the witnessed policy
                 // cell; this is a FCW oracle, not a replacement policy service.

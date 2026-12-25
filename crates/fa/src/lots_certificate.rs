@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use asupersync::fs::Vfs;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::{KernelError, Refusal, UnitPolicy, exit};
 use fa_model::symbols::label;
 use fa_model::{AccountType, DecodeError, Entry, EntryClass, Id128, Reader, Writer, domain_digest};
@@ -604,13 +605,18 @@ pub(crate) fn fold<V: Vfs + Clone, B: Vfs + Clone>(
             return Ok(Err(Refusal::unknown_account(request.account, at)));
         };
         let account = fa_journal::rows::AccountRow::decode(&row)?;
+        // An account that became a summary keeps the lots it had.
+        let posting = account.is_leaf
+            || AccountEffectivity::decode_from_row(&row)?
+                .promoted_on
+                .is_some();
         if account.account_type != AccountType::ASSET.0
             || account.normal_balance != 0
-            || !account.is_leaf
+            || !posting
             || account.unit_policy != UnitPolicy::AnyUnit
         {
             return Ok(Err(invalid_request(
-                "certified lots require a debit-normal AnyUnit Asset posting leaf",
+                "certified lots require a debit-normal AnyUnit Asset posting account",
             )));
         }
         let base = fa_journal::genesis::read_book_spec_at(db, at)?

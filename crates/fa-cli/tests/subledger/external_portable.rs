@@ -381,4 +381,45 @@ fn reopened_external_feed_export_preserves_historical_and_unreconciled_gross_rep
         before,
         "successful and refused exports leave the book unchanged"
     );
+
+    // The control account becomes a summary and keeps the postings of its feed.
+    f.ok(&["chart", "promote", "2000", "--on", "2026-03-31"]);
+    let at = f.head();
+    let (locator, certificate) = certify(&f, &at, "summary-external");
+    f.ok(&["checkpoint", "create", "--grant", "witness"]);
+    let produced = data(&f.ok(&[
+        "bundle",
+        "produce",
+        "--certificate",
+        &locator,
+        "--expect",
+        &expectation(&at),
+    ]));
+    let key: [u8; 32] = unhex(&text(&produced, "checkpoint_public_key"))
+        .try_into()
+        .unwrap();
+    let verified = fa_verify::report::verify_report_external_feed_expected(
+        &unhex(&text(&produced, "bytes")),
+        &[key],
+        None,
+        Some(&unhex(&text(&produced, "receipt"))),
+        &fa_verify::report::ExternalFeedRequest {
+            feed: "vendor-ap".into(),
+            control_account: fa_model::account_vid(certificate.book_id(), "2000").0,
+            effective_through: fa_time::DateDay::parse("2026-03-31").unwrap().0,
+            known_at: at.parse().unwrap(),
+        },
+        Some(certificate.digest()),
+    )
+    .unwrap();
+    assert_eq!(verified.output, certificate.output());
+    let report = verified.external_feed.unwrap();
+    assert_eq!(report.unattributed.len(), 2);
+    assert_eq!(
+        [
+            report.totals[0].control_debits,
+            report.totals[0].control_credits
+        ],
+        [1_000, 11_000]
+    );
 }

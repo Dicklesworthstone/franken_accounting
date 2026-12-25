@@ -426,6 +426,7 @@ pub(super) fn replay(
         &historical.schema,
         envelopes,
         &historical.infos,
+        &native.rows,
     )?;
     derive(certificate, report, after)
 }

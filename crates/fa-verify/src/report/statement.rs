@@ -161,12 +161,15 @@ pub(super) fn origin(
     Ok(original)
 }
 
+/// The line of every covered posting account, and of every covered account in
+/// `kept`: those that became summaries and still have an amount here.
 fn mappings(
     definition: &Definition,
     schema: &metadata::Schema,
+    kept: &BTreeSet<u128>,
 ) -> Result<Vec<StatementMapping>, ReportError> {
     if definition.digest_domain == super::custom_statement::definition::FORMAT {
-        return super::custom_statement::definition::mappings(definition, schema);
+        return super::custom_statement::definition::mappings_with(definition, schema, kept);
     }
     if schema.accounts.len() > 1_000_000 {
         return Err(failed(
@@ -182,7 +185,7 @@ fn mappings(
                 "statement account name exceeds the chart-schema bound",
             ));
         }
-        if !account.is_leaf || !definition.covered(account.account_type) {
+        if !(account.is_leaf || kept.contains(id)) || !definition.covered(account.account_type) {
             continue;
         }
         let codes: Vec<_> = definition
@@ -242,58 +245,6 @@ pub(super) fn replay(
         ));
     }
     let definition = &selection.definition;
-    let mappings = mappings(definition, schema)?;
-    // The recipient's unit universe can enlarge an otherwise small input.
-    // Bound the reconstructed output before allocating per-unit line values.
-    let column_count = 1 + usize::from(!selection.comparative.is_empty());
-    let mut output_budget = 13
-        + 4
-        + 16
-        + 16
-        + 8
-        + 4
-        + definition.name.len()
-        + 4
-        + 32
-        + 4
-        + definition.bytes.len()
-        + 4
-        + 4
-        + 4;
-    for (label, periods) in [
-        ("current", &selection.periods),
-        ("comparative", &selection.comparative),
-    ] {
-        if periods.is_empty() {
-            continue;
-        }
-        output_budget += 4 + label.len() + 4 + 1 + 4 + if definition.activity { 4 } else { 0 };
-        output_budget += periods.iter().map(|period| 4 + period.len()).sum::<usize>();
-    }
-    for line in &definition.lines {
-        output_budget +=
-            units.len() * (4 + line.code.len() + 4 + line.label.len() + 4 + 4 + 16 * column_count);
-    }
-    for account in &mappings {
-        output_budget +=
-            16 + 4 + account.code.len() + 4 + account.name.len() + 2 + 4 + account.line_code.len();
-    }
-    if output_budget > super::MAX_REPORT_BUNDLE_BYTES {
-        return Err(failed(
-            "bounded_input",
-            "reconstructed statement exceeds 64 MiB",
-        ));
-    }
-    let line_indexes: BTreeMap<_, _> = definition
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| (line.code.as_str(), index))
-        .collect();
-    let account_lines: BTreeMap<_, _> = mappings
-        .iter()
-        .map(|m| (m.account, line_indexes[m.line_code.as_str()]))
-        .collect();
     let mut by_identity = BTreeMap::new();
     for (index, info) in infos {
         let envelope = &envelopes[*index];
@@ -322,7 +273,7 @@ pub(super) fn replay(
     }
     let mut ancestry = Lineage::default();
     let mut columns = Vec::new();
-    let mut values = Vec::new();
+    let mut folds = Vec::new();
     for (label, periods) in [
         ("current", &selection.periods),
         ("comparative", &selection.comparative),
@@ -397,6 +348,70 @@ pub(super) fn replay(
                 "statement source has too many balance rows",
             ));
         }
+        folds.push(gross);
+    }
+    // An account that became a summary keeps the entries it has. It is on the
+    // statement, as the summary it is, wherever they have an amount.
+    let kept: BTreeSet<u128> = folds
+        .iter()
+        .flatten()
+        .filter(|((account, _), gross)| {
+            (gross[0] != 0 || gross[1] != 0) && schema.promoted_accounts.contains(account)
+        })
+        .map(|((account, _), _)| *account)
+        .collect();
+    let mappings = mappings(definition, schema, &kept)?;
+    // The recipient's unit universe can enlarge an otherwise small input.
+    // Bound the reconstructed output before allocating per-unit line values.
+    let mut output_budget = 13
+        + 4
+        + 16
+        + 16
+        + 8
+        + 4
+        + definition.name.len()
+        + 4
+        + 32
+        + 4
+        + definition.bytes.len()
+        + 4
+        + 4
+        + 4;
+    for column in &columns {
+        output_budget +=
+            4 + column.label.len() + 4 + 1 + 4 + if definition.activity { 4 } else { 0 };
+        output_budget += column
+            .periods
+            .iter()
+            .map(|period| 4 + period.len())
+            .sum::<usize>();
+    }
+    for line in &definition.lines {
+        output_budget +=
+            units.len() * (4 + line.code.len() + 4 + line.label.len() + 4 + 4 + 16 * columns.len());
+    }
+    for account in &mappings {
+        output_budget +=
+            16 + 4 + account.code.len() + 4 + account.name.len() + 2 + 4 + account.line_code.len();
+    }
+    if output_budget > super::MAX_REPORT_BUNDLE_BYTES {
+        return Err(failed(
+            "bounded_input",
+            "reconstructed statement exceeds 64 MiB",
+        ));
+    }
+    let line_indexes: BTreeMap<_, _> = definition
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| (line.code.as_str(), index))
+        .collect();
+    let account_lines: BTreeMap<_, _> = mappings
+        .iter()
+        .map(|m| (m.account, line_indexes[m.line_code.as_str()]))
+        .collect();
+    let mut values = Vec::new();
+    for (StatementColumn { label, .. }, gross) in columns.iter().zip(folds) {
         let mut sums: BTreeMap<_, _> = units
             .iter()
             .map(|unit| (*unit, vec![Sum::default(); definition.lines.len()]))
@@ -409,7 +424,7 @@ pub(super) fn replay(
                     "statement balance names an undeclared account",
                 )
             })?;
-            if !metadata.is_leaf {
+            if !metadata.is_leaf && !schema.promoted_accounts.contains(&account) {
                 return Err(failed(
                     "statement_partition",
                     "statement balance names a summary account",

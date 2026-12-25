@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::rows::AccountRow;
 use fa_journal::{KernelError, Refusal, exit};
 use fa_money::UnitId;
@@ -209,7 +210,12 @@ fn selected_account<V: Vfs + Clone, B: Vfs + Clone>(
                 "reconciliation account identity disagrees with its historical code",
             ));
         }
-        if !selected.is_leaf {
+        // An account that became a summary later keeps its own entries.
+        if !selected.is_leaf
+            && AccountEffectivity::decode_from_row(&row)?
+                .promoted_on
+                .is_none()
+        {
             return Ok(Err(selection_error(
                 "reconciliation requires a posting leaf, not a summary",
             )));
@@ -223,8 +229,7 @@ fn assemble(
     aging: EffectiveDateAging,
     control: TrialBalance,
 ) -> Result<AgingReconciliation, BookError> {
-    if !account.is_leaf
-        || aging.account != Some(account.vid)
+    if aging.account != Some(account.vid)
         || aging.known_at != control.known_at
         || control.activity
         || control.effective_through != Some(aging.effective_through)

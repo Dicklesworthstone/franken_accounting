@@ -26,6 +26,125 @@ fn policy(inputs: &Inputs, kind: fa::CashFlowBasisKind) -> String {
 }
 
 #[test]
+fn promoted_accounts_stay_in_cash_flows_and_verify_offline() {
+    // One whole-leg basis, and rules that divide a loan payment.
+    for (kind, mixed_payment) in [
+        (fa::CashFlowBasisKind::Explicit, false),
+        (fa::CashFlowBasisKind::Policy, true),
+    ] {
+        let mut inputs = Inputs::new(mixed_payment);
+        let policy = policy(&inputs, kind);
+        let file = write(
+            &inputs.fixture.dir,
+            "promoted-indirect-policy.json",
+            &policy,
+        );
+        let certify = |inputs: &Inputs| {
+            let at = inputs.known_at.to_string();
+            let args = report_args(&file, &at);
+            assert_economic_result(&ok(&inputs.fixture.book, &args));
+            let metadata = aging::certify(&inputs.fixture, &args);
+            (
+                unhex(text(&metadata, "bytes")),
+                format!("C:{}", text(&metadata, "oid")),
+                inputs.expected(&policy),
+            )
+        };
+        let status = |inputs: &Inputs, (_, locator, expected): &(Vec<u8>, String, String)| {
+            let event = ok(
+                &inputs.fixture.book,
+                &["certificate", "status", locator, "--expect", expected],
+            );
+            let later = get(&event, "later_entries").as_arr().unwrap().to_vec();
+            (text(&event, "status").to_string(), later)
+        };
+        let before = certify(&inputs);
+        // Cash, interest and depreciation have entries; equipment never had one.
+        let mut promoted = Vec::new();
+        for code in ["1000", "1500", "6100", "6200"] {
+            let event = ok(
+                &inputs.fixture.book,
+                &["chart", "promote", code, "--on", "2026-03-31"],
+            );
+            promoted.push(get(&event, "control_entry").clone());
+        }
+        assert_eq!(
+            status(&inputs, &before),
+            ("SupersededBy".to_string(), promoted)
+        );
+
+        // The same amounts, now from accounts that are printed as summaries.
+        inputs.known_at = inputs.fixture.head();
+        let after = certify(&inputs);
+        assert_eq!(status(&inputs, &after), ("Current".to_string(), Vec::new()));
+        let f = &inputs.fixture;
+        f.checkpoint();
+        let produced = ok(
+            &f.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &after.1,
+                "--expect",
+                &after.2,
+            ],
+        );
+        let key = unhex(text(&produced, "checkpoint_public_key"))
+            .try_into()
+            .unwrap();
+        let certificate = fa::IndirectCashFlowCertificate::decode(&after.0).unwrap();
+        let verified = fa_verify::report::verify_report_expected(
+            &bytes(&produced),
+            &[key],
+            None,
+            Some(&unhex(text(&produced, "receipt"))),
+            Some(certificate.digest()),
+        )
+        .unwrap();
+        assert_eq!(verified.output, certificate.output());
+        let report = verified.indirect_cash_flow.unwrap();
+        let printed = |ledger: &fa_verify::report::VerifiedGeneralLedger| {
+            ledger
+                .accounts
+                .iter()
+                .map(|account| (account.code.clone(), account.is_leaf))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(printed(report.cash.ledger()), [("1000".to_string(), false)]);
+        assert_eq!(
+            printed(report.non_cash_source.as_ref().unwrap()),
+            [
+                ("1590", true),
+                ("2000", true),
+                ("4000", true),
+                ("6100", false),
+                ("6200", false)
+            ]
+            .map(|(code, posting)| (code.to_string(), posting))
+        );
+
+        // Undoing the depreciation still reaches both of its accounts.
+        let undone = ok(
+            &f.book,
+            &[
+                "reverse",
+                text(&inputs.depreciation, "vid"),
+                "--reason",
+                "DataEntryError",
+            ],
+        );
+        assert_eq!(
+            status(&inputs, &after),
+            (
+                "SupersededBy".to_string(),
+                vec![get(&undone, "vid").clone()]
+            )
+        );
+    }
+}
+
+#[test]
 fn all_indirect_bases_export_original_certificates_and_recompute_offline() {
     // The same rules answer two separate payments with whole legs and one mixed
     // payment by dividing it.

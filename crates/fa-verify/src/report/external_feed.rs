@@ -398,10 +398,9 @@ pub(super) fn replay(
         .accounts
         .get(&request.control_account)
         .ok_or_else(|| invalid("external-feed control account is absent at known-at"))?;
-    if !control.is_leaf {
-        return Err(invalid(
-            "external-feed control must be an authenticated posting leaf",
-        ));
+    // An account that became a summary keeps the postings of its feed.
+    if !(control.is_leaf || schema.promoted_accounts.contains(&request.control_account)) {
+        return Err(invalid("external-feed control never was a posting account"));
     }
     let mut by_id = BTreeMap::new();
     let mut ordered = BTreeMap::new();

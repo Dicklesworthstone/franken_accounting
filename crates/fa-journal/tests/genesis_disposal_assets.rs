@@ -528,6 +528,48 @@ fn impairment_respreads_the_rest_and_reverses_only_under_ifrs() {
     );
 }
 
+/// Equipment, its accumulated depreciation and the land become summaries. Their
+/// amounts still tie to the register, and the land is still listed.
+#[test]
+fn asset_accounts_that_became_summaries_stay_in_the_register_reconciliation() {
+    let mut b = AssetBook::new(9);
+    let sched = b.buy_and_schedule("press-09", 1_000_000, 100_000, 12, "p9");
+    b.depreciate(sched.entry, 1, "dep-1");
+    let mut land = b.template(
+        DateDay::from_ymd(2026, 6, 1).expect("jun 1"),
+        None,
+        b"buy-land",
+    );
+    land.class = EntryClass::ORIGINAL;
+    land.legs = vec![
+        LegPayload::simple(Side::Debit, b.land, Amount::new(b.usd, 5_000_000)),
+        LegPayload::simple(Side::Credit, b.cash, Amount::new(b.usd, 5_000_000)),
+    ];
+    land.unit_totals = EntryPayload::fold_unit_totals(&land.legs).expect("totals");
+    b.post_entry(land).expect("post land");
+    let reconcile = |b: &AssetBook| {
+        let head = b.db.frontier().expect("frontier");
+        reconcile_asset_register(&b.db, &b.ctx(), &b.book, &b.cap(), head)
+            .expect("kernel")
+            .expect("register reconciles")
+    };
+
+    let mut expected = reconcile(&b);
+    assert!(expected.tied());
+    assert!(
+        expected
+            .unscheduled_assets
+            .iter()
+            .any(|a| a.account_code == "1510" && a.ledger_balance.mantissa == 5_000_000)
+    );
+    for code in ["1500", "1510", "1590"] {
+        b.promote(code);
+    }
+    let after = reconcile(&b);
+    expected.known_at = after.known_at;
+    assert_eq!(after, expected);
+}
+
 #[test]
 fn disposal_and_impairment_refuse_unposted_prior_period_depreciation() {
     let mut b = AssetBook::new(6);
@@ -1165,6 +1207,29 @@ mod disposal_assets_fixture {
                 ))
                 .expect("kernel")
                 .expect("schedule created")
+        }
+
+        /// The account becomes a summary at the end of the year.
+        pub(super) fn promote(&mut self, code: &str) {
+            let day = Self::period_end_day(12);
+            let ctx = self.ctx();
+            let cap = self.schema_cap();
+            let description = self.seal("promote account", 33);
+            self.runtime
+                .block_on(fa_journal::promote_to_summary(
+                    &mut self.db,
+                    &ctx,
+                    &self.book,
+                    code,
+                    day,
+                    PRINCIPAL,
+                    day,
+                    format!("promote:{code}").as_bytes(),
+                    description,
+                    &cap,
+                ))
+                .expect("kernel")
+                .expect("account promoted");
         }
 
         pub(super) fn period_end_day(month: u8) -> DateDay {

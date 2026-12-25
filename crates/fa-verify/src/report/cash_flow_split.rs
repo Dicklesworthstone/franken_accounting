@@ -161,16 +161,18 @@ fn classify(
     definition: &CashFlowSplitDefinition,
 ) -> Result<Vec<CashFlowUnit>, ReportError> {
     let accounts: BTreeSet<_> = definition.cash_accounts.iter().copied().collect();
+    // The recomputed ledger holds only accounts with entries of their own:
+    // posting leaves, and accounts that became summaries later.
     if accounts.len() != ledger.accounts.len()
         || definition.splits.len() != ledger.lines.len()
         || ledger
             .accounts
             .iter()
-            .any(|a| !accounts.contains(&a.id) || !a.is_leaf || !matches!(a.account_type, 1 | 2))
+            .any(|a| !accounts.contains(&a.id) || !matches!(a.account_type, 1 | 2))
     {
         return Err(failed(
             "cash_split_scope",
-            "cash partitions must cover exactly the selected asset/overdraft leaves and original legs",
+            "cash partitions must cover exactly the selected asset/overdraft accounts and original legs",
         ));
     }
     let mut splits: BTreeMap<_, _> = definition

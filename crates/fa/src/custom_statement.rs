@@ -327,7 +327,7 @@ pub(crate) fn report_at<V: Vfs + Clone>(
             "invalid custom statement selection",
         )));
     }
-    let (input, excluded_quantity_units) = match crate::statements::statement_input(
+    let source = match crate::statements::statement_source(
         db,
         book,
         selection.definition.kind,
@@ -335,11 +335,11 @@ pub(crate) fn report_at<V: Vfs + Clone>(
         at,
         selection.functional,
     )? {
-        Ok(input) => input,
+        Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let functional_unit = if selection.functional {
-        let [unit] = input.units.as_slice() else {
+        let [unit] = source.units.as_slice() else {
             return Err(fa_journal::KernelError::Corrupt(
                 "a functional custom statement must have one historical base unit".into(),
             )
@@ -349,7 +349,7 @@ pub(crate) fn report_at<V: Vfs + Clone>(
     } else {
         None
     };
-    let Some(current) = input.columns.first() else {
+    let Some(current) = source.columns.first() else {
         return Ok(Err(crate::statements::invalid(
             "custom statement needs a current column",
         )));
@@ -371,12 +371,11 @@ pub(crate) fn report_at<V: Vfs + Clone>(
             "the selected activation does not have the declared original commit",
         )));
     }
-    let statement = match evaluate_custom(&selection.definition, &input) {
-        Ok(statement) => Statement {
-            excluded_quantity_units,
-            ..statement
-        },
-        Err(error) => return Ok(Err(crate::statements::invalid(error.to_string()))),
+    let statement = match source.evaluate(&selection.definition.named_codes(), |input| {
+        evaluate_custom(&selection.definition, input)
+    }) {
+        Ok(statement) => statement,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let presented = match &selection.presentation {
         None => None,

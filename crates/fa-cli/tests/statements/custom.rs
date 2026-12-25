@@ -1,6 +1,6 @@
 use super::*;
 
-fn event<'a>(events: &'a [Json], name: &str) -> &'a Json {
+pub(super) fn event<'a>(events: &'a [Json], name: &str) -> &'a Json {
     data(
         events
             .iter()
@@ -9,7 +9,7 @@ fn event<'a>(events: &'a [Json], name: &str) -> &'a Json {
     )
 }
 
-fn approved_review(
+pub(super) fn approved_review(
     fixture: &Fixture,
     file: &Path,
     from: &str,
@@ -57,7 +57,7 @@ fn approved_review(
     )
 }
 
-fn activate(fixture: &Fixture, plan: &Path, a: &str, b: &str) -> Vec<Json> {
+pub(super) fn activate(fixture: &Fixture, plan: &Path, a: &str, b: &str) -> Vec<Json> {
     ok(
         &fixture.book,
         &[

@@ -355,7 +355,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let report = match partition(
             self.context().book_id,
             request,
-            chart.accounts(),
+            &chart,
             &chosen,
             aging.report,
             balance,
@@ -461,7 +461,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let result = partition(
             self.context().book_id,
             actual,
-            chart.accounts(),
+            &chart,
             &chosen,
             aged,
             balance,

@@ -132,8 +132,7 @@ fn assemble_due_date(
     aging: DueDateAging,
     control: TrialBalance,
 ) -> Result<DueDateAgingReconciliation, BookError> {
-    if !account.is_leaf
-        || aging.account != Some(account.vid)
+    if aging.account != Some(account.vid)
         || aging.known_at != control.known_at
         || control.activity
         || control.effective_through != Some(aging.effective_through)

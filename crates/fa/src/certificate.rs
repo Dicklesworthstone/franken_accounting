@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::refusal::{Refusal, exit};
 use fa_journal::rows::{AccountRow, book_root, bytes, stored_scalar};
@@ -3358,8 +3359,9 @@ pub(crate) fn status<V: Vfs + Clone>(
 /// The historical output remains untouched for replay and exact comparison.
 /// An account imported or opened later is relevant even when it is a covered
 /// leaf without legs: the statement's mandatory partition records those zero
-/// accounts too. `rewritten` are the accounts that a later control gave
-/// another row.
+/// accounts too. So is a later entry on an account that became a summary
+/// before the certificate and had no amount in it. `rewritten` are the
+/// accounts that a later control gave another row.
 #[allow(clippy::too_many_arguments)]
 fn statement_chart_additions<V: Vfs + Clone>(
     db: &Database<V>,
@@ -3568,15 +3570,7 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 is_leaf: account.is_leaf,
             });
         }
-        let mapped = match partition {
-            StatementPartition::ByType(definition) => {
-                fa_statements::map_accounts(definition, &accounts)
-            }
-            StatementPartition::ByCode(definition) => {
-                fa_statements::custom::map_custom_accounts(definition, &accounts)
-            }
-        };
-        let mappings = match mapped {
+        let mappings = match partition.map(&accounts) {
             Ok(mappings) => mappings,
             Err(error) => {
                 return Ok(Err(invalid(format!(
@@ -3595,6 +3589,47 @@ fn statement_chart_additions<V: Vfs + Clone>(
             }
             additions.push(mapping);
         }
+    }
+    // An account that was a summary by then is on the certified statement only
+    // if it had an amount there. A later entry can still reach the entries it
+    // kept, by reversing one, and that makes it part of the statement.
+    let with_entries: BTreeSet<VId> = entries
+        .values()
+        .flat_map(|entry| &entry.proposal.legs)
+        .map(|leg| leg.account_ref)
+        .filter(|account| !mapped_ids.contains(&account.0))
+        .collect();
+    for vid in with_entries {
+        cx.checkpoint().map_err(BookError::Context)?;
+        let Some(row) = db
+            .vertex_at(vid, certificate.known_at)
+            .map_err(fa_journal::KernelError::from)?
+            .filter(|row| row.labels.contains(&label::ACCOUNT))
+        else {
+            continue;
+        };
+        if AccountEffectivity::decode_from_row(&row)?
+            .promoted_on
+            .is_none()
+        {
+            continue;
+        }
+        let account = AccountRow::decode(&row)?;
+        // A layout without a line for it refuses the statement at the head,
+        // which the caller evaluates and reports.
+        let Ok(mappings) = partition.map(&[fa_statements::Account {
+            id: account.vid.0,
+            code: account.code,
+            name: account.name,
+            account_type: account.account_type,
+            is_leaf: true,
+        }]) else {
+            continue;
+        };
+        additions.extend(mappings.into_iter().map(|mut mapping| {
+            mapping.account.is_leaf = account.is_leaf;
+            mapping
+        }));
     }
     if additions.is_empty() {
         return Ok(Ok((None, chart_entries)));
@@ -3632,6 +3667,20 @@ fn statement_chart_additions<V: Vfs + Clone>(
 enum StatementPartition<'a> {
     ByType(&'a fa_statements::StatementDefinition),
     ByCode(&'a fa_statements::custom::CustomStatementDefinition),
+}
+
+impl StatementPartition<'_> {
+    fn map(
+        self,
+        accounts: &[fa_statements::Account],
+    ) -> Result<Vec<fa_statements::AccountMapping>, fa_statements::StatementError> {
+        match self {
+            Self::ByType(definition) => fa_statements::map_accounts(definition, accounts),
+            Self::ByCode(definition) => {
+                fa_statements::custom::map_custom_accounts(definition, accounts)
+            }
+        }
+    }
 }
 
 /// Read the existing `genesis::install_chart` body, including its additive

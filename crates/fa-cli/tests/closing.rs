@@ -208,7 +208,7 @@ impl Fixture {
         )
     }
 
-    fn post(&self, key: &str, debit: &str, credit: &str, amount: &str) {
+    fn post(&self, key: &str, debit: &str, credit: &str, amount: &str) -> String {
         let intent = write(
             &self.dir,
             &format!("{key}.json"),
@@ -216,10 +216,11 @@ impl Fixture {
                 r#"{{"effective_date":"2026-12-30","description":"Actual underlying activity","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} USD"}},{{"side":"credit","account":"{credit}","amount":"{amount} USD"}}]}}"#
             ),
         );
-        ok(
+        let posted = ok(
             &self.book,
             &["post", "--intent", &intent, "--evidence", &self.evidence],
         );
+        text(&posted, "vid").to_string()
     }
 
     fn review(&self, key: &str) -> (String, Json) {
@@ -1120,6 +1121,176 @@ fn equity_roll_forward_ties_issuances_distributions_and_net_income_through_a_yea
         after_close,
         "reads and refusals write nothing"
     );
+}
+
+/// fa-wbwd: two expense accounts became headings after they were used. The
+/// year still closes what they hold, a hold on one still posts and supersedes
+/// the reports issued without it, an old entry can still be reversed, and a
+/// recipient without the book reaches the closed amounts.
+#[test]
+fn a_year_closes_after_an_expense_account_became_a_summary() {
+    let f = Fixture::with_chart(
+        false,
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Retained earnings","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"Rent","type":"Expense","unit":"USD"},
+            {"code":"6100","name":"Travel","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    f.post("sale", "1000", "4000", "100.00");
+    let rent = f.post("rent", "6000", "1000", "30.00");
+    let hold = write(
+        &f.dir,
+        "hold.json",
+        r#"{"effective_date":"2026-12-30","description":"Flight on order","idempotency_key":"flight-hold","legs":[{"side":"debit","account":"6100","amount":"20.00 USD"},{"side":"credit","account":"1000","amount":"20.00 USD"}]}"#,
+    );
+    let hold = ok(
+        &f.book,
+        &["reserve", "--intent", &hold, "--evidence", &f.evidence],
+    );
+    for code in ["6000", "6100"] {
+        ok(&f.book, &["chart", "promote", code, "--on", "2026-12-30"]);
+    }
+    // A closing map recorded after the promotion may still name them.
+    ok(
+        &f.book,
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3000",
+            "--route",
+            "6000:3000",
+            "--route",
+            "6100:3000",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "routes-2026",
+        ],
+    );
+
+    let certify = |args: &[&str]| {
+        let args = [args, &["--for", "FY2026-P12", "--certify"]].concat();
+        let (code, events) = equity_certificate::many(&f.book, &args);
+        assert_eq!(code, 0, "{args:?}: {events:?}");
+        let certificate = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap_or_else(|| panic!("{args:?}: no certificate in {events:?}"));
+        (events[0].clone(), text(certificate, "oid").to_string())
+    };
+    let income = || certify(&["statement", "income-statement"]);
+    let equity = || certify(&["statement", "equity-roll-forward"]);
+    let net_income = |event: &Json| {
+        let units = get(event, "units").as_arr().expect("units");
+        text(&units[0], "net_income").to_string()
+    };
+    let status = |oid: &str| {
+        let status = ok(&f.book, &["certificate", "status", oid]);
+        let later = get(&status, "later_entries").as_arr().expect("later");
+        (text(&status, "status").to_string(), later.to_vec())
+    };
+    let ((_, income_before), (report, equity_before)) = (income(), equity());
+    assert_eq!(net_income(&report), "70.00 USD", "a hold is not an expense");
+    for oid in [&income_before, &equity_before] {
+        assert_eq!(status(oid), ("Current".to_string(), Vec::new()));
+    }
+
+    // Travel was on neither report. The hold's posting puts it on both.
+    let flight = write(
+        &f.dir,
+        "flight.json",
+        &format!(
+            r#"{{"resolves":"{}","effective_date":"2026-12-31","description":"Flight taken","idempotency_key":"flight","legs":[{{"side":"debit","account":"6100","amount":"20.00 USD"}},{{"side":"credit","account":"1000","amount":"20.00 USD"}}]}}"#,
+            text(&hold, "vid")
+        ),
+    );
+    let flight = ok(&f.book, &["resolve", "--intent", &flight]);
+    for oid in [&income_before, &equity_before] {
+        assert_eq!(
+            status(oid),
+            (
+                "SupersededBy".to_string(),
+                vec![Json::Str(text(&flight, "vid").to_string())]
+            )
+        );
+    }
+    assert_eq!(net_income(&equity().0), "50.00 USD");
+
+    let (_, reviewed) = f.review("year-end-2026");
+    assert_eq!(
+        leg_nets(&reviewed),
+        BTreeMap::from([
+            ("3000".into(), -5_000),
+            ("4000".into(), 10_000),
+            ("6000".into(), -3_000),
+            ("6100".into(), -2_000),
+        ])
+    );
+    f.close_now("year-end-2026");
+    let verified = ok(&f.book, &["verify", "close", "FY2026"]);
+    assert_eq!(get(&verified, "nominal_zero_at_close"), &Json::Bool(true));
+
+    // The functional report replays the closing entry against its routes.
+    let reports = [
+        equity().1,
+        certify(&["statement", "balance-sheet", "--functional"]).1,
+    ];
+    ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    for (index, oid) in reports.iter().enumerate() {
+        let file = |name: &str| f.dir.join(format!("{index}.{name}")).display().to_string();
+        let (bundle, receipt) = (file("fab"), file("receipt"));
+        let produced = ok(
+            &f.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &format!("C:{oid}"),
+                "--out",
+                &bundle,
+                "--receipt-out",
+                &receipt,
+            ],
+        );
+        let (_, expected) = text(&produced, "verify")
+            .split_once("--expect ")
+            .expect("the printed command pins the certificate");
+        let argv = [
+            "report",
+            &bundle,
+            "--key",
+            text(&produced, "checkpoint_public_key"),
+            "--receipt",
+            &receipt,
+            "--expect",
+            expected,
+            "--json",
+        ]
+        .map(str::to_string);
+        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+        assert_eq!(
+            offline.exit, 0,
+            "report {index}: {}{}",
+            offline.stdout, offline.stderr
+        );
+    }
+
+    // The rent was a mistake after all: its entry can still be reversed, and
+    // the year closes again.
+    ok(&f.book, &["reverse", &rent, "--reason", "DataEntryError"]);
+    assert_eq!(run(&f.book, &["verify", "close", "FY2026"]).0, 8);
+    let (_, delta) = f.review("reclose-2026");
+    assert_eq!(
+        leg_nets(&delta),
+        BTreeMap::from([("3000".into(), -3_000), ("6000".into(), 3_000)])
+    );
+    f.close_now("reclose-2026");
+    ok(&f.book, &["verify", "close", "FY2026"]);
+    assert_eq!(net_income(&equity().0), "80.00 USD");
 }
 
 /// fa-ficc: an analytic value (a cost center) closes with its account, so a

@@ -4077,6 +4077,210 @@ fn posting_outside_account_effective_interval_or_invalid_close_and_promote_is_re
     );
 }
 
+/// fa-wbwd (plan §4.3, §5.6): an account that became a summary keeps the
+/// entries it has. Nobody can choose it for a new leg, but an exact reversal
+/// and the resolution of a hold still reach it, in the kernel and in the
+/// reference model alike, and the year-end close takes its balance.
+#[test]
+fn a_promoted_account_takes_only_the_legs_its_earlier_entries_dictate() {
+    use fa_reference::Side::{Credit, Debit};
+    use fa_reference::Verdict;
+
+    let (mut h, equity) = year_end_close_fixture();
+    let day = h.day();
+    let mut oracle = fa_reference::Oracle::new(h.book.calendar.clone());
+    oracle.create_periods(2026);
+    oracle.transition(&h.march, PeriodTransition::Open).unwrap();
+    for account in ["1000", "6000"] {
+        oracle.add_account(fa_reference::Account {
+            code: account.into(),
+            is_leaf: true,
+            unit: Some(h.usd.0),
+        });
+    }
+    let usd = h.usd.0;
+    let intent = |class: &str, legs: [(fa_reference::Side, &str); 2], amount: i128, key: &str| {
+        fa_reference::Intent {
+            class: class.into(),
+            date: day,
+            discriminator: None,
+            legs: legs
+                .into_iter()
+                .map(|(side, account)| fa_reference::Leg {
+                    side,
+                    account: account.into(),
+                    unit: usd,
+                    mantissa: amount,
+                    entity: None,
+                })
+                .collect(),
+            reverses: None,
+            supersession_reason: 0,
+            resolves: None,
+            settles: vec![],
+            ops: vec!["post".into()],
+            approvals: 0,
+            key: key.as_bytes().to_vec(),
+        }
+    };
+    let rent = [(Debit, "6000"), (Credit, "1000")];
+
+    // Before the promotion: one entry to undo, one to keep, and a hold.
+    let to_undo = h
+        .post(h.request(
+            h.proposal(h.rent_legs(500), b"to-undo", EntryClass::ORIGINAL),
+            &["post"],
+        ))
+        .unwrap();
+    let kept = h
+        .post(h.request(
+            h.proposal(h.rent_legs(700), b"kept", EntryClass::ORIGINAL),
+            &["post"],
+        ))
+        .unwrap();
+    let hold = h
+        .post(h.request(h.pending(h.rent_legs(200), b"hold"), &["post"]))
+        .unwrap();
+    for (index, (class, amount, key)) in [
+        ("Original", 500, "to-undo"),
+        ("Original", 700, "kept"),
+        ("Pending", 200, "hold"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            oracle.post(&intent(class, rent, amount, key)),
+            Verdict::Posted {
+                index,
+                period: h.march.clone(),
+            }
+        );
+    }
+
+    let ctx = h.ctx();
+    let description = h.statement("Rent becomes a heading", 93);
+    let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    h.runtime
+        .block_on(fa_journal::promote_to_summary(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            "6000",
+            day,
+            PRINCIPAL,
+            day,
+            b"promote-rent",
+            description,
+            &schema,
+        ))
+        .unwrap()
+        .unwrap();
+    oracle.promote_to_summary("6000", day).unwrap();
+    // A complete closing map recorded afterwards may still name it.
+    let routes = [(h.rent, equity), (h.revenue, equity)].into();
+    year_end_close_routes(&mut h, routes, b"routes-after-promotion");
+
+    // Every class that chooses its accounts is refused.
+    let head = h.db.frontier().unwrap();
+    let mut moved = h.proposal(
+        vec![
+            LegPayload::simple(Side::Credit, h.rent, Amount::new(h.usd, 100)),
+            LegPayload::simple(Side::Debit, h.receivable, Amount::new(h.usd, 100)),
+        ],
+        b"move-rent",
+        EntryClass::RECLASSIFICATION,
+    );
+    moved.supersession = vec![Supersession {
+        target: kept.entry_ref(),
+        kind: SupersessionKind::Reclassifies,
+        reason_code: 1,
+    }];
+    for proposal in [
+        h.proposal(h.rent_legs(10), b"new-rent", EntryClass::ORIGINAL),
+        h.proposal(h.rent_legs(10), b"accrued-rent", EntryClass::ADJUSTING),
+        h.pending(h.rent_legs(10), b"held-rent"),
+        moved,
+    ] {
+        let class = proposal.class;
+        let refusal = h.post(h.request(proposal, &["post"])).unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.exit),
+            (code::NOT_A_LEAF, exit::REFUSAL),
+            "{class:?}: {refusal}"
+        );
+    }
+    assert_eq!(h.db.frontier().unwrap(), head);
+    for (class, key) in [
+        ("Original", "new-rent"),
+        ("Adjusting", "accrued-rent"),
+        ("Pending", "held-rent"),
+    ] {
+        assert_eq!(
+            oracle.post(&intent(class, rent, 10, key)),
+            Verdict::Refused {
+                code: code::NOT_A_LEAF
+            },
+            "{class}"
+        );
+    }
+
+    // An exact reversal and the posting of the hold are dictated.
+    h.post(h.request(h.reversal_of_entry(to_undo.entry_ref(), b"undo"), &["post"]))
+        .expect("an entry made before the promotion can be reversed");
+    let mut undo = intent("Reversal", [(Credit, "6000"), (Debit, "1000")], 500, "undo");
+    undo.reverses = Some(0);
+    undo.supersession_reason = 1;
+    assert!(matches!(
+        oracle.post(&undo),
+        Verdict::Posted { index: 3, .. }
+    ));
+    h.post(h.request(
+        h.resolution_posts(
+            hold.entry_ref(),
+            h.rent_legs(200),
+            vec![0, 1],
+            b"settle-hold",
+        ),
+        &["post"],
+    ))
+    .expect("a hold made before the promotion can be resolved");
+    let mut settle = intent("Resolution", rent, 200, "settle-hold");
+    settle.resolves = Some(fa_reference::Resolve {
+        target: 2,
+        posts: Some(vec![0, 1]),
+    });
+    assert!(matches!(
+        oracle.post(&settle),
+        Verdict::Posted { index: 4, .. }
+    ));
+
+    // The year closes the 900 the account kept, and again after a late
+    // reversal took 700 of it away.
+    let close = |h: &mut Harness, key: &[u8]| {
+        let prepared = year_end_close_prepare(h);
+        let proposal = year_end_close_proposal(h, &prepared, key);
+        h.post(h.request(proposal, &["read", "post", "close"]))
+            .expect("the year closes")
+            .recorded_at()
+    };
+    let at = close(&mut h, b"close-year");
+    assert_eq!(year_end_close_net(&h, h.rent, at), 0);
+    assert_eq!(year_end_close_net(&h, equity, at), 900);
+    h.post(h.request(
+        h.reversal_of_entry(kept.entry_ref(), b"undo-kept"),
+        &["post"],
+    ))
+    .expect("a second old entry can be reversed after the close");
+    assert!(year_end_close_verify(&h, None).needs_reclose);
+    let at = close(&mut h, b"reclose-year");
+    assert_eq!(year_end_close_net(&h, h.rent, at), 0);
+    assert_eq!(year_end_close_net(&h, equity, at), 200);
+    let verified = year_end_close_verify(&h, None);
+    assert!(verified.is_green());
+    assert!(!verified.needs_reclose);
+}
+
 /// fa-s7x: the planted negatives. A refused intent never enters the draft;
 /// only the owner plans into it; the owner never promotes it; an unknown
 /// draft is FA-REF-157; a period closed after planning refuses the

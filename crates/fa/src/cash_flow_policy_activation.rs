@@ -24,7 +24,6 @@ use fa_model::{
     entry_vid, intent_outcome_vid,
 };
 use fa_policy::{Capability, Intent, Op, Party, Reach};
-use fa_statements::Account;
 use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteBatch, WriteTxnError};
 use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId, context::PurposeContexts};
@@ -32,6 +31,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId, context::PurposeConte
 use crate::cash_flow_policy::{CashFlowAccountRule, CashFlowPolicy};
 use crate::general_ledger::CashFlowActivity;
 use crate::statement_definition::{accounts_and_basis, admit_read, approvals_at, original};
+use crate::statements::StatementChart;
 use crate::{AsyncBook, BookError, Outcome};
 
 pub const CASH_FLOW_POLICY_PLAN_FORMAT: &[u8] = b"fa:cash-flow-policy-plan:v1";
@@ -217,35 +217,36 @@ fn checkpoint(cx: &QueryCx) -> Result<(), BookError> {
     cx.checkpoint().map_err(BookError::Context)
 }
 
+/// Every account a policy names must be able to have entries. An account that
+/// became a summary keeps those it has, so the policy still classifies them.
 fn validate_chart(
     definition: &CashFlowPolicyDefinition,
-    accounts: &[Account],
+    accounts: &StatementChart,
     at: CommitSeq,
 ) -> Result<(), Refusal> {
     definition.validate().map_err(invalid)?;
-    let accounts: BTreeMap<_, _> = accounts.iter().map(|a| (a.id, a)).collect();
     for id in &definition.cash_accounts {
-        let Some(account) = accounts.get(id) else {
+        let Some(account) = accounts.account(*id) else {
             return Err(Refusal::unknown_account(VId(*id), at));
         };
-        if !account.is_leaf
+        if !accounts.can_have_entries(account)
             || !matches!(
                 AccountType(account.account_type),
                 AccountType::ASSET | AccountType::LIABILITY
             )
         {
             return Err(invalid(format!(
-                "cash account {id:032x} must be an asset or overdraft liability leaf"
+                "cash account {id:032x} must be an asset or overdraft liability posting account"
             )));
         }
     }
     for (id, _) in &definition.account_rules {
-        let Some(account) = accounts.get(id) else {
+        let Some(account) = accounts.account(*id) else {
             return Err(Refusal::unknown_account(VId(*id), at));
         };
-        if !account.is_leaf || !(1..=5).contains(&account.account_type) {
+        if !accounts.can_have_entries(account) || !(1..=5).contains(&account.account_type) {
             return Err(invalid(format!(
-                "counterpart account {id:032x} must be a non-cash monetary leaf"
+                "counterpart account {id:032x} must be a non-cash monetary posting account"
             )));
         }
     }
@@ -691,9 +692,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "another activation already advanced this cash policy's name",
             )));
         }
-        for account in &accounts {
-            txn.vertex(&self.db, VId(account.id))
-                .map_err(KernelError::from)?;
+        for id in accounts.ids() {
+            txn.vertex(&self.db, VId(id)).map_err(KernelError::from)?;
         }
         let sod = fa_policy::sod::control_key("PolicyControl", None, "ActivateStatement");
         if let Err(refusal) = fa_journal::policy::authorize_approvals(

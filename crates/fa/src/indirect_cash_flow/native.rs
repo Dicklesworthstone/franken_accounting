@@ -114,12 +114,22 @@ pub(super) fn from_cash<V: Vfs + Clone, B: Vfs + Clone>(
         let cash_ids: BTreeSet<_> = source.accounts().iter().map(|a| a.id).collect();
         let chart =
             fa_journal::chart::read_at(&book.db, book.context(), at).map_err(BookError::from)?;
+        // An account that became a summary belongs to the complete detail while
+        // it still has an amount.
+        let promoted = book.promoted_with_amounts(
+            &query,
+            book.context(),
+            &chart,
+            source.units(),
+            source.effective_through(),
+            at,
+        )?;
         let mut accounts = Vec::new();
         for (index, account) in chart.accounts().values().enumerate() {
             if index % 256 == 0 {
                 query.checkpoint().map_err(BookError::Context)?;
             }
-            if account.is_leaf
+            if (account.is_leaf || promoted.contains(&account.vid))
                 && (1..=5).contains(&account.account_type)
                 && !cash_ids.contains(&account.vid.0)
             {

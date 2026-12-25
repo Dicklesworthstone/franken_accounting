@@ -1,12 +1,13 @@
 //! Independent Statement of Changes in Equity over an authenticated lead schedule.
 //! Every historical equity, revenue and expense leaf must be present, including
-//! zero accounts. Owner roles are authenticated report parameters, not inferred
+//! zero accounts, and so must every such account that became a summary while
+//! it still has an amount. Owner roles are authenticated report parameters, not inferred
 //! economic facts. Closing transfers must conserve total equity exactly.
 
 use super::metadata::{EntryInfo, Schema};
-use super::roll_forward::{RollForwardAccount, VerifiedRollForward};
+use super::roll_forward::{self, RollForwardAccount, VerifiedRollForward};
 use super::statement::Sum;
-use super::{MAX_REPORT_BUNDLE_BYTES, ReportError, failed, hash_parts, text};
+use super::{MAX_REPORT_BUNDLE_BYTES, ReportError, ReportRow, failed, hash_parts, text};
 use crate::codec::{Reader, Writer};
 use crate::envelope::LeafEnvelope;
 use std::collections::{BTreeMap, BTreeSet};
@@ -271,6 +272,31 @@ fn prior_period_citations(info: &EntryInfo<'_>) -> Result<AdjustmentCitations, R
     Ok((case_ordinal, relates_to))
 }
 
+/// The accounts an equity statement must cover: every posting leaf of equity,
+/// revenue and expense, and every such account that became a summary and still
+/// has an amount in a selected unit or carries an owner role.
+/// `closing` is the verified gross stock at the statement's end.
+fn complete_accounts(
+    schema: &Schema,
+    units: &[u32],
+    owner_roles: impl IntoIterator<Item = u128>,
+    closing: &[ReportRow],
+) -> BTreeSet<u128> {
+    let kept: BTreeSet<_> = roll_forward::promoted_with_amounts(schema, units, closing)
+        .into_iter()
+        .chain(owner_roles)
+        .collect();
+    schema
+        .accounts
+        .iter()
+        .filter(|(id, account)| {
+            (3..=5).contains(&account.account_type)
+                && (account.is_leaf || schema.promoted_accounts.contains(id) && kept.contains(id))
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 pub(super) fn replay(
     certificate: &Certificate<'_>,
     source: VerifiedRollForward,
@@ -278,6 +304,7 @@ pub(super) fn replay(
     schema: &Schema,
     envelopes: &[LeafEnvelope],
     infos: &BTreeMap<usize, EntryInfo<'_>>,
+    source_rows: &[ReportRow],
 ) -> Result<(VerifiedEquityRollForward, Vec<u8>), ReportError> {
     // Bound all reconstructed bytes before allocating their rows or movements.
     // The source is already bounded, but a certificate may claim a tiny output
@@ -305,12 +332,16 @@ pub(super) fn replay(
             limit,
         )?;
     }
-    let complete: BTreeSet<_> = schema
-        .accounts
-        .iter()
-        .filter(|(_, a)| a.is_leaf && (3..=5).contains(&a.account_type))
-        .map(|(id, _)| *id)
-        .collect();
+    let complete = complete_accounts(
+        schema,
+        &source.units,
+        certificate
+            .issuance_accounts
+            .iter()
+            .chain(&certificate.distribution_accounts)
+            .copied(),
+        source_rows,
+    );
     let types: BTreeMap<_, _> = source
         .accounts
         .iter()
@@ -319,7 +350,7 @@ pub(super) fn replay(
     if types.keys().copied().collect::<BTreeSet<_>>() != complete {
         return Err(failed(
             "equity_completeness",
-            "equity source must include every historical equity, revenue and expense leaf, including zero accounts",
+            "equity source must include every historical equity, revenue and expense leaf, including zero accounts, and every such account that became a summary and still has an amount",
         ));
     }
     for id in certificate
@@ -913,7 +944,92 @@ mod tests {
             schema,
             &[],
             &BTreeMap::new(),
+            &[],
         )
+    }
+
+    fn closing_stock(account: u128, unit: u32, debits: i128, credits: i128) -> ReportRow {
+        ReportRow {
+            account,
+            code: account.to_string(),
+            name: format!("Account {account}"),
+            account_type: 5,
+            unit,
+            debits,
+            credits,
+            debits_pending: 0,
+            credits_pending: 0,
+        }
+    }
+
+    #[test]
+    fn an_equity_statement_that_leaves_out_a_promoted_account_with_amounts_is_refused() {
+        let (mut schema, mut source, mut expected) = fixture();
+        // 61 took 5 and gave it back, then became a summary: net zero, but it
+        // still has entries.
+        let stock = [closing_stock(61, 1, 5, 5)];
+        schema.accounts.get_mut(&61).unwrap().is_leaf = false;
+        schema.promoted_accounts.insert(61);
+        source.accounts[4].is_leaf = false;
+        expected.accounts[4].is_leaf = false;
+        let bytes = encode(&expected);
+        let (mut without, mut expected_without) = (source.clone(), expected.clone());
+        without.accounts.retain(|a| a.id != 61);
+        without.rows.retain(|r| r.account_id != 61);
+        expected_without.accounts.retain(|a| a.id != 61);
+        let bytes_without = encode(&expected_without);
+        let replay =
+            |bytes: &[u8], source: &VerifiedRollForward, schema: &Schema, stock: &[ReportRow]| {
+                super::replay(
+                    &certificate(bytes),
+                    source.clone(),
+                    [9; 32],
+                    schema,
+                    &[],
+                    &BTreeMap::new(),
+                    stock,
+                )
+                .map(|(report, _)| report)
+                .map_err(|error| error.predicate)
+            };
+        assert_eq!(
+            replay(&bytes, &source, &schema, &stock).unwrap(),
+            expected,
+            "with its amounts the account is part of the statement"
+        );
+        assert_eq!(
+            replay(&bytes_without, &without, &schema, &stock),
+            Err("equity_completeness")
+        );
+        // Without an amount in a selected unit it is an ordinary summary.
+        for stock in [vec![], vec![closing_stock(61, 3, 5, 0)]] {
+            assert_eq!(
+                replay(&bytes_without, &without, &schema, &stock).unwrap(),
+                expected_without
+            );
+            assert_eq!(
+                replay(&bytes, &source, &schema, &stock),
+                Err("equity_completeness")
+            );
+        }
+        // An account declared as a summary never had entries of its own.
+        schema.promoted_accounts.clear();
+        assert_eq!(
+            replay(&bytes, &source, &schema, &stock),
+            Err("equity_completeness")
+        );
+        // An account named for owner distributions stays, even at zero.
+        let (mut schema, source, _) = fixture();
+        schema.accounts.get_mut(&31).unwrap().is_leaf = false;
+        schema.promoted_accounts.insert(31);
+        assert_eq!(
+            complete_accounts(&schema, &source.units, [30, 31], &[]),
+            BTreeSet::from([30, 31, 40, 60, 61])
+        );
+        assert_eq!(
+            complete_accounts(&schema, &source.units, [30], &[]),
+            BTreeSet::from([30, 40, 60, 61])
+        );
     }
 
     #[test]
@@ -1152,6 +1268,7 @@ mod tests {
             &schema,
             &[prior_period_envelope()],
             &infos,
+            &[],
         )
         .unwrap();
         assert_eq!(actual, expected);
@@ -1189,13 +1306,14 @@ mod tests {
                     &schema,
                     &[prior_period_envelope()],
                     &infos,
+                    &[],
                 )
                 .is_err(),
                 "mutation {mutation}"
             );
         }
         assert_eq!(
-            super::replay(&cert, source.clone(), [9; 32], &schema, &[], &infos)
+            super::replay(&cert, source.clone(), [9; 32], &schema, &[], &infos, &[])
                 .unwrap_err()
                 .predicate,
             "equity_provenance"
@@ -1211,6 +1329,7 @@ mod tests {
                 &schema,
                 &[prior_period_envelope()],
                 &missing_terms,
+                &[],
             )
             .is_err()
         );
@@ -1291,8 +1410,16 @@ mod tests {
             let output = encode(&expected);
             let mut cert = certificate(&output);
             cert.version = 2;
-            let (actual, bytes) =
-                super::replay(&cert, source.clone(), [9; 32], &schema, &envelopes, &infos).unwrap();
+            let (actual, bytes) = super::replay(
+                &cert,
+                source.clone(),
+                [9; 32],
+                &schema,
+                &envelopes,
+                &infos,
+                &[],
+            )
+            .unwrap();
             assert_eq!(actual, expected);
             assert_eq!(bytes, output);
             assert_eq!(actual.units[0].issuances, 50);
@@ -1323,6 +1450,7 @@ mod tests {
                     &schema,
                     &envelopes,
                     &infos,
+                    &[],
                 )
                 .is_err()
             );
@@ -1338,9 +1466,17 @@ mod tests {
         ] {
             infos.get_mut(&1).unwrap().supersession[0] = invalid;
             assert_eq!(
-                super::replay(&cert, source.clone(), [9; 32], &schema, &envelopes, &infos,)
-                    .unwrap_err()
-                    .predicate,
+                super::replay(
+                    &cert,
+                    source.clone(),
+                    [9; 32],
+                    &schema,
+                    &envelopes,
+                    &infos,
+                    &[]
+                )
+                .unwrap_err()
+                .predicate,
                 "entry_lineage"
             );
         }

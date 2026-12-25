@@ -304,11 +304,11 @@ pub(in crate::report) fn replay(
         return Err(invalid("policy and cash definition scope disagree"));
     }
     for rule in &policy.account_rules {
-        if !schema
-            .accounts
-            .get(&rule.account_id)
-            .is_some_and(|a| a.is_leaf && (1..=5).contains(&a.account_type))
-        {
+        // An account that became a summary keeps its entries, and its rule.
+        if !schema.accounts.get(&rule.account_id).is_some_and(|a| {
+            (a.is_leaf || schema.promoted_accounts.contains(&rule.account_id))
+                && (1..=5).contains(&a.account_type)
+        }) {
             return Err(invalid(
                 "every counterpart rule must name an existing historical monetary leaf, including unused rules",
             ));

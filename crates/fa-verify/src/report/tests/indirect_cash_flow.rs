@@ -25,6 +25,12 @@ struct Inputs {
 }
 
 fn input(kind: u8, closing: u8) -> Inputs {
+    input_with(kind, closing, &[])
+}
+
+/// The same books after each account in `promoted` became a summary, once every
+/// entry of the month was recorded.
+fn input_with(kind: u8, closing: u8, promoted: &[&str]) -> Inputs {
     let mut records = schema();
     records[0] = record(
         17,
@@ -96,7 +102,7 @@ fn input(kind: u8, closing: u8) -> Inputs {
             ],
         ));
     }
-    let known_at = inputs.last().unwrap().0;
+    let mut known_at = inputs.last().unwrap().0;
     let mut target = None;
     for (seq, day, class, legs) in &inputs {
         let reversed = if *class == 4 {
@@ -112,6 +118,21 @@ fn input(kind: u8, closing: u8) -> Inputs {
             target = Some((id, entry.envelope.record_digest));
         }
         records.push(entry);
+    }
+    for code in promoted {
+        known_at += 1;
+        let mut body = Writer::default();
+        body.bytes(code.as_bytes()).i32(30);
+        records.push(record(
+            17,
+            known_at,
+            0,
+            &known_at.to_le_bytes(),
+            0,
+            Some((4, &body.buf)),
+            None,
+            None,
+        ));
     }
     // The signed checkpoint covers a later backdated sale. Historical earnings
     // and both ledgers must still use the earlier requested prefix.
@@ -157,12 +178,13 @@ fn input(kind: u8, closing: u8) -> Inputs {
         let accounts: Vec<_> = CHART
             .iter()
             .filter(|a| (a.0 == "1000") == cash)
+            .filter(|a| gross.contains_key(a.0) || !promoted.contains(&a.0))
             .map(|(code, name, typ)| RollForwardAccount {
                 id: account_id(code),
                 code: (*code).into(),
                 name: (*name).into(),
                 account_type: *typ,
-                is_leaf: true,
+                is_leaf: !promoted.contains(code),
             })
             .collect();
         let mut movements = Vec::new();
@@ -433,11 +455,12 @@ fn income_bytes(inputs: &Inputs) -> Vec<u8> {
         ("4000", "Revenue", 4, "revenue"),
         ("7000", "Expense", 5, "expense"),
     ] {
+        let printed = inputs.detail.accounts.iter().find(|a| a.code == code);
         w.u128(account_id(code))
             .bytes(code.as_bytes())
             .bytes(name.as_bytes())
             .u8(typ)
-            .u8(1)
+            .u8(u8::from(printed.unwrap().is_leaf))
             .bytes(line.as_bytes());
     }
     w.buf
@@ -663,6 +686,104 @@ fn indirect_explicit_policy_and_split_recompute_income_adjustments_and_complete_
             assert_eq!(report.units[0].net_income, 0);
             assert!(check(&inputs.f, &bundle, &source_pin).is_err());
             assert!(check(&inputs.f, &bundle, &inputs.f.roll.source_certificate_digest).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_promoted_account_stays_in_every_cash_flow_while_it_has_an_amount() {
+    for kind in 0..3 {
+        // Cash and the expense have entries; nothing was ever posted to 3000.
+        let mut inputs = input_with(kind, 0, &["1000", "3000", "7000"]);
+        let (bundle, pin, output, _) = artifact(&inputs, kind);
+        let actual = check(&inputs.f, &bundle, &pin)
+            .unwrap_or_else(|error| panic!("kind={kind}: {error:?}"));
+        assert_eq!(actual.output, output, "kind={kind}");
+        let report = actual.indirect_cash_flow.unwrap();
+        let detail = report.non_cash_source.unwrap();
+        let printed: Vec<_> = detail
+            .accounts
+            .iter()
+            .map(|a| (a.code.as_str(), a.is_leaf))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                ("1200", true),
+                ("2000", true),
+                ("4000", true),
+                ("5000", true),
+                ("7000", false)
+            ]
+        );
+        assert_eq!(
+            (report.units[1].net_income, report.units[1].closing),
+            (260, 60)
+        );
+
+        // A detail that leaves out the expense, calls it a posting account, or
+        // prints the account without entries is not this book's detail.
+        let expense = account_id("7000");
+        let truthful = inputs.detail.clone();
+        let income = income_bytes(&inputs);
+        let (base, cash, _) = source(&inputs, kind);
+        for case in 0..3 {
+            let mut detail = truthful.clone();
+            match case {
+                0 => {
+                    detail.accounts.retain(|a| a.id != expense);
+                    detail.rows.retain(|row| row.account_id != expense);
+                    detail.movements.retain(|m| m.account_id != expense);
+                }
+                1 => detail.accounts.last_mut().unwrap().is_leaf = true,
+                2 => {
+                    detail.accounts.insert(
+                        2,
+                        RollForwardAccount {
+                            id: account_id("3000"),
+                            code: "3000".into(),
+                            name: "Equity".into(),
+                            account_type: 3,
+                            is_leaf: false,
+                        },
+                    );
+                    for unit_id in [1, 0] {
+                        detail.rows.insert(
+                            4,
+                            RollForwardRow {
+                                account_id: account_id("3000"),
+                                unit_id,
+                                opening: 0,
+                                activity: vec![0; detail.buckets.len()],
+                                net_change: 0,
+                                closing: 0,
+                            },
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            inputs.detail = detail;
+            let output = indirect_output(
+                &inputs,
+                kind,
+                &cash,
+                &income,
+                &ledger_bytes(&inputs.detail),
+                &inputs.adjustments,
+            );
+            let (outer, pin) = indirect_certificate(
+                kind,
+                certificate(&base),
+                &["P1"],
+                &inputs.adjustments,
+                &output,
+            );
+            let error = check(&inputs.f, &replace_certificate(&base, &outer), &pin).unwrap_err();
+            assert_eq!(
+                error.predicate, "indirect_cash_recomputation",
+                "kind={kind} case={case}: {error:?}"
+            );
         }
     }
 }

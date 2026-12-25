@@ -173,10 +173,10 @@ pub(super) fn replay(
     control_rows: Vec<ReportRow>,
     units: &[u32],
 ) -> Result<(VerifiedAgingReconciliation, Vec<u8>), ReportError> {
-    if !account.is_leaf || aging.account_filter != Some(account.account) {
+    if aging.account_filter != Some(account.account) {
         return Err(failed(
             "reconciliation_selection",
-            "reconciliation requires the authenticated selected posting account",
+            "reconciliation requires the authenticated selected account",
         ));
     }
     let mut controls = BTreeMap::new();

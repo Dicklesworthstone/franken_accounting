@@ -133,6 +133,81 @@ fn both_time_coordinates_and_chart_coverage_survive_later_publications_and_reope
 }
 
 #[test]
+fn a_promoted_account_stays_in_the_portfolio_while_it_has_rows() {
+    let mut h = Harness::new();
+    let invoice = h.post("invoice", "2026-03-01", h.usd, ("ar", "sales"), 100, None);
+    h.post("sale", "2026-03-02", h.usd, ("cash", "sales"), 7, None);
+    h.promote("ar");
+    h.promote("idle");
+    let codes = |accounts: &[AgingReconciliation]| {
+        accounts
+            .iter()
+            .map(|a| (a.account().code.clone(), a.account().is_leaf))
+            .collect::<Vec<_>>()
+    };
+    let leaf = |code: &str| (code.to_string(), true);
+    let summary = |code: &str| (code.to_string(), false);
+
+    // The whole selection keeps the receivable and drops the unused account.
+    let whole = h.report(&h.request());
+    assert_eq!(
+        codes(whole.accounts()),
+        [
+            leaf("ap"),
+            summary("ar"),
+            leaf("cash"),
+            leaf("expense"),
+            leaf("sales")
+        ]
+    );
+    assert!(whole.is_complete_and_reconciled());
+    let receivable = &whole.accounts()[1];
+    assert_eq!(receivable.rows()[0].open_net, 100);
+    let single = |code: &str| {
+        h.book
+            .reconcile_effective_date_aging(
+                &h.cx(),
+                PRINCIPAL,
+                &cap(&["read"]),
+                &AgingReconciliationRequest {
+                    account: h.id(code),
+                    effective_through: whole.request().effective_through,
+                    known_at: whole.request().known_at,
+                    buckets: whole.request().buckets.clone(),
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(*receivable, single("ar").unwrap());
+    assert!(single("summary").is_err());
+
+    // A selection without it says so; a named one is reported even if empty.
+    let select = |codes: &[&str]| {
+        h.report(&AgingPortfolioRequest {
+            scope: AgingAccountScope::Selected(codes.iter().map(|code| h.id(code)).collect()),
+            ..h.request()
+        })
+    };
+    let without = select(&["ap", "cash", "expense", "sales"]);
+    assert!(!without.is_complete());
+    assert_eq!(without.uncovered_accounts().len(), 1);
+    assert_eq!(without.uncovered_accounts()[0].code, "ar");
+    let named = select(&["ar", "idle"]);
+    assert_eq!(codes(named.accounts()), [summary("ar"), summary("idle")]);
+    assert!(named.accounts()[1].rows().is_empty());
+
+    // The reversal of its own entry still belongs to it.
+    h.reverse("undo", "2026-03-20", h.usd, ("ar", "sales"), 100, invoice);
+    let undone = h.report(&h.request());
+    assert!(undone.is_complete_and_reconciled());
+    let row = &undone.accounts()[1].rows()[0];
+    assert_eq!(
+        (row.posted_debits, row.posted_credits, row.open_net),
+        (100, 100, 0)
+    );
+}
+
+#[test]
 fn invalid_selection_and_absent_authority_refuse_without_publication() {
     let h = Harness::new();
     let at = h.head();
@@ -225,7 +300,7 @@ fn offsetting_account_discrepancies_are_not_cancelled_and_pending_is_separate() 
     let report = partition(
         h.book.context().book_id,
         request,
-        chart.accounts(),
+        &chart,
         &ids,
         aging,
         control,
@@ -275,7 +350,7 @@ fn invalid_rows_in_omitted_accounts_fail_closed() {
             partition(
                 h.book.context().book_id,
                 request.clone(),
-                chart.accounts(),
+                &chart,
                 &ids,
                 aging.clone(),
                 bad,
@@ -290,7 +365,7 @@ fn invalid_rows_in_omitted_accounts_fail_closed() {
         partition(
             h.book.context().book_id,
             request,
-            chart.accounts(),
+            &chart,
             &ids,
             bad,
             control,
@@ -325,7 +400,7 @@ fn per_cell_difference_overflow_is_refused_not_wrapped() {
         partition(
             h.book.context().book_id,
             request,
-            chart.accounts(),
+            &chart,
             &ids,
             aging,
             control,
@@ -444,7 +519,7 @@ fn portfolio_row_cap_counts_after_filtering_and_enforces_exact_boundaries() {
     let report = partition(
         h.book.context().book_id,
         request.clone(),
-        chart.accounts(),
+        &chart,
         &ids,
         unselected_heavy,
         base_control.clone(),
@@ -476,7 +551,7 @@ fn portfolio_row_cap_counts_after_filtering_and_enforces_exact_boundaries() {
         let outcome = partition(
             h.book.context().book_id,
             request.clone(),
-            chart.accounts(),
+            &chart,
             &ids,
             aging,
             base_control.clone(),
@@ -517,6 +592,10 @@ fn portfolio_account_cap_counts_after_filtering_and_enforces_exact_boundaries() 
         unit_policy: fa_journal::UnitPolicy::AnyCurrency,
         limit: None,
         created_at: CommitSeq(1),
+    };
+    // No account of these charts was a posting account before.
+    let selected_accounts = |accounts: &BTreeMap<VId, AccountRow>, scope: &AgingAccountScope| {
+        super::selected_accounts(accounts, |_| false, scope)
     };
 
     // 1. A large chart (> MAX_AGING_PORTFOLIO_ACCOUNTS total accounts) must still

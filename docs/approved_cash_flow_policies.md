@@ -24,7 +24,8 @@ Create a rule-policy JSON file using account codes from the book's chart:
 
 Cash accounts must be asset or overdraft liability leaves. Counterpart rules
 must name non-cash monetary leaves and classify them as `operating`,
-`investing`, `financing` or `exchange_effect`. Internal transfers are derived
+`investing`, `financing` or `exchange_effect`. Both may also name such a leaf
+that became a summary later, because it keeps its entries. Internal transfers are derived
 from the selected cash accounts. An activated definition cannot contain
 per-entry overrides. Names contain 1–64 ASCII letters, digits, underscores or
 hyphens; versions are positive integers.

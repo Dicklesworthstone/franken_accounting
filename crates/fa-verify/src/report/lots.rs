@@ -360,14 +360,13 @@ pub(super) fn replay(
         )
     })?;
     if snapshot.accounts.len() != 1
-        || !row.is_leaf
         || row.account_type != 1
         || row.normal_balance != 0
         || row.unit_policy != OpenItemUnitPolicy::AnyUnit
     {
         return Err(failed(
             "lots_profile",
-            "lot account must be a debit-normal AnyUnit Asset posting leaf",
+            "lot account must be a debit-normal AnyUnit Asset",
         ));
     }
     if snapshot.items.len() > MAX_ROWS {

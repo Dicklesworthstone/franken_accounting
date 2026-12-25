@@ -513,6 +513,7 @@ pub(super) fn replay_open_items_family(
         drop(output);
         let account = account_filter
             .ok_or_else(|| failed("lots_profile", "lot source requires one selected account"))?;
+        open_items::posting_account(account, &ctx.historical.schema, "lots_profile")?;
         let units_profile = inputs
             .lot_units
             .ok_or_else(|| failed("registry_closure", "lot unit definitions are absent"))?;
@@ -587,11 +588,12 @@ pub(super) fn replay_open_items_family(
         if let (Some(comparison_certificate), Some(control_certificate)) =
             (inputs.due_date_reconciliation, inputs.control)
         {
-            let account = open_items::account(
+            let account = open_items::posting_account(
                 account_filter.ok_or_else(|| {
                     failed("reconciliation_selection", "missing selected account")
                 })?,
                 &ctx.historical.schema,
+                "reconciliation_selection",
             )?;
             let control = replay_trial_balance(
                 control_certificate,
@@ -682,11 +684,12 @@ pub(super) fn replay_open_items_family(
         if let (Some(reconciliation_certificate), Some(control_certificate)) =
             (inputs.reconciliation, inputs.control)
         {
-            let account = open_items::account(
+            let account = open_items::posting_account(
                 account_filter.ok_or_else(|| {
                     failed("reconciliation_selection", "missing selected account")
                 })?,
                 &ctx.historical.schema,
+                "reconciliation_selection",
             )?;
             let control = replay_trial_balance(
                 control_certificate,

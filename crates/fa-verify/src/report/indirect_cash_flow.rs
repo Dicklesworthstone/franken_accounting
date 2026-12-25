@@ -544,11 +544,19 @@ pub(super) fn replay(
         ));
     }
     let cash_ids: BTreeSet<_> = ledger.accounts.iter().map(|a| a.id).collect();
+    // An account that became a summary belongs to the complete detail while it
+    // still has an amount.
+    let promoted =
+        roll_forward::promoted_with_amounts(source.schema, &ledger.units, source.source_rows);
     let accounts: Vec<_> = source
         .schema
         .accounts
         .iter()
-        .filter(|(id, a)| a.is_leaf && (1..=5).contains(&a.account_type) && !cash_ids.contains(id))
+        .filter(|(id, a)| {
+            (a.is_leaf || promoted.contains(id))
+                && (1..=5).contains(&a.account_type)
+                && !cash_ids.contains(id)
+        })
         .map(|(&id, _)| id)
         .collect();
     if accounts.len() > 4096 {

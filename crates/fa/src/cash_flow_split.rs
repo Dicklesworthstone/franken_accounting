@@ -284,12 +284,13 @@ fn build(
     let cash: BTreeSet<_> = definition.cash_accounts.iter().copied().collect();
     for account in source.accounts() {
         checkpoint()?;
+        // The ledger detail holds only accounts with entries of their own:
+        // posting leaves, and accounts that became summaries later.
         if !cash.contains(&account.id)
-            || !account.is_leaf
             || ![AccountType::ASSET.0, AccountType::LIABILITY.0].contains(&account.account_type)
         {
             return Err(invalid(
-                "cash splits require exactly the selected asset or overdraft leaves",
+                "cash splits require exactly the selected asset or overdraft accounts",
             )
             .into());
         }

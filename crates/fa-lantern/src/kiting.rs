@@ -263,13 +263,11 @@ fn prepare<'a>(
                 snapshot
                     .accounts
                     .get(&leg.account_ref)
-                    .is_none_or(|account| {
-                        !account.is_leaf || account.account_type != AccountType::ASSET.0
-                    })
+                    .is_none_or(|account| account.account_type != AccountType::ASSET.0)
             })
         {
             return Err(invalid(
-                "bank transfers require equal positive same-unit amounts on opposite leaf cash-asset legs; source is ledger credit and destination ledger debit",
+                "bank transfers require equal positive same-unit amounts on opposite cash-asset legs; source is ledger credit and destination ledger debit",
             ));
         }
         let unit = book

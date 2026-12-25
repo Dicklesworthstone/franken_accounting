@@ -3141,14 +3141,12 @@ pub fn reconcile_asset_register<V: Vfs + Clone>(
         crate::genesis::read_book_spec_at(db, at)?.ok_or_else(|| corrupt("book is absent"))?;
     let unit = spec.base_unit;
 
-    // Collect every Asset leaf account from the chart at `at`.
+    // Every account of the chart at `at`. A posting account that became a
+    // summary keeps its amounts; any other summary has none and drops out below.
     let mut accounts_by_vid: BTreeMap<VId, AccountRow> = BTreeMap::new();
     for row in crate::op_witness::vertices_at(db, at)? {
         if row.labels.contains(&label::ACCOUNT) {
-            let acc = AccountRow::decode(&row)?;
-            if acc.is_leaf {
-                accounts_by_vid.insert(row.vid, acc);
-            }
+            accounts_by_vid.insert(row.vid, AccountRow::decode(&row)?);
         }
     }
 

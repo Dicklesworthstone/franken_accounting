@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa_journal::KernelError;
+use fa_journal::chart::AccountEffectivity;
 use fa_journal::genesis::BookContext;
 use fa_journal::rows::AccountRow;
 use fa_model::symbols::label;
@@ -233,15 +234,19 @@ fn explain_balance_inner<V: asupersync::fs::Vfs + Clone>(
     // The account is resolved at the same coordinate: one created later is
     // refused like a period created later, never described with its
     // present-day metadata.
-    let account_row = db
+    let account_vertex = db
         .vertex_at(account, seq)?
         .filter(|r| r.labels.contains(&label::ACCOUNT))
-        .map(|r| AccountRow::decode(&r))
-        .transpose()?
         .ok_or_else(|| {
             RegisterError::Missing(Box::new(fa_journal::Refusal::unknown_account(account, seq)))
         })?;
-    if !account_row.is_leaf {
+    let account_row = AccountRow::decode(&account_vertex)?;
+    // An account that became a summary later keeps its own entries.
+    if !account_row.is_leaf
+        && AccountEffectivity::decode_from_row(&account_vertex)?
+            .promoted_on
+            .is_none()
+    {
         return Err(RegisterError::InvalidSelection(format!(
             "account `{}` is a summary; explain a leaf account's balance",
             account_row.code

@@ -1,7 +1,8 @@
 //! Mechanical fiscal-year close and incremental reclose (plan §7.5).
 //!
-//! The intrinsic YearEndClose computation closes Revenue/Expense leaves
-//! to their journaled Equity destinations. Version 1 retains its native
+//! The intrinsic YearEndClose computation closes Revenue/Expense leaves, and
+//! former leaves that became summaries and still have amounts, to their
+//! journaled Equity destinations. Version 1 retains its native
 //! base-currency format; version 2 transfers the exact native and functional
 //! carrying amounts of committed source valuations. Version 3 additionally
 //! preserves each source Fund value, including offsetting fund balances.
@@ -720,7 +721,10 @@ fn route_account<'a>(
         .get(&account)
         .ok_or_else(|| unsupported("a closing route names an unknown account"))?;
     let kind = AccountType(row.account_type);
-    if (require_posting && !row.is_leaf)
+    // An income or expense account that became a summary still gives up the
+    // balance of the entries it keeps. Nothing new goes to an Equity one.
+    let posting = row.is_leaf || (nominal && chart.is_promoted(account));
+    if (require_posting && !posting)
         || (nominal && !kind.is_flow())
         || (!nominal && kind != AccountType::EQUITY)
     {
@@ -1475,12 +1479,14 @@ fn observe<V: Vfs + Clone>(
     let mut bound_unrouted = BTreeSet::new();
     for ((account, unit, entity, fund), cell) in balances {
         let row = &chart.accounts()[&account];
-        let inactive = !row.is_leaf
-            || !chart
-                .account_effectivity(account)
-                .unwrap_or_default()
-                .is_effective_at(end);
-        if inactive && !cell.total.is_zero() {
+        let effective = chart
+            .account_effectivity(account)
+            .unwrap_or_default()
+            .is_effective_at(end);
+        let inactive = !row.is_leaf || !effective;
+        // An account that became a summary closes the balance it kept.
+        let closable = effective && (row.is_leaf || chart.is_promoted(account));
+        if !closable && !cell.total.is_zero() {
             return Ok(Err(unsupported(format!(
                 "nominal account {} has a nonzero fiscal-year balance at carrying value but is not a posting leaf effective at fiscal-year end",
                 row.code,

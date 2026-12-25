@@ -229,11 +229,18 @@ pub(super) fn replay(
             "portfolio historical chart exceeds 1000000 accounts",
         ));
     }
+    // Accounts that became summaries later and still have rows of their own.
+    let retained: BTreeSet<u128> = control_rows
+        .iter()
+        .map(|row| row.account)
+        .chain(aging.totals.iter().map(|total| total.account))
+        .filter(|id| schema.promoted_accounts.contains(id))
+        .collect();
     let selected: BTreeSet<u128> = match &certificate.scope {
         AgingPortfolioScope::AllPosting => {
             let mut ids = BTreeSet::new();
             for (&id, account) in &schema.accounts {
-                if account.is_leaf {
+                if account.is_leaf || retained.contains(&id) {
                     if ids.len() == MAX_ACCOUNTS {
                         return Err(failed(
                             "bounded_input",
@@ -253,7 +260,11 @@ pub(super) fn replay(
                 ));
             }
             for id in accounts {
-                if !schema.accounts.get(id).is_some_and(|a| a.is_leaf) {
+                if !schema
+                    .accounts
+                    .get(id)
+                    .is_some_and(|a| a.is_leaf || schema.promoted_accounts.contains(id))
+                {
                     return Err(failed(
                         "portfolio_selection",
                         "portfolio selects an absent or summary account",
@@ -273,8 +284,11 @@ pub(super) fn replay(
     }
     // Partition complete source rows once. Even unselected rows must refer to
     // real posting accounts and registered units; selection is not validation.
-    let leaf = |id: u128, unit: u32| -> Result<(), ReportError> {
-        if !schema.accounts.get(&id).is_some_and(|a| a.is_leaf)
+    let posting = |id: u128, unit: u32| -> Result<(), ReportError> {
+        if !schema
+            .accounts
+            .get(&id)
+            .is_some_and(|a| a.is_leaf || retained.contains(&id))
             || units.binary_search(&unit).is_err()
         {
             return Err(failed(
@@ -286,7 +300,7 @@ pub(super) fn replay(
     };
     let mut controls: BTreeMap<u128, BTreeMap<u32, ReportRow>> = BTreeMap::new();
     for row in control_rows {
-        leaf(row.account, row.unit)?;
+        posting(row.account, row.unit)?;
         if controls
             .entry(row.account)
             .or_default()
@@ -298,7 +312,7 @@ pub(super) fn replay(
     }
     let mut opens: BTreeMap<u128, BTreeMap<u32, VerifiedAgingAmounts>> = BTreeMap::new();
     for total in aging.totals {
-        leaf(total.account, total.unit_id)?;
+        posting(total.account, total.unit_id)?;
         if opens
             .entry(total.account)
             .or_default()
@@ -309,15 +323,15 @@ pub(super) fn replay(
         }
     }
     for cell in &aging.cells {
-        leaf(cell.account, cell.unit_id)?;
+        posting(cell.account, cell.unit_id)?;
     }
     for item in &aging.items {
-        leaf(item.item.account, item.item.unit_id)?;
+        posting(item.item.account, item.item.unit_id)?;
     }
     let mut accounts = Vec::with_capacity(selected.len());
     let mut uncovered_accounts = Vec::new();
     for (&id, declared) in &schema.accounts {
-        if !declared.is_leaf {
+        if !(declared.is_leaf || retained.contains(&id) || selected.contains(&id)) {
             continue;
         }
         let account = open_items::account(id, schema)?;
@@ -847,5 +861,152 @@ mod tests {
         .expect("AllPosting at exact MAX_ACCOUNTS leaves with summary headers must verify");
         assert_eq!(verified_all.accounts.len(), MAX_ACCOUNTS);
         assert!(verified_all.uncovered_accounts.is_empty());
+    }
+
+    #[test]
+    fn a_promoted_account_belongs_to_the_portfolio_while_it_has_rows() {
+        const USD: u32 = 1;
+        // 1 takes postings; 2 and 3 became summaries, only 2 has an amount; 4
+        // never took a posting.
+        let mut schema = metadata::Schema::default();
+        for (id, is_leaf) in [(1, true), (2, false), (3, false), (4, false)] {
+            schema.accounts.insert(
+                id,
+                metadata::Account {
+                    code: format!("{id}000"),
+                    name: format!("Account {id}"),
+                    account_type: 1,
+                    normal_balance: 0,
+                    is_leaf,
+                    unit_policy: -1,
+                    limit: None,
+                    created_at: 1,
+                },
+            );
+        }
+        schema.promoted_accounts.extend([2, 3]);
+        let control = |id: u128| ReportRow {
+            account: id,
+            code: format!("{id}000"),
+            name: format!("Account {id}"),
+            account_type: 1,
+            unit: USD,
+            debits: 5,
+            credits: 5,
+            debits_pending: 0,
+            credits_pending: 0,
+        };
+        let check = |scope: AgingPortfolioScope,
+                     printed: &[u128],
+                     uncovered: &[u128],
+                     controls: Vec<ReportRow>| {
+            let expected = VerifiedAgingPortfolio {
+                book_id: [1; 16],
+                scope: scope.clone(),
+                known_at: 2,
+                effective_through: 20_500,
+                upper_bounds: Vec::new(),
+                accounts: printed
+                    .iter()
+                    .map(|&id| VerifiedAgingPortfolioAccount {
+                        account: open_items::account(id, &schema).unwrap(),
+                        rows: controls
+                            .iter()
+                            .filter(|row| row.account == id)
+                            .map(|row| VerifiedAgingReconciliationRow {
+                                unit_id: USD,
+                                posted_debits: row.debits,
+                                posted_credits: row.credits,
+                                pending_debits: 0,
+                                pending_credits: 0,
+                                open_debits: 0,
+                                open_credits: 0,
+                                open_item_count: 0,
+                                posted_net: 0,
+                                open_net: 0,
+                                difference: 0,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                uncovered_accounts: uncovered
+                    .iter()
+                    .map(|&id| open_items::account(id, &schema).unwrap())
+                    .collect(),
+                aging_certificate_digest: [3; 32],
+                control_certificate_digest: [4; 32],
+            };
+            let output = encode(&expected);
+            replay(
+                &Certificate {
+                    scope,
+                    aging: &[],
+                    control: &[],
+                    output: &output,
+                    digest: [5; 32],
+                },
+                &aging::Certificate {
+                    source: &[],
+                    effective_through: 20_500,
+                    upper_bounds: Vec::new(),
+                    output: &[],
+                    digest: [3; 32],
+                },
+                [4; 32],
+                &schema,
+                VerifiedAging {
+                    book_id: [1; 16],
+                    known_at: 2,
+                    effective_through: 20_500,
+                    account_filter: None,
+                    source_certificate_digest: [2; 32],
+                    bands: vec![VerifiedAgingBand {
+                        lower_inclusive: 0,
+                        upper_inclusive: None,
+                    }],
+                    items: Vec::new(),
+                    cells: Vec::new(),
+                    totals: Vec::new(),
+                },
+                controls,
+                &[USD],
+            )
+            .map(|(report, _)| assert_eq!(report, expected))
+            .map_err(|error| error.predicate)
+        };
+        let all = AgingPortfolioScope::AllPosting;
+        let selected = |ids: &[u128]| AgingPortfolioScope::Selected(ids.to_vec());
+        let rows = || vec![control(1), control(2)];
+        assert_eq!(check(all.clone(), &[1, 2], &[], rows()), Ok(()));
+        let wrong: [(&[u128], &[u128]); 4] = [
+            (&[1], &[]),
+            (&[1], &[2]),
+            (&[1, 2, 3], &[]),
+            (&[1, 2], &[3]),
+        ];
+        for (printed, uncovered) in wrong {
+            assert_eq!(
+                check(all.clone(), printed, uncovered, rows()),
+                Err("report_recomputation"),
+                "{printed:?} {uncovered:?}"
+            );
+        }
+        // A selection that leaves the account out has to say so.
+        assert_eq!(check(selected(&[1]), &[1], &[2], rows()), Ok(()));
+        assert_eq!(
+            check(selected(&[1]), &[1], &[], rows()),
+            Err("report_recomputation")
+        );
+        // A named one is reported even without an amount.
+        assert_eq!(check(selected(&[2, 3]), &[2, 3], &[1], rows()), Ok(()));
+        // An account that never took a posting has no place in either source.
+        assert_eq!(
+            check(selected(&[4]), &[4], &[1, 2], rows()),
+            Err("portfolio_selection")
+        );
+        assert_eq!(
+            check(all, &[1], &[], vec![control(1), control(4)]),
+            Err("portfolio_sources")
+        );
     }
 }

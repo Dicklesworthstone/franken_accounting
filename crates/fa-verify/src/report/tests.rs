@@ -643,13 +643,52 @@ mod temporal;
 // Hand-written definition and expected output, without the producer evaluator
 // or this verifier's statement fold. The extra unit is deliberately all zero.
 fn native_statement_fixture(amount: i128, omit_mapping: bool) -> (Vec<u8>, SignedCheckpoint) {
+    let mappings = [
+        ("1000", "Cash", 1, true, "assets"),
+        ("3000", "Equity", 3, true, "equity"),
+    ];
+    let printed = if omit_mapping { 1 } else { 2 };
+    native_statement_fixture_with(amount, &[], &mappings[..printed])
+}
+
+// The same statement after `controls` (schema-change kind and body) were
+// recorded, with the printed accounts as (code, name, type, posting, line).
+fn native_statement_fixture_with(
+    amount: i128,
+    controls: &[(u16, Vec<u8>)],
+    mappings: &[(&str, &str, u8, bool, &str)],
+) -> (Vec<u8>, SignedCheckpoint) {
     let mut records = schema();
     records.push(record(1, 3, 10, b"jan", 100, None, None, None));
     records.push(record(1, 4, 40, b"feb", 200, None, None, None));
-    records.push(record(1, 5, 10, b"later-knowledge", 50, None, None, None));
+    let mut known_at = 4;
+    for (kind, body) in controls {
+        known_at += 1;
+        let key = known_at.to_string();
+        records.push(record(
+            17,
+            known_at,
+            0,
+            key.as_bytes(),
+            0,
+            Some((*kind, body)),
+            None,
+            None,
+        ));
+    }
+    records.push(record(
+        1,
+        known_at + 1,
+        10,
+        b"later-knowledge",
+        50,
+        None,
+        None,
+        None,
+    ));
     let (tb, anchor) = bundle(
         &records,
-        4,
+        known_at,
         Selection::Periods(vec!["P2".into()]),
         &rows(300, 0),
     );
@@ -703,7 +742,7 @@ fn native_statement_fixture(amount: i128, omit_mapping: bool) -> (Vec<u8>, Signe
         .u16(0)
         .fixed(&BOOK)
         .fixed(&[0; 16])
-        .u64(4)
+        .u64(known_at)
         .bytes(b"test-balance")
         .u32(1)
         .fixed(&definition_digest)
@@ -730,20 +769,14 @@ fn native_statement_fixture(amount: i128, omit_mapping: bool) -> (Vec<u8>, Signe
                 .i128(if nonzero { 100 } else { 0 });
         }
     }
-    output.count(if omit_mapping { 1 } else { 2 });
-    for (code, name, typ, line) in [
-        ("1000", "Cash", 1, "assets"),
-        ("3000", "Equity", 3, "equity"),
-    ] {
-        if omit_mapping && typ == 3 {
-            continue;
-        }
+    output.count(mappings.len());
+    for (code, name, typ, posting, line) in mappings {
         output
             .u128(account_id(code))
             .bytes(code.as_bytes())
             .bytes(name.as_bytes())
-            .u8(typ)
-            .u8(1)
+            .u8(*typ)
+            .u8(u8::from(*posting))
             .bytes(line.as_bytes());
     }
     let mut cert = Writer::default();
@@ -753,7 +786,7 @@ fn native_statement_fixture(amount: i128, omit_mapping: bool) -> (Vec<u8>, Signe
         .bytes(b"fa:statement:v1")
         .fixed(&BOOK)
         .fixed(&[0; 16])
-        .u64(4)
+        .u64(known_at)
         .u8(2)
         .bytes(&definition.buf)
         .count(1)
@@ -829,6 +862,60 @@ fn native_statement_uses_recipient_units_comparatives_and_authenticated_mappings
                 .unwrap_err()
                 .predicate,
             "report_recomputation"
+        );
+    }
+}
+
+#[test]
+fn a_statement_carries_a_promoted_account_only_while_it_has_an_amount() {
+    let opened = |code: &str| {
+        let mut body = Writer::default();
+        body.bytes(code.as_bytes())
+            .bytes(b"Reserve")
+            .u8(3)
+            .u8(1)
+            .u8(1)
+            .fixed(&1i64.to_le_bytes())
+            .u8(0) // no parent
+            .u8(0) // no limit
+            .i32(0)
+            .u8(0); // no end date
+        (2, body.buf)
+    };
+    let promoted = |code: &str| {
+        let mut body = Writer::default();
+        body.bytes(code.as_bytes()).i32(50);
+        (4, body.buf)
+    };
+    // 3000 has the equity of both columns and becomes a summary; 3100 becomes
+    // one without ever having had an entry.
+    let controls = [opened("3100"), promoted("3000"), promoted("3100")];
+    let cash = ("1000", "Cash", 1, true, "assets");
+    let equity = ("3000", "Equity", 3, false, "equity");
+    let verify = |mappings: &[(&str, &str, u8, bool, &str)]| {
+        let (bytes, anchor) = native_statement_fixture_with(300, &controls, mappings);
+        verify_report_with_units(&bytes, &[], None, None, Some(&[1, 7]), |_, _| Ok(anchor))
+    };
+    let statement = verify(&[cash, equity]).unwrap().statement.unwrap();
+    assert_eq!(statement.lines[2].amounts, [300, 100]);
+    assert_eq!(statement.lines[4].amounts, [0, 0]);
+    let printed: Vec<_> = statement
+        .mappings
+        .iter()
+        .map(|a| (a.code.as_str(), a.is_leaf))
+        .collect();
+    assert_eq!(printed, [("1000", true), ("3000", false)]);
+    for wrong in [
+        // It is missing, still called a posting account, or printed although
+        // nothing was ever posted to it.
+        vec![cash],
+        vec![cash, ("3000", "Equity", 3, true, "equity")],
+        vec![cash, equity, ("3100", "Reserve", 3, false, "equity")],
+    ] {
+        assert_eq!(
+            verify(&wrong).unwrap_err().predicate,
+            "report_recomputation",
+            "{wrong:?}"
         );
     }
 }

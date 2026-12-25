@@ -174,13 +174,7 @@ pub(super) fn replay(
     releases: &BTreeMap<usize, u64>,
 ) -> Result<(VerifiedBalanceExplanation, Vec<u8>), ReportError> {
     schema.period_kind(period)?;
-    let account_row = open_items::account(account, schema)?;
-    if !account_row.is_leaf {
-        return Err(failed(
-            "account_metadata",
-            "balance explanations require a historical leaf account",
-        ));
-    }
+    let account_row = open_items::posting_account(account, schema, "account_metadata")?;
     if let super::OpenItemUnitPolicy::Single(unit) = account_row.unit_policy
         && units.binary_search(&unit).is_err()
     {

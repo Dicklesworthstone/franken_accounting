@@ -134,6 +134,23 @@ pub(super) fn account(
     })
 }
 
+/// The account of a report on one account's own entries: a posting account, or
+/// one that became a summary later and keeps the entries it had.
+pub(super) fn posting_account(
+    id: u128,
+    schema: &metadata::Schema,
+    predicate: &'static str,
+) -> Result<VerifiedOpenItemAccount, ReportError> {
+    let row = account(id, schema)?;
+    if !(row.is_leaf || schema.promoted_accounts.contains(&id)) {
+        return Err(failed(
+            predicate,
+            format!("account `{}` never was a posting account", row.code),
+        ));
+    }
+    Ok(row)
+}
+
 /// Each root owns its entire reversal chain. Walking roots once avoids the
 /// quadratic repeated-ancestry scan, and the visited set rejects cycles.
 fn timelines(
