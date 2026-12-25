@@ -102,7 +102,7 @@ const PROCEDURES: [&str; 12] = [
 
 /// The words of a typed command. Single quotes keep a word with spaces
 /// together, as in a shell; there is no other quoting.
-fn words(command: &str) -> Vec<String> {
+pub(super) fn words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quoted = false;
@@ -165,7 +165,7 @@ fn leg(side: &str, account: &str, cents: i64) -> String {
 }
 
 /// `key` in an event's data, or in an object itself.
-fn field<'a>(value: &'a Json, key: &str) -> &'a Json {
+pub(super) fn field<'a>(value: &'a Json, key: &str) -> &'a Json {
     value
         .get("data")
         .and_then(|data| data.get(key))
@@ -180,7 +180,7 @@ fn word(value: &Json, key: &str) -> String {
         .to_string()
 }
 
-fn list<'a>(value: &'a Json, key: &str) -> &'a [Json] {
+pub(super) fn list<'a>(value: &'a Json, key: &str) -> &'a [Json] {
     field(value, key).as_arr().unwrap_or_default()
 }
 

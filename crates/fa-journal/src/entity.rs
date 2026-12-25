@@ -15,8 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa_model::{LEGAL_ENTITY_DIMENSION, LegPayload};
+use fa_model::{EventSpec, LEGAL_ENTITY_DIMENSION, LegPayload, entity_value_vid, legal_entity_vid};
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
+use fgdb_types::VId;
 
 use crate::genesis::BookSpec;
 use crate::refusal::{KernelError, Refusal, Why, code, exit};
@@ -184,6 +185,96 @@ pub fn document_entity(
         )),
         None => Ok(codes.first().map(|code| (*code).to_string())),
     }
+}
+
+const EVENT_LAW: &str = "plan §4.1 (LegalEntity; an Event names its agents), §10.3 (a rule's entry posts for the company its event names); FA-INV-01 per-entity";
+
+/// The participant that says an event happened to the book's company `code`
+/// (bead fa-ghl7): that legal entity itself, which the book declared.
+pub fn event_participant(spec: &BookSpec, code: &str) -> Result<VId, Refusal> {
+    let codes: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+    if codes.contains(&code) {
+        return Ok(legal_entity_vid(spec.book_id, code));
+    }
+    Err(if codes.is_empty() {
+        Refusal::new(
+            code::ENTITY_UNDECLARED,
+            exit::REFUSAL,
+            format!(
+                "the event names legal entity `{code}`, but this book declares no legal entities"
+            ),
+            EVENT_LAW,
+            "record the event without a legal entity: the whole book is one company",
+        )
+    } else {
+        Refusal::new(
+            code::ENTITY_UNDECLARED,
+            exit::REFUSAL,
+            format!(
+                "the event names legal entity `{code}`, which is none of this book's entities ({})",
+                codes.join(", ")
+            ),
+            EVENT_LAW,
+            format!(
+                "name the company the event happened to, one of {}",
+                codes.join(", ")
+            ),
+        )
+        .or_field_change(
+            "entity",
+            codes.iter().map(|code| (*code).to_string()).collect(),
+        )
+    })
+}
+
+/// The legal entity every leg of an entry derived from `event` posts for, as
+/// a leg's dimension value (bead fa-ghl7): the one declared company the event
+/// names. `None` in a book of at most one company, whose legs need not name
+/// it. An event that names no company of the book, or several, is refused:
+/// which one it happened to is a fact, and no rule may choose it.
+pub fn event_posting_entity(spec: &BookSpec, event: &EventSpec) -> Result<Option<VId>, Refusal> {
+    if spec.entities.len() < 2 {
+        return Ok(None);
+    }
+    let named: Vec<&str> = spec
+        .entities
+        .iter()
+        .map(|entity| entity.code.as_str())
+        .filter(|code| {
+            event
+                .participants
+                .contains(&legal_entity_vid(spec.book_id, code))
+        })
+        .collect();
+    if let [only] = named[..] {
+        return Ok(Some(entity_value_vid(spec.book_id, only)));
+    }
+    let codes: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+    Err(Refusal::new(
+        code::CANON_RULE,
+        exit::REFUSAL,
+        if named.is_empty() {
+            format!(
+                "event {} does not say which of this book's companies it happened to ({}), so no rule can post it",
+                event.code,
+                codes.join(", ")
+            )
+        } else {
+            format!(
+                "event {} names {} of this book's companies ({}), and a rule's entry posts for one",
+                event.code,
+                named.len(),
+                named.join(", ")
+            )
+        },
+        EVENT_LAW,
+        format!(
+            "record the event under a new code with the one company it happened to: `fa event record --code <new code> --kind {} --occurred-on {} --entity <{}> --evidence <oid>`; an entry between two companies is posted with `fa post --intent <file>`",
+            event.kind.name(),
+            event.occurred_on.render(),
+            codes.join("|")
+        ),
+    ))
 }
 
 /// The per-`(unit, entity)` balance law (FA-INV-01 `per-entity`): `Ok(None)`

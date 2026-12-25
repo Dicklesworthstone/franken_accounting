@@ -522,6 +522,87 @@ fn certified_weighted_lots_replay_and_verify_offline_across_cost_only_relief_and
     Ok(())
 }
 
+/// A sale applies its shares and its cost to the lots it draws on. Shares are
+/// not money, so the statement in the book's currency stays checkable by an
+/// outsider after the sale, and after its reversal.
+#[test]
+fn a_statement_in_the_book_currency_verifies_offline_after_a_sale_and_its_reversal()
+-> std::io::Result<()> {
+    let (dir, book, evidence) = setup("WeightedAverage")?;
+    // $120 of cash went into 20 shares, and half of their cost has left.
+    let sale = dispose(&book, &evidence, "2026-03-15", "sale");
+    for (name, assets) in [("sold", "-60.00 USD"), ("undone", "0.00 USD")] {
+        if name == "undone" {
+            ok(
+                &book,
+                "reverse the sale",
+                &["reverse", &sale, "--reason", "WrongAmount", "--json"],
+            );
+        }
+        let out = ok(
+            &book,
+            "certify the balance sheet",
+            &[
+                "statement",
+                "balance-sheet",
+                "--functional",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+                "--json",
+            ],
+        );
+        let lines = out.lines().map(doc).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{out}");
+        let total = arr(&lines[0], "lines")
+            .iter()
+            .find(|line| text(line, "code") == "assets")
+            .expect("a balance sheet has its assets");
+        assert_eq!(arr(total, "amounts"), &[Json::Str(assets.into())], "{name}");
+        ok(
+            &book,
+            "checkpoint",
+            &["checkpoint", "create", "--grant", "witness", "--json"],
+        );
+        let file = |end: &str| dir.join(format!("{name}.{end}")).display().to_string();
+        let (bundle, receipt) = (file("fab"), file("receipt"));
+        let produced = doc(&ok(
+            &book,
+            "produce the statement's bundle",
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &format!("C:{}", text(&lines[1], "oid")),
+                "--out",
+                &bundle,
+                "--receipt-out",
+                &receipt,
+                "--json",
+            ],
+        ));
+        let argv = [
+            "report",
+            &bundle,
+            "--key",
+            text(&produced, "checkpoint_public_key"),
+            "--receipt",
+            &receipt,
+            "--expect",
+            text(&lines[1], "oid"),
+            "--json",
+        ]
+        .map(str::to_string);
+        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+        assert_eq!(
+            offline.exit, 0,
+            "{name}: {}{}",
+            offline.stdout, offline.stderr
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn certification_refuses_advisory_relief_and_unbound_report_selectors() -> std::io::Result<()> {
     let (dir, book, _) = setup("WeightedAverage")?;
@@ -823,6 +904,7 @@ fn attributed_disposal_review_and_retained_schedule_preserve_exact_partition() -
     }
     // 33 shares are left, 20 of them without a cost center. A disposal that
     // names none cannot reach the others, and learns how to.
+    let held = frontier(&book);
     let (code, out, err) = run(
         &book,
         "dispose goods held under a cost center without naming it",
@@ -854,7 +936,7 @@ fn attributed_disposal_review_and_retained_schedule_preserve_exact_partition() -
     for step in ["`fa gl lots --account <code>`", "--dimension"] {
         assert!(text(&short, "fix").contains(step), "{step}: {out}");
     }
-    assert_eq!(frontier(&book), Json::Int(at));
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
     replay(&book, &dir, "attributed", &saved)?;
     let empty = certify(
         &book,

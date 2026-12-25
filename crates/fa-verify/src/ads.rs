@@ -1199,7 +1199,7 @@ fn escaped_format(certificate: &str) -> Result<bool, String> {
 
 /// Decode the writer's canonical proleptic Gregorian date across the signed
 /// day range. Round-tripping rejects invalid dates and alternate spellings.
-fn cutoff_day(text: &str) -> Option<i32> {
+pub(crate) fn cutoff_day(text: &str) -> Option<i32> {
     let (year_month, day) = text.rsplit_once('-')?;
     let (year, month) = year_month.rsplit_once('-')?;
     let year = i64::from(year.parse::<i32>().ok()?);

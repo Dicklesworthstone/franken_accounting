@@ -18,9 +18,13 @@
 //!    logging and refold verification.
 //! 5. A consulting firm's whole year, by `fa` commands alone, closes, ties to
 //!    totals worked out from its papers, and verifies offline (`fa-r8zg.50`).
+//! 6. From every state the ledger accepts, a required task succeeds, or is
+//!    refused with advice that leads to its success (`fa-r8zg.49`).
 
 #[path = "operability/consulting_year.rs"]
 mod consulting_year;
+#[path = "operability/dead_ends.rs"]
+mod dead_ends;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -77,6 +81,16 @@ fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
 #[test]
 fn consulting_firm_year_closes_ties_and_verifies_offline() {
     consulting_year::keep_the_books();
+}
+
+#[test]
+fn required_tasks_succeed_by_following_the_refusals_own_fixes() {
+    dead_ends::finish_every_task();
+}
+
+#[test]
+fn a_planted_dead_end_is_found_and_reduced_to_five_entries() {
+    dead_ends::find_what_is_planted();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

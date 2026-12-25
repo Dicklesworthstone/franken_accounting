@@ -973,11 +973,12 @@ fn authenticated_leaf_promotion_changes_complete_mapping_at_the_known_frontier()
                 Some(result)
             );
         } else {
+            // 5000 has an amount, so a statement without it is not the book's.
             assert_eq!(
                 verify_statement_fixture(&bytes, anchor, trusted_digest)
                     .unwrap_err()
                     .predicate,
-                "statement_partition"
+                "report_recomputation"
             );
         }
     }

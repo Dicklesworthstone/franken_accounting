@@ -4696,6 +4696,16 @@ fn subsequent_supersessions_use_the_target_period_end_even_without_a_close() {
                 "({days} day(s) after prior period {original_period})"
             )));
         }
+        // Without a close the corrections are examined, but nothing can have
+        // been posted after one: the run says that it covered only a part.
+        let coverage = result.coverage.as_ref().unwrap();
+        let fa_lantern::CoverageOutcome::PartlyTested { missing, limits } = &coverage.outcome
+        else {
+            panic!("expected a partly tested run, got {coverage:?}");
+        };
+        assert!(limits.is_empty());
+        let missing: Vec<_> = missing.iter().map(|gap| gap.kind.as_str()).collect();
+        assert_eq!(missing, ["period_transitions"]);
         assert!(
             witness::determinism(&snapshot, &h.book, &procedure)
                 .unwrap()
@@ -7223,6 +7233,10 @@ fn role_populations_are_the_registered_role_consumers() {
         summary.contains(&format!("`{role}` account role"))
             || summary.starts_with(&format!("Accounts holding the `{role}` role "))
             || summary
+                .split(&format!("on accounts holding the `{role}` role"))
+                .skip(1)
+                .any(|rest| !rest.starts_with(|next: char| next.is_alphanumeric()))
+            || summary
                 .split_whitespace()
                 .zip(summary.split_whitespace().skip(1))
                 .any(|(adj, noun)| {
@@ -7234,6 +7248,7 @@ fn role_populations_are_the_registered_role_consumers() {
         "Accounts holding the `suspense` account role when assigned.",
         "Accounts holding the `suspense` role with nonzero residuals.",
         "Entries posted to suspense-role accounts.",
+        "Legs (crediting cash on accounts holding the `suspense` role; no accrual).",
     ] {
         assert!(describes_role(summary, "suspense"), "{summary}");
     }
@@ -7244,6 +7259,7 @@ fn role_populations_are_the_registered_role_consumers() {
         "Accounts holding the suspense role with nonzero residuals.",
         "Accounts tagged `suspense` with nonzero residuals.",
         "Accounts holding the `suspense` roleplay flag.",
+        "Legs on accounts holding the `suspense` roleplay flag.",
         "Use the `suspense` tag to identify accounts.",
         "Entries posted to non-suspense-role accounts.",
         "Entries posted to suspense-role parties.",
@@ -9505,12 +9521,16 @@ fn every_registered_procedure_reports_not_tested_when_its_records_are_absent() {
     );
 
     // Verify canonical encode/decode round-trip of ProcedureCoverageReport.
-    for report in [rp_cov, kit_cov, ponzi_cov] {
+    for (procedure, report) in [
+        ("graph.related_party_exposure", rp_cov),
+        ("graph.kiting", kit_cov),
+        ("graph.ponzi_motif", ponzi_cov),
+    ] {
         let mut w = fa_model::Writer::new();
         report.encode(&mut w);
         let bytes = w.finish().unwrap();
         let mut r = fa_model::Reader::new(&bytes);
-        let decoded = ProcedureCoverageReport::decode(&mut r).unwrap();
+        let decoded = ProcedureCoverageReport::decode(&mut r, procedure).unwrap();
         r.finish().unwrap();
         assert_eq!(&decoded, report);
     }

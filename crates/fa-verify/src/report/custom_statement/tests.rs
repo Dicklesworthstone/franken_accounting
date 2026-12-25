@@ -113,6 +113,7 @@ fn exact(selection: &statement::Selection) -> statement::VerifiedStatement {
         fx_revaluation_basis: None,
         fx_settlement_basis: None,
         fx_settlement_terms: None,
+        fx_carrying_transfer: None,
         year_end_close_basis: None,
         obligation_maturity: None,
         valuation_terms: None,

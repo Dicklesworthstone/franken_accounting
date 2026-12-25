@@ -211,13 +211,24 @@ impl Fixture {
     }
 
     fn post(&self, key: &str, date: &str, side: &str, amount: &str, reference: &str) -> Json {
+        self.post_amount(key, date, side, &format!("{amount} USD"), reference)
+    }
+
+    fn post_amount(
+        &self,
+        key: &str,
+        date: &str,
+        side: &str,
+        amount: &str,
+        reference: &str,
+    ) -> Json {
         let (other_side, other_account) = if side == "debit" {
             ("credit", "4000")
         } else {
             ("debit", "6000")
         };
         let path = self.file(&format!("{key}.json"), &format!(
-            r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"{side}","account":"1000","amount":"{amount} USD","memo":"{reference}"}},{{"side":"{other_side}","account":"{other_account}","amount":"{amount} USD"}}]}}"#));
+            r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"{side}","account":"1000","amount":"{amount}","memo":"{reference}"}},{{"side":"{other_side}","account":"{other_account}","amount":"{amount}"}}]}}"#));
         ok(
             &self.book,
             &["post", "--intent", &path, "--evidence", &self.evidence],
@@ -7786,6 +7797,32 @@ fn warehouse_export_runs_the_hosts_fwc_and_verifies_its_receipt() {
         text(data(&verified), "content_digest"),
         text(data(&exported), "content_digest")
     );
+
+    // The report's coordinate is fixed: opening every period that ends the
+    // year later on takes no day out of the export, new or already verified.
+    assert_eq!(orig_through, "2026-12-31");
+    for period in ["FY2026-P12", "FY2026-A1", "FY2026-CLOSE"] {
+        ok(&f.book, &["period", "open", period]);
+    }
+    let (code, verified) = run_wh(&bin, &["verify", "export", "warehouse", receipt_path_str]);
+    assert_eq!(code, 0, "{}", verified.render());
+    let (code, again) = run_wh(
+        &bin,
+        &[
+            "export",
+            "warehouse",
+            "--connector",
+            "snowflake",
+            "--destination",
+            "analytics.gl.tb",
+            "--report",
+            &cert_oid,
+            "--out",
+            f.dir.join("warehouse-receipt-again.toml").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{}", again.render());
+    assert_eq!(text(data(&again), "effective_through"), orig_through);
 }
 
 #[test]
@@ -7975,27 +8012,31 @@ fn bank_human_writers_and_known_at_reads_refuse_pre_stamp_and_pin_coordinate() {
     assert_eq!(access_events_since(&f.book, before), 0);
 }
 
+/// The bank account is in euros because a book's base currency cannot be
+/// versioned (fa-r8zg.18).
 #[test]
 fn bank_imports_verify_match_and_intake_after_unit_version() {
-    let f = Fixture::new();
-    let posted1 = f.post("sale-1", "2026-03-05", "debit", "10.00", "SALE-1");
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"EUR"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"EUR"},{"code":"6000","name":"Expenses","type":"Expense","unit":"EUR"}]}"#,
+    );
+    let posted1 = f.post_amount("sale-1", "2026-03-05", "debit", "10.00 EUR", "SALE-1");
     let seq_before = integer(data(&posted1), "recorded_at").to_string();
 
-    // Import a pre-cutover ISO-4217 USD bank statement BEFORE `unit version USD`.
+    // Import a pre-cutover ISO-4217 EUR bank statement BEFORE `unit version EUR`.
     let raw1 = format!(
-        "{CSV_HEADER}1,BANK-123,USD,2026-03-31,0.00,10.00,2026-03-05,2026-03-05,CRDT,10.00,Acme,SALE-1\n"
+        "{CSV_HEADER}1,BANK-123,EUR,2026-03-31,0.00,10.00,2026-03-05,2026-03-05,CRDT,10.00,Acme,SALE-1\n"
     );
     let imported1 = f.import("march-1.csv", "csv", &raw1);
     let manifest1 = text(data(&imported1), "manifest_oid").to_string();
     assert_eq!(integer(data(&imported1), "line_count"), 1);
 
-    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Evolve EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(
         &f.book,
         &[
             "unit",
             "version",
-            "USD",
+            "EUR",
             "--scale",
             "4",
             "--effective-from",
@@ -8003,12 +8044,12 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
             "--law",
             "ExactPowerOfTen",
             "--key",
-            "ver-usd-v1",
+            "ver-eur-v1",
         ],
     );
 
     // 1. Pre-cutover bank import MUST still pass `verify_bank_import` and match cleanly
-    //    (never failing with `closure_drift` because `USD@v1` now exists).
+    //    (never failing with `closure_drift` because `EUR@v1` now exists).
     let matched1 = ok_privileged(
         &f.book,
         &[
@@ -8022,7 +8063,7 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
     );
     assert_eq!(integer(data(&matched1), "proposed_count"), 1);
     assert_eq!(integer(data(&matched1), "ambiguous_count"), 0);
-    assert_eq!(text(data(&matched1), "closing_difference"), "0.00 USD@v0");
+    assert_eq!(text(data(&matched1), "closing_difference"), "0.00 EUR@v0");
 
     // Idempotent repeat import of raw1 still recognizes the original manifest.
     let repeat1 = f.import("march-1-repeat.csv", "csv", &raw1);
@@ -8032,11 +8073,11 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
         Some(&Json::Bool(true))
     );
 
-    // 2. A fresh ISO-4217 March 2026 USD bank statement MUST import and match cleanly
-    //    after `unit version USD` (parsing at standard v0 scale, not failing line-unit mismatch).
-    f.post("sale-2", "2026-03-06", "debit", "25.00", "SALE-2");
+    // 2. A fresh ISO-4217 March 2026 EUR bank statement MUST import and match cleanly
+    //    after `unit version EUR` (parsing at standard v0 scale, not failing line-unit mismatch).
+    f.post_amount("sale-2", "2026-03-06", "debit", "25.00 EUR", "SALE-2");
     let raw2 = format!(
-        "{CSV_HEADER}2,BANK-123,USD,2026-03-31,10.00,35.00,2026-03-06,2026-03-06,CRDT,25.00,Beta,SALE-2\n"
+        "{CSV_HEADER}2,BANK-123,EUR,2026-03-31,10.00,35.00,2026-03-06,2026-03-06,CRDT,25.00,Beta,SALE-2\n"
     );
     let imported2 = f.import("march-2.csv", "csv", &raw2);
     let manifest2 = text(data(&imported2), "manifest_oid").to_string();
@@ -8054,10 +8095,10 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
     );
     assert_eq!(integer(data(&matched2), "proposed_count"), 1);
     assert_eq!(integer(data(&matched2), "ambiguous_count"), 0);
-    assert_eq!(text(data(&matched2), "closing_difference"), "0.00 USD@v0");
+    assert_eq!(text(data(&matched2), "closing_difference"), "0.00 EUR@v0");
 
-    // 3. Historical `fa assert-balance --as-known-at <seq_before> --balance "10.00 USD"`
-    //    MUST resolve bare "USD" at seq_before to USD@v0 and record holds=true.
+    // 3. Historical `fa assert-balance --as-known-at <seq_before> --balance "10.00 EUR"`
+    //    MUST resolve bare "EUR" at seq_before to EUR@v0 and record holds=true.
     let asserted = ok(
         &f.book,
         &[
@@ -8069,7 +8110,7 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
             "--as-known-at",
             &seq_before,
             "--balance",
-            "10.00 USD",
+            "10.00 EUR",
         ],
     );
     assert_eq!(
@@ -8079,7 +8120,7 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
         asserted.render()
     );
 
-    // 4. Engagement `adjustment propose` resolves bare "USD" by effective_date:
+    // 4. Engagement `adjustment propose` resolves bare "EUR" by effective_date:
     //    pre-cutover 2026-03-31 accepts scale 2 and rejects 4 fractional digits (exit 2).
     ok(
         &f.book,
@@ -8101,7 +8142,7 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
     );
     let prop_ok = f.file(
         "prop-ok.json",
-        r#"{"effective_date":"2026-03-31","description":"March accrual adjustment","legs":[{"side":"debit","account":"6000","amount":"5.00 USD"},{"side":"credit","account":"1000","amount":"5.00 USD"}]}"#,
+        r#"{"effective_date":"2026-03-31","description":"March accrual adjustment","legs":[{"side":"debit","account":"6000","amount":"5.00 EUR"},{"side":"credit","account":"1000","amount":"5.00 EUR"}]}"#,
     );
     ok(
         &f.book,
@@ -8116,7 +8157,7 @@ fn bank_imports_verify_match_and_intake_after_unit_version() {
     );
     let prop_bad = f.file(
         "prop-bad.json",
-        r#"{"effective_date":"2026-03-31","description":"Invalid pre-cutover 4-decimal adjustment","legs":[{"side":"debit","account":"6000","amount":"5.0001 USD"},{"side":"credit","account":"1000","amount":"5.0001 USD"}]}"#,
+        r#"{"effective_date":"2026-03-31","description":"Invalid pre-cutover 4-decimal adjustment","legs":[{"side":"debit","account":"6000","amount":"5.0001 EUR"},{"side":"credit","account":"1000","amount":"5.0001 EUR"}]}"#,
     );
     let (bad_code, bad_out) = run(
         &f.book,

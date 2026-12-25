@@ -91,7 +91,8 @@ fn schema_record(seq: u64, kind: u16, body: &[u8]) -> Record {
         .bytes(body)
         .count(0)
         .u8(0)
-        .bytes(if kind == 1 { b"chart" } else { b"periods" })
+        // Every control entry has its own key: two of one kind are two entries.
+        .bytes(format!("schema-{seq}").as_bytes())
         .u8(3)
         .u16(if kind == 13 { 13 } else { 1 })
         .fixed(&[0; 32])
@@ -867,6 +868,135 @@ fn quantities_stay_out_of_money_totals_and_only_postable_shapes_are_accepted() {
         let error = quantity(class, name.as_bytes(), &legs).unwrap_err();
         assert_eq!(error.predicate, predicate, "{name}: {error}");
     }
+}
+/// The ledger writes entries by itself: from a rule, a migration, the expiry
+/// sweep and a schedule, each with an origin of its own. A statement in the
+/// book's currency reads every one of them, here at the schema minor that has
+/// an extension list.
+#[test]
+fn entries_the_ledger_wrote_by_itself_replay_in_the_book_currency() {
+    const SCHEDULE: u128 = 77;
+    const TICK: u128 = 78;
+    let origin = |fill: &dyn Fn(&mut Writer)| {
+        let mut w = Writer::default();
+        fill(&mut w);
+        w.buf
+    };
+    let intent = origin(&|w| {
+        w.u8(0).fixed(&[0; 32]).u16(1);
+    });
+    let rule = origin(&|w| {
+        w.u8(1).fixed(&[1; 32]).u128(79).fixed(&[2; 32]);
+    });
+    let migrated = origin(&|w| {
+        w.u8(2).u128(migration::run()).bytes(b"legacy");
+        erasable(w);
+        w.u8(0).u8(0).u8(0).fixed(&[0; 32]);
+    });
+    let sweep = origin(&|w| {
+        w.u8(4).u8(1).fixed(&[3; 32]);
+    });
+    let schedule = origin(&|w| {
+        w.u8(5).u128(SCHEDULE).u8(0).u128(TICK);
+    });
+    let occurrence = origin(&|w| {
+        w.u16(1).u128(SCHEDULE).u64(0).u128(TICK);
+    });
+    // Class 3 releases `target` without legs, class 4 reverses it exactly.
+    let written = |seq: u64,
+                   class: u16,
+                   amount: i128,
+                   origin: &[u8],
+                   target: Option<&Record>,
+                   extension: Option<(u16, &[u8])>| {
+        let mut w = prefix_minor(1, class, 10);
+        let legs = if class == 3 { 0 } else { 2 };
+        w.count(legs);
+        for (code, debit) in [("1000", class != 4), ("3000", class == 4)]
+            .into_iter()
+            .take(legs)
+        {
+            w.u8(u8::from(!debit))
+                .u128(id(code))
+                .u32(0)
+                .i128(amount)
+                .u8(0)
+                .count(0)
+                .u8(0)
+                .count(0);
+        }
+        if class == 3 {
+            w.u8(1).u8(11).count(0);
+        } else {
+            w.u8(0).count(1).u32(0).i128(amount).i128(amount);
+        }
+        w.u8(0).bytes(&seq.to_le_bytes());
+        w.buf.extend_from_slice(origin);
+        w.u128(PRINCIPAL).u8(0).count(0);
+        match (class, target.map(handle)) {
+            (4, Some((identity, digest))) => {
+                w.count(1).u128(identity).fixed(&digest).u8(1).u16(12).u8(0);
+            }
+            (3, Some((identity, digest))) => {
+                w.count(0).u8(1).u8(0).u8(1).u128(identity).fixed(&digest);
+                w.u8(1).u8(2).u64(9);
+            }
+            (2, None) => {
+                w.count(0).u8(1).u8(0).u8(0).u8(0);
+            }
+            _ => {
+                w.count(0).u8(0);
+            }
+        }
+        w.count(0).count(0).count(usize::from(extension.is_some()));
+        if let Some((tag, body)) = extension {
+            w.u16(tag).bytes(body);
+        }
+        finish(w, seq)
+    };
+    let run = migration::body(0, false);
+    let mut records = schema();
+    records.push(written(3, 1, 100, &intent, None, None));
+    records.push(written(4, 1, 20, &rule, None, None));
+    let marker = Some((31, occurrence.as_slice()));
+    records.push(written(5, 1, 30, &schedule, None, marker));
+    let accrual = written(6, 1, 40, &intent, None, None);
+    records.push(accrual.clone());
+    records.push(written(7, 4, 40, &schedule, Some(&accrual), None));
+    let hold = written(8, 2, 7, &intent, None, None);
+    records.push(hold.clone());
+    records.push(written(9, 3, 0, &sweep, Some(&hold), None));
+    records.push(migration::control(10, 0, migration::run(), &run));
+    records.push(written(11, 12, 50, &migrated, None, None));
+    records.push(migration::control(12, 1, migration::run(), &run));
+    let bodies = [(9, run.as_slice())];
+    let at = |known_at| {
+        // The bundle carries the run's body once the cut holds its entries.
+        let (report, _) = replay_migration_fixture(
+            &records,
+            Selection::AsOf(20),
+            known_at,
+            &book(&[]),
+            &[],
+            if known_at < 11 { &[] } else { &bodies },
+        )
+        .unwrap_or_else(|error| panic!("known at {known_at}: {error}"));
+        let cash = report
+            .cells
+            .iter()
+            .filter(|cell| cell.account == id("1000"))
+            .map(|cell| cell.debits - cell.credits)
+            .sum::<i128>();
+        let held = report.pending.iter().map(|cell| cell.debits).sum::<i128>();
+        (cash, held)
+    };
+    assert_eq!(at(3), (100, 0), "a person's entry");
+    assert_eq!(at(4), (120, 0), "the entry a rule derived");
+    assert_eq!(at(5), (150, 0), "the occurrence of a recurring entry");
+    assert_eq!(at(7), (150, 0), "the scheduled reversal of an accrual");
+    assert_eq!(at(8), (150, 7), "a hold");
+    assert_eq!(at(9), (150, 0), "the hold the sweep let expire");
+    assert_eq!(at(12), (200, 0), "a migrated opening balance");
 }
 #[test]
 fn later_effective_release_changes_historical_stock_and_preserves_its_witness() {

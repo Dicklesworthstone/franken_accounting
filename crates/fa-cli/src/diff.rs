@@ -5,8 +5,8 @@
 //! date it carries. An entry dated into an earlier period is listed in the
 //! window it was recorded in, so a reader sees what changed in the books
 //! since a report was run.
-//! A fiscal year expands at the upper endpoint. Both folds then use
-//! those same period codes.
+//! A fiscal year expands at the upper endpoint, and both folds use those
+//! period codes. A period created in between held nothing at the lower one.
 //!
 //! It lists every entry in the window, so it is admitted as a whole-book
 //! read before anything is observed: a token carrying any scope caveat is

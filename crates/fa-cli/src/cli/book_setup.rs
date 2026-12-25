@@ -10,6 +10,7 @@ use fa_time::{DateDay, FiscalCalendar};
 use fgdb_types::VId;
 
 use crate::args::{self, Args, UsageError, nearest};
+use crate::fx::strict_object;
 use crate::json::{self, Json, s};
 use crate::verbs;
 
@@ -73,6 +74,19 @@ pub(super) fn req_str<'a>(doc: &'a Json, key: &str, what: &str) -> Result<&'a st
             "fa robot-docs examples",
         )
     })
+}
+
+/// A text field that may be left out (or null). Any other value is refused:
+/// it would otherwise read as if the author had left the field out.
+pub(super) fn optional_str<'a>(
+    doc: &'a Json,
+    key: &str,
+    what: &str,
+) -> Result<Option<&'a str>, Fail> {
+    match doc.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(_) => req_str(doc, key, what).map(Some),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,12 +211,22 @@ const CUSTOM_CALENDAR_EXAMPLE: &str = "fa book create --name \"My Co\" --calenda
 fn custom_calendar(path: &str, text: &str, adj: u8) -> Result<FiscalCalendar, Fail> {
     let bad = |why: String| usage(format!("--periods {path}: {why}"), CUSTOM_CALENDAR_EXAMPLE);
     let doc = parse_json(path, text)?;
+    let only = |value: &Json, fields: &[&str], what: &str| {
+        strict_object(
+            value,
+            fields,
+            &format!("--periods {path}: {what}"),
+            CUSTOM_CALENDAR_EXAMPLE,
+        )
+    };
+    only(&doc, &["years"], "calendar")?;
     let years = doc
         .get("years")
         .and_then(Json::as_arr)
         .ok_or_else(|| bad("needs a `years` array".into()))?;
     let mut declared = Vec::with_capacity(years.len());
     for (i, year) in years.iter().enumerate() {
+        only(year, &["fiscal_year", "periods"], &format!("years[{i}]"))?;
         let fiscal_year = match year.get("fiscal_year") {
             Some(Json::Int(n)) => i32::try_from(*n)
                 .map_err(|_| bad(format!("years[{i}].fiscal_year {n} is not a year")))?,
@@ -214,6 +238,11 @@ fn custom_calendar(path: &str, text: &str, adj: u8) -> Result<FiscalCalendar, Fa
             .ok_or_else(|| bad(format!("fiscal year {fiscal_year} needs a `periods` array")))?;
         let mut spans = Vec::with_capacity(periods.len());
         for (p, period) in periods.iter().enumerate() {
+            only(
+                period,
+                &["start", "end"],
+                &format!("fiscal year {fiscal_year} period {}", p + 1),
+            )?;
             let day = |field: &str| -> Result<DateDay, Fail> {
                 let text = period.get(field).and_then(Json::as_str).ok_or_else(|| {
                     bad(format!(

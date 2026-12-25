@@ -1374,6 +1374,18 @@ fn cash_flow_expected_inflows_respect_the_schedule_scope() {
             .contains("horizon-end surplus=20")
     );
     assert!(net.findings.is_empty());
+    // The book holds no posting, so only the supplied schedule was tested.
+    for run in [&first, &net] {
+        let coverage = run.coverage.as_ref().unwrap();
+        assert!(
+            matches!(
+                &coverage.outcome,
+                crate::CoverageOutcome::PartlyTested { missing, limits }
+                    if limits.is_empty() && missing.len() == 1
+            ),
+            "{coverage:?}"
+        );
+    }
     assert_ne!(first.parameters_digest, net.parameters_digest);
     let crate::ProcedureDetail::ScheduledCashFlow(first_units) = detail else {
         panic!("missing outflows-first path")

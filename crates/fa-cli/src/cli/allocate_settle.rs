@@ -15,16 +15,17 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::document;
+use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
     Ctx, Fail, Files, Out, admit_allocation, admit_allocation_restore, allocation_review_refusal,
     approve_allocation_review_bytes, approve_settlement_review_bytes, batch_plan,
     build_proposal_from_intent, check_post_planning_options, emit_allocation_reviewed,
-    emit_draft_intent_planned, emit_post_plan, emit_posted, hex, parse_allocation_dimensions,
-    parse_allocation_method, parse_allocation_targets, parse_digest, parse_json, parse_vid,
-    plan_intent_into_draft, read_review_bytes, render_amount, render_proposal_legs, req_str,
-    resolve_unit_on, usage, with_driver_evidence, write_review_file,
+    emit_draft_intent_planned, emit_post_plan, emit_posted, hex, optional_str,
+    parse_allocation_dimensions, parse_allocation_method, parse_allocation_targets, parse_digest,
+    parse_json, parse_vid, plan_intent_into_draft, read_review_bytes, render_amount,
+    render_proposal_legs, req_str, resolve_unit_on, usage, with_driver_evidence, write_review_file,
 };
 
 fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Result<(), Fail> {
@@ -322,6 +323,32 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     ctx.books.admit_current_before_input(args, &capability)?;
     let text = ctx.files.read_text(path)?;
     let doc = parse_json(path, &text)?;
+    strict_object(
+        &doc,
+        &[
+            "source",
+            "source_side",
+            "source_period",
+            "total",
+            "unit",
+            "dimensions",
+            "dims",
+            "effective_date",
+            "effective_period",
+            "idempotency_key",
+            "description",
+            "method",
+            "law",
+            "rounding",
+            "recipient",
+            "residual_account",
+            "brackets",
+            "targets",
+            "evidence",
+        ],
+        "allocation intent",
+        "an allocation has source, source_period (or total and source_side), effective_date, idempotency_key, method and targets: fa robot-docs examples",
+    )?;
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_allocation(book, who, &capability))?;
@@ -335,21 +362,17 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "effective_date: \"YYYY-MM-DD\"",
         )
     })?;
-    let effective_period = doc
-        .get("effective_period")
-        .and_then(Json::as_str)
-        .map(|c| PeriodRef {
+    let effective_period =
+        optional_str(&doc, "effective_period", "allocation intent")?.map(|c| PeriodRef {
             calendar: book_ctx.calendar.id.clone(),
             code: c.to_string(),
         });
     let key = req_str(&doc, "idempotency_key", "allocation intent")?;
-    let description = doc.get("description").and_then(Json::as_str).unwrap_or("");
+    let description = optional_str(&doc, "description", "allocation intent")?.unwrap_or("");
     let method = parse_allocation_method(&doc, book_ctx.book_id)?;
     let dimensions = parse_allocation_dimensions(&doc, "allocation intent", book_ctx.book_id)?;
 
-    let source_period = doc
-        .get("source_period")
-        .and_then(Json::as_str)
+    let source_period = optional_str(&doc, "source_period", "allocation intent")?
         .or_else(|| args.flag("--period"))
         .map(str::to_string);
 
@@ -360,7 +383,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "remove `total` to derive the balance from the journal period, or remove `source_period`/`--period`",
             ));
         }
-        let unit = match doc.get("unit").and_then(Json::as_str) {
+        let unit = match optional_str(&doc, "unit", "allocation intent")? {
             Some(code) => resolve_unit_on(&book, code, effective_date)
                 .or_else(|| book_ctx.units.lookup(code))
                 .ok_or_else(|| {
@@ -369,11 +392,21 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "use a registered unit code such as USD",
                     )
                 })?,
-            None => book_ctx
-                .units
-                .get(book.base_unit())
-                .and_then(|u| resolve_unit_on(&book, &u.code, effective_date))
-                .unwrap_or_else(|| book.base_unit()),
+            // An account kept in one unit is allocated in that unit. Only a
+            // source that may hold several falls back to the base unit.
+            None => {
+                let accounts = book.accounts(&capability)??;
+                let source = accounts.iter().find(|row| row.vid == source_vid);
+                let unit = match source.map(|row| row.unit_policy) {
+                    Some(fa_journal::UnitPolicy::Single(unit)) => unit,
+                    _ => book.base_unit(),
+                };
+                book_ctx
+                    .units
+                    .get(unit)
+                    .and_then(|u| resolve_unit_on(&book, &u.code, effective_date))
+                    .unwrap_or(unit)
+            }
         };
         let parsed =
             parse_allocation_targets(&doc, &book, effective_date, method, unit, &dimensions)?;
@@ -625,6 +658,12 @@ fn parse_settlement_targets(item: &Json, what: &str) -> Result<Vec<(VId, u16)>, 
     let mut out = Vec::with_capacity(arr.len());
     for (i, t) in arr.iter().enumerate() {
         let twhat = format!("{what}.targets[{i}]");
+        strict_object(
+            t,
+            &["entry", "ordinal"],
+            &twhat,
+            "targets: [{\"entry\": \"<32-hex-vid>\", \"ordinal\": 0}]",
+        )?;
         let vid_s = req_str(t, "entry", &twhat)?;
         let vid = parse_vid(vid_s, &format!("{twhat}.entry"))?;
         let ordinal = match t.get("ordinal") {
@@ -991,6 +1030,12 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let mut payments = Vec::with_capacity(payments_arr.len());
         for (i, p) in payments_arr.iter().enumerate() {
             let what = format!("payments[{i}]");
+            strict_object(
+                p,
+                &["payment_leg", "targets"],
+                &what,
+                "payments: [{\"payment_leg\": 0, \"targets\": [{\"entry\": \"<vid>\", \"ordinal\": 0}]}]",
+            )?;
             let payment_leg = parse_payment_leg(p, &what)?;
             let targets = parse_settlement_targets(p, &what)?;
             payments.push(SettlementLegSelection {

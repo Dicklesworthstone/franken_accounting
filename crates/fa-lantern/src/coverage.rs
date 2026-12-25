@@ -6,12 +6,13 @@
 //!   structural window/signal limit was reported.
 //! - [`CoverageOutcome::NotTested`]: one or more required record kinds were
 //!   absent (or below `min_count`), naming what was missing and the exact `fa`
-//!   command that records it. The algorithm does not run and never prints "no
+//!   command that records it. The run has no findings and never prints "no
 //!   findings" or "clean".
 //! - [`CoverageOutcome::PartlyTested`]: the procedure ran over real records,
-//!   subject to explicit structural limits (for example, fixed-stride Ponzi
-//!   windows counted from the earliest subscription date, or an optional signal
-//!   whose facts are absent).
+//!   but the records of one branch are absent (subsequent events without any
+//!   closed period still examine corrections of an earlier period), or the
+//!   algorithm states a limit of its own (fixed-stride Ponzi windows counted
+//!   from the earliest subscription date, an optional signal without facts).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +21,7 @@ use fa_journal::genesis::BookContext;
 use fa_model::limits::MAX_EXTERNAL_ID_BYTES;
 use fa_model::rea::SCHEMA_CHANGE_UPDATE_PARTY_IDENTIFIERS;
 use fa_model::{ControlPayload, DecodeError, PARTY_DIMENSION, Reader, Writer};
+use fa_registry::RegistryError;
 use fa_registry::procedure_coverage::{CoverageMode, ProcedureCoverage, RecordKind};
 use fa_registry::procedures::{EffectiveThrough, Procedure as ProcedureRow};
 use fa_time::PeriodState;
@@ -42,8 +44,16 @@ pub struct MissingRequirement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoverageOutcome {
     Tested,
-    NotTested { missing: Vec<MissingRequirement> },
-    PartlyTested { limits: Vec<String> },
+    /// `missing` is never empty.
+    NotTested {
+        missing: Vec<MissingRequirement>,
+    },
+    /// One of the two lists is not empty: `missing` names a kind of record one
+    /// branch needed, `limits` what the algorithm itself left out.
+    PartlyTested {
+        missing: Vec<MissingRequirement>,
+        limits: Vec<String>,
+    },
 }
 
 /// Coverage facts recorded alongside every live [`crate::ProcedureRun`].
@@ -101,41 +111,46 @@ impl ProcedureCoverageReport {
                     cmds.join(" ; ")
                 ))
             }
-            CoverageOutcome::PartlyTested { limits } => {
-                Some(format!("Partly tested: {}", limits.join("; ")))
+            CoverageOutcome::PartlyTested { missing, limits } => {
+                let reasons: Vec<&str> = missing
+                    .iter()
+                    .map(|m| m.message.as_str())
+                    .chain(limits.iter().map(String::as_str))
+                    .collect();
+                Some(format!("Partly tested: {}", reasons.join("; ")))
             }
         }
     }
 
+    /// The canonical bytes inside a certificate (`fa:procedure-output:v2`).
+    ///
+    /// Only facts are certified: record kinds, how many were required and
+    /// present, and the limits the algorithm stated. A gap's wording and the
+    /// command that fills it stay in `procedure_coverage.toml` and are read
+    /// back from there, so rewording them never breaks the replay of an issued
+    /// certificate.
     pub fn encode(&self, w: &mut Writer) {
         let pairs: Vec<(RecordKind, u64)> = self.examined.iter().map(|(&k, &v)| (k, v)).collect();
         w.list(&pairs, |w, (k, v)| {
             w.u8(k.tag()).u64(*v);
         });
-        match &self.outcome {
-            CoverageOutcome::Tested => {
-                w.u8(0);
-            }
-            CoverageOutcome::NotTested { missing } => {
-                w.u8(1);
-                w.list(missing, |w, m| {
-                    w.u8(m.kind.tag())
-                        .u64(m.required)
-                        .u64(m.observed)
-                        .str(&m.message)
-                        .str(&m.add_command);
-                });
-            }
-            CoverageOutcome::PartlyTested { limits } => {
-                w.u8(2);
-                w.list(limits, |w, s| {
-                    w.str(s);
-                });
-            }
-        }
+        let (tag, missing, limits): (u8, &[MissingRequirement], &[String]) = match &self.outcome {
+            CoverageOutcome::Tested => (0, &[], &[]),
+            CoverageOutcome::NotTested { missing } => (1, missing, &[]),
+            CoverageOutcome::PartlyTested { missing, limits } => (2, missing, limits),
+        };
+        w.u8(tag);
+        w.list(missing, |w, m| {
+            w.u8(m.kind.tag()).u64(m.required).u64(m.observed);
+        });
+        w.list(limits, |w, s| {
+            w.str(s);
+        });
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    /// Read the coverage of a run of `procedure`, whose registered wording
+    /// describes each gap.
+    pub fn decode(r: &mut Reader<'_>, procedure: &str) -> Result<Self, DecodeError> {
         let pairs = r.list(64, "coverage examined", |r| {
             let tag = r.u8("record kind tag")?;
             let kind =
@@ -149,37 +164,77 @@ impl ProcedureCoverageReport {
                 return Err(r.invalid("duplicate coverage record kind"));
             }
         }
-        let outcome = match r.u8("coverage outcome tag")? {
-            0 => CoverageOutcome::Tested,
-            1 => {
-                let missing = r.list(32, "missing requirements", |r| {
-                    let tag = r.u8("missing record kind tag")?;
-                    let kind = RecordKind::from_tag(tag)
-                        .ok_or_else(|| r.invalid("missing record kind tag"))?;
-                    let required = r.u64("required count")?;
-                    let observed = r.u64("observed count")?;
-                    let message = r.str(512, "missing message")?.to_string();
-                    let add_command = r.str(512, "add command")?.to_string();
-                    Ok(MissingRequirement {
-                        kind,
-                        required,
-                        observed,
-                        message,
-                        add_command,
-                    })
-                })?;
-                CoverageOutcome::NotTested { missing }
+        let tag = r.u8("coverage outcome tag")?;
+        let gaps = r.list(64, "missing requirements", |r| {
+            let tag = r.u8("missing record kind tag")?;
+            let kind =
+                RecordKind::from_tag(tag).ok_or_else(|| r.invalid("missing record kind tag"))?;
+            let required = r.u64("required count")?;
+            let observed = r.u64("observed count")?;
+            if observed >= required || examined.get(&kind).copied() != Some(observed) {
+                return Err(r.invalid("a missing record kind contradicts the examined counts"));
             }
-            2 => {
-                let limits = r.list(64, "coverage limits", |r| {
-                    Ok(r.str(1024, "coverage limit")?.to_string())
-                })?;
-                CoverageOutcome::PartlyTested { limits }
-            }
-            _ => return Err(r.invalid("coverage outcome tag")),
+            Ok((kind, required, observed))
+        })?;
+        if gaps.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(r.invalid("missing record kinds are not in canonical order"));
+        }
+        let limits = r.list(64, "coverage limits", |r| {
+            Ok(r.str(1024, "coverage limit")?.to_string())
+        })?;
+        let outcome = match (tag, gaps.is_empty(), limits.is_empty()) {
+            (0, true, true) => CoverageOutcome::Tested,
+            (1, false, true) => CoverageOutcome::NotTested {
+                missing: described(procedure, gaps).map_err(|_| r.invalid("coverage registry"))?,
+            },
+            (2, no_gaps, no_limits) if !(no_gaps && no_limits) => CoverageOutcome::PartlyTested {
+                missing: described(procedure, gaps).map_err(|_| r.invalid("coverage registry"))?,
+                limits,
+            },
+            _ => return Err(r.invalid("coverage outcome")),
         };
         Ok(Self { examined, outcome })
     }
+}
+
+/// Add today's registered wording to certified gaps. A kind this build no
+/// longer requires is still named: the replay, not the reader, decides whether
+/// the certificate holds.
+fn described(
+    procedure: &str,
+    gaps: Vec<(RecordKind, u64, u64)>,
+) -> Result<Vec<MissingRequirement>, RegistryError> {
+    if gaps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registry = ProcedureCoverage::embedded()?;
+    let requirements = registry
+        .get(procedure)
+        .map_or(&[][..], |row| row.requirements.as_slice());
+    Ok(gaps
+        .into_iter()
+        .map(|(kind, required, observed)| {
+            let (message, add_command) = requirements
+                .iter()
+                .find(|requirement| requirement.kind == kind)
+                .map_or_else(
+                    || {
+                        (
+                            format!("too few records of kind {}", kind.as_str()),
+                            "fa procedure list".to_string(),
+                        )
+                    },
+                    |requirement| (requirement.missing.clone(), requirement.add_command.clone()),
+                );
+            MissingRequirement {
+                kind,
+                required,
+                observed,
+                message,
+                add_command,
+            }
+        })
+        .collect())
 }
 
 /// Check authority gates, mandatory effective-date folds, and required account
@@ -387,6 +442,16 @@ pub fn count_record_kinds(
 
     let mut counts = BTreeMap::new();
     counts.insert(RecordKind::Postings, live.len() as u64);
+    counts.insert(
+        RecordKind::PostedEntries,
+        snapshot
+            .entries
+            .iter()
+            .filter(|e| {
+                e.posts() && through.is_none_or(|day| e.entry.proposal.effective_date <= day)
+            })
+            .count() as u64,
+    );
     counts.insert(RecordKind::EntriesWithApprovals, entries_with_approvals);
     counts.insert(RecordKind::EntriesWithDocuments, entries_with_documents);
     counts.insert(
@@ -449,9 +514,13 @@ pub fn evaluate_coverage(
 
     let mut unmet: Vec<MissingRequirement> = Vec::new();
     let mut met_count = 0usize;
+    // Under mode `all`, a gap that is not confined to one branch leaves
+    // nothing tested.
+    let mut whole_gap = false;
     for req in &cov_row.requirements {
         let observed = all_counts.get(&req.kind).copied().unwrap_or(0);
         if observed < req.min_count {
+            whole_gap |= !req.branch;
             unmet.push(MissingRequirement {
                 kind: req.kind,
                 required: req.min_count,
@@ -463,24 +532,21 @@ pub fn evaluate_coverage(
             met_count += 1;
         }
     }
+    // Certified in one order, whatever order the registry declares.
+    unmet.sort_by_key(|gap| gap.kind);
 
-    let outcome = match cov_row.mode {
-        CoverageMode::All => {
-            if unmet.is_empty() {
-                CoverageOutcome::Tested
-            } else {
-                CoverageOutcome::NotTested { missing: unmet }
-            }
-        }
-        CoverageMode::Any => {
-            if met_count == 0 {
-                CoverageOutcome::NotTested { missing: unmet }
-            } else if unmet.is_empty() {
-                CoverageOutcome::Tested
-            } else {
-                let limits = unmet.into_iter().map(|m| m.message).collect();
-                CoverageOutcome::PartlyTested { limits }
-            }
+    let nothing_tested = match cov_row.mode {
+        CoverageMode::All => whole_gap,
+        CoverageMode::Any => met_count == 0,
+    };
+    let outcome = if nothing_tested {
+        CoverageOutcome::NotTested { missing: unmet }
+    } else if unmet.is_empty() {
+        CoverageOutcome::Tested
+    } else {
+        CoverageOutcome::PartlyTested {
+            missing: unmet,
+            limits: Vec::new(),
         }
     };
 

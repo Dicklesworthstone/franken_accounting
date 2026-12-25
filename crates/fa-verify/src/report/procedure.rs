@@ -73,6 +73,7 @@ mod benford_digits;
 pub(super) mod calibration;
 pub(super) mod cash_flow_solvency;
 mod correction_history;
+mod coverage;
 mod cutoff;
 mod different_dates;
 mod duplicates;
@@ -100,6 +101,7 @@ mod wire;
 pub(super) use post_closing::period_transitions;
 
 pub use calibration::VerifiedProcedureCalibration;
+pub use coverage::{VerifiedProcedureCoverage, VerifiedRecordKind};
 pub use parameters::VerifiedProcedureParameters;
 pub use statistic::{VerifiedProcedureFinding, VerifiedProcedureStatistic};
 pub(super) use wire::{decode, recognizes};
@@ -110,7 +112,10 @@ use wire::{candidate, coordinate, cutoff, finding, input_handles, parameters};
 
 const FORMAT: &[u8] = b"fa:procedure-certificate:v1";
 const EXTENDED_FORMAT: &[u8] = b"fa:procedure-certificate:v2";
+/// Issued before a run stated its coverage, and still replayed as it was.
 const OUTPUT_FORMAT: &[u8] = b"fa:procedure-output:v1";
+/// Ends with the cited threshold document, if there is one, and what the run
+/// had to test.
 pub(super) const OUTPUT_FORMAT_V2: &[u8] = b"fa:procedure-output:v2";
 const DIGEST_DOMAIN: &[u8] = b"fa:procedure-certificate-digest:v1";
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -169,6 +174,9 @@ pub struct VerifiedProcedure {
     /// Verified calibration provenance derived from the decision card and any
     /// retained `fa:threshold-card:v1` document (`fa-r8zg.20`).
     pub calibration: VerifiedProcedureCalibration,
+    /// Whether the run had anything to test. `None` for a certificate issued
+    /// before coverage was recorded: nothing is inferred for it.
+    pub coverage: Option<VerifiedProcedureCoverage>,
 }
 
 /// Honest warning attached whenever a retained `FADC` v1 decision card is
@@ -527,14 +535,18 @@ fn inspect_output_decision_card(
     let mut r = Reader::new(tail);
     let card_bytes = r.bytes(MAX_OUTPUT, "procedure.decision_card")?;
     let card_digest = r.fixed::<32>("procedure.decision_card_digest")?;
-    let threshold_card = if output_v2 {
+    let threshold_card = if !output_v2 {
+        r.finish("procedure decision card tail")?;
+        None
+    } else if r.present("procedure.threshold_card_presence")? {
         let doc_kind = r.u8("procedure.threshold_card_kind")?;
         let raw_card = r.bytes(MAX_OUTPUT, "procedure.threshold_card")?;
         Some((doc_kind, raw_card))
     } else {
         None
     };
-    r.finish("procedure decision card tail")?;
+    // What follows in v2 is the coverage. It is compared with the recount, not
+    // read.
     if card_bytes.len() < 6 || &card_bytes[..4] != b"FADC" {
         return Err(failed(
             "procedure_calibration",
@@ -625,7 +637,14 @@ pub(super) fn replay(
     entries: Vec<Entry>,
     registry: &Registry,
 ) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
-    replay_with_receipts(request, book, known_at, entries, registry, None)
+    replay_with_receipts(
+        request,
+        book,
+        known_at,
+        entries,
+        registry,
+        &calibration::ReceiptIndex::unavailable,
+    )
 }
 
 pub(super) fn replay_with_receipts(
@@ -634,7 +653,7 @@ pub(super) fn replay_with_receipts(
     known_at: u64,
     entries: Vec<Entry>,
     registry: &Registry,
-    receipts: Option<&calibration::ReceiptIndex>,
+    receipts: calibration::ReceiptSource<'_>,
 ) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
     if request.book != book || request.known_at != known_at {
         return Err(failed(
@@ -642,21 +661,32 @@ pub(super) fn replay_with_receipts(
             "procedure and native source coordinates differ",
         ));
     }
+    replay_request(request, entries, registry, None, receipts)
+}
+
+fn replay_request(
+    request: &Certificate<'_>,
+    entries: Vec<Entry>,
+    registry: &Registry,
+    intercompany: Option<&intercompany::Context>,
+    receipts: calibration::ReceiptSource<'_>,
+) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
     let output_v2 = request.is_output_v2();
-    let calibration_entries = if output_v2 {
-        entries.clone()
+    // A cited threshold must not have been fitted on the entries it judges.
+    let tested: Vec<[u8; 32]> = if output_v2 {
+        entries.iter().map(|entry| entry.digest).collect()
     } else {
         Vec::new()
     };
     let (mut verified, prefix_output) = recompute_with_format(
-        book,
-        known_at,
+        request.book,
+        request.known_at,
         request.version,
         request.effective_through,
         request.parameters,
         entries,
         registry,
-        None,
+        intercompany,
         None,
         if output_v2 {
             OUTPUT_FORMAT_V2
@@ -664,14 +694,15 @@ pub(super) fn replay_with_receipts(
             OUTPUT_FORMAT
         },
     )?;
-    finalize_decision_card_replay(
+    let output = finalize_decision_card_replay(
         request,
         &mut verified,
         prefix_output,
         registry,
-        &calibration_entries,
+        &tested,
         receipts,
-    )
+    )?;
+    Ok((verified, output))
 }
 
 fn finalize_decision_card_replay(
@@ -679,9 +710,9 @@ fn finalize_decision_card_replay(
     verified: &mut VerifiedProcedure,
     prefix_output: Vec<u8>,
     registry: &Registry,
-    entries: &[Entry],
-    receipts: Option<&calibration::ReceiptIndex>,
-) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
+    tested: &[[u8; 32]],
+    receipts: calibration::ReceiptSource<'_>,
+) -> Result<Vec<u8>, ReportError> {
     if !request.output.starts_with(&prefix_output) {
         return Err(failed(
             "procedure_recomputation",
@@ -691,23 +722,23 @@ fn finalize_decision_card_replay(
     let output_v2 = request.is_output_v2();
     let (card_version, supplied_card, supplied_digest, threshold_card) =
         inspect_output_decision_card(request.output, prefix_output.len(), output_v2)?;
+    if output_v2 && card_version != 2 {
+        return Err(failed(
+            "procedure_calibration",
+            "fa:procedure-output:v2 requires an FADC v2 decision card",
+        ));
+    }
     let (expected_card, calibration) = if let Some((card_kind, raw_card)) = threshold_card {
-        if card_version != 2 {
-            return Err(failed(
-                "procedure_calibration",
-                "fa:procedure-output:v2 requires an FADC v2 decision card",
-            ));
-        }
         calibration::verify_and_rebuild_decision_card(
             verified.book_id,
             &registry.policy_oid,
             verified.parameters,
             verified.version,
             verified.population,
-            entries,
+            tested,
             card_kind,
             raw_card,
-            receipts,
+            &receipts()?,
         )?
     } else {
         match card_version {
@@ -753,21 +784,48 @@ fn finalize_decision_card_replay(
             "procedure decision card or digest differs from independent replay",
         ));
     }
-    let mut output = Writer { buf: prefix_output };
-    output.bytes(&expected_card).fixed(&expected_digest);
-    if let Some((card_kind, raw_card)) = threshold_card {
-        output.u8(card_kind).bytes(raw_card);
-    }
     verified.decision_card = expected_card;
     verified.decision_card_digest = expected_digest;
     verified.calibration = calibration;
+    let mut output = Writer { buf: prefix_output };
+    after_findings(&mut output, verified, threshold_card);
     if output.buf != request.output {
-        return Err(failed(
-            "procedure_recomputation",
-            "procedure population, work, findings, citations, digests or decision card differ from independent replay",
-        ));
+        // Everything before the coverage has already been compared.
+        return Err(match &verified.coverage {
+            Some(coverage) => failed(
+                "procedure_coverage",
+                format!(
+                    "the certificate states other coverage than the journal shows: this run is `{}`",
+                    coverage.outcome()
+                ),
+            ),
+            None => failed(
+                "procedure_recomputation",
+                "procedure population, work, findings, citations, digests or decision card differ from independent replay",
+            ),
+        });
     }
-    Ok((verified.clone(), output.buf))
+    Ok(output.buf)
+}
+
+/// The end of a procedure output: its decision card and, since v2, the cited
+/// threshold document and the coverage.
+fn after_findings(
+    output: &mut Writer,
+    verified: &VerifiedProcedure,
+    threshold_card: Option<(u8, &[u8])>,
+) {
+    output
+        .bytes(&verified.decision_card)
+        .fixed(&verified.decision_card_digest);
+    let Some(coverage) = &verified.coverage else {
+        return;
+    };
+    match threshold_card {
+        Some((kind, card)) => output.u8(1).u8(kind).bytes(card),
+        None => output.u8(0),
+    };
+    coverage.encode(output);
 }
 
 /// The intercompany profile retains literal declaration and leg metadata
@@ -781,7 +839,15 @@ pub(super) fn replay_intercompany(
     registry: &Registry,
     context: &intercompany::Context,
 ) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
-    replay_intercompany_with_receipts(request, book, known_at, entries, registry, context, None)
+    replay_intercompany_with_receipts(
+        request,
+        book,
+        known_at,
+        entries,
+        registry,
+        context,
+        &calibration::ReceiptIndex::unavailable,
+    )
 }
 
 pub(super) fn replay_intercompany_with_receipts(
@@ -791,7 +857,7 @@ pub(super) fn replay_intercompany_with_receipts(
     entries: Vec<Entry>,
     registry: &Registry,
     context: &intercompany::Context,
-    receipts: Option<&calibration::ReceiptIndex>,
+    receipts: calibration::ReceiptSource<'_>,
 ) -> Result<(VerifiedProcedure, Vec<u8>), ReportError> {
     if request.book != book
         || request.known_at != known_at
@@ -803,36 +869,7 @@ pub(super) fn replay_intercompany_with_receipts(
             "intercompany profile or native coordinates differ",
         ));
     }
-    let output_v2 = request.is_output_v2();
-    let calibration_entries = if output_v2 {
-        entries.clone()
-    } else {
-        Vec::new()
-    };
-    let (mut verified, prefix_output) = recompute_with_format(
-        book,
-        known_at,
-        request.version,
-        request.effective_through,
-        request.parameters,
-        entries,
-        registry,
-        Some(context),
-        None,
-        if output_v2 {
-            OUTPUT_FORMAT_V2
-        } else {
-            OUTPUT_FORMAT
-        },
-    )?;
-    finalize_decision_card_replay(
-        request,
-        &mut verified,
-        prefix_output,
-        registry,
-        &calibration_entries,
-        receipts,
-    )
+    replay_request(request, entries, registry, Some(context), receipts)
 }
 
 #[cfg(test)]
@@ -1035,6 +1072,7 @@ fn recompute_with_format(
     };
     let mut grouped_population = Vec::new();
     let mut findings = Vec::new();
+    let mut observed = coverage::Observed::default();
     for entry in &entries {
         if entry.legs.is_empty()
             || matches!(entry.class, 2 | 4)
@@ -1044,6 +1082,7 @@ fn recompute_with_format(
             continue;
         }
         live_entries += 1;
+        observed.posting(entry, registry);
         let finding = match profile {
             VerifiedProcedureParameters::RoundAmounts { round_power } => {
                 let mut round_legs = Vec::new();
@@ -1294,6 +1333,19 @@ fn recompute_with_format(
         findings.push(finding);
         live_legs = legs;
     }
+    let coverage = if output_format == OUTPUT_FORMAT_V2 {
+        Some(observed.report(profile, &entries, registry)?)
+    } else {
+        None
+    };
+    if coverage
+        .as_ref()
+        .is_some_and(VerifiedProcedureCoverage::tested_nothing)
+    {
+        // The pass above still settles the counted work, but a run that had
+        // nothing to test has nothing to report.
+        findings.clear();
+    }
     let statistic_population = match profile {
         VerifiedProcedureParameters::RoundAmounts { .. } => Some(live_legs),
         VerifiedProcedureParameters::PeriodEndTiming { .. }
@@ -1411,35 +1463,34 @@ fn recompute_with_format(
         .u64(comparisons)
         .fixed(&encoded_findings.buf)
         .fixed(&findings_digest);
-    if card_version.is_some() {
-        output.bytes(&decision_card).fixed(&decision_card_digest);
-    }
-    Ok((
-        VerifiedProcedure {
-            procedure: profile.id().into(),
-            version,
-            book_id: book,
-            known_at,
-            effective_through,
-            parameters: profile,
-            population,
-            live_entries,
-            live_legs,
-            comparisons,
-            findings,
-            liquidity_envelopes,
-            parameters_digest,
-            inputs_digest,
-            findings_digest,
-            policy_oid: registry.policy_oid,
-            decision_card,
-            decision_card_digest,
-            calibration: if card_version == Some(1) {
-                VerifiedProcedureCalibration::LegacyV1
-            } else {
-                VerifiedProcedureCalibration::Uncalibrated
-            },
+    let verified = VerifiedProcedure {
+        procedure: profile.id().into(),
+        version,
+        book_id: book,
+        known_at,
+        effective_through,
+        parameters: profile,
+        population,
+        live_entries,
+        live_legs,
+        comparisons,
+        findings,
+        liquidity_envelopes,
+        parameters_digest,
+        inputs_digest,
+        findings_digest,
+        policy_oid: registry.policy_oid,
+        decision_card,
+        decision_card_digest,
+        calibration: if card_version == Some(1) {
+            VerifiedProcedureCalibration::LegacyV1
+        } else {
+            VerifiedProcedureCalibration::Uncalibrated
         },
-        output.buf,
-    ))
+        coverage,
+    };
+    if card_version.is_some() {
+        after_findings(&mut output, &verified, None);
+    }
+    Ok((verified, output.buf))
 }

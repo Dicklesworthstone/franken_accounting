@@ -178,23 +178,11 @@ pub fn recorded_period_states_at<V: asupersync::fs::Vfs + Clone>(
     at: CommitSeq,
     from: DateDay,
 ) -> Result<Vec<(String, fa_time::PeriodState)>, KernelError> {
-    let mut rows = Vec::new();
-    for vid in db.in_neighbours(crate::rows::book_root(), relation::IN_BOOK)? {
-        let Some(row) = db.vertex_at(vid, at)? else {
-            continue;
-        };
-        if !row.labels.contains(&label::PERIOD) {
-            continue;
-        }
-        let period = crate::rows::PeriodRow::decode(&row)?;
-        if period.end > from {
-            rows.push(period);
-        }
-    }
-    rows.sort_by(|a, b| {
-        (a.fiscal_year, a.ordinal, a.code.clone()).cmp(&(b.fiscal_year, b.ordinal, b.code.clone()))
-    });
-    Ok(rows.into_iter().map(|p| (p.code, p.state)).collect())
+    Ok(crate::genesis::list_periods_at(db, at)?
+        .into_iter()
+        .filter(|period| period.end > from)
+        .map(|period| (period.code, period.state))
+        .collect())
 }
 
 /// Human-readable notice required wherever an `open-for-scenario` branch,
@@ -787,6 +775,30 @@ fn conflict_with(row: &VertexRow) -> Refusal {
         ),
         "plan §4.9 (identity is derived; content is bound by proposal_digest)",
         "resubmit the identical record to get its recorded outcome, or use a new name or intent key",
+    )
+}
+
+/// The caller's key already names another intent of this scenario. The caller
+/// knows that intent by its entry, not by the record that holds it.
+fn key_in_use(name: &str, planned: &PlannedIntent) -> Refusal {
+    let held = planned.intent.proposal();
+    let entry = entry_vid(
+        held.book_id,
+        &held.principal_ref.0.to_le_bytes(),
+        &held.idempotency_key,
+    );
+    Refusal::new(
+        code::IDEMPOTENCY_CONFLICT,
+        exit::CONFLICT,
+        format!(
+            "scenario `{name}` already used this key for entry {:032x}, and this intent does not repeat it",
+            entry.0
+        ),
+        "plan §4.9 (identity is derived; content is bound by proposal_digest)",
+        format!(
+            "`fa scenario show {}` shows that entry; repeat its intent unchanged to get the recorded outcome, or give this intent its own key",
+            crate::refusal::command_word(name)
+        ),
     )
 }
 
@@ -1385,10 +1397,8 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
         .find(|planned| planned.intent.proposal().idempotency_key == p.idempotency_key)
     {
         if planned.record != evid {
-            let row = db.vertex(planned.record)?.ok_or_else(|| {
-                KernelError::Corrupt("a scenario batch member's record vanished".into())
-            })?;
-            return Ok(Err(conflict_with(&row)));
+            // A batch planned it; its record carries the batch's identity.
+            return Ok(Err(key_in_use(name, planned)));
         }
         let same = planned.capability == *capability
             && planned.intent.approvals() == intent.approvals()
@@ -1400,10 +1410,7 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
                 _ => planned.intent.proposal().proposal_digest()? == p.proposal_digest()?,
             };
         if !same {
-            let row = db.vertex(evid)?.ok_or_else(|| {
-                KernelError::Corrupt("a scenario intent's record vanished".into())
-            })?;
-            return Ok(Err(conflict_with(&row)));
+            return Ok(Err(key_in_use(name, planned)));
         }
         return Ok(Ok(Checked::Recorded(ScenarioRecorded::new(
             view.vid,
@@ -1523,10 +1530,10 @@ impl Rehearsing {
     }
 
     /// True when the scenario was forked with `--periods open-for-scenario`
-    /// and this period ends on or after the scenario's `--from` date.
+    /// and this period has a day on or after the scenario's `--from` date.
+    /// `period_end` is the day after its last.
     pub(crate) fn opens_period(self, period_end: DateDay) -> bool {
-        self.open_periods_from
-            .is_some_and(|from| period_end >= from)
+        self.open_periods_from.is_some_and(|from| period_end > from)
     }
 
     pub(crate) fn open_periods_from(self) -> Option<DateDay> {

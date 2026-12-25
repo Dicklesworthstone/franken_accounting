@@ -8,135 +8,10 @@ use super::super::{ReportError, failed, metadata, registry, text};
 use super::{BookParameters, add, framed_hash};
 use crate::codec::Reader;
 use crate::envelope::{
-    KIND_IMPORT_RECEIPT, LeafEnvelope, Leg, LegDetails, MAX_ENVELOPE_LIST, MAX_RECORD_BYTES,
-    proposal_after_legs, proposal_leg_details, skip_control, skip_erasable,
+    KIND_IMPORT_RECEIPT, LeafEnvelope, Leg, LegDetails, MAX_ENVELOPE_LIST, proposal_after_legs,
+    proposal_leg_details, skip_control,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-const FX_CARRYING_TRANSFER_EXTENSION: u16 = 45;
-
-/// Extract extension 45 (`fa:fx-carrying-transfer:v1`) directly from an
-/// authenticated entry proposal without duplicating `EntryInfo` fields.
-fn carrying_transfer_extension(proposal: &[u8]) -> Result<Option<&[u8]>, ReportError> {
-    let mut header = Reader::new(proposal);
-    header.u16("entry.major")?;
-    let minor = header.u16("entry.minor")?;
-    if minor < 1 {
-        return Ok(None);
-    }
-    let mut r = proposal_after_legs(proposal)?;
-    if r.present("entry.control")? {
-        skip_control(&mut r)?;
-    }
-    let n = r.count(MAX_ENVELOPE_LIST, 36, "entry.unit_totals")?;
-    for _ in 0..n {
-        r.fixed::<36>("entry.unit_total")?;
-    }
-    if r.present("entry.base_totals")? {
-        r.u32("base_totals.unit")?;
-        r.i128("base_totals.debits")?;
-        r.i128("base_totals.credits")?;
-        r.fixed::<32>("base_totals.law")?;
-        let rn = r.count(MAX_RATES, 32, "base_totals.rates")?;
-        for _ in 0..rn {
-            r.fixed::<32>("base_totals.rate")?;
-        }
-        if r.present("base_totals.residual")? {
-            r.u16("residual.ordinal")?;
-            r.u32("residual.unit")?;
-            r.i128("residual.amount")?;
-        }
-    }
-    r.bytes(1024, "entry.idempotency_key")?;
-    match r.u8("origin.tag")? {
-        0 => {
-            r.fixed::<32>("origin.intent_oid")?;
-            r.u16("origin.intent_kind")?;
-        }
-        1 => {
-            r.fixed::<32>("origin.rule_version_oid")?;
-            r.fixed::<32>("origin.event_oid")?;
-            r.fixed::<32>("origin.inputs_digest")?;
-        }
-        2 => {
-            r.fixed::<32>("origin.source_oid")?;
-            r.bytes(256, "origin.source_record_id")?;
-            r.i64("origin.original_recorded_at_ns")?;
-            r.bytes(128, "origin.source_system")?;
-        }
-        3 => {
-            r.u16("origin.control_kind")?;
-            r.fixed::<32>("origin.spec_body_digest")?;
-        }
-        _ => return Err(failed("entry_identity", "unknown entry origin tag")),
-    }
-    r.u128("entry.principal")?;
-    if r.present("entry.session")? {
-        r.u128("entry.session")?;
-    }
-    let ev_n = r.count(MAX_ENVELOPE_LIST, 65, "entry.evidence")?;
-    for _ in 0..ev_n {
-        r.fixed::<32>("evidence.document_oid")?;
-        r.fixed::<32>("evidence.doc_commit")?;
-        r.u8("evidence.role")?;
-    }
-    let sup_n = r.count(MAX_ENVELOPE_LIST, 51, "entry.supersession")?;
-    for _ in 0..sup_n {
-        r.u128("supersession.target")?;
-        r.fixed::<32>("supersession.digest")?;
-        r.u8("supersession.kind")?;
-        r.u16("supersession.reason")?;
-    }
-    if r.present("entry.pending")? {
-        if r.present("pending.timeout")? {
-            r.u64("pending.timeout")?;
-        }
-        if r.present("pending.resolution")? {
-            r.u128("pending.target")?;
-            r.fixed::<32>("pending.digest")?;
-        }
-        if r.present("pending.disposition")? {
-            match r.u8("pending.disposition")? {
-                1 => {}
-                2 => {
-                    r.u64("pending.expiry")?;
-                }
-                3 => {
-                    let pn = r.count(MAX_ENVELOPE_LIST, 2, "pending.posted_ordinals")?;
-                    for _ in 0..pn {
-                        r.u16("pending.ordinal")?;
-                    }
-                }
-                _ => return Err(failed("pending_resolution", "unknown pending disposition")),
-            }
-        }
-    }
-    for field in ["entry.external_ids", "entry.tags"] {
-        let kn = r.count(if field == "entry.tags" { 32 } else { 256 }, 65, field)?;
-        for _ in 0..kn {
-            r.bytes(64, "entry.key")?;
-            skip_erasable(&mut r, "entry.value")?;
-        }
-    }
-    let ext_n = r.count(MAX_ENVELOPE_LIST, 6, "entry.extensions")?;
-    let mut prev = None;
-    let mut found = None;
-    for _ in 0..ext_n {
-        let tag = r.u16("extension.tag")?;
-        let bytes = r.bytes(MAX_RECORD_BYTES, "extension.body")?;
-        if prev.is_some_and(|last| last >= tag) {
-            return Err(failed(
-                "entry_identity",
-                "extensions are not strictly ordered",
-            ));
-        }
-        prev = Some(tag);
-        if tag == FX_CARRYING_TRANSFER_EXTENSION {
-            found = Some(bytes);
-        }
-    }
-    Ok(found)
-}
 
 pub(in crate::report) const MAX_RATES: usize = 4096;
 pub(in crate::report) const MAX_RATE_BYTES: usize = 4096;
@@ -821,7 +696,7 @@ pub(super) fn verify_history(
                 ));
             }
         }
-        let ct_ext = carrying_transfer_extension(&records[index].1[..records[index].0])?;
+        let ct_ext = info.fx_carrying_transfer;
         let is_law_12 = entry
             .base
             .as_ref()

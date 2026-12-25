@@ -1085,6 +1085,54 @@ fn period_end_timing_accepts_the_full_u32_window_for_both_versions() {
     assert_eq!(h.db.frontier().unwrap(), before);
 }
 
+/// A book whose only entry was reversed has nothing in force. That leaves the
+/// procedures that read entries in force untested, and is exactly what the
+/// procedures that look for reversals are there to test.
+#[test]
+fn a_fully_reversed_book_is_tested_by_the_procedures_that_look_for_reversals() {
+    let mut h = harness();
+    let original = h.post(&Spec::simple(day(2026, 1, 30), "6000", "1000", 500_000));
+    reverse_at(&mut h, original, day(2026, 2, 3));
+    let snapshot = h.snapshot();
+    for (id, outcome, missing, findings) in [
+        ("jet.round_amounts", "not_tested", &["postings"][..], 0),
+        ("jet.large_round_reversals", "tested", &[], 1),
+        ("reversal.patterns", "tested", &[], 1),
+        (
+            "events.subsequent",
+            "partly_tested",
+            &["period_transitions"],
+            1,
+        ),
+        // Both accounts of the reversed entry left their original balance.
+        (
+            "damages.attested_baseline",
+            "partly_tested",
+            &["register_attestations"],
+            2,
+        ),
+    ] {
+        let procedure = fa_lantern::catalog::build(
+            id,
+            Params::defaults(id).unwrap(),
+            fa_lantern::catalog::Inputs::default(),
+        )
+        .unwrap();
+        let run = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
+        let coverage = run.coverage.as_ref().unwrap();
+        assert_eq!(coverage.label(), outcome, "{id}: {coverage:?}");
+        let gaps: Vec<_> = match &coverage.outcome {
+            fa_lantern::CoverageOutcome::Tested => Vec::new(),
+            fa_lantern::CoverageOutcome::NotTested { missing }
+            | fa_lantern::CoverageOutcome::PartlyTested { missing, .. } => {
+                missing.iter().map(|gap| gap.kind.as_str()).collect()
+            }
+        };
+        assert_eq!(gaps, missing, "{id}");
+        assert_eq!(run.findings.len(), findings, "{id}: {:?}", run.findings);
+    }
+}
+
 #[test]
 fn large_round_reversals_accepts_u32_windows_and_widens_day_subtraction() {
     use fa_lantern::jet::LargeRoundReversals;

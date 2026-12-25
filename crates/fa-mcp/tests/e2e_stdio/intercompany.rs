@@ -154,7 +154,7 @@ fn intercompany_pairs_reconcile_and_certify_under_the_launch_capability() {
     assert_eq!(rows.len(), 2, "{certified}");
     assert_eq!(rows[0], expected);
     let receipt = &rows[1];
-    assert_eq!(receipt["output_format"], json!("fa:procedure-output:v1"));
+    assert_eq!(receipt["output_format"], json!("fa:procedure-output:v2"));
     assert_eq!(receipt["file"], JsonValue::Null);
     let bytes = fa_cli::wire::from_hex(receipt["bytes"].as_str().unwrap()).unwrap();
     let artifact = fa::ReportArtifact::decode(&bytes).expect("portable procedure artifact");

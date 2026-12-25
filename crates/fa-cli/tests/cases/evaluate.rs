@@ -2076,6 +2076,10 @@ fn recorded_run<'r>(
             ),
             None,
         )),
+        Some(found) if found.untested => Err((
+            format!("expected {whose}run of {procedure} observed not_tested"),
+            None,
+        )),
         Some(found) => Ok(found),
         None => Err(match r.failed_runs.get(procedure) {
             Some(c) => (

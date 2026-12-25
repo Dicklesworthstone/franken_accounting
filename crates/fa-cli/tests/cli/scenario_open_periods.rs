@@ -437,7 +437,8 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
     let (dir, book, evidence, assumption) = setup_closed_2025_book("but-for-reclose", true);
 
     // Perform real 2025 year-end close (Net income 400.00 USD -> Retained earnings 3000)
-    // and close July, December, and FY2025-CLOSE.
+    // and close July, December, and FY2025-CLOSE. A closing entry rests on a
+    // workpaper or memo, never on an invoice.
     run_ok(
         &book,
         &[
@@ -450,7 +451,7 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
             "--key",
             "close-2025-trunk",
             "--evidence",
-            &evidence,
+            &assumption,
             "--yes",
         ],
     );
@@ -519,7 +520,7 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
             "--key",
             "reclose-2025-branch",
             "--evidence",
-            &evidence,
+            &assumption,
             "--scenario",
             "but-for-year",
         ],
@@ -594,7 +595,7 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
             "--key",
             "reclose-2025-too-late",
             "--evidence",
-            &evidence,
+            &assumption,
             "--scenario",
             "but-for-next-year",
             "--json",

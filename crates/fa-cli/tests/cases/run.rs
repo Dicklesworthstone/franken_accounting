@@ -233,6 +233,8 @@ pub struct FindingRun {
     pub version: Option<i128>,
     /// The run's certificate digest, for its outsider replay (A12).
     pub certificate: String,
+    /// The run says it had nothing to test, so no findings proves nothing.
+    pub untested: bool,
     /// Each recorded finding's `finding` object (severity, statistic,
     /// cites, narrative).
     pub findings: Vec<Json>,
@@ -2220,6 +2222,12 @@ impl<'c> BookRun<'c> {
             .event("findings_recorded")
             .and_then(|o| o.field("version"))
             .and_then(Json::as_int);
+        let untested = call
+            .event("findings_recorded")
+            .and_then(|o| o.field("coverage"))
+            .and_then(|coverage| coverage.get("outcome"))
+            .and_then(Json::as_str)
+            == Some("not_tested");
         let listed = self.call(
             seq,
             procedure,
@@ -2256,6 +2264,7 @@ impl<'c> BookRun<'c> {
                 step: seq,
                 version,
                 certificate: cert,
+                untested,
                 findings,
                 finding_vids,
             },

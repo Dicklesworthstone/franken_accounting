@@ -1,8 +1,10 @@
 //! Typed views over stored vertices, and the identities the kernel derives
 //! beyond fa-model's (legs, edges, the book vertex).
 
+use std::collections::BTreeMap;
+
 use fa_model::symbols::property;
-use fa_model::{Id128, account_vid};
+use fa_model::{Entry, EntryClass, Id128, account_vid};
 use fa_time::{DateDay, PeriodKind, PeriodState};
 use fgdb::VertexRow;
 use fgdb_crypto::Hasher;
@@ -44,6 +46,33 @@ pub fn marker_at_if_retained<V: asupersync::fs::Vfs + Clone>(
         Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The commit that created `vid`, as visible at `known_at`.
+/// `VertexRow.created_at` dates the row's current version, so it moves with
+/// every property change: a period's close, an account's new limit, a
+/// document's custody transfer. A vertex of these kinds is never removed and
+/// made again, so its presence is monotone and point reads of earlier
+/// snapshots find the first one that has it.
+pub fn first_visible_at<V: asupersync::fs::Vfs + Clone>(
+    db: &fgdb::Database<V>,
+    vid: VId,
+    known_at: CommitSeq,
+) -> Result<Option<CommitSeq>, KernelError> {
+    let Some(row) = db.vertex_at(vid, known_at)? else {
+        return Ok(None);
+    };
+    let mut first = 0;
+    let mut last = row.created_at.0.min(known_at.0);
+    while first < last {
+        let middle = first + (last - first) / 2;
+        if db.vertex_at(vid, CommitSeq(middle))?.is_some() {
+            last = middle;
+        } else {
+            first = middle + 1;
+        }
+    }
+    Ok(Some(CommitSeq(first)))
 }
 
 /// A property value as the substrate stores and returns it. Writes take a
@@ -245,6 +274,44 @@ pub fn resolution_vid(pending: VId) -> VId {
     h.update(b"fa:vid:resolution:v1");
     h.update(&pending.0.to_le_bytes());
     vid_from(h)
+}
+
+/// The holds that `entries`, all those of one snapshot, resolve, each with
+/// the commit that resolved it. A missing, altered or twice resolved target
+/// is corruption, not an absent reservation.
+pub fn resolutions(
+    entries: &[(VId, Entry, CommitSeq)],
+) -> Result<BTreeMap<VId, CommitSeq>, KernelError> {
+    let by_id: BTreeMap<_, _> = entries.iter().map(|(id, e, seq)| (*id, (e, seq))).collect();
+    let mut resolved = BTreeMap::new();
+    for (vid, entry, seq) in entries {
+        if entry.proposal.class != EntryClass::RESOLUTION {
+            continue;
+        }
+        let target = entry
+            .proposal
+            .pending
+            .as_ref()
+            .and_then(|p| p.resolution_of)
+            .ok_or_else(|| KernelError::Corrupt("resolution has no pending target".into()))?;
+        let Some((original, original_seq)) = by_id.get(&target.vid) else {
+            return Err(KernelError::Corrupt("resolution target is missing".into()));
+        };
+        if original.proposal.class != EntryClass::PENDING
+            || original.entry_digest != target.entry_digest
+            // An earlier batch member and its resolution publish atomically.
+            // Their VId order is not their staging order; both are visible at
+            // this frontier, with the exact target digest and derived identity.
+            || *original_seq > seq
+            || *vid != resolution_vid(target.vid)
+            || resolved.insert(target.vid, *seq).is_some()
+        {
+            return Err(KernelError::Corrupt(
+                "invalid or duplicate pending resolution".into(),
+            ));
+        }
+    }
+    Ok(resolved)
 }
 
 /// `vid(SweepCursor) = H("fa:vid:sweep-cursor:v1" ‖ tick_vid ‖ last_pending_vid)`

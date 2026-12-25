@@ -295,6 +295,7 @@ impl Harness {
                 bytes: checkpoint_bytes,
             },
             leaf_kinds: journal.leaf_kinds(),
+            totals_omitted: None,
         }
     }
 

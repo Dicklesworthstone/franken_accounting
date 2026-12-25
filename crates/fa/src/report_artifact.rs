@@ -591,6 +591,16 @@ impl ReportArtifact {
     }
 
     #[must_use]
+    pub(crate) fn as_procedure(
+        &self,
+    ) -> Option<&crate::procedure_certificate::ProcedureCertificate> {
+        match &self.inner {
+            Artifact::Procedure(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub(crate) fn as_native(&self) -> Option<&ReportCertificate> {
         match &self.inner {
             Artifact::Native(c) => Some(c),

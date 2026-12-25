@@ -90,6 +90,8 @@ pub struct FindingRunSummary {
     pub coordinate: Coordinate,
     pub procedure: String,
     pub version: u16,
+    /// A run that had nothing to test found nothing and is no clean result.
+    pub coverage: fa_journal::ProcedureRunOutcome,
     pub finding_count: u32,
     pub findings_digest: [u8; 32],
 }
@@ -367,6 +369,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 recorded_at: run.recorded_at,
                 producer: run.producer,
                 coordinate: run.report.coordinate,
+                coverage: crate::procedure_certificate::coverage_outcome(&run.report),
                 procedure: run.report.procedure,
                 version: run.report.version,
                 finding_count: manifest.count,

@@ -1245,6 +1245,13 @@ pub trait Procedure {
     fn coverage_limits(&self, _snapshot: &Snapshot, _book: &BookContext) -> Vec<String> {
         Vec::new()
     }
+
+    /// Whether the caller supplied records of its own to test, such as an
+    /// authenticated obligation schedule. Those are tested even over a book
+    /// that holds none of the registered kinds; the run is then partly tested.
+    fn supplies_records(&self) -> bool {
+        false
+    }
 }
 
 /// The certified result of one run: what was computed, over what, with what,
@@ -1467,6 +1474,39 @@ pub fn run_over_with_threshold_card(
     cancellation: Option<&dyn Cancellation>,
     threshold_card: Option<&RetainedThresholdCard>,
 ) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
+    evaluate(
+        snapshot,
+        book,
+        procedure,
+        budget,
+        cancellation,
+        threshold_card,
+        true,
+    )
+}
+
+/// Recompute a run certified before runs stated their coverage. Such a run
+/// kept whatever its algorithm reported on a book without the records it
+/// needs, so its replay does too, and `coverage` stays `None`: the certificate
+/// does not say what was tested, and nothing is inferred for it.
+pub fn replay_without_coverage(
+    snapshot: &Snapshot,
+    book: &BookContext,
+    procedure: &dyn Procedure,
+    cancellation: Option<&dyn Cancellation>,
+) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
+    evaluate(snapshot, book, procedure, None, cancellation, None, false)
+}
+
+fn evaluate(
+    snapshot: &Snapshot,
+    book: &BookContext,
+    procedure: &dyn Procedure,
+    budget: Option<u64>,
+    cancellation: Option<&dyn Cancellation>,
+    threshold_card: Option<&RetainedThresholdCard>,
+    states_coverage: bool,
+) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
     let mut meter = Meter::new(procedure.id(), budget, cancellation);
     meter.checkpoint()?;
     let row = bind_version(procedure.id(), procedure.version())?;
@@ -1500,39 +1540,63 @@ pub fn run_over_with_threshold_card(
         });
         digest(PARAMETERS_DIGEST_DOMAIN, &w.finish()?)
     };
-    coverage::check_preconditions_before_coverage(&row.id, row.version, snapshot)?;
-    let mut coverage_report = coverage::evaluate_coverage(&row, snapshot, book)?;
-    let (mut findings, detail) = if coverage_report.is_not_tested() {
-        // Still run the metered pass so work counts stay consistent with
-        // offline `fa-verify` recomputation (e.g. `jet.post_closing` before
-        // any period close), while keeping `NotTested` findings empty and
-        // preserving the `NotTested` outcome.
+    let mut coverage = if states_coverage {
+        coverage::check_preconditions_before_coverage(&row.id, row.version, snapshot)?;
+        let mut report = coverage::evaluate_coverage(&row, snapshot, book)?;
+        if procedure.supplies_records()
+            && let CoverageOutcome::NotTested { missing } = report.outcome
+        {
+            report.outcome = CoverageOutcome::PartlyTested {
+                missing,
+                limits: Vec::new(),
+            };
+        }
+        Some(report)
+    } else {
+        None
+    };
+    let nothing_to_test = coverage
+        .as_ref()
+        .is_some_and(ProcedureCoverageReport::is_not_tested);
+    let (mut findings, detail) = if nothing_to_test {
+        // Still run the metered pass, so that the counted work agrees with
+        // the offline recomputation (`jet.post_closing` before any close) and
+        // a wrong parameter, a corrupt record or an exhausted budget is
+        // refused here as it is over a full book. One refusal is the absence
+        // itself: a declared input that names an account or a deposit of
+        // which the book has no record.
         match procedure.run_detailed(snapshot, book, &mut meter) {
             Ok(_) => {}
-            Err(err @ LanternError::BudgetExhausted { .. }) => return Err(err),
-            Err(_) => {}
+            Err(LanternError::Parameter { name, .. })
+                if inputs.iter().any(|(input, _)| *input == name) => {}
+            Err(err) => return Err(err),
         }
         (Vec::new(), ProcedureDetail::None)
     } else {
         let (findings, detail) = procedure.run_detailed(snapshot, book, &mut meter)?;
-        let mut limits = procedure.coverage_limits(snapshot, book);
-        if let ProcedureDetail::PayrollGhost(ref ghost) = detail {
-            limits.extend(
-                ghost
-                    .untested_signals
-                    .iter()
-                    .map(|(signal, reason)| format!("{signal}: {reason}")),
-            );
-        }
-        if !limits.is_empty() {
-            match &mut coverage_report.outcome {
-                CoverageOutcome::Tested => {
-                    coverage_report.outcome = CoverageOutcome::PartlyTested { limits };
+        if let Some(coverage) = &mut coverage {
+            let mut limits = procedure.coverage_limits(snapshot, book);
+            if let ProcedureDetail::PayrollGhost(ref ghost) = detail {
+                limits.extend(
+                    ghost
+                        .untested_signals
+                        .iter()
+                        .map(|(signal, reason)| format!("{signal}: {reason}")),
+                );
+            }
+            if !limits.is_empty() {
+                match &mut coverage.outcome {
+                    CoverageOutcome::Tested => {
+                        coverage.outcome = CoverageOutcome::PartlyTested {
+                            missing: Vec::new(),
+                            limits,
+                        };
+                    }
+                    CoverageOutcome::PartlyTested {
+                        limits: existing, ..
+                    } => existing.extend(limits),
+                    CoverageOutcome::NotTested { .. } => {}
                 }
-                CoverageOutcome::PartlyTested { limits: existing } => {
-                    existing.extend(limits);
-                }
-                CoverageOutcome::NotTested { .. } => {}
             }
         }
         (findings, detail)
@@ -1654,7 +1718,7 @@ pub fn run_over_with_threshold_card(
         findings_digest,
         decision_card,
         decision_card_digest,
-        coverage: Some(coverage_report),
+        coverage,
         calibration,
     };
     Ok((run, detail))

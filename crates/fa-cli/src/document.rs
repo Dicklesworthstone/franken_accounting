@@ -726,6 +726,12 @@ pub(crate) fn parse_evidence(
             match item {
                 Json::Str(oid) => cited.push((oid.clone(), None, Role::Name(DEFAULT_ROLE.into()))),
                 Json::Obj(_) => {
+                    crate::fx::strict_object(
+                        item,
+                        &["document_oid", "doc_commit", "role"],
+                        &format!("evidence[{i}]"),
+                        EVIDENCE_EXAMPLE,
+                    )?;
                     let oid = item
                         .get("document_oid")
                         .and_then(Json::as_str)

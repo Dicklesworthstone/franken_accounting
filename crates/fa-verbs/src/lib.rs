@@ -199,6 +199,51 @@ impl Verb {
             .iter()
             .any(|path| path.split_once(' ') == Some((parent, child)))
     }
+
+    /// Whether every usage line that names `words` asks for something more.
+    /// `words` are the verb's own name and the literal words after it:
+    /// `post` needs an `--intent`, `chart list` needs nothing. A command that
+    /// gives a value, or a slot for one (`<code>`), is not judged.
+    fn needs_more_than(&self, words: &[String]) -> bool {
+        let mut named = false;
+        for line in &self.usage {
+            let required = required_words(line);
+            let names_them = required.len() >= words.len()
+                && required.iter().zip(words).all(|(asked, word)| {
+                    !word.starts_with('<') && asked.split('|').any(|name| name == word)
+                });
+            if names_them {
+                if required.len() == words.len() {
+                    return false;
+                }
+                named = true;
+            }
+        }
+        named
+    }
+}
+
+/// The words a usage line does not mark as optional: those outside `[…]` and
+/// before the remark in parentheses.
+fn required_words(line: &str) -> Vec<String> {
+    let synopsis = line.split("   (").next().unwrap_or(line);
+    let mut required = String::new();
+    let mut depth = 0_usize;
+    let mut chars = synopsis.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            '(' if chars.peek().is_some_and(|next| next.is_alphabetic()) => break,
+            _ => required.push(c),
+        }
+    }
+    required
+        .replace("...", " ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1358,6 +1403,22 @@ impl Registry {
     #[must_use]
     pub fn verb(&self, name: &str) -> Option<&Verb> {
         self.verbs.iter().find(|v| v.name == name)
+    }
+
+    /// Whether a command names a verb and gives nothing of what the verb
+    /// cannot run without: `fa post`, `fa document add --json`. `words` are
+    /// its positionals with aliases expanded and `flags` its flags and
+    /// switches; any flag beyond the global ones counts as given.
+    pub fn lacks_input<'a>(
+        &self,
+        words: &[String],
+        mut flags: impl Iterator<Item = &'a String>,
+    ) -> bool {
+        flags.all(|f| self.global.flags.contains(f) || self.global.switches.contains(f))
+            && words
+                .first()
+                .and_then(|name| self.verb(name))
+                .is_some_and(|verb| verb.needs_more_than(words))
     }
 
     #[must_use]

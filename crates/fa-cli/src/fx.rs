@@ -18,7 +18,7 @@ use fa_model::{EntryClass, EntryPayload, Oid};
 use fa_money::{Amount, RoundingLaw, UnitRegistry};
 use fa_time::DateDay;
 
-use crate::args::Args;
+use crate::args::{Args, nearest};
 use crate::cli::{
     Ctx, Fail, Out, hex, known_at_read_flag, parse_json, registered_unit_code, render_amount, usage,
 };
@@ -264,9 +264,12 @@ pub(crate) fn strict_object(
     };
     let mut seen = BTreeSet::new();
     for (key, _) in supplied {
-        if !fields.contains(&key.as_str()) || !seen.insert(key) {
+        let known = fields.contains(&key.as_str());
+        if !known || !seen.insert(key) {
+            let meant = if known { None } else { nearest(key, fields) };
+            let hint = meant.map_or_else(String::new, |name| format!("; did you mean `{name}`?"));
             return Err(usage(
-                format!("{what}: unknown or repeated field `{key}`"),
+                format!("{what}: unknown or repeated field `{key}`{hint}"),
                 fix,
             ));
         }

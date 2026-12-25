@@ -573,17 +573,17 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
 
 #[test]
 fn scenario_invoice_keys_are_separate_from_real_sales_and_other_scenarios() -> std::io::Result<()> {
-    let (_dir, book, evidence) = fixture("FIFO")?;
+    let (dir, book, evidence) = fixture("FIFO")?;
+    fork(&book, "one");
+    fork(&book, "two");
     let actual = doc(&invoke(
         &book,
         "post the actual invoice with the shared number",
         &invoice_args(&evidence, "same-number", &[FIFO_THREE]),
     ));
-    fork(&book, "one");
-    fork(&book, "two");
     let one = doc(&invoke(
         &book,
-        "hypothetical sale after the real invoice",
+        "hypothetical sale in a scenario forked before the real invoice",
         &args(&evidence, "same-number", "one", &[FIFO_THREE]),
     ));
     let two = doc(&invoke(
@@ -625,6 +625,55 @@ fn scenario_invoice_keys_are_separate_from_real_sales_and_other_scenarios() -> s
         "30.00 USD",
         "3.000000 SHARE",
     );
+
+    // A scenario forked after the real invoice already holds it, so the
+    // number is taken there as it is on trunk, and the refusal shows by what.
+    fork(&book, "late");
+    let head = frontier(&book);
+    for line in [FIFO_THREE, "amount=\"75.00 USD\""] {
+        let out = refused(
+            &book,
+            "enter the real invoice again in a scenario that holds it",
+            &args(&evidence, "same-number", "late", &[line]),
+            &[6],
+        );
+        assert_eq!(field(&out, "refusal_id"), Some("FA-REF-032"), "{out}");
+        assert!(
+            actual_entries
+                .iter()
+                .any(|entry| out.contains(&format!("`fa entry show {entry}`"))),
+            "{out}"
+        );
+        assert_eq!(frontier(&book), head);
+    }
+    // An entry that exists only in a scenario is shown by the scenario.
+    let again = write(
+        &dir,
+        "same-document.json",
+        r#"{"effective_date":"2026-03-15","idempotency_key":"another-key","document":{"kind":"invoice","number":"same-number","party":"CUSTOMER"},"legs":[
+            {"side":"debit","account":"1100","amount":"75.00 USD","party":"CUSTOMER"},
+            {"side":"credit","account":"4000","amount":"75.00 USD"}
+        ]}"#,
+    );
+    let (code, out, err) = run(
+        &book,
+        "enter a hypothetical invoice again under another key",
+        &[
+            "post",
+            "--intent",
+            &again,
+            "--scenario",
+            "one",
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 6, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-032"), "{out}");
+    assert!(out.contains("`fa scenario show one`"), "{out}");
+    assert!(!out.contains("fa entry show"), "{out}");
+    assert_eq!(frontier(&book), head);
     Ok(())
 }
 
@@ -701,19 +750,20 @@ fn legacy_scenario_invoice_keys_retry_without_creating_a_second_sale() -> std::i
             {"side":"credit","account":"4000","amount":"75.00 USD"}
         ]}"#,
     );
+    let posting = [
+        "post",
+        "--intent",
+        &legacy,
+        "--scenario",
+        "legacy-invoice",
+        "--evidence",
+        &evidence,
+        "--json",
+    ];
     let original = doc(&ok(
         &book,
         "retain an invoice with the legacy raw key",
-        &[
-            "post",
-            "--intent",
-            &legacy,
-            "--scenario",
-            "legacy-invoice",
-            "--evidence",
-            &evidence,
-            "--json",
-        ],
+        &posting,
     ));
     let view = open(&book)
         .scenario(&read_cap(), "legacy-invoice")
@@ -725,13 +775,19 @@ fn legacy_scenario_invoice_keys_retry_without_creating_a_second_sale() -> std::i
         b"invoice:legacy-sale"
     );
     let head = frontier(&book);
-    refused(
-        &book,
-        "an old invoice cannot acquire a second identity by adding stock lines",
-        &args(&evidence, "legacy-sale", "legacy-invoice", &[FIFO_THREE]),
-        &[6],
-    );
-    assert_eq!(frontier(&book), head);
+    // The typed command also claims the document, which the old posting did
+    // not, so it cannot repeat that posting whatever its lines are.
+    for line in [FIFO_THREE, "amount=\"75.00 USD\""] {
+        let out = refused(
+            &book,
+            "an old invoice cannot acquire a second identity through the typed command",
+            &args(&evidence, "legacy-sale", "legacy-invoice", &[line]),
+            &[6],
+        );
+        assert_eq!(field(&out, "refusal_id"), Some("FA-REF-032"), "{out}");
+        assert!(out.contains(text(&original, "entry")), "{out}");
+        assert_eq!(frontier(&book), head);
+    }
     for discarded in [false, true] {
         if discarded {
             ok(
@@ -741,16 +797,7 @@ fn legacy_scenario_invoice_keys_retry_without_creating_a_second_sale() -> std::i
             );
         }
         let head = frontier(&book);
-        let retried = doc(&invoke(
-            &book,
-            "retry the pre-namespace invoice with the current typed command",
-            &args(
-                &evidence,
-                "legacy-sale",
-                "legacy-invoice",
-                &["amount=\"75.00 USD\""],
-            ),
-        ));
+        let retried = doc(&ok(&book, "retry the old posting unchanged", &posting));
         assert_eq!(retried.get("already_recorded"), Some(&Json::Bool(true)));
         assert_eq!(retried.get("control_entry"), original.get("control_entry"));
         assert_eq!(retried.get("entry"), original.get("entry"));
@@ -772,12 +819,14 @@ fn legacy_scenario_invoice_keys_retry_without_creating_a_second_sale() -> std::i
 fn service_scenario_invoice_does_not_reuse_a_real_invoice_identity() -> std::io::Result<()> {
     let (_dir, book, evidence) = fixture("FIFO")?;
     let service = "amount=\"75.00 USD\"";
+    // The forecast starts before the real invoice exists. In a scenario that
+    // already holds it, the number is taken as it is on trunk.
+    fork(&book, "service-forecast");
     let actual = doc(&invoke(
         &book,
         "post the real service invoice",
         &invoice_args(&evidence, "service-number", &[service]),
     ));
-    fork(&book, "service-forecast");
     let hypothetical = doc(&invoke(
         &book,
         "forecast the same service document without selecting its real outcome",

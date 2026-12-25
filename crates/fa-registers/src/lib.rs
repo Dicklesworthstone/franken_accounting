@@ -40,7 +40,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fa_journal::KernelError;
 use fa_journal::genesis::BookContext;
-use fa_journal::rows::{AccountRow, PeriodRow, bytes, int, prop, scalar_bytes, scalar_text, text};
+use fa_journal::rows::{
+    AccountRow, PeriodRow, bytes, int, prop, resolutions, scalar_bytes, scalar_text, text,
+};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     AccountType, ControlPayload, Entry, EntryClass, EntryOrigin, Id128, Writer, period_vid,
@@ -692,43 +694,6 @@ impl<'a> PeriodOf<'a> {
             btree_map::Entry::Vacant(new) => new.insert(entry_period(self.book, entry)?).as_str(),
         })
     }
-}
-
-/// Resolve holds using authoritative payloads at the same known-at frontier.
-/// A missing or duplicated target is corruption, not an absent reservation.
-pub(crate) fn resolutions(
-    entries: &[(VId, Entry, CommitSeq)],
-) -> Result<BTreeMap<VId, CommitSeq>, RegisterError> {
-    let by_id: BTreeMap<_, _> = entries.iter().map(|(id, e, seq)| (*id, (e, seq))).collect();
-    let mut resolved = BTreeMap::new();
-    for (vid, entry, seq) in entries {
-        if entry.proposal.class != EntryClass::RESOLUTION {
-            continue;
-        }
-        let target = entry
-            .proposal
-            .pending
-            .as_ref()
-            .and_then(|p| p.resolution_of)
-            .ok_or_else(|| KernelError::Corrupt("resolution has no pending target".into()))?;
-        let Some((original, original_seq)) = by_id.get(&target.vid) else {
-            return Err(KernelError::Corrupt("resolution target is missing".into()).into());
-        };
-        if original.proposal.class != EntryClass::PENDING
-            || original.entry_digest != target.entry_digest
-            // An earlier batch member and its resolution publish atomically.
-            // Their VId order is not their staging order; both are visible at
-            // this frontier, with the exact target digest and derived identity.
-            || *original_seq > seq
-            || *vid != fa_journal::rows::resolution_vid(target.vid)
-            || resolved.insert(target.vid, *seq).is_some()
-        {
-            return Err(
-                KernelError::Corrupt("invalid or duplicate pending resolution".into()).into(),
-            );
-        }
-    }
-    Ok(resolved)
 }
 
 fn add_entry(

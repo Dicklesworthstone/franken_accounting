@@ -502,8 +502,10 @@ fn a_promoted_account_stays_in_every_statement_and_verifies_offline() {
         ]
         .map(str::to_string)
         .to_vec();
-        if let Some((_, digest)) = text(produced, "verify").split_once("--expect ") {
-            argv.extend(["--expect", digest].map(str::to_string));
+        // The digest, and for some reports the units to confirm.
+        if let Some((_, expected)) = text(produced, "verify").split_once("--expect ") {
+            argv.push("--expect".to_string());
+            argv.extend(expected.split_whitespace().map(str::to_string));
         }
         let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
         assert_eq!(
@@ -515,6 +517,115 @@ fn a_promoted_account_stays_in_every_statement_and_verifies_offline() {
     for (_, oid) in &after {
         assert_eq!(status(oid), ("Current".to_string(), Vec::new()));
     }
+}
+
+/// `sweep now` writes entries nobody typed: it reverses an accrual when its
+/// day has come and releases a hold that ran out. A recipient without the book
+/// still verifies the next statement in the book's currency.
+#[test]
+fn dollar_statements_verify_offline_after_the_ledger_wrote_entries_by_itself() {
+    let dir = temporary();
+    let book = dir.join("book");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let file = |name: &str, content: &str| {
+        std::fs::write(dir.join(name), content).unwrap();
+        path(name)
+    };
+    let create = ["book", "create", "--name", "Swept", "--time-zone", "UTC"];
+    ok(&book, &create);
+    let chart = file(
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    for period in ["FY2026-P01", "FY2026-P02"] {
+        ok(&book, &["period", "open", period]);
+    }
+    let memo = file("memo.txt", "capital, accrued rent and a deposit");
+    let memo = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &memo,
+            "--kind",
+            "Memo",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(data(&memo[0]), "oid").to_owned();
+    let entry = |key: &str, day: &str, debit: &str, credit: &str, amount: &str| {
+        file(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{day}","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}]}}"#
+            ),
+        )
+    };
+    let swept = |field: &str| {
+        let events = ok(&book, &["sweep", "now"]);
+        data(&events[0]).get(field).cloned()
+    };
+    let capital = entry("capital", "2026-01-05", "1000", "3000", "200.00 USD");
+    ok(&book, &["post", "--intent", &capital]);
+    let accrual = entry("accrual", "2026-01-31", "6000", "1000", "40.00 USD");
+    let reverse_on = ["accrue", "--reverse-on", "2026-02-01", "--intent", &accrual];
+    ok(&book, &reverse_on);
+    assert_eq!(swept("reversals_minted"), Some(Json::Int(1)));
+    let deposit = entry("deposit", "2026-02-03", "6000", "1000", "7.00 USD");
+    ok(
+        &book,
+        &["reserve", "--timeout-ns", "1", "--intent", &deposit],
+    );
+    assert_eq!(swept("expired"), Some(Json::Int(1)));
+
+    let events = ok(
+        &book,
+        &[
+            "statement",
+            "balance-sheet",
+            "--functional",
+            "--for",
+            "FY2026-P02",
+            "--certify",
+        ],
+    );
+    let assets = line(custom::event(&events, "statement"), "assets", "USD");
+    assert_eq!(assets, &[Json::Str("200.00 USD".into())]);
+    let certificate = text(custom::event(&events, "report_certificate"), "oid");
+    ok(&book, &["checkpoint", "create", "--grant", "witness"]);
+    let (bundle, receipt) = (path("report.fab"), path("report.receipt"));
+    let produced = ok(
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &format!("C:{certificate}"),
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let key = text(
+        custom::event(&produced, "bundle_produced"),
+        "checkpoint_public_key",
+    );
+    let argv = [
+        "report",
+        &bundle,
+        "--key",
+        key,
+        "--receipt",
+        &receipt,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
 }
 
 #[test]
@@ -2910,14 +3021,13 @@ fn call_report_edits_select_by_registered_id() {
 
 #[test]
 fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_cert_files() {
-    let f = Fixture::new();
-    ok(&f.book, &["period", "open", "FY2026-P04"]);
+    let f = Fixture::bank();
     let post = |key: &str, date: &str, amount: &str| {
         let intent = f.dir.join(format!("{key}.json"));
         std::fs::write(
             &intent,
             format!(
-                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"1110","amount":"{amount} USD"}},{{"side":"credit","account":"4110","amount":"{amount} USD"}}]}}"#
             ),
         )
         .unwrap();
@@ -3037,7 +3147,7 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
         &["read"],
         &["--effective-through", "2026-03-31"],
     );
-    let cash_only = issue("w23-cash-only", &["read"], &["--account", "1000"]);
+    let cash_only = issue("w23-cash-only", &["read"], &["--account", "1110"]);
     let readonly_whole = issue("w23-readonly-whole", &["read"], &[]);
     assert!(head() > pin);
 
@@ -3139,7 +3249,7 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
         "reconcile-feed",
         "payroll",
         "--control",
-        "1000",
+        "1110",
         "--as-of",
         "2026-03-31",
         "--as-known-at",
@@ -3181,7 +3291,7 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
             "reconcile-feed",
             "payroll",
             "--control",
-            "1000",
+            "1110",
             "--as-of",
             "2026-03-31",
         ],
@@ -3267,7 +3377,7 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
                 "reconcile-feed",
                 "payroll",
                 "--control",
-                "1000",
+                "1110",
                 "--as-of",
                 "2026-03-31",
                 "--certify",
@@ -3308,7 +3418,7 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
                 "reconcile-feed",
                 "payroll",
                 "--control",
-                "1000",
+                "1110",
                 "--as-of",
                 "2026-03-31",
                 "--as-known-at",
@@ -3505,6 +3615,40 @@ fn certificates_under_the_old_layouts_still_replay() {
 }
 
 impl Fixture {
+    /// A bank's book: the call report maps the template's accounts by code.
+    fn bank() -> Self {
+        let dir = temporary();
+        let book = dir.join("book");
+        ok(&book, &["book", "create", "--name", "Scoped bank"]);
+        ok(
+            &book,
+            &["chart", "import", "--template", "us-bank-call-report"],
+        );
+        ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+        for period in ["FY2026-P03", "FY2026-P04"] {
+            ok(&book, &["period", "open", period]);
+        }
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"Loan interest received in March and April").unwrap();
+        let doc = ok(
+            &book,
+            &[
+                "document",
+                "add",
+                source.to_str().unwrap(),
+                "--kind",
+                "Invoice",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        Self {
+            dir,
+            book,
+            evidence: text(data(&doc[0]), "oid").into(),
+        }
+    }
+
     /// A dollar book over fiscal years 2025 and 2026 with hand-checkable
     /// activity. 2025: sales 500.00 + 80.55, rent 120.00 + 60.50. 2026: sales
     /// 300.00 + 45.45, rent 99.99.
@@ -3587,6 +3731,21 @@ impl Fixture {
                 "routes",
             ],
         );
+        // An invoice is no evidence for a close; the closing memo is.
+        let memo = self.dir.join("close-2025.txt");
+        std::fs::write(&memo, b"Close of fiscal year 2025").unwrap();
+        let memo = ok(
+            &self.book,
+            &[
+                "document",
+                "add",
+                memo.to_str().unwrap(),
+                "--kind",
+                "Memo",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
         ok(
             &self.book,
             &[
@@ -3599,7 +3758,7 @@ impl Fixture {
                 "--key",
                 "close-2025",
                 "--evidence",
-                &self.evidence,
+                text(data(&memo[0]), "oid"),
                 "--yes",
             ],
         );

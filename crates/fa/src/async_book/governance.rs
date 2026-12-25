@@ -607,6 +607,69 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
     }
 
+    /// File the procedure run whose certificate this book retains under
+    /// `certificate` in `engagement`'s index. The procedure and whether it
+    /// had anything to test are read from the certificate, never stated by
+    /// the caller. `reason_code` (scope `untested_procedure`) says why the
+    /// engagement rests on a run that had nothing to test.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn file_procedure_run(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        engagement: &str,
+        certificate: &[u8; 32],
+        reason_code: Option<u16>,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+    ) -> Outcome<fa_journal::ProcedureRunFiled> {
+        let artifact = match self
+            .read_report_artifact(cx, capability.holder(), &capability, certificate)
+            .await?
+        {
+            Ok(artifact) => artifact,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(certified) = artifact.as_procedure() else {
+            return Ok(Err(fa_journal::refusal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::refusal::exit::USAGE,
+                format!(
+                    "certificate C:{} is of the family {}; an engagement's index takes the certificate of a procedure run",
+                    fa_journal::evidence::hex(certificate),
+                    artifact.family().name()
+                ),
+                "plan §11.12 (an engagement holds documents, findings and procedure runs)",
+                "`fa procedure run <procedure> --certify` retains a run's certificate and prints its oid",
+            )));
+        };
+        let report = certified.report();
+        let run = fa_journal::EngagementProcedureRun {
+            certificate: *certificate,
+            procedure: report.procedure.clone(),
+            version: report.version,
+            outcome: crate::procedure_certificate::coverage_outcome(report),
+        };
+        let description = format!("file a procedure run in engagement {engagement}");
+        let req = self.engagement_request(
+            cx,
+            capability,
+            effective_date,
+            &description,
+            idempotency_key,
+        )?;
+        Ok(fa_journal::file_procedure_run(
+            &mut self.db,
+            cx,
+            &self.context,
+            engagement,
+            run,
+            reason_code,
+            req,
+        )
+        .await?)
+    }
+
     /// Journal `engagement`'s documentation completion, once (AS 1215.15).
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_documentation(

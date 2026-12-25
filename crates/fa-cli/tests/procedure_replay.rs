@@ -90,12 +90,18 @@ fn ok(book: &Path, args: &[&str]) -> Vec<Json> {
     assert_eq!(exit, 0, "{args:?}\n{stdout}");
     events
 }
+#[track_caller]
 fn data(value: &Json) -> &Json {
     value.get("data").unwrap()
 }
+#[track_caller]
 fn text<'a>(value: &'a Json, name: &str) -> &'a str {
-    value.get(name).and_then(Json::as_str).unwrap()
+    match value.get(name).and_then(Json::as_str) {
+        Some(text) => text,
+        None => panic!("{name} is not a text of {}", value.render()),
+    }
 }
+#[track_caller]
 fn number(value: &Json, name: &str) -> i128 {
     match value.get(name) {
         Some(Json::Int(n)) => *n,
@@ -1773,7 +1779,9 @@ fn run_without_a_threshold_card_never_claims_calibration() {
 
     let cert_r196 = certify_on_book(&path, "jet.round_amounts");
     let dc_r196 = &cert_r196.report().decision_card;
-    assert_eq!(cert_r196.report().population, 196);
+    // The population is the whole journal prefix: the chart, the periods'
+    // creation and the period's opening are three entries of their own.
+    assert_eq!(cert_r196.report().population, 196 + 3);
     assert_eq!(dc_r196.version, fa_policy::DECISION_CARD_VERSION_V2);
     assert_eq!(dc_r196.chosen.action, "registry_default");
     assert_eq!(dc_r196.reason, fa_policy::DecisionReason::Uncalibrated);
@@ -1800,11 +1808,12 @@ fn v1_decision_cards_replay_byte_for_byte() {
     ok(&path, &["period", "open", "FY2026-P01"]);
     seed_calibration_entries(&path, 0, 105);
 
-    // Certify at population 105 (v2 card), then build the exact historical v1
-    // certificate bytes that predated `fa-r8zg.20`.
+    // Certify after 105 postings (v2 card), then build the exact historical v1
+    // certificate bytes that predated `fa-r8zg.20`. The population also counts
+    // the chart, the periods' creation and the period's opening.
     let v2_cert = certify_on_book(&path, "jet.round_amounts");
     let report = v2_cert.report();
-    assert_eq!(report.population, 105);
+    assert_eq!(report.population, 105 + 3);
     assert_eq!(
         report.decision_card.version,
         fa_policy::DECISION_CARD_VERSION_V2
@@ -1838,15 +1847,25 @@ fn v1_decision_cards_replay_byte_for_byte() {
 
     let prefix_len = v2_body.len() - (4 + v2_output.len());
     let v2_card_bytes = report.decision_card.canonical_bytes().unwrap();
+    // The older output format ended with its decision card: it had neither the
+    // cited threshold card (none here) nor the coverage that follow it now.
+    let mut coverage = fa_model::Writer::new();
+    coverage.u8(0);
+    report
+        .coverage
+        .as_ref()
+        .expect("a new run states its coverage")
+        .encode(&mut coverage);
+    let through_card = v2_output
+        .strip_suffix(coverage.finish().unwrap().as_slice())
+        .expect("the coverage ends the output");
     let old_tail = 4 + v2_card_bytes.len() + 32;
-    assert_eq!(
-        &v2_output[v2_output.len() - 32..],
-        &report.decision_card_digest
-    );
+    assert!(through_card.ends_with(&report.decision_card_digest));
 
-    let mut v1_output =
-        Vec::with_capacity(v2_output.len() - old_tail + 4 + v1_card_bytes.len() + 32);
-    v1_output.extend_from_slice(&v2_output[..v2_output.len() - old_tail]);
+    let mut v1_output = Vec::with_capacity(through_card.len() - old_tail + 4 + v1_card_bytes.len());
+    v1_output.extend_from_slice(&22u32.to_le_bytes());
+    v1_output.extend_from_slice(b"fa:procedure-output:v1");
+    v1_output.extend_from_slice(&through_card[4 + 22..through_card.len() - old_tail]);
     v1_output.extend_from_slice(&(v1_card_bytes.len() as u32).to_le_bytes());
     v1_output.extend_from_slice(&v1_card_bytes);
     v1_output.extend_from_slice(&v1_card_digest);
@@ -1877,7 +1896,7 @@ fn v1_decision_cards_replay_byte_for_byte() {
     assert_eq!(text(&replayed[0], "event"), "procedure_run");
     assert_eq!(text(&replayed[0], "certificate"), hex(&v1_digest));
     assert_eq!(text(data(&replayed[0]), "procedure"), "jet.round_amounts");
-    assert_eq!(number(data(&replayed[0]), "population"), 105);
+    assert_eq!(number(data(&replayed[0]), "population"), 105 + 3);
 
     // Status stays Current for the legacy v1 certificate.
     let status = ok(
@@ -2147,7 +2166,7 @@ fn calibrate_then_run_binds_the_threshold_card() {
     assert!(text(data(&cert_events[0]), "calibration").starts_with("Calibration: split_conformal"));
     assert_eq!(text(&cert_events[1], "event"), "report_certificate");
     assert_eq!(
-        text(data(&cert_events[1]), "format"),
+        text(data(&cert_events[1]), "output_format"),
         "fa:procedure-output:v2"
     );
     let cert_digest_hex = text(&cert_events[0], "certificate").to_string();
@@ -2164,10 +2183,10 @@ fn calibrate_then_run_binds_the_threshold_card() {
     assert_eq!(text(data(&status_cal[0]), "status"), "Current");
 
     // Sign a checkpoint and produce a portable report bundle verified offline by `fa-verify`.
-    let signed_cp = ok(&path, &["checkpoint", "sign"]);
+    ok(&path, &["checkpoint", "create", "--grant", "witness"]);
+    let signed_cp = ok(&path, &["proof", "signed-checkpoint"]);
     let cp_data = data(&signed_cp[0]);
-    let state_events = ok(&path, &["proof", "state"]);
-    let state_oid = text(data(&state_events[0]), "oid").to_string();
+    let state_oid = text(cp_data, "state_oid").to_string();
     let bundle_events = ok(
         &path,
         &[

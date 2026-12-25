@@ -435,7 +435,7 @@ pub(crate) fn run_accusing_detectors_differential() {
         let prod_weekend_entries: BTreeSet<u128> = pg_run
             .findings
             .iter()
-            .filter(|f| f.statistic.name == "weekend_payroll_payment")
+            .filter(|f| f.statistic.name == "weekend_payroll_count")
             .flat_map(|f| {
                 f.cites.iter().filter_map(|c| match c {
                     Cite::Entry(v) => Some(v.0),

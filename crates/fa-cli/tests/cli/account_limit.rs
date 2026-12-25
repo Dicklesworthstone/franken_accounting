@@ -123,7 +123,7 @@ fn account_limit_change_admits_previously_refused_post_and_preserves_history() -
     let before = head(&book);
 
     let path = dir.join("raise.review").display().to_string();
-    let review = ok(
+    let (code, out, err) = run(
         &book,
         "review the raise",
         &[
@@ -140,7 +140,9 @@ fn account_limit_change_admits_previously_refused_post_and_preserves_history() -
             "--json",
         ],
     );
-    assert_eq!(text(&review, "event"), "account_limit_review");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("account_limit_review"));
+    let review = doc(&out);
     assert_eq!(text(&review, "net"), "100.00 USD");
     assert_eq!(
         review.get("old").map(|old| text(old, "upper")),
@@ -177,8 +179,8 @@ fn account_limit_change_admits_previously_refused_post_and_preserves_history() -
     let approval = approve(&book, &path, digest, "controller");
     let (code, out, err) = record(&[&approval]);
     assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("account_limit_recorded"));
     let recorded = doc(&out);
-    assert_eq!(text(&recorded, "event"), "account_limit_recorded");
     let change = recorded.get("change").expect("the recorded change");
     assert_eq!(arr(change, "approvers").len(), 1, "{out}");
     let (code, out, err) = record(&[&approval]);
@@ -233,6 +235,169 @@ fn account_limit_change_admits_previously_refused_post_and_preserves_history() -
         &["verify", "availability", "--json"],
     );
     ok(&book, "verify the book", &["verify", "book", "--json"]);
+    Ok(())
+}
+
+/// Taking a bound off an account is part of the history that `verify book` and
+/// every scenario replay from the start.
+#[test]
+fn a_book_whose_limit_was_dropped_still_verifies_and_runs_scenarios() -> std::io::Result<()> {
+    let (dir, book, evidence) = credit_line()?;
+    for (step, change) in [
+        (
+            "floor-for-cap",
+            &["set", "2100", "--lower", "0.00", "--upper", "none"][..],
+        ),
+        ("clear", &["clear", "2100"][..]),
+    ] {
+        let path = dir.join(format!("{step}.review")).display().to_string();
+        let mut args = vec!["chart", "limit"];
+        args.extend(change);
+        args.extend(["--reason", step, "--review-out", &path, "--json"]);
+        let review = ok(&book, step, &args);
+        let digest = text(&review, "review_digest");
+        let approval = approve(&book, &path, digest, "controller");
+        ok(
+            &book,
+            step,
+            &[
+                "chart",
+                "limit",
+                change[0],
+                "--review",
+                &path,
+                "--digest",
+                digest,
+                "--approval",
+                &approval,
+                "--json",
+            ],
+        );
+        ok(&book, step, &["verify", "book", "--json"]);
+    }
+
+    // Without a cap, the scenario borrows more than the line ever allowed.
+    let more = write(
+        &dir,
+        "more.json",
+        r#"{"effective_date":"2026-03-12","idempotency_key":"more","legs":[
+            {"side":"debit","account":"1000","amount":"400.00 USD"},
+            {"side":"credit","account":"2100","amount":"400.00 USD"}]}"#,
+    );
+    ok(
+        &book,
+        "fork",
+        &["scenario", "fork", "borrow-more", "--json"],
+    );
+    let run = ok(
+        &book,
+        "scenario",
+        &[
+            "scenario",
+            "run",
+            "borrow-more",
+            "--intent",
+            &more,
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    assert_eq!(run.get("rehearsed"), Some(&Json::Bool(true)));
+    let diff = ok(
+        &book,
+        "diff",
+        &[
+            "scenario",
+            "diff",
+            "borrow-more",
+            "--period",
+            "FY2026-P03",
+            "--json",
+        ],
+    );
+    let deltas: Vec<_> = arr(&diff, "rows")
+        .iter()
+        .map(|row| (text(row, "code"), text(row, "delta")))
+        .collect();
+    assert_eq!(deltas, [("1000", "400.00 USD"), ("2100", "-400.00 USD")]);
+    Ok(())
+}
+
+/// A limit change settles which cap holds in which month. Closing a month or
+/// declaring another year afterwards changes nothing about that, and the book
+/// still proves every reserved amount.
+#[test]
+fn a_month_closed_after_a_limit_change_still_verifies() -> std::io::Result<()> {
+    let (dir, book, _) = credit_line()?;
+    let path = dir.join("cap.review").display().to_string();
+    let review = ok(
+        &book,
+        "cap sales from April on",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "4000",
+            "--upper",
+            "500.00",
+            "--scope",
+            "period",
+            "--from-period",
+            "FY2026-P04",
+            "--reason",
+            "sales cap from April",
+            "--review-out",
+            &path,
+            "--json",
+        ],
+    );
+    let digest = text(&review, "review_digest");
+    let approval = approve(&book, &path, digest, "controller");
+    ok(
+        &book,
+        "set the cap",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "--review",
+            &path,
+            "--digest",
+            digest,
+            "--approval",
+            &approval,
+            "--json",
+        ],
+    );
+    for (step, change) in [
+        (
+            "close March",
+            &[
+                "period",
+                "close",
+                "FY2026-P03",
+                "--reason",
+                "Scheduled",
+                "--yes",
+                "--json",
+            ][..],
+        ),
+        (
+            "declare 2027",
+            &["period", "create", "--fiscal-year", "2027", "--json"][..],
+        ),
+    ] {
+        ok(&book, step, change);
+        let (code, out, err) = run(&book, step, &["verify", "availability", "--json"]);
+        assert_eq!(code, 0, "{step}: {out}\n{err}");
+        assert_eq!(
+            field(&out, "event"),
+            Some("availability_verified"),
+            "{step}"
+        );
+        ok(&book, step, &["verify", "book", "--json"]);
+    }
     Ok(())
 }
 

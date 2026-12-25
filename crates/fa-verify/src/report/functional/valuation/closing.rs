@@ -322,12 +322,11 @@ fn account(
     let takes_legs = row.is_leaf || nominal && schema.promoted_accounts.contains(&id);
     if (nominal && !matches!(row.account_type, 4 | 5))
         || (!nominal && row.account_type != 3)
-        || row.limit.is_some()
         || unit.is_some_and(|unit| row.unit_policy >= 0 && row.unit_policy != i64::from(unit))
         || posting && (!takes_legs || !effective(schema, id, day)?)
     {
         return Err(invalid(
-            "closing requires effective nominal-to-equity routes accepting each source currency without balance limits",
+            "closing requires effective nominal-to-equity routes accepting each source currency",
         ));
     }
     Ok(row)

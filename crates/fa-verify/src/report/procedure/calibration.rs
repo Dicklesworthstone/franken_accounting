@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cash_flow_solvency::receipt;
 use super::wire::{candidate, parameters};
-use super::{Entry, ReportError, VerifiedProcedureParameters, failed, text};
+use super::{ReportError, VerifiedProcedureParameters, failed, text};
 use crate::blake3::hash_parts;
 use crate::codec::{Reader, Writer};
 use crate::envelope::{KIND_IMPORT_RECEIPT, LeafEnvelope};
@@ -58,7 +58,19 @@ pub(in crate::report) struct ReceiptIndex {
     duplicates: BTreeSet<[u8; 32]>,
 }
 
+/// Reads the receipts only when a certificate cites a threshold document.
+pub(in crate::report) type ReceiptSource<'a> = &'a dyn Fn() -> Result<ReceiptIndex, ReportError>;
+
 impl ReceiptIndex {
+    /// The source of a caller that has no journal to read receipts from.
+    #[cfg(test)]
+    pub(super) fn unavailable() -> Result<Self, ReportError> {
+        Err(failed(
+            "procedure_calibration",
+            "calibrated procedure output requires authenticated journal intake receipts",
+        ))
+    }
+
     pub(in crate::report) fn from_source(
         book: [u8; 16],
         known_at: u64,
@@ -625,17 +637,11 @@ pub(super) fn verify_and_rebuild_decision_card(
     profile: VerifiedProcedureParameters,
     version: u16,
     population: u64,
-    entries: &[Entry],
+    tested: &[[u8; 32]],
     card_document_kind: u8,
     card_bytes: &[u8],
-    receipts: Option<&ReceiptIndex>,
+    receipts: &ReceiptIndex,
 ) -> Result<(Vec<u8>, VerifiedProcedureCalibration), ReportError> {
-    let receipts = receipts.ok_or_else(|| {
-        failed(
-            "procedure_calibration",
-            "calibrated procedure output requires authenticated journal intake receipts",
-        )
-    })?;
     let commitment = crate::document::doc_commit(card_document_kind, card_bytes);
     let doc_oid = document_oid(&book, &commitment);
     receipts.authenticate(&doc_oid, &commitment)?;
@@ -671,17 +677,14 @@ pub(super) fn verify_and_rebuild_decision_card(
             "certified procedure parameter differs from threshold card selected_threshold",
         ));
     }
-    for entry in entries {
-        if card
-            .calibration_entries
-            .binary_search(&entry.digest)
-            .is_ok()
-        {
-            return Err(failed(
-                "procedure_calibration",
-                "calibration corpus overlaps the tested journal population",
-            ));
-        }
+    if tested
+        .iter()
+        .any(|entry| card.calibration_entries.binary_search(entry).is_ok())
+    {
+        return Err(failed(
+            "procedure_calibration",
+            "calibration corpus overlaps the tested journal population",
+        ));
     }
     let recomputed_threshold =
         recompute_split_conformal_threshold(&card.clean_scores, card.alpha_bps)?;
@@ -728,7 +731,7 @@ pub(super) fn verify_and_rebuild_decision_card(
 mod tests {
     use super::*;
     use crate::report::procedure::{
-        Certificate, OUTPUT_FORMAT_V2, VerifiedProcedureParameters, replay_with_receipts,
+        Certificate, Entry, OUTPUT_FORMAT_V2, VerifiedProcedureParameters, replay_with_receipts,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -864,7 +867,14 @@ mod tests {
             let mut w = Writer {
                 buf: prefix.clone(),
             };
-            w.bytes(dc).fixed(dcd).u8(kind).bytes(cb);
+            w.bytes(dc).fixed(dcd).u8(1).u8(kind).bytes(cb);
+            // The population holds only controls, so there was no posting to
+            // test: one examined kind with none present, nothing tested, one
+            // missing kind of which one was required, and no other limit.
+            w.count(1).u8(1).u64(0);
+            w.u8(1);
+            w.count(1).u8(1).u64(1).u64(0);
+            w.count(0);
             w.buf
         };
 
@@ -888,9 +898,17 @@ mod tests {
 
         let valid_output = build_output(&dc_bytes, &dc_digest, card_kind, &card_bytes);
         let req = make_req(&valid_output, profile, book);
-        let (verified, _) =
-            replay_with_receipts(&req, book, 9, entries.clone(), &reg, Some(&receipts))
-                .expect("valid retained threshold card must verify offline");
+        let (verified, _) = replay_with_receipts(&req, book, 9, entries.clone(), &reg, &|| {
+            Ok(receipts.clone())
+        })
+        .expect("valid retained threshold card must verify offline");
+        assert_eq!(
+            verified
+                .coverage
+                .as_ref()
+                .map(|coverage| coverage.outcome()),
+            Some("not_tested")
+        );
         assert_eq!(
             verified.calibration,
             VerifiedProcedureCalibration::SplitConformal {
@@ -904,14 +922,9 @@ mod tests {
         );
 
         // Planted negative 1: card not retained in journal receipts.
-        let err = replay_with_receipts(
-            &req,
-            book,
-            9,
-            entries.clone(),
-            &reg,
-            Some(&ReceiptIndex::default()),
-        )
+        let err = replay_with_receipts(&req, book, 9, entries.clone(), &reg, &|| {
+            Ok(ReceiptIndex::default())
+        })
         .expect_err("unretained threshold card must fail");
         assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
 
@@ -949,8 +962,10 @@ mod tests {
         let ov_dcd = super::super::framed_hash(b"fa:decision-card:v1", &ov_dc);
         let ov_out = build_output(&ov_dc, &ov_dcd, card_kind, &overlap_card);
         let ov_req = make_req(&ov_out, profile, book);
-        let err = replay_with_receipts(&ov_req, book, 9, entries.clone(), &reg, Some(&ov_receipts))
-            .expect_err("overlapping calibration entry must fail");
+        let err = replay_with_receipts(&ov_req, book, 9, entries.clone(), &reg, &|| {
+            Ok(ov_receipts.clone())
+        })
+        .expect_err("overlapping calibration entry must fail");
         assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
 
         // Planted negative 3: forged selected_threshold disagreeing with clean_scores.
@@ -984,8 +999,10 @@ mod tests {
         let bt_dcd = super::super::framed_hash(b"fa:decision-card:v1", &bt_dc);
         let bt_out = build_output(&bt_dc, &bt_dcd, card_kind, &bad_thresh_card);
         let bt_req = make_req(&bt_out, profile, book);
-        let err = replay_with_receipts(&bt_req, book, 9, entries.clone(), &reg, Some(&bt_receipts))
-            .expect_err("forged quantile threshold must fail");
+        let err = replay_with_receipts(&bt_req, book, 9, entries.clone(), &reg, &|| {
+            Ok(bt_receipts.clone())
+        })
+        .expect_err("forged quantile threshold must fail");
         assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
 
         // Planted negative 4: card calibrated for another procedure version refuses.
@@ -1019,8 +1036,10 @@ mod tests {
         let wv_dcd = super::super::framed_hash(b"fa:decision-card:v1", &wv_dc);
         let wv_out = build_output(&wv_dc, &wv_dcd, card_kind, &wrong_ver_card);
         let wv_req = make_req(&wv_out, profile, book);
-        let err = replay_with_receipts(&wv_req, book, 9, entries.clone(), &reg, Some(&wv_receipts))
-            .expect_err("wrong procedure version must fail");
+        let err = replay_with_receipts(&wv_req, book, 9, entries.clone(), &reg, &|| {
+            Ok(wv_receipts.clone())
+        })
+        .expect_err("wrong procedure version must fail");
         assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
 
         // Planted negative 5: forged Wilson benefit interval disagreeing with confusion counts.
@@ -1054,8 +1073,10 @@ mod tests {
         let fi_dcd = super::super::framed_hash(b"fa:decision-card:v1", &fi_dc);
         let fi_out = build_output(&fi_dc, &fi_dcd, card_kind, &forged_interval_card);
         let fi_req = make_req(&fi_out, profile, book);
-        let err = replay_with_receipts(&fi_req, book, 9, entries.clone(), &reg, Some(&fi_receipts))
-            .expect_err("forged Wilson benefit interval must fail");
+        let err = replay_with_receipts(&fi_req, book, 9, entries.clone(), &reg, &|| {
+            Ok(fi_receipts.clone())
+        })
+        .expect_err("forged Wilson benefit interval must fail");
         assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
 
         // Planted negative 6: honest small-sample card (4 labeled items -> wide Wilson interval)
@@ -1096,8 +1117,10 @@ mod tests {
         let wc_out = build_output(&wc_dc, &wc_dcd, card_kind, &wide_card);
         let wc_req = make_req(&wc_out, profile, book);
         let (wc_verified, _) =
-            replay_with_receipts(&wc_req, book, 9, entries.clone(), &reg, Some(&wc_receipts))
-                .expect("honest fallback decision card must replay");
+            replay_with_receipts(&wc_req, book, 9, entries.clone(), &reg, &|| {
+                Ok(wc_receipts.clone())
+            })
+            .expect("honest fallback decision card must replay");
         assert_eq!(
             wc_verified.calibration,
             VerifiedProcedureCalibration::SplitConformal {
@@ -1147,7 +1170,7 @@ mod tests {
         let zr_out = build_output(&zr_dc, &zr_dcd, card_kind, &zr_card);
         let zr_req = make_req(&zr_out, profile, book);
         let (zr_verified, _) =
-            replay_with_receipts(&zr_req, book, 9, entries, &reg, Some(&zr_receipts))
+            replay_with_receipts(&zr_req, book, 9, entries, &reg, &|| Ok(zr_receipts.clone()))
                 .expect("honest zero-recall fallback must replay");
         assert!(matches!(
             zr_verified.calibration,

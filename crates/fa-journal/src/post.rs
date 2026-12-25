@@ -2258,10 +2258,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             // A private singleton close keeps the planner's Read/Post
             // authority. Its draft factory witnesses the independent
             // promoter's Close authority in this same publication; rehearsal
-            // never publishes to trunk. No other matrix op is delegated.
-            if !req.capability.holds(needed)
-                && !(needed == fa_policy::Op::Close && closing_draft.is_some())
-            {
+            // never publishes to trunk. A close derived in a scenario that
+            // treats this period as open never leaves the scenario
+            // (fa-r8zg.39). No other matrix op is delegated.
+            let private_close = closing_draft.is_some()
+                || matches!(admission, Admission::ScratchScenario(rehearsing)
+                    if proposal.class == EntryClass::CLOSING
+                        && rehearsing.opens_period(period.end));
+            if !req.capability.holds(needed) && !(needed == fa_policy::Op::Close && private_close) {
                 txn.abort();
                 return Ok(Err(Refusal::new(
                     code::CAPABILITY,

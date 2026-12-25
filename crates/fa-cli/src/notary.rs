@@ -2337,6 +2337,11 @@ pub(crate) fn checkpoint_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     ctx.out.at_book(&book)?;
     let stored = &created.stored;
     let state = &stored.state;
+    if let Some(reason) = &created.totals_omitted {
+        ctx.out.warn(format!(
+            "no single balance can be proved from this checkpoint with `--totals-only`: {reason}; entry, prefix and complete bundle proofs are not affected"
+        ));
+    }
     ctx.out.event(
         "checkpoint_created",
         vec![

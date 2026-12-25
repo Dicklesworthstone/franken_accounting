@@ -40,6 +40,7 @@ fn member(h: &Harness, rule: &CompiledRule, event: &EventSpec, inputs: &Inputs) 
             &RuleDerivation {
                 rule,
                 event: event_vid,
+                entity: None,
                 inputs: &encoded,
                 derivation: &derived,
                 evidence: &event.evidence,

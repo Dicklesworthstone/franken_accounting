@@ -1500,6 +1500,35 @@ fn check_retained_source_exports(
     let published = head(&fixture.book);
     assert!(published > before);
     let oid = text(data(&state), "oid");
+    // Only the proof of a single balance needs the sums. The checkpoint says
+    // which account it cannot sum, and that proof alone refuses.
+    assert!(rows(earlier_state, "warnings").is_empty());
+    let [warning] = rows(&state, "warnings") else {
+        panic!("expected one warning: {state:?}");
+    };
+    let warning = warning.as_str().unwrap();
+    assert!(
+        warning.contains("--totals-only") && warning.contains("`1200` in `EUR`"),
+        "{warning}"
+    );
+    let (status, refused) = run(
+        &fixture.book,
+        &[
+            "bundle",
+            "produce",
+            "--totals-only",
+            "--balance",
+            "1200:EUR:2026-01-05",
+            "--state",
+            oid,
+        ],
+    );
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-148");
+    let verified = ok(&fixture.book, &["verify", "accumulator"]);
+    assert_eq!(text(data(&verified), "status"), "verified");
+    assert_eq!(rows(data(&verified), "states").len(), 2);
+    assert_eq!(head(&fixture.book), published);
     let signed_path = fixture.dir.join("retained-source.ckpt");
     ok(
         &fixture.book,

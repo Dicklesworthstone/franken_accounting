@@ -888,6 +888,40 @@ equity plus USD 12 minority interest gave USD 60 total equity. A historical
 read at the same recorded coordinate reproduced the closed instance byte for
 byte after a role change. Whole-filing validation remains open.
 
+### Comparing a filed report with the books
+
+`fa procedure run tieout.filing` compares every number in a filed report with
+certified statements of the book. Keep the filing as a document, certify the
+statements it reports, and write down which filed fact states which line:
+
+```bash
+fa document add 10-K.xhtml --kind Disclosure --json                  # field oid
+fa statement balance-sheet --for FY2025 --certify --json             # field oid of report_certificate
+fa statement income-statement --for FY2025 --certify --json
+fa procedure run tieout.filing --document <oid> --map mapping.json \
+  --against C:<oid> --against C:<oid> --certificate-out tieout.cert --json
+fa-verify filing-tieout tieout.cert                                  # recomputes it without the book
+```
+
+```json
+{"facts": [
+  {"concept": "us-gaap:Assets", "row": "balance-sheet/assets"},
+  {"concept": "us-gaap:OperatingIncomeLoss", "sum": [
+    {"row": "income-statement/revenue"},
+    {"row": "income-statement/expense", "negate": true}]}
+]}
+```
+
+It reads XBRL 2.1 instances, Inline XBRL pages, and CSV tables whose columns the
+mapping declares; for a PDF, ask for the table as CSV. A fact agrees exactly, or
+after the rounding its own `decimals` attribute states. There is no tolerance to
+set. The result names every fact that differs with both numbers, every fact
+without a mapping or a certified line, every fact that could not be read, and
+every certified line the filing leaves out. A difference is a result, not an
+error: the command exits 0, and `compared_facts_agree` says whether to look
+further. If a period was restated, name the certificates from before and after
+it, and the filing is compared with each version of the books.
+
 ### Dimension-preserving accounting extracts
 
 Native journal exports retain each leg's exact dimension kind and value
@@ -2979,8 +3013,11 @@ An audit's mechanics are journaled; the judgments stay the auditor's.
   period's end. The summary counts them under the iron curtain (still
   uncorrected) or the rollover (turned around), and reports
   `prior_period_carry_forward: true`. A later carry-forward governs.
-- **File and complete.** `fa engagement file` puts a document the book holds
-  in the engagement's workpaper index, once. `fa engagement complete`
+- **File and complete.** `fa engagement file` puts a document the book holds,
+  a finding, or a certified procedure run in the engagement's index, once.
+  A run that had nothing to test is filed as `not_tested`, as its
+  certificate says, and the documentation is completed on it only with a
+  registered reason (`--reason`). `fa engagement complete`
   journals the documentation completion once, at most 45 days after the
   report release date (AS 1215.15). Nothing is withdrawn afterwards: every
   workpaper, proposal and decision journaled after it is marked
@@ -3000,6 +3037,7 @@ fa adjustment pass --engagement FY26-audit --proposal 2 --reason ClearlyTrivial 
 fa engagement sud FY26-audit --json
 fa engagement sud FY26-audit --definition us_gaap_small_company_balance_sheet --json
 fa engagement file FY26-audit --document <oid> --json
+fa engagement file FY26-audit --certificate C:<oid> --reason NotApplicable --json
 fa engagement complete FY26-audit --report-release 2027-02-15 --completion-date 2027-03-20 --json
 fa engagement carry-forward FY27-audit --from FY26-audit --turned-around 2 --corrected 3 --json
 fa document attest confirmed <oid> --party C-1 --balance "1200.00 USD" --as-of 2026-12-31 --json
@@ -3743,6 +3781,7 @@ fa rule eval --rule <ir_digest> --event EV-1001 --input as_of=2026-03-31 --book 
 fa rule activate <ir_digest> --from 2026-04-01 --dry-run --book acme.fabook --json   # then two approvers: fa approve --proposal <digest> --sign-key <key file>
 fa rule activate --plan <plan-bytes-file> --approval <vid> --approval <vid> --book acme.fabook --json
 fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --book acme.fabook --json
+# In a book created with several legal entities, fa event record --entity <code> says which one the event happened to; the derived entry posts for it, so one rule serves them all.
 # Or rehearse one derivation, review its exact native plan, then commit it:
 fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --dry-run --plan-out sale.plan --book acme.fabook --json
 fa commit --plan sale.plan --grant read --book acme.fabook --json

@@ -1113,15 +1113,17 @@ fn native_foreign_reclassification(h: &Harness, target: EntryRef, key: &[u8]) ->
 
 #[test]
 fn a_foreign_reclassification_cannot_omit_its_functional_carrying_value() {
-    // No registered FX law supplies a reclassification's carrying-value
-    // transfer. An absent valuation cannot make that unsupported law vanish.
+    // One registered FX law moves a reclassification's carrying value (plan
+    // §8.2, fa-r8zg.27). An absent valuation cannot make it vanish.
     let classes = fa_registry::EntryClasses::embedded().unwrap();
     let laws = fa_registry::FxLaws::embedded(&classes).unwrap();
-    assert!(laws.laws.iter().all(|law| {
-        !law.admitted_classes
-            .iter()
-            .any(|class| class == "Reclassification")
-    }));
+    let admitting: Vec<_> = laws
+        .laws
+        .iter()
+        .filter(|law| law.admitted_classes.iter().any(|c| c == "Reclassification"))
+        .map(|law| law.code.as_str())
+        .collect();
+    assert_eq!(admitting, ["carrying_transfer"]);
     for valued in [true, false] {
         let (mut h, _, mut target) = valued_source();
         install_foreign_reclassification_accounts(&mut h, &[("1388", 1, 0)]);
@@ -1133,7 +1135,7 @@ fn a_foreign_reclassification_cannot_omit_its_functional_carrying_value() {
         );
         if !valued {
             // The historical native-only posting subset still exists; it
-            // does not authorize an unregistered foreign reclassification.
+            // does not authorize a foreign reclassification without its law.
             let mut unvalued = source.proposal.clone();
             unvalued.idempotency_key = b"native-only-source".to_vec();
             unvalued.base_totals = None;
@@ -1155,7 +1157,7 @@ fn a_foreign_reclassification_cannot_omit_its_functional_carrying_value() {
         );
         assert!(refusal.message.contains("Reclassification"), "{refusal}");
         assert!(refusal.message.contains("carrying"), "{refusal}");
-        assert!(refusal.fix.contains("fa explain lineage"), "{refusal}");
+        assert!(refusal.fix.contains("fa reclass <entry>"), "{refusal}");
         let planned = h
             .post_plan(h.request(proposal, &["read", "post"]))
             .unwrap_err();

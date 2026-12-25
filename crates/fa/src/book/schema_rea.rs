@@ -1185,6 +1185,19 @@ impl Book {
         )))
     }
 
+    /// The participant that says an event happened to the book's company
+    /// `entity`, for [`Self::record_event`] and under the authority it needs.
+    /// A rule's entry posts for that company (bead fa-ghl7).
+    pub fn event_company(
+        &self,
+        principal: VId,
+        capability: &fa_journal::Capability,
+        entity: &str,
+    ) -> Outcome<VId> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.event_company(&purposes, principal, capability, entity))
+    }
+
     /// Journal and materialize an REA economic `Event` vertex (`SchemaChange` `kind = 11`,
     /// plan §4.1 `Event`, §4.5, FA-INV-05, bead `fa-f3bo`).
     #[allow(clippy::too_many_arguments)]

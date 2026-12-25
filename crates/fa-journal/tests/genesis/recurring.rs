@@ -1093,6 +1093,19 @@ fn monthly_rent_mints_twelve_exact_occurrences_with_bounded_restart_and_no_dupli
         assert_eq!(entry.proposal.effective_date.render(), date);
         assert_eq!(entry.proposal.legs, h.rent_legs(12_345));
         assert_eq!(entry.proposal.principal_ref, PRINCIPAL);
+        // Every month counts the schedule's row on; the evidence of each entry
+        // still names the commit that recorded the schedule.
+        let closure = fa_journal::explain_entry_evidence(&h.db, &h.book, entry_ref.vid)
+            .unwrap()
+            .unwrap()
+            .closure;
+        let schedule = closure
+            .members
+            .iter()
+            .find(|member| member.vid == Some(created.schedule))
+            .expect("the schedule is the entry's origin");
+        assert_eq!(schedule.recorded_at, Some(created.recorded_at), "{date}");
+        assert_eq!(closure.original_digest, closure.digest, "{date}");
     }
     let before_retry = h.db.frontier().unwrap();
     assert_eq!(sweep(&mut h, 2), None);

@@ -548,6 +548,25 @@ impl Book {
         )))
     }
 
+    /// File the procedure run whose certificate this book retains under
+    /// `certificate` in `engagement`'s index; `reason_code` says why the
+    /// engagement rests on a run that had nothing to test.
+    pub fn file_procedure_run(
+        &mut self,
+        capability: fa_journal::Capability,
+        engagement: &str,
+        certificate: &[u8; 32],
+        reason_code: Option<u16>,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+    ) -> Outcome<fa_journal::ProcedureRunFiled> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.file_procedure_run(
+            &purposes, capability, engagement, certificate, reason_code, effective_date,
+            idempotency_key,
+        )))
+    }
+
     /// Journal `engagement`'s documentation completion, once (AS 1215.15).
     pub fn complete_documentation(
         &mut self,

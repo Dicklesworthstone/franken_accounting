@@ -6,18 +6,21 @@
 //! (stated by the auditor, never judged here). A proposed adjustment is a
 //! draft correcting entry that never posts; it is then booked (naming the
 //! committed entry that makes the correction) or passed (left uncorrected,
-//! with a registered reason), once. Writes need `produce`, which the Auditor
-//! profile holds; an Agent writes none of them.
+//! with a registered reason), once. Its index holds documents, findings and
+//! certified procedure runs; the documentation is completed on a run that had
+//! nothing to test only with a registered reason. Writes need `produce`,
+//! which the Auditor profile holds; an Agent writes none of them.
 
 use std::collections::BTreeMap;
 
 use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::{
     AdjustmentDecision, CarryForwardSource, EngagementKind, EngagementProfile, EngagementView,
-    Materiality, ProposalLeg, ProposalView, Uncorrected,
+    Materiality, ProcedureRunOutcome, ProposalLeg, ProposalView, Uncorrected,
 };
 use fa_model::account_vid;
 use fa_money::{Amount, Side};
+use fa_registry::reason_codes::{Reason, ReasonCodes};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
@@ -46,8 +49,7 @@ pub(crate) fn engagement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     }
 }
 
-const FILE_EXAMPLE: &str =
-    "fa engagement file <id> --document <oid> | --finding <vid> [--key K] --json";
+const FILE_EXAMPLE: &str = "fa engagement file <id> --document <oid> | --finding <vid> | --certificate C:<oid> [--reason NotApplicable|RecordsUnavailable|TestedOtherwise] [--key K] --json";
 const COMPLETE_EXAMPLE: &str = "fa engagement complete <id> --completion-date YYYY-MM-DD [--report-release YYYY-MM-DD] [--key K] --json";
 const CARRY_FORWARD_EXAMPLE: &str = "fa engagement carry-forward <id> --from <prior engagement> [--turned-around <n>]... [--corrected <n>]... [--turned-around-source <engagement>:<n>]... [--corrected-source <engagement>:<n>]... [--key K] --json";
 
@@ -260,18 +262,29 @@ fn engagement_arg(args: &Args, sub: &str, example: &str) -> Result<String, Fail>
 /// holds in the engagement's workpaper index, once. After the
 /// documentation completion it is an addition after completion, and the
 /// event says so (AS 1215.16). `--finding <vid>` files a Lantern finding
-/// instead.
+/// instead, and `--certificate C:<oid>` a procedure run.
 fn file(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let engagement = engagement_arg(args, "file", FILE_EXAMPLE)?;
+    let reason = one_flag(args, "--reason", FILE_EXAMPLE)?;
     match (
         one_flag(args, "--document", FILE_EXAMPLE)?,
         one_flag(args, "--finding", FILE_EXAMPLE)?,
+        one_flag(args, "--certificate", FILE_EXAMPLE)?,
     ) {
-        (None, Some(finding)) => return file_finding(ctx, args, &engagement, finding),
-        (Some(_), None) => {}
+        (None, None, Some(certificate)) => {
+            return file_procedure(ctx, args, &engagement, certificate, reason);
+        }
+        (Some(_), None, None) | (None, Some(_), None) if reason.is_some() => {
+            return Err(usage(
+                "--reason explains a procedure run that had nothing to test, so it goes with --certificate",
+                FILE_EXAMPLE,
+            ));
+        }
+        (None, Some(finding), None) => return file_finding(ctx, args, &engagement, finding),
+        (Some(_), None, None) => {}
         _ => {
             return Err(usage(
-                "engagement file takes one --document <oid> or one --finding <vid>",
+                "engagement file takes one --document <oid>, one --finding <vid> or one --certificate C:<oid>",
                 FILE_EXAMPLE,
             ));
         }
@@ -380,6 +393,105 @@ fn file_finding(
         &human,
     );
     Ok(())
+}
+
+/// `fa engagement file <id> --certificate C:<oid> [--reason <reason>]`: put
+/// the procedure run behind a certificate the book retains in the
+/// engagement's index, once (plan §11.12). Whether it had anything to test
+/// is read from the certificate. A run that had nothing to test is no
+/// result: the documentation is completed on it only with a reason, given
+/// here or in a later filing of the same certificate.
+fn file_procedure(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    engagement: &str,
+    certificate: &str,
+    reason: Option<&str>,
+) -> Result<(), Fail> {
+    let oid = certificate.strip_prefix("C:").unwrap_or(certificate);
+    let digest = crate::document::hex32(oid, "--certificate").map_err(|_| {
+        usage(
+            format!("--certificate `{certificate}` is not C: and 64 hex digits"),
+            "--certificate C:<oid>, the oid `fa procedure run <procedure> --certify` prints",
+        )
+    })?;
+    let reason = reason
+        .map(|text| registered_reason(UNTESTED, text))
+        .transpose()?;
+    let key = one_flag(args, "--key", FILE_EXAMPLE)?
+        .unwrap_or("file")
+        .to_string();
+    let capability = ctx.capability(args, &["read", "produce"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_writer(book, &capability, "filing a procedure run")
+    })?;
+    let date = control_date(args, &book, &capability)?;
+    let filed = book.file_procedure_run(
+        capability,
+        engagement,
+        &digest,
+        reason.as_ref().map(|r| r.code),
+        date,
+        key.as_bytes(),
+    )??;
+    ctx.out.at_book(&book)?;
+    let run = &filed.run;
+    let mut human = format!(
+        "engagement {engagement}: run of {} v{} ({}) {}{}{}",
+        run.procedure,
+        run.version,
+        coverage_words(run.outcome),
+        if filed.already_recorded {
+            "already filed"
+        } else {
+            "filed"
+        },
+        reason
+            .as_ref()
+            .map_or_else(String::new, |r| format!(", reason {}", r.name)),
+        if filed.added_after_completion {
+            ", added after documentation completion"
+        } else {
+            ""
+        }
+    );
+    if run.outcome == ProcedureRunOutcome::NotTested && reason.is_none() && !filed.already_recorded
+    {
+        human.push_str(&format!(
+            "\n  the documentation is completed on this run only with a reason: fa engagement file {engagement} --certificate C:{} --reason NotApplicable|RecordsUnavailable|TestedOtherwise",
+            hex(&digest)
+        ));
+    }
+    ctx.out.event(
+        "engagement_procedure_filed",
+        vec![
+            ("engagement", s(engagement)),
+            ("certificate", s(hex(&digest))),
+            ("procedure", s(&run.procedure)),
+            ("version", Json::Int(i128::from(run.version))),
+            ("coverage", s(run.outcome.name())),
+            ("reason", reason.map_or(Json::Null, |r| s(r.name))),
+            ("control_entry", vid_hex(filed.control_entry)),
+            ("recorded_at", seq(filed.recorded_at)),
+            (
+                "added_after_completion",
+                Json::Bool(filed.added_after_completion),
+            ),
+            ("already_recorded", Json::Bool(filed.already_recorded)),
+        ],
+        &human,
+    );
+    Ok(())
+}
+
+/// What a filed run's certificate says about coverage, in words.
+fn coverage_words(outcome: ProcedureRunOutcome) -> &'static str {
+    match outcome {
+        ProcedureRunOutcome::NotRecorded => "coverage not recorded",
+        ProcedureRunOutcome::Tested => "tested",
+        ProcedureRunOutcome::NotTested => "nothing to test",
+        ProcedureRunOutcome::PartlyTested => "partly tested",
+    }
 }
 
 /// `fa engagement complete <id> --completion-date D`: journal the
@@ -553,13 +665,37 @@ fn summary_json(view: &EngagementView, units: &fa_money::UnitRegistry) -> Result
     ]))
 }
 
-fn reason_name(code: u16) -> Result<String, Fail> {
-    let reasons = fa_registry::reason_codes::ReasonCodes::embedded()
-        .map_err(|e| Fail::Internal(format!("reason registry: {e}")))?;
-    reasons
-        .get("adjustment_pass", code)
+/// The scopes of `reason_codes.toml` an auditor gives reasons from: for
+/// passing a proposal, and for resting on a run that had nothing to test.
+const PASS: &str = "adjustment_pass";
+const UNTESTED: &str = "untested_procedure";
+
+fn reasons() -> Result<ReasonCodes, Fail> {
+    ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason registry: {e}")))
+}
+
+fn reason_name(scope: &str, code: u16) -> Result<String, Fail> {
+    reasons()?
+        .get(scope, code)
         .map(|r| r.name.clone())
-        .ok_or_else(|| Fail::Internal(format!("passed with unregistered reason {code}")))
+        .ok_or_else(|| Fail::Internal(format!("recorded with unregistered {scope} reason {code}")))
+}
+
+/// The `--reason` of `scope` that `text` names, by its name or code.
+fn registered_reason(scope: &str, text: &str) -> Result<Reason, Fail> {
+    let reasons = reasons()?;
+    let code = text.parse::<u16>().ok();
+    reasons
+        .rows
+        .iter()
+        .find(|r| r.scope == scope && (Some(r.code) == code || r.name == text))
+        .cloned()
+        .ok_or_else(|| {
+            usage(
+                format!("--reason `{text}` is not a registered {scope} reason"),
+                format!("--reason {}", reasons.listing(scope)),
+            )
+        })
 }
 
 fn proposal_json(
@@ -593,7 +729,7 @@ fn proposal_json(
             let (kind, entry, reason) = match d.decision {
                 AdjustmentDecision::Book { entry } => ("book", vid_hex(entry), Json::Null),
                 AdjustmentDecision::Pass { reason_code } => {
-                    ("pass", Json::Null, s(reason_name(reason_code)?))
+                    ("pass", Json::Null, s(reason_name(PASS, reason_code)?))
                 }
             };
             obj(vec![
@@ -884,6 +1020,58 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ])
         })
         .collect();
+    let procedures = view
+        .procedure_runs
+        .iter()
+        .map(|held| {
+            let run = &held.run;
+            let reason = held
+                .reason
+                .map(|r| Ok::<_, Fail>((reason_name(UNTESTED, r.code)?, r)))
+                .transpose()?;
+            human.push(format!(
+                "  run of {} v{} ({}{}){}",
+                run.procedure,
+                run.version,
+                coverage_words(run.outcome),
+                match &reason {
+                    Some((name, _)) => format!(", reason {name}"),
+                    None if run.outcome == ProcedureRunOutcome::NotTested =>
+                        ", no reason given".to_string(),
+                    None => String::new(),
+                },
+                if held.added_after_completion {
+                    " (added after documentation completion)"
+                } else {
+                    ""
+                }
+            ));
+            Ok(obj(vec![
+                ("certificate", s(hex(&run.certificate))),
+                ("procedure", s(&run.procedure)),
+                ("version", Json::Int(i128::from(run.version))),
+                ("coverage", s(run.outcome.name())),
+                (
+                    "reason",
+                    reason.map_or(Json::Null, |(name, r)| {
+                        obj(vec![
+                            ("reason", s(name)),
+                            ("record", vid_hex(r.record)),
+                            ("recorded_at", seq(r.recorded_at)),
+                            ("recorded_by", vid_hex(r.recorded_by)),
+                        ])
+                    }),
+                ),
+                ("record", vid_hex(held.record)),
+                ("filed_at", seq(held.filed_at)),
+                ("filed_by", vid_hex(held.filed_by)),
+                (
+                    "added_after_completion",
+                    Json::Bool(held.added_after_completion),
+                ),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
     if let Some(c) = &view.documentation {
         human.push(format!(
             "  documentation complete on {} (report released {})",
@@ -994,6 +1182,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("documentation", documentation),
             ("carry_forwards", Json::Arr(carry_forwards)),
             ("findings", Json::Arr(findings)),
+            ("procedures", Json::Arr(procedures)),
         ],
         &human.join("\n"),
     );
@@ -1123,7 +1312,7 @@ fn sud(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map(|item| {
             let (reason, booked_entry, superseded_by) = match item.basis {
                 Uncorrected::Passed { reason_code } => {
-                    (s(reason_name(reason_code)?), Json::Null, Json::Null)
+                    (s(reason_name(PASS, reason_code)?), Json::Null, Json::Null)
                 }
                 Uncorrected::Superseded { entry, by } => (Json::Null, vid_hex(entry), vid_hex(by)),
             };
@@ -1485,29 +1674,9 @@ fn decide(ctx: &mut Ctx<'_>, args: &Args, book_it: bool) -> Result<(), Fail> {
                 })?;
             AdjustmentDecision::Book { entry: VId(vid) }
         }
-        (false, None, Some(text)) => {
-            let reasons = fa_registry::reason_codes::ReasonCodes::embedded()
-                .map_err(|e| Fail::Internal(format!("reason registry: {e}")))?;
-            let found = text
-                .parse::<u16>()
-                .ok()
-                .and_then(|code| reasons.get("adjustment_pass", code))
-                .or_else(|| {
-                    reasons
-                        .rows
-                        .iter()
-                        .find(|r| r.scope == "adjustment_pass" && r.name == text)
-                });
-            let reason = found.ok_or_else(|| {
-                usage(
-                    format!("--reason `{text}` is not a registered adjustment_pass reason"),
-                    format!("--reason {}", reasons.listing("adjustment_pass")),
-                )
-            })?;
-            AdjustmentDecision::Pass {
-                reason_code: reason.code,
-            }
-        }
+        (false, None, Some(text)) => AdjustmentDecision::Pass {
+            reason_code: registered_reason(PASS, text)?.code,
+        },
         (true, _, _) => {
             return Err(usage(
                 "adjustment book names the committed entry with --entry, and takes no --reason",

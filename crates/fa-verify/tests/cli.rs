@@ -83,6 +83,28 @@ fn success(output: &Output) -> String {
     stdout
 }
 
+/// A command that checks one certificate answers with one verdict and its
+/// checks, not with a `proof_verified` event.
+fn tieout_success(output: &Output) -> String {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("UTF-8 stdout");
+    let stderr = String::from_utf8(output.stderr.clone()).expect("UTF-8 stderr");
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    for part in [
+        "\"tool\":\"fa-verify\"",
+        "\"command\":\"filing-tieout\"",
+        "\"verdict\":\"verified\"",
+        "\"check\":\"filing_tieout\"",
+        "\"scope\":\"filing_tieout_certificate\"",
+        "\"result\":\"pass\"",
+        "\"error\":null",
+    ] {
+        assert!(stdout.contains(part), "no {part}: {stdout}");
+    }
+    stdout
+}
+
 fn failure(output: &Output, code: i32, class: &str) -> String {
     let stdout = String::from_utf8(output.stdout.clone()).expect("UTF-8 stdout");
     let stderr = String::from_utf8(output.stderr.clone()).expect("UTF-8 stderr");
@@ -682,6 +704,23 @@ fn filing_tieout_certificate_verifies_offline() {
         missing_rows_indices: &'a [usize],
         rules: &'a [RuleBuild<'a>],
         counts: [u64; 7],
+        /// Concept, line and column of each fact said to be unreadable.
+        unreadable: &'a [(&'a str, u64, u64)],
+    }
+
+    const UNREADABLE_REASON: &str = "the producer's own words";
+
+    /// Line and column of the element or table row that first names `concept`.
+    fn place_of(filing: &[u8], concept: &str) -> (u64, u64) {
+        let text = std::str::from_utf8(filing).unwrap();
+        let named = text.find(concept).unwrap();
+        let tag = text[..named].rfind('<').unwrap_or(0);
+        let line = text[..named].rfind('\n').map_or(0, |at| at + 1);
+        let start = tag.max(line);
+        (
+            text[..start].matches('\n').count() as u64 + 1,
+            (start - text[..start].rfind('\n').map_or(0, |at| at + 1)) as u64 + 1,
+        )
     }
 
     fn build_cert(b: &CertBuild<'_>) -> (Vec<u8>, [u8; 32]) {
@@ -710,12 +749,13 @@ fn filing_tieout_certificate_verifies_offline() {
                 6 => "nil_fact",
                 _ => "non_numeric",
             };
+            let (line, column) = place_of(b.filing_bytes, f.concept);
             tw.bytes(f.concept.as_bytes())
                 .bytes(f.ctx.as_bytes())
                 .bytes(f.unit.as_bytes())
                 .bytes(outcome_label.as_bytes())
-                .u64(1)
-                .u64(1);
+                .u64(line)
+                .u64(column);
             tw.u8(1).i128(f.filed_m).u8(f.filed_s);
             match f.book {
                 Some((bm, bs)) => {
@@ -742,7 +782,13 @@ fn filing_tieout_certificate_verifies_offline() {
                 .u64(r.known_at)
                 .fixed(&[0x47; 32]);
         }
-        tw.count(0); // unreadable
+        tw.count(b.unreadable.len());
+        for &(concept, line, column) in b.unreadable {
+            tw.bytes(concept.as_bytes())
+                .bytes(UNREADABLE_REASON.as_bytes())
+                .u64(line)
+                .u64(column);
+        }
         tw.count(0); // conflicts
         let tieout_digest = domain_digest(b"fa:filing-tieout:v1", &tw.buf);
 
@@ -868,7 +914,8 @@ fn filing_tieout_certificate_verifies_offline() {
                 }
                 _ => {}
             }
-            w.u64(1).u64(1);
+            let (line, column) = place_of(b.filing_bytes, f.concept);
+            w.u64(line).u64(column);
         }
         w.count(b.missing_rows_indices.len());
         for &idx in b.missing_rows_indices {
@@ -887,8 +934,14 @@ fn filing_tieout_certificate_verifies_offline() {
                 .u64(r.known_at)
                 .fixed(&[0x47; 32]);
         }
-        w.count(0);
-        w.count(0);
+        w.count(b.unreadable.len());
+        for &(concept, line, column) in b.unreadable {
+            w.bytes(concept.as_bytes())
+                .bytes(UNREADABLE_REASON.as_bytes())
+                .u64(line)
+                .u64(column);
+        }
+        w.count(0); // conflicts
         for c in b.counts {
             w.u64(c);
         }
@@ -1072,10 +1125,11 @@ fn filing_tieout_certificate_verifies_offline() {
     let facts = mk_facts();
     let (cert_bytes, cert_digest) = build_cert(&CertBuild {
         format_tag: 1,
-        format_str: "xbrl_21_instance",
+        format_str: "xbrl_2_1",
         filing_bytes: xbrl_bytes,
         embed_filing: true,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[42],
         facts: &facts,
         rows: &rows,
@@ -1091,7 +1145,7 @@ fn filing_tieout_certificate_verifies_offline() {
         &hex(&cert_digest),
         "--json",
     ]);
-    let json = success(&out);
+    let json = tieout_success(&out);
     assert!(
         json.contains("\"verification_scope\":\"filing_bytes_and_arithmetic\""),
         "{json}"
@@ -1110,10 +1164,11 @@ fn filing_tieout_certificate_verifies_offline() {
     //    `filing_bytes_and_arithmetic`.
     let (arith_bytes, arith_digest) = build_cert(&CertBuild {
         format_tag: 1,
-        format_str: "xbrl_21_instance",
+        format_str: "xbrl_2_1",
         filing_bytes: xbrl_bytes,
         embed_filing: false,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[42],
         facts: &facts,
         rows: &rows,
@@ -1123,7 +1178,7 @@ fn filing_tieout_certificate_verifies_offline() {
     });
     let arith_path = write(&dir, "arith.cert", &arith_bytes);
     let filing_path = write(&dir, "filing.xml", xbrl_bytes);
-    let arith_json = success(&run(&[
+    let arith_json = tieout_success(&run(&[
         "filing-tieout",
         arith_path.to_str().unwrap(),
         "--expect",
@@ -1147,7 +1202,7 @@ fn filing_tieout_certificate_verifies_offline() {
     ]);
     assert_eq!(req_fail.status.code(), Some(8));
 
-    let upgraded = success(&run(&[
+    let upgraded = tieout_success(&run(&[
         "filing-tieout",
         arith_path.to_str().unwrap(),
         "--filing",
@@ -1205,6 +1260,7 @@ fn filing_tieout_certificate_verifies_offline() {
         filing_bytes: ixbrl_bytes,
         embed_filing: true,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[77],
         facts: &ix_facts,
         rows: &ix_rows,
@@ -1213,7 +1269,7 @@ fn filing_tieout_certificate_verifies_offline() {
         counts: [1, 1, 1, 0, 0, 0, 0],
     });
     let ix_path = write(&dir, "ixbrl.cert", &ix_cert);
-    let ix_json = success(&run(&[
+    let ix_json = tieout_success(&run(&[
         "filing-tieout",
         ix_path.to_str().unwrap(),
         "--json",
@@ -1242,7 +1298,7 @@ fn filing_tieout_certificate_verifies_offline() {
     }];
     let csv_facts = [FactBuild {
         concept: "us-gaap:Cash",
-        ctx: "csv_row_2",
+        ctx: "csv_ctx_000001",
         period_kind: 1,
         p1: "2026-12-31",
         p2: "",
@@ -1262,6 +1318,7 @@ fn filing_tieout_certificate_verifies_offline() {
         filing_bytes: csv_bytes,
         embed_filing: true,
         include_csv_layout: true,
+        unreadable: &[],
         known_ats: &[88],
         facts: &csv_facts,
         rows: &csv_rows,
@@ -1270,7 +1327,7 @@ fn filing_tieout_certificate_verifies_offline() {
         counts: [1, 1, 1, 0, 0, 0, 0],
     });
     let csv_path = write(&dir, "csv.cert", &csv_cert);
-    let csv_json = success(&run(&[
+    let csv_json = tieout_success(&run(&[
         "filing-tieout",
         csv_path.to_str().unwrap(),
         "--json",
@@ -1306,10 +1363,11 @@ fn filing_tieout_certificate_verifies_offline() {
     forged_facts[2].delta = None;
     let (forged_agree, _) = build_cert(&CertBuild {
         format_tag: 1,
-        format_str: "xbrl_21_instance",
+        format_str: "xbrl_2_1",
         filing_bytes: xbrl_bytes,
         embed_filing: true,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[42],
         facts: &forged_facts,
         rows: &rows,
@@ -1333,10 +1391,11 @@ fn filing_tieout_certificate_verifies_offline() {
     // 4c. Dropped `missing_filed_rows` (hiding omitted `bs.debt`).
     let (dropped_row, _) = build_cert(&CertBuild {
         format_tag: 1,
-        format_str: "xbrl_21_instance",
+        format_str: "xbrl_2_1",
         filing_bytes: xbrl_bytes,
         embed_filing: true,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[42],
         facts: &facts,
         rows: &rows,
@@ -1362,10 +1421,11 @@ fn filing_tieout_certificate_verifies_offline() {
     swapped_facts[0].p1 = "2025-12-31";
     let (swapped_period, _) = build_cert(&CertBuild {
         format_tag: 1,
-        format_str: "xbrl_21_instance",
+        format_str: "xbrl_2_1",
         filing_bytes: xbrl_bytes,
         embed_filing: true,
         include_csv_layout: false,
+        unreadable: &[],
         known_ats: &[42],
         facts: &swapped_facts,
         rows: &rows,
@@ -1396,4 +1456,37 @@ fn filing_tieout_certificate_verifies_offline() {
         "{}",
         String::from_utf8_lossy(&fail_expect.stdout)
     );
+
+    // 4f. A certificate has to name the very facts its filing leaves
+    //     unreadable: the right number of them is not enough.
+    let odd_filing = std::str::from_utf8(ixbrl_bytes).unwrap().replace(
+        "</body>",
+        r#"<ix:nonFraction name="acme:Odd" contextRef="c1" unitRef="u" decimals="0" format="ixt:num-wan">5</ix:nonFraction></body>"#,
+    );
+    let (line, column) = place_of(odd_filing.as_bytes(), "acme:Odd");
+    for (label, named, exit) in [
+        ("odd", ("acme:Odd", line, column), 0),
+        ("odd-renamed", ("acme:Other", line, column), 8),
+        ("odd-moved", ("acme:Odd", line, column + 1), 8),
+    ] {
+        let (certificate, _) = build_cert(&CertBuild {
+            format_tag: 2,
+            format_str: "inline_xbrl",
+            filing_bytes: odd_filing.as_bytes(),
+            embed_filing: true,
+            include_csv_layout: false,
+            unreadable: &[named],
+            known_ats: &[77],
+            facts: &ix_facts,
+            rows: &ix_rows,
+            missing_rows_indices: &[],
+            rules: &ix_rules,
+            counts: [1, 1, 1, 0, 0, 0, 0],
+        });
+        let path = write(&dir, &format!("{label}.cert"), &certificate);
+        let out = run(&["filing-tieout", path.to_str().unwrap(), "--json"]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(exit), "{label}: {said}");
+        assert_eq!(said.contains("filing_bytes_replay"), exit == 8, "{said}");
+    }
 }

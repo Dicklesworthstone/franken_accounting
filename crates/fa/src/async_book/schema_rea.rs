@@ -851,6 +851,22 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// The participant that says an event happened to the book's company
+    /// `entity`, under the authority [`Self::record_event`] needs.
+    pub fn event_company(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_journal::Capability,
+        entity: &str,
+    ) -> Outcome<VId> {
+        self.query(cx, |db, book| {
+            Ok(fa_journal::event_company(
+                db, book, principal, capability, entity,
+            )?)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn record_event(
         &mut self,

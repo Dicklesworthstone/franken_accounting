@@ -7,6 +7,7 @@ use fa_journal::close_run::{
     CloseTaskRequest, close_run_status, create_close_run, execute_close_task,
     plan_close_task_transition,
 };
+use fa_journal::refusal::code;
 use fgdb_types::CommitSeq;
 
 fn authority() -> Capability {
@@ -207,6 +208,215 @@ fn closing_checkpoint_requires_a_real_current_close_and_publishes_atomically() {
         completed.receipt
     );
     assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+/// An account opened with a balance limit, open the whole year.
+fn limited_account(
+    h: &mut Harness,
+    code: &str,
+    account_type: fa_model::AccountType,
+    lower: Option<i128>,
+    upper: Option<i128>,
+    scope: LimitScope,
+) -> VId {
+    let ctx = h.ctx();
+    let day = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let spec = AccountSpec {
+        code: code.into(),
+        name: format!("Limited {code}"),
+        account_type: account_type.0,
+        normal_balance: u8::from(account_type != fa_model::AccountType::EXPENSE),
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(h.usd),
+        parent_code: None,
+        limit: Some(BalanceLimit {
+            lower,
+            upper,
+            scope,
+        }),
+    };
+    let description = h.statement("Open a balance-limited account", 141);
+    h.runtime
+        .block_on(open_account(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &spec,
+            day,
+            None,
+            PRINCIPAL,
+            day,
+            format!("open-limited-{code}").as_bytes(),
+            description,
+            &Capability::embedded(PRINCIPAL, &["schema_change", "read"]).unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+        .account_vid
+}
+
+fn spend(h: &mut Harness, account: VId, cents: i128, key: &[u8]) -> Result<Posted, Refusal> {
+    let legs = vec![
+        LegPayload::simple(Side::Debit, account, Amount::new(h.usd, cents)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, cents)),
+    ];
+    h.post(h.request(h.proposal(legs, key, EntryClass::ORIGINAL), &["post"]))
+}
+
+fn limit_cell(h: &Harness, account: VId, period: Option<&str>) -> LimitCell {
+    let vid = fa_journal::limit::cell_vid(account, period);
+    let row = h.db.vertex(vid).unwrap().unwrap();
+    LimitCell::decode_bound(&row, account, period).unwrap()
+}
+
+fn prepare_limited(h: &Harness) -> Result<fa_journal::closing::PreparedYearEndClose, Refusal> {
+    fa_journal::closing::prepare_year_end_close(
+        &h.db,
+        &h.ctx(),
+        &h.book,
+        &Capability::embedded(PRINCIPAL, &["read", "post", "close"]).unwrap(),
+        &fa_journal::closing::YearEndCloseRequest {
+            fiscal_year: 2026,
+            closing_period: "FY2026-CLOSE".into(),
+        },
+    )
+    .unwrap()
+}
+
+/// A budget cap on travel and a covenant on retained earnings hold for the
+/// close as for any entry (plan §5.5): it moves their cells, and they still
+/// bind afterwards.
+#[test]
+fn balance_limited_accounts_close_and_their_limits_still_bind() {
+    let (mut h, _) = year_end_close_fixture();
+    let earnings = limited_account(
+        &mut h,
+        "3100",
+        fa_model::AccountType::EQUITY,
+        Some(0),
+        None,
+        LimitScope::Lifetime,
+    );
+    let travel = limited_account(
+        &mut h,
+        "6100",
+        fa_model::AccountType::EXPENSE,
+        None,
+        Some(500),
+        LimitScope::Period,
+    );
+    let routes = [
+        (h.rent, earnings),
+        (h.revenue, earnings),
+        (travel, earnings),
+    ]
+    .into();
+    year_end_close_routes(&mut h, routes, b"limited-routes");
+    h.post(h.request(h.invoice(20_000, b"limited-sale"), &["post"]))
+        .unwrap();
+    spend(&mut h, travel, 300, b"limited-travel").unwrap();
+    assert_eq!(
+        spend(&mut h, travel, 201, b"over-budget").unwrap_err().code,
+        code::AVAILABILITY_UPPER
+    );
+
+    close(&mut h, b"limited-close");
+    let at = h.db.frontier().unwrap();
+    assert_eq!(year_end_close_net(&h, travel, at), 0);
+    assert_eq!(year_end_close_net(&h, earnings, at), -19_700);
+    let march = h.march.clone();
+    let moved = |cell: LimitCell| (cell.debits_posted, cell.credits_posted);
+    assert_eq!(moved(limit_cell(&h, travel, Some(&march))), (300, 0));
+    assert_eq!(
+        moved(limit_cell(&h, travel, Some("FY2026-CLOSE"))),
+        (0, 300)
+    );
+    // One equity leg for each nominal account: the travel out, the revenue in.
+    assert_eq!(moved(limit_cell(&h, earnings, None)), (300, 20_000));
+    assert!(year_end_close_verify(&h, None).is_green());
+
+    // March still has 200 of its budget; earnings pay out what they hold.
+    assert_eq!(
+        spend(&mut h, travel, 201, b"still-over-budget")
+            .unwrap_err()
+            .code,
+        code::AVAILABILITY_UPPER
+    );
+    assert_eq!(
+        spend(&mut h, earnings, 19_701, b"dividend-over")
+            .unwrap_err()
+            .code,
+        code::AVAILABILITY_LOWER
+    );
+    spend(&mut h, travel, 200, b"rest-of-budget").unwrap();
+    assert!(year_end_close_verify(&h, None).needs_reclose);
+    close(&mut h, b"limited-reclose");
+    assert_eq!(moved(limit_cell(&h, earnings, None)), (500, 20_000));
+    assert!(year_end_close_verify(&h, None).is_green());
+}
+
+/// The close moves the whole balance or nothing, so a limit it would break is
+/// reported while it is prepared, before anyone signs. Checking an existing
+/// year never depends on a limit.
+#[test]
+fn a_close_that_breaks_a_limit_is_refused_while_it_is_prepared() {
+    // A loss against a covenant.
+    let (mut h, _) = year_end_close_fixture();
+    let earnings = limited_account(
+        &mut h,
+        "3100",
+        fa_model::AccountType::EQUITY,
+        Some(0),
+        None,
+        LimitScope::Lifetime,
+    );
+    let routes = [(h.rent, earnings), (h.revenue, earnings)].into();
+    year_end_close_routes(&mut h, routes, b"covenant-routes");
+    h.post(h.request(
+        h.proposal(h.rent_legs(700), b"loss", EntryClass::ORIGINAL),
+        &["post"],
+    ))
+    .unwrap();
+    let before = h.db.frontier().unwrap();
+    let refusal = prepare_limited(&h).unwrap_err();
+    assert_eq!(refusal.code, code::AVAILABILITY_LOWER);
+    assert!(
+        refusal
+            .message
+            .starts_with("year-end close: account `3100`"),
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.fix.contains("`fa chart limit clear 3100 "),
+        "{}",
+        refusal.fix
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(year_end_close_verify(&h, None).needs_reclose);
+
+    // Every month's floor holds, but the closing period gives up the year.
+    let (mut h, equity) = year_end_close_fixture();
+    let fees = limited_account(
+        &mut h,
+        "6200",
+        fa_model::AccountType::EXPENSE,
+        Some(0),
+        None,
+        LimitScope::Period,
+    );
+    let routes = [(h.rent, equity), (h.revenue, equity), (fees, equity)].into();
+    year_end_close_routes(&mut h, routes, b"floor-routes");
+    spend(&mut h, fees, 40, b"fees").unwrap();
+    let refusal = prepare_limited(&h).unwrap_err();
+    assert_eq!(refusal.code, code::AVAILABILITY_LOWER);
+    assert!(
+        refusal
+            .message
+            .starts_with("year-end close: account `6200` in period `FY2026-CLOSE`"),
+        "{}",
+        refusal.message
+    );
 }
 
 /// A dormant company, or a first year with nothing but paid-in capital: the

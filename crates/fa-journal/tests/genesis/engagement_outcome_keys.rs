@@ -553,3 +553,172 @@ fn an_authentic_claim_free_engagement_survives_compaction_and_durable_reopen() {
         Err(fgdb::ReadError::DeltaCursorRetired { .. })
     ));
 }
+
+/// A procedure run is in the engagement once, whoever files it, with one
+/// reason at most. The documentation is not completed on a run that had
+/// nothing to test until a record gives that reason (plan §11.12,
+/// fa-r8zg.42).
+#[test]
+fn documentation_rests_on_an_untested_procedure_only_with_a_registered_reason() {
+    fn as_principal(h: &Harness, who: VId, key: &[u8]) -> EngagementRequest {
+        EngagementRequest {
+            capability: Capability::embedded(who, &["produce", "read"]).unwrap(),
+            ..request(h, "audit", key).1
+        }
+    }
+    fn file(
+        h: &mut Harness,
+        run: &EngagementProcedureRun,
+        reason: Option<u16>,
+        request: EngagementRequest,
+    ) -> Result<ProcedureRunFiled, Refusal> {
+        let ctx = h.ctx();
+        h.runtime
+            .block_on(file_procedure_run(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                "audit",
+                run.clone(),
+                reason,
+                request,
+            ))
+            .unwrap()
+    }
+    fn complete(h: &mut Harness) -> Result<DocumentationCompleted, Refusal> {
+        let (ctx, date) = (h.ctx(), h.day());
+        let request = as_principal(h, PRINCIPAL, b"complete");
+        h.runtime
+            .block_on(complete_documentation(
+                &mut h.db, &ctx, &h.book, "audit", None, date, request,
+            ))
+            .unwrap()
+    }
+    // The kernel witnesses the certificate's vertex; the facade reads it.
+    fn retained(
+        h: &mut Harness,
+        byte: u8,
+        procedure: &str,
+        outcome: ProcedureRunOutcome,
+    ) -> EngagementProcedureRun {
+        let run = EngagementProcedureRun {
+            certificate: [byte; 32],
+            procedure: procedure.into(),
+            version: 1,
+            outcome,
+        };
+        let mut batch = fgdb::WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(
+            fa_model::report_certificate_vid(h.book.book_id, &run.certificate),
+            vec![label::CERTIFICATE],
+            vec![(
+                property::FA_DIGEST,
+                CanonicalScalar::bytes(run.certificate.to_vec()).unwrap(),
+            )],
+        );
+        h.write_raw(batch);
+        run
+    }
+
+    let mut h = harness();
+    let (profile, open) = request(&h, "audit", b"open");
+    execute(&mut h, &profile, &open).unwrap().unwrap();
+    let tested = retained(&mut h, 1, "jet.weekend", ProcedureRunOutcome::Tested);
+    let untested = retained(
+        &mut h,
+        2,
+        "graph.party_layering",
+        ProcedureRunOutcome::NotTested,
+    );
+    let mine = |h: &Harness, key: &[u8]| as_principal(h, PRINCIPAL, key);
+
+    // Refused before anything is written: a certificate the book does not
+    // retain, a reason for a tested run, an unregistered reason.
+    let head = h.db.frontier().unwrap();
+    let unknown = EngagementProcedureRun {
+        certificate: [9; 32],
+        ..untested.clone()
+    };
+    for (run, reason) in [
+        (&unknown, None),
+        (&tested, Some(1)),
+        (&untested, Some(0)),
+        (&untested, Some(9)),
+    ] {
+        let request = mine(&h, b"bad");
+        let refused = file(&mut h, run, reason, request).unwrap_err();
+        assert_eq!(refused.code, code::STRUCTURE, "{reason:?}: {refused:?}");
+    }
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let request = mine(&h, b"tested");
+    file(&mut h, &tested, None, request).unwrap();
+    let request = mine(&h, b"untested");
+    let first = file(&mut h, &untested, None, request.clone()).unwrap();
+    assert_claim(&h, first.control_entry, first.recorded_at);
+    let retried = file(&mut h, &untested, None, request).unwrap();
+    assert!(retried.already_recorded);
+    assert_eq!(retried.control_entry, first.control_entry);
+    // Another principal's filing has another identity, and is still a
+    // second filing of the run.
+    let request = as_principal(&h, REVIEWER, b"untested");
+    let refused = file(&mut h, &untested, None, request).unwrap_err();
+    assert!(
+        refused.message.contains("is already in engagement"),
+        "{refused:?}"
+    );
+
+    let head = h.db.frontier().unwrap();
+    let refused = complete(&mut h).unwrap_err();
+    assert_eq!(refused.code, code::DOCUMENTATION_COMPLETION);
+    assert!(
+        refused.message.contains("graph.party_layering")
+            && !refused.message.contains("jet.weekend"),
+        "{refused:?}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let request = mine(&h, b"reason");
+    let explained = file(&mut h, &untested, Some(3), request).unwrap();
+    assert_ne!(explained.control_entry, first.control_entry);
+    let request = mine(&h, b"reason");
+    let refused = file(&mut h, &untested, Some(1), request).unwrap_err();
+    assert_eq!(refused.code, code::IDEMPOTENCY_CONFLICT, "{refused:?}");
+    complete(&mut h).unwrap();
+
+    let late = retained(
+        &mut h,
+        3,
+        "cutoff.period_boundary",
+        ProcedureRunOutcome::NotTested,
+    );
+    let request = mine(&h, b"late");
+    let refused = file(&mut h, &late, None, request.clone()).unwrap_err();
+    assert_eq!(refused.code, code::DOCUMENTATION_COMPLETION);
+    assert!(
+        file(&mut h, &late, Some(1), request)
+            .unwrap()
+            .added_after_completion
+    );
+    let index: Vec<_> = read_engagement(&h.db, &h.book, "audit")
+        .unwrap()
+        .unwrap()
+        .procedure_runs
+        .into_iter()
+        .map(|held| {
+            (
+                held.run,
+                held.reason.map(|reason| reason.code),
+                held.added_after_completion,
+            )
+        })
+        .collect();
+    assert_eq!(
+        index,
+        [
+            (tested, None, false),
+            (untested, Some(3), false),
+            (late, Some(1), true)
+        ]
+    );
+}

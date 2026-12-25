@@ -2771,10 +2771,31 @@ fn authorized_head_reports_disclose_their_basis_and_keep_restricted_fallback_pin
         assert_eq!(int(&rows[0], "served_at"), Some(cursor));
         assert_eq!(rows[0].get("period").and_then(Json::as_str), Some(period));
 
-        let before = posted_at[0].to_string();
-        args.extend(["--as-known-at", &before]);
+        // The advance covered the first entry exactly, so a read of that
+        // moment comes from the checkpoint it published.
+        assert_eq!(cursor, posted_at[0]);
+        let covered = cursor.to_string();
+        let mut covered_args = args.clone();
+        covered_args.extend(["--as-known-at", &covered]);
+        let historical = doc(&ok(&covered_args));
+        assert_eq!(int(&historical, "known_at"), Some(cursor));
+        let serving = historical.get("served").expect("historical serving basis");
+        assert_eq!(
+            serving.get("mode").and_then(Json::as_str),
+            Some("maintained"),
+            "{historical:?}"
+        );
+        assert_eq!(int(serving, "tail_length"), Some(0));
+        assert_eq!(int(&arr(serving, "periods")[0], "served_at"), Some(cursor));
+        assert!(historical.render().contains("\"debits\":\"10.00 USD\""));
+        assert!(historical.render().contains("\"credits\":\"10.00 USD\""));
+
+        // One commit later no checkpoint covers the snapshot, and this
+        // process has not loaded the commits after the last one.
+        let later = (cursor + 1).to_string();
+        args.extend(["--as-known-at", &later]);
         let historical = doc(&ok(&args));
-        assert_eq!(int(&historical, "known_at"), Some(posted_at[0]));
+        assert_eq!(int(&historical, "known_at"), Some(cursor + 1));
         let serving = historical.get("served").expect("historical serving basis");
         assert_eq!(serving.get("mode").and_then(Json::as_str), Some("literal"));
         assert!(
@@ -2783,7 +2804,7 @@ fn authorized_head_reports_disclose_their_basis_and_keep_restricted_fallback_pin
                 .and_then(Json::as_str)
                 .unwrap()
                 .contains("selected snapshot"),
-            "the snapshot precedes the first cache: {historical:?}"
+            "{historical:?}"
         );
         assert!(historical.render().contains("\"debits\":\"10.00 USD\""));
         assert!(historical.render().contains("\"credits\":\"10.00 USD\""));
@@ -2812,27 +2833,29 @@ fn authorized_head_reports_disclose_their_basis_and_keep_restricted_fallback_pin
     );
     assert!(arr(&midperiod, "rows").is_empty());
 
-    let before = posted_at[0].to_string();
-    let historical_as_of = doc(&ok(&[
-        "tb",
-        "--as-of",
-        "2026-03-31",
-        "--as-known-at",
-        &before,
-    ]));
-    assert_eq!(int(&historical_as_of, "known_at"), Some(posted_at[0]));
-    assert_eq!(
-        historical_as_of
-            .get("served")
-            .and_then(|served| served.get("mode"))
-            .and_then(Json::as_str),
-        Some("literal")
-    );
-    assert!(
-        historical_as_of
-            .render()
-            .contains("\"debits\":\"10.00 USD\"")
-    );
+    for (known_at, mode) in [(cursor, "maintained"), (cursor + 1, "literal")] {
+        let coordinate = known_at.to_string();
+        let historical_as_of = doc(&ok(&[
+            "tb",
+            "--as-of",
+            "2026-03-31",
+            "--as-known-at",
+            &coordinate,
+        ]));
+        assert_eq!(int(&historical_as_of, "known_at"), Some(known_at));
+        assert_eq!(
+            historical_as_of
+                .get("served")
+                .and_then(|served| served.get("mode"))
+                .and_then(Json::as_str),
+            Some(mode)
+        );
+        assert!(
+            historical_as_of
+                .render()
+                .contains("\"debits\":\"10.00 USD\"")
+        );
+    }
 
     ok(&[
         "capability",

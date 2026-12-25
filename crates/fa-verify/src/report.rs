@@ -249,7 +249,8 @@ pub use portfolio::{
 };
 pub use procedure::{
     LEGACY_V1_DECISION_CARD_WARNING, VerifiedProcedure, VerifiedProcedureCalibration,
-    VerifiedProcedureFinding, VerifiedProcedureParameters, VerifiedProcedureStatistic,
+    VerifiedProcedureCoverage, VerifiedProcedureFinding, VerifiedProcedureParameters,
+    VerifiedProcedureStatistic, VerifiedRecordKind,
 };
 pub use reconciliation::{VerifiedAgingReconciliation, VerifiedAgingReconciliationRow};
 pub use registry::Reason as ExplanationReason;

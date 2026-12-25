@@ -304,8 +304,7 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(rea) => rea
                 .events
                 .get(&ev_vid)
-                .map(event_summary_json)
-                .unwrap_or(Json::Null),
+                .map_or(Json::Null, |event| event_summary_json(event, &rea)),
             Err(_) => Json::Null,
         },
         None => Json::Null,

@@ -286,6 +286,14 @@ impl From<EncodeError> for TotalsProofError {
     }
 }
 
+/// One account's debits or credits, added over every version of a unit at its
+/// finest scale, are past `i128`. The kernel bounds each version by itself.
+fn too_large(account: &str, unit: &str, side: &str) -> TotalsProofError {
+    TotalsProofError::Overflow(format!(
+        "the {side} of account `{account}` in `{unit}` add up to more than the totals index can hold"
+    ))
+}
+
 /// Complete derived totals index at one checkpoint frontier.
 #[derive(Clone, Debug)]
 pub struct TotalsIndex {
@@ -499,20 +507,26 @@ impl TotalsIndex {
                 }
                 let max_scale = max_scale_by_code[unit_code];
                 let scale_diff = u32::from(max_scale - leg_scale);
-                let factor = 10i128.checked_pow(scale_diff).ok_or_else(|| {
-                    TotalsProofError::Overflow(format!("10^{scale_diff} overflow for {unit_code}"))
-                })?;
-                let lifted = leg.mantissa.checked_mul(factor).ok_or_else(|| {
-                    TotalsProofError::Overflow(format!(
-                        "lifting {} by 10^{scale_diff} overflowed for {unit_code}",
-                        leg.mantissa
-                    ))
-                })?;
-                if lifted < 0 {
-                    return Err(TotalsProofError::Overflow(format!(
-                        "negative leg mantissa {lifted} is forbidden in totals fold"
+                // A damaged journal, not a large one: it must stop a checkpoint.
+                if leg.mantissa < 0 {
+                    return Err(TotalsProofError::Encoding(format!(
+                        "account `{}` has a leg with the negative mantissa {}",
+                        vid_to_code[&leg.account_vid], leg.mantissa
                     )));
                 }
+                let lifted = 10i128
+                    .checked_pow(scale_diff)
+                    .and_then(|factor| leg.mantissa.checked_mul(factor))
+                    .ok_or_else(|| {
+                        too_large(
+                            &vid_to_code[&leg.account_vid],
+                            unit_code,
+                            match leg.side {
+                                Side::Debit => "debits",
+                                Side::Credit => "credits",
+                            },
+                        )
+                    })?;
                 let day_slot = series
                     .entry((leg.account_vid, unit_code.to_string()))
                     .or_default()
@@ -521,12 +535,12 @@ impl TotalsIndex {
                 match leg.side {
                     Side::Debit => {
                         day_slot.0 = day_slot.0.checked_add(lifted).ok_or_else(|| {
-                            TotalsProofError::Overflow("daily debit sum overflow".into())
+                            too_large(&vid_to_code[&leg.account_vid], unit_code, "debits")
                         })?;
                     }
                     Side::Credit => {
                         day_slot.1 = day_slot.1.checked_add(lifted).ok_or_else(|| {
-                            TotalsProofError::Overflow("daily credit sum overflow".into())
+                            too_large(&vid_to_code[&leg.account_vid], unit_code, "credits")
                         })?;
                     }
                 }
@@ -590,12 +604,12 @@ impl TotalsIndex {
                 let mut cum_c = 0i128;
                 for (i, &d) in days.iter().enumerate() {
                     let (dd, dc) = day_map[&d];
-                    cum_d = cum_d.checked_add(dd).ok_or_else(|| {
-                        TotalsProofError::Overflow("cumulative debit overflow".into())
-                    })?;
-                    cum_c = cum_c.checked_add(dc).ok_or_else(|| {
-                        TotalsProofError::Overflow("cumulative credit overflow".into())
-                    })?;
+                    cum_d = cum_d
+                        .checked_add(dd)
+                        .ok_or_else(|| too_large(account_code, &unit_code, "debits"))?;
+                    cum_c = cum_c
+                        .checked_add(dc)
+                        .ok_or_else(|| too_large(account_code, &unit_code, "credits"))?;
                     let until = if i + 1 < days.len() {
                         days[i + 1]
                     } else {
@@ -770,18 +784,8 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
     day: i32,
     with_movements: bool,
 ) -> Result<Result<TotalsOnlyBundle, Refusal>, KernelError> {
-    let Some(expected_totals_root) = checkpoint.checkpoint.body.totals_index_root else {
-        return Ok(Err(Refusal::new(
-            crate::code::CHECKPOINT_NO_TOTALS_INDEX,
-            exit::REFUSAL,
-            format!(
-                "checkpoint through sequence {} is schema minor 0 and does not commit a totals_index_root",
-                checkpoint.checkpoint.body.statement.through_seq.0
-            ),
-            "fa-r8zg.55 (a minor-0 checkpoint cannot prove a single-account balance without disclosing the book)",
-            "make a new checkpoint (`fa checkpoint`) and produce the `--totals-only` bundle against the new checkpoint",
-        )));
-    };
+    // Judged before the missing root: a book whose amounts the index cannot hold
+    // gets no root from a new checkpoint either, so that advice would not help.
     let idx = match TotalsIndex::from_journal(db, book, journal, k_book, TOTALS_FOLD_VERSION) {
         Ok(idx) => idx,
         Err(TotalsProofError::Overflow(msg)) => {
@@ -790,7 +794,7 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
                 exit::REFUSAL,
                 msg,
                 "fa-r8zg.55 (totals arithmetic and scale lifting must not overflow)",
-                "inspect the unit scale evolution and account totals before retrying",
+                "repeat this command without `--totals-only`: the complete bundle proves one balance by recomputing it from the entries",
             )));
         }
         Err(TotalsProofError::Kernel(msg) | TotalsProofError::Encoding(msg)) => {
@@ -805,6 +809,18 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
                 "check the account code, unit code, and checkpoint sequence",
             )));
         }
+    };
+    let Some(expected_totals_root) = checkpoint.checkpoint.body.totals_index_root else {
+        return Ok(Err(Refusal::new(
+            crate::code::CHECKPOINT_NO_TOTALS_INDEX,
+            exit::REFUSAL,
+            format!(
+                "checkpoint through sequence {} is schema minor 0 and does not commit a totals_index_root",
+                checkpoint.checkpoint.body.statement.through_seq.0
+            ),
+            "fa-r8zg.55 (a minor-0 checkpoint cannot prove a single-account balance without disclosing the book)",
+            "make a new checkpoint (`fa checkpoint create --grant witness`) and produce the `--totals-only` bundle against the new checkpoint",
+        )));
     };
     if idx.root() != expected_totals_root {
         return Ok(Err(Refusal::new(
@@ -1820,5 +1836,34 @@ mod tests {
         assert_eq!(verified.net, 102_575);
         assert_eq!(verified.debits, Some(102_575));
         assert_eq!(verified.credits, Some(0));
+
+        // The kernel bounds each version by itself, so a lawful amount of the
+        // older version can be past the bound at the finer scale. The refusal
+        // names the account. A negative leg is damage, never a large amount.
+        let build = |mantissa: i128| {
+            let mut entries = entries.clone();
+            for leg in &mut entries[0].legs {
+                leg.mantissa = mantissa;
+            }
+            TotalsIndex::build(
+                &k_book,
+                book_id,
+                branch_id,
+                25,
+                &[0x93; 32],
+                TOTALS_FOLD_VERSION,
+                &units,
+                &accounts,
+                &entries,
+            )
+        };
+        let Err(TotalsProofError::Overflow(message)) = build(i128::MAX / 10) else {
+            panic!("an amount past the bound at the finer scale is refused as too large");
+        };
+        assert!(
+            message.contains("`1000` in `USD`"),
+            "the account and the unit are named: {message}"
+        );
+        assert!(matches!(build(-1), Err(TotalsProofError::Encoding(_))));
     }
 }

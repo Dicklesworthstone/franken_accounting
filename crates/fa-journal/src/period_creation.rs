@@ -23,8 +23,8 @@ use crate::limit::{LimitCell, LimitScope, period_cell_vid};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, same_props, scalar_bytes,
-    scalar_text,
+    AccountRow, PeriodRow, book_root, bytes, edge_id, first_visible_at, kind_tag, same_props,
+    scalar_bytes, scalar_text,
 };
 
 /// Additive SchemaChange subkind; independent of the ControlPayload tag.
@@ -343,32 +343,6 @@ pub(crate) fn births_from_rows<V: asupersync::fs::Vfs + Clone>(
         }
     }
     Ok(births)
-}
-
-/// A legacy Period's first visible native version. `VertexRow.created_at`
-/// dates a content version and advances on every state transition; it is
-/// not the element's permanent birth. A live, never-recreated Period has
-/// monotone presence, so historical point reads recover its original
-/// sequence without supplying or synthesizing a recorded timestamp.
-fn projection_birth_at<V: asupersync::fs::Vfs + Clone>(
-    db: &Database<V>,
-    vid: VId,
-    known_at: CommitSeq,
-) -> Result<Option<CommitSeq>, KernelError> {
-    if db.vertex_at(vid, known_at)?.is_none() {
-        return Ok(None);
-    }
-    let mut first = 0;
-    let mut last = known_at.0;
-    while first < last {
-        let middle = first + (last - first) / 2;
-        if db.vertex_at(vid, CommitSeq(middle))?.is_some() {
-            last = middle;
-        } else {
-            first = middle + 1;
-        }
-    }
-    Ok(Some(CommitSeq(first)))
 }
 
 struct PreparedCreation {
@@ -725,7 +699,7 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
             .values()
             .map(|birth| birth.recorded_at)
             .min();
-        let first_sequence = projection_birth_at(db, row.vid, db.frontier()?)?
+        let first_sequence = first_visible_at(db, row.vid, db.frontier()?)?
             .ok_or_else(|| corrupt("legacy period lost its native birth"))?;
         if cutover.is_none_or(|sequence| first_sequence < sequence) {
             for (period, _) in &definition.periods {
@@ -737,7 +711,7 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
                             period.code
                         ))
                     })?;
-                if projection_birth_at(db, projected.vid, db.frontier()?)? != Some(first_sequence) {
+                if first_visible_at(db, projected.vid, db.frontier()?)? != Some(first_sequence) {
                     return Err(corrupt("legacy fiscal year was not created atomically"));
                 }
             }

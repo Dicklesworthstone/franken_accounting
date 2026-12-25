@@ -151,7 +151,8 @@ pub fn trial_balance_changes(
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// `selection` at `from` and at `to` (the head when `None`), what
     /// changed between them, and every entry recorded after `from` through
-    /// `to`. `from` after `to` is an invalid selection.
+    /// `to`. `from` after `to` is an invalid selection. The periods must
+    /// exist at `to`; one created after `from` held nothing there.
     pub fn ledger_diff(
         &self,
         cx: &PurposeContexts,
@@ -170,8 +171,37 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     ),
                 )));
             }
-            let before = selection.report(db, book, from)?;
             let after = selection.report(db, book, to)?;
+            // A selected period may have been created after `from`. A stock
+            // is every entry through its last day, so that day selects it.
+            // Activity in a period that did not exist yet is empty.
+            let before = match selection {
+                TrialBalanceSelection::AsOf(_) => selection.report(db, book, from)?,
+                TrialBalanceSelection::Periods(_) => {
+                    let through = after.effective_through.ok_or_else(|| {
+                        BookError::Kernel(fa_journal::KernelError::Corrupt(
+                            "a stock trial balance has no last day".into(),
+                        ))
+                    })?;
+                    TrialBalanceSelection::AsOf(through).report(db, book, from)?
+                }
+                TrialBalanceSelection::Activity(_) => {
+                    let existed: Vec<String> = fa_journal::genesis::list_periods_at(db, from)?
+                        .into_iter()
+                        .map(|period| period.code)
+                        .filter(|code| after.periods.contains(code))
+                        .collect();
+                    if existed.is_empty() {
+                        TrialBalance {
+                            known_at: from,
+                            rows: Vec::new(),
+                            ..after.clone()
+                        }
+                    } else {
+                        TrialBalanceSelection::Activity(existed).report(db, book, from)?
+                    }
+                }
+            };
             let changes = trial_balance_changes(&before, &after)?;
             let mut entries: Vec<RecordedEntry> = fa_registers::entries_at(db, book, to)?
                 .into_iter()

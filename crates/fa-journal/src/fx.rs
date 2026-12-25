@@ -816,7 +816,7 @@ pub(crate) fn admit_fresh_reclassification(
                     unit.spelling(),
                 ),
                 "plan §5.2, §6.4, §8.2 (foreign reclassification transfers functional carrying value under CarryingTransfer; fa-r8zg.27)",
-                "build the foreign reclassification with prepare_foreign_reclassification / `fa reclass` so its source leg carrying basis and RemainingCarryingValue transfer are bound without a new rate",
+                "move it with `fa reclass <entry> --from <account> --to <account> --amount <amount> --reason <reason>`, which takes the source leg's carrying value along without a new rate",
             ));
         }
     }

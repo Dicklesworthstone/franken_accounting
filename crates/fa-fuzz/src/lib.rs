@@ -2368,7 +2368,13 @@ mod tests {
             .unwrap_or(0);
         let dir =
             std::env::temp_dir().join(format!("fa-fuzz-records-{}-{nanos}", std::process::id()));
-        let budget = guided::FuzzBudget::for_target_smoke(0xfa_2026_9001);
+        // Every target has to use up its executions, however slow or crowded
+        // the machine is; time and memory only stop a campaign that ran away.
+        let budget = guided::FuzzBudget {
+            max_seconds: 600,
+            max_rss_bytes: 16 * guided::DEFAULT_MAX_RSS_BYTES,
+            ..guided::FuzzBudget::for_target_smoke(0xfa_2026_9001)
+        };
         let outcomes = guided::write_all_target_run_records(&dir, &budget)
             .expect("write all target run records");
         assert_eq!(outcomes.len(), LIVE_TARGETS.len());
@@ -2391,7 +2397,7 @@ mod tests {
             assert!(rec.corpus_size > rec.seed_count);
             assert!(rec.edges_before >= 1);
             assert!(rec.edges_after > rec.edges_before);
-            assert!(rec.executions >= budget.max_executions);
+            assert!(rec.executions >= budget.max_executions, "{rec:?}");
             assert!(rec.max_seconds > 0);
             assert!(rec.max_rss_bytes > 0);
             assert_eq!(rec.status, "ok");

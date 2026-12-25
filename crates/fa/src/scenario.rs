@@ -729,6 +729,17 @@ impl Book {
             }
         }
         requests.extend(candidates);
+        let hypothetical: Vec<VId> = requests
+            .iter()
+            .map(|request| {
+                let proposal = &request.proposal;
+                fa_model::entry_vid(
+                    proposal.book_id,
+                    &proposal.principal_ref.0.to_le_bytes(),
+                    &proposal.idempotency_key,
+                )
+            })
+            .collect();
         let coordinates = match replay {
             ScenarioReplay::Protected => Coordinates::ProtectedScenario {
                 scenario: view.vid,
@@ -748,7 +759,16 @@ impl Book {
             match self.materialize_scenario_scratch(fork_at, coordinates, requests)? {
                 Ok(materialized) => materialized,
                 Err(MaterializeRefusal::Replay(refusal)) => return Ok(Err(refusal)),
-                Err(MaterializeRefusal::Intent(i, refusal)) => {
+                Err(MaterializeRefusal::Intent(i, mut refusal)) => {
+                    // Trunk does not have the scenario's own entries, so the
+                    // command that shows one of them is the scenario's.
+                    let name = fa_journal::refusal::command_word(&view.body.name);
+                    for vid in &hypothetical {
+                        refusal.fix = refusal.fix.replace(
+                            &format!("`fa entry show {:032x}`", vid.0),
+                            &format!("`fa scenario show {name}`"),
+                        );
+                    }
                     return Ok(Err(in_scenario(&view.body.name, fork_at, i + 1, refusal)));
                 }
             };
@@ -1064,11 +1084,12 @@ impl Book {
 /// An intent as the scratch book posts it: under an embedded capability of
 /// its planner holding only the posting operations that planner actually
 /// carried: `post`, `post_softclosed`, `post_closed`, `reconcile` and, for a
-/// Revision case's Revision entries, `restate`. A prior-period adjustment
-/// also retains `read` only after admitting the planner's whole-book reach,
-/// because its retained-earnings role check reads that history. Period exceptions
-/// and protected cash therefore retain their native admission without granting
-/// close or any unrelated authority. The
+/// Revision case's Revision entries, `restate`. It keeps `read` exactly when
+/// the planner may read the whole book: a refusal then names the entry it
+/// is about. A class whose law reads that history, such as a prior-period
+/// adjustment's retained-earnings role check, is refused without it. Period
+/// exceptions and protected cash therefore retain their native admission
+/// without granting close or any unrelated authority. The
 /// planner's own authority (ops, ceilings, scope caveats, currency and
 /// revocation) was admitted on trunk when the
 /// intent was recorded, as a dry run of it is. The scratch book is the
@@ -1108,11 +1129,10 @@ fn scratch_request(
                     | fa_model::entry::ASSET_CHARGE_EXTENSION
             )
         });
-    if observes_roles
-        && let Err(denial) = fa_policy::admit_read(planner, principal, proposal.book_id)
-            .and_then(|()| fa_policy::reach(planner, &fa_policy::Reach::whole_book(true), None))
-    {
-        return Ok(Err(fa_journal::policy::refusal(&denial)));
+    let reads_book = fa_policy::admit_read(planner, principal, proposal.book_id)
+        .and_then(|()| fa_policy::reach(planner, &fa_policy::Reach::whole_book(true), None));
+    if observes_roles && let Err(denial) = &reads_book {
+        return Ok(Err(fa_journal::policy::refusal(denial)));
     }
     // These are the only additional operations used by the batchable
     // posting classes and a Revision case's Revision entries (`restate`).
@@ -1128,7 +1148,7 @@ fn scratch_request(
     .into_iter()
     .filter(|op| planner.ops().contains(op))
     .collect();
-    if observes_roles {
+    if reads_book.is_ok() {
         ops.push(fa_policy::Op::Read);
     }
     let capability = scratch_capability(planner, &ops)?;

@@ -1791,14 +1791,14 @@ fn thirteen_unit_genesis_book_replays_and_exports_after_add_unit_and_version_uni
         .block_on(h.book.version_unit(
             &cx,
             &fa_journal::VersionUnitRequest {
-                code: "USD".into(),
+                code: "EUR".into(),
                 new_scale: 4,
                 effective_from: DateDay::from_ymd(2026, 4, 1).unwrap(),
                 rounding_default: None,
                 law: fa_model::ScaleConversionLaw::ExactPowerOfTen,
             },
             PRINCIPAL,
-            b"legacy-13-version-usd",
+            b"legacy-13-version-eur",
             None,
             &schema_cap,
         ))

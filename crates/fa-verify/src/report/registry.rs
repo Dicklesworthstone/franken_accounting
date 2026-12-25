@@ -693,6 +693,8 @@ fn reasons(doc: &Document) -> Result<BTreeMap<u16, Reason>, ReportError> {
         "period_reopen",
         "adjustment_pass",
     ];
+    // Registered later: a certificate issued before it carries no such row.
+    const LATER_SCOPE: &str = "untested_procedure";
     if doc.root.len() != 1 || doc.named_tables != 0 || doc.arrays.len() != 1 {
         return Err(invalid("unsupported reason-code registry shape"));
     }
@@ -709,7 +711,7 @@ fn reasons(doc: &Document) -> Result<BTreeMap<u16, Reason>, ReportError> {
         let name = string(row, "name")?;
         let meaning = string(row, "meaning")?;
         if row.len() != 4
-            || !SCOPES.contains(&scope)
+            || !(SCOPES.contains(&scope) || scope == LATER_SCOPE)
             || name.is_empty()
             || meaning.trim().is_empty()
             || !codes.insert((scope.to_string(), code))

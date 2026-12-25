@@ -660,6 +660,11 @@ fn every_registered_verb_and_subcommand_is_served_by_both_hosts() {
                 .collect()
         };
         for mut call in calls {
+            // Both hosts must read one unchanged book. The sweep is the only
+            // bare call that writes: it records the host's clock.
+            if call == ["schedule", "sweep"] {
+                call.push("--no-tick".to_string());
+            }
             call.extend(["--book".to_string(), b.clone(), "--json".to_string()]);
             asks.push(call);
         }

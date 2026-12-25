@@ -181,12 +181,15 @@ pub(super) fn run() {
     // Build a chart with a heading + 66 extra leaves so retained certificates
     // naturally cross the 16,384-byte chunked-storage boundary.
     let mut accounts = vec![
-        r#"{"code":"10","name":"Cash Group","type":"Asset","unit":"USD","is_leaf":false}"#
+        r#"{"code":"10","name":"Cash Group","type":"Asset","unit":"USD","leaf":false}"#
             .to_string(),
         r#"{"code":"1000","name":"Operating Cash","type":"Asset","unit":"USD","parent":"10","roles":["cash"]}"#.to_string(),
         r#"{"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"USD","roles":["receivable"]}"#.to_string(),
         r#"{"code":"1210","name":"External AR Control","type":"Asset","unit":"USD"}"#.to_string(),
-        r#"{"code":"1300","name":"Inventory Lots","type":"Asset","unit":"USD"}"#.to_string(),
+        // Lots hold their quantities and their cost on one account.
+        r#"{"code":"1300","name":"Inventory Lots","type":"Asset","unit":"any"}"#.to_string(),
+        r#"{"code":"1399","name":"Inventory quantities","type":"Equity","unit":"SHARE"}"#
+            .to_string(),
         r#"{"code":"2000","name":"Accounts Payable","type":"Liability","unit":"USD"}"#.to_string(),
         r#"{"code":"3000","name":"Common Stock","type":"Equity","unit":"USD"}"#.to_string(),
         r#"{"code":"3100","name":"Retained Earnings","type":"Equity","unit":"USD"}"#.to_string(),
@@ -208,7 +211,6 @@ pub(super) fn run() {
     ok(&book, &["chart", "import", chart_path.to_str().unwrap()]);
     ok(&book, &["period", "create", "--fiscal-year", "2026"]);
     ok(&book, &["period", "open", "FY2026-P01"]);
-    ok(&book, &["dimension", "require", "party", "1200"]);
 
     let cust = dir.join("cust.json");
     std::fs::write(
@@ -217,6 +219,7 @@ pub(super) fn run() {
     )
     .unwrap();
     ok(&book, &["party", "add", cust.to_str().unwrap()]);
+    ok(&book, &["dimension", "require", "party", "1200"]);
     ok(
         &book,
         &[
@@ -247,6 +250,27 @@ pub(super) fn run() {
         ],
     );
     let evidence = text(data(&doc_ev[0]), "oid").to_string();
+    // A purchase of shares: the quantity and its cost, one lot.
+    let buy = |key: &str, date: u8, shares: u8, cost: &str| {
+        let intent = dir.join(format!("{key}.json"));
+        std::fs::write(
+            &intent,
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"2026-01-{date:02}","legs":[{{"side":"debit","account":"1300","amount":"{shares}.000000 SHARE"}},{{"side":"credit","account":"1399","amount":"{shares}.000000 SHARE"}},{{"side":"debit","account":"1300","amount":"{cost}"}},{{"side":"credit","account":"1000","amount":"{cost}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        ok(
+            &book,
+            &[
+                "post",
+                "--intent",
+                intent.to_str().unwrap(),
+                "--evidence",
+                &evidence,
+            ],
+        );
+    };
 
     // Record baseline January postings across equity, cash, revenue, AR,
     // external control, inventory, expense, and enough entries for >16 KiB certs.
@@ -315,16 +339,7 @@ pub(super) fn run() {
             &evidence,
         ],
     );
-    post(
-        &book,
-        &dir,
-        &evidence,
-        "inv-1300",
-        6,
-        "1000",
-        "1300",
-        "80.00 USD",
-    );
+    buy("inv-1300", 6, 8, "80.00 USD");
     post(
         &book,
         &dir,
@@ -834,32 +849,62 @@ pub(super) fn run() {
     );
 
     // Build cash-flow policies from the actual cash lines at `source_head`.
-    let gl_detail = ok(
-        &book,
-        &[
-            "gl",
-            "detail",
-            "--account",
-            "1000",
-            "--from",
-            "2026-01-01",
-            "--to",
-            "2026-01-31",
-            "--as-known-at",
-            &source_head,
-        ],
-    );
-    let gl_lines = event_data(&gl_detail, "general_ledger")
-        .get("lines")
-        .and_then(Json::as_arr)
-        .unwrap();
+    let dollar_lines = |account: &str| -> Vec<Json> {
+        let detail = ok(
+            &book,
+            &[
+                "gl",
+                "detail",
+                "--account",
+                account,
+                "--from",
+                "2026-01-01",
+                "--to",
+                "2026-01-31",
+                "--as-known-at",
+                &source_head,
+            ],
+        );
+        event_data(&detail, "general_ledger")
+            .get("lines")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .filter(|line| text(line, "unit") == "USD")
+            .cloned()
+            .collect()
+    };
+    let gl_lines = dollar_lines("1000");
+    // The owners' 500.00 is financing; everything else is operating.
+    let activity = |line: &Json| {
+        s(if text(line, "debits") == "500.00 USD" {
+            "financing"
+        } else {
+            "operating"
+        })
+    };
     let assignments: Vec<Json> = gl_lines
         .iter()
         .map(|line| {
             obj(vec![
                 ("entry_digest", line.get("entry_digest").unwrap().clone()),
                 ("leg_index", line.get("leg_index").unwrap().clone()),
-                ("activity", s("operating")),
+                ("activity", activity(line)),
+            ])
+        })
+        .collect();
+    // Net income 355.00, less the growth of receivables and inventory (200.00,
+    // 60.00 and 80.00), is the 15.00 the operating cash lines add up to.
+    let adjustments: Vec<Json> = ["1200", "1210", "1300"]
+        .into_iter()
+        .flat_map(dollar_lines)
+        .map(|line| {
+            obj(vec![
+                ("entry_digest", line.get("entry_digest").unwrap().clone()),
+                ("leg_index", line.get("leg_index").unwrap().clone()),
+                ("category", s("working_capital")),
+                ("sign", s("credit_minus_debit")),
+                ("reason", s("Growth of a balance that is not cash")),
             ])
         })
         .collect();
@@ -882,11 +927,11 @@ pub(super) fn run() {
             obj(vec![
                 ("entry_digest", line.get("entry_digest").unwrap().clone()),
                 ("leg_index", line.get("leg_index").unwrap().clone()),
-                ("reason", s("Whole operating leg")),
+                ("reason", s("Whole leg")),
                 (
                     "portions",
                     Json::Arr(vec![obj(vec![
-                        ("activity", s("operating")),
+                        ("activity", activity(line)),
                         ("amount", s(amt)),
                     ])]),
                 ),
@@ -944,7 +989,7 @@ pub(super) fn run() {
             ("cash_policy", s("cf-direct")),
             ("cash_accounts", Json::Arr(vec![s("1000")])),
             ("assignments", Json::Arr(assignments)),
-            ("adjustments", Json::Arr(Vec::new())),
+            ("adjustments", Json::Arr(adjustments)),
         ])
         .render(),
     )
@@ -963,8 +1008,9 @@ pub(super) fn run() {
             "--as-known-at",
             &source_head,
             "--indirect",
+            // The opening period lies on January 1 as well.
             "--income-period",
-            "FY2026-P01",
+            "FY2026-OPEN,FY2026-P01",
             "--policy",
             icf_policy.to_str().unwrap(),
             "--certify",
@@ -1070,17 +1116,11 @@ pub(super) fn run() {
         &mut records,
     );
 
-    // 18. Procedure
+    // 18. Procedure, over the head: its population counts every journal entry,
+    // so a run over `source_head` has Changed since the draft was opened.
     let proc_ev = ok(
         &book,
-        &[
-            "procedure",
-            "run",
-            "benford.first_digit",
-            "--known-at",
-            &source_head,
-            "--certify",
-        ],
+        &["procedure", "run", "benford.first_digit", "--certify"],
     );
     verify_and_record(
         &book,
@@ -1256,7 +1296,7 @@ pub(super) fn run() {
     // Verify standalone offline bundle round-trip on the retained Native certificate.
     let cp_ev = ok(&book, &["checkpoint", "create", "--grant", "witness"]);
     let cp_oid = text(data(&cp_ev[0]), "oid");
-    let signed_cp = ok(&book, &["signed-checkpoint", "--state", cp_oid]);
+    let signed_cp = ok(&book, &["proof", "signed-checkpoint", "--state", cp_oid]);
     let trusted_key: [u8; 32] = unhex(text(data(&signed_cp[0]), "checkpoint_public_key"))
         .try_into()
         .unwrap();
@@ -1310,16 +1350,7 @@ pub(super) fn run() {
         "1000",
         "15.00 USD",
     );
-    post(
-        &book,
-        &dir,
-        &evidence,
-        "backdate-inv",
-        15,
-        "1000",
-        "1300",
-        "12.00 USD",
-    );
+    buy("backdate-inv", 15, 1, "12.00 USD");
     post(
         &book,
         &dir,

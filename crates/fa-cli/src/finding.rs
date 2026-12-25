@@ -16,14 +16,18 @@ use fa::findings::review::{
     MAX_FINDING_REVIEW_WORKPAPER_BYTES,
 };
 use fa::findings::{FindingWorkpaper, MAX_FINDING_WORKPAPER_BYTES, RecordedFindings};
+use fa::procedure_certificate::coverage_outcome;
 use fa::{Book, Capability, ProcedureCertificate, ProcedureRequest};
+use fa_journal::ProcedureRunOutcome;
 use fa_model::{Oid, account_vid};
 use fa_policy::Op;
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Files, Out, Stdin, finding_json, hex, usage, write_new_output_file};
+use crate::cli::{
+    Ctx, Fail, Files, Out, Stdin, coverage_json, finding_json, hex, usage, write_new_output_file,
+};
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa finding runs [--page-size 16] [--cursor <hex>] | record <procedure-id> | record --certificate C:<digest> | list --certificate C:<digest> | show F:<vid> | review F:<vid> --action acknowledge --note <text> | export --certificate C:<digest> --export-format md|jsonl|canonical | replay <workpaper-file|-> [--certificate C:<expected-digest> --known-at <exact-seq>]";
@@ -392,6 +396,7 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ),
                 ("procedure", s(&run.procedure)),
                 ("version", Json::Int(i128::from(run.version))),
+                ("coverage", s(run.coverage.name())),
                 ("finding_count", Json::Int(i128::from(run.finding_count))),
                 ("findings_digest", s(hex(&run.findings_digest))),
             ])
@@ -423,10 +428,14 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     );
     for run in &page.runs {
         human.push_str(&format!(
-            "\n{} v{}: {} original finding(s), published at {}, source at {}, certificate C:{}",
+            "\n{} v{}: {}, published at {}, source at {}, certificate C:{}",
             run.procedure,
             run.version,
-            run.finding_count,
+            result_words(
+                run.coverage,
+                run.finding_count as usize,
+                "original finding(s)"
+            ),
             run.recorded_at.0,
             run.coordinate.known_at.0,
             hex(&run.certificate_digest),
@@ -575,6 +584,7 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .map_or(Json::Null, |d| s(d.render())),
             ),
             ("claim", s(run.report.claim.name())),
+            ("coverage", coverage_json(&run.report)),
             ("finding_count", Json::Int(run.finding_ids.len() as i128)),
             ("findings_digest", s(hex(&run.report.findings_digest))),
             (
@@ -590,15 +600,41 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("retry_command", s(&retry)),
         ],
         &format!(
-            "{}: {} finding(s) recorded at sequence {}\nCertificate: C:{}\nExact retry: {retry}",
+            "{}: {}, recorded at sequence {}{}\nCertificate: C:{}\nExact retry: {retry}",
             run.report.procedure,
-            run.finding_ids.len(),
+            result_words(
+                coverage_outcome(&run.report),
+                run.finding_ids.len(),
+                "finding(s)"
+            ),
             run.recorded_at.0,
+            coverage_line(&run.report),
             hex(&digest)
         ),
         Some(&hex(&digest)),
     );
     Ok(())
+}
+
+/// What a run amounts to: its findings, or that it had nothing to test,
+/// which is no clean result.
+fn result_words(coverage: ProcedureRunOutcome, count: usize, noun: &str) -> String {
+    match coverage {
+        ProcedureRunOutcome::NotTested => "nothing to test".to_string(),
+        ProcedureRunOutcome::PartlyTested => format!("{count} {noun} (partly tested)"),
+        ProcedureRunOutcome::Tested | ProcedureRunOutcome::NotRecorded => {
+            format!("{count} {noun}")
+        }
+    }
+}
+
+/// The line that says what a run lacked, for one that tested nothing or only
+/// a part.
+fn coverage_line(run: &fa_lantern::ProcedureRun) -> String {
+    run.coverage
+        .as_ref()
+        .and_then(fa_lantern::ProcedureCoverageReport::human_summary)
+        .map_or_else(String::new, |summary| format!("\n{summary}"))
 }
 
 fn reason_name(reason: DismissalReason) -> &'static str {
@@ -728,6 +764,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("procedure", s(&history.run.report.procedure)),
         ("version", Json::Int(i128::from(history.run.report.version))),
         ("claim", s(history.run.report.claim.name())),
+        ("coverage", coverage_json(&history.run.report)),
         ("known_at", Json::Int(i128::from(history.known_at.0))),
         (
             "checked_through",
@@ -749,10 +786,15 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "export the complete run with fa finding export --certificate C:<digest> --include-reviews --out <new-file>",
     )?;
     let mut human = format!(
-        "{}: {} finding(s), review history through sequence {}",
+        "{}: {}, review history through sequence {}{}",
         history.run.report.procedure,
-        history.histories.len(),
-        history.known_at.0
+        result_words(
+            coverage_outcome(&history.run.report),
+            history.histories.len(),
+            "finding(s)"
+        ),
+        history.known_at.0,
+        coverage_line(&history.run.report)
     );
     for item in &history.histories {
         human.push_str(&format!(

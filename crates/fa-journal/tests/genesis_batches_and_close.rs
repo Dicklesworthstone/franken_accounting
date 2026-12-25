@@ -1981,6 +1981,12 @@ fn year_end_close_refuses_nonzero_retired_accounts_with_or_without_a_route() {
         );
         assert!(refusal.message.contains("6000"));
         assert!(
+            refusal
+                .fix
+                .starts_with("account 6000 takes no postings from 2026-06-01 on."),
+            "{refusal}"
+        );
+        assert!(
             h.post_plan(h.request(reviewed.clone(), &["read", "post", "close"]))
                 .is_err()
         );

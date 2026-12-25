@@ -797,7 +797,7 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
         (
             "sale",
             digest.as_str(),
-            "Sale",
+            "sale",
             "2026-03-20",
             "tax rate repealed"
         )
@@ -1361,6 +1361,170 @@ fn a_deriving_refusal_names_the_rule_and_its_account() -> std::io::Result<()> {
     Ok(())
 }
 
+/// fa-ghl7: a book of two companies needs one sales rule. Each entry posts
+/// for the company its event names, however it is derived; an event that
+/// names none is refused with the command that records one, and nothing is
+/// posted for a company somebody guessed.
+#[test]
+fn one_rule_posts_for_each_company_its_events_name() -> std::io::Result<()> {
+    let dir = tmp("rule-companies")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (code, out, err) = fa(Some(&book), &argv);
+        eprintln!("{args:?} exit={code}\n{out}{err}");
+        (code, out)
+    };
+    let ok = |args: &[&str]| -> String {
+        let (code, out) = run(args);
+        assert_eq!(code, 0, "{args:?}\n{out}");
+        out
+    };
+    ok(&[
+        "book",
+        "create",
+        "--name",
+        "Two Companies",
+        "--entity",
+        "MAIN:Main Inc.",
+        "--entity",
+        "WEST:West LLC",
+    ]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    let ev = source_doc(&dir, &book);
+    let digest = activated_rule(&book, &dir, "sale", &sale_rule(1, "4000"));
+    let sale = |code: &str, amount: &str, more: &[&str]| {
+        let net = format!("net:{amount} USD");
+        let mut args = vec![
+            "event",
+            "record",
+            "--code",
+            code,
+            "--kind",
+            "sale",
+            "--occurred-on",
+            "2026-03-12",
+            "--evidence",
+            &ev,
+            "--resource",
+            &net,
+        ];
+        args.extend_from_slice(more);
+        run(&args)
+    };
+
+    // A company the book does not have is refused before the event exists.
+    let (code, out) = sale("S-0", "1.00", &["--entity", "EAST"]);
+    assert_eq!(
+        (code, field(&out, "refusal_id")),
+        (3, Some("FA-REF-104")),
+        "{out}"
+    );
+    assert!(out.contains("MAIN, WEST"), "{out}");
+    let listed = doc(&ok(&["event", "list"]));
+    assert_eq!(int(&listed, "count"), Some(0));
+
+    for (event, amount, company) in [
+        ("S-1", "40.00", "MAIN"),
+        ("S-2", "7.00", "WEST"),
+        ("S-3", "2.00", "WEST"),
+    ] {
+        let (code, out) = sale(event, amount, &["--entity", company]);
+        assert_eq!(code, 0, "{out}");
+        let shown = doc(&ok(&["event", "show", event]));
+        let detail = shown.get("detail").cloned().unwrap_or(Json::Null);
+        let named: Vec<_> = arr(&detail, "entities")
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert_eq!(named, [company], "{}", detail.render());
+    }
+    assert_eq!(sale("S-4", "3.00", &[]).0, 0);
+
+    // Every rule of the event, one chosen rule, a plan and a draft.
+    ok(&["rule", "derive", "--event", "S-1"]);
+    ok(&["rule", "derive", "--rule", &digest, "--event", "S-2"]);
+    ok(&["rule", "derive", "--event", "S-3", "--dry-run"]);
+    ok(&["draft", "new", "west", "--as", "preparer"]);
+    ok(&[
+        "rule", "derive", "--rule", &digest, "--event", "S-3", "--draft", "west", "--as",
+        "preparer",
+    ]);
+
+    let head = || {
+        int(
+            robot_line(&ok(&["rule", "list"]))
+                .get("coordinate")
+                .unwrap(),
+            "known_at",
+        )
+    };
+    let before = head();
+    for args in [
+        &["rule", "derive", "--event", "S-4"][..],
+        &["rule", "derive", "--event", "S-4", "--dry-run"],
+        &["rule", "derive", "--rule", &digest, "--event", "S-4"],
+    ] {
+        let (code, out) = run(args);
+        assert_eq!(
+            (code, field(&out, "refusal_id")),
+            (3, Some("FA-REF-196")),
+            "{args:?}: {out}"
+        );
+        for needle in [
+            "event S-4 does not say which of this book's companies it happened to (MAIN, WEST)",
+            "--entity <MAIN|WEST>",
+        ] {
+            assert!(out.contains(needle), "{args:?}: {needle}: {out}");
+        }
+    }
+    assert_eq!(head(), before);
+
+    let march = doc(&ok(&[
+        "tb",
+        "--functional",
+        "--activity",
+        "--period",
+        "FY2026-P03",
+    ]));
+    let mut rows: Vec<_> = arr(&march, "rows")
+        .iter()
+        .map(|row| {
+            (
+                text(row, "entity"),
+                text(row, "account"),
+                text(row, "debits"),
+                text(row, "credits"),
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            ("MAIN", "1000", "40.00 USD", "0.00 USD"),
+            ("MAIN", "4000", "0.00 USD", "40.00 USD"),
+            ("WEST", "1000", "7.00 USD", "0.00 USD"),
+            ("WEST", "4000", "0.00 USD", "7.00 USD"),
+        ]
+    );
+    let verified = doc(&ok(&["verify", "entities", "--period", "FY2026-P03"]));
+    assert_eq!(
+        int(&arr(&verified, "periods")[0], "entries_checked"),
+        Some(2)
+    );
+    ok(&["verify", "book"]);
+    Ok(())
+}
+
 /// fa-r8zg.37: a full discount is a normal event with no entry. The run is
 /// recorded once, by either way of deriving; the other rules of the event
 /// still post together; planning and drafting write no record and name the
@@ -1603,7 +1767,7 @@ fn a_rule_that_left_force_is_named_beside_the_rule_that_still_posts() -> std::io
     human.push("--dry-run");
     let said = ok(&human);
     for line in [
-        "From that date sale posts nothing for Sale events; they keep the entries of list.",
+        "From that date sale posts nothing for sale events; they keep the entries of list.",
         "2 recorded event(s) can no longer be derived with sale",
         "each keeps another rule.",
     ] {
@@ -1667,10 +1831,16 @@ fn a_rule_that_left_force_is_named_beside_the_rule_that_still_posts() -> std::io
     }
 
     // A version with a last date ends whatever it replaced for good.
+    let source = write(
+        &dir,
+        "list-v2.rule",
+        &gross.replace("rule list v1", "rule list v2"),
+    );
+    let second = text_of(&ok(&["rule", "propose", &source, "--json"]), "ir_digest");
     let planned = robot_line(&ok(&[
         "rule",
         "activate",
-        &list,
+        &second,
         "--from",
         "2026-04-01",
         "--until",
@@ -2074,7 +2244,24 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
     );
     assert!(out.contains("rule sale v1"), "{out}");
 
-    // Through the library: what the kernel re-derives is what posts.
+    // Through the library: what the kernel re-derives is what posts. The
+    // event has no entry yet. For one that has, the refusal is that the
+    // event is already entered, whatever the second entry says.
+    ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-12",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-03-17",
+        "--evidence",
+        &ev,
+        "--resource",
+        "net:12.00 USD",
+        "--json",
+    ]);
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
     let mut lib = Book::open_dir(&book, keys, Entropy::deterministic(0xc3)).unwrap();
     let operator = fa_model::principal_vid("operator");
@@ -2093,7 +2280,7 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
     let event = lib
         .read_event(
             &cap,
-            fa_model::event_vid(lib.context().book_id, "EV-9"),
+            fa_model::event_vid(lib.context().book_id, "EV-12"),
             None,
         )
         .unwrap()
@@ -2115,6 +2302,7 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
             &fa::rule::RuleDerivation {
                 rule: &rule,
                 event: event.vid,
+                entity: None,
                 inputs: &inputs_bytes,
                 derivation,
                 evidence: &event.spec.evidence,
@@ -2225,21 +2413,24 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
         assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
         out
     };
-    ok(&[
-        "event",
-        "record",
-        "--code",
-        "EV-RENT",
-        "--kind",
-        "accrual",
-        "--occurred-on",
-        "2026-03-31",
-        "--evidence",
-        &ev,
-        "--resource",
-        "rent:100.00 USD",
-        "--json",
-    ]);
+    // The second event gets no entry; the forged derivation below is for it.
+    for code in ["EV-RENT", "EV-RENT-2"] {
+        ok(&[
+            "event",
+            "record",
+            "--code",
+            code,
+            "--kind",
+            "accrual",
+            "--occurred-on",
+            "2026-03-31",
+            "--evidence",
+            &ev,
+            "--resource",
+            "rent:100.00 USD",
+            "--json",
+        ]);
+    }
     let activate = |name: &str, header: &str, reverses: &str| -> (String, String) {
         let source = write(
             &dir,
@@ -2391,7 +2582,7 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
     let event = lib
         .read_event(
             &cap,
-            fa_model::event_vid(lib.context().book_id, "EV-RENT"),
+            fa_model::event_vid(lib.context().book_id, "EV-RENT-2"),
             None,
         )
         .unwrap()
@@ -2414,6 +2605,7 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
         &fa::rule::RuleDerivation {
             rule: &rule,
             event: event.vid,
+            entity: None,
             inputs: &inputs_bytes,
             derivation: &moved,
             evidence: &event.spec.evidence,
@@ -2509,6 +2701,37 @@ fn a_rule_golden_corpus_holds_or_fails_verification() -> std::io::Result<()> {
         out.contains("d_bad.toml") && out.contains("occurred_on"),
         "{out}"
     );
+    // A misspelled expectation is refused; ignored, the case would hold
+    // although its entry is not effective on the day it names.
+    let event =
+        "[event]\nkind = \"sale\"\noccurred_on = \"2026-03-12\"\nresources = [\"net:40.00 USD\"]\n";
+    let legs = "legs = [\"debit 1000 40.00 USD\", \"credit 6000 40.00 USD\"]\n";
+    for (case, body, wanted) in [
+        (
+            "e_expect.toml",
+            format!("{event}\n[expect]\nefective = \"2026-03-13\"\n{legs}"),
+            "[expect] has an unknown `efective`; did you mean `effective`?",
+        ),
+        (
+            "f_table.toml",
+            format!("{event}\n[input]\nfee = \"1.00 USD\"\n\n[expect]\n{legs}"),
+            "it has an unknown `input`; did you mean `inputs`?",
+        ),
+        (
+            "g_refused.toml",
+            format!("{event}\n[expect]\nrefused = \"`net`\"\neffective = \"2026-03-12\"\n"),
+            "[expect] with refused has an unknown `effective`",
+        ),
+    ] {
+        let file = write(&dir, case, &body);
+        let (code, out, _) = run(&["rule", "test", &source, "--golden", &file, "--json"]);
+        assert_eq!(code, 2, "{case}: {out}");
+        let message = text_of(&out, "message");
+        assert!(
+            message.contains(case) && message.contains(wanted),
+            "{case}: {message}"
+        );
+    }
     Ok(())
 }
 
@@ -5638,8 +5861,9 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
         2
     );
 
-    // A year declared after both endpoints cannot enter the cohort. A
-    // year present only at the upper endpoint still has no lower fold.
+    // A year declared after both endpoints cannot enter the cohort. A year
+    // declared between them held nothing at the lower one, where its stock
+    // is what the books held then and its activity is empty.
     let (code, created, _) = run(&["period", "create", "--fiscal-year", "2027"]);
     assert_eq!(code, 0, "{created}");
     let declared_at = int(&doc(&created), "recorded_at").unwrap().to_string();
@@ -5658,21 +5882,22 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
         "--fiscal-year",
         "2027",
     ]);
-    let (crossing_exit, crossing, _) = run(&[
-        "diff",
-        "--from",
-        &head,
-        "--to",
-        &declared_at,
-        "--fiscal-year",
-        "2027",
-    ]);
-    assert_eq!(crossing_exit, 7, "{crossing}");
-    assert!(
-        crossing.contains("this book has no period `")
-            && crossing.contains(&format!("as known at {head}")),
-        "{crossing}"
-    );
+    let mut crossing = vec!["--from", &frontier, "--to", &declared_at];
+    crossing.extend(["--fiscal-year", "2027"]);
+    let stock = diff(&crossing);
+    assert_eq!(deltas(&stock), deltas(&march), "{stock:?}");
+    assert_eq!(int(&stock, "entries_total"), Some(3), "{stock:?}");
+    crossing.push("--activity");
+    let activity = diff(&crossing);
+    assert!(arr(&activity, "changes").is_empty(), "{activity:?}");
+    // Sequence 1 precedes every period: all of February's activity is new.
+    let since_birth = diff(&["--from", "1", "--period", "FY2026-P02", "--activity"]);
+    assert_eq!(deltas(&since_birth), deltas(&february), "{since_birth:?}");
+    // A period unknown at the upper endpoint is still refused.
+    let (unknown_exit, unknown, _) = run(&["diff", "--from", "1", "--period", "FY2028-P01"]);
+    assert_eq!(unknown_exit, 7, "{unknown}");
+    let refused = format!("this book has no period `FY2028-P01` as known at {declared_at}");
+    assert!(unknown.contains(&refused), "{unknown}");
     let empty_year = diff(&[
         "--from",
         &declared_at,

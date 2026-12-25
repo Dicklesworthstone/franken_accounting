@@ -50,6 +50,9 @@ pub(super) struct EntryInfo<'a> {
     /// Sparse extension 42 declarations. Functional replay verifies every
     /// explicit difference separately from Rate-valued realized FX.
     pub fx_settlement_terms: Option<&'a [u8]>,
+    /// Immutable extension 45. Functional replay reconstructs the historical
+    /// and valuation amounts a carrying transfer moves.
+    pub fx_carrying_transfer: Option<&'a [u8]>,
     /// Authenticated atomic-pair bytes, checked before procedure replay.
     pub intercompany_pairs: Option<&'a [u8]>,
     /// Intrinsic native/carrying YearEndClose source basis, independently
@@ -611,6 +614,7 @@ fn entry_info_with_shape<'a>(
     let mut fx_revaluation_basis = None;
     let mut fx_settlement_basis = None;
     let mut fx_settlement_terms = None;
+    let mut fx_carrying_transfer = None;
     let mut intercompany_pairs = None;
     let mut base_application_terms = false;
     let mut year_end_close_basis = None;
@@ -697,6 +701,9 @@ fn entry_info_with_shape<'a>(
                     ));
                 }
                 fx_settlement_terms = Some(bytes);
+            }
+            if tag == 45 {
+                fx_carrying_transfer = Some(bytes);
             }
             if tag == 4 {
                 hold_scope = Some(bytes);
@@ -886,6 +893,7 @@ fn entry_info_with_shape<'a>(
         fx_revaluation_basis,
         fx_settlement_basis,
         fx_settlement_terms,
+        fx_carrying_transfer,
         intercompany_pairs,
         year_end_close_basis,
         obligation_maturity,

@@ -27,7 +27,10 @@
 //!   Maintenance-only publications become normalized no-op writes against an
 //!   already replayed book root, retaining no maintenance objects and changing
 //!   no accounting row. No timestamp or payload is rewritten;
-//! - on an accounting object, a removal or a delete (the journal is
+//! - a balance limit's own properties may be removed: an approved limit change
+//!   takes a bound off its account and cells. The removal replays against the
+//!   source's `before` too;
+//! - on an accounting object, any other removal or a delete (the journal is
 //!   append-only), and anywhere a row family fa never writes (valid time,
 //!   counters, escrow, sketches, schema, constraints), refuses FA-REF-134,
 //!   never a skip.
@@ -63,6 +66,14 @@ use crate::rows::{StoredValue, exact_scalar, scalar_props, stored_scalar};
 /// every row on a maintenance vertex, so a checkpoint commit replays to
 /// nothing and a scratch book never points at a checkpoint it lacks.
 const MAINTENANCE_PROPERTIES: [PropertyKeyId; 1] = [property::ACCUMULATOR_HEAD];
+
+/// The only accounting properties fa removes: a journaled limit change clears
+/// a balance limit, drops one of its bounds or changes its scope (plan §5.5).
+const REMOVABLE_PROPERTIES: [PropertyKeyId; 3] = [
+    property::LOWER_BOUND,
+    property::UPPER_BOUND,
+    property::LIMIT_SCOPE,
+];
 
 /// Labels excluded from accounting-object replay: maintenance, checkpoints,
 /// and certificates whose native snapshot identities bind the source database.
@@ -286,15 +297,30 @@ pub fn replayable(
                     if maintenance.holds(elem) || MAINTENANCE_PROPERTIES.contains(property) {
                         continue;
                     }
-                    let Some(after) = after else {
-                        return Err(unsupported(seq, "a property removal"));
-                    };
                     let scalar = |value: &StoredValue| {
                         exact_scalar(value)
                             .cloned()
                             .ok_or_else(|| unsupported(seq, "a stored list or map"))
                     };
                     let before = before.as_ref().map(scalar).transpose()?;
+                    let Some(after) = after else {
+                        let (ElementId::Vertex(v), Some(before), true) =
+                            (elem, before, REMOVABLE_PROPERTIES.contains(property))
+                        else {
+                            return Err(unsupported(seq, "a property removal"));
+                        };
+                        // Setting the value it already has writes nothing and
+                        // aborts if the scratch book holds another one.
+                        w.compare_and_set_vertex_property(
+                            *v,
+                            *property,
+                            Some(before.clone()),
+                            before,
+                            WriteMismatchPolicy::AbortWrite,
+                        );
+                        w.set_vertex_property(*v, *property, None);
+                        continue;
+                    };
                     let after = scalar(after)?;
                     match elem {
                         ElementId::Vertex(v) => {

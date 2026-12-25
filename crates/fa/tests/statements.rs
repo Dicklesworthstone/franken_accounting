@@ -1878,14 +1878,14 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
         .book
         .version_unit(
             &fa::VersionUnitRequest {
-                code: "USD".into(),
+                code: "EUR".into(),
                 new_scale: 4,
                 effective_from: day(2026, 4, 1),
                 rounding_default: None,
                 law: fa::ScaleConversionLaw::ExactPowerOfTen,
             },
             PRINCIPAL,
-            b"stmt-cert-version-usd",
+            b"stmt-cert-version-eur",
             None,
             &schema_cap,
         )
@@ -1943,7 +1943,7 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
     );
 
     // Direct historical statement reads and re-certification at `before` must
-    // preserve the exact pre-evolution unit table (no leaked XAU or USD@v1).
+    // preserve the exact pre-evolution unit table (no leaked XAU or EUR@v1).
     assert_eq!(
         fixture
             .book
@@ -2051,7 +2051,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
     let units_before = fixture.book.context().units.len();
 
     // Add a new currency (NZD), a custom single-sided unit (PTS), and a
-    // precision version of USD (scale 2 -> 4 effective 2026-03-01).
+    // precision version of EUR (scale 2 -> 4 effective 2026-03-01).
     let nzd = fixture
         .book
         .add_unit(
@@ -2084,18 +2084,18 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
         )
         .unwrap()
         .unwrap();
-    let usd_v1 = fixture
+    let eur_v1 = fixture
         .book
         .version_unit(
             &fa::VersionUnitRequest {
-                code: "USD".into(),
+                code: "EUR".into(),
                 new_scale: 4,
                 effective_from: day(2026, 3, 1),
                 rounding_default: None,
                 law: fa::ScaleConversionLaw::ExactPowerOfTen,
             },
             PRINCIPAL,
-            b"post-ev-ver-usd",
+            b"post-ev-ver-eur",
             None,
             &schema_cap,
         )
@@ -2105,7 +2105,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
 
     // Certify and retain a post-evolution functional statement BEFORE posting
     // foreign-currency entries so its 6-registry closure commits to the evolved
-    // unit table (including currency NZD, custom PTS, and USD@v1).
+    // unit table (including currency NZD, custom PTS, and EUR@v1).
     let func_sel = selection("balance-sheet", FEBRUARY, JANUARY);
     let func_after = fixture
         .book
@@ -2119,7 +2119,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
         .unwrap();
     assert_eq!(saved_func.digest, func_after.certificate.digest);
 
-    // Post entries in both NZD (added currency) and USD@v1 (post-cutover scale 4).
+    // Post entries in both NZD (added currency) and EUR@v1 (post-cutover scale 4).
     fixture.transfer(
         day(2026, 3, 5),
         b"nzd-sale",
@@ -2129,8 +2129,8 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
     );
     fixture.transfer(
         day(2026, 3, 10),
-        b"usd-v1-sale",
-        usd_v1.spec.definition.id,
+        b"eur-v1-sale",
+        eur_v1.spec.definition.id,
         ("1000", "4000"),
         501_234,
     );
@@ -2220,7 +2220,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
         verified_tb
             .rows
             .iter()
-            .any(|r| r.unit == usd_v1.spec.definition.id.0 && r.debits == 501_234)
+            .any(|r| r.unit == eur_v1.spec.definition.id.0 && r.debits == 501_234)
     );
 
     let bs_bundle = fixture
@@ -2243,7 +2243,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
     assert_eq!(stmt.units.len(), units_before + 3);
     assert!(stmt.units.contains(&nzd.spec.definition.id.0));
     assert!(stmt.units.contains(&pts.spec.definition.id.0));
-    assert!(stmt.units.contains(&usd_v1.spec.definition.id.0));
+    assert!(stmt.units.contains(&eur_v1.spec.definition.id.0));
 
     let func_bundle = fixture
         .book

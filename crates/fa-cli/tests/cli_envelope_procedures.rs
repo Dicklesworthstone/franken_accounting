@@ -5393,6 +5393,231 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
     Ok(())
 }
 
+/// A field no reader knows is a typo. Dropping it posts an entry without its
+/// memo, opens an account without its limit or splits a pool by another
+/// method, and the entry stands for good. Every such file is refused with
+/// the field named, writes nothing, and leaves its key free: the corrected
+/// file is then accepted under the same key.
+#[test]
+fn a_misspelled_field_in_an_input_file_is_refused_and_nothing_is_written() -> std::io::Result<()> {
+    let (book, ev, dir) = envelope_book("misspelled-fields")?;
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        fa(Some(&book), &argv)
+    };
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = run(args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    let head = || {
+        robot_line(&ok(&["book", "info"]))
+            .get("coordinate")
+            .and_then(|coordinate| int(coordinate, "known_at"))
+            .expect("the book's sequence")
+    };
+    let legs = |debit: &str, credit: &str, amount: &str| {
+        format!(
+            r#""legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}]"#
+        )
+    };
+    let intent = |key: &str, rest: &str| {
+        format!(r#"{{"effective_date":"2026-03-10","idempotency_key":"{key}",{rest}}}"#)
+    };
+    for (code, kind) in [
+        ("1200", "Asset"),
+        ("4000", "Revenue"),
+        ("6100", "Expense"),
+        ("6200", "Expense"),
+    ] {
+        let account = write(
+            &dir,
+            &format!("open-{code}.json"),
+            &format!(r#"{{"code":"{code}","name":"A {code}","type":"{kind}","unit":"USD"}}"#),
+        );
+        ok(&["chart", "open", &account, "--opened", "2026-03-01"]);
+    }
+    let invoice = write(
+        &dir,
+        "invoice.json",
+        &intent("invoice", &legs("1200", "4000", "100.00 USD")),
+    );
+    let invoice = text_of(
+        &ok(&["post", "--intent", &invoice, "--evidence", &ev]),
+        "vid",
+    );
+
+    let rent = legs("6000", "1000", "1.00 USD");
+    let payment = legs("1000", "1200", "40.00 USD");
+    let valued = r#""valuation_adjustments":[{"valuation_id":"VAL-1","account":"1000","basis_law":"signed_delta","effective_date":"2026-03-10","amount":"2.00 USD"}]"#;
+    let pool = r#"{"source":"6000","source_side":"credit","total":"10.00 USD","effective_date":"2026-03-20","idempotency_key":"pool","method":"largest_remainder","targets":[{"account":"6100","weight":1},{"account":"6200","weight":1}]}"#;
+    let chart: &[&str] = &["chart", "open", "FILE", "--opened", "2026-03-01"];
+    let post: &[&str] = &["post", "--intent", "FILE", "--evidence", &ev];
+    let post_as_cited: &[&str] = &["post", "--intent", "FILE"];
+    let settle: &[&str] = &["settle", "--intent", "FILE", "--evidence", &ev, "--dry-run"];
+    let allocate: &[&str] = &["allocate", "--intent", "FILE", "--dry-run"];
+    // Command, the correct file, what to replace in it by what, the refusal.
+    let rows: Vec<(&[&str], String, &str, &str, &str)> = vec![
+        (
+            chart,
+            r#"{"code":"1001","name":"Till","type":"Asset","unit":"USD","upper_bound":"5.00"}"#
+                .into(),
+            r#""upper_bound""#,
+            r#""uper_bound""#,
+            "accounts[0]: unknown or repeated field `uper_bound`; did you mean `upper_bound`?",
+        ),
+        (
+            chart,
+            r#"{"code":"1002","name":"Tills","type":"Asset","unit":"USD","leaf":false}"#.into(),
+            r#""leaf":false"#,
+            r#""leaf":"false""#,
+            "accounts[0]: `leaf` must be true or false",
+        ),
+        (
+            post,
+            intent(
+                "leg",
+                &rent.replace(r#""6000","#, r#""6000","memo":"March","#),
+            ),
+            r#""memo""#,
+            r#""memmo""#,
+            "legs[0]: unknown or repeated field `memmo`; did you mean `memo`?",
+        ),
+        (
+            post_as_cited,
+            intent(
+                "citation",
+                &format!(r#""evidence":[{{"document_oid":"{ev}","role":"Source"}}],{rent}"#),
+            ),
+            r#""role""#,
+            r#""rolle""#,
+            "evidence[0]: unknown or repeated field `rolle`; did you mean `role`?",
+        ),
+        (
+            post,
+            intent("valued", &format!("{valued},{rent}")),
+            r#""2.00 USD"}"#,
+            r#""2.00 USD","supersede":"VAL-0"}"#,
+            "valuation_adjustments[0]: unknown or repeated field `supersede`; did you mean `supersedes`?",
+        ),
+        (
+            post,
+            intent("valued-window", &format!("{valued},{rent}")),
+            r#""2026-03-10","amount""#,
+            r#""2026-03-10","effective_from":"2026-03-01","amount""#,
+            "valuation_adjustments[0]: name either `effective_date`, or `effective_from` with `effective_through`",
+        ),
+        (
+            settle,
+            intent(
+                "one-leg",
+                &format!(
+                    r#"{payment},"payment_leg":1,"targets":[{{"entry":"{invoice}","ordinal":0}}]"#
+                ),
+            ),
+            r#""ordinal""#,
+            r#""ordinl""#,
+            "targets[0]: unknown or repeated field `ordinl`; did you mean `ordinal`?",
+        ),
+        (
+            settle,
+            intent(
+                "group",
+                &format!(
+                    r#"{payment},"payments":[{{"payment_leg":1,"targets":[{{"entry":"{invoice}","ordinal":0}}]}}]"#
+                ),
+            ),
+            r#""payment_leg":1"#,
+            r#""payment_leg":1,"amount":"5.00 USD""#,
+            "payments[0]: unknown or repeated field `amount`",
+        ),
+        (
+            allocate,
+            pool.into(),
+            r#""method""#,
+            r#""methd""#,
+            "allocation intent: unknown or repeated field `methd`; did you mean `method`?",
+        ),
+        (
+            allocate,
+            pool.into(),
+            r#""weight":1}]"#,
+            r#""weight":1,"dimensons":{}}]"#,
+            "targets[1]: unknown or repeated field `dimensons`; did you mean `dimensions`?",
+        ),
+        (
+            allocate,
+            pool.into(),
+            r#""weight":1}]"#,
+            r#""weight":1,"basis":9}]"#,
+            "targets[1]: `basis` and `weight` name the same field",
+        ),
+        (
+            allocate,
+            pool.into(),
+            r#""targets""#,
+            r#""rounding":"HalfEven","targets""#,
+            "allocation method `largest_remainder` does not use `rounding`",
+        ),
+    ];
+    for (i, (command, good, from, to, refusal)) in rows.iter().enumerate() {
+        assert_eq!(good.matches(from).count(), 1, "row {i}: {from} in {good}");
+        let bad = write(&dir, &format!("bad-{i}.json"), &good.replace(from, to));
+        let good = write(&dir, &format!("good-{i}.json"), good);
+        let with = |file: &str| -> (i32, String, String) {
+            let args: Vec<&str> = command
+                .iter()
+                .map(|word| if *word == "FILE" { file } else { *word })
+                .collect();
+            run(&args)
+        };
+        let before = head();
+        let (code, out, err) = with(&bad);
+        assert_eq!(code, 2, "row {i}: {out}{err}");
+        assert!(
+            text_of(&out, "message").contains(refusal),
+            "row {i}: expected `{refusal}` in {out}"
+        );
+        assert_eq!(head(), before, "row {i}: a refused file writes nothing");
+        let (code, out, err) = with(&good);
+        assert_eq!(code, 0, "row {i}: the corrected file: {out}{err}");
+    }
+
+    // A calendar is fixed at creation: a dropped field could never be repaired.
+    let other = dir.join("calendar-book");
+    let calendar =
+        r#"{"years":[{"fiscal_year":2026,"periods":[{"start":"2026-01-01","end":"2026-01-31"}]}]}"#;
+    let create = |text: &str| {
+        let periods = write(&dir, "periods.json", text);
+        fa(
+            Some(&other),
+            &[
+                "book",
+                "create",
+                "--name",
+                "Calendar Co",
+                "--calendar",
+                "custom",
+                "--periods",
+                &periods,
+                "--json",
+            ],
+        )
+    };
+    let (code, out, err) = create(&calendar.replace(r#""2026-01-31"}"#, r#""2026-01-31","nd":1}"#));
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        text_of(&out, "message").contains(
+            "fiscal year 2026 period 1: unknown or repeated field `nd`; did you mean `end`?"
+        ),
+        "{out}"
+    );
+    let (code, out, err) = create(calendar);
+    assert_eq!(code, 0, "{out}{err}");
+    Ok(())
+}
+
 #[test]
 fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), String> {
     let dir = tmp("unit-ver-alloc-render").map_err(|e| e.to_string())?;
@@ -5949,7 +6174,7 @@ fn refused_base_currency_cutover_keeps_collections_and_statements_working() -> R
     let march_tb = ok(&["tb", "--period", "FY2026-P03", "--functional"]);
     assert_eq!(
         field(&march_tb, "event"),
-        Some("functional_trial_balance"),
+        Some("functional_stock_balance"),
         "{march_tb}"
     );
     let march_bs = ok(&[
@@ -5987,7 +6212,7 @@ fn refused_base_currency_cutover_keeps_collections_and_statements_working() -> R
         ver_code, 3,
         "versioning base currency USD must refuse with exit 3: {ver_out}{ver_err}"
     );
-    assert_eq!(field(&ver_out, "event"), Some("refusal"), "{ver_out}");
+    assert_eq!(field(&ver_out, "event"), Some("error"), "{ver_out}");
     assert_eq!(
         field(&ver_out, "refusal_id"),
         Some("FA-REF-214"),
@@ -6032,7 +6257,7 @@ fn refused_base_currency_cutover_keeps_collections_and_statements_working() -> R
     let april_tb = ok(&["tb", "--period", "FY2026-P04", "--functional"]);
     assert_eq!(
         field(&april_tb, "event"),
-        Some("functional_trial_balance"),
+        Some("functional_stock_balance"),
         "{april_tb}"
     );
     let april_bs = ok(&[

@@ -1058,6 +1058,12 @@ pub fn prepare_automatic_rules_with_inputs_in_draft<V: Vfs + Clone>(
     if validate_automatic_inputs(book, &versions, &source.code, supplied).is_err() {
         return Ok(Err(draft_automatic_refusal()));
     }
+    let declared = crate::genesis::read_book_spec(db)
+        .map_err(redact_draft_automatic_error)?
+        .ok_or_else(|| redact_draft_automatic_error(corrupt("the book root has no spec")))?;
+    let Ok(entity) = crate::entity::event_posting_entity(&declared, &source) else {
+        return Ok(Err(draft_automatic_refusal()));
+    };
     let empty = fa_canon::Inputs::new();
     let mut members = Vec::with_capacity(versions.len());
     let mut key_material = Vec::new();
@@ -1095,6 +1101,7 @@ pub fn prepare_automatic_rules_with_inputs_in_draft<V: Vfs + Clone>(
             &RuleDerivation {
                 rule,
                 event,
+                entity,
                 inputs: &inputs_bytes,
                 derivation: &derivation,
                 evidence: &source.evidence,
@@ -2706,17 +2713,20 @@ fn derivation_refusal(message: String, fix: &str) -> Refusal {
     )
 }
 
-/// The legs `derivation` posts in this book: each account by its code, each
+/// The legs `derivation` posts in this book for the legal entity `entity`
+/// ([`crate::entity::event_posting_entity`]): each account by its code, each
 /// dimension tag as its registered dimension id and the value's identity,
 /// ascending by dimension id. The kernel judges the accounts and values as
 /// for any posting.
 pub fn derived_legs(
     book: &BookContext,
     derivation: &Derivation,
+    entity: Option<VId>,
 ) -> Result<Vec<LegPayload>, Refusal> {
     let mut legs = Vec::with_capacity(derivation.legs.len());
     for leg in &derivation.legs {
-        let mut dimension_set = Vec::with_capacity(leg.dims.len());
+        let mut dimension_set = Vec::with_capacity(leg.dims.len() + 1);
+        dimension_set.extend(entity.map(|value| (fa_model::LEGAL_ENTITY_DIMENSION, value)));
         for (dimension, code) in &leg.dims {
             let Some(kind) = fa_model::dimension_kind(dimension) else {
                 return Err(derivation_refusal(
@@ -2748,6 +2758,10 @@ pub fn derived_legs(
 pub struct RuleDerivation<'a> {
     pub rule: &'a CompiledRule,
     pub event: VId,
+    /// The company the event names, for which every leg posts
+    /// ([`crate::entity::event_posting_entity`]). The rule's text names none,
+    /// so one rule serves every company of a book.
+    pub entity: Option<VId>,
     pub inputs: &'a [u8],
     pub derivation: &'a Derivation,
     /// The cited event's evidence, which the entry carries as its own.
@@ -2790,7 +2804,7 @@ pub fn rule_derived_proposal(
             "fa rule derive --event <event>, without --dry-run or --draft, records that the rule ran and produced no entry",
         ));
     }
-    let legs = derived_legs(book, derived.derivation)?;
+    let legs = derived_legs(book, derived.derivation, derived.entity)?;
     let unit_totals = EntryPayload::fold_unit_totals(&legs).map_err(|e| {
         derivation_refusal(
             format!("the derived legs do not fold: {e}"),
@@ -3414,7 +3428,12 @@ pub(crate) fn verify_rule_origin<V: Vfs + Clone>(
             "open or add the account (fa chart open, fa chart import), or activate a revised rule version (fa rule propose, fa rule activate)",
         )));
     }
-    let expected = match derived_legs(book, &derivation) {
+    // A book's companies are declared in its immutable genesis spec.
+    let declared =
+        crate::genesis::read_book_spec(db)?.ok_or_else(|| corrupt("the book root has no spec"))?;
+    let expected = match crate::entity::event_posting_entity(&declared, &event)
+        .and_then(|entity| derived_legs(book, &derivation, entity))
+    {
         Ok(legs) => legs,
         Err(refusal) => return Ok(Err(refusal)),
     };

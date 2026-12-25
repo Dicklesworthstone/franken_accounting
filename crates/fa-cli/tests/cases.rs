@@ -2349,6 +2349,39 @@ fn n_whose_target_run_errored_reports_fail() {
     assert_ne!(repro[0], repro[1], "{text}");
 }
 
+/// A control over a procedure with nothing to test proves nothing: it found
+/// nothing because the book records no relationship, so the N fails instead
+/// of reading as agreement (fa-r8zg.42).
+#[test]
+fn n_whose_procedure_had_nothing_to_test_reports_fail() {
+    let o = run_files(
+        "twins",
+        &TWINS,
+        &[
+            PlantedEdit {
+                file: "books/native.toml",
+                old: "ref = \"jet.round_amounts@1\"",
+                new: "ref = \"graph.related_party_exposure@2\"",
+            },
+            PlantedEdit {
+                file: "expectations.toml",
+                old: "procedure = \"jet.round_amounts\"\nversion = 1",
+                new: "procedure = \"graph.related_party_exposure\"\nversion = 2",
+            },
+        ],
+        HARNESS_VERBS,
+    )
+    .expect_err("an untested procedure fails the N");
+    let text = o.text();
+    assert_eq!(
+        o.row("twins-N-01"),
+        Some(
+            "FAIL twins-N-01 N native T-1/default kind=no_finding twin=mutation:errored reason=expected a run of graph.related_party_exposure observed not_tested; expected the twin's run of graph.related_party_exposure observed not_tested"
+        ),
+        "{text}"
+    );
+}
+
 /// The twin population fixture
 /// (`crates/fa-oracles/tests/fixtures/twins_population/`): a Benford N
 /// over 120 legs (A11c).

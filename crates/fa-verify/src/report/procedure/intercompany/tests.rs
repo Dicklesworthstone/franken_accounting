@@ -451,6 +451,8 @@ fn original_ordinals_define_the_complete_native_citation_order_and_bytes() {
     full_output.bytes(&card).fixed(&card_digest);
     verified.decision_card = card;
     verified.decision_card_digest = card_digest;
+    // The output now ends in a version 1 card, and the replay has to say so.
+    verified.calibration = crate::report::VerifiedProcedureCalibration::LegacyV1;
     let request = Certificate {
         source: &[],
         registry_digest: [0; 32],

@@ -2119,6 +2119,24 @@ fn admit_event_record<V: asupersync::fs::Vfs + Clone>(
     Ok(None)
 }
 
+/// The participant that says an event happened to the book's company `entity`
+/// (bead fa-ghl7), under the authority [`record_event`] needs. A code the
+/// book did not declare at genesis is refused with the ones it did.
+pub fn event_company<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    principal_ref: VId,
+    capability: &Capability,
+    entity: &str,
+) -> Outcome<VId> {
+    if let Some(refusal) = admit_event_record(db, book, principal_ref, capability)? {
+        return Ok(Err(refusal));
+    }
+    let spec = crate::genesis::read_book_spec(db)?
+        .ok_or_else(|| KernelError::Corrupt("no book spec on the root".into()))?;
+    Ok(crate::entity::event_participant(&spec, entity))
+}
+
 /// Journal and materialize an REA economic `Event` vertex (`SchemaChange` `kind = 11`,
 /// plan §4.1 `Event`, §4.5, FA-INV-05, bead `fa-f3bo`), witness its cited `evidence`
 /// documents, `participants`, and `resources`, and stage `EVIDENCED_BY` edges and any

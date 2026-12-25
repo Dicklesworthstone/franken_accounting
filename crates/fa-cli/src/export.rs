@@ -58,9 +58,9 @@ fn warehouse_report_through(
     seq: fgdb_types::CommitSeq,
 ) -> Result<DateDay, Fail> {
     Ok(book
-        .periods(capability)??
+        .read_scope(capability.holder(), capability)??
+        .periods_at(seq)??
         .into_iter()
-        .filter(|p| p.created_at <= seq)
         .map(|p| DateDay(p.end.0 - 1))
         .max()
         .or_else(|| book.opening_date())

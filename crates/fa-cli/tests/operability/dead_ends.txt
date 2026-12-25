@@ -1,0 +1,536 @@
+# The books and the tasks of the search for dead ends (fa-r8zg.49), as commands.
+# dead_ends.rs runs them, and prints the ones that show a dead end as a script.
+#
+#   base            one book, copied for every other book
+#   shape NAME      a short run of commands the ledger accepts: a state to test
+#   task ID         a required task of registries/known_dead_ends.toml, in the
+#                   order a bookkeeper works
+#   sometimes ID    the same, on every third book only
+#
+#   fa ...          run it. In a task, a refusal is followed through its own
+#                   advice until the command is accepted
+#   post KEY DAY | SIDE ACCOUNT AMOUNT UNIT [name=value ...]; ... [| more JSON]
+#                   write the intent and post it
+#   sign DIGEST     both reviewers approve it; $votes holds the approvals
+#   undo            reverse every $entry the book holds, newest first
+#   check ...       run fa-verify
+#   file NAME: ...  write a file; \n is a line break
+#   let NAME=VALUE  and `-> name, name=field` after a command keep a value for
+#                   $name. Every value kept as $entry is one for `undo`.
+#
+# Legs belong to the company MAIN unless they say entity=. A line that ends
+# with a backslash goes on in the next one.
+
+base
+  fa book create --name 'Ends Co' --base-unit USD --calendar monthly --time-zone UTC \
+     --entity 'MAIN:Ends Co' --entity 'WEST:Ends West' --entity 'EAST:Ends East'
+  fa chart import --template us-gaap-smb --date 2025-01-01
+  fa unit add PCS --scale 0 --kind commodity
+  file a1015.json: {"code":"1015","name":"Euro bank account","type":"Asset","unit":"EUR","parent":"1","roles":["cash"]}
+  file a1017.json: {"code":"1017","name":"Bank account with a feed","type":"Asset","unit":"USD","parent":"1","roles":["cash"]}
+  file a1205.json: {"code":"1205","name":"Receivable, euro","type":"Asset","unit":"EUR","parent":"1","roles":["receivable"]}
+  file a1206.json: {"code":"1206","name":"Euro receivable valuation","type":"Asset","unit":"USD","parent":"1","roles":["receivable"]}
+  file a1310.json: {"code":"1310","name":"Goods, by lot","type":"Asset","unit":"any","parent":"1","roles":["inventory"]}
+  file a1319.json: {"code":"1319","name":"Goods, pieces","type":"Equity","unit":"PCS"}
+  file a1410.json: {"code":"1410","name":"Shares, by lot","type":"Asset","unit":"any","parent":"1","roles":["other_current_asset"]}
+  file a1419.json: {"code":"1419","name":"Shares, number","type":"Equity","unit":"SHARE"}
+  file a3900.json: {"code":"3900","name":"Currency conversion","type":"Equity","unit":"any-currency","parent":"3"}
+  file a4010.json: {"code":"4010","name":"Sales, euro","type":"Revenue","unit":"EUR","parent":"4"}
+  file a4700.json: {"code":"4700","name":"Unrealized exchange difference","type":"Revenue","unit":"USD","parent":"4","roles":["other_income"]}
+  file a4710.json: {"code":"4710","name":"Realized exchange difference","type":"Revenue","unit":"USD","parent":"4","roles":["other_income"]}
+  file a4910.json: {"code":"4910","name":"Gain or loss on assets sold","type":"Revenue","unit":"USD","parent":"4","roles":["other_income"]}
+  file a6990.json: {"code":"6990","name":"Travel","type":"Expense","unit":"USD","parent":"6"}
+  file a9100.json: {"code":"9100","name":"Hours worked","type":"Statistical","unit":"HOUR"}
+  file a9200.json: {"code":"9200","name":"Notes to self","type":"Memo","unit":"USD"}
+  file a9300.json: {"code":"9300","name":"Guarantees","type":"OffBalance","unit":"USD"}
+  fa chart open a1015.json --opened 2025-01-01
+  fa chart open a1017.json --opened 2025-01-01
+  fa chart open a1205.json --opened 2025-01-01
+  fa chart open a1206.json --opened 2025-01-01
+  fa chart open a1310.json --opened 2025-01-01
+  fa chart open a1319.json --opened 2025-01-01
+  fa chart open a1410.json --opened 2025-01-01
+  fa chart open a1419.json --opened 2025-01-01
+  fa chart open a3900.json --opened 2025-01-01
+  fa chart open a4010.json --opened 2025-01-01
+  fa chart open a4700.json --opened 2025-01-01
+  fa chart open a4710.json --opened 2025-01-01
+  fa chart open a4910.json --opened 2025-01-01
+  fa chart open a6990.json --opened 2025-01-01
+  fa chart open a9100.json --opened 2025-01-01
+  fa chart open a9200.json --opened 2025-01-01
+  fa chart open a9300.json --opened 2025-01-01
+  fa period create --fiscal-year 2025
+  fa period create --fiscal-year 2026
+  fa principal key new --out controller.key
+  fa principal key add --sign-key controller.key --as controller
+  fa principal key new --out partner.key
+  fa principal key add --sign-key partner.key --as partner
+  file customer.json: {"code":"CUST","kind":"Customer","name":"The customer"}
+  file vendor.json: {"code":"VEND","kind":"Vendor","name":"The vendor"}
+  file bank.json: {"code":"BANK","kind":"Bank","name":"The bank"}
+  fa party add customer.json
+  fa party add vendor.json
+  fa party add bank.json
+  fa dimension add fund GEN --name General
+  fa dimension add fund SCHOL --name Scholarships
+  fa dimension add site S1 --name 'Site one'
+  fa dimension add cell C1 --name 'Cell one'
+  fa dimension add route R1 --name 'Route one'
+  fa dimension add contract K1 --name 'Contract one'
+  fa dimension add vintage V25 --name 'Vintage 2025'
+  fa dimension add project P7 --name 'Project seven'
+  fa dimension add cost_center CC1 --name 'Center one'
+  fa dimension add grant G1 --name 'Grant one'
+  fa dimension add segment SEG --name 'Segment one'
+  fa chart lot-policy set --account 1310 --law FIFO --regime US-GAAP --date 2025-01-01 --key lots-1310
+  fa chart lot-policy set --account 1410 --law FIFO --regime US-GAAP --date 2025-01-01 --key lots-1410
+  fa close map --effective-from 2025-01-01 --key routes --route 4010:3900 \
+     --route 4000:3200 --route 4100:3200 --route 4500:3200 --route 4700:3200 --route 4710:3200 \
+     --route 4900:3200 --route 4910:3200 --route 5000:3200 --route 5100:3200 --route 6000:3200 \
+     --route 6100:3200 --route 6150:3200 --route 6200:3200 --route 6300:3200 --route 6400:3200 \
+     --route 6500:3200 --route 6600:3200 --route 6700:3200 --route 6800:3200 --route 6900:3200 \
+     --route 6990:3200 --route 7000:3200 --route 7100:3200
+  fa fx routes set --route 1205:1206:4700 --effective-from 2025-01-01 --key fx-routes
+  file paper.txt: A paper that supports the entries.\n
+  file memo.txt: A computation.\n
+  fa document add paper.txt --kind Contract --grade HumanUpload -> evidence=oid
+  fa document add memo.txt --kind Workpaper --grade HumanUpload -> memo=oid
+  file spot.json: {"base_unit":"USD","quote_unit":"EUR","rate_num":"110","rate_den":"100","rounding":"HalfEven","as_of":"2025-01-10","retrieved_at_ns":1735689600000000000,"purpose":"spot_close","source":"ECB reference rate"}
+  file settle.json: {"base_unit":"USD","quote_unit":"EUR","rate_num":"112","rate_den":"100","rounding":"HalfEven","as_of":"2025-01-25","retrieved_at_ns":1735689600000000000,"purpose":"settlement","source":"ECB reference rate"}
+  file january.json: {"base_unit":"USD","quote_unit":"EUR","rate_num":"115","rate_den":"100","rounding":"HalfEven","as_of":"2025-01-31","retrieved_at_ns":1735689600000000000,"purpose":"period_close","source":"ECB reference rate"}
+  fa fx rate add --from-json spot.json -> spot=oid
+  fa fx rate add --from-json settle.json -> settle=oid
+  fa fx rate add --from-json january.json -> january=oid
+  fa period open FY2025-P01
+  fa period open FY2025-P02
+  post capital 2025-01-02 | debit 1010 50000.00 USD; credit 3000 50000.00 USD
+  post bank-fee 2025-01-27 | debit 6800 54.00 USD; credit 1010 54.00 USD
+  let mistyped=$entry
+  post deposit 2025-01-08 | debit 1017 100.00 USD memo=DEPOSIT-4411; credit 4100 100.00 USD
+  file layout.json: {"version":1,"name":"feed","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-17","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"100.00"}}
+  file statement.csv: Date,Text,Amount\n01/08/2025,DEPOSIT-4411,100.00\n
+  let statement=statement.csv
+  let layout=layout.json
+  fa period open FY2025-P03
+  fa period open FY2025-P04
+  fa period open FY2025-P05
+  fa period open FY2025-P06
+  fa period open FY2025-P07
+  fa period open FY2025-P08
+  fa period open FY2025-P09
+  fa period open FY2025-P10
+  fa period open FY2025-P11
+  fa period open FY2025-P12
+  fa period soft-close FY2025-P03
+  fa period soft-close FY2025-P04
+  fa period soft-close FY2025-P05
+  fa period soft-close FY2025-P06
+  fa period soft-close FY2025-P07
+  fa period soft-close FY2025-P08
+  fa period soft-close FY2025-P09
+  fa period soft-close FY2025-P10
+  fa period soft-close FY2025-P11
+  fa period soft-close FY2025-P12
+  fa period close FY2025-P03 --reason Scheduled --yes
+  fa period close FY2025-P04 --reason Scheduled --yes
+  fa period close FY2025-P05 --reason Scheduled --yes
+  fa period close FY2025-P06 --reason Scheduled --yes
+  fa period close FY2025-P07 --reason Scheduled --yes
+  fa period close FY2025-P08 --reason Scheduled --yes
+  fa period close FY2025-P09 --reason Scheduled --yes
+  fa period close FY2025-P10 --reason Scheduled --yes
+  fa period close FY2025-P11 --reason Scheduled --yes
+  fa period close FY2025-P12 --reason Scheduled --yes
+  fa period open FY2025-CLOSE -> start=recorded_at
+
+# ---------------------------------------------------------------- tags on legs
+
+shape plain
+  post plain 2025-01-15 | debit 6100 120.00 USD; credit 1010 120.00 USD
+
+shape party_on_expense
+  post party 2025-01-15 | debit 6100 121.00 USD party=VEND; credit 1010 121.00 USD
+
+shape fund_on_both_legs
+  post gift 2025-01-05 | debit 1010 900.00 USD fund=SCHOL; credit 4000 900.00 USD fund=SCHOL
+
+shape two_funds_in_one_entry
+  post split 2025-01-05 | debit 1010 910.00 USD fund=SCHOL; credit 4000 910.00 USD fund=GEN
+
+shape every_dimension
+  post tagged 2025-01-15 | debit 6100 122.00 USD site=S1 cell=C1 route=R1 contract=K1 vintage=V25 project=P7 cost_center=CC1 segment=SEG grant=G1; credit 1010 122.00 USD
+
+shape dimension_value_closed_later
+  post project 2025-01-15 | debit 6150 123.00 USD project=P7; credit 1010 123.00 USD
+  fa dimension close project P7 --on 2025-02-01
+
+shape fund_closed_later
+  post last-gift 2025-01-05 | debit 1010 920.00 USD fund=SCHOL; credit 4000 920.00 USD fund=SCHOL
+  fa dimension close fund SCHOL --on 2025-02-01
+
+shape dimension_required_later
+  post untagged 2025-01-15 | debit 6200 124.00 USD; credit 1010 124.00 USD
+  fa dimension require cost_center 6200
+
+shape fund_required_on_retained_earnings
+  post no-fund 2025-01-15 | debit 6100 125.00 USD; credit 1010 125.00 USD
+  fa dimension require fund 3200
+
+shape dimension_constrained_later
+  post center 2025-01-15 | debit 6300 126.00 USD cost_center=CC1; credit 1010 126.00 USD
+  fa dimension constrain cost_center 6300 --forbid CC1
+
+shape project_forbidden_on_retained_earnings
+  post tagged-cost 2025-01-15 | debit 6400 127.00 USD project=P7; credit 1010 127.00 USD
+  fa dimension constrain project 3200 --allow-none
+
+# -------------------------------------------------------- accounts that change
+
+shape account_opened_with_an_end
+  file a6970.json: {"code":"6970","name":"Fair booth","type":"Expense","unit":"USD","parent":"6"}
+  fa chart open a6970.json --opened 2025-01-01 --closed 2025-02-01
+  post booth 2025-01-15 | debit 6970 128.00 USD; credit 1010 128.00 USD
+
+shape account_opened_after_the_map
+  file a6980.json: {"code":"6980","name":"Trade fair","type":"Expense","unit":"USD","parent":"6"}
+  fa chart open a6980.json --opened 2025-01-01
+  post fair 2025-01-15 | debit 6980 129.00 USD; credit 1010 129.00 USD
+
+shape account_promoted_later
+  post travel 2025-01-15 | debit 6990 130.00 USD; credit 1010 130.00 USD
+  fa chart promote 6990 --on 2025-02-01
+
+shape account_reversed_then_closed
+  file a6960.json: {"code":"6960","name":"Trial account","type":"Expense","unit":"USD","parent":"6"}
+  fa chart open a6960.json --opened 2025-01-01
+  post trial 2025-01-15 | debit 6960 131.00 USD; credit 1010 131.00 USD
+  fa reverse $entry --reason WrongAccount
+  fa chart close 6960 --on 2025-02-01
+
+shape receivable_promoted_with_a_balance
+  file a1220.json: {"code":"1220","name":"Receivable from staff","type":"Asset","unit":"USD","parent":"1","roles":["receivable"]}
+  fa chart open a1220.json --opened 2025-01-01
+  post owed 2025-01-08 | debit 1220 300.00 USD party=CUST; credit 4000 300.00 USD
+  fa chart promote 1220 --on 2025-02-01
+
+shape retained_earnings_closed
+  post before 2025-01-15 | debit 6100 132.00 USD; credit 1010 132.00 USD
+  fa chart close 3200 --on 2025-02-01
+
+shape cash_account_closed
+  file a1016.json: {"code":"1016","name":"Second bank account","type":"Asset","unit":"USD","parent":"1","roles":["cash"]}
+  fa chart open a1016.json --opened 2025-01-01
+  post wrong-bank 2025-01-15 | debit 6100 133.00 USD; credit 1016 133.00 USD
+  fa reverse $entry --reason WrongAccount
+  fa chart close 1016 --on 2025-02-01
+
+# ------------------------------------------------------------------ companies
+
+shape second_company
+  file west.json: {"code":"WEST","name":"Ends West","jurisdiction":"US","functional_unit":"USD","formed":"2020-01-01"}
+  fa entity add west.json
+  post west-cost 2025-01-15 | debit 6100 134.00 USD entity=WEST; credit 1010 134.00 USD entity=WEST
+
+shape company_dissolved
+  file east.json: {"code":"EAST","name":"Ends East","jurisdiction":"US","functional_unit":"USD","formed":"2020-01-01","dissolved":"2025-02-01"}
+  fa entity add east.json
+  post east-cost 2025-01-15 | debit 6100 135.00 USD entity=EAST; credit 1010 135.00 USD entity=EAST
+
+shape between_companies
+  post loaned-staff 2025-01-09 | debit 6100 70.00 USD entity=WEST; credit 1010 70.00 USD entity=WEST; debit 1010 70.00 USD; credit 4000 70.00 USD
+
+# ------------------------------------------------------------ foreign money
+
+shape euro_invoice
+  fa invoice --party CUST --number E-1 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="1000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
+
+shape euro_receipt
+  fa invoice --party CUST --number E-2 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="2000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
+  fa receipt --party CUST --number R-2 --date 2025-01-25 --cash 1010 --receivable 1205 --applies $entry':0=2000.00 EUR' --amount '2240.00 USD' --fx-rate D:$settle --fx-law SettlementCarryingBasis --conversion 3900 --realized-fx 4710 --evidence $evidence --entity MAIN -> entry=vid
+
+shape euro_revalued
+  fa invoice --party CUST --number E-3 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="3000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
+  fa fx revalue --period FY2025-P01 --account 1205 --rate D:$january --key revalue --allocate-open-items --entity MAIN --evidence $evidence --yes -> entry=vid
+
+shape euro_without_a_rate
+  post euro-cash 2025-01-11 | debit 1015 400.00 EUR; credit 4010 400.00 EUR
+
+shape pound_version_later
+  file a1018.json: {"code":"1018","name":"Pound bank account","type":"Asset","unit":"GBP","parent":"1","roles":["cash"]}
+  file pound.json: {"base_unit":"USD","quote_unit":"GBP","rate_num":"125","rate_den":"100","rounding":"HalfEven","as_of":"2025-01-10","retrieved_at_ns":1735689600000000000,"purpose":"spot_close","source":"ECB reference rate"}
+  fa chart open a1018.json --opened 2025-01-01
+  fa fx rate add --from-json pound.json -> pound=oid
+  post pound-capital 2025-01-10 | debit 1018 410.00 GBP; credit 3900 410.00 GBP | "fx":{"law":"SpotClose","rates":["D:$pound"]}
+  fa unit version GBP --scale 4 --effective-from 2025-02-01 --law ExactPowerOfTen --key gbp-v1
+
+# ------------------------------------------------- lots, quantities, memos
+
+shape shares_bought
+  post shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1000.00 USD; credit 1010 1000.00 USD
+
+shape shares_sold
+  post more-shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1100.00 USD; credit 1010 1100.00 USD
+  fa dispose --account 1410 --quantity '4 SHARE' --dimension legal_entity:MAIN --quantity-offset 1419 --cost-offset 4910 --date 2025-01-20 --key sold --evidence $evidence -> entry=vid
+
+shape goods_from_two_purchases_sold_in_one
+  post goods-6 2025-01-06 | debit 1310 5 PCS; credit 1319 5 PCS; debit 1310 60.00 USD; credit 1010 60.00 USD
+  post goods-8 2025-01-08 | debit 1310 5 PCS; credit 1319 5 PCS; debit 1310 80.00 USD; credit 1010 80.00 USD
+  fa dispose --account 1310 --quantity '7 PCS' --dimension legal_entity:MAIN --quantity-offset 1319 --cost-offset 5000 --date 2025-01-20 --key goods-sold --evidence $evidence -> entry=vid
+
+shape lot_law_changed
+  post old-shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1200.00 USD; credit 1010 1200.00 USD
+  fa chart lot-policy set --account 1410 --law WeightedAverage --regime US-GAAP --date 2025-01-15 --key law-2 --review-out law.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart lot-policy set --review law.review --digest $review_digest $votes
+
+shape hours
+  post hours 2025-01-12 | debit 9100 8 HOUR
+
+shape hour_version_later
+  post old-hours 2025-01-12 | debit 9100 6 HOUR
+  fa unit version HOUR --scale 4 --effective-from 2025-02-01 --law ExactPowerOfTen --key hour-v1
+
+shape memo_entry
+  post note 2025-01-12 | debit 9200 5.00 USD; credit 9200 5.00 USD
+
+shape guarantee
+  post guarantee 2025-01-12 | debit 9300 5000.00 USD; credit 9300 5000.00 USD party=BANK
+
+# ------------------------------------------------------ holds, accruals, drafts
+
+shape open_hold
+  file hold.json: {"effective_date":"2025-01-14","idempotency_key":"hold","evidence":["$evidence"],"description":"a hold","legs":[{"side":"debit","account":"6100","amount":"40.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"40.00 USD","entity":"MAIN"}]}
+  fa reserve --intent hold.json
+
+shape accrual_reverses_next_month
+  file accrual.json: {"effective_date":"2025-01-31","idempotency_key":"accrual","evidence":["$memo"],"description":"accrued","legs":[{"side":"debit","account":"6200","amount":"80.00 USD","entity":"MAIN"},{"side":"credit","account":"2200","amount":"80.00 USD","entity":"MAIN"}]}
+  fa accrue --reverse-on 2025-02-01 --intent accrual.json -> entry=vid
+
+shape accrual_reverses_next_year
+  file year-end.json: {"effective_date":"2025-01-31","idempotency_key":"year-end","evidence":["$memo"],"description":"accrued to next year","legs":[{"side":"debit","account":"6200","amount":"81.00 USD","entity":"MAIN"},{"side":"credit","account":"2200","amount":"81.00 USD","entity":"MAIN"}]}
+  fa accrue --reverse-on 2026-01-01 --intent year-end.json -> entry=vid
+
+shape open_draft
+  file drafted.json: {"effective_date":"2025-01-14","idempotency_key":"drafted","evidence":["$evidence"],"description":"in a draft","legs":[{"side":"debit","account":"6100","amount":"41.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"41.00 USD","entity":"MAIN"}]}
+  fa draft new later
+  fa post --draft later --intent drafted.json
+
+shape monthly_rent
+  file rent.json: {"effective_date":"2025-01-05","idempotency_key":"rent","evidence":["$evidence"],"description":"rent","legs":[{"side":"debit","account":"6000","amount":"500.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"500.00 USD","entity":"MAIN"}]}
+  fa schedule recurring create rent --template rent.json --every-months 1 --month-end PreserveDay --end 2025-06-30 --dry-run --plan-out rent.plan -> proposal_digest
+  fa approve --proposal $proposal_digest --as controller --sign-key controller.key -> approval_vid
+  fa schedule recurring create rent --plan rent.plan --approval $approval_vid
+
+shape clock_moved_by_a_sweep
+  fa sweep now
+
+# --------------------------------------------------------------- corrections
+
+shape invoice_reversed
+  fa invoice --party CUST --number N-1 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="250.00 USD"' --evidence $evidence --entity MAIN -> wrong=vid
+  fa reverse $wrong --reason Duplicate
+
+shape reversal_reversed
+  fa invoice --party CUST --number N-2 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="251.00 USD"' --evidence $evidence --entity MAIN -> wrong=vid
+  fa reverse $wrong --reason Duplicate -> wrong=vid
+  fa reverse $wrong --reason DataEntryError -> entry=vid
+
+shape partly_paid
+  fa invoice --party CUST --number N-3 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="252.00 USD"' --evidence $evidence --entity MAIN -> entry=vid
+  fa receipt --party CUST --number R-3 --date 2025-01-20 --cash 1010 --receivable 1200 --applies $entry':0=100.00 USD' --amount '100.00 USD' --evidence $evidence --entity MAIN -> entry=vid
+
+shape replaced
+  fa bill --party VEND --number B-1 --date 2025-01-15 --payable 2000 --line 'amount="136.00 USD" account=6100' --evidence $evidence --entity MAIN -> wrong=vid
+  file right.json: {"legs":[{"side":"debit","account":"6100","amount":"137.00 USD","entity":"MAIN"},{"side":"credit","account":"2000","amount":"137.00 USD","entity":"MAIN","party":"VEND"}]}
+  fa replace $wrong --reason WrongAmount --evidence $evidence --intent right.json
+
+shape reclassified
+  post misfiled 2025-01-15 | debit 6500 138.00 USD; credit 1010 138.00 USD
+  fa reclass $entry --from 6500 --to 6600 --amount '50.00 USD' --reason WrongAccount -> entry=vid
+
+# -------------------------------------------------------------------- limits
+
+shape limit_on_an_expense
+  post within 2025-01-15 | debit 6900 139.00 USD; credit 1010 139.00 USD
+  fa chart limit set 6900 --lower '0.00 USD' --upper '500.00 USD' --reason budget --review-out set.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit set --review set.review --digest $review_digest $votes
+
+shape limit_cleared
+  post without 2025-01-15 | debit 7000 140.00 USD; credit 1010 140.00 USD
+  fa chart limit set 7000 --lower '0.00 USD' --upper '500.00 USD' --reason budget --review-out old.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit set --review old.review --digest $review_digest $votes
+  fa chart limit clear 7000 --reason budget-withdrawn --review-out clear.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit clear --review clear.review --digest $review_digest $votes
+
+shape limit_from_next_month
+  post early 2025-01-15 | debit 7100 141.00 USD; credit 1010 141.00 USD
+  fa chart limit set 7100 --upper '500.00 USD' --scope period --from-period FY2025-P02 --reason budget --review-out month.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit set --review month.review --digest $review_digest $votes
+
+shape limit_on_retained_earnings
+  post covenant 2025-01-15 | debit 6100 142.00 USD; credit 1010 142.00 USD
+  fa chart limit set 3200 --lower '0.00 USD' --reason covenant --review-out equity.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit set --review equity.review --digest $review_digest $votes
+
+# ---------------------------------------------------- assets, rules, people
+
+shape asset_not_yet_depreciated
+  post van 2025-01-03 | debit 1530 3600.00 USD; credit 1010 3600.00 USD
+  fa schedule asset create VAN --kind depreciation --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key van-schedule
+
+shape asset_depreciated
+  post truck 2025-01-03 | debit 1530 7200.00 USD; credit 1010 7200.00 USD
+  fa schedule asset create TRUCK --kind depreciation --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key truck-schedule
+  fa depreciate --schedule TRUCK --period FY2025-P01 --key truck-1 --evidence D:$memo -> entry=vid
+
+shape event_without_its_entry
+  file sale.rule: rule sale v1 for event Sale {\n  let net = event.resource("net", "USD")\n  debit "1010" net\n  credit "4000" net\n}\n
+  fa rule propose sale.rule -> ir_digest
+  fa rule activate $ir_digest --from 2025-01-01 --dry-run --plan-out sale.plan -> proposal_digest
+  sign $proposal_digest
+  fa rule activate --plan sale.plan $votes
+  fa event record --code S-1 --kind sale --entity MAIN --occurred-on 2025-01-09 --evidence $evidence --resource 'net:75.00 USD'
+
+shape entry_from_a_rule
+  file purchase.rule: rule purchase v1 for event Purchase {\n  let net = event.resource("net", "USD")\n  debit "6400" net\n  credit "1010" net\n}\n
+  fa rule propose purchase.rule -> ir_digest
+  fa rule activate $ir_digest --from 2025-01-01 --dry-run --plan-out purchase.plan -> proposal_digest
+  sign $proposal_digest
+  fa rule activate --plan purchase.plan $votes
+  fa event record --code P-1 --kind purchase --entity MAIN --occurred-on 2025-01-09 --evidence $evidence --resource 'net:76.00 USD'
+  fa rule derive --event P-1
+
+shape capability_issued
+  post before-token 2025-01-15 | debit 6100 143.00 USD; credit 1010 143.00 USD
+  fa capability issue --holder dora --profile human --out dora.token --grant issue_capability --op read --grant read
+
+shape reviewer_key_retired
+  fa principal key new --out clerk.key
+  fa principal key add --sign-key clerk.key --as clerk
+  fa principal key retire --sign-key clerk.key --as clerk
+
+# ---------------------------------------------------------------------- bank
+
+shape bank_line_not_yet_matched
+  post card 2025-01-15 | debit 6100 144.00 USD; credit 1010 144.00 USD
+  file card.csv: Date,Text,Amount\n01/15/2025,CARD 8812 OFFICE WORLD,-144.00\n01/31/2025,FEE,-3.00\n
+  file card-layout.json: {"version":1,"name":"b","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-1","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"-147.00"}}
+  fa bank import card.csv --bank-format csv --account 1010 --layout card-layout.json
+
+shape bank_line_in_other_words
+  post supplies 2025-01-16 | debit 6100 25.00 USD; credit 1017 25.00 USD memo=OFFICE-WORLD
+  file other-layout.json: {"version":1,"name":"feed","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY","booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"X-17","sequence_number":1,"currency":"USD","statement_date":"2025-01-31","opening_balance":"0.00","closing_balance":"75.00"}}
+  file other.csv: Date,Text,Amount\n01/08/2025,DEPOSIT-4411,100.00\n01/16/2025,CARD 8812 1631 PORTLAND,-25.00\n
+  let statement=other.csv
+  let layout=other-layout.json
+
+# --------------------------------------------------------------------- tasks
+
+sometimes derive_rule_event
+  file receipt.rule: rule receipt v1 for event Receipt {\n  let net = event.resource("net", "USD")\n  debit "1010" net\n  credit "4500" net\n}\n
+  fa rule propose receipt.rule -> ir_digest
+  fa rule activate $ir_digest --from 2025-01-01 --dry-run --plan-out receipt.plan -> proposal_digest
+  sign $proposal_digest
+  fa rule activate --plan receipt.plan $votes
+  fa event record --code R-9 --kind receipt --entity MAIN --occurred-on 2025-01-09 --evidence $evidence --resource 'net:77.00 USD'
+  fa rule derive --event R-9
+
+sometimes withdraw_rule
+  file payment.rule: rule payment v1 for event Payment {\n  let net = event.resource("net", "USD")\n  debit "2000" net\n  credit "1010" net\n}\n
+  fa rule propose payment.rule -> ir_digest
+  fa rule activate $ir_digest --from 2025-01-01 --dry-run --plan-out payment.plan -> proposal_digest
+  sign $proposal_digest
+  fa rule activate --plan payment.plan $votes
+  fa rule withdraw payment --from 2025-01-20 --reason 'paid by hand' --dry-run --plan-out withdraw.plan -> proposal_digest
+  sign $proposal_digest
+  fa rule withdraw --plan withdraw.plan $votes
+
+sometimes reenter_reversed_document
+  fa invoice --party CUST --number N-9 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="260.00 USD"' --evidence $evidence --entity MAIN -> wrong=vid
+  fa reverse $wrong --reason WrongAmount
+  fa invoice --party CUST --number N-9 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="261.00 USD"' --evidence $evidence --entity MAIN
+
+sometimes depreciate_asset
+  post laptop 2025-01-03 | debit 1530 1800.00 USD; credit 1010 1800.00 USD
+  fa schedule asset create LAPTOP --kind depreciation --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key laptop-schedule
+  fa depreciate --schedule LAPTOP --period FY2025-P01 --key laptop-1 --evidence D:$memo -> entry=vid
+
+sometimes reconcile_bank
+  fa bank import $statement --bank-format csv --account 1017 --layout $layout -> manifest_oid
+  fa bank match --import $manifest_oid --date-window 0 --grant privileged -> confirm=proposals.0.confirmation_command
+  fa $confirm
+  fa bank match --import $manifest_oid --date-window 0 --grant privileged -> known_at
+  fa bank reconcile --import $manifest_oid --source-known-at $known_at --grant privileged --yes
+
+sometimes correct_entry
+  undo
+
+task soft_close_month
+  fa period soft-close FY2025-P01
+
+task close_month
+  fa period close FY2025-P01 --reason Scheduled --yes
+  fa period soft-close FY2025-P02
+  fa period close FY2025-P02 --reason Scheduled --yes
+
+sometimes restate_closed_month
+  file bank-letter.txt: The bank charged 45.00, not 54.00.\n
+  fa document add bank-letter.txt --kind BankStatement --grade HumanUpload -> letter=oid
+  fa case open --kind Restatement --periods FY2025-P01 --determined-on 2026-01-10 --authority $letter -> case=case.case
+  fa scenario fork restate --as analyst
+  file restate.json: {"class":"Restatement","restates":"$mistyped","reason":"WrongAmount","idempotency_key":"restate","legs":[{"side":"debit","account":"1010","amount":"9.00 USD","entity":"MAIN"},{"side":"credit","account":"6800","amount":"9.00 USD","entity":"MAIN"}]}
+  fa scenario run restate --as analyst --grant restate --intent restate.json
+  fa scenario diff restate --period FY2025-P01 --certificate-out restate.cert
+  fa case rehearse $case --certificate restate.cert
+  fa case approve $case --dry-run -> digest
+  sign $digest
+  fa case approve $case $votes
+  fa case post $case
+
+task reopen_period_under_case
+  fa period reopen FY2025-P03 --reason ErrorCorrection --as controller --yes
+
+task close_year
+  fa close year-end --fiscal-year 2025 --period FY2025-CLOSE --key close-2025 --evidence $memo --yes
+  fa verify close FY2025
+  fa period close FY2025-CLOSE --reason Scheduled --yes
+
+task trial_balance_and_statements
+  fa tb --period FY2025-P01
+  fa tb --functional --as-of 2025-12-31
+  fa statement income-statement --for FY2025 --certify -> income=oid
+  fa statement balance-sheet --for FY2025 --certify -> balance=oid
+  fa statement income-statement --functional --for FY2025 --certify -> income_usd=oid
+  fa statement balance-sheet --functional --for FY2025 --certify -> balance_usd=oid
+
+task verify_bundle_offline
+  fa checkpoint create --grant witness -> state=oid
+  fa proof signed-checkpoint --state $state -> key=checkpoint_public_key
+  fa bundle produce --certificate C:$income --out income.fab --receipt-out income.receipt
+  check report income.fab --key $key --receipt income.receipt --json
+  fa bundle produce --certificate C:$balance --out balance.fab --receipt-out balance.receipt
+  check report balance.fab --key $key --receipt balance.receipt --json
+  fa bundle produce --certificate C:$income_usd --out income-usd.fab --receipt-out income-usd.receipt
+  check report income-usd.fab --key $key --receipt income-usd.receipt --json
+  fa bundle produce --certificate C:$balance_usd --out balance-usd.fab --receipt-out balance-usd.receipt
+  check report balance-usd.fab --key $key --receipt balance-usd.receipt --json
+
+task verify_trace_and_procedure_offline
+  fa procedure run jet.round_amounts --certify -> procedure=oid
+  fa statement trace --definition income-statement --for FY2025-P01 --before $start --max-publications 256 --certify -> trace=oid
+  fa checkpoint create --grant witness -> state=oid
+  fa proof signed-checkpoint --state $state -> key=checkpoint_public_key
+  fa bundle produce --certificate C:$procedure --out procedure.fab --receipt-out procedure.receipt
+  check report procedure.fab --key $key --receipt procedure.receipt --json
+  fa bundle produce --certificate C:$trace --out trace.fab --receipt-out trace.receipt
+  check report trace.fab --key $key --receipt trace.receipt --json
+
+task verify_book
+  fa verify book
+  fa verify availability

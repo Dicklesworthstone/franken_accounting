@@ -25,7 +25,7 @@ use fa_journal::rule::unknown_version;
 use fa_money::{Amount, Side};
 use fa_time::DateDay;
 
-use crate::args::Args;
+use crate::args::{Args, nearest};
 use crate::cli::{
     Ctx, Fail, Files, Out, check_post_planning_options, document_claim, emit_batch_plan,
     emit_post_plan, find_event, hex, known_at_read_flag, parse_vid, plan_batch_into_draft,
@@ -2530,10 +2530,34 @@ fn golden_case(
             })
             .transpose()
     }
+    // A name nobody reads would make the case check less than it says.
+    fn only<'n>(
+        names: impl IntoIterator<Item = &'n String>,
+        known: &[&str],
+        place: &str,
+    ) -> Result<(), String> {
+        let Some(name) = names
+            .into_iter()
+            .find(|name| !known.contains(&name.as_str()))
+        else {
+            return Ok(());
+        };
+        let hint = nearest(name, known)
+            .map_or_else(String::new, |meant| format!("; did you mean `{meant}`?"));
+        Err(format!("{place} has an unknown `{name}`{hint}"))
+    }
     let day = |text: &str, key: &str| {
         DateDay::parse(text).map_err(|e| bad(format!("{key} `{text}` is not a date ({e:?})")))
     };
+    only(doc.tables.keys(), &["event", "inputs", "expect"], "it").map_err(bad)?;
+    only(doc.root.keys().chain(doc.arrays.keys()), &[], "it").map_err(bad)?;
     let event = table("event")?;
+    only(
+        event.keys(),
+        &["kind", "occurred_on", "resources"],
+        "[event]",
+    )
+    .map_err(bad)?;
     let kind_name = string(event, "kind")
         .map_err(bad)?
         .ok_or_else(|| bad("[event] has no kind".into()))?;
@@ -2545,12 +2569,14 @@ fn golden_case(
             .ok_or_else(|| bad("[event] has no occurred_on".into()))?,
         "occurred_on",
     )?;
+    let listed: &[Value] = match event.get("resources") {
+        None => &[],
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| bad("[event] resources is not an array".into()))?,
+    };
     let mut resources = Vec::new();
-    for item in event
-        .get("resources")
-        .and_then(Value::as_array)
-        .unwrap_or(&[])
-    {
+    for item in listed {
         let raw = item
             .as_str()
             .ok_or_else(|| bad("resources are strings `<label>:<amount>`".into()))?;
@@ -2594,6 +2620,12 @@ fn golden_case(
     let expect = table("expect")?;
     let expect = match (expect.get("legs"), string(expect, "refused").map_err(bad)?) {
         (Some(legs), None) => {
+            only(
+                expect.keys(),
+                &["legs", "effective", "reverse_on"],
+                "[expect]",
+            )
+            .map_err(bad)?;
             let mut keys = Vec::new();
             for item in legs
                 .as_array()
@@ -2620,7 +2652,10 @@ fn golden_case(
                 legs: keys,
             }
         }
-        (None, Some(fragment)) => Expect::Refused(fragment.to_string()),
+        (None, Some(fragment)) => {
+            only(expect.keys(), &["refused"], "[expect] with refused").map_err(bad)?;
+            Expect::Refused(fragment.to_string())
+        }
         _ => {
             return Err(bad(
                 "[expect] holds either legs = [...] or refused = \"...\"".into(),

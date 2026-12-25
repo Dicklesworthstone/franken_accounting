@@ -15,12 +15,13 @@ use fgdb_types::VId;
 
 use crate::args::{Args, nearest};
 use crate::document;
+use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
     Ctx, Fail, Files, HoldTiming, Out, RetainedReview, batch_plan, build_scenario_source_request,
     correction_review, display_reader, document_claim, emit_post_plan, emit_posted_timed, gate,
-    hex, hold_deadline, parse_json, plan_batch_into_draft, plan_document_into_draft,
+    hex, hold_deadline, optional_str, parse_json, plan_batch_into_draft, plan_document_into_draft,
     plan_document_into_scenario, read_review_bytes, render_amount, req_str, scenario_batch,
     timeout_of, usage, write_review_file,
 };
@@ -65,8 +66,9 @@ fn parse_amount_for_date(
     }
 }
 
-/// The `legs` array of an intent: each leg with its optional `source_ordinal`
-/// (meaningful only for a Resolution(Posts)).
+const SETTLES_EXAMPLE: &str =
+    "settles: [{\"entry\": \"<vid>\", \"ordinal\": 0, \"amount\": \"300.00 USD\"}]";
+
 /// A leg's `settles` array: `{entry, ordinal, amount}` per application; the
 /// entry's current digest is read from the book so the handle self-verifies.
 #[allow(clippy::too_many_arguments)]
@@ -86,12 +88,18 @@ fn parse_settles(
     let Some(list) = list.as_arr() else {
         return Err(usage(
             format!("{what}: `settles` must be an array"),
-            "settles: [{\"entry\": \"<vid>\", \"ordinal\": 0, \"amount\": \"300.00 USD\"}]",
+            SETTLES_EXAMPLE,
         ));
     };
     let mut out = Vec::with_capacity(list.len());
     for (j, item) in list.iter().enumerate() {
         let what = format!("{what}.settles[{j}]");
+        strict_object(
+            item,
+            &["entry", "ordinal", "amount"],
+            &what,
+            SETTLES_EXAMPLE,
+        )?;
         let vid = parse_vid(req_str(item, "entry", &what)?, &format!("{what}.entry"))?;
         let target = match carrying_draft {
             Some((capability, name)) => book
@@ -150,6 +158,10 @@ fn parse_settles(
     Ok(out)
 }
 
+/// The `legs` array of an intent: each leg with its optional `source_ordinal`
+/// (meaningful only for a Resolution(Posts)). A field the ledger would not
+/// record is refused, so a misspelled `party` or `settles` never posts a leg
+/// that lacks it.
 #[allow(clippy::too_many_arguments)]
 fn parse_legs(
     doc: &Json,
@@ -175,6 +187,22 @@ fn parse_legs(
                 "remove base_amount/base_totals and supply intent.fx with a named law and Rate document OIDs",
             ));
         }
+        strict_object(
+            l,
+            &[
+                "side",
+                "account",
+                "amount",
+                "entity",
+                "party",
+                "dimensions",
+                "memo",
+                "settles",
+                "source_ordinal",
+            ],
+            &what,
+            "a leg has side, account and amount, and may have entity, party, dimensions, memo, settles and source_ordinal: {\"side\": \"debit\", \"account\": \"1200\", \"amount\": \"10.00 USD\", \"party\": \"C-17\", \"dimensions\": {\"cost_center\": \"CC10\"}}",
+        )?;
         let side = match req_str(l, "side", &what)? {
             "debit" | "dr" | "Debit" => Side::Debit,
             "credit" | "cr" | "Credit" => Side::Credit,
@@ -1540,7 +1568,8 @@ pub(super) fn build_post_request_with_prior(
     let mut target_period = None;
     let key = req_str(doc, "idempotency_key", "intent")?;
     let key = document_claim::request_key(book, &capability, args, key)?;
-    let description = doc.get("description").and_then(Json::as_str).unwrap_or("");
+    let description = optional_str(doc, "description", "intent")?.unwrap_or("");
+    let period_code = optional_str(doc, "effective_period", "intent")?;
     // The source document's own date (Appendix A `document_date`): recorded
     // on the entry, and judged against its period for cutoff (plan §5.1).
     let document_date = match doc.get("document_date") {
@@ -1824,7 +1853,7 @@ pub(super) fn build_post_request_with_prior(
                     name,
                     vid,
                     supplied_date,
-                    doc.get("effective_period").and_then(Json::as_str),
+                    period_code,
                 )??
             }
         } else {
@@ -1900,7 +1929,7 @@ pub(super) fn build_post_request_with_prior(
             ));
         };
         let resolution_of = Some(hold.entry_ref(vid));
-        let disposition = doc.get("disposition").and_then(Json::as_str).unwrap_or(
+        let disposition = optional_str(doc, "disposition", "intent")?.unwrap_or(
             if doc.get("legs").is_some()
                 || doc.get("amount").is_some()
                 || doc.get("proportion").is_some()
@@ -2132,9 +2161,7 @@ pub(super) fn build_post_request_with_prior(
             "fa entry show <vid> --json",
         )
     })?;
-    let effective_period = doc
-        .get("effective_period")
-        .and_then(Json::as_str)
+    let effective_period = period_code
         .map(|c| PeriodRef {
             calendar: ctx.calendar.id.clone(),
             code: c.to_string(),
@@ -2341,35 +2368,65 @@ fn apply_valuation_adjustments(
     use fa_model::valuation::{
         InlineValuationTerms, ValuationApplicabilityLaw, ValuationBasisLaw, ValuationSubject,
     };
+    const EXAMPLE: &str = "\"valuation_adjustments\": [{\"valuation_id\": \"VAL-1\", \"account\": \"1510\", \"basis_law\": \"signed_delta\", \"effective_date\": \"2026-04-30\", \"amount\": \"22.00 USD\"}]";
 
     if let Some(raw_val) = doc.get("valuation_adjustments") {
-        let items = raw_val.as_arr().ok_or_else(|| {
-            usage(
-                "intent: `valuation_adjustments` must be an array",
-                "\"valuation_adjustments\": [{\"valuation_id\": \"VAL-1\", \"account\": \"1510\", \"basis_law\": \"signed_delta\", \"effective_date\": \"2026-04-30\", \"amount\": \"22.00 USD\"}]",
-            )
-        })?;
+        let items = raw_val
+            .as_arr()
+            .ok_or_else(|| usage("intent: `valuation_adjustments` must be an array", EXAMPLE))?;
         let mut terms = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             let where_s = format!("valuation_adjustments[{i}]");
+            strict_object(
+                item,
+                &[
+                    "valuation_id",
+                    "account",
+                    "instrument",
+                    "carrying_account",
+                    "entity",
+                    "basis_law",
+                    "effective_date",
+                    "effective_from",
+                    "effective_through",
+                    "amount",
+                    "supersedes",
+                ],
+                &where_s,
+                EXAMPLE,
+            )?;
+            let text = |field: &str| optional_str(item, field, &where_s);
             let valuation_id = req_str(item, "valuation_id", &where_s)?.to_string();
-            let subject = if let Some(inst_s) = item.get("instrument").and_then(Json::as_str) {
-                let carrying_code = req_str(item, "carrying_account", &where_s)?;
-                let inst_vid =
-                    if inst_s.len() == 32 && inst_s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        parse_vid(inst_s, "instrument")?
-                    } else {
-                        fa_model::instrument_vid(ctx.book_id, inst_s)
-                    };
-                ValuationSubject::Instrument {
-                    instrument: inst_vid,
-                    carrying_account: account_vid(ctx.book_id, carrying_code),
+            let subject = match (
+                text("account")?,
+                text("instrument")?,
+                text("carrying_account")?,
+            ) {
+                (Some(code), None, None) => {
+                    ValuationSubject::Account(account_vid(ctx.book_id, code))
                 }
-            } else {
-                let acct_code = req_str(item, "account", &where_s)?;
-                ValuationSubject::Account(account_vid(ctx.book_id, acct_code))
+                (None, Some(inst_s), Some(carrying_code)) => {
+                    let instrument =
+                        if inst_s.len() == 32 && inst_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            parse_vid(inst_s, "instrument")?
+                        } else {
+                            fa_model::instrument_vid(ctx.book_id, inst_s)
+                        };
+                    ValuationSubject::Instrument {
+                        instrument,
+                        carrying_account: account_vid(ctx.book_id, carrying_code),
+                    }
+                }
+                _ => {
+                    return Err(usage(
+                        format!(
+                            "{where_s}: name either `account`, or `instrument` with its `carrying_account`"
+                        ),
+                        EXAMPLE,
+                    ));
+                }
             };
-            let entity = match item.get("entity").and_then(Json::as_str) {
+            let entity = match text("entity")? {
                 Some(e_code) => Some(
                     if e_code.len() == 32 && e_code.bytes().all(|b| b.is_ascii_hexdigit()) {
                         parse_vid(e_code, "entity")?
@@ -2393,35 +2450,34 @@ fn apply_valuation_adjustments(
                     ));
                 }
             };
-            let applicability = if let (Some(from_s), Some(to_s)) = (
-                item.get("effective_from").and_then(Json::as_str),
-                item.get("effective_through").and_then(Json::as_str),
+            let day = |field: &str, text: &str| {
+                DateDay::parse(text).map_err(|e| {
+                    usage(
+                        format!("{where_s}.{field} `{text}`: {e:?}"),
+                        format!("{field}: \"YYYY-MM-DD\""),
+                    )
+                })
+            };
+            let applicability = match (
+                text("effective_date")?,
+                text("effective_from")?,
+                text("effective_through")?,
             ) {
-                let effective_from = DateDay::parse(from_s).map_err(|e| {
-                    usage(
-                        format!("{where_s}.effective_from `{from_s}`: {e:?}"),
-                        "effective_from: \"YYYY-MM-DD\"",
-                    )
-                })?;
-                let effective_through = DateDay::parse(to_s).map_err(|e| {
-                    usage(
-                        format!("{where_s}.effective_through `{to_s}`: {e:?}"),
-                        "effective_through: \"YYYY-MM-DD\"",
-                    )
-                })?;
-                ValuationApplicabilityLaw::EffectiveWindow {
-                    effective_from,
-                    effective_through,
+                (Some(on), None, None) => ValuationApplicabilityLaw::ExactAsOf {
+                    effective_date: day("effective_date", on)?,
+                },
+                (None, Some(from), Some(through)) => ValuationApplicabilityLaw::EffectiveWindow {
+                    effective_from: day("effective_from", from)?,
+                    effective_through: day("effective_through", through)?,
+                },
+                _ => {
+                    return Err(usage(
+                        format!(
+                            "{where_s}: name either `effective_date`, or `effective_from` with `effective_through`"
+                        ),
+                        EXAMPLE,
+                    ));
                 }
-            } else {
-                let eff_s = req_str(item, "effective_date", &where_s)?;
-                let effective_date = DateDay::parse(eff_s).map_err(|e| {
-                    usage(
-                        format!("{where_s}.effective_date `{eff_s}`: {e:?}"),
-                        "effective_date: \"YYYY-MM-DD\"",
-                    )
-                })?;
-                ValuationApplicabilityLaw::ExactAsOf { effective_date }
             };
             let amt_s = req_str(item, "amount", &where_s)?;
             let adj_date = match applicability {
@@ -2434,10 +2490,7 @@ fn apply_valuation_adjustments(
                     "amount: \"22.00 USD\" (or \"-10.00 USD\")",
                 )
             })?;
-            let supersedes = item
-                .get("supersedes")
-                .and_then(Json::as_str)
-                .map(str::to_string);
+            let supersedes = text("supersedes")?.map(str::to_string);
             terms.push(InlineValuationTerms {
                 valuation_id,
                 subject,
@@ -2458,10 +2511,7 @@ fn apply_valuation_adjustments(
             )
         })?;
         fa_model::valuation::validate_terms(&ext.1).map_err(|(field, why)| {
-            usage(
-                format!("valuation_adjustments: {field} {why}"),
-                "\"valuation_adjustments\": [{\"valuation_id\": \"VAL-1\", \"account\": \"1510\", \"basis_law\": \"signed_delta\", \"effective_date\": \"2026-04-30\", \"amount\": \"22.00 USD\"}]",
-            )
+            usage(format!("valuation_adjustments: {field} {why}"), EXAMPLE)
         })?;
         proposal.schema_minor = proposal.schema_minor.max(fa_model::entry::EXTENSIONS_MINOR);
         proposal.extensions.retain(|(t, _)| *t != ext.0);
@@ -2547,15 +2597,6 @@ pub(crate) fn check_similar_entries(
         if needs_reason {
             refusal.message.push_str(
                 "; one of the entries has no document number, so nothing else tells them apart",
-            );
-        }
-        if let Some(verb @ ("invoice" | "bill" | "receipt" | "payment")) =
-            args.positional.first().map(String::as_str)
-            && let Some(entry) = warning.entries.first()
-        {
-            refusal.fix = format!(
-                "inspect the cited entry with `fa entry show {:032x}`. For the same event, reuse its idempotency key. For a distinct event, retry `fa {verb}` with `--allow-duplicate <reason>` (MCP field `allow_duplicate`).",
-                entry.0
             );
         }
         return Err(Fail::Refusal(refusal));

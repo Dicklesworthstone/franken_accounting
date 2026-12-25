@@ -478,10 +478,11 @@ fn functional_fold_uses_the_book_spec_at_its_selected_prefix() {
     );
     h.write_derived(write);
     let after_damage = h.db.frontier().unwrap();
-    assert!(matches!(
-        fold_period_functional(&h.db, &h.book, &h.march, None),
-        Err(RegisterError::ProjectionDrift(_))
-    ));
+    let refused = fold_period_functional(&h.db, &h.book, &h.march, None).unwrap_err();
+    assert!(
+        matches!(&refused, RegisterError::InvalidSelection(what) if what.contains("`USD`")),
+        "under the damaged base unit the dollars are unvalued foreign money: {refused}"
+    );
     assert_eq!(
         fold_period_functional(&h.db, &h.book, &h.march, Some(selected)).unwrap(),
         original

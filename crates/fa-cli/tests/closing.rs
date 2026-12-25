@@ -1151,6 +1151,16 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
         &["reserve", "--intent", &hold, "--evidence", &f.evidence],
     );
     for code in ["6000", "6100"] {
+        // Too early: the refusal gives the first date that works.
+        let (exit, refused) = run(&f.book, &["chart", "promote", code, "--on", "2026-12-01"]);
+        assert_eq!(exit, 3, "{}", refused.render());
+        assert!(
+            refused
+                .render()
+                .contains(&format!("`fa chart promote {code} --on 2026-12-30`")),
+            "{}",
+            refused.render()
+        );
         ok(&f.book, &["chart", "promote", code, "--on", "2026-12-30"]);
     }
     // A closing map recorded after the promotion may still name them.
@@ -1180,7 +1190,13 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
             .iter()
             .find(|event| text(event, "event") == "report_certificate")
             .unwrap_or_else(|| panic!("{args:?}: no certificate in {events:?}"));
-        (events[0].clone(), text(certificate, "oid").to_string())
+        // A certificate that replays only against its request prints it.
+        let expected = text(certificate, "replay_command")
+            .split_once(" --expect '")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(request, _)| request.to_string());
+        let oid = text(certificate, "oid").to_string();
+        (events[0].clone(), (oid, expected))
     };
     let income = || certify(&["statement", "income-statement"]);
     let equity = || certify(&["statement", "equity-roll-forward"]);
@@ -1188,8 +1204,12 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
         let units = get(event, "units").as_arr().expect("units");
         text(&units[0], "net_income").to_string()
     };
-    let status = |oid: &str| {
-        let status = ok(&f.book, &["certificate", "status", oid]);
+    let status = |(oid, expected): &(String, Option<String>)| {
+        let mut args = vec!["certificate", "status", oid.as_str()];
+        if let Some(request) = expected {
+            args.extend(["--expect", request]);
+        }
+        let status = ok(&f.book, &args);
         let later = get(&status, "later_entries").as_arr().expect("later");
         (text(&status, "status").to_string(), later.to_vec())
     };
@@ -1236,8 +1256,8 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
 
     // The functional report replays the closing entry against its routes.
     let reports = [
-        equity().1,
-        certify(&["statement", "balance-sheet", "--functional"]).1,
+        equity().1.0,
+        certify(&["statement", "balance-sheet", "--functional"]).1.0,
     ];
     ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
     for (index, oid) in reports.iter().enumerate() {
@@ -1259,18 +1279,20 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
         let (_, expected) = text(&produced, "verify")
             .split_once("--expect ")
             .expect("the printed command pins the certificate");
-        let argv = [
+        let argv: Vec<String> = [
             "report",
             &bundle,
             "--key",
             text(&produced, "checkpoint_public_key"),
             "--receipt",
             &receipt,
-            "--expect",
-            expected,
             "--json",
+            "--expect",
         ]
-        .map(str::to_string);
+        .into_iter()
+        .chain(expected.split_whitespace())
+        .map(str::to_string)
+        .collect();
         let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
         assert_eq!(
             offline.exit, 0,
@@ -1293,9 +1315,352 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
     assert_eq!(net_income(&equity().0), "80.00 USD");
 }
 
-/// fa-ficc: an analytic value (a cost center) closes with its account, so a
-/// book whose expense account requires a cost center still closes its year;
-/// Party still has no closing treatment and is refused, writing nothing.
+/// Revenue, two kinds of capped expense, and retained earnings that may not go
+/// below zero.
+const LIMITED_CHART: &str = r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Retained earnings","type":"Equity","unit":"USD","lower_bound":"0.00"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"Rent","type":"Expense","unit":"USD","upper_bound":"50.00","limit_scope":"period"},
+            {"code":"6100","name":"Travel","type":"Expense","unit":"USD","lower_bound":"0.00","upper_bound":"25.00"}
+        ]}"#;
+
+fn limited_fixture() -> Fixture {
+    let f = Fixture::with_chart(false, LIMITED_CHART);
+    ok(
+        &f.book,
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3000",
+            "--route",
+            "6000:3000",
+            "--route",
+            "6100:3000",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "routes-2026",
+        ],
+    );
+    f
+}
+
+/// A budget cap, a lifetime limit and a covenant on retained earnings do not
+/// keep a year open: the close is judged by them as any other entry is. They
+/// hold afterwards, and a recipient without the book verifies the closed year.
+#[test]
+fn a_year_closes_while_its_accounts_have_balance_limits() {
+    let f = limited_fixture();
+    f.post("sale", "1000", "4000", "100.00");
+    f.post("rent", "6000", "1000", "30.00");
+    f.post("travel", "6100", "1000", "20.00");
+    let refused = |key: &str, debit: &str, amount: &str, refusal: &str| {
+        let intent = write(
+            &f.dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-12-30","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let args = ["post", "--intent", &intent, "--evidence", &f.evidence];
+        let (code, event) = run(&f.book, &args);
+        assert_eq!(code, 3, "{key}: {}", event.render());
+        assert_eq!(text(&event, "refusal_id"), refusal, "{key}");
+    };
+    refused("travel-over", "6100", "5.01", "FA-REF-091");
+
+    let (_, reviewed) = f.review("year-end-2026");
+    assert_eq!(
+        leg_nets(&reviewed),
+        BTreeMap::from([
+            ("3000".into(), -5_000),
+            ("4000".into(), 10_000),
+            ("6000".into(), -3_000),
+            ("6100".into(), -2_000),
+        ])
+    );
+    f.close_now("year-end-2026");
+    let verified = ok(&f.book, &["verify", "close", "FY2026"]);
+    assert_eq!(get(&verified, "nominal_zero_at_close"), &Json::Bool(true));
+    ok(&f.book, &["verify", "availability"]);
+
+    // The limits are still in force: 50.00 of retained earnings can be paid
+    // out, December's rent budget is as it was, and travel starts at zero.
+    refused("dividend-over", "3000", "50.01", "FA-REF-090");
+    refused("rent-over", "6000", "20.01", "FA-REF-091");
+    refused("travel-over-again", "6100", "25.01", "FA-REF-091");
+    f.post("dividend", "3000", "1000", "50.00");
+
+    let (code, events) = equity_certificate::many(
+        &f.book,
+        &[
+            "statement",
+            "balance-sheet",
+            "--for",
+            "FY2026-P12",
+            "--functional",
+            "--certify",
+        ],
+    );
+    assert_eq!(code, 0, "{events:?}");
+    let certificate = events
+        .iter()
+        .find(|event| text(event, "event") == "report_certificate")
+        .expect("the certificate");
+    let file = |name: &str| f.dir.join(name).display().to_string();
+    let (bundle, receipt) = (file("limited.fab"), file("limited.receipt"));
+    ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let produced = ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &format!("C:{}", text(certificate, "oid")),
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let (_, expected) = text(&produced, "verify")
+        .split_once("--expect ")
+        .expect("the printed command pins the certificate");
+    let argv = [
+        "report",
+        &bundle,
+        "--key",
+        text(&produced, "checkpoint_public_key"),
+        "--receipt",
+        &receipt,
+        "--expect",
+        expected,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
+}
+
+/// A loss would take retained earnings below their covenant. The close says so
+/// before anyone signs it, writes nothing, and its own advice leads out.
+#[test]
+fn a_close_that_breaks_a_limit_is_refused_before_review_and_names_the_way_out() {
+    let f = limited_fixture();
+    f.post("rent", "6000", "1000", "30.00");
+    let before = head(&f.book);
+    let close = |last: &str| {
+        run(
+            &f.book,
+            &[
+                "close",
+                "year-end",
+                "--fiscal-year",
+                "2026",
+                "--period",
+                "FY2026-CLOSE",
+                "--key",
+                "year-end-2026",
+                "--evidence",
+                &f.evidence,
+                last,
+            ],
+        )
+    };
+    for last in ["--review-only", "--yes"] {
+        let (code, refused) = close(last);
+        assert_eq!(code, 3, "{last}: {}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-090", "{last}");
+        assert!(
+            refused.render().contains(
+                "`fa chart limit clear 3000 --reason year-end-close --review-out year-end-limit.review`"
+            ),
+            "{last}: {}",
+            refused.render()
+        );
+    }
+    assert_eq!(head(&f.book), before, "a refused close writes nothing");
+
+    let path = f.dir.join("year-end-limit.review").display().to_string();
+    let review = ok(
+        &f.book,
+        &[
+            "chart",
+            "limit",
+            "clear",
+            "3000",
+            "--reason",
+            "year-end-close",
+            "--review-out",
+            &path,
+        ],
+    );
+    let digest = text(&review, "review_digest");
+    let approval = ok(
+        &f.book,
+        &[
+            "approve",
+            "--review",
+            &path,
+            "--digest",
+            digest,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
+        ],
+    );
+    ok(
+        &f.book,
+        &[
+            "chart",
+            "limit",
+            "clear",
+            "--review",
+            &path,
+            "--digest",
+            digest,
+            "--approval",
+            text(&approval, "approval_vid"),
+        ],
+    );
+    let (code, closed) = close("--yes");
+    assert_eq!(code, 0, "{}", closed.render());
+    ok(&f.book, &["verify", "close", "FY2026"]);
+    ok(&f.book, &["verify", "availability"]);
+    let (code, checks) = equity_certificate::many(&f.book, &["verify", "book"]);
+    assert_eq!(code, 0, "{checks:?}");
+}
+
+/// Each obstacle between a year and its close is removed by the command its own
+/// refusal gives, and one refusal names every account the map lacks.
+#[test]
+fn a_refused_close_gives_the_commands_that_let_the_year_close() {
+    let f = Fixture::with_chart(
+        false,
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Retained earnings","type":"Equity","unit":"USD","roles":["retained_earnings"]},
+            {"code":"3100","name":"Paid-in capital","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"Expense","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    let review = |year: &str| {
+        let period = format!("FY{year}-CLOSE");
+        run(
+            &f.book,
+            &[
+                "close",
+                "year-end",
+                "--fiscal-year",
+                year,
+                "--period",
+                &period,
+                "--key",
+                "year-end",
+                "--evidence",
+                &f.evidence,
+                "--review-only",
+            ],
+        )
+    };
+    // The refusal's message, and the command it offers.
+    let refused = |year: &str| {
+        let (code, line) = review(year);
+        assert_eq!(code, 3, "{}", line.render());
+        assert_eq!(text(&line, "refusal_id"), "FA-REF-102");
+        let argv = match get(&line, "refusal")
+            .get("fix")
+            .and_then(|fix| fix.get("argv"))
+        {
+            Some(Json::Arr(words)) => words
+                .iter()
+                .map(|word| word.as_str().expect("word").to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        (text(&line, "message").to_string(), argv)
+    };
+    let follow = |argv: &[String]| {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        ok(&f.book, &words)
+    };
+    let open = |code: &str, kind: &str, roles: &str| {
+        let account = write(
+            &f.dir,
+            &format!("{code}.json"),
+            &format!(
+                r#"{{"code":"{code}","name":"Account {code}","type":"{kind}","unit":"USD","roles":[{roles}]}}"#
+            ),
+        );
+        ok(
+            &f.book,
+            &["chart", "open", &account, "--opened", "2026-06-01"],
+        );
+    };
+
+    // A year whose closing period does not exist, then exists but is not open.
+    let (message, argv) = refused("2027");
+    assert!(
+        message.contains("FY2027-CLOSE does not exist yet"),
+        "{message}"
+    );
+    follow(&argv);
+    let (message, argv) = refused("2027");
+    assert!(
+        message.contains("FY2027-CLOSE is not open yet"),
+        "{message}"
+    );
+    follow(&argv);
+
+    // The first close of a book has no map. Retained earnings receive it.
+    f.post("sale", "1000", "4000", "100.00");
+    let (message, argv) = refused("2026");
+    assert!(
+        message.contains("no journaled closing route map"),
+        "{message}"
+    );
+    assert_eq!(text(&follow(&argv), "event"), "closing_routes_recorded");
+    assert_eq!(review("2026").0, 0);
+
+    // Accounts opened after the map: named together.
+    open("6100", "Expense", "");
+    open("6200", "Expense", "");
+    f.post("travel", "6100", "1000", "7.00");
+    f.post("training", "6200", "1000", "5.00");
+    let (message, argv) = refused("2026");
+    assert!(
+        message.contains("no reviewed closing destination: 6100, 6200"),
+        "{message}"
+    );
+    follow(&argv);
+    assert_eq!(review("2026").0, 0);
+
+    // The destination ends within the year. Without a successor the choice
+    // stays with the reader; with one, the whole map moves to it.
+    ok(&f.book, &["chart", "close", "3000", "--on", "2026-07-01"]);
+    let (message, argv) = refused("2026");
+    assert!(
+        message
+            .contains("account 3000, where 4000, 6100, 6200 close to, is not open on 2026-12-31"),
+        "{message}"
+    );
+    assert_eq!(argv, Vec::<String>::new());
+    open("3200", "Equity", r#""retained_earnings""#);
+    let (_, argv) = refused("2026");
+    let routes: Vec<_> = argv.iter().filter(|word| word.contains(':')).collect();
+    assert_eq!(routes, ["4000:3200", "6000:3200", "6100:3200", "6200:3200"]);
+    follow(&argv);
+    f.close_now("year-end");
+    ok(&f.book, &["verify", "close", "FY2026"]);
+}
+
+/// fa-ficc, fa-r8zg.31: an analytic value (a cost center) and a party close
+/// with their account, so a book whose expense account requires a cost center
+/// or names a vendor still closes its year. The closing entry names neither.
 #[test]
 fn closing_binary_closes_cost_center_tagged_nominal_legs_with_their_account() {
     let tagged = |f: &Fixture, key: &str, dimension: &str, value: &str| {
@@ -1314,7 +1679,18 @@ fn closing_binary_closes_cost_center_tagged_nominal_legs_with_their_account() {
         ok(
             &f.book,
             &["post", "--intent", &intent, "--evidence", &f.evidence],
-        );
+        )
+    };
+    // The dimensions an entry's legs name, as committed.
+    let named = |f: &Fixture, posted: &Json| -> Vec<String> {
+        let entry = ok(&f.book, &["entry", "show", text(posted, "vid")]);
+        get(&entry, "legs")
+            .as_arr()
+            .expect("legs")
+            .iter()
+            .flat_map(|leg| get(leg, "dimensions").as_arr().expect("dimensions"))
+            .map(|tag| text(tag, "dimension").to_string())
+            .collect()
     };
     let f = Fixture::new(true);
     ok(
@@ -1323,9 +1699,11 @@ fn closing_binary_closes_cost_center_tagged_nominal_legs_with_their_account() {
     );
     ok(&f.book, &["dimension", "require", "cost_center", "6000"]);
     f.post("sale", "1000", "4000", "100.00");
-    tagged(&f, "tagged-expense", "cost_center", "CC10");
+    let spent = tagged(&f, "tagged-expense", "cost_center", "CC10");
+    assert_eq!(named(&f, &spent), ["cost_center"]);
     let closed = f.close_now("tagged-close");
     assert_eq!(text(&closed, "class"), "Closing");
+    assert!(named(&f, &closed).is_empty());
     let verified = ok(&f.book, &["verify", "close", "FY2026"]);
     assert_eq!(get(&verified, "nominal_zero_at_close"), &Json::Bool(true));
 
@@ -1336,26 +1714,18 @@ fn closing_binary_closes_cost_center_tagged_nominal_legs_with_their_account() {
         r#"{"code":"V1","kind":"Vendor","name":"Vendor"}"#,
     );
     ok(&g.book, &["party", "add", &vendor]);
-    tagged(&g, "party-expense", "party", "V1");
-    let before = head(&g.book);
-    let (code, refused) = run(
-        &g.book,
-        &[
-            "close",
-            "year-end",
-            "--fiscal-year",
-            "2026",
-            "--period",
-            "FY2026-CLOSE",
-            "--key",
-            "party-close",
-            "--evidence",
-            &g.evidence,
-            "--yes",
-        ],
+    let spent = tagged(&g, "party-expense", "party", "V1");
+    assert_eq!(named(&g, &spent), ["party"]);
+    let (_, reviewed) = g.review("party-close");
+    assert_eq!(
+        leg_nets(&reviewed),
+        BTreeMap::from([("3000".into(), 2_000), ("6000".into(), -2_000)])
     );
-    assert_eq!(code, 3, "{}", refused.render());
-    assert_eq!(head(&g.book), before);
+    let closed = g.close_now("party-close");
+    assert_eq!(text(&closed, "class"), "Closing");
+    assert!(named(&g, &closed).is_empty());
+    let verified = ok(&g.book, &["verify", "close", "FY2026"]);
+    assert_eq!(get(&verified, "nominal_zero_at_close"), &Json::Bool(true));
 }
 
 #[test]

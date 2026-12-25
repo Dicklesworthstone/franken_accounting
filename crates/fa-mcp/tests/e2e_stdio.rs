@@ -5957,7 +5957,14 @@ fn the_billing_and_adjust_clusters_post_typed_documents_like_the_cli() {
         json!(["entry", "show", vid])
     );
     let hint = refusal["fix_hint"].as_str().unwrap();
-    assert!(hint.contains("fa invoice") && hint.contains("allow_duplicate"));
+    assert!(hint.contains("--allow-duplicate <reason>") && hint.contains("`allow_duplicate`"));
+    // An Agent runs what it is offered: the entry to read, not the invoice.
+    let offered = refusal["suggested_tool_calls"].as_array().unwrap();
+    assert!(!offered.is_empty(), "{text}");
+    for call in offered {
+        let tool = call["tool"].as_str().unwrap();
+        assert!(tool.starts_with("fa_read_"), "{text}");
+    }
     assert_eq!(head(), after_first);
     second["allow_duplicate"] = json!("   ");
     let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", second.clone());

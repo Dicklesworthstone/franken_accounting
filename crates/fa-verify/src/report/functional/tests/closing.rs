@@ -834,6 +834,41 @@ fn carrying_close_preserves_zero_native_nonzero_base_loss_in_complete_bundle() {
     );
 }
 
+/// The book judges an entry by its accounts' limits when it is posted. They
+/// change nothing about what the close has to move.
+#[test]
+fn a_close_of_balance_limited_accounts_verifies_offline() {
+    let (mut records, rates) = history();
+    let mut limited = Writer::default();
+    limited.count(chart().len());
+    for (code, kind) in chart() {
+        limited
+            .bytes(code.as_bytes())
+            .bytes(code.as_bytes())
+            .u8(kind)
+            .u8(u8::from(matches!(kind, 2..=4)))
+            .u8(1)
+            .fixed(&(-1i64).to_le_bytes())
+            .u8(0);
+    }
+    limited.count(2);
+    for code in ["3000", "4000"] {
+        limited
+            .bytes(code.as_bytes())
+            .u8(1)
+            .i128(-500)
+            .u8(1)
+            .i128(500);
+    }
+    records[0] = schema_record(1, 1, &limited.buf);
+    let (report, output) = replay(&records, &rates).unwrap();
+    assert_eq!((net(&report, "3000"), net(&report, "4000")), (10, 0));
+    assert_eq!(
+        verify_packed(&records, 9, &rates, &output).unwrap().output,
+        output
+    );
+}
+
 #[test]
 fn repeated_close_and_later_backdate_preserve_historical_observation() {
     let (mut records, rates) = history();

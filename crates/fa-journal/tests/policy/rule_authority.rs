@@ -5,6 +5,7 @@ use super::*;
 use fa_canon::{CompiledRule, Inputs};
 use fa_intents::{BatchPlan, PostBatch, PostIntent, PostPlan};
 use fa_journal::batch::{commit_batch_plan, plan_batch, post_batch};
+use fa_journal::entity::event_posting_entity;
 use fa_journal::plan::{commit_plan, plan_post};
 use fa_journal::refusal::code;
 use fa_journal::rule::{
@@ -642,12 +643,22 @@ fn activate_with_key(h: &mut Harness, rule: &CompiledRule, key: &[u8]) {
 }
 
 fn event(h: &mut Harness, code: &str, cents: i128) -> EventSpec {
+    event_of(h, code, cents, &[])
+}
+
+/// A sale of the declared companies `companies`.
+fn event_of(h: &mut Harness, code: &str, cents: i128, companies: &[&str]) -> EventSpec {
+    let mut participants: Vec<VId> = companies
+        .iter()
+        .map(|company| fa_model::legal_entity_vid(h.book.book_id, company))
+        .collect();
+    participants.sort_unstable();
     let spec = EventSpec {
         code: code.into(),
         kind: EventKind::Sale,
         occurred_on: DateDay::from_ymd(2026, 3, 15).unwrap(),
         description: h.period_description(),
-        participants: Vec::new(),
+        participants,
         resources: vec![EventResource {
             label: "net".into(),
             amount: Amount::new(h.usd, cents),
@@ -675,6 +686,10 @@ fn event(h: &mut Harness, code: &str, cents: i128) -> EventSpec {
     spec
 }
 
+fn declared(h: &Harness) -> BookSpec {
+    fa_journal::genesis::read_book_spec(&h.db).unwrap().unwrap()
+}
+
 fn proposal(h: &Harness, rule: &CompiledRule, event: &EventSpec, key: &[u8]) -> EntryPayload {
     let inputs = Inputs::new();
     let bytes = fa_canon::encode_inputs(rule, &inputs).unwrap();
@@ -684,6 +699,7 @@ fn proposal(h: &Harness, rule: &CompiledRule, event: &EventSpec, key: &[u8]) -> 
         &RuleDerivation {
             rule,
             event: fa_model::event_vid(h.book.book_id, &event.code),
+            entity: event_posting_entity(&declared(h), event).unwrap(),
             inputs: &bytes,
             derivation: &derivation,
             evidence: &event.evidence,
@@ -693,6 +709,24 @@ fn proposal(h: &Harness, rule: &CompiledRule, event: &EventSpec, key: &[u8]) -> 
         h.period_description(),
     )
     .unwrap()
+}
+
+/// `entry` as the rule's entry for `event`: the origin it cites and the
+/// document it names both say so, and only its legs can still be wrong.
+fn as_entry_for(h: &Harness, entry: &EntryPayload, event: &EventSpec) -> EntryPayload {
+    let mut entry = entry.clone();
+    let vid = fa_model::event_vid(h.book.book_id, &event.code);
+    let EntryOrigin::Rule { event_ref, .. } = &mut entry.origin else {
+        panic!("a rule proposal carries its rule origin");
+    };
+    *event_ref = vid;
+    let mut claim = entry.document_claim().unwrap().unwrap();
+    let fa_model::DocumentIdentity::RuleDerivation { event, .. } = &mut claim.identity else {
+        panic!("a rule proposal names the event it derives from");
+    };
+    *event = vid;
+    entry.set_document_claim(&claim).unwrap();
+    entry
 }
 
 #[test]
@@ -706,19 +740,20 @@ fn declared_rule_authority_is_enforced_during_preparation_and_commit() {
 
     // Still exactly the arithmetic the rule derives from OVER-LIMIT.
     // Only the separate, immutable authority grant makes it inadmissible.
-    let mut forged = valid.clone();
+    let mut forged = as_entry_for(&h, &valid, &forbidden);
     forged.idempotency_key = b"outside-rule-authority".to_vec();
-    if let EntryOrigin::Rule { event_ref, .. } = &mut forged.origin {
-        *event_ref = fa_model::event_vid(h.book.book_id, &forbidden.code);
-    } else {
-        panic!("a rule proposal must carry its rule origin");
-    }
     for leg in &mut forged.legs {
         leg.amount = Amount::new(h.usd, 4_001);
     }
     forged.unit_totals = EntryPayload::fold_unit_totals(&forged.legs).unwrap();
     let head = h.db.frontier().unwrap();
     let rows = h.db.vertices().unwrap();
+    // An entry that cites one event and names another as its document is
+    // refused for that alone.
+    let mut misnamed = valid.clone();
+    misnamed.origin = forged.origin.clone();
+    let refused = h.post(misnamed, controller(), Vec::new()).unwrap_err();
+    assert_eq!(refused.code, code::STRUCTURE, "{refused:?}");
     let ctx = h.ctx();
     // Encoding a Rule-derived intent does not grant its candidate effects
     // authority: ordinary native planning must reproduce the same refusal.
@@ -864,6 +899,7 @@ fn the_proposal_factory_rejects_a_forged_public_derivation_outside_the_grant() {
         &RuleDerivation {
             rule: &rule,
             event: fa_model::event_vid(h.book.book_id, &event.code),
+            entity: None,
             inputs: &bytes,
             derivation: &derivation,
             evidence: &event.evidence,
@@ -874,6 +910,78 @@ fn the_proposal_factory_rejects_a_forged_public_derivation_outside_the_grant() {
     )
     .unwrap_err();
     assert_eq!(refused.code, "FA-REF-196", "{refused:?}");
+}
+
+/// fa-ghl7: one rule serves every company of a book. Its entry posts for the
+/// company the event names, and the commit reads that from the recorded event,
+/// not from the entry.
+#[test]
+fn a_rule_entry_for_another_company_than_its_event_names_is_refused() {
+    let mut h = harness_with_entities(vec![("US", "US Operating Co"), ("EU", "EU Operating GmbH")]);
+    let rule = propose(&mut h, "40.00", b"two-company-rule");
+    activate(&mut h, &rule);
+    let posts_for = |h: &Harness, company: &str| {
+        vec![(
+            fa_model::LEGAL_ENTITY_DIMENSION,
+            fa_model::entity_value_vid(h.book.book_id, company),
+        )]
+    };
+    let in_us = event_of(&mut h, "US-SALE", 4_000, &["US"]);
+    let in_eu = event_of(&mut h, "EU-SALE", 3_000, &["EU"]);
+    let nowhere = event_of(&mut h, "NO-COMPANY", 4_000, &[]);
+    let between = event_of(&mut h, "TWO-COMPANIES", 4_000, &["US", "EU"]);
+    let spec = declared(&h);
+    for (event, said) in [
+        (
+            &nowhere,
+            "NO-COMPANY does not say which of this book's companies it happened to (US, EU)",
+        ),
+        (
+            &between,
+            "TWO-COMPANIES names 2 of this book's companies (US, EU)",
+        ),
+    ] {
+        let refused = event_posting_entity(&spec, event).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.exit),
+            (code::CANON_RULE, exit::REFUSAL)
+        );
+        assert!(refused.message.contains(said), "{refused:?}");
+        assert!(refused.fix.contains("--entity <US|EU>"), "{refused:?}");
+    }
+
+    let us = proposal(&h, &rule, &in_us, b"us-sale");
+    let eu = proposal(&h, &rule, &in_eu, b"eu-sale");
+    for (entry, company) in [(&us, "US"), (&eu, "EU")] {
+        let expected = posts_for(&h, company);
+        assert!(!entry.legs.is_empty());
+        assert!(entry.legs.iter().all(|leg| leg.dimension_set == expected));
+    }
+
+    // Balanced, declared and within the rule's grant, but not what the
+    // events say.
+    let mut elsewhere = us.clone();
+    for leg in &mut elsewhere.legs {
+        leg.dimension_set = posts_for(&h, "EU");
+    }
+    let chosen = as_entry_for(&h, &us, &nowhere);
+    let one_of_two = as_entry_for(&h, &us, &between);
+    let head = h.db.frontier().unwrap();
+    for (what, forged, said) in [
+        ("another company", elsewhere, "US-SALE"),
+        ("a company the event does not name", chosen, "NO-COMPANY"),
+        ("one of two companies", one_of_two, "TWO-COMPANIES"),
+    ] {
+        let refused = h.post(forged, controller(), Vec::new()).unwrap_err();
+        assert_eq!(refused.code, code::CANON_RULE, "{what}: {refused:?}");
+        assert!(refused.message.contains(said), "{what}: {refused:?}");
+    }
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    for entry in [us, eu] {
+        let posted = h.post(entry, controller(), Vec::new()).unwrap();
+        assert!(matches!(posted, Posted::Committed { .. }));
+    }
 }
 
 #[test]
@@ -1192,12 +1300,41 @@ fn automatic_rule_batch_refuses_omitted_or_reordered_active_rules_without_writes
 #[test]
 fn automatic_rule_batch_rolls_back_an_earlier_member_when_the_later_rule_refuses() {
     let mut h = harness();
+    // The later rule's account is open when the rule takes effect and has
+    // ended by the day of the event.
+    let day = |month, day| DateDay::from_ymd(2026, month, day).unwrap();
+    let ctx = h.ctx();
+    let description = h.seal("open 6200", 0x62);
+    h.runtime
+        .block_on(fa_journal::chart::open_account(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &AccountSpec {
+                code: "6200".into(),
+                name: "6200".into(),
+                account_type: 5,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(h.usd),
+                parent_code: None,
+                limit: None,
+            },
+            day(1, 1),
+            Some(day(3, 10)),
+            PREPARER,
+            day(1, 1),
+            b"open-6200",
+            description,
+            &Capability::embedded(PREPARER, &["schema_change"]).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
     let alpha = automatic_rule(&mut h, "alpha_sale", "6000");
-    let omega = automatic_rule(&mut h, "omega_missing_account", "9999");
+    let omega = automatic_rule(&mut h, "omega_ended_account", "6200");
     let event = event(&mut h, "LATE-FAILURE", 4_000);
     let batch = automatic_batch(&h, &[&alpha, &omega], &event, b"atomic-late-failure");
     let capability = automatic_capability();
-    let ctx = h.ctx();
     let before = h.db.frontier().unwrap();
     let rows = h.db.vertices().unwrap();
     let refusal = plan_batch(

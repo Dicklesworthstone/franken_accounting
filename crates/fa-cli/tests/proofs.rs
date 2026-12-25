@@ -1448,6 +1448,32 @@ fn a_bound_agent_needs_explicit_read_and_produce_and_cannot_select_a_host_file()
     assert_eq!(code, 2, "{}", refusal.render());
     assert_eq!(text(&refusal, "class"), "usage");
     assert!(!destination.exists());
+    // The files a filing comparison reads are host paths like any other.
+    let secret = write(&f.dir, "not-for-agents.json", "a line only the host reads");
+    let document = "ab".repeat(32);
+    for (flag, map, against) in [("--map", &*secret, "-"), ("--against", "-", &*secret)] {
+        let (code, refusal) = bound(
+            &authority,
+            &[
+                "procedure",
+                "run",
+                "tieout.filing",
+                "--document",
+                &document,
+                "--map",
+                map,
+                "--against",
+                against,
+            ],
+        );
+        assert_eq!(code, 2, "{}", refusal.render());
+        assert!(
+            text(&refusal, "message").starts_with(&format!("{flag} cannot name a host")),
+            "{}",
+            refusal.render()
+        );
+        assert!(!refusal.render().contains("a line only"));
+    }
     // fa-7dw: each bound proof read records its access receipt before it
     // observes; the host path is refused before the book is opened, so the
     // receipts are the only publication.
@@ -3240,7 +3266,7 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
     let chart = write(
         &dir,
         "chart.json",
-        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"AR","type":"Asset","unit":"USD","subledger":"ar"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"AR","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
     );
     ok(&book, &["chart", "import", &chart]);
     ok(&book, &["chart", "role", "1200", "receivable"]);
@@ -4050,4 +4076,850 @@ fn witness_policy_cli_lifecycle_and_offline_fa_verify_policy_file() {
     );
     assert_eq!(text(&pinned_head, "refusal_id"), "FA-REF-011");
     assert_eq!(pinned_head.get("coordinate"), Some(&Json::Null));
+}
+
+// ---- a filed report compared with the books (plan §12.1, fa-r8zg.47)
+
+/// What the facts below refer to: the end of 2026, the end of 2026 for one
+/// segment, the year 2026, and US dollars.
+const FILED_CONTEXTS: &str = r#"
+  <xbrli:context id="end">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2026-12-31</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="west">
+    <xbrli:entity>
+      <xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier>
+      <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">acme:WestMember</xbrldi:explicitMember></xbrli:segment>
+    </xbrli:entity>
+    <xbrli:period><xbrli:instant>2026-12-31</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="year">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001234567</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2026-01-01</xbrli:startDate><xbrli:endDate>2026-12-31</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+"#;
+
+const FILED_NAMESPACES: &str = r#"xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:iso4217="http://www.xbrl.org/2003/iso4217" xmlns:us-gaap="http://fasb.org/us-gaap/2026" xmlns:acme="http://acme.example.com/2026""#;
+
+/// Certify the 2026 balance sheet and income statement as the books stand.
+fn certified_year(fixture: &Fixture) -> Vec<String> {
+    ["balance-sheet", "income-statement"]
+        .iter()
+        .map(|kind| {
+            let certificate = aging::certify(fixture, &["statement", kind, "--for", "FY2026"]);
+            format!("C:{}", text(&certificate, "oid"))
+        })
+        .collect()
+}
+
+/// Keep a filed report in the book and return its oid.
+fn filed(fixture: &Fixture, name: &str, contents: &str) -> String {
+    let path = write(&fixture.dir, name, contents);
+    let document = ok(
+        &fixture.book,
+        &[
+            "document",
+            "add",
+            &path,
+            "--kind",
+            "Disclosure",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    text(&document, "oid").to_string()
+}
+
+fn tie_out_arguments<'a>(
+    document: &'a str,
+    map: &'a str,
+    against: &'a [String],
+    more: &[&'a str],
+) -> Vec<&'a str> {
+    let mut arguments = vec![
+        "procedure",
+        "run",
+        "tieout.filing",
+        "--document",
+        document,
+        "--map",
+        map,
+    ];
+    for certificate in against {
+        arguments.extend(["--against", certificate.as_str()]);
+    }
+    arguments.extend_from_slice(more);
+    arguments
+}
+
+/// Compare, log every fact, and return one result per version of the books.
+fn tie_out(
+    fixture: &Fixture,
+    document: &str,
+    map: &str,
+    against: &[String],
+    more: &[&str],
+) -> Vec<Json> {
+    let line = ok(
+        &fixture.book,
+        &tie_out_arguments(document, map, against, more),
+    );
+    assert_eq!(text(&line, "event"), "filing_tieout");
+    assert_eq!(text(&line, "document"), document);
+    let versions = get(&line, "versions").as_arr().expect("versions").to_vec();
+    for version in &versions {
+        for fact in get(version, "results").as_arr().expect("results") {
+            eprintln!(
+                "tieout known_ats={} {}",
+                get(version, "known_ats").render(),
+                fact.render()
+            );
+        }
+    }
+    versions
+}
+
+fn filed_fact<'a>(version: &'a Json, concept: &str) -> &'a Json {
+    get(version, "results")
+        .as_arr()
+        .expect("results")
+        .iter()
+        .find(|fact| text(get(fact, "concept"), "untrusted_content") == concept)
+        .unwrap_or_else(|| panic!("{concept} is missing: {}", version.render()))
+}
+
+/// One fact's outcome and its three amounts.
+fn compared(version: &Json, concept: &str) -> String {
+    let fact = filed_fact(version, concept);
+    let amount = |key: &str| get(fact, key).as_str().unwrap_or("none").to_string();
+    format!(
+        "{} filed={} book={} difference={}",
+        text(fact, "outcome"),
+        amount("filed"),
+        amount("book"),
+        amount("difference")
+    )
+}
+
+fn rows_not_filed(version: &Json) -> Vec<&str> {
+    get(version, "rows_not_filed")
+        .as_arr()
+        .expect("rows_not_filed")
+        .iter()
+        .map(|row| text(row, "row"))
+        .collect()
+}
+
+/// Let `fa-verify` recompute a tie-out certificate, which holds the filing,
+/// without the book.
+fn recompute_offline(certificate: &str, more: &[&str]) -> fa_verify::cli::Output {
+    let arguments: Vec<String> = ["filing-tieout", certificate, "--json"]
+        .iter()
+        .chain(more)
+        .map(ToString::to_string)
+        .collect();
+    fa_verify::cli::run(&arguments, &|file| std::fs::read(file))
+}
+
+/// The number of the line of `contents` that holds `mark`, counted from 1.
+fn line_of(contents: &str, mark: &str) -> i128 {
+    let index = contents
+        .lines()
+        .position(|line| line.contains(mark))
+        .unwrap_or_else(|| panic!("{mark} is not in the filing"));
+    index as i128 + 1
+}
+
+/// Every filed fact gets one outcome, and every certified line the filing
+/// leaves out is listed, so nothing on either side goes unnoticed.
+#[test]
+fn filing_tieout_reports_agree_differ_and_missing_in_both_directions() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    fixture.post("filed-sale", "2026-03-10", "1250.00", &evidence);
+    let against = certified_year(&fixture);
+    let report = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl {FILED_NAMESPACES}>{FILED_CONTEXTS}
+  <us-gaap:Assets contextRef="end" unitRef="usd" decimals="2">1250.00</us-gaap:Assets>
+  <us-gaap:Assets contextRef="west" unitRef="usd" decimals="2">700.00</us-gaap:Assets>
+  <us-gaap:Revenues contextRef="year" unitRef="usd" decimals="2">1200.00</us-gaap:Revenues>
+  <us-gaap:OperatingIncomeLoss contextRef="year" unitRef="usd" decimals="INF">1250</us-gaap:OperatingIncomeLoss>
+  <us-gaap:Goodwill contextRef="end" unitRef="usd" decimals="0">40</us-gaap:Goodwill>
+  <acme:Backlog contextRef="end" unitRef="usd" decimals="0">900</acme:Backlog>
+  <acme:Headroom contextRef="end" unitRef="usd" decimals="0">about 5</acme:Headroom>
+</xbrli:xbrl>
+"#
+    );
+    let document = filed(&fixture, "annual-report.xml", &report);
+    let map = write(
+        &fixture.dir,
+        "mapping.json",
+        r#"{"facts":[
+            {"concept":"us-gaap:Assets","row":"balance-sheet/assets"},
+            {"concept":"us-gaap:Revenues","row":"income-statement/revenue"},
+            {"concept":"us-gaap:OperatingIncomeLoss","sum":[
+                {"row":"income-statement/revenue"},
+                {"row":"income-statement/expense","negate":true}]},
+            {"concept":"us-gaap:Goodwill","row":"balance-sheet/goodwill"}
+        ]}"#,
+    );
+    let head = fixture.head();
+    let versions = tie_out(&fixture, &document, &map, &against, &[]);
+    let [version] = versions.as_slice() else {
+        panic!("one version of the books: {versions:?}");
+    };
+    assert_eq!(get(version, "compared_facts_agree"), &Json::Bool(false));
+    for (key, expected) in [
+        ("facts", 6),
+        ("mapped", 4),
+        ("agrees", 2),
+        ("agrees_after_rounding", 0),
+        ("differs", 1),
+        ("no_certified_row", 1),
+        ("not_mapped", 2),
+    ] {
+        assert_eq!(integer(version, key), expected, "{key}");
+    }
+    assert_eq!(
+        compared(version, "us-gaap:Assets"),
+        "agrees filed=1250.00 book=1250.00 difference=none"
+    );
+    assert_eq!(
+        compared(version, "us-gaap:OperatingIncomeLoss"),
+        "agrees filed=1250 book=1250.00 difference=none"
+    );
+    assert_eq!(
+        compared(version, "us-gaap:Revenues"),
+        "differs filed=1200.00 book=1250.00 difference=-50.00"
+    );
+    let revenue = filed_fact(version, "us-gaap:Revenues");
+    assert_eq!(text(revenue, "period"), "2026-01-01..2026-12-31");
+    assert_eq!(
+        integer(revenue, "line"),
+        line_of(&report, "<us-gaap:Revenues")
+    );
+    assert_eq!(
+        compared(version, "acme:Backlog"),
+        "not_mapped filed=900 book=none difference=none"
+    );
+    // The segment's assets are another fact than the company's, so the rule
+    // for the company does not silently cover them.
+    let segment = get(version, "results")
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|fact| text(get(fact, "context"), "untrusted_content") == "west")
+        .expect("the segment's fact");
+    assert_eq!(text(segment, "outcome"), "not_mapped");
+    let goodwill = filed_fact(version, "us-gaap:Goodwill");
+    assert_eq!(text(goodwill, "outcome"), "no_certified_row");
+    assert_eq!(
+        get(goodwill, "missing_rows"),
+        &Json::Arr(vec![json::s("balance-sheet/goodwill")])
+    );
+    let unreadable = get(version, "unreadable").as_arr().unwrap();
+    assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+    assert_eq!(
+        text(get(&unreadable[0], "concept"), "untrusted_content"),
+        "acme:Headroom"
+    );
+    assert_eq!(
+        integer(&unreadable[0], "line"),
+        line_of(&report, "<acme:Headroom")
+    );
+    assert_eq!(
+        rows_not_filed(version),
+        [
+            "balance-sheet/liabilities",
+            "balance-sheet/equity",
+            "balance-sheet/unclosed_revenue",
+            "balance-sheet/unclosed_expense",
+            "balance-sheet/unclosed_earnings",
+            "balance-sheet/total_equity",
+            "balance-sheet/liabilities_and_equity",
+            "balance-sheet/balance_check",
+            "income-statement/net_income",
+        ]
+    );
+    assert_eq!(fixture.head(), head, "a comparison writes nothing");
+
+    let printed = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&fixture.book)
+        .args(tie_out_arguments(&document, &map, &against, &[]))
+        .env_remove("FA_BOOK")
+        .output()
+        .expect("print the comparison");
+    assert!(printed.status.success(), "{printed:?}");
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    for part in [
+        "concept=us-gaap:Revenues context=year unit=USD filed=1200.00 book=1250.00",
+        "unreadable concept=acme:Headroom",
+        "not filed: balance-sheet/total_equity 2026-12-31 1250.00 USD",
+        "2 agree, 0 agree after the filing's own rounding, 1 differ, 1 without a certified row, 2 not mapped, 1 unreadable; 9 certified row(s) not in the filing",
+    ] {
+        assert!(printed.contains(part), "{part} is missing from:\n{printed}");
+    }
+
+    // What cannot be compared is refused with the way out, before any result.
+    for (arguments, expected) in [
+        (
+            tie_out_arguments(&document, &map, &[], &[]),
+            "needs the certified statements",
+        ),
+        (
+            tie_out_arguments(&document, &map, &against, &["--against", &against[0]]),
+            "is named twice",
+        ),
+        (
+            tie_out_arguments(
+                &document,
+                &map,
+                &against,
+                &["--effective-through", "2026-12-31"],
+            ),
+            "--effective-through does not apply",
+        ),
+        (
+            vec!["procedure", "run", "jet.weekend", "--map", &map],
+            "--map applies to `procedure run tieout.filing`",
+        ),
+    ] {
+        let (code, refusal) = run(&fixture.book, &arguments);
+        assert_eq!(code, 2, "{arguments:?}: {}", refusal.render());
+        assert!(
+            text(&refusal, "message").contains(expected),
+            "{}",
+            refusal.render()
+        );
+        assert!(get(&refusal, "fix").as_str().is_some());
+    }
+}
+
+/// A report exported from the books agrees with them. One changed digit, one
+/// dropped line and one swapped period are each found and named, and after a
+/// closed month is restated the report still agrees with the books it was
+/// drawn from and differs from the restated ones.
+#[test]
+fn a_changed_filing_fact_is_found_and_named() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    let sale = fixture.post("filed-sale", "2026-03-10", "1250.00", &evidence);
+    let before = certified_year(&fixture);
+    let path = fixture.dir.join("exported.xbrl").display().to_string();
+    ok(
+        &fixture.book,
+        &["export", "xbrl", "--as-of", "2026-12-31", "--out", &path],
+    );
+    let exported = std::fs::read_to_string(&path).expect("the exported report");
+    ok(
+        &fixture.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--as",
+            "controller",
+            "--yes",
+        ],
+    );
+    let map = write(
+        &fixture.dir,
+        "mapping.json",
+        r#"{"facts":[
+            {"concept":"us-gaap:Assets","row":"balance-sheet/assets"},
+            {"concept":"us-gaap:Revenues","row":"income-statement/revenue"},
+            {"concept":"us-gaap:NetIncomeLoss","row":"income-statement/net_income"}
+        ]}"#,
+    );
+
+    let original = filed(&fixture, "as-exported.xml", &exported);
+    let versions = tie_out(&fixture, &original, &map, &before, &[]);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        get(&versions[0], "compared_facts_agree"),
+        &Json::Bool(true),
+        "{}",
+        versions[0].render()
+    );
+    assert_eq!(integer(&versions[0], "agrees"), 3);
+
+    let changed = exported.replace(">1250.00</us-gaap:Revenues>", ">1350.00</us-gaap:Revenues>");
+    assert_ne!(changed, exported);
+    let document = filed(&fixture, "one-digit-changed.xml", &changed);
+    let versions = tie_out(&fixture, &document, &map, &before, &[]);
+    assert_eq!(integer(&versions[0], "differs"), 1);
+    assert_eq!(integer(&versions[0], "agrees"), 2);
+    assert_eq!(
+        compared(&versions[0], "us-gaap:Revenues"),
+        "differs filed=1350.00 book=1250.00 difference=100.00"
+    );
+    assert_eq!(
+        integer(filed_fact(&versions[0], "us-gaap:Revenues"), "line"),
+        line_of(&changed, "<us-gaap:Revenues")
+    );
+
+    let mangled: String = exported
+        .lines()
+        .filter(|line| !line.contains("<us-gaap:Assets "))
+        .map(|line| {
+            let line = if line.contains("<us-gaap:Revenues ") {
+                line.replace("ctx_duration_current", "ctx_current")
+            } else {
+                line.to_string()
+            };
+            line + "\n"
+        })
+        .collect();
+    let document = filed(&fixture, "line-dropped-period-swapped.xml", &mangled);
+    let versions = tie_out(&fixture, &document, &map, &before, &[]);
+    assert!(
+        rows_not_filed(&versions[0]).contains(&"balance-sheet/assets"),
+        "{}",
+        versions[0].render()
+    );
+    let swapped = filed_fact(&versions[0], "us-gaap:Revenues");
+    assert_eq!(text(swapped, "outcome"), "no_certified_row");
+    assert_eq!(text(swapped, "period"), "2026-12-31");
+    assert_eq!(
+        get(swapped, "missing_rows"),
+        &Json::Arr(vec![json::s("income-statement/revenue")])
+    );
+
+    // The certificate holds the filing and recomputes without the book.
+    let certificate = fixture.dir.join("tieout.cert").display().to_string();
+    let versions = tie_out(
+        &fixture,
+        &original,
+        &map,
+        &before,
+        &["--certify", "--certificate-out", &certificate],
+    );
+    let kept = std::fs::read(&certificate).expect("the tie-out certificate");
+    assert_eq!(unhex(text(&versions[0], "certificate_bytes")), kept);
+    let digest = text(&versions[0], "certificate_digest");
+    let verified = recompute_offline(
+        &certificate,
+        &["--expect", digest, "--require-filing-bytes"],
+    );
+    assert_eq!(verified.exit, 0, "{}\n{}", verified.stdout, verified.stderr);
+    let other_report = write(&fixture.dir, "other-report.xml", &changed);
+    let refused = recompute_offline(&certificate, &["--filing", &other_report]);
+    assert_eq!(refused.exit, 8, "{}\n{}", refused.stdout, refused.stderr);
+    let mut forged = kept;
+    let at = forged
+        .windows(15)
+        .position(|bytes| bytes == b">1250.00</us-ga")
+        .expect("the filing is in the certificate");
+    forged[at + 1] = b'9';
+    let forged_path = fixture.dir.join("forged.cert");
+    std::fs::write(&forged_path, forged).unwrap();
+    let refused = recompute_offline(&forged_path.display().to_string(), &[]);
+    assert_eq!(refused.exit, 8, "{}\n{}", refused.stdout, refused.stderr);
+
+    restate_the_sale(&fixture, text(&sale, "vid"));
+    let mut both = certified_year(&fixture);
+    both.extend(before);
+    let versions = tie_out(&fixture, &original, &map, &both, &[]);
+    let [as_filed, restated] = versions.as_slice() else {
+        panic!("two versions of the books: {versions:?}");
+    };
+    assert_eq!(get(as_filed, "compared_facts_agree"), &Json::Bool(true));
+    assert_eq!(get(restated, "compared_facts_agree"), &Json::Bool(false));
+    assert_eq!(
+        compared(restated, "us-gaap:Assets"),
+        "differs filed=1250.00 book=1350.00 difference=-100.00"
+    );
+    let unwritten = fixture.dir.join("two-versions.cert").display().to_string();
+    let (code, refusal) = run(
+        &fixture.book,
+        &tie_out_arguments(&original, &map, &both, &["--certificate-out", &unwritten]),
+    );
+    assert_eq!(code, 2, "{}", refusal.render());
+    assert!(
+        both.iter()
+            .all(|certificate| text(&refusal, "fix").contains(certificate.as_str())),
+        "the way out names each version's certificates: {}",
+        refusal.render()
+    );
+    assert!(!Path::new(&unwritten).exists());
+}
+
+/// Correct the closed month's sale from 1,250.00 to 1,350.00 through a
+/// restatement case with two approvals.
+fn restate_the_sale(fixture: &Fixture, sale: &str) {
+    let book = &fixture.book;
+    let slip = write(
+        &fixture.dir,
+        "deposit-slip.txt",
+        "The deposit slip of 10 March shows 1,350.00, not 1,250.00.",
+    );
+    let slip = ok(
+        book,
+        &[
+            "document",
+            "add",
+            &slip,
+            "--kind",
+            "BankStatement",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    ok(
+        book,
+        &[
+            "case",
+            "open",
+            "--kind",
+            "Restatement",
+            "--periods",
+            "FY2026-P03",
+            "--determined-on",
+            "2026-06-01",
+            "--authority",
+            text(&slip, "oid"),
+        ],
+    );
+    ok(
+        book,
+        &["scenario", "fork", "restate-march", "--as", "analyst"],
+    );
+    let intent = write(
+        &fixture.dir,
+        "restate-march.json",
+        &format!(
+            r#"{{"class":"Restatement","restates":"{sale}","reason":"WrongAmount","idempotency_key":"restate-march","legs":[{{"side":"debit","account":"1000","amount":"100.00 USD"}},{{"side":"credit","account":"4000","amount":"100.00 USD"}}]}}"#
+        ),
+    );
+    ok(
+        book,
+        &[
+            "scenario",
+            "run",
+            "restate-march",
+            "--as",
+            "analyst",
+            "--grant",
+            "restate",
+            "--intent",
+            &intent,
+        ],
+    );
+    let rehearsed = fixture.dir.join("restate-march.cert").display().to_string();
+    aging::certify(
+        fixture,
+        &[
+            "scenario",
+            "diff",
+            "restate-march",
+            "--period",
+            "FY2026-P03",
+            "--certificate-out",
+            &rehearsed,
+        ],
+    );
+    ok(
+        book,
+        &["case", "rehearse", "1", "--certificate", &rehearsed],
+    );
+    let proposal = ok(book, &["case", "approve", "1", "--dry-run"]);
+    let mut approve = vec!["case".to_string(), "approve".into(), "1".into()];
+    for who in ["controller", "partner"] {
+        let approval = ok(
+            book,
+            &[
+                "approve",
+                "--proposal",
+                text(&proposal, "digest"),
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(book, who),
+            ],
+        );
+        let approval = text(&approval, "approval_vid").to_string();
+        approve.extend(["--approval".into(), approval]);
+    }
+    let approve: Vec<&str> = approve.iter().map(String::as_str).collect();
+    ok(book, &approve);
+    ok(book, &["case", "post", "1"]);
+}
+
+/// Only the rounding a fact itself states is allowed for: no number in the
+/// request or the program widens it.
+#[test]
+fn filing_tieout_uses_the_filings_own_rounding_and_no_tolerance() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    fixture.post("filed-sale", "2026-03-10", "1234567.89", &evidence);
+    let against = certified_year(&fixture);
+    let facts = [
+        ("acme:Thousands", r#"decimals="-3" scale="3""#, "1,235"),
+        ("acme:WrongThousand", r#"decimals="-3" scale="3""#, "1,234"),
+        ("acme:Millions", r#"decimals="-6" scale="6""#, "1"),
+        ("acme:Cents", r#"decimals="2""#, "1,234,567.89"),
+        ("acme:OneCentOff", r#"decimals="2""#, "1,234,567.88"),
+        (
+            "acme:ClaimsExactness",
+            r#"decimals="INF" scale="3""#,
+            "1,235",
+        ),
+        ("acme:Negative", r#"decimals="2" sign="-""#, "1,234,567.89"),
+    ];
+    let cells: String = facts
+        .iter()
+        .map(|(concept, attributes, value)| {
+            format!(
+                "  <p><ix:nonFraction name=\"{concept}\" contextRef=\"end\" unitRef=\"usd\" {attributes} format=\"ixt:numdotdecimal\">{value}</ix:nonFraction></p>\n"
+            )
+        })
+        .collect();
+    let page = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" {FILED_NAMESPACES}>
+<head><title>Annual report</title></head>
+<body>
+  <ix:header><ix:resources>{FILED_CONTEXTS}</ix:resources></ix:header>
+{cells}</body>
+</html>
+"#
+    );
+    let document = filed(&fixture, "annual-report.xhtml", &page);
+    let rules: Vec<String> = facts
+        .iter()
+        .map(|(concept, ..)| {
+            format!(
+                r#"{{"concept":"{concept}","row":"balance-sheet/assets","negate":{}}}"#,
+                *concept == "acme:Negative"
+            )
+        })
+        .collect();
+    let map = write(
+        &fixture.dir,
+        "mapping.json",
+        &format!(r#"{{"facts":[{}]}}"#, rules.join(",")),
+    );
+    let versions = tie_out(&fixture, &document, &map, &against, &[]);
+    for (concept, expected) in [
+        (
+            "acme:Thousands",
+            "agrees_after_stated_rounding filed=1235000 book=1234567.89 difference=432.11",
+        ),
+        (
+            "acme:WrongThousand",
+            "differs filed=1234000 book=1234567.89 difference=-567.89",
+        ),
+        (
+            "acme:Millions",
+            "agrees_after_stated_rounding filed=1000000 book=1234567.89 difference=-234567.89",
+        ),
+        (
+            "acme:Cents",
+            "agrees filed=1234567.89 book=1234567.89 difference=none",
+        ),
+        (
+            "acme:OneCentOff",
+            "differs filed=1234567.88 book=1234567.89 difference=-0.01",
+        ),
+        (
+            "acme:ClaimsExactness",
+            "differs filed=1235000 book=1234567.89 difference=432.11",
+        ),
+        (
+            "acme:Negative",
+            "agrees filed=-1234567.89 book=-1234567.89 difference=none",
+        ),
+    ] {
+        assert_eq!(compared(&versions[0], concept), expected, "{concept}");
+    }
+    let (code, refusal) = run(
+        &fixture.book,
+        &tie_out_arguments(&document, &map, &against, &["--tolerance", "1"]),
+    );
+    assert_eq!(code, 2, "{}", refusal.render());
+
+    // The same law holds for a table whose columns the mapping declares.
+    let table = filed(
+        &fixture,
+        "schedule.csv",
+        "Line;As of;Currency;Amount;Places\nTotal assets;2026-12-31;USD;1235000;-3\nTotal liabilities;2026-12-31;USD;0.01;\nTotal equity;2026-12-31\n",
+    );
+    let map = write(
+        &fixture.dir,
+        "table-mapping.json",
+        r#"{"facts":[
+            {"concept":"Total assets","row":"balance-sheet/assets"},
+            {"concept":"Total liabilities","row":"balance-sheet/liabilities"}],
+           "csv":{"delimiter":";","header":true,"concept":1,"period":2,"unit":3,"value":4,"decimals":5}}"#,
+    );
+    let certificate = fixture.dir.join("schedule.cert").display().to_string();
+    let versions = tie_out(
+        &fixture,
+        &table,
+        &map,
+        &against,
+        &["--certificate-out", &certificate],
+    );
+    let verified = recompute_offline(&certificate, &["--require-filing-bytes"]);
+    assert_eq!(verified.exit, 0, "{}\n{}", verified.stdout, verified.stderr);
+    assert_eq!(
+        compared(&versions[0], "Total assets"),
+        "agrees_after_stated_rounding filed=1235000 book=1234567.89 difference=432.11"
+    );
+    assert_eq!(
+        compared(&versions[0], "Total liabilities"),
+        "differs filed=0.01 book=0.00 difference=0.01"
+    );
+    // A row that ends early is reported with the column number the mapping
+    // uses, counted from 1.
+    let [short] = get(&versions[0], "unreadable").as_arr().unwrap() else {
+        panic!("one unreadable row: {}", versions[0].render());
+    };
+    assert_eq!(integer(short, "line"), 4);
+    assert_eq!(
+        text(get(short, "reason"), "untrusted_content"),
+        "CSV row is missing value column 4"
+    );
+}
+
+/// An annual report as companies file it: facts inside text blocks and inside
+/// each other, footnote marks, amounts in words and with decimal commas, one
+/// amount at two roundings. What cannot be read is named, and `fa-verify`
+/// finds the very same facts in the page.
+#[test]
+fn a_report_marked_up_like_a_real_one_ties_out_and_verifies_offline() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    fixture.post("filed-sale", "2026-03-10", "1250000.00", &evidence);
+    let against = certified_year(&fixture);
+    let page = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" {FILED_NAMESPACES}>
+<head><title>Annual report &#8212; 2026</title></head>
+<body>
+<div style="display:none"><ix:header>
+<ix:hidden><ix:nonNumeric name="dei:EntityRegistrantName" contextRef="year">Acme &amp; Sons</ix:nonNumeric></ix:hidden>
+<ix:resources>{FILED_CONTEXTS}</ix:resources></ix:header></div>
+<!-- <ix:nonFraction name="acme:Draft" contextRef="end" unitRef="usd" decimals="0">1</ix:nonFraction> -->
+<ix:nonNumeric name="acme:Discussion" contextRef="year" escape="true" continuedAt="more"><p title="a > b">Revenue was
+$<ix:nonFraction name="us-gaap:Revenues" contextRef="year" unitRef="usd" decimals="-5" scale="6" format="ixt:num-dot-decimal">1.3</ix:nonFraction>&#160;million.</p></ix:nonNumeric>
+<ix:continuation id="more"><p>Our filing fee was <ix:nonFraction name="acme:FilingFee" contextRef="year" unitRef="usd" decimals="0" format="ixt-sec:numwordsen">Twenty-five</ix:nonFraction> dollars.</p></ix:continuation>
+<table>
+<tr><td>Revenue</td><td>$<ix:nonFraction name="us-gaap:Revenues" contextRef="year" unitRef="usd" decimals="-3" scale="3" format="ixt:num-dot-decimal"><span>1,250</span><ix:exclude><sup>(1)</sup></ix:exclude></ix:nonFraction></td></tr>
+<tr><td>Assets</td><td><ix:nonFraction name="us-gaap:Assets" contextRef="end" unitRef="usd" decimals="2" format="ixt:num-comma-decimal">1.250.000,00</ix:nonFraction></td></tr>
+<tr><td>Liabilities</td><td><ix:nonFraction name="us-gaap:Liabilities" contextRef="end" unitRef="usd" decimals="-3" scale="3" format="ixt:fixed-zero">&#8212;</ix:nonFraction></td></tr>
+<tr><td>Equity</td><td><ix:nonFraction name="us-gaap:StockholdersEquity" contextRef="end" unitRef="usd" decimals="0"><ix:nonFraction name="acme:RetainedEarnings" contextRef="end" unitRef="usd" decimals="0">1,250,000</ix:nonFraction></ix:nonFraction></td></tr>
+<tr><td>Goodwill</td><td><ix:nonFraction name="us-gaap:Goodwill" contextRef="end" unitRef="usd" xsi:nil="true"/></td></tr>
+<tr><td>Backlog</td><td><ix:nonFraction name="acme:Backlog" contextRef="end" unitRef="usd" decimals="-3" scale="3">900</ix:nonFraction></td></tr>
+<tr><td>Backlog</td><td><ix:nonFraction name="acme:Backlog" contextRef="end" unitRef="usd" decimals="-3" scale="3">905</ix:nonFraction></td></tr>
+<tr><td>Headroom</td><td><ix:nonFraction name="acme:Headroom" contextRef="end" unitRef="usd" decimals="0" format="ixt:num-wan">5</ix:nonFraction></td></tr>
+<tr><td>Our share</td><td><ix:fraction name="acme:Share" contextRef="end" unitRef="usd"><ix:numerator>1</ix:numerator>/<ix:denominator>3</ix:denominator></ix:fraction></td></tr>
+</table>
+</body>
+</html>
+"#
+    );
+    let document = filed(&fixture, "annual-report.htm", &page);
+    let map = write(
+        &fixture.dir,
+        "mapping.json",
+        r#"{"facts":[
+            {"concept":"us-gaap:Revenues","row":"income-statement/revenue"},
+            {"concept":"us-gaap:Assets","row":"balance-sheet/assets"},
+            {"concept":"us-gaap:Liabilities","row":"balance-sheet/liabilities"},
+            {"concept":"us-gaap:StockholdersEquity","row":"balance-sheet/total_equity"},
+            {"concept":"us-gaap:Goodwill","row":"balance-sheet/goodwill"}
+        ]}"#,
+    );
+    let certificate = fixture.dir.join("annual.cert").display().to_string();
+    let versions = tie_out(
+        &fixture,
+        &document,
+        &map,
+        &against,
+        &["--certificate-out", &certificate],
+    );
+    let [version] = versions.as_slice() else {
+        panic!("one version of the books: {versions:?}");
+    };
+    let read: Vec<String> = get(version, "results")
+        .as_arr()
+        .expect("results")
+        .iter()
+        .map(|fact| {
+            format!(
+                "{} {} {}",
+                text(get(fact, "concept"), "untrusted_content"),
+                get(fact, "filed").as_str().unwrap_or("-"),
+                text(fact, "outcome")
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "dei:EntityRegistrantName - non_numeric",
+            "us-gaap:Revenues 1300000 agrees_after_stated_rounding",
+            "acme:Discussion - non_numeric",
+            "acme:FilingFee 25 not_mapped",
+            "us-gaap:Revenues 1250000 agrees",
+            "us-gaap:Assets 1250000.00 agrees",
+            "us-gaap:Liabilities 0 agrees",
+            "acme:RetainedEarnings 1250000 not_mapped",
+            "us-gaap:StockholdersEquity 1250000 agrees",
+            "us-gaap:Goodwill - nil_fact",
+            "acme:Backlog 900000 not_mapped",
+            "acme:Backlog 905000 not_mapped",
+        ]
+    );
+    let unreadable: Vec<(&str, i128)> = get(version, "unreadable")
+        .as_arr()
+        .expect("unreadable")
+        .iter()
+        .map(|fact| {
+            let concept = text(get(fact, "concept"), "untrusted_content");
+            (concept, integer(fact, "line"))
+        })
+        .collect();
+    assert_eq!(
+        unreadable,
+        [
+            ("acme:Headroom", line_of(&page, "acme:Headroom")),
+            ("acme:Share", line_of(&page, "acme:Share")),
+        ]
+    );
+    // Revenue at two roundings is one number; the backlog is stated twice to
+    // the thousand and differs.
+    let [backlog] = get(version, "conflicts").as_arr().unwrap() else {
+        panic!("one conflict: {}", version.render());
+    };
+    assert_eq!(
+        (text(backlog, "first"), text(backlog, "second")),
+        ("900000", "905000")
+    );
+    assert_eq!(get(version, "compared_facts_agree"), &Json::Bool(false));
+
+    let verified = recompute_offline(&certificate, &["--require-filing-bytes"]);
+    assert_eq!(verified.exit, 0, "{}\n{}", verified.stdout, verified.stderr);
+    for part in [
+        "\"format\":\"inline_xbrl\"",
+        "\"filing_bytes_checked\":true",
+        "\"agrees\":4",
+        "\"agrees_after_rounding\":1",
+        "\"unreadable_facts\":2",
+        "\"conflicting_repeats\":1",
+    ] {
+        assert!(
+            verified.stdout.contains(part),
+            "{part}: {}",
+            verified.stdout
+        );
+    }
 }

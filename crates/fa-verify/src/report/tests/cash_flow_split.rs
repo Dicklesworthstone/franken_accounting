@@ -631,8 +631,9 @@ fn counterparts_that_do_not_settle_the_division_need_an_explicit_decision() {
     for split in &mut d.splits[1..] {
         split.2 = "explicit override in the policy".into();
     }
-    let mut units = paid(10, 100);
-    units[1].2[1] = [50, 50, 0];
+    // The two overridden legs are 50 in and 50 out of one activity in one
+    // entry, so they leave no turnover there.
+    let units = paid(10, 100);
     let (split, split_pin, _, _) = split_bundle(&f, &d, &units);
     check(&f, &split, &split_pin).expect("the portions add up by themselves");
     let mut policy = loan_policy(&f);

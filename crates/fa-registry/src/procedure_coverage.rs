@@ -32,6 +32,10 @@ pub enum RecordKind {
     Instruments,
     BankReconciliations,
     BankTransfers,
+    /// Every entry that posts, also one that was reversed or replaced later
+    /// and the reversal itself. `Postings` counts only what is still in force,
+    /// which is no measure for a procedure that looks for reversals.
+    PostedEntries,
 }
 
 impl RecordKind {
@@ -51,6 +55,7 @@ impl RecordKind {
         Self::Instruments,
         Self::BankReconciliations,
         Self::BankTransfers,
+        Self::PostedEntries,
     ];
 
     #[must_use]
@@ -71,6 +76,7 @@ impl RecordKind {
             Self::Instruments => "instruments",
             Self::BankReconciliations => "bank_reconciliations",
             Self::BankTransfers => "bank_transfers",
+            Self::PostedEntries => "posted_entries",
         }
     }
 
@@ -92,6 +98,7 @@ impl RecordKind {
             "instruments" => Some(Self::Instruments),
             "bank_reconciliations" => Some(Self::BankReconciliations),
             "bank_transfers" => Some(Self::BankTransfers),
+            "posted_entries" => Some(Self::PostedEntries),
             _ => None,
         }
     }
@@ -114,6 +121,7 @@ impl RecordKind {
             Self::Instruments => 13,
             Self::BankReconciliations => 14,
             Self::BankTransfers => 15,
+            Self::PostedEntries => 16,
         }
     }
 
@@ -135,6 +143,7 @@ impl RecordKind {
             13 => Some(Self::Instruments),
             14 => Some(Self::BankReconciliations),
             15 => Some(Self::BankTransfers),
+            16 => Some(Self::PostedEntries),
             _ => None,
         }
     }
@@ -166,6 +175,9 @@ pub struct RecordRequirement {
     pub min_count: u64,
     pub missing: String,
     pub add_command: String,
+    /// Only one branch of the procedure needs these records. Without them the
+    /// rest is still tested, so the run is partly tested. Mode `all` only.
+    pub branch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,11 +318,33 @@ impl ProcedureCoverage {
                     ),
                 ));
             }
+            let branch = match table.get("branch") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    invalid(
+                        R,
+                        format!(
+                            "procedure `{procedure}` requirement `{}` has a branch that is not true or false",
+                            kind.as_str()
+                        ),
+                    )
+                })?,
+            };
+            if branch && row.mode == CoverageMode::Any {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "procedure `{procedure}` requirement `{}` is a branch, but under mode \"any\" every requirement already is one",
+                        kind.as_str()
+                    ),
+                ));
+            }
             row.requirements.push(RecordRequirement {
                 kind,
                 min_count,
                 missing,
                 add_command,
+                branch,
             });
         }
 
@@ -326,6 +360,18 @@ impl ProcedureCoverage {
                     R,
                     format!(
                         "registered procedure `{proc_id}` declares no [[requirement]] record kinds"
+                    ),
+                ));
+            }
+            if row
+                .requirements
+                .iter()
+                .all(|requirement| requirement.branch)
+            {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "registered procedure `{proc_id}` declares only branch requirements: a run over an empty book would count as partly tested"
                     ),
                 ));
             }
@@ -390,6 +436,42 @@ mod tests {
             err.to_string().contains("graph.kiting"),
             "error must name missing procedure: {err}"
         );
+    }
+
+    #[test]
+    fn a_branch_requirement_never_stands_alone_or_under_mode_any() {
+        let procedures = Procedures::embedded().expect("parse procedures.toml");
+        let coverage = ProcedureCoverage::embedded().expect("parse procedure_coverage.toml");
+        let subsequent = coverage.get("events.subsequent").expect("registered");
+        let declared: Vec<(RecordKind, bool)> = subsequent
+            .requirements
+            .iter()
+            .map(|requirement| (requirement.kind, requirement.branch))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                (RecordKind::PostedEntries, false),
+                (RecordKind::PeriodTransitions, true)
+            ]
+        );
+
+        let refused = |from: &str, to: &str| {
+            assert_eq!(PROCEDURE_COVERAGE_TOML.matches(from).count(), 1, "{from}");
+            ProcedureCoverage::from_text(&PROCEDURE_COVERAGE_TOML.replace(from, to), &procedures)
+                .expect_err(to)
+                .to_string()
+        };
+        let requirement = "procedure = \"reversal.patterns\"\nkind = \"posted_entries\"\n";
+        let alone = refused(requirement, &format!("{requirement}branch = true\n"));
+        assert!(alone.contains("only branch requirements"), "{alone}");
+        let unreadable = refused(requirement, &format!("{requirement}branch = \"yes\"\n"));
+        assert!(unreadable.contains("not true or false"), "{unreadable}");
+        let any = refused(
+            "[[coverage]]\nprocedure = \"events.subsequent\"\n",
+            "[[coverage]]\nprocedure = \"events.subsequent\"\nmode = \"any\"\n",
+        );
+        assert!(any.contains("mode \"any\""), "{any}");
     }
 
     #[test]

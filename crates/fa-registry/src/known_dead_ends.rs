@@ -36,6 +36,9 @@ pub struct KnownDeadEndRow {
     pub id: String,
     pub task: String,
     pub accepted_state: String,
+    /// The shape of `crates/fa-cli/tests/operability/dead_ends.txt` that shows
+    /// it; none when every book does.
+    pub shape: Option<String>,
     pub owner_bead: String,
     pub expires_on: String,
     pub reproduction_summary: String,
@@ -204,6 +207,10 @@ impl KnownDeadEndsRegistry {
                     ));
                 }
                 let accepted_state = req_str(row, &ctx, "accepted_state")?;
+                let shape = match row.get("shape") {
+                    Some(_) => Some(req_str(row, &ctx, "shape")?),
+                    None => None,
+                };
                 let owner_bead = req_str(row, &ctx, "owner_bead")?;
                 let expires_on = req_str(row, &ctx, "expires_on")?;
                 validate_iso_date(&expires_on)
@@ -213,6 +220,7 @@ impl KnownDeadEndsRegistry {
                     id,
                     task,
                     accepted_state,
+                    shape,
                     owner_bead,
                     expires_on,
                     reproduction_summary,

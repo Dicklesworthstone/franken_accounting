@@ -2370,6 +2370,7 @@ fn numeric_audit_json_keeps_full_width_thresholds_and_monetary_results_exact() {
         decision_card: Vec::new(),
         decision_card_digest: [6; 32],
         calibration: crate::report::VerifiedProcedureCalibration::Uncalibrated,
+        coverage: None,
     };
     let render = |run: &VerifiedProcedure| {
         let mut text = String::new();

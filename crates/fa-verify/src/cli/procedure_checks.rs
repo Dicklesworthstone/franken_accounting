@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// Says beside the findings whether the run had anything to test, so that an
+/// empty list is not read as a clean book.
+fn coverage_check(coverage: Option<&crate::report::VerifiedProcedureCoverage>) -> Check {
+    let Some(coverage) = coverage else {
+        return Check::pass(
+            "procedure_coverage",
+            "not_recorded",
+            vec![(
+                "note",
+                s(
+                    "coverage not recorded: this certificate was issued before a run stated what it had to test",
+                ),
+            )],
+        );
+    };
+    let mut detail = vec![
+        (
+            "examined",
+            Json::Obj(
+                coverage
+                    .examined
+                    .iter()
+                    .map(|(kind, count)| (kind.name(), n(*count)))
+                    .collect(),
+            ),
+        ),
+        (
+            "missing",
+            Json::List(coverage.missing.iter().map(|kind| s(kind.name())).collect()),
+        ),
+    ];
+    if coverage.tested_nothing() {
+        detail.push((
+            "note",
+            s(
+                "nothing was tested: the book has no record of the missing kinds, so the empty list of findings says nothing about it",
+            ),
+        ));
+    } else if !coverage.missing.is_empty() {
+        detail.push((
+            "note",
+            s(
+                "tested in part: the book has no record of the missing kinds, so the findings say nothing about what depends on them",
+            ),
+        ));
+    }
+    Check::pass("procedure_coverage", coverage.outcome(), detail)
+}
+
 pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
     let mut summary = vec![
         ("book", h(&report.book_id)),
@@ -154,11 +203,17 @@ pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec
     if let Some(warning) = report.legacy_v1_calibration_warning() {
         summary.push(("calibration_warning", s(warning)));
     }
-    let mut checks = vec![Check::pass(
-        "procedure_summary",
-        "statistical_replay",
-        summary,
-    )];
+    summary.push((
+        "coverage",
+        s(report
+            .coverage
+            .as_ref()
+            .map_or("not_recorded", |coverage| coverage.outcome())),
+    ));
+    let mut checks = vec![
+        Check::pass("procedure_summary", "statistical_replay", summary),
+        coverage_check(report.coverage.as_ref()),
+    ];
     if let crate::report::VerifiedProcedureCalibration::SplitConformal {
         alpha_bps,
         sample_size,
@@ -872,7 +927,68 @@ mod tests {
             } else {
                 crate::report::VerifiedProcedureCalibration::Uncalibrated
             },
+            coverage: None,
         }
+    }
+
+    #[test]
+    fn procedure_checks_say_whether_the_run_had_anything_to_test() {
+        use crate::report::{VerifiedProcedureCoverage, VerifiedRecordKind};
+        let printed = |coverage| {
+            let mut report = sample_report(Vec::new());
+            report.coverage = coverage;
+            let mut json = String::new();
+            Json::List(procedure_checks(&report).iter().map(Check::json).collect())
+                .write(&mut json);
+            json
+        };
+        let before = printed(None);
+        assert!(
+            before.contains("\"coverage\":\"not_recorded\"")
+                && before.contains("coverage not recorded")
+                && !before.contains("tested\""),
+            "nothing is inferred for an older certificate: {before}"
+        );
+        let tested = printed(Some(VerifiedProcedureCoverage {
+            examined: vec![(VerifiedRecordKind::Postings, 150)],
+            missing: Vec::new(),
+            rest_was_tested: false,
+        }));
+        assert!(
+            tested.contains("\"coverage\":\"tested\"") && tested.contains("\"postings\":150"),
+            "{tested}"
+        );
+        let nothing = printed(Some(VerifiedProcedureCoverage {
+            examined: vec![
+                (VerifiedRecordKind::Postings, 150),
+                (VerifiedRecordKind::PeriodTransitions, 0),
+            ],
+            missing: vec![VerifiedRecordKind::PeriodTransitions],
+            rest_was_tested: false,
+        }));
+        assert!(
+            nothing.contains("\"coverage\":\"not_tested\"")
+                && nothing.contains("\"missing\":[\"period_transitions\"]")
+                && nothing.contains("nothing was tested"),
+            "{nothing}"
+        );
+        let in_part = printed(Some(VerifiedProcedureCoverage {
+            examined: vec![
+                (VerifiedRecordKind::Postings, 0),
+                (VerifiedRecordKind::PeriodTransitions, 0),
+                (VerifiedRecordKind::PostedEntries, 2),
+            ],
+            missing: vec![VerifiedRecordKind::PeriodTransitions],
+            rest_was_tested: true,
+        }));
+        assert!(
+            in_part.contains("\"coverage\":\"partly_tested\"")
+                && in_part.contains("\"posted_entries\":2")
+                && in_part.contains("\"missing\":[\"period_transitions\"]")
+                && in_part.contains("tested in part")
+                && !in_part.contains("nothing was tested"),
+            "{in_part}"
+        );
     }
 
     #[test]

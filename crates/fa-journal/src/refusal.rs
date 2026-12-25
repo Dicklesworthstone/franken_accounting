@@ -441,8 +441,9 @@ pub mod code {
     /// No proposal with this number in the engagement.
     pub const ADJUSTMENT_UNKNOWN: &str = "FA-REF-184";
     /// An engagement's documentation completion is not admissible: already
-    /// journaled, no report release date, or a completion date outside the
-    /// 45 days after it (AS 1215.15; bead fa-zgn).
+    /// journaled, no report release date, a completion date outside the
+    /// 45 days after it (AS 1215.15; bead fa-zgn), or a procedure run that
+    /// had nothing to test and no recorded reason (fa-r8zg.42).
     pub const DOCUMENTATION_COMPLETION: &str = "FA-REF-190";
     /// A carry-forward names no admissible prior engagement: itself, another
     /// unit, a scope that does not end before this one begins, or a proposal
@@ -668,8 +669,8 @@ pub mod code {
     /// its Opening period; or migration provenance on another class.
     pub const MIGRATION_OUTSIDE_RUN: &str = "FA-REF-132";
     /// A scratch replay met history it does not reproduce: a row family fa
-    /// never writes, a property removal, a source window that does not reach
-    /// genesis, or a divergence (plan §15.2).
+    /// never writes, a property removal other than a balance limit's, a source
+    /// window that does not reach genesis, or a divergence (plan §15.2).
     pub const REPLAY_UNSUPPORTED: &str = "FA-REF-134";
 }
 

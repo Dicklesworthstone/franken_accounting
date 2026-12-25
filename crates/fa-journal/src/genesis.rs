@@ -795,9 +795,21 @@ pub use crate::period_creation::create_periods;
 pub fn list_periods<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
 ) -> Result<Vec<crate::rows::PeriodRow>, KernelError> {
+    list_periods_at(db, db.frontier()?)
+}
+
+/// Every period the book had at `at`, in the state it was then in. Selecting
+/// head rows by their `created_at` instead would lose each period that has
+/// changed state since.
+pub fn list_periods_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+) -> Result<Vec<crate::rows::PeriodRow>, KernelError> {
     let mut out = Vec::new();
     for vid in db.in_neighbours(book_root(), relation::IN_BOOK)? {
-        let Some(row) = db.vertex(vid)? else { continue };
+        let Some(row) = db.vertex_at(vid, at)? else {
+            continue;
+        };
         if row.labels.contains(&label::PERIOD) {
             out.push(crate::rows::PeriodRow::decode(&row)?);
         }

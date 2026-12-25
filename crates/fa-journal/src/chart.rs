@@ -2279,8 +2279,8 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
             blocking_entries.push((vrow.vid, e.proposal.effective_date));
         }
     }
-    if !blocking_entries.is_empty() {
-        blocking_entries.sort_by_key(|(vid, day)| (*day, *vid));
+    blocking_entries.sort_by_key(|(vid, day)| (*day, *vid));
+    if let Some((_, last)) = blocking_entries.last().copied() {
         let formatted: Vec<String> = blocking_entries
             .iter()
             .map(|(vid, day)| format!("{:032x}@{}", vid.0, day))
@@ -2294,7 +2294,9 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
                 formatted.join(", ")
             ),
             "plan §5.6 (promote_to_summary requires no postings after promotion_date)",
-            "open a child leaf account and reclassify postings after promotion_date to that child leaf first, or choose a later promotion_date",
+            format!(
+                "promote it from the day of its last posting on: `fa chart promote {code_str} --on {last}`. Its child accounts can be opened after that"
+            ),
         )));
     }
 

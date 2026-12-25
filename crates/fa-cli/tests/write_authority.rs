@@ -966,6 +966,18 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             &[Op::Produce],
             Reaches,
         ),
+        // The certificate it files is a report over the whole book.
+        row(
+            &[
+                "engagement",
+                "file",
+                "no-such-engagement",
+                "--certificate",
+                "C:0000000000000000000000000000000000000000000000000000000000000000",
+            ],
+            &[Op::Read, Op::Produce],
+            Reaches,
+        ),
         row(
             &[
                 "engagement",

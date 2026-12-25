@@ -19,12 +19,20 @@
 # meet `min_count`; "any" requires at least one [[requirement]] to meet
 # `min_count` (and notes any unmet branch when partly tested).
 #
+# `branch = true` on a [[requirement]] under mode "all": only one branch of the
+# procedure needs these records. Without them the run is partly tested, not
+# untested. At least one other requirement of the procedure is no branch.
+#
+# `postings` counts the entries still in force. A procedure that looks for
+# reversed, replaced or reversing entries needs `posted_entries`, which counts
+# every entry that ever posted.
+#
 # Valid `kind` values:
 #   postings, entries_with_approvals, entries_with_documents,
 #   entries_with_document_date, external_ids, period_transitions,
 #   open_items, parties, party_postings, relationships,
 #   party_master_updates, register_attestations, instruments,
-#   bank_reconciliations, bank_transfers
+#   bank_reconciliations, bank_transfers, posted_entries
 
 schema_version = 1
 
@@ -152,9 +160,9 @@ procedure = "jet.large_round_reversals"
 
 [[requirement]]
 procedure = "jet.large_round_reversals"
-kind = "postings"
+kind = "posted_entries"
 min_count = 1
-missing = "no live posted entry is recorded"
+missing = "no posted entry is recorded"
 add_command = "fa post --intent <entry.json>"
 
 [[coverage]]
@@ -686,17 +694,18 @@ procedure = "events.subsequent"
 
 [[requirement]]
 procedure = "events.subsequent"
-kind = "postings"
+kind = "posted_entries"
 min_count = 1
-missing = "no live posted entry is recorded"
+missing = "no posted entry is recorded"
 add_command = "fa post --intent <entry.json>"
 
 [[requirement]]
 procedure = "events.subsequent"
 kind = "period_transitions"
 min_count = 1
-missing = "no closed, soft-closed or locked period boundary is recorded"
+missing = "no closed, soft-closed or locked period boundary is recorded, so only corrections of an earlier period were looked at"
 add_command = "fa period soft-close <period>"
+branch = true
 
 [[coverage]]
 procedure = "party.master_changes"
@@ -733,9 +742,9 @@ procedure = "reversal.patterns"
 
 [[requirement]]
 procedure = "reversal.patterns"
-kind = "postings"
+kind = "posted_entries"
 min_count = 1
-missing = "no live posted entry is recorded"
+missing = "no posted entry is recorded"
 add_command = "fa post --intent <entry.json>"
 
 [[coverage]]
@@ -843,6 +852,7 @@ add_command = "fa party add <party.json>"
 
 [[coverage]]
 procedure = "damages.attested_baseline"
+mode = "any"
 
 [[requirement]]
 procedure = "damages.attested_baseline"
@@ -850,3 +860,10 @@ kind = "register_attestations"
 min_count = 1
 missing = "no RegisterEquals balance attestation is recorded"
 add_command = "fa assert-balance --account <code> --period <code> --balance \"<amount> <UNIT>\""
+
+[[requirement]]
+procedure = "damages.attested_baseline"
+kind = "posted_entries"
+min_count = 1
+missing = "no posted entry is recorded"
+add_command = "fa post --intent <entry.json>"

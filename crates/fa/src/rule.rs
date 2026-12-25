@@ -628,11 +628,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     default_key.as_bytes()
                 }
             };
+            let declared = fa_journal::genesis::read_book_spec(db)
+                .map_err(redact_draft_source_error)?
+                .ok_or_else(draft_source_corrupt)?;
+            let Ok(entity) = fa_journal::entity::event_posting_entity(&declared, &source) else {
+                return Ok(Err(draft_derivation_refusal()));
+            };
             let proposal = match rule_derived_proposal(
                 book,
                 &RuleDerivation {
                     rule,
                     event,
+                    entity,
                     inputs: &inputs_bytes,
                     derivation: &derivation,
                     evidence: &source.evidence,
@@ -1056,11 +1063,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 event_row.spec.code
             ),
         )?;
+        let entity =
+            match fa_journal::entity::event_posting_entity(&self.spec(cx)?, &event_row.spec) {
+                Ok(entity) => entity,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         let proposal = match fa_journal::rule::rule_derived_proposal(
             &self.context,
             &fa_journal::rule::RuleDerivation {
                 rule,
                 event: event_row.vid,
+                entity,
                 inputs: inputs_bytes,
                 derivation,
                 evidence: &event_row.spec.evidence,

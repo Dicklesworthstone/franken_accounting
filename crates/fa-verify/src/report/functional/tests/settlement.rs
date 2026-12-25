@@ -56,6 +56,21 @@ pub(super) fn application_entry(
     claim: ValuationClaim<'_>,
     reverses: Option<&Record>,
 ) -> Record {
+    applied_entry(seq, class, day, key, legs, Some(claim), reverses)
+}
+
+/// The same entry, also without a valuation claim: a native entry can apply
+/// its legs too, as a sale of goods does to the purchase it draws on.
+#[allow(clippy::too_many_arguments)]
+fn applied_entry(
+    seq: u64,
+    class: u16,
+    day: i32,
+    key: &[u8],
+    legs: &[AppliedLeg],
+    claim: Option<ValuationClaim<'_>>,
+    reverses: Option<&Record>,
+) -> Record {
     let mut w = prefix(class, day);
     w.count(legs.len());
     let mut native: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
@@ -103,17 +118,18 @@ pub(super) fn application_entry(
     for (unit, (debits, credits)) in native {
         w.u32(unit).i128(debits).i128(credits);
     }
-    let (law, rate, residual) = claim;
-    w.u8(1)
-        .u32(0)
-        .i128(base.0)
-        .i128(base.1)
-        .fixed(&valuation::law_oid(law))
-        .count(1)
-        .fixed(&rate.oid)
-        .u8(u8::from(residual.is_some()));
-    if let Some((ordinal, amount)) = residual {
-        w.u16(ordinal).u32(0).i128(amount);
+    w.u8(u8::from(claim.is_some()));
+    if let Some((law, rate, residual)) = claim {
+        w.u32(0)
+            .i128(base.0)
+            .i128(base.1)
+            .fixed(&valuation::law_oid(law))
+            .count(1)
+            .fixed(&rate.oid)
+            .u8(u8::from(residual.is_some()));
+        if let Some((ordinal, amount)) = residual {
+            w.u16(ordinal).u32(0).i128(amount);
+        }
     }
     w.bytes(key)
         .u8(0)
@@ -121,11 +137,11 @@ pub(super) fn application_entry(
         .u16(1)
         .u128(PRINCIPAL)
         .u8(0)
-        .count(1)
-        .fixed(&rate.oid)
-        .fixed(&rate.commitment)
-        .u8(3)
-        .count(usize::from(reverses.is_some()));
+        .count(usize::from(claim.is_some()));
+    if let Some((_, rate, _)) = claim {
+        w.fixed(&rate.oid).fixed(&rate.commitment).u8(3);
+    }
+    w.count(usize::from(reverses.is_some()));
     if let Some(target) = reverses {
         let (identity, digest) = handle(target);
         w.u128(identity).fixed(&digest).u8(1).u16(0);
@@ -1317,6 +1333,102 @@ fn reinstating_an_undone_payment_cannot_spend_capacity_used_by_another_payment()
         Some(&undo),
     ));
     assert!(replay_settlements(&records, &rates).is_err());
+}
+
+/// Goods sold out of a purchase are applied to it: the quantity leg to the
+/// quantity bought, the cost leg to what was paid. Only the cost has an amount
+/// in the book's currency, so the sale needs no carrying law, whether or not
+/// the book also settles a foreign invoice.
+#[test]
+fn goods_sold_out_of_a_purchase_keep_the_book_verifiable() {
+    const SHARE: u32 = 10;
+    let plain = |code, debit, unit, native| AppliedLeg {
+        leg: TestLeg {
+            code,
+            debit,
+            unit,
+            native,
+            base: None,
+            entity: None,
+        },
+        applications: Vec::new(),
+    };
+    // 1900 holds the goods, 2000 is their quantity offset.
+    let trade = |seq: u64| {
+        let bought = [
+            plain("1900", true, SHARE, 10),
+            plain("2000", false, SHARE, 10),
+            plain("1900", true, 0, 100),
+            plain("1000", false, 0, 100),
+        ];
+        let purchase = applied_entry(seq, 1, 11, b"purchase", &bought, None, None);
+        let (identity, digest) = handle(&purchase);
+        let mut sold = vec![
+            plain("1900", false, SHARE, 4),
+            plain("2000", true, SHARE, 4),
+            plain("1900", false, 0, 40),
+            plain("5000", true, 0, 40),
+        ];
+        for ordinal in [0u16, 2] {
+            let leg = &mut sold[usize::from(ordinal)];
+            leg.applications.push(Application {
+                identity,
+                digest,
+                ordinal,
+                unit: leg.leg.unit,
+                amount: leg.leg.native,
+            });
+        }
+        let sale = applied_entry(seq + 1, 1, 21, b"sale", &sold, None, None);
+        (purchase, sale, sold)
+    };
+
+    let (mut carried, rates, source) = history(100, 150, (3, 2), (6, 5));
+    carried.push(payment(
+        6,
+        20,
+        b"payment",
+        &component(&source, 0, "1100", true, 100, 150, 120),
+        &rates[1],
+    ));
+    for (name, mut records, rates) in [
+        ("a book in one currency", settlement_schema(), Vec::new()),
+        ("a book that settled a foreign invoice", carried, rates),
+    ] {
+        let net = |records: &[Record], code: &str| {
+            let (debits, credits) = totals(&replay_settlements(records, &rates).unwrap(), code);
+            debits - credits
+        };
+        let seq = records.last().unwrap().envelope.commit_seq + 1;
+        let (purchase, sale, sold) = trade(seq);
+        records.push(purchase);
+        let held = net(&records, "1900");
+        records.push(sale.clone());
+        assert_eq!(held - net(&records, "1900"), 40, "{name}");
+        assert_eq!(net(&records, "5000"), 40, "{name}");
+        assert_eq!(net(&records, "2000"), 0, "{name}: goods are not money");
+
+        // The exact reversal puts the cost back. One that applies its legs
+        // again claims the purchase a second time.
+        let back = swapped(&sold);
+        let mut reapplied = back.clone();
+        for (leg, original) in reapplied.iter_mut().zip(&sold) {
+            leg.applications.clone_from(&original.applications);
+        }
+        let undo = |legs: &[AppliedLeg]| {
+            let undo = applied_entry(seq + 2, 4, 22, b"undo", legs, None, Some(&sale));
+            [records.clone(), vec![undo]].concat()
+        };
+        assert_eq!(net(&undo(&back), "1900"), held, "{name}");
+        assert_eq!(net(&undo(&back), "5000"), 0, "{name}");
+        assert_eq!(
+            replay_settlements(&undo(&reapplied), &rates)
+                .unwrap_err()
+                .predicate,
+            "supported_report",
+            "{name}"
+        );
+    }
 }
 
 #[test]

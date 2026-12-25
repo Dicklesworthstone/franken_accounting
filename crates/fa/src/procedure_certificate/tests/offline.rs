@@ -328,6 +328,14 @@ pub(super) fn reseal(certificate: &mut ProcedureCertificate) {
         &findings.finish().unwrap(),
     );
     run.decision_card_digest = run.decision_card.digest().unwrap();
+    // The calibration is not in the bytes: the decoder derives it from the
+    // procedure, version and parameters, which a negative may have changed.
+    run.calibration = fa_lantern::CalibrationStatus::for_procedure_with_params(
+        &run.procedure,
+        run.version,
+        &run.parameters,
+        None,
+    );
     certificate.output = encode_run(run).unwrap();
     certificate.digest = domain_digest(CERTIFICATE_DOMAIN, &[&certificate.body().unwrap()]);
     assert_eq!(
@@ -1100,6 +1108,8 @@ fn native_replay_classifies_missing_retained_roles_as_verification() {
     ] {
         let mut request = f.request(id, source);
         request.version = Some(version);
+        // An older version is asked for with its own registered parameters.
+        request.parameters = Params::for_version(id, Some(version)).unwrap();
         request.effective_through = None;
         let refused = f
             .book
@@ -1327,10 +1337,13 @@ fn intermediate_foundations_admit_only_the_legacy_profiles_their_producers_issue
 
 #[test]
 fn certificates_issued_on_the_relation_index_foundation_outlive_its_upgrade() {
-    // Printed by the build at dccfe82c while 1f854205 was the current pin.
+    // Printed by the build at dccfe82c while 1f854205 was the current pin. Its
+    // procedure registry still held payroll.ghost v2 and graph.ponzi_motif v1.
     let issued = [
         (
-            current_procedure_document().unwrap(),
+            pre_payroll_ghost_registry_document()
+                .unwrap()
+                .canonical_bytes(),
             "9b743e85c56909cb4bb63962ba2ce6d53b19f0ef601c133d3e6fe44c59e68569",
         ),
         (
@@ -3211,6 +3224,82 @@ fn post_closing_replays_first_close_reopening_reversals_and_historical_selection
             assert!(!observed.contains(&excluded));
         }
     }
+}
+
+#[test]
+fn a_certificate_states_whether_there_was_anything_to_test_and_older_ones_still_replay() {
+    use fa_verify::report::VerifiedRecordKind;
+
+    let mut f = Fixture::new(126);
+    f.post(1, "3000", "1000", 100_000, false);
+    // The month is still open, so nothing can have been posted after its close.
+    let untested = f.certify(&post_closing_request(&f)).certificate;
+    post_closing_transition(
+        &mut f,
+        "FY2026-P01",
+        PeriodTransition::SoftClose,
+        b"coverage-close",
+    );
+    let tested = f.certify(&post_closing_request(&f)).certificate;
+    let key = f.book.checkpoint_public_key();
+    for (certificate, outcome, closes) in [(&untested, "not_tested", 0), (&tested, "tested", 1)] {
+        assert!(certificate.report.findings.is_empty());
+        let replayed = f
+            .book
+            .replay_procedure(&f.cx(), PRINCIPAL, &cap(&["read"]), certificate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed, certificate.report);
+        assert_eq!(replayed.coverage.unwrap().label(), outcome);
+        let produced = produce(&mut f, certificate);
+        let coverage = verify(&produced, certificate, key)
+            .procedure
+            .unwrap()
+            .coverage
+            .expect("a new certificate states its coverage");
+        assert_eq!(coverage.outcome(), outcome);
+        assert_eq!(
+            coverage.examined,
+            [
+                (VerifiedRecordKind::Postings, 1),
+                (VerifiedRecordKind::PeriodTransitions, closes),
+            ]
+        );
+    }
+
+    // Each run with the coverage of the other. Every hash is repaired, so only
+    // counting the journal again can tell.
+    for (certificate, other) in [(&untested, &tested), (&tested, &untested)] {
+        let mut forged = certificate.clone();
+        forged.report.coverage = other.report.coverage.clone();
+        reseal(&mut forged);
+        let refusal = f
+            .book
+            .replay_procedure(&f.cx(), PRINCIPAL, &cap(&["read"]), &forged)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.exit, exit::VERIFICATION);
+        let produced = produce(&mut f, certificate);
+        let bundle = replace_certificate(&produced.bundle.bytes, &forged);
+        let error = verify_report_expected(&bundle, &[key], None, None, Some(forged.digest()))
+            .expect_err("the journal shows other records");
+        assert_eq!(error.predicate, "procedure_coverage", "{error}");
+    }
+
+    // The bytes issued for the same run before coverage was recorded: they
+    // hold in the book and offline, and nobody infers a coverage for them.
+    let mut older = untested.clone();
+    older.report.coverage = None;
+    reseal(&mut older);
+    let replayed = f
+        .book
+        .replay_procedure(&f.cx(), PRINCIPAL, &cap(&["read"]), &older)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.coverage, None);
+    let produced = produce(&mut f, &older);
+    let verified = verify(&produced, &older, key);
+    assert_eq!(verified.procedure.unwrap().coverage, None);
 }
 
 #[test]

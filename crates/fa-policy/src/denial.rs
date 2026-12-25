@@ -448,7 +448,7 @@ impl Denial {
                 "add approvals from Human principals over the same proposal digest".into()
             }
             Self::UnsupportedExclusion { exclusion, .. } if exclusion == "case_preparer" => {
-                "only a restatement case's own records decide this exclusion, and only fa case approve and fa case post carry them; outside a case this is refused; nothing was written".into()
+                "only a restatement case's own records decide this exclusion, and only `fa case approve` and `fa case post` carry them; outside a case this is refused; nothing was written. To correct what a closed period reports, open a case: `fa case open --kind Restatement --periods <code> --determined-on <YYYY-MM-DD> --authority <document-oid>`".into()
             }
             Self::UnsupportedExclusion { exclusion, .. } if exclusion == "session_lineage" => {
                 "the posting kernel decides this exclusion from each approval's journaled capability issuance chain; a chain it cannot read to its end (deeper than the registered bound) is refused: collect the approval under a capability issued closer to the book's steward; nothing was written".into()

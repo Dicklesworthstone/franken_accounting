@@ -963,6 +963,9 @@ pub struct Checkpointed {
     pub checkpoint: StoredCheckpoint,
     /// The new state's leaves by record kind.
     pub leaf_kinds: LeafKinds,
+    /// Why the checkpoint commits no `totals_index_root` although the book's
+    /// totals key was given: the account whose amounts the index cannot hold.
+    pub totals_omitted: Option<String>,
 }
 
 /// The evidence boundary of a book's state given its predecessor on the
@@ -1654,7 +1657,9 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     }
 
     // The signed checkpoint beside the state, in the same transaction.
-    let new_totals_root = match totals_key {
+    // Amounts the totals index cannot hold cost the book its single-balance
+    // proofs, never its checkpoints: the journal itself is still committed.
+    let (new_totals_root, totals_omitted) = match totals_key {
         Some(k_book) => match compute_totals_root_for_leaves(
             db,
             book,
@@ -1665,13 +1670,14 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
             &journal.leaves,
             k_book,
         )? {
-            Ok(root) => Some(root),
+            Ok(root) => (Some(root), None),
+            Err(refusal) if refusal.code == code::TOTALS_OVERFLOW => (None, Some(refusal.message)),
             Err(refusal) => {
                 txn.abort();
                 return Ok((Err(refusal), work));
             }
         },
-        None => None,
+        None => (None, None),
     };
     let summary = PrefixSummary::derive(&journal, previous_summary, true, &mut work)?;
     let cp = summary.checkpoint(db, ctx, book, &journal, &oid, new_totals_root, signer)?;
@@ -1746,6 +1752,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                         bytes: cp_bytes,
                     },
                     leaf_kinds: summary.kinds,
+                    totals_omitted,
                 }),
                 work,
             ))

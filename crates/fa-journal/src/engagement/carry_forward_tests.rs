@@ -71,6 +71,7 @@ fn engagement(name: &str, start: i32, mut proposals: Vec<ProposalView>) -> Engag
         documentation: None,
         carry_forwards: Vec::new(),
         findings: Vec::new(),
+        procedure_runs: Vec::new(),
     }
 }
 

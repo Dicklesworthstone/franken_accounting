@@ -12,7 +12,7 @@ use crate::report::{dimension, metadata, native_subledger};
 
 #[derive(Clone, Default)]
 pub(crate) struct Context {
-    codes: BTreeMap<u128, String>,
+    pub(super) codes: BTreeMap<u128, String>,
     dimensions: BTreeMap<u128, u128>,
     pub(crate) legs: BTreeMap<u128, Vec<Vec<u128>>>,
 }

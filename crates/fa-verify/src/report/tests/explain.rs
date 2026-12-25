@@ -804,6 +804,17 @@ fn five_document_registry_profile_and_reason_scopes_are_mandatory() {
         vec![],
     );
     assert!(verify(&records, &expected).is_ok());
+    // A scope registered later is known, and the rows above do without it.
+    let mut rows = reason_rows();
+    rows.push((
+        1,
+        "untested_procedure",
+        "NotApplicable",
+        "Nothing of the kind to examine",
+    ));
+    let mut docs = registries();
+    docs[4].1 = reason_document(&rows);
+    assert!(verify_with(&records, &expected, &docs, &[]).is_ok());
     let mut docs = registries();
     docs.pop();
     assert_eq!(

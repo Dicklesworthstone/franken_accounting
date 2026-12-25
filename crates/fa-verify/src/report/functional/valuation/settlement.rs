@@ -276,19 +276,29 @@ fn carries(entry: &ParsedEntry) -> bool {
         .as_ref()
         .is_some_and(|claim| [law_oid(4), law_oid(10), law_oid(11)].contains(&claim.law))
 }
-/// A foreign-unit leg's application outside a carrying law, or any
+/// A foreign-currency leg's application outside a carrying law, or any
 /// application a reversal authors. Checked whether or not the prefix holds a
 /// carrying entry, so such an application never passes vacuously.
+///
+/// Goods or shares sold out of a lot are applied to the purchase as well. A
+/// quantity has no amount in the book's currency to relieve: its cost is the
+/// companion leg in that currency.
 fn unsupported_application(
     spec: &BookParameters,
     envelope: &LeafEnvelope,
     entry: &ParsedEntry,
     legs: &[Leg],
 ) -> bool {
-    entry.details.iter().zip(legs).any(|(detail, leg)| {
-        !detail.settlements.is_empty()
-            && (envelope.class == 4 || leg.unit != spec.base && !carries(entry))
-    })
+    entry
+        .details
+        .iter()
+        .zip(legs)
+        .zip(&entry.amounts)
+        .any(|((detail, leg), amount)| {
+            !detail.settlements.is_empty()
+                && (envelope.class == 4
+                    || amount.is_some() && leg.unit != spec.base && !carries(entry))
+        })
 }
 fn unsupported_application_error() -> ReportError {
     failed(

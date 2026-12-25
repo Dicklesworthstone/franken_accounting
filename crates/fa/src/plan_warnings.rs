@@ -125,8 +125,10 @@ pub fn possible_duplicate_refusal(warning: &PlanWarning) -> Refusal {
             warning.message
         ),
         "plan §10.4; fa-d5un (possible duplicate posting requires explicit --allow-duplicate <reason> opt-in)",
+        // No posting command here: a command that a fix names is offered to
+        // agents as their next call.
         format!(
-            "inspect the cited entry with `fa entry show {first_vid}`; if this records the same event, reuse its idempotency key, or rerun `fa post` with `--allow-duplicate <reason>` if distinct"
+            "inspect the cited entry with `fa entry show {first_vid}`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>` (over MCP, the field `allow_duplicate`)"
         ),
     )
 }

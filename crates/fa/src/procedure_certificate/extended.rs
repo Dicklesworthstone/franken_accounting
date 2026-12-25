@@ -36,7 +36,9 @@ pub const EXTENDED_CERTIFIABLE_PROCEDURES: &[(&str, u16)] = &[
     // fa-b6xs: reads live postings and the REA parties this closure binds.
     ("graph.party_layering", 3),
     // Cohorts use the journaled cash/capital roles and the certified parties.
-    ("graph.ponzi_motif", 1),
+    // Version 2 slides its window over every start date (fa-m35p); it takes its
+    // calendar from the same live postings and reads nothing version 1 did not.
+    ("graph.ponzi_motif", 2),
     // Version 3 screens only Louvain communities, without component unions.
     ("graph.communities", 3),
     // fa-b6xs: reads live postings and the REA parties this closure binds.
@@ -103,6 +105,7 @@ pub(super) fn supported(id: &str, version: u16) -> bool {
                 | ("recon.intercompany", 2)
                 | ("solvency.cash_flow_test", 5 | 6)
                 | ("payroll.ghost", 2)
+                | ("graph.ponzi_motif", 1)
         )
 }
 
@@ -136,6 +139,7 @@ const RETAINED_CLOSURES: &[(&str, u16)] = &[
     ("graph.party_circular_flows", 1),
     ("graph.party_layering", 1),
     ("graph.party_layering", 2),
+    ("graph.ponzi_motif", 1),
     ("graph.related_party_exposure", 1),
     ("graph.shell_signature", 1),
     ("jet.intercompany_unmatched", 1),

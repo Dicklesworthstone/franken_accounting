@@ -1821,6 +1821,74 @@ fn verify_availability_zero_drift_across_closed_later_period_and_clear_post_set(
     assert_eq!(p02_row.limit_state, CellLimitState::Pinned(lim_p));
     assert_eq!(p02_row.limit, lim_p);
 
+    // Closing P02 now, declaring a new year and changing the cap once more
+    // date every one of those rows after an earlier change. The periods keep
+    // the cap each change found: P02 the first one, the new year's P01 the
+    // one in force when the year was declared.
+    for tr in [PeriodTransition::SoftClose, PeriodTransition::Close] {
+        runtime
+            .block_on(fa_journal::period::transition_period(
+                &mut db,
+                &ctx,
+                &book,
+                "FY2026-P02",
+                tr,
+                author,
+                1,
+                format!("close-p02:{tr:?}").as_bytes(),
+                seal("close p02", 25),
+                &cap_author,
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+    }
+    let v_closed = verify_availability(&db, &book, None).unwrap();
+    assert!(v_closed.is_green(), "{:?}", v_closed.drift);
+    runtime
+        .block_on(fa_journal::period_creation::create_periods(
+            &mut db,
+            &ctx,
+            &book,
+            2027,
+            author,
+            seal("periods 2027", 26),
+            &cap_author,
+        ))
+        .unwrap()
+        .unwrap();
+    apply_limit(
+        &mut db,
+        AccountLimitChangeSpec {
+            account: travel,
+            old_limit: Some(lim_p2),
+            new_limit: Some(BalanceLimit {
+                lower: None,
+                upper: Some(60_000),
+                scope: LimitScope::Period,
+            }),
+            effective_from_period: Some("FY2027-P02".into()),
+            allow_existing_breach: false,
+            reason: "raise travel cap to 600 USD from February 2027".into(),
+        },
+        b"2027:raise",
+        27,
+    );
+    let v_later = verify_availability(&db, &book, None).unwrap();
+    assert!(v_later.is_green(), "{:?}", v_later.drift);
+    for (period, pinned) in [
+        ("FY2026-P02", lim_p),
+        ("FY2026-P04", lim_p2),
+        ("FY2027-P01", lim_p2),
+    ] {
+        let row = v_later
+            .accounts
+            .iter()
+            .find(|a| a.code == "5100" && a.period.as_deref() == Some(period))
+            .expect("one row per period");
+        assert_eq!(row.limit_state, CellLimitState::Pinned(pinned), "{period}");
+    }
+
     // Tamper P02's pinned UPPER_BOUND from 20_000 to 99_999 -> verify_availability MUST catch drift!
     let p02_cell = fa_journal::limit::period_cell_vid(travel, "FY2026-P02");
     let mut tamper = WriteBatch::new(fa_model::symbols::relation::HAS_LEG);

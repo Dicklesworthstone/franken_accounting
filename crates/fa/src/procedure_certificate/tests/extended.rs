@@ -720,7 +720,7 @@ fn ponzi_motif_certifies_native_inputs_and_replays_after_backdated_subscription(
         .unwrap();
     let certified = f.certify(&request);
     assert_eq!(certified.report, plain);
-    assert_eq!(certified.report.version, 1);
+    assert_eq!(certified.report.version, 2);
     assert_eq!(certified.report.findings.len(), 1);
     let finding = &certified.report.findings[0];
     assert_eq!(finding.severity, Severity::High);
@@ -843,8 +843,36 @@ fn ponzi_motif_certifies_native_inputs_and_replays_after_backdated_subscription(
         .parameters
         .set("window_days", i128::from(u32::MAX))
         .unwrap();
+    // The longest window holds the whole book, in which nobody is an earlier
+    // investor. Version 2 also scans every shorter registered length, so the
+    // same payment out of new money is still found.
     let wide = f.certify(&request);
-    assert!(wide.report.findings.is_empty());
+    assert_eq!(wide.report.findings.len(), 1);
+    assert_eq!(
+        wide.report.findings[0].statistic,
+        certified.report.findings[0].statistic
+    );
+    assert_eq!(
+        wide.report.findings[0].cites,
+        certified.report.findings[0].cites
+    );
+    // Version 1 knows only the one length it was given, and says so unchanged.
+    let mut first = request.clone();
+    first.version = Some(1);
+    first.parameters = Params::for_version("graph.ponzi_motif", Some(1))
+        .unwrap()
+        .set("window_days", i128::from(u32::MAX))
+        .unwrap();
+    let first = f.certify(&first);
+    assert_eq!(first.report.version, 1);
+    assert!(first.report.findings.is_empty());
+    assert_eq!(
+        f.book
+            .replay_procedure(&cx, PRINCIPAL, &cap(&["read"]), &first.certificate)
+            .unwrap()
+            .unwrap(),
+        first.report
+    );
     assert_eq!(
         f.book
             .replay_procedure(&cx, PRINCIPAL, &cap(&["read"]), &wide.certificate)
@@ -952,6 +980,8 @@ fn historical_frame(
     assert!(report.findings.is_empty());
     report.procedure = id.into();
     report.version = version;
+    // These versions were retired before a run stated its coverage.
+    report.coverage = None;
     let mut parameters = Writer::new();
     parameters.str(id).u16(version);
     parameters.list(&report.parameters, |w, (key, value)| {
@@ -1230,7 +1260,6 @@ fn role_selected_procedures_refuse_without_their_role_and_certify_with_it() {
         // and a shared cash/liability cutoff moved the cash-flow screen to 5;
         // preserving each legal entity in that fallback moved it to 6.
         let version = match id {
-            "graph.ponzi_motif" => 1,
             "lookback.preferences" | "recon.lapping" => 4,
             "aging.inventory" | "jet.suspense_aging" | "recon.intercompany" => 3,
             "solvency.cash_flow_test" => 7,
@@ -1557,6 +1586,8 @@ fn assertion_drift_v1_decodes_but_cannot_dispatch_the_v2_fold() {
     // This is a constructed decoder/dispatch fixture, not an old run receipt.
     // Recompute every public digest so refusal cannot rely on a stale checksum.
     saved.report.version = 1;
+    // Version 1 was retired before a run stated its coverage.
+    saved.report.coverage = None;
     let report = &mut saved.report;
     let mut parameters = Writer::new();
     parameters.str(&report.procedure).u16(report.version);

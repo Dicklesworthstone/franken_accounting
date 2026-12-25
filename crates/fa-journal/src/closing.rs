@@ -20,6 +20,7 @@
 //! as the sole monetary member of an approved correction case. It closes only
 //! corrections already committed before its reviewed source observation.
 
+use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
@@ -44,6 +45,10 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::chart::{ChartSnapshot, closing_routes_at};
 use crate::genesis::{BookContext, BookSpec, UnitPolicy};
+use crate::limit::{
+    Breach, LimitCell, LimitScope, Movement, apply, cell_vid, decode_cell_limit_state,
+    refusal as limit_refusal,
+};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{AccountRow, PeriodRow, bytes, prop};
 
@@ -308,6 +313,113 @@ fn unsupported(message: impl core::fmt::Display) -> Refusal {
     )
 }
 
+/// A refusal whose way out is a new closing map. A map version replaces the one
+/// before it as a whole, so the command spells out all of it: the routes in
+/// force whose accounts still work on the year's last day, and every account
+/// in `wanted`. A destination nobody has decided yet is proposed only where one
+/// Equity account stands out, and the text says so.
+fn map_refusal<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    chart: &ChartSnapshot,
+    fiscal_year: i32,
+    routes: &BTreeMap<VId, VId>,
+    wanted: BTreeSet<VId>,
+    message: String,
+) -> Result<Refusal, KernelError> {
+    let (_, end) = book.calendar.year_bounds(fiscal_year)?;
+    let at = chart.known_at();
+    let usable = |account: VId| {
+        chart.accounts().get(&account).filter(|row| {
+            (row.is_leaf || (AccountType(row.account_type).is_flow() && chart.is_promoted(account)))
+                && chart
+                    .account_effectivity(account)
+                    .unwrap_or_default()
+                    .is_effective_at(end)
+        })
+    };
+    let mut map: BTreeMap<&str, (UnitPolicy, Option<&str>)> = BTreeMap::new();
+    for account in routes.keys().copied().chain(wanted) {
+        if let Some(row) = usable(account) {
+            let destination = routes.get(&account).and_then(|target| usable(*target));
+            map.insert(
+                &row.code,
+                (row.unit_policy, destination.map(|to| to.code.as_str())),
+            );
+        }
+    }
+    if map.is_empty() {
+        return Ok(unsupported(message));
+    }
+    let retained: Vec<&AccountRow> = crate::account_role::account_roles_at(db, book, at)?
+        .accounts_with("retained_earnings")
+        .into_iter()
+        .filter_map(usable)
+        .filter(|row| AccountType(row.account_type) == AccountType::EQUITY)
+        .collect();
+    let accepts = |to: UnitPolicy, from: UnitPolicy| match (to, from) {
+        (UnitPolicy::Single(to), UnitPolicy::Single(from)) => {
+            same_unit_family(&book.units, to, from)
+        }
+        (to, _) => !matches!(to, UnitPolicy::Single(_)),
+    };
+    // Where every other account in the same unit closes to, or else the only
+    // retained earnings account.
+    let propose = |unit: UnitPolicy| {
+        let mut known: BTreeSet<&str> = map
+            .values()
+            .filter(|(other, _)| *other == unit)
+            .filter_map(|(_, to)| *to)
+            .collect();
+        if known.is_empty() {
+            known = retained
+                .iter()
+                .filter(|row| accepts(row.unit_policy, unit))
+                .map(|row| row.code.as_str())
+                .collect();
+        }
+        known.pop_first().filter(|_| known.is_empty())
+    };
+    let mut command = String::from("fa close map");
+    let mut proposed = Vec::new();
+    let mut undecided = false;
+    for (code, (unit, destination)) in &map {
+        let to = match *destination {
+            Some(to) => to,
+            None => match propose(*unit) {
+                Some(to) => {
+                    proposed.push(*code);
+                    to
+                }
+                None => {
+                    undecided = true;
+                    "<equity-code>"
+                }
+            },
+        };
+        command.push_str(&format!(" --route {code}:{to}"));
+    }
+    let mut fix = format!(
+        "record the complete closing map for the year, then prepare the close again: `{command} --effective-from {end} --key closing-map-FY{fiscal_year}-{}`",
+        at.0
+    );
+    if !proposed.is_empty() {
+        fix.push_str(&format!(
+            ". The destination of {} is a proposal: change it if another Equity account is right",
+            proposed.join(", ")
+        ));
+    }
+    if undecided {
+        fix.push_str(
+            ". Put the code of an open Equity posting account in place of each <equity-code>",
+        );
+    }
+    Ok(Refusal {
+        fix,
+        ..unsupported(message)
+    })
+}
+
 fn changed(message: impl Into<String>) -> Refusal {
     Refusal::new(
         code::PLAN_INVALIDATED,
@@ -404,6 +516,25 @@ pub(crate) fn draft_scope_refusal() -> Refusal {
     )
 }
 
+/// The close someone is about to review and post, from the current sources.
+fn prepare<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    request: &YearEndCloseRequest,
+    mode: CloseMode,
+) -> Outcome<PreparedYearEndClose> {
+    let at = db.frontier()?;
+    if let Err(refusal) = validate_sources(db, cx, book, at)? {
+        return Ok(Err(refusal));
+    }
+    let prepared = match observe(db, cx, book, request, at, mode, None)? {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(judge_limits(db, book, &prepared)?.map(|()| prepared))
+}
+
 pub fn prepare_year_end_close<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -419,11 +550,7 @@ pub fn prepare_year_end_close<V: Vfs + Clone>(
         if let Err(refusal) = authorize(db, book, capability, true)? {
             return Ok(Err(refusal));
         }
-        let at = db.frontier()?;
-        if let Err(refusal) = validate_sources(db, cx, book, at)? {
-            return Ok(Err(refusal));
-        }
-        observe(db, cx, book, request, at, CloseMode::Ordinary, None)
+        prepare(db, cx, book, request, CloseMode::Ordinary)
     })
 }
 
@@ -445,11 +572,7 @@ pub fn prepare_year_end_close_for_draft<V: Vfs + Clone>(
         if let Err(refusal) = authorize_draft_preparation(db, book, capability)? {
             return Ok(Err(refusal));
         }
-        let at = db.frontier()?;
-        if let Err(refusal) = validate_sources(db, cx, book, at)? {
-            return Ok(Err(refusal));
-        }
-        observe(db, cx, book, request, at, CloseMode::Ordinary, None)
+        prepare(db, cx, book, request, CloseMode::Ordinary)
     })
 }
 
@@ -471,11 +594,7 @@ pub fn prepare_year_end_close_for_case<V: Vfs + Clone>(
         if let Err(refusal) = authorize_case_preparation(db, book, capability)? {
             return Ok(Err(refusal));
         }
-        let at = db.frontier()?;
-        if let Err(refusal) = validate_sources(db, cx, book, at)? {
-            return Ok(Err(refusal));
-        }
-        observe(db, cx, book, request, at, CloseMode::Case, None)
+        prepare(db, cx, book, request, CloseMode::Case)
     })
 }
 
@@ -499,20 +618,14 @@ pub fn prepare_year_end_close_for_open_scenario<V: Vfs + Clone>(
         if let Err(refusal) = authorize_draft_preparation(db, book, capability)? {
             return Ok(Err(refusal));
         }
-        let at = db.frontier()?;
-        if let Err(refusal) = validate_sources(db, cx, book, at)? {
-            return Ok(Err(refusal));
-        }
-        observe(
+        prepare(
             db,
             cx,
             book,
             request,
-            at,
             CloseMode::OpenScenario {
                 from: open_periods_from,
             },
-            None,
         )
     })
 }
@@ -537,9 +650,16 @@ fn selected_period<V: Vfs + Clone>(
         )));
     }
     let Some(row) = db.vertex_at(period_vid(&book.calendar.id, &definition.code), at)? else {
-        return Ok(Err(unsupported(
-            "install and open the fiscal year's Closing period first",
-        )));
+        return Ok(Err(Refusal {
+            fix: format!(
+                "create the year's periods with `fa period create --fiscal-year {}`, open the closing period with `fa period open {}`, then prepare the close again",
+                request.fiscal_year, definition.code
+            ),
+            ..unsupported(format!(
+                "closing period {} does not exist yet",
+                definition.code
+            ))
+        }));
     };
     let period = PeriodRow::decode(&row)?;
     if !row.labels.contains(&label::PERIOD)
@@ -553,6 +673,15 @@ fn selected_period<V: Vfs + Clone>(
         ));
     }
     match mode {
+        CloseMode::Ordinary if period.state == PeriodState::Future => {
+            return Ok(Err(Refusal {
+                fix: format!(
+                    "open it with `fa period open {}`, then prepare the close again",
+                    period.code
+                ),
+                ..unsupported(format!("closing period {} is not open yet", period.code))
+            }));
+        }
         CloseMode::Ordinary
             if !matches!(
                 period.state,
@@ -732,11 +861,6 @@ fn route_account<'a>(
             "closing routes must map Revenue/Expense leaves to Equity leaves",
         ));
     }
-    if row.limit.is_some() {
-        return Err(unsupported(
-            "closing a balance-limited account requires a separate implemented close law",
-        ));
-    }
     if unit.is_some_and(|unit| {
         matches!(row.unit_policy, UnitPolicy::Single(fixed) if !same_unit_family(units, fixed, unit))
     }) {
@@ -755,6 +879,77 @@ fn route_account<'a>(
         ));
     }
     Ok(row)
+}
+
+/// A balance limit holds for the close as for any other entry (plan §5.5), and
+/// the close cannot move less than the whole balance. Judge it on the stored
+/// cells before anyone signs a review; posting judges them again.
+fn judge_limits<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    prepared: &PreparedYearEndClose,
+) -> Outcome<()> {
+    let at = prepared.known_at();
+    let mut moves: BTreeMap<VId, (AccountRow, Movement)> = BTreeMap::new();
+    for leg in &prepared.legs {
+        let (account, movement) = match moves.entry(leg.account_ref) {
+            MapEntry::Occupied(entry) => entry.into_mut(),
+            MapEntry::Vacant(slot) => {
+                let row = db.vertex_at(leg.account_ref, at)?.ok_or_else(|| {
+                    KernelError::Corrupt("a closing leg names a missing account".into())
+                })?;
+                slot.insert((AccountRow::decode(&row)?, Movement::default()))
+            }
+        };
+        if account.limit.is_some()
+            && !matches!(account.unit_policy, UnitPolicy::Single(unit) if unit == leg.amount.unit)
+        {
+            return Ok(Err(unsupported(format!(
+                "account `{}` has a balance limit and a balance in another version of its unit",
+                account.code
+            ))));
+        }
+        movement.post(leg.side, leg.amount.mantissa)?;
+    }
+    for (account, movement) in moves.values() {
+        let (Some(limit), UnitPolicy::Single(unit)) = (account.limit, account.unit_policy) else {
+            continue;
+        };
+        let period = match limit.scope {
+            LimitScope::Lifetime => None,
+            LimitScope::Period => Some(prepared.request.closing_period.as_str()),
+        };
+        let row = db
+            .vertex_at(cell_vid(account.vid, period), at)?
+            .filter(|row| row.labels.contains(&label::LIMIT_CELL))
+            .ok_or_else(|| {
+                KernelError::Corrupt(format!(
+                    "limited account `{}` has no limit cell; `fa verify availability` names it",
+                    account.code
+                ))
+            })?;
+        let Some(bounds) = decode_cell_limit_state(&row, limit)?.effective_limit() else {
+            continue;
+        };
+        let normal = if account.normal_balance == 0 {
+            Side::Debit
+        } else {
+            Side::Credit
+        };
+        let cell = LimitCell::decode_bound(&row, account.vid, period)?;
+        if let Err(breach) = apply(&cell, normal, &bounds, movement)? {
+            let mut refusal = limit_refusal(&breach, &account.code, period, unit, &book.units);
+            refusal.message = format!("year-end close: {}", refusal.message);
+            if !matches!(breach, Breach::Ceiling) {
+                refusal.fix = format!(
+                    "the close moves the account's whole balance, so its limit has to give way first: `fa chart limit clear {} --reason year-end-close --review-out year-end-limit.review` prepares that change; have it approved, record it, prepare the close again, then set the limit again",
+                    account.code
+                );
+            }
+            return Ok(Err(refusal));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Keep dormant account declarations in the source commitment even when
@@ -1155,9 +1350,21 @@ fn observe<V: Vfs + Clone>(
     }
     let chart = crate::chart::read_at(db, book, at)?;
     let Some(routes) = closing_routes_at(db, book, end, at)? else {
-        return Ok(Err(unsupported(
-            "no journaled closing route map applies at the fiscal-year-end date",
-        )));
+        let nominal = chart
+            .accounts()
+            .values()
+            .filter(|row| AccountType(row.account_type).is_flow())
+            .map(|row| row.vid)
+            .collect();
+        return Ok(Err(map_refusal(
+            db,
+            book,
+            &chart,
+            request.fiscal_year,
+            &BTreeMap::new(),
+            nominal,
+            "no journaled closing route map applies at the fiscal-year-end date".into(),
+        )?));
     };
     let mut entries = Vec::new();
     let mut dimension_controls = Vec::new();
@@ -1477,24 +1684,48 @@ fn observe<V: Vfs + Clone>(
     let mut residuals = Vec::new();
     let mut legs = Vec::new();
     let mut bound_unrouted = BTreeSet::new();
-    for ((account, unit, entity, fund), cell) in balances {
-        let row = &chart.accounts()[&account];
-        let effective = chart
+    let effective_at_end = |account: VId| {
+        chart
             .account_effectivity(account)
             .unwrap_or_default()
-            .is_effective_at(end);
-        let inactive = !row.is_leaf || !effective;
+            .is_effective_at(end)
+    };
+    let inactive = |account: VId| !chart.accounts()[&account].is_leaf || !effective_at_end(account);
+    // Every account the map has to name, not only the first one found.
+    let unrouted = || -> BTreeSet<VId> {
+        balances
+            .iter()
+            .filter(|((account, ..), cell)| {
+                !routes.routes.contains_key(account)
+                    && !(inactive(*account) && cell.total.is_zero())
+            })
+            .map(|((account, ..), _)| *account)
+            .collect()
+    };
+    for (&(account, unit, entity, fund), cell) in &balances {
+        let row = &chart.accounts()[&account];
         // An account that became a summary closes the balance it kept.
-        let closable = effective && (row.is_leaf || chart.is_promoted(account));
+        let closable = effective_at_end(account) && (row.is_leaf || chart.is_promoted(account));
         if !closable && !cell.total.is_zero() {
-            return Ok(Err(unsupported(format!(
+            let mut refusal = unsupported(format!(
                 "nominal account {} has a nonzero fiscal-year balance at carrying value but is not a posting leaf effective at fiscal-year end",
                 row.code,
-            ))));
+            ));
+            if let Some(closed) = chart
+                .account_effectivity(account)
+                .unwrap_or_default()
+                .closed
+            {
+                refusal.fix = format!(
+                    "account {} takes no postings from {closed} on. Move its balance to an open account with an entry dated before that day (`fa post --intent <file>`), then prepare the close again",
+                    row.code
+                );
+            }
+            return Ok(Err(refusal));
         }
         let closes_to = match routes.routes.get(&account) {
             Some(destination) => *destination,
-            None if inactive && cell.total.is_zero() => {
+            None if inactive(account) && cell.total.is_zero() => {
                 let row =
                     match route_account(&chart, &book.units, account, true, Some(unit), end, false)
                     {
@@ -1508,10 +1739,30 @@ fn observe<V: Vfs + Clone>(
                 continue;
             }
             None => {
-                return Ok(Err(unsupported(format!(
-                    "nominal account {} has activity but no reviewed closing destination",
-                    row.code,
-                ))));
+                let missing = unrouted();
+                let mut codes: Vec<&str> = missing
+                    .iter()
+                    .map(|account| chart.accounts()[account].code.as_str())
+                    .collect();
+                codes.sort_unstable();
+                let message = format!(
+                    "nominal {} with activity but no reviewed closing destination: {}",
+                    if codes.len() == 1 {
+                        "account"
+                    } else {
+                        "accounts"
+                    },
+                    codes.join(", "),
+                );
+                return Ok(Err(map_refusal(
+                    db,
+                    book,
+                    &chart,
+                    request.fiscal_year,
+                    &routes.routes,
+                    missing,
+                    message,
+                )?));
             }
         };
         residuals.push(ClosingResidual {
@@ -1530,8 +1781,44 @@ fn observe<V: Vfs + Clone>(
         if cell.total.is_zero() {
             continue;
         }
+        let target = &chart.accounts()[&closes_to];
+        if !target.is_leaf || !effective_at_end(closes_to) {
+            let mut sources: Vec<&str> = balances
+                .iter()
+                .filter(|((account, ..), cell)| {
+                    !cell.total.is_zero() && routes.routes.get(account) == Some(&closes_to)
+                })
+                .map(|((account, ..), _)| chart.accounts()[account].code.as_str())
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            let message = format!(
+                "account {}, where {} {} to, {}",
+                target.code,
+                sources.join(", "),
+                if sources.len() == 1 {
+                    "closes"
+                } else {
+                    "close"
+                },
+                if target.is_leaf {
+                    format!("is not open on {end}")
+                } else {
+                    "is a summary account and takes no postings".to_string()
+                },
+            );
+            return Ok(Err(map_refusal(
+                db,
+                book,
+                &chart,
+                request.fiscal_year,
+                &routes.routes,
+                unrouted(),
+                message,
+            )?));
+        }
         if valued {
-            for balance in cell.buckets.into_values() {
+            for balance in cell.buckets.values().copied() {
                 if let Err(refusal) = append_pair(
                     &mut legs,
                     &chart,

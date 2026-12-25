@@ -11,6 +11,9 @@
 #    bead. Every row MUST cite a live (`open` or `in_progress`) `owner_bead` and
 #    an unexpired ISO date `expires_on` (`YYYY-MM-DD`). An unregistered,
 #    ownerless, closed-owner, or expired dead end fails `registry-check`.
+#    `shape` names the state in `crates/fa-cli/tests/operability/dead_ends.txt`
+#    that shows it; a row without one shows in every book. The search there
+#    tries every row, and fails when the dead end is gone and its row is not.
 
 schema_version = 1
 
@@ -86,6 +89,24 @@ known_good_steps = 2
 max_steps = 6
 description = "Re-enter a corrected invoice or bill after reversing the prior entry"
 
+[[required_task]]
+id = "correct_entry"
+known_good_steps = 1
+max_steps = 6
+description = "Reverse any entry the book holds"
+
+[[required_task]]
+id = "restate_closed_month"
+known_good_steps = 1
+max_steps = 6
+description = "Correct a closed month through a restatement case"
+
+[[required_task]]
+id = "verify_book"
+known_good_steps = 1
+max_steps = 6
+description = "Verify the whole book from its journal"
+
 [[final_by_design]]
 id = "locked_period_without_case"
 task = "close_month"
@@ -105,49 +126,28 @@ state_description = "A retired principal signing key cannot be reactivated or si
 plan_section = "§14.2"
 
 [[known_dead_end]]
-id = "fx_receipt_party_blocks_year_close"
-task = "close_year"
-accepted_state = "Foreign-currency receipt or revaluation copies party onto exchange gain/loss leg"
-owner_bead = "fa-r8zg.31"
-expires_on = "2027-01-31"
-reproduction_summary = "EUR invoice + receipt with realized FX difference -> fa close year-end refused"
-
-[[known_dead_end]]
 id = "unvalued_fx_blocks_functional_statements"
 task = "trial_balance_and_statements"
 accepted_state = "Foreign-currency entry posted without base valuation"
+shape = "euro_without_a_rate"
 owner_bead = "fa-r8zg.32"
 expires_on = "2027-01-31"
 reproduction_summary = "Foreign entry without rate -> functional trial balance and statements refused"
 
 [[known_dead_end]]
-id = "quantity_lot_blocks_functional_statements"
-task = "trial_balance_and_statements"
-accepted_state = "Entry with quantity lot (e.g. 10 SHARE beside cost)"
-owner_bead = "fa-r8zg.32"
-expires_on = "2027-01-31"
-reproduction_summary = "Share lot posting -> functional trial balance and statements refused"
-
-[[known_dead_end]]
 id = "bank_wording_mismatch_blocks_reconciliation"
 task = "reconcile_bank"
 accepted_state = "Bank statement line whose wording differs from ledger entry or pays multiple entries"
+shape = "bank_line_in_other_words"
 owner_bead = "fa-r8zg.34"
 expires_on = "2027-01-31"
 reproduction_summary = "Statement line with different memo or batch deposit -> no matching route"
 
 [[known_dead_end]]
-id = "rule_missing_account_cannot_withdraw"
-task = "withdraw_rule"
-accepted_state = "Active posting rule naming a nonexistent account"
-owner_bead = "fa-r8zg.37"
-expires_on = "2027-01-31"
-reproduction_summary = "Activated rule with invalid account -> derivation fails and rule cannot be withdrawn"
-
-[[known_dead_end]]
 id = "capability_event_breaks_offline_trace_and_procedure"
 task = "verify_trace_and_procedure_offline"
 accepted_state = "Capability issue/revoke or principal key event in traced range"
+shape = "capability_issued"
 owner_bead = "fa-r8zg.29"
 expires_on = "2027-01-31"
 reproduction_summary = "PolicyControl entry in range -> fa-verify report exits 8 on trace and procedure"
@@ -161,25 +161,19 @@ expires_on = "2027-01-31"
 reproduction_summary = "Closed month -> end-to-end RestatementCase reopen path pending completion"
 
 [[known_dead_end]]
-id = "shipped_chart_contra_blocks_depreciation"
-task = "depreciate_asset"
-accepted_state = "Book imported from shipped chart where contra account lacked credit normal side"
-owner_bead = "fa-r8zg.51"
+id = "revalued_invoice_cannot_be_reversed"
+task = "correct_entry"
+accepted_state = "Foreign-currency invoice whose open item carries a period-end revaluation"
+shape = "euro_revalued"
+owner_bead = "fa-pen1"
 expires_on = "2027-01-31"
-reproduction_summary = "us-gaap-smb 1590 imported without credit side -> depreciation schedule refused"
+reproduction_summary = "EUR invoice, fa fx revalue, fa reverse <invoice> -> refused until its valuation is zero, which takes an invented closing rate"
 
 [[known_dead_end]]
-id = "reversed_invoice_blocks_same_person_reentry"
-task = "reenter_reversed_document"
-accepted_state = "Invoice posted and reversed; same principal attempts to re-enter same invoice number"
-owner_bead = "fa-r8zg.38"
+id = "ended_expense_account_blocks_year_close"
+task = "close_year"
+accepted_state = "Income or expense account opened with an end date inside the year, holding an amount"
+shape = "account_opened_with_an_end"
+owner_bead = "fa-lgtf"
 expires_on = "2027-01-31"
-reproduction_summary = "Post invoice, reverse it, re-enter with same number -> blocked by idempotency key"
-
-[[known_dead_end]]
-id = "site_dimension_close_breaks_offline_verify"
-task = "verify_bundle_offline"
-accepted_state = "Year-end close with site, cell, route, contract, or vintage dimension on expense leg"
-owner_bead = "fa-r8zg.31"
-expires_on = "2027-01-31"
-reproduction_summary = "Kernel closes dimension IDs 13..=17; fa-verify lacked them in closing_entity"
+reproduction_summary = "fa chart open --closed 2025-02-01, post to the account in January, fa close year-end -> refused, and the month to correct is closed"

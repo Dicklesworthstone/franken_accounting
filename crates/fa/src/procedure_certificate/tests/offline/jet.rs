@@ -305,6 +305,9 @@ fn manual_vs_rule_exports_real_canon_populations_and_exact_share() {
     assert!(strict.report.findings.is_empty());
     let mut undo = reversal(&f, rule_entries[0], b"rule-origin-undo", 5);
     undo.origin = template(&f, manual, b"origin-only", 5).origin;
+    // The rule entry names its event and its inputs; the reversal derives
+    // nothing and enters no document.
+    undo.extensions.clear();
     let undo = post(&mut f, undo);
     let canceled = f.certify(&request(
         &f,

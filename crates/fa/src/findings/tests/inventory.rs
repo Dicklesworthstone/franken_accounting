@@ -52,6 +52,14 @@ fn finding_inventory_distinguishes_unrecorded_empty_and_populated_runs_after_reo
         all.runs.iter().map(|r| r.finding_count).collect::<Vec<_>>(),
         [0, 1]
     );
+    // The first run found nothing because the book had nothing to test.
+    assert_eq!(
+        all.runs.iter().map(|r| r.coverage).collect::<Vec<_>>(),
+        [
+            fa_journal::ProcedureRunOutcome::NotTested,
+            fa_journal::ProcedureRunOutcome::Tested
+        ]
+    );
     for (summary, run) in all.runs.iter().zip([empty, populated]) {
         assert_eq!(summary.certificate_digest, run.certificate_digest);
         assert_eq!(summary.recorded_at, run.recorded_at);

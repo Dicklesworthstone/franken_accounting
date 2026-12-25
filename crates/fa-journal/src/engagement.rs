@@ -26,6 +26,10 @@
 //!   `adjustment_pass` reason code (`reason_codes.toml`).
 //! - **File** (`s → s` on the Engagement, no extension) puts one document
 //!   the book holds, its one proof ref, in the engagement's workpaper index.
+//!   With extension 49 (`fa:engagement-procedure-run:v1`) it files a
+//!   procedure run by its retained certificate, and an `untested_procedure`
+//!   reason when the run had nothing to test and the auditor rests on it all
+//!   the same. Without that reason the documentation is not completed.
 //! - **Complete** (`Open → DocumentationComplete` on the Engagement)
 //!   journals the documentation completion once (extension 26
 //!   `fa:documentation-completion:v1`): the report release date and a
@@ -110,6 +114,12 @@ const RECORD_KEY_DOMAIN: &[u8] = b"fa:engagement-record-key:v1";
 #[cfg(test)]
 #[path = "engagement/carry_forward_tests.rs"]
 mod carry_forward_tests;
+mod procedure_run;
+
+pub use procedure_run::{
+    EngagementProcedureRun, ProcedureRunFiled, ProcedureRunInIndex, ProcedureRunOutcome,
+    UntestedReason, file_procedure_run,
+};
 
 /// The kind of engagement (Appendix A `Engagement.kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -732,6 +742,8 @@ pub struct EngagementView {
     pub carry_forwards: Vec<CarryForwardView>,
     /// The findings filed in the engagement's index, in filing order.
     pub findings: Vec<FindingInIndex>,
+    /// The procedure runs filed in the engagement's index, in filing order.
+    pub procedure_runs: Vec<ProcedureRunInIndex>,
 }
 
 /// A Lantern finding filed in an engagement's index (plan §11.12: the
@@ -1289,6 +1301,20 @@ pub(crate) fn is_lifecycle_control(entry: &fa_model::Entry, vid: VId) -> bool {
         )
         | (1 | 2, _, [], [TypedRef::Object(_) | TypedRef::Vertex(_)]) => {
             from == to && *reason_code == 0
+        }
+        (
+            1 | 2,
+            _,
+            [(fa_model::entry::ENGAGEMENT_PROCEDURE_RUN_EXTENSION, _)],
+            [TypedRef::Vertex(_)],
+        ) => {
+            from == to
+                && (*reason_code == 0
+                    || fa_registry::reason_codes::ReasonCodes::embedded().is_ok_and(|reasons| {
+                        reasons
+                            .get(procedure_run::REASON_SCOPE, *reason_code)
+                            .is_some()
+                    }))
         }
         (1, 3, [], []) => fa_registry::reason_codes::ReasonCodes::embedded()
             .is_ok_and(|reasons| reasons.get("adjustment_pass", *reason_code).is_some()),
@@ -2975,6 +3001,14 @@ pub async fn complete_documentation<V: asupersync::fs::Vfs + Clone>(
             )));
         }
     }
+    let unexplained = procedure_run::unexplained(db, vid)?;
+    if !unexplained.is_empty() {
+        txn.abort();
+        return Ok(Err(procedure_run::reason_missing(
+            engagement,
+            &unexplained,
+        )?));
+    }
     if record.validate().is_err() {
         txn.abort();
         return Ok(Err(usage(
@@ -3677,6 +3711,9 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     let mut workpapers = Vec::new();
     let mut carry_forwards = Vec::new();
     let mut findings = Vec::new();
+    let mut procedure_runs = Vec::new();
+    // Every record that files a run: a run and its reason can be two.
+    let mut procedure_records = Vec::new();
     let mut documentation: Option<CompletionView> = None;
     for (record, entry, recorded_at, from, to) in records_into(db, vid, seq)? {
         let Some(ControlPayload::LifecycleTransition {
@@ -3778,6 +3815,18 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     added_after_completion: f == complete,
                 });
             }
+            (f, t)
+                if f == t && (f == open || f == complete) && procedure_run::files_a_run(&entry) =>
+            {
+                procedure_run::enter(
+                    &mut procedure_runs,
+                    &entry,
+                    record,
+                    recorded_at,
+                    f == complete,
+                )?;
+                procedure_records.push((recorded_at, f == complete));
+            }
             (f, t) if f == t && (f == open || f == complete) => {
                 let Some(proposal) = proposal_record(&entry)? else {
                     return Err(KernelError::Corrupt(format!(
@@ -3858,7 +3907,9 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     .iter()
                     .map(|f: &FindingInIndex| (f.filed_at, f.added_after_completion)),
             )
+            .chain(procedure_records)
             .any(|(at, after)| completed_at.is_some_and(|c| at > c) != after)
+        || (completed_at.is_some() && procedure_runs.iter().any(procedure_run::stands_unexplained))
     {
         return Err(KernelError::Corrupt(format!(
             "engagement `{}`: its documentation completion disagrees with its records",
@@ -3894,6 +3945,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         documentation,
         carry_forwards,
         findings,
+        procedure_runs,
     })
 }
 
@@ -4871,6 +4923,7 @@ mod tests {
             documentation: None,
             carry_forwards: Vec::new(),
             findings: Vec::new(),
+            procedure_runs: Vec::new(),
         }
     }
 

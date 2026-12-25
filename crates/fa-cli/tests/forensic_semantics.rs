@@ -1540,6 +1540,62 @@ fn an_untested_procedure_is_never_printed_as_clean() {
         .filter_map(Json::as_str)
         .collect();
     assert_eq!(counted, untested);
+
+    // A recorded run keeps saying so, wherever it is read again.
+    let record = ["finding", "record", "graph.related_party_exposure"];
+    let recorded = ok(&f.book, &record);
+    assert_eq!(integer(data(&recorded), "finding_count"), 0);
+    let coverage = data(&recorded).get("coverage").expect("coverage");
+    assert_eq!(text(coverage, "outcome"), "not_tested");
+    let certificate = format!("C:{}", text(data(&recorded), "certificate"));
+    let list = ["finding", "list", "--certificate", &certificate];
+    let listed = ok(&f.book, &list);
+    assert_eq!(data(&listed).get("coverage"), Some(coverage));
+    ok(&f.book, &["finding", "record", "jet.round_amounts"]);
+    let runs = ok(&f.book, &["finding", "runs"]);
+    let stated: Vec<(&str, &str)> = rows(data(&runs), "runs")
+        .iter()
+        .map(|run| (text(run, "procedure"), text(run, "coverage")))
+        .collect();
+    assert_eq!(
+        stated,
+        [
+            ("graph.related_party_exposure", "not_tested"),
+            ("jet.round_amounts", "tested"),
+        ]
+    );
+    for args in [&record[..], &list] {
+        let shown = human(&f.book, args);
+        assert!(shown.contains(": nothing to test"), "{shown}");
+        assert!(shown.contains("Nothing was tested: "), "{shown}");
+        assert!(shown.contains("fa party relate"), "{shown}");
+        assert!(!shown.contains("0 finding(s)"), "{shown}");
+    }
+    let shown = human(&f.book, &["finding", "runs"]);
+    assert!(
+        shown.contains("graph.related_party_exposure v2: nothing to test"),
+        "{shown}"
+    );
+    // So does the working paper made from it.
+    for (format, told) in [
+        ("md", "This run had nothing to test."),
+        ("jsonl", "\"event\":\"coverage\",\"outcome\":\"not_tested\""),
+    ] {
+        let exported = ok(
+            &f.book,
+            &[
+                "finding",
+                "export",
+                "--certificate",
+                &certificate,
+                "--export-format",
+                format,
+            ],
+        );
+        let content = text(data(&exported), "content");
+        assert!(content.contains(told), "{format}: {content}");
+        assert!(!content.contains("No observations"), "{content}");
+    }
 }
 
 /// fa-r8zg.42: `--power` plants test schemes in memory and says how many the
@@ -1637,4 +1693,117 @@ fn the_default_ponzi_window_is_reported_as_partly_tested() {
     );
     assert!(rows(coverage, "missing").is_empty());
     assert!(human(&f.book, &args).contains("(partly tested)"));
+}
+
+const TESTED: u8 = 0;
+const NOT_TESTED: u8 = 1;
+
+/// The bytes a certificate's output ends with when no threshold card is cited,
+/// written out by hand: how many records of each kind there were, the outcome,
+/// and each kind of which one was needed and none was there.
+fn stated_coverage(examined: &[(u8, u64)], outcome: u8, missing: &[u8]) -> Vec<u8> {
+    let mut w = fa_model::Writer::new();
+    w.u8(0);
+    w.u32(u32::try_from(examined.len()).unwrap());
+    for (kind, count) in examined {
+        w.u8(*kind).u64(*count);
+    }
+    w.u8(outcome);
+    w.u32(u32::try_from(missing.len()).unwrap());
+    for kind in missing {
+        w.u8(*kind).u64(1).u64(0);
+    }
+    w.u32(0);
+    w.finish().unwrap()
+}
+
+/// `certificate` with another end of its output, in the output format
+/// `version`, with its lengths and its digest repaired.
+fn with_coverage(certificate: &[u8], stated: &[u8], version: u8, instead: &[u8]) -> Vec<u8> {
+    let decoded = fa::procedure_certificate::ProcedureCertificate::decode(certificate).unwrap();
+    let mut output = decoded
+        .output()
+        .strip_suffix(stated)
+        .expect("the output ends with the coverage the run stated")
+        .to_vec();
+    let format = b"fa:procedure-output:v2";
+    assert_eq!(&output[4..4 + format.len()], format);
+    output[4 + format.len() - 1] = version;
+    output.extend_from_slice(instead);
+    // The output is the last field in front of the digest.
+    let start = certificate.len() - 32 - decoded.output().len() - 4;
+    let mut body = certificate[..start].to_vec();
+    body.extend_from_slice(&u32::try_from(output.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&output);
+    let digest = fa_model::domain_digest(b"fa:procedure-certificate-digest:v1", &[&body]);
+    body.extend_from_slice(&digest);
+    body
+}
+
+/// fa-r8zg.42: a certificate says whether its procedure had anything to test.
+/// One issued before that still replays to its own bytes, is shown as
+/// "coverage not recorded", and a repaired hash does not turn a run that
+/// tested nothing into one that did.
+#[test]
+fn certificates_issued_before_coverage_still_replay() {
+    let f = invested();
+    for (procedure, outcome, stated) in [
+        (
+            "jet.round_amounts",
+            "tested",
+            stated_coverage(&[(1, 1)], TESTED, &[]),
+        ),
+        (
+            "graph.related_party_exposure",
+            "not_tested",
+            stated_coverage(&[(1, 1), (10, 0)], NOT_TESTED, &[10]),
+        ),
+    ] {
+        let path = f.dir.join(format!("{procedure}.cert"));
+        let path = path.to_str().unwrap();
+        let (code, events) = run_events(
+            &f.book,
+            &["procedure", "run", procedure, "--certificate-out", path],
+        );
+        assert_eq!(code, 0, "{events:?}");
+        let issued = events
+            .iter()
+            .find(|event| text(event, "event") == "procedure_run")
+            .expect("the certified run");
+        let coverage = data(issued).get("coverage").expect("coverage");
+        assert_eq!(text(coverage, "outcome"), outcome);
+        assert_eq!(
+            ok(&f.book, &["replay", path]).get("data"),
+            issued.get("data")
+        );
+
+        let bytes = std::fs::read(path).unwrap();
+        let older = with_coverage(&bytes, &stated, b'1', &[]);
+        let older_path = f.dir.join(format!("{procedure}.older.cert"));
+        std::fs::write(&older_path, &older).unwrap();
+        let older_path = older_path.to_str().unwrap();
+        let replayed = ok(&f.book, &["replay", older_path]);
+        assert_eq!(data(&replayed).get("coverage"), Some(&Json::Null));
+        for field in ["findings", "population", "inputs_digest", "findings_digest"] {
+            assert_eq!(
+                data(&replayed).get(field),
+                data(issued).get(field),
+                "{field}"
+            );
+        }
+        let status = ok(&f.book, &["certificate", "status", older_path]);
+        assert_eq!(text(data(&status), "status"), "Current");
+        let shown = human(&f.book, &["replay", older_path]);
+        assert!(shown.contains("coverage not recorded"), "{shown}");
+        assert!(!shown.contains("Nothing was tested"), "{shown}");
+
+        if outcome == "not_tested" {
+            let claim = stated_coverage(&[(1, 1), (10, 1)], TESTED, &[]);
+            let forged = with_coverage(&bytes, &stated, b'2', &claim);
+            let forged_path = f.dir.join(format!("{procedure}.forged.cert"));
+            std::fs::write(&forged_path, &forged).unwrap();
+            let (code, refused) = run(&f.book, &["replay", forged_path.to_str().unwrap()]);
+            assert_eq!(code, 8, "{}", refused.render());
+        }
+    }
 }

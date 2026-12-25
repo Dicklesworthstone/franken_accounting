@@ -7,6 +7,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::document;
+use crate::filing_tieout;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
@@ -843,14 +844,20 @@ fn liquidity_summary(out: &super::Out, scope: &fa_lantern::solvency::UnitCashFlo
 }
 
 /// What a run tested: its outcome, the records it had by kind, and for a run
-/// that tested nothing or only a part, why and what to add.
-fn coverage_json(coverage: &fa_lantern::coverage::ProcedureCoverageReport) -> Json {
+/// that tested nothing or only a part, why and what to add. Null for a run
+/// from a certificate issued before runs stated it.
+pub(crate) fn coverage_json(run: &fa_lantern::ProcedureRun) -> Json {
     use fa_lantern::coverage::CoverageOutcome;
+    let Some(coverage) = &run.coverage else {
+        return Json::Null;
+    };
     let count = |n: u64| Json::Int(i128::from(n));
     let (missing, limits) = match &coverage.outcome {
         CoverageOutcome::Tested => (&[][..], &[][..]),
         CoverageOutcome::NotTested { missing } => (missing.as_slice(), &[][..]),
-        CoverageOutcome::PartlyTested { limits } => (&[][..], limits.as_slice()),
+        CoverageOutcome::PartlyTested { missing, limits } => {
+            (missing.as_slice(), limits.as_slice())
+        }
     };
     obj(vec![
         ("outcome", s(coverage.label())),
@@ -1024,10 +1031,7 @@ pub(crate) fn emit_run(
         ("parameters_digest", s(hex(&run.parameters_digest))),
         ("inputs_digest", s(hex(&run.inputs_digest))),
         ("population", Json::Int(i128::from(run.population))),
-        (
-            "coverage",
-            run.coverage.as_ref().map_or(Json::Null, coverage_json),
-        ),
+        ("coverage", coverage_json(run)),
         ("calibration", s(run.calibration.human_line())),
         ("power", power.map_or(Json::Null, |(_, json)| json)),
         (
@@ -1113,6 +1117,28 @@ fn procedure_command(
             "--certificate-out requires exactly one new file path",
             "fa procedure run jet.round_amounts --certificate-out run.cert --json",
         ));
+    }
+    if sub == Some("run")
+        && args
+            .positional
+            .get(2)
+            .is_some_and(|id| id == filing_tieout::PROCEDURE)
+    {
+        if let Some(extra) = args.positional.get(3) {
+            return Err(usage(format!("unexpected argument `{extra}`"), example));
+        }
+        return filing_tieout::run(ctx, args).map(Ok);
+    }
+    for flag in filing_tieout::FLAGS {
+        if args.flag(flag).is_some() {
+            return Err(usage(
+                format!(
+                    "{flag} applies to `procedure run {}`",
+                    filing_tieout::PROCEDURE
+                ),
+                filing_tieout::EXAMPLE,
+            ));
+        }
     }
     if args.flag("--output").is_some() && sub != Some("calibrate") {
         return Err(usage(
@@ -1498,11 +1524,7 @@ fn procedure_command(
                     out,
                     args,
                     artifact,
-                    if threshold_card.is_some() {
-                        "fa:procedure-output:v2"
-                    } else {
-                        "fa:procedure-output:v1"
-                    },
+                    "fa:procedure-output:v2",
                     &bytes,
                     &retained,
                 );

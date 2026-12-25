@@ -21,8 +21,9 @@
 //!   names, else `{cite}` (the prose).
 //! - `fix.command` is the first `fa …` command the instance fix names that
 //!   parses against `verbs.toml` — a known verb or alias, subcommand and
-//!   flags, no placeholder — with `argv` its tokens after `fa`; both null
-//!   when the fix names none, and `fix.text` (the prose) is the next step.
+//!   flags, no placeholder, not a bare verb that needs input (`fa post`) —
+//!   with `argv` its tokens after `fa`; both null when the fix names none,
+//!   and `fix.text` (the prose) is the next step.
 //!   Parsing is not success: the command may still need values the book
 //!   decides.
 //! - `fix.rerun_with` are the arguments that, added to the refused command,
@@ -302,7 +303,8 @@ fn is_prose(word: &str) -> bool {
 }
 
 /// `line` as argv after `fa` when it is one parseable `fa` command with no
-/// placeholder.
+/// placeholder. A bare `fa post` in a text names the verb; it is not a
+/// command anybody can run, so it is left out.
 fn parse(reg: &Registry, line: &str) -> Option<Vec<String>> {
     let tokens = split(line);
     let (first, rest) = tokens.split_first()?;
@@ -326,6 +328,9 @@ fn parse(reg: &Registry, line: &str) -> Option<Vec<String>> {
         .chain(&parsed.switches)
         .all(|f| global(f) || verb.accepts(f))
     {
+        return None;
+    }
+    if reg.lacks_input(&positional, parsed.flags.keys().chain(&parsed.switches)) {
         return None;
     }
     Some(rest.to_vec())
@@ -399,13 +404,13 @@ mod tests {
     fn commands_are_found_in_backticks_and_bare_prose() {
         let found = commands_in(
             reg(),
-            "fa chart list --json to find the account, or fa chart import to add it",
+            "fa chart list --json to find the account, or fa chart import chart.json to add it",
         );
         assert_eq!(
             found,
             vec![
                 vec!["chart".to_string(), "list".into(), "--json".into()],
-                vec!["chart".to_string(), "import".into()],
+                vec!["chart".to_string(), "import".into(), "chart.json".into()],
             ]
         );
         assert_eq!(
@@ -435,6 +440,55 @@ mod tests {
             "`fa post --intent {file}`",
         ] {
             assert!(commands_in(reg(), text).is_empty(), "{text}");
+        }
+    }
+
+    /// An agent runs what a refusal offers it. A verb without the input it
+    /// needs is a name, not a next step.
+    #[test]
+    fn a_command_without_the_input_it_needs_is_not_offered() {
+        for text in [
+            "`fa post`",
+            "`fa post --json`",
+            "`fa invoice`",
+            "fa document add",
+            "`fa document hold place`",
+            "`fa chart import`",
+            "`fa entry show`",
+        ] {
+            assert!(commands_in(reg(), text).is_empty(), "{text}");
+        }
+        for (text, argv) in [
+            ("`fa period list --json`", "period list --json"),
+            ("fa sweep now", "sweep now"),
+            ("`fa verify accumulator`", "verify accumulator"),
+            ("`fa entry show 00ab`", "entry show 00ab"),
+            ("`fa period open FY2026-P03`", "period open FY2026-P03"),
+            (
+                "`fa checkpoint create --grant witness`",
+                "checkpoint create --grant witness",
+            ),
+            (
+                "`fa procedure run jet.round_amounts`",
+                "procedure run jet.round_amounts",
+            ),
+        ] {
+            let words: Vec<String> = argv.split(' ').map(str::to_string).collect();
+            assert_eq!(commands_in(reg(), text), vec![words], "{text}");
+        }
+        // No verb's own example is taken for a bare name.
+        for verb in &reg().verbs {
+            let words = split(&verb.example);
+            let given = args::parse(&words[1..], &reg().value_flags(), &reg().switches())
+                .expect("an example parses");
+            assert!(
+                !reg().lacks_input(
+                    &reg().expand_alias(&given.positional),
+                    given.flags.keys().chain(&given.switches)
+                ),
+                "{}",
+                verb.example
+            );
         }
     }
 

@@ -12,14 +12,15 @@ use fa_time::{DateDay, PeriodState, PeriodTransition};
 use fgdb_types::VId;
 
 use crate::args::{Args, UsageError};
+use crate::fx::strict_object;
 use crate::json::{self, Json, obj, s};
 use crate::recurring::scheduled;
 use crate::templates;
 
 use super::{
     Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, approve_any_review_bytes,
-    confirm_plan_digest, date_flag, hex, kind_name, operator_command, parse_digest, parse_json,
-    parse_vid, period_plan_only, quoted_argument, read_plan_bytes, read_review_bytes,
+    confirm_plan_digest, date_flag, hex, kind_name, operator_command, optional_str, parse_digest,
+    parse_json, parse_vid, period_plan_only, quoted_argument, read_plan_bytes, read_review_bytes,
     registered_unit_code, render_amount, req_str, unhandled, usage, verify_confirm_plan,
     write_post_plan,
 };
@@ -205,6 +206,12 @@ fn parse_chart_specs_fail(
     units: &fa_money::UnitRegistry,
 ) -> Result<Vec<AccountSpec>, Fail> {
     let doc = parse_json(path, text)?;
+    strict_object(
+        &doc,
+        &["accounts", "template", "version", "description"],
+        "chart",
+        "a chart is {\"accounts\": [{\"code\": \"1000\", \"name\": \"Cash\", \"type\": \"Asset\", \"unit\": \"USD\"}]}, optionally with template, version and description",
+    )?;
     let rows = doc.get("accounts").and_then(Json::as_arr).ok_or_else(|| {
         usage(
             "chart: `accounts` must be an array",
@@ -214,8 +221,27 @@ fn parse_chart_specs_fail(
     let mut accounts = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let what = format!("accounts[{i}]");
+        strict_object(
+            row,
+            &[
+                "code",
+                "name",
+                "type",
+                "unit",
+                "leaf",
+                "parent",
+                "normal_balance",
+                "normal_balance_reason",
+                "lower_bound",
+                "upper_bound",
+                "limit_scope",
+                "roles",
+            ],
+            &what,
+            "an account has code and type, and may have name, unit, leaf, parent, normal_balance, normal_balance_reason, lower_bound, upper_bound, limit_scope and roles; a summary account says \"leaf\": false",
+        )?;
         let code = req_str(row, "code", &what)?;
-        let name = row.get("name").and_then(Json::as_str).unwrap_or(code);
+        let name = optional_str(row, "name", &what)?.unwrap_or(code);
         let type_name = req_str(row, "type", &what)?;
         let account_type = AccountType::ALL
             .iter()
@@ -240,8 +266,17 @@ fn parse_chart_specs_fail(
                 ));
             }
         };
-        let is_leaf = row.get("leaf").and_then(Json::as_bool).unwrap_or(true);
-        let unit_policy = match row.get("unit").and_then(Json::as_str) {
+        let is_leaf = match row.get("leaf") {
+            None | Some(Json::Null) => true,
+            Some(Json::Bool(leaf)) => *leaf,
+            Some(_) => {
+                return Err(usage(
+                    format!("{what}: `leaf` must be true or false"),
+                    "leaf: false (a summary account; omit it for an account that takes postings)",
+                ));
+            }
+        };
+        let unit_policy = match optional_str(row, "unit", &what)? {
             None | Some("any") => UnitPolicy::AnyUnit,
             Some("any-currency") => UnitPolicy::AnyCurrency,
             Some("base") => UnitPolicy::Single(base_unit),
@@ -252,7 +287,7 @@ fn parse_chart_specs_fail(
                 )
             })?),
         };
-        let parent_code = row.get("parent").and_then(Json::as_str).map(str::to_string);
+        let parent_code = optional_str(row, "parent", &what)?.map(str::to_string);
         // Balance bounds (plan §5.4–5.5): exact decimals in the
         // account's single unit and its normal-balance sign.
         let bound = |key: &str| -> Result<Option<i128>, Fail> {

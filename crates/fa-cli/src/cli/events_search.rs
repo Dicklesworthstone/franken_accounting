@@ -13,12 +13,30 @@ use super::{
     reject_future_whole_book_prefix, render_amount, s, unhandled, usage,
 };
 
-pub(super) fn event_summary_json(ev: &fa_journal::EventRow) -> Json {
+/// The codes of the legal entities among `ev`'s participants, ascending: the
+/// companies the event happened to.
+fn event_entities<'a>(ev: &fa_journal::EventRow, rea: &'a fa_journal::ReaSnapshot) -> Vec<&'a str> {
+    let mut codes: Vec<&str> = ev
+        .spec
+        .participants
+        .iter()
+        .filter_map(|vid| rea.legal_entities.get(vid))
+        .map(|entity| entity.code.as_str())
+        .collect();
+    codes.sort_unstable();
+    codes
+}
+
+pub(super) fn event_summary_json(ev: &fa_journal::EventRow, rea: &fa_journal::ReaSnapshot) -> Json {
     obj(vec![
         ("vid", s(format!("{:032x}", ev.vid.0))),
         ("code", s(&ev.spec.code)),
         ("kind", s(ev.spec.kind.name())),
         ("occurred_on", s(ev.spec.occurred_on.render())),
+        (
+            "entities",
+            Json::Arr(event_entities(ev, rea).into_iter().map(s).collect()),
+        ),
         ("event_digest", s(hex(&ev.event_digest))),
         ("recorded_at", Json::Int(i128::from(ev.created_at.0))),
     ])
@@ -47,7 +65,11 @@ pub(crate) fn find_event<'a>(
     }
 }
 
-fn event_detail_json(ev: &fa_journal::EventRow, book: &Book) -> Result<Json, Fail> {
+fn event_detail_json(
+    ev: &fa_journal::EventRow,
+    rea: &fa_journal::ReaSnapshot,
+    book: &Book,
+) -> Result<Json, Fail> {
     let seal_key = &book.context().seal_key;
     let units = &book.context().units;
     let description = ev
@@ -103,6 +125,10 @@ fn event_detail_json(ev: &fa_journal::EventRow, book: &Book) -> Result<Json, Fai
         ("kind", s(ev.spec.kind.name())),
         ("occurred_on", s(ev.spec.occurred_on.render())),
         ("description", s(description)),
+        (
+            "entities",
+            Json::Arr(event_entities(ev, rea).into_iter().map(s).collect()),
+        ),
         ("participants", Json::Arr(participants)),
         ("resources", Json::Arr(resources)),
         ("evidence", Json::Arr(evidence)),
@@ -450,6 +476,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "--kind",
                 "--occurred-on",
                 "--description",
+                "--entity",
                 "--effective",
                 "--key",
             ] {
@@ -516,6 +543,12 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 if !participants.contains(&p_vid) {
                     participants.push(p_vid);
+                }
+            }
+            if let Some(entity) = args.flag("--entity") {
+                let company = book.event_company(who, &capability, entity)??;
+                if !participants.contains(&company) {
+                    participants.push(company);
                 }
             }
             participants.sort_unstable_by_key(|v| v.0);
@@ -690,7 +723,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa event list --book <dir> --json",
                 )
             })?;
-            let detail = event_detail_json(ev_row, &book)?;
+            let detail = event_detail_json(ev_row, &rea, &book)?;
             ctx.out.event(
                 "event_shown",
                 vec![("detail", detail)],
@@ -734,7 +767,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .then_with(|| a.spec.code.cmp(&b.spec.code))
                     .then_with(|| a.vid.cmp(&b.vid))
             });
-            let items: Vec<Json> = rows.iter().map(|r| event_summary_json(r)).collect();
+            let items: Vec<Json> = rows.iter().map(|r| event_summary_json(r, &rea)).collect();
             let human = if rows.is_empty() {
                 format!("0 events at {}", rea.known_at.0)
             } else {

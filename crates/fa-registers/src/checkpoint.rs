@@ -1030,14 +1030,24 @@ fn known_at_read_folds_from_nearest_checkpoint() {
         .expect("first advance publishes checkpoint 1");
     assert_eq!(adv1.fold.entries, 12);
 
+    // Remove the mutable register state before the target coordinate. A
+    // retained snapshot keeps showing state that is deleted after it, so only
+    // this order makes the historical read below use the checkpoint chain
+    // plus the exact delta tail.
+    let mut drop_state = WriteBatch::new(relation::IN_PERIOD);
+    drop_state.delete_vertex(crate::maintainer::state_vid(f.book.book_id, PERIOD));
+    f.runtime
+        .block_on(f.db.write(&ctx.commit(), drop_state))
+        .expect("drop mutable state");
+
     // Post 3 more entries and record our target historical known-at coordinate.
     for i in 0..3 {
         f.post_expense(2_000 + i, &format!("mid-tail-{i}"));
     }
     let target_seq = f.db.frontier().expect("target frontier");
 
-    // Post 5 more entries and publish a second checkpoint after target_seq so
-    // latest_before must walk back from cp2 to cp1.
+    // Post 5 more entries and advance again. The advance publishes a second
+    // checkpoint after target_seq, chained to the first.
     for i in 0..5 {
         f.post_expense(3_000 + i, &format!("after-target-{i}"));
     }
@@ -1045,30 +1055,14 @@ fn known_at_read_folds_from_nearest_checkpoint() {
         .runtime
         .block_on(crate::maintainer::advance(&mut f.db, &ctx, &f.book, PERIOD))
         .expect("second advance");
-    let cp2_through = adv2.through;
-    let mut cp2_batch = WriteBatch::new(relation::IN_PERIOD);
-    let cp2 = stage(
-        &f.db,
-        &ctx.query(),
-        &f.book,
-        &mut cp2_batch,
-        cp2_through,
-        &adv2.fold,
-        false,
-    )
-    .expect("stage cp2");
+    assert_eq!(adv2.recovered_from, Some(cp1.through));
+    assert_eq!(adv2.fold.entries, 20);
+    let cp2 = load_latest(&f.db, &ctx.query(), &f.book, PERIOD, adv2.published_at)
+        .expect("load cp2")
+        .expect("second advance publishes checkpoint 2");
+    assert_eq!(Some(cp2.reference()), adv2.checkpoint);
+    assert!(cp2.through > target_seq);
     assert_eq!(cp2.previous, Some(cp1));
-    f.runtime
-        .block_on(f.db.write(&ctx.commit(), cp2_batch))
-        .expect("publish cp2");
-
-    // Remove mutable register state so historical known-at reads MUST serve
-    // directly from the immutable checkpoint chain plus exact delta tail.
-    let mut drop_state = WriteBatch::new(relation::IN_PERIOD);
-    drop_state.delete_vertex(crate::maintainer::state_vid(f.book.book_id, PERIOD));
-    f.runtime
-        .block_on(f.db.write(&ctx.commit(), drop_state))
-        .expect("drop mutable state");
 
     let accounts = fa_journal::genesis::list_accounts(&f.db).expect("accounts");
     // 1. Mid-history known-at read folds ONLY the 3 tail entries after cp1 (not all 15).
@@ -1091,7 +1085,7 @@ fn known_at_read_folds_from_nearest_checkpoint() {
     );
 
     // 2. Exact checkpoint-frontier read (where cp1 was published at created_at > cp1.through)
-    //    also resolves cp1 with 0 tail entries decoded.
+    //    walks back from cp2 to cp1 and decodes 0 tail entries.
     let at_cp1 = crate::maintainer::fold_at_with_context(
         &f.db,
         &ctx.query(),
@@ -1336,7 +1330,24 @@ fn crash_before_publication_keeps_previous() {
         .expect("previous checkpoint still authoritative");
     assert_eq!(latest_after_crash, expected_cp1);
 
+    // A reopened database has not loaded the commits after the last
+    // publication. The read says so instead of answering without them.
     let accounts = fa_journal::genesis::list_accounts(&reopened).expect("accounts");
+    assert_eq!(
+        crate::maintainer::fold_at_with_context(
+            &reopened,
+            &ctx2.query(),
+            &book,
+            PERIOD,
+            &accounts,
+            before_crash,
+        )
+        .expect("read before the tail is loaded"),
+        None
+    );
+    runtime
+        .block_on(reopened.ensure_delta_window(&ctx2.commit(), cp1.through))
+        .expect("load the tail after the previous publication");
     let served = crate::maintainer::fold_at_with_context(
         &reopened,
         &ctx2.query(),
@@ -1346,7 +1357,9 @@ fn crash_before_publication_keeps_previous() {
         before_crash,
     )
     .expect("fold_at_with_context after crash")
-    .expect("served from previous checkpoint + tail");
+    .expect("served from the previous publication + tail");
+    assert_eq!(served.served_at, cp1.through);
+    assert_eq!(served.tail_entries, 2);
     assert_eq!(
         served.fold,
         crate::fold_period(&reopened, &book, PERIOD).expect("truth")

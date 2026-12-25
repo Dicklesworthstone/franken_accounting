@@ -2246,6 +2246,10 @@ pub const MAX_FILING_UNITS: usize = 4_096;
 pub const MAX_FILING_FACTS: usize = 262_144;
 /// Maximum explicit/typed dimensions per context.
 pub const MAX_FILING_DIMENSIONS_PER_CONTEXT: usize = 32;
+/// How many inline facts may be open at once. The text inside belongs to every
+/// one of them, so the memory a filing needs grows with this depth; a real
+/// annual report reaches four.
+const MAX_FILING_NESTED_FACTS: usize = 16;
 
 /// Whether a parsed filing was an XBRL 2.1 instance XML, Inline XBRL (XHTML),
 /// or CSV with a declared layout.
@@ -2383,12 +2387,6 @@ impl FilingValue {
     pub fn format_exact(self) -> String {
         format_exact_decimal(self.mantissa, self.scale)
     }
-
-    /// Exact numerical equality across different scales (e.g. `100.00 == 100`).
-    pub fn numerically_equal(self, other: Self) -> Result<bool, FormatError> {
-        let (a, b, _) = align_filing_values(self, other)?;
-        Ok(a == b)
-    }
 }
 
 /// One readable fact from a real XBRL 2.1 or Inline XBRL filing.
@@ -2420,8 +2418,10 @@ pub struct UnreadableFact {
     pub location: FilingLocation,
 }
 
-/// Two facts in the same filing for the same `(concept, context_ref, unit_ref)`
-/// that state numerically conflicting values.
+/// Two facts of one filing for the same concept, context and unit whose numbers
+/// cannot both be right. A filing often repeats a number at a coarser rounding
+/// (`169,674` thousand in a table, `169.7` million in the text); that is not a
+/// conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictingRepeat {
     pub concept: String,
@@ -2483,6 +2483,96 @@ fn align_filing_values(a: FilingValue, b: FilingValue) -> Result<(i128, i128, u8
             })
     };
     Ok((scale_up(a)?, scale_up(b)?, scale))
+}
+
+/// A number as a filing states it: rounded to the place `decimals` names.
+#[derive(Clone, Copy)]
+struct StatedNumber {
+    value: FilingValue,
+    decimals: FilingDecimals,
+    location: FilingLocation,
+}
+
+impl StatedNumber {
+    /// Can both be one exact number, each rounded to its own place? This is
+    /// XBRL's rule for consistent duplicates: the intervals
+    /// `value ± 0.5 * 10^(-decimals)`, ends included, have a point in common,
+    /// and numbers stated to the same place are equal.
+    fn restates(self, other: Self) -> Result<bool, FormatError> {
+        let (a, b, scale) = align_filing_values(self.value, other.value)?;
+        let distance = a.abs_diff(b);
+        if distance == 0 || self.decimals == other.decimals {
+            return Ok(distance == 0);
+        }
+        // `2 * distance <= 10^(-decimals) + 10^(-other.decimals)`, counted in
+        // steps of the common scale. A place finer than that scale adds less
+        // than one step to the right side, which cannot reach the next whole
+        // number.
+        let mut reach = 0u128;
+        for decimals in [self.decimals, other.decimals] {
+            let FilingDecimals::Finite(place) = decimals else {
+                continue;
+            };
+            let Ok(zeros) = u32::try_from(i32::from(scale) - place) else {
+                continue;
+            };
+            // 10^39 is more than twice the largest distance of two i128s.
+            let Some(step) = 10u128.checked_pow(zeros) else {
+                return Ok(true);
+            };
+            reach = reach.saturating_add(step);
+        }
+        Ok(distance <= reach / 2)
+    }
+}
+
+/// The numbers a filing has stated so far for each concept, context and unit:
+/// the first one at every place it was rounded to, and the repeats that
+/// contradict one of them.
+#[derive(Default)]
+struct StatedNumbers {
+    seen: BTreeMap<(String, String, Option<String>), Vec<StatedNumber>>,
+    conflicts: Vec<ConflictingRepeat>,
+}
+
+impl StatedNumbers {
+    fn record(&mut self, fact: &FilingFact) -> Result<(), FormatError> {
+        let Some(value) = fact.value else {
+            return Ok(());
+        };
+        let number = StatedNumber {
+            value,
+            // A number without `decimals` states every digit.
+            decimals: fact.decimals.unwrap_or(FilingDecimals::Inf),
+            location: fact.location,
+        };
+        let stated = self
+            .seen
+            .entry((
+                fact.concept.clone(),
+                fact.context_ref.clone(),
+                fact.unit_code.clone(),
+            ))
+            .or_default();
+        for first in stated.iter() {
+            if !first.restates(number)? {
+                self.conflicts.push(ConflictingRepeat {
+                    concept: fact.concept.clone(),
+                    context_ref: fact.context_ref.clone(),
+                    unit_ref: fact.unit_ref.clone(),
+                    first_location: first.location,
+                    first_value: first.value,
+                    second_location: number.location,
+                    second_value: number.value,
+                });
+                return Ok(());
+            }
+        }
+        if stated.iter().all(|first| first.decimals != number.decimals) {
+            stated.push(number);
+        }
+        Ok(())
+    }
 }
 
 /// Compare a filed fact value against an exact book value using ONLY the
@@ -2621,32 +2711,29 @@ fn unescape_xml_entities(input: &str) -> String {
         };
         let entity = &rest[..semi];
         rest = &rest[semi + 1..];
-        match entity {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            "nbsp" => out.push(' '),
-            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                if let Ok(cp) = u32::from_str_radix(&entity[2..], 16)
-                    && let Some(ch) = char::from_u32(cp)
-                {
-                    out.push(ch);
-                }
-            }
-            _ if entity.starts_with('#') => {
-                if let Ok(cp) = entity[1..].parse::<u32>()
-                    && let Some(ch) = char::from_u32(cp)
-                {
-                    out.push(ch);
-                }
-            }
-            _ => {
-                out.push('&');
-                out.push_str(entity);
-                out.push(';');
-            }
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix('#')
+                .and_then(|number| match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => number.parse().ok(),
+                })
+                .and_then(char::from_u32),
+        };
+        // An unknown reference stays as it is written: a number around it is
+        // then unreadable, not a different number.
+        if let Some(ch) = decoded {
+            out.push(ch);
+        } else {
+            out.push('&');
+            out.push_str(entity);
+            out.push(';');
         }
     }
     out.push_str(rest);
@@ -2821,7 +2908,8 @@ fn tokenize_filing_xml(xml: &str) -> Result<Vec<XmlToken>, FormatError> {
             };
             if !attr_name.is_empty() {
                 attrs.push((attr_name, attr_val));
-            } else if i < len {
+            } else if i == attr_start {
+                // A `/` that does not close the tag.
                 i += 1;
             }
         }
@@ -2867,6 +2955,172 @@ fn parse_filing_decimals(raw: &str) -> Result<FilingDecimals, String> {
     Ok(FilingDecimals::Finite(val))
 }
 
+/// The start of a fact's text, for a message about it.
+fn text_snippet(text: &str) -> String {
+    const SHOWN: usize = 120;
+    if text.len() <= SHOWN {
+        return text.to_owned();
+    }
+    format!("{}...", &text[..text.floor_char_boundary(SHOWN)])
+}
+
+/// How a fact's text writes its number.
+#[derive(Clone, Copy)]
+enum NumberStyle {
+    /// Digits with this decimal mark and this thousands separator; spaces also
+    /// separate thousands.
+    Digits { mark: char, separator: char },
+    /// Any text; the number is zero.
+    Zero,
+    /// One dash; the number is zero.
+    Dash,
+    /// A whole number in English words.
+    EnglishWords,
+}
+
+/// Look up an inline fact's `format`. The XBRL transformation registries
+/// renamed their formats (`numdotdecimal` became `num-dot-decimal`), so hyphens
+/// do not count; `numwordsen` is the SEC's. A format that is not listed makes
+/// the fact unreadable: the same digits mean another number under another one.
+fn number_style(format: Option<&str>) -> Result<NumberStyle, String> {
+    let name = format.map_or("", str::trim);
+    let local = split_qname(name).1.to_ascii_lowercase().replace('-', "");
+    match local.as_str() {
+        "" | "numdotdecimal" | "numdotdecimalin" | "numcommadot" | "numspacedot" => {
+            Ok(NumberStyle::Digits {
+                mark: '.',
+                separator: ',',
+            })
+        }
+        "numcommadecimal" | "numcomma" | "numdotcomma" | "numspacecomma" => {
+            Ok(NumberStyle::Digits {
+                mark: ',',
+                separator: '.',
+            })
+        }
+        "fixedzero" => Ok(NumberStyle::Zero),
+        "zerodash" | "numdash" => Ok(NumberStyle::Dash),
+        "numwordsen" => Ok(NumberStyle::EnglishWords),
+        _ => Err(format!(
+            "number format `{}` is not supported",
+            text_snippet(name)
+        )),
+    }
+}
+
+/// Split a written number into its sign, its digits and how many of them stand
+/// behind the decimal mark.
+fn written_digits(text: &str, mark: char, separator: char) -> Result<(bool, String, i32), String> {
+    let (negative, body) = if let Some(inner) = text
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        (true, inner)
+    } else if let Some(rest) = text.strip_prefix(['-', '\u{2212}']) {
+        (true, rest)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let mut digits = String::with_capacity(body.len());
+    let mut whole_digits = None;
+    for ch in body.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ch == mark {
+            if whole_digits.replace(digits.len()).is_some() {
+                return Err(format!("more than one `{mark}`"));
+            }
+        } else if ch != separator && !ch.is_whitespace() {
+            return Err(format!("unexpected character `{ch}`"));
+        }
+    }
+    if digits.is_empty() {
+        return Err("no digits".into());
+    }
+    let behind = digits.len() - whole_digits.unwrap_or(digits.len());
+    let behind = i32::try_from(behind).map_err(|_| "too many digits".to_owned())?;
+    Ok((negative, digits, behind))
+}
+
+/// A whole number in English words, as filings write small counts: `two`,
+/// `Twenty-five`, `one hundred and five thousand`; `no` and `none` are zero.
+/// `None` when the words are not one number.
+fn english_number(text: &str) -> Option<u64> {
+    const ONES: [&str; 19] = [
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    const GROUPS: [(&str, u64); 4] = [
+        ("thousand", 1_000),
+        ("million", 1_000_000),
+        ("billion", 1_000_000_000),
+        ("trillion", 1_000_000_000_000),
+    ];
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | '\u{2011}'))
+        .filter(|word| !word.is_empty() && *word != "and")
+        .collect();
+    match words.as_slice() {
+        [] => return None,
+        ["no" | "none" | "zero"] => return Some(0),
+        _ => {}
+    }
+    // `room` is what the group being read can still take: after `twenty` only
+    // a number below ten, after `hundred` one below a hundred.
+    let (mut total, mut group, mut room, mut last_size) = (0u64, 0u64, 1_000u64, u64::MAX);
+    for word in words {
+        let small = (1..)
+            .zip(ONES)
+            .find(|&(_, name)| name == word)
+            .map(|(value, _)| (value, 1))
+            .or_else(|| {
+                (2..)
+                    .zip(TENS)
+                    .find(|&(_, name)| name == word)
+                    .map(|(tens, _)| (tens * 10, 10))
+            });
+        if let Some((value, left)) = small {
+            if value >= room {
+                return None;
+            }
+            group += value;
+            room = left;
+        } else if word == "hundred" && (1..100).contains(&group) {
+            group *= 100;
+            room = 100;
+        } else {
+            let &(_, size) = GROUPS.iter().find(|(name, _)| *name == word)?;
+            if group == 0 || size >= last_size {
+                return None;
+            }
+            total += group * size;
+            (group, room, last_size) = (0, 1_000, size);
+        }
+    }
+    Some(total + group)
+}
+
 fn parse_filing_numeric_value(
     raw_text: &str,
     scale_attr: Option<i32>,
@@ -2889,69 +3143,29 @@ fn parse_filing_numeric_value(
         }
     };
     let trimmed = raw_text.trim();
-    let fmt_local = format_attr
-        .map(|f| split_qname(f.trim()).1.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        fmt_local.as_str(),
-        "zerodash" | "numdash" | "fixedzero" | "numdotdecimal" | "numcommadecimal"
-    ) && matches!(trimmed, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}")
-    {
-        return Ok(FilingValue {
-            mantissa: 0,
-            scale: 0,
-        });
-    }
-    if trimmed.is_empty() {
-        return Err("numeric fact has empty text content".into());
-    }
-    let mut cleaned = String::with_capacity(trimmed.len());
-    let mut text_negative = false;
-    let body = if let Some(rest) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        text_negative = true;
-        rest.trim()
-    } else if let Some(rest) = trimmed.strip_prefix('-') {
-        text_negative = true;
-        rest.trim()
-    } else if let Some(rest) = trimmed.strip_prefix('\u{2212}') {
-        text_negative = true;
-        rest.trim()
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        rest.trim()
-    } else {
-        trimmed
-    };
-    let comma_decimal = fmt_local == "numcommadecimal";
-    for ch in body.chars() {
-        if ch.is_ascii_digit() {
-            cleaned.push(ch);
-        } else if comma_decimal && ch == ',' {
-            cleaned.push('.');
-        } else if comma_decimal && ch == '.' {
-            // Thousands separator under numcommadecimal.
-        } else if !comma_decimal && ch == '.' {
-            cleaned.push('.');
-        } else if !comma_decimal && ch == ',' {
-            // Thousands separator in inline/formatted numbers.
-        } else if ch.is_whitespace() || ch == '\u{00a0}' {
-            // Formatting spaces inside inline XBRL numbers.
-        } else {
-            return Err(format!(
-                "unreadable numeric text `{trimmed}` (unexpected character `{ch}`)"
-            ));
+    let shown = text_snippet(trimmed);
+    let (text_negative, digits, raw_scale) = match number_style(format_attr)? {
+        NumberStyle::Zero => (false, "0".to_owned(), 0),
+        NumberStyle::Dash => {
+            if !matches!(trimmed, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}") {
+                return Err(format!(
+                    "unreadable numeric text `{shown}` (expected a dash)"
+                ));
+            }
+            (false, "0".to_owned(), 0)
         }
-    }
-    let mut parts = cleaned.split('.');
-    let whole = parts.next().unwrap_or("");
-    let frac = parts.next().unwrap_or("");
-    if parts.next().is_some() || (whole.is_empty() && frac.is_empty()) {
-        return Err(format!("unreadable numeric text `{trimmed}`"));
-    }
-    let raw_scale = i32::try_from(frac.len()).map_err(|_| "fractional digits too long")?;
-    let combined_digits = format!("{whole}{frac}");
-    let mut mag: i128 = combined_digits
+        NumberStyle::EnglishWords => {
+            let count = english_number(trimmed).ok_or_else(|| {
+                format!("unreadable numeric text `{shown}` (expected a number in words)")
+            })?;
+            (false, count.to_string(), 0)
+        }
+        NumberStyle::Digits { mark, separator } => written_digits(trimmed, mark, separator)
+            .map_err(|reason| format!("unreadable numeric text `{shown}` ({reason})"))?,
+    };
+    let mut mag: i128 = digits
         .parse()
-        .map_err(|_| format!("numeric value `{trimmed}` exceeds exact i128 bounds"))?;
+        .map_err(|_| format!("numeric value `{shown}` exceeds exact i128 bounds"))?;
     let eff_exp = scale_shift - raw_scale;
     let final_scale: u8 = if eff_exp >= 0 {
         let shift = u32::try_from(eff_exp).map_err(|_| "scale exponent overflow")?;
@@ -2961,7 +3175,7 @@ fn parse_filing_numeric_value(
                 .ok_or_else(|| format!("scale shift 10^{shift} overflows i128"))?;
             mag = mag
                 .checked_mul(factor)
-                .ok_or_else(|| format!("scaled value `{trimmed}` * 10^{shift} overflows i128"))?;
+                .ok_or_else(|| format!("scaled value `{shown}` * 10^{shift} overflows i128"))?;
         }
         0
     } else {
@@ -2982,6 +3196,49 @@ fn parse_filing_numeric_value(
         mantissa,
         scale: final_scale,
     })
+}
+
+/// A fact element as the filing writes it, before its number is read.
+struct WrittenFact {
+    concept: String,
+    context_ref: Option<String>,
+    unit_ref: Option<String>,
+    decimals: Option<String>,
+    scale: Option<String>,
+    sign: Option<String>,
+    format: Option<String>,
+    is_nil: bool,
+    /// The element is for numbers only, whatever its attributes say.
+    is_numeric: bool,
+    /// It holds a numerator and a denominator instead of one number.
+    is_fraction: bool,
+    text: String,
+    offset: usize,
+}
+
+impl WrittenFact {
+    /// What the attributes of the element at `offset` say; its concept and its
+    /// text are the caller's.
+    fn from_attrs(attrs: &[(String, String)], offset: usize) -> Self {
+        let attr = |name| find_attr(attrs, name).map(|value| value.trim().to_owned());
+        Self {
+            concept: String::new(),
+            context_ref: attr("contextRef"),
+            unit_ref: attr("unitRef"),
+            decimals: attr("decimals"),
+            scale: attr("scale"),
+            sign: attr("sign"),
+            format: attr("format"),
+            is_nil: matches!(
+                find_attr_local(attrs, "nil").map(str::trim),
+                Some("true" | "1")
+            ),
+            is_numeric: false,
+            is_fraction: false,
+            text: String::new(),
+            offset,
+        }
+    }
 }
 
 /// Read a real-world XBRL 2.1 instance XML or Inline XBRL (XHTML) filing whole
@@ -3019,10 +3276,15 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                 is_inline = true;
             }
             for (k, v) in attrs {
-                if let Some(p) = k.strip_prefix("xmlns:")
+                let bound = if k == "xmlns" {
+                    Some("")
+                } else {
+                    k.strip_prefix("xmlns:")
+                };
+                if let Some(prefix) = bound
                     && v.contains("inlineXBRL")
                 {
-                    ix_prefixes.insert(p.to_owned());
+                    ix_prefixes.insert(prefix.to_owned());
                     is_inline = true;
                 }
             }
@@ -3098,10 +3360,11 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                             forever = true;
                         } else if clocal == "explicitMember" {
                             active_explicit_axis =
-                                find_attr(cattrs, "dimension").map(str::to_owned);
+                                find_attr(cattrs, "dimension").map(|axis| axis.trim().to_owned());
                             text_buf.clear();
                         } else if clocal == "typedMember" {
-                            active_typed_axis = find_attr(cattrs, "dimension").map(str::to_owned);
+                            active_typed_axis =
+                                find_attr(cattrs, "dimension").map(|axis| axis.trim().to_owned());
                             typed_member_tag = None;
                             text_buf.clear();
                         } else if active_typed_axis.is_some() && typed_member_tag.is_none() {
@@ -3127,9 +3390,7 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                             end_date = Some(text_buf.trim().to_owned());
                             active_leaf = None;
                         } else if elocal == "explicitMember" {
-                            if let Some(axis) = active_explicit_axis.take()
-                                && dimensions.len() < MAX_FILING_DIMENSIONS_PER_CONTEXT
-                            {
+                            if let Some(axis) = active_explicit_axis.take() {
                                 dimensions.push(FilingDimension {
                                     axis,
                                     member: text_buf.trim().to_owned(),
@@ -3138,9 +3399,7 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                             }
                             text_buf.clear();
                         } else if elocal == "typedMember" {
-                            if let Some(axis) = active_typed_axis.take()
-                                && dimensions.len() < MAX_FILING_DIMENSIONS_PER_CONTEXT
-                            {
+                            if let Some(axis) = active_typed_axis.take() {
                                 dimensions.push(FilingDimension {
                                     axis,
                                     member: typed_member_tag.take().unwrap_or_default(),
@@ -3153,6 +3412,14 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                     }
                 }
                 idx += 1;
+            }
+            if dimensions.len() > MAX_FILING_DIMENSIONS_PER_CONTEXT {
+                return Err(FormatError::Parse {
+                    format: "xbrl_filing_v1",
+                    detail: format!(
+                        "context `{ctx_id}` has more than {MAX_FILING_DIMENSIONS_PER_CONTEXT} dimensions"
+                    ),
+                });
             }
             if !ctx_id.is_empty() {
                 dimensions.sort();
@@ -3273,26 +3540,25 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
     // Pass 2: extract facts (never skipping unreadable facts).
     let mut facts: Vec<FilingFact> = Vec::new();
     let mut unreadable_facts: Vec<UnreadableFact> = Vec::new();
-    let mut conflicting_repeats: Vec<ConflictingRepeat> = Vec::new();
-    let mut seen_numeric: BTreeMap<
-        (String, String, Option<String>),
-        (FilingLocation, FilingValue),
-    > = BTreeMap::new();
+    let mut numbers = StatedNumbers::default();
 
-    #[allow(clippy::too_many_arguments)]
     let mut record_fact = |unreadable_facts: &mut Vec<UnreadableFact>,
-                           concept: String,
-                           context_ref_opt: Option<String>,
-                           unit_ref_opt: Option<String>,
-                           decimals_opt: Option<String>,
-                           scale_opt: Option<String>,
-                           sign_opt: Option<String>,
-                           format_opt: Option<String>,
-                           is_nil: bool,
-                           is_numeric_tag: bool,
-                           raw_text: String,
-                           offset: usize|
+                           written: WrittenFact|
      -> Result<(), FormatError> {
+        let WrittenFact {
+            concept,
+            context_ref: context_ref_opt,
+            unit_ref: unit_ref_opt,
+            decimals: decimals_opt,
+            scale: scale_opt,
+            sign: sign_opt,
+            format: format_opt,
+            is_nil,
+            is_numeric: is_numeric_tag,
+            is_fraction,
+            text: raw_text,
+            offset,
+        } = written;
         if facts.len().saturating_add(unreadable_facts.len()) >= MAX_FILING_FACTS {
             return Err(FormatError::Parse {
                 format: "xbrl_filing_v1",
@@ -3300,12 +3566,7 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
             });
         }
         let location = line_index.locate(offset);
-        let snippet = if raw_text.len() > 120 {
-            let cut = raw_text.floor_char_boundary(120);
-            format!("{}...", &raw_text[..cut])
-        } else {
-            raw_text.clone()
-        };
+        let snippet = text_snippet(&raw_text);
         let push_bad = |unreadable: &mut Vec<UnreadableFact>, reason: String| {
             unreadable.push(UnreadableFact {
                 concept: concept.clone(),
@@ -3385,12 +3646,17 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
         let value = if is_nil || !expects_numeric {
             None
         } else {
-            match parse_filing_numeric_value(
-                &raw_text,
-                parsed_scale,
-                sign_opt.as_deref(),
-                format_opt.as_deref(),
-            ) {
+            let number = if is_fraction {
+                Err("a number written as a fraction is not supported".to_owned())
+            } else {
+                parse_filing_numeric_value(
+                    &raw_text,
+                    parsed_scale,
+                    sign_opt.as_deref(),
+                    format_opt.as_deref(),
+                )
+            };
+            match number {
                 Ok(val) => Some(val),
                 Err(reason) => {
                     push_bad(unreadable_facts, format!("fact `{concept}`: {reason}"));
@@ -3399,27 +3665,8 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
             }
         };
 
-        if let Some(val) = value {
-            let key = (concept.clone(), context_ref.clone(), unit_ref_opt.clone());
-            if let Some(&(first_location, first_value)) = seen_numeric.get(&key) {
-                if !first_value.numerically_equal(val)? {
-                    conflicting_repeats.push(ConflictingRepeat {
-                        concept: concept.clone(),
-                        context_ref: context_ref.clone(),
-                        unit_ref: unit_ref_opt.clone(),
-                        first_location,
-                        first_value,
-                        second_location: location,
-                        second_value: val,
-                    });
-                }
-            } else {
-                seen_numeric.insert(key, (location, val));
-            }
-        }
-
         let (ns_prefix, local_name) = split_qname(&concept);
-        facts.push(FilingFact {
+        let fact = FilingFact {
             concept: concept.clone(),
             namespace_prefix: ns_prefix.to_owned(),
             local_name: local_name.to_owned(),
@@ -3433,26 +3680,18 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
             value,
             raw_text: raw_text.trim().to_owned(),
             location,
-        });
+        };
+        numbers.record(&fact)?;
+        facts.push(fact);
         Ok(())
     };
 
     if is_inline {
         // Inline XBRL extraction: support nested HTML tags, `<ix:exclude>`,
-        // `<ix:nonFraction>`, and `<ix:nonNumeric>`.
+        // `<ix:nonFraction>`, `<ix:nonNumeric>` and `<ix:fraction>`.
         struct OpenInlineFact {
-            concept: String,
-            context_ref: Option<String>,
-            unit_ref: Option<String>,
-            decimals: Option<String>,
-            scale: Option<String>,
-            sign: Option<String>,
-            format: Option<String>,
-            is_nil: bool,
-            is_numeric: bool,
-            offset: usize,
             tag_name: String,
-            text: String,
+            written: WrittenFact,
         }
         let mut stack: Vec<OpenInlineFact> = Vec::new();
         let mut exclude_depth = 0usize;
@@ -3471,49 +3710,32 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                         }
                         continue;
                     }
+                    let is_fraction = local.eq_ignore_ascii_case("fraction");
+                    let is_numeric = is_fraction || local.eq_ignore_ascii_case("nonfraction");
                     if ix_prefixes.contains(prefix)
-                        && (local.eq_ignore_ascii_case("nonfraction")
-                            || local.eq_ignore_ascii_case("nonnumeric"))
+                        && (is_numeric || local.eq_ignore_ascii_case("nonnumeric"))
                     {
-                        let is_numeric = local.eq_ignore_ascii_case("nonfraction");
-                        let concept = find_attr(attrs, "name").unwrap_or("").to_owned();
-                        let context_ref = find_attr(attrs, "contextRef").map(str::to_owned);
-                        let unit_ref = find_attr(attrs, "unitRef").map(str::to_owned);
-                        let decimals = find_attr(attrs, "decimals").map(str::to_owned);
-                        let scale = find_attr(attrs, "scale").map(str::to_owned);
-                        let sign = find_attr(attrs, "sign").map(str::to_owned);
-                        let format = find_attr(attrs, "format").map(str::to_owned);
-                        let is_nil =
-                            matches!(find_attr_local(attrs, "nil"), Some("true") | Some("1"));
+                        let written = WrittenFact {
+                            concept: find_attr(attrs, "name").unwrap_or("").trim().to_owned(),
+                            is_numeric,
+                            is_fraction,
+                            ..WrittenFact::from_attrs(attrs, *offset)
+                        };
                         if *self_closing {
-                            record_fact(
-                                &mut unreadable_facts,
-                                concept,
-                                context_ref,
-                                unit_ref,
-                                decimals,
-                                scale,
-                                sign,
-                                format,
-                                is_nil,
-                                is_numeric,
-                                String::new(),
-                                *offset,
-                            )?;
-                        } else {
+                            record_fact(&mut unreadable_facts, written)?;
+                        } else if stack.len() < MAX_FILING_NESTED_FACTS {
                             stack.push(OpenInlineFact {
-                                concept,
-                                context_ref,
-                                unit_ref,
-                                decimals,
-                                scale,
-                                sign,
-                                format,
-                                is_nil,
-                                is_numeric,
-                                offset: *offset,
                                 tag_name: name.clone(),
-                                text: String::new(),
+                                written,
+                            });
+                        } else {
+                            let loc = line_index.locate(*offset);
+                            return Err(FormatError::Parse {
+                                format: "xbrl_filing_v1",
+                                detail: format!(
+                                    "the fact at line {}, column {} stands inside {MAX_FILING_NESTED_FACTS} open facts",
+                                    loc.line, loc.column
+                                ),
                             });
                         }
                     }
@@ -3521,7 +3743,7 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                 XmlToken::Text { text } => {
                     if exclude_depth == 0 {
                         for open in &mut stack {
-                            open.text.push_str(text);
+                            open.written.text.push_str(text);
                         }
                     }
                 }
@@ -3533,32 +3755,19 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                     }
                     if let Some(pos) = stack.iter().rposition(|o| o.tag_name == *name) {
                         let finished = stack.remove(pos);
-                        record_fact(
-                            &mut unreadable_facts,
-                            finished.concept,
-                            finished.context_ref,
-                            finished.unit_ref,
-                            finished.decimals,
-                            finished.scale,
-                            finished.sign,
-                            finished.format,
-                            finished.is_nil,
-                            finished.is_numeric,
-                            finished.text,
-                            finished.offset,
-                        )?;
+                        record_fact(&mut unreadable_facts, finished.written)?;
                     }
                 }
             }
         }
         // Any unclosed inline fact tag is reported with its location.
-        for unclosed in stack {
+        for OpenInlineFact { tag_name, written } in stack {
             unreadable_facts.push(UnreadableFact {
-                concept: unclosed.concept,
-                context_ref: unclosed.context_ref,
-                raw_snippet: unclosed.text,
-                reason: format!("unclosed inline XBRL tag <{}>", unclosed.tag_name),
-                location: line_index.locate(unclosed.offset),
+                concept: written.concept,
+                context_ref: written.context_ref,
+                raw_snippet: text_snippet(&written.text),
+                reason: format!("unclosed inline XBRL tag <{tag_name}>"),
+                location: line_index.locate(written.offset),
             });
         }
     } else {
@@ -3599,15 +3808,19 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                         i += 1;
                         continue;
                     }
-                    let context_ref = find_attr(attrs, "contextRef").map(str::to_owned);
-                    let unit_ref = find_attr(attrs, "unitRef").map(str::to_owned);
-                    let decimals = find_attr(attrs, "decimals").map(str::to_owned);
-                    let is_nil = matches!(find_attr_local(attrs, "nil"), Some("true") | Some("1"));
-                    let is_fact = context_ref.is_some() || unit_ref.is_some() || decimals.is_some();
+                    let mut written = WrittenFact {
+                        concept: name.clone(),
+                        // Only an inline fact has these; here the element's
+                        // text is the number itself.
+                        scale: None,
+                        sign: None,
+                        format: None,
+                        ..WrittenFact::from_attrs(attrs, *offset)
+                    };
+                    let is_fact = written.context_ref.is_some()
+                        || written.unit_ref.is_some()
+                        || written.decimals.is_some();
                     if is_fact {
-                        let concept = name.clone();
-                        let fact_offset = *offset;
-                        let mut text_buf = String::new();
                         if !*self_closing {
                             let mut depth = 1usize;
                             i += 1;
@@ -3616,11 +3829,14 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                                     XmlToken::Start {
                                         self_closing: csc, ..
                                     } => {
+                                        // The only elements a number may hold
+                                        // are a numerator and a denominator.
+                                        written.is_fraction = true;
                                         if !*csc {
                                             depth += 1;
                                         }
                                     }
-                                    XmlToken::Text { text } => text_buf.push_str(text),
+                                    XmlToken::Text { text } => written.text.push_str(text),
                                     XmlToken::End { .. } => {
                                         depth = depth.saturating_sub(1);
                                     }
@@ -3629,31 +3845,18 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
                             }
                             if depth > 0 {
                                 unreadable_facts.push(UnreadableFact {
-                                    concept,
-                                    context_ref,
-                                    raw_snippet: text_buf,
+                                    concept: written.concept,
+                                    context_ref: written.context_ref,
+                                    raw_snippet: text_snippet(&written.text),
                                     reason: "unclosed XBRL fact element".into(),
-                                    location: line_index.locate(fact_offset),
+                                    location: line_index.locate(written.offset),
                                 });
                                 continue;
                             }
                         } else {
                             i += 1;
                         }
-                        record_fact(
-                            &mut unreadable_facts,
-                            concept,
-                            context_ref,
-                            unit_ref,
-                            decimals,
-                            None,
-                            None,
-                            None,
-                            is_nil,
-                            false,
-                            text_buf,
-                            fact_offset,
-                        )?;
+                        record_fact(&mut unreadable_facts, written)?;
                         continue;
                     }
                 }
@@ -3678,7 +3881,7 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
         units,
         facts,
         unreadable_facts,
-        conflicting_repeats,
+        conflicting_repeats: numbers.conflicts,
     })
 }
 
@@ -3688,7 +3891,8 @@ pub fn read_xbrl_filing(xml: &str) -> Result<FilingDocument, FormatError> {
 // =============================================================================
 
 /// Declared column layout for reading a tabular filing exported as CSV
-/// (`fa-r8zg.47` item 7). Every column index is 0-based.
+/// (`fa-r8zg.47` item 7). Every column index is 0-based; messages count
+/// columns from 1, as a spreadsheet shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsvFilingLayout {
     pub delimiter: char,
@@ -3842,11 +4046,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
     let mut units: BTreeMap<String, FilingUnit> = BTreeMap::new();
     let mut facts: Vec<FilingFact> = Vec::new();
     let mut unreadable_facts: Vec<UnreadableFact> = Vec::new();
-    let mut conflicting_repeats: Vec<ConflictingRepeat> = Vec::new();
-    let mut seen_numeric: BTreeMap<
-        (String, String, Option<String>),
-        (FilingLocation, FilingValue),
-    > = BTreeMap::new();
+    let mut numbers = StatedNumbers::default();
 
     for (row_idx, (offset, parsed_row)) in rows.into_iter().enumerate() {
         if layout.has_header && row_idx == 0 {
@@ -3875,12 +4075,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
         let get_col = |col: usize| -> Option<&str> { fields.get(col).map(String::as_str) };
         let concept = get_col(layout.concept_col).unwrap_or("").trim().to_owned();
         let raw_value = get_col(layout.value_col).unwrap_or("").trim().to_owned();
-        let snippet = if raw_value.len() > 120 {
-            let cut = raw_value.floor_char_boundary(120);
-            format!("{}...", &raw_value[..cut])
-        } else {
-            raw_value.clone()
-        };
+        let snippet = text_snippet(&raw_value);
         let push_bad = |unreadable: &mut Vec<UnreadableFact>, reason: String| {
             unreadable.push(UnreadableFact {
                 concept: concept.clone(),
@@ -3894,14 +4089,17 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
         if concept.is_empty() {
             push_bad(
                 &mut unreadable_facts,
-                format!("CSV row is missing concept column {}", layout.concept_col),
+                format!(
+                    "CSV row is missing concept column {}",
+                    layout.concept_col + 1
+                ),
             );
             continue;
         }
         let Some(period_raw) = get_col(layout.period_col) else {
             push_bad(
                 &mut unreadable_facts,
-                format!("CSV row is missing period column {}", layout.period_col),
+                format!("CSV row is missing period column {}", layout.period_col + 1),
             );
             continue;
         };
@@ -3915,7 +4113,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
         let Some(value_raw) = get_col(layout.value_col) else {
             push_bad(
                 &mut unreadable_facts,
-                format!("CSV row is missing value column {}", layout.value_col),
+                format!("CSV row is missing value column {}", layout.value_col + 1),
             );
             continue;
         };
@@ -3925,7 +4123,10 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
             let Some(raw) = get_col(*col) else {
                 push_bad(
                     &mut unreadable_facts,
-                    format!("fact `{concept}`: missing dimension column {col} for `{axis}`"),
+                    format!(
+                        "fact `{concept}`: missing dimension column {} for `{axis}`",
+                        col + 1
+                    ),
                 );
                 dim_error = true;
                 break;
@@ -3950,7 +4151,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
                 None => {
                     push_bad(
                         &mut unreadable_facts,
-                        format!("fact `{concept}`: missing unit column {col}"),
+                        format!("fact `{concept}`: missing unit column {}", col + 1),
                     );
                     continue;
                 }
@@ -3970,7 +4171,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
                 None => {
                     push_bad(
                         &mut unreadable_facts,
-                        format!("fact `{concept}`: missing decimals column {col}"),
+                        format!("fact `{concept}`: missing decimals column {}", col + 1),
                     );
                     continue;
                 }
@@ -3990,7 +4191,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
                 None => {
                     push_bad(
                         &mut unreadable_facts,
-                        format!("fact `{concept}`: missing scale column {col}"),
+                        format!("fact `{concept}`: missing scale column {}", col + 1),
                     );
                     continue;
                 }
@@ -4020,7 +4221,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
                 None => {
                     push_bad(
                         &mut unreadable_facts,
-                        format!("fact `{concept}`: missing sign column {col}"),
+                        format!("fact `{concept}`: missing sign column {}", col + 1),
                     );
                     continue;
                 }
@@ -4090,27 +4291,8 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
             None
         };
 
-        if let Some(val) = value {
-            let key = (concept.clone(), context_ref.clone(), unit_ref.clone());
-            if let Some(&(first_location, first_value)) = seen_numeric.get(&key) {
-                if !first_value.numerically_equal(val)? {
-                    conflicting_repeats.push(ConflictingRepeat {
-                        concept: concept.clone(),
-                        context_ref: context_ref.clone(),
-                        unit_ref: unit_ref.clone(),
-                        first_location,
-                        first_value,
-                        second_location: location,
-                        second_value: val,
-                    });
-                }
-            } else {
-                seen_numeric.insert(key, (location, val));
-            }
-        }
-
         let (namespace_prefix, local_name) = split_qname(&concept);
-        facts.push(FilingFact {
+        let fact = FilingFact {
             concept: concept.clone(),
             namespace_prefix: namespace_prefix.to_owned(),
             local_name: local_name.to_owned(),
@@ -4124,7 +4306,9 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
             value,
             raw_text: value_raw.trim().to_owned(),
             location,
-        });
+        };
+        numbers.record(&fact)?;
+        facts.push(fact);
     }
 
     Ok(FilingDocument {
@@ -4133,7 +4317,7 @@ pub fn read_csv_filing(csv: &str, layout: &CsvFilingLayout) -> Result<FilingDocu
         units,
         facts,
         unreadable_facts,
-        conflicting_repeats,
+        conflicting_repeats: numbers.conflicts,
     })
 }
 
@@ -6615,5 +6799,188 @@ us-gaap:Assets,2025-12-31,USD,505,-3,3,,\n";
         assert_eq!(report.agrees_after_rounding, 1);
         assert_eq!(report.not_mapped, 1);
         assert!(report.is_clean());
+    }
+
+    #[test]
+    fn a_filed_number_is_read_in_the_format_its_fact_names() {
+        for (text, scale, sign, format, expected) in [
+            ("1,250.50", 0, None, None, Some((125_050, 2))),
+            (" 1\u{a0}250.5 ", 3, None, None, Some((1_250_500, 0))),
+            ("(12)", 6, None, None, Some((-12_000_000, 0))),
+            ("(12)", 0, Some("-"), None, Some((12, 0))),
+            ("5", -2, None, None, Some((5, 2))),
+            (
+                "1.250",
+                0,
+                None,
+                Some("ixt:num-dot-decimal"),
+                Some((1_250, 3)),
+            ),
+            (
+                "1.250",
+                0,
+                None,
+                Some("ixt:num-comma-decimal"),
+                Some((1_250, 0)),
+            ),
+            (
+                "1.250,5",
+                0,
+                None,
+                Some("ixt:numdotcomma"),
+                Some((12_505, 1)),
+            ),
+            ("no debt", 6, None, Some("ixt:fixed-zero"), Some((0, 0))),
+            ("\u{2014}", 3, None, Some("ixt:numdash"), Some((0, 0))),
+            (
+                "Twenty-five",
+                0,
+                None,
+                Some("ixt-sec:numwordsen"),
+                Some((25, 0)),
+            ),
+            (
+                "twelve hundred",
+                3,
+                None,
+                Some("ixt-sec:numwordsen"),
+                Some((1_200_000, 0)),
+            ),
+            (
+                "two million three hundred thousand and six",
+                0,
+                Some("-"),
+                Some("ixt-sec:numwordsen"),
+                Some((-2_300_006, 0)),
+            ),
+            ("None", 0, None, Some("ixt-sec:numwordsen"), Some((0, 0))),
+            // A dash is a zero only where the format says so.
+            ("\u{2014}", 0, None, None, None),
+            ("5", 0, None, Some("ixt:numdash"), None),
+            ("1.2.3", 0, None, None, None),
+            ("12 USD", 0, None, None, None),
+            ("", 0, None, None, None),
+            // The same digits mean another number under a format not listed.
+            ("5", 0, None, Some("ixt:num-wan"), None),
+            ("1", 0, None, Some("ixt-sec:numwordsen"), None),
+            ("five five", 0, None, Some("ixt-sec:numwordsen"), None),
+            ("twenty ten", 0, None, Some("ixt-sec:numwordsen"), None),
+            ("hundred", 0, None, Some("ixt-sec:numwordsen"), None),
+            (
+                "one thousand two million",
+                0,
+                None,
+                Some("ixt-sec:numwordsen"),
+                None,
+            ),
+            // One digit more than an i128 holds.
+            (
+                "1000000000000000000000000000000000000000",
+                0,
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let read = parse_filing_numeric_value(text, Some(scale), sign, format);
+            let expected = expected.map(|(mantissa, scale)| FilingValue { mantissa, scale });
+            assert_eq!(
+                read.clone().ok(),
+                expected,
+                "{text:?} as {format:?}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_repeated_at_another_rounding_is_no_conflict() {
+        let conflicts = |stated: &[(&str, &str)]| {
+            let facts: String = stated
+                .iter()
+                .map(|(number, decimals)| {
+                    format!(
+                        r#"<a:Debt contextRef="now" unitRef="usd" decimals="{decimals}">{number}</a:Debt>"#
+                    )
+                })
+                .collect();
+            let filing = read_xbrl_filing(&format!(
+                r#"<xbrl><context id="now"><period><instant>2026-12-31</instant></period></context><unit id="usd"><measure>iso4217:USD</measure></unit>{facts}</xbrl>"#
+            ))
+            .expect("the filing is read");
+            assert_eq!(filing.facts.len(), stated.len());
+            filing
+                .conflicting_repeats
+                .iter()
+                .map(|pair| (pair.first_value.mantissa, pair.second_value.mantissa))
+                .collect::<Vec<_>>()
+        };
+        // Thousands in the table, hundreds of thousands in the text.
+        assert!(conflicts(&[("169674000", "-3"), ("169700000", "-5")]).is_empty());
+        // The same rounding cannot give two numbers.
+        let same_place = [("169674000", "-3"), ("169675000", "-3")];
+        assert_eq!(conflicts(&same_place), [(169_674_000, 169_675_000)]);
+        // The ends of a rounding belong to it.
+        assert!(conflicts(&[("150", "INF"), ("200", "-2")]).is_empty());
+        let below = [("149", "INF"), ("200", "-2")];
+        assert_eq!(conflicts(&below), [(149, 200)]);
+        // 172 agrees with the first number but not with the second.
+        let three = [("170", "-1"), ("174", "0"), ("172", "INF")];
+        assert_eq!(conflicts(&three), [(174, 172)]);
+    }
+
+    #[test]
+    fn inline_facts_are_read_wherever_the_page_puts_them() {
+        // Facts without a prefix, inside a text block and inside each other,
+        // with a footnote mark to leave out and contexts behind the facts.
+        let page = r#"<html><body title="a > b">
+<x xmlns="http://www.xbrl.org/2013/inlineXBRL"><nonNumeric name="a:Note" contextRef="now">We owe
+<b><nonFraction name=" a:Debt " contextRef=" now " unitRef="usd" decimals="-3" scale="3" format="ixt:num-comma-decimal">1.250<exclude> (1)</exclude></nonFraction></b>,
+<nonFraction name="a:Total" contextRef="now" unitRef="usd" decimals="0"><nonFraction name="a:Part" contextRef="now" unitRef="usd" decimals="0">7</nonFraction>,500</nonFraction>
+</nonNumeric>
+<nonFraction name="a:Fees" contextRef="now" unitRef="usd" decimals="0" format="ixt:fixed-zero">none</nonFraction>
+<nonFraction name="a:Odd" contextRef="now" unitRef="usd" decimals="0" format="ixt:num-wan">5</nonFraction>
+<fraction name="a:Share" contextRef="now" unitRef="usd"><numerator>1</numerator><denominator>3</denominator></fraction>
+<nonFraction name="a:Mark" contextRef="now" unitRef="usd" decimals="0">1&#xZZ;5</nonFraction>
+<!-- <nonFraction name="a:Hidden" contextRef="now" unitRef="usd" decimals="0">1</nonFraction> -->
+<header><context id="now"><period><instant>2026-12-31</instant></period></context>
+<unit id="usd"><measure>iso4217:USD</measure></unit></header></x></body></html>"#;
+        let filing = read_xbrl_filing(page).expect("the page is read");
+        assert_eq!(filing.format, FilingFormat::InlineXbrl);
+        let read: Vec<_> = filing
+            .facts
+            .iter()
+            .map(|fact| {
+                let number = fact.value.map(FilingValue::format_exact);
+                (fact.concept.as_str(), number, fact.location.line)
+            })
+            .collect();
+        let number = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            read,
+            [
+                ("a:Debt", number("1250000"), 3),
+                ("a:Part", number("7"), 4),
+                ("a:Total", number("7500"), 4),
+                ("a:Note", None, 2),
+                ("a:Fees", number("0"), 6),
+            ]
+        );
+        let unreadable: Vec<_> = filing
+            .unreadable_facts
+            .iter()
+            .map(|fact| (fact.concept.as_str(), fact.location.line))
+            .collect();
+        assert_eq!(unreadable, [("a:Odd", 7), ("a:Share", 8), ("a:Mark", 9)]);
+
+        // What would cost memory out of proportion is refused as a whole.
+        let deep = r#"<nonNumeric name="a:Note" contextRef="now">"#.repeat(MAX_FILING_NESTED_FACTS);
+        assert!(read_xbrl_filing(&page.replace("We owe", &deep)).is_err());
+        let axes: String = (0..=MAX_FILING_DIMENSIONS_PER_CONTEXT)
+            .map(|axis| format!(r#"<explicitMember dimension="a:{axis}">a:M</explicitMember>"#))
+            .collect();
+        let crowded = page.replace("<period>", &format!("<segment>{axes}</segment><period>"));
+        assert!(read_xbrl_filing(&crowded).is_err());
+        // A character of two bytes where the tag reader expects one.
+        assert!(read_xbrl_filing("<xbrl><a =\"x\"\u{e9}></xbrl>").is_ok());
     }
 }

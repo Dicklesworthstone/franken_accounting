@@ -11,13 +11,18 @@ const REASON_CODES: &str = include_str!("../../../registries/reason_codes.toml")
 const R: &str = "reason_codes.toml";
 
 /// The closed set of scopes a reason may belong to.
-pub const SCOPES: [&str; 5] = [
+pub const SCOPES: [&str; 6] = [
     "manual_assertion",
     "supersession",
     "period_control",
     "period_reopen",
     "adjustment_pass",
+    LATER_SCOPE,
 ];
+
+/// Registered after certificates had begun to bind this registry. A copy
+/// archived with an earlier certificate has no reason in it, and still reads.
+const LATER_SCOPE: &str = "untested_procedure";
 
 /// Stable supersession reason for the kernel's scheduled accrual reversal.
 pub const SCHEDULED_ACCRUAL_REVERSAL: u16 = 12;
@@ -83,7 +88,7 @@ impl ReasonCodes {
             });
         }
         for scope in SCOPES {
-            if !rows.iter().any(|r| r.scope == scope) {
+            if scope != LATER_SCOPE && !rows.iter().any(|r| r.scope == scope) {
                 return Err(invalid(R, format!("scope `{scope}` has no reasons")));
             }
         }
@@ -146,6 +151,31 @@ mod tests {
         assert!(r.get("period_control", 0).is_none());
         assert!(r.get("period_control", 4).is_none());
         assert!(r.get("period_reopen", 0).is_none());
+        assert_eq!(
+            r.listing("untested_procedure"),
+            "1 NotApplicable, 2 RecordsUnavailable, 3 TestedOtherwise"
+        );
+    }
+
+    /// A certificate keeps the registry it was issued under, so a copy from
+    /// before the last scope still reads. The scopes it always had stay
+    /// required.
+    #[test]
+    fn a_copy_archived_before_the_last_scope_still_reads() {
+        let without = |scope: &str| -> String {
+            let marker = format!("scope = \"{scope}\"\n");
+            REASON_CODES
+                .split("[[reason]]\n")
+                .filter(|row| !row.contains(&marker))
+                .collect::<Vec<_>>()
+                .join("[[reason]]\n")
+        };
+        let archived = ReasonCodes::from_text(&without(LATER_SCOPE)).expect("the archived copy");
+        assert!(archived.get(LATER_SCOPE, 1).is_none());
+        assert!(archived.get("adjustment_pass", 4).is_some());
+        for scope in SCOPES.iter().filter(|scope| **scope != LATER_SCOPE) {
+            assert!(ReasonCodes::from_text(&without(scope)).is_err(), "{scope}");
+        }
     }
 
     #[test]

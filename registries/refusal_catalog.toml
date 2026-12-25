@@ -1189,8 +1189,8 @@ code = "FA-REF-190"
 name = "DOCUMENTATION_COMPLETION"
 owners = ["fa-journal"]
 exit = "refusal"
-cite = "plan §11.12, AS 1215.15 (documentation is complete within 45 days after the report release date, journaled once; later additions are marked added_after_completion)"
-fix = "complete it once with fa engagement complete <id> --completion-date YYYY-MM-DD [--report-release YYYY-MM-DD], the completion date within 45 days after the report release date; fa engagement show <id> --json shows its state"
+cite = "plan §11.12, AS 1215.15 (documentation is complete within 45 days after the report release date, journaled once; later additions are marked added_after_completion; it does not rest on a procedure that had nothing to test without a recorded reason)"
+fix = "complete it once with fa engagement complete <id> --completion-date YYYY-MM-DD [--report-release YYYY-MM-DD], the completion date within 45 days after the report release date; record why a procedure run with nothing to test stands with fa engagement file <id> --certificate C:<oid> --reason NotApplicable|RecordsUnavailable|TestedOtherwise; fa engagement show <id> --json shows its state"
 
 [[refusal]]
 code = "FA-REF-191"
@@ -1377,7 +1377,7 @@ name = "POSSIBLE_DUPLICATE"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §10.4; fa-d5un (possible duplicate posting within duplicates.same_same_different window requires explicit --allow-duplicate <reason> opt-in)"
-fix = "inspect the cited entry with `fa entry show <vid>`; if this records the same event, reuse its idempotency key, or rerun `fa post` with `--allow-duplicate <reason>` if distinct"
+fix = "inspect the cited entry with `fa entry show <vid>`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>`"
 
 [[refusal]]
 code = "FA-REF-214"
@@ -1418,7 +1418,7 @@ name = "CHECKPOINT_NO_TOTALS_INDEX"
 owners = ["fa-notary"]
 exit = "refusal"
 cite = "plan §13.2; fa-r8zg.55 (totals-only balance proof requires a minor-1 checkpoint with totals_index_root)"
-fix = "publish a fresh checkpoint with `fa checkpoint create` so it commits a totals_index_root, then rerun `fa bundle produce --totals-only`"
+fix = "publish a fresh checkpoint with `fa checkpoint create --grant witness` so it commits a totals_index_root, then repeat the command against it"
 
 [[refusal]]
 code = "FA-REF-148"
@@ -1426,7 +1426,7 @@ name = "TOTALS_OVERFLOW"
 owners = ["fa-notary"]
 exit = "refusal"
 cite = "plan §6.1, §13.2; fa-r8zg.55 (per-account totals index arithmetic and scale lifting must not overflow i128)"
-fix = "inspect the book's unit scale evolution and account balances before retrying checkpoint or totals-only bundle generation"
+fix = "repeat the command without `--totals-only`: the complete bundle proves one balance by recomputing it from the entries"
 
 # ---- Closing over a missing scheduled reversal (fa-r8zg.33, 216) -------------
 [[refusal]]

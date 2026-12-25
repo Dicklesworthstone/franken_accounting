@@ -1499,6 +1499,26 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// Every period the book had at `at`, in calendar order and in the state it
+    /// was then in, under whole-book reach at `at`.
+    pub fn periods_at(&self, at: CommitSeq) -> Outcome<Vec<PeriodRow>> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(Some(at))? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
+                Ok(fa_journal::genesis::list_periods_at(db, at)?)
+            }))?,
+        ))
+    }
+
     /// [`Book::recorded_period_states_at`] under the scope caveats: whole-book
     /// reach at `at`.
     pub fn recorded_period_states_at(

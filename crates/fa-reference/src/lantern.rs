@@ -2392,8 +2392,9 @@ pub struct NaiveBalanceSheetSolvency {
 
 /// Independent naive oracle for `solvency.balance_sheet_test` v3
 /// (`procedures.toml`): signed contra-account netting, haircut applied once to
-/// positive net assets only (truncated toward zero in exact wide arithmetic;
-/// negative bases preserved).
+/// positive net assets only (the assets left after it are truncated toward
+/// zero in exact wide arithmetic, so a fraction of a cent is never counted as
+/// an asset; negative bases preserved).
 #[must_use]
 pub fn naive_solvency_balance_sheet(
     legs: &[BalanceSheetLeg],
@@ -2425,15 +2426,15 @@ pub fn naive_solvency_balance_sheet(
             }
         }
     }
-    let haircut = crate::Int::from_i128(i128::from(fair_value_haircut_bps.min(10_000)));
+    let kept_bps = crate::Int::from_i128(i128::from(10_000 - fair_value_haircut_bps.min(10_000)));
     let ten_k = crate::Int::from_i128(10_000);
     let mut out = Vec::new();
     for (unit, (assets_i, liab_i)) in by_unit {
         let net_assets = assets_i.to_i128().unwrap_or(0);
         let net_liabilities = liab_i.to_i128().unwrap_or(0);
         let adjusted_i = if net_assets > 0 {
-            let (cut, _) = assets_i.mul(&haircut).div_rem(&ten_k).expect("10_000 > 0");
-            assets_i.sub(&cut)
+            let (kept, _) = assets_i.mul(&kept_bps).div_rem(&ten_k).expect("10_000 > 0");
+            kept
         } else {
             assets_i
         };

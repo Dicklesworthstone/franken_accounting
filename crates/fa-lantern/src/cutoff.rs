@@ -2908,6 +2908,9 @@ impl Procedure for SolvencyCashFlowTest {
         self.run_detailed(snapshot, book, work)
             .map(|(findings, _)| findings)
     }
+    fn supplies_records(&self) -> bool {
+        self.schedule.is_some()
+    }
     fn run_detailed(
         &self,
         snapshot: &Snapshot,

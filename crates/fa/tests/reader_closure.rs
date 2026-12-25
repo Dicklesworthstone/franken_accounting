@@ -1041,6 +1041,8 @@ impl ClosureBook {
                 .expect("admitted")
                 .oid
         };
+        // A spot rate values only entries of its own day, so the valued actions
+        // are dated 2026-03-15, 2026-03-19 or 2026-04-03.
         let rate_mar_110 = upload_rate(&mut book, day(2026, 3, 15), 11, 10, "mar-110");
         let rate_mar_115 = upload_rate(&mut book, day(2026, 3, 19), 23, 20, "mar-115");
         let rate_apr_110 = upload_rate(&mut book, day(2026, 4, 3), 11, 10, "apr-110");
@@ -2124,6 +2126,26 @@ impl ClosureBook {
                     outcome_class: "UnexpectedRefusal",
                     detail: r.message,
                 })?;
+            // Procedure certificates must ALSO verify offline alongside every
+            // admitted entry shape (including capability/policy controls —
+            // ProudPond #54843, fa-r8zg.29). Certified before the checkpoint:
+            // a bundle holds no certificate newer than its checkpoint.
+            let proc_req =
+                ProcedureRequest::new("jet.round_amounts", fa_lantern::catalog::Inputs::default())
+                    .expect("jet.round_amounts request");
+            let certified_proc = self
+                .book
+                .certify_procedure(PRINCIPAL, &cap, &proc_req)
+                .map_err(|e| ClosureFailure {
+                    reader: RegisteredReader::LanternSnapshot,
+                    outcome_class: "KernelError",
+                    detail: format!("certify_procedure error: {e}"),
+                })?
+                .map_err(|r| ClosureFailure {
+                    reader: RegisteredReader::LanternSnapshot,
+                    outcome_class: "UnexpectedRefusal",
+                    detail: r.message,
+                })?;
             let cp = self
                 .book
                 .checkpoint(PRINCIPAL, &cap)
@@ -2219,25 +2241,6 @@ impl ClosureBook {
                     });
                 }
             }
-            // Procedure certificates must ALSO verify offline alongside every
-            // admitted entry shape (including capability/policy controls —
-            // ProudPond #54843, fa-r8zg.29).
-            let proc_req =
-                ProcedureRequest::new("jet.round_amounts", fa_lantern::catalog::Inputs::default())
-                    .expect("jet.round_amounts request");
-            let certified_proc = self
-                .book
-                .certify_procedure(PRINCIPAL, &cap, &proc_req)
-                .map_err(|e| ClosureFailure {
-                    reader: RegisteredReader::LanternSnapshot,
-                    outcome_class: "KernelError",
-                    detail: format!("certify_procedure error: {e}"),
-                })?
-                .map_err(|r| ClosureFailure {
-                    reader: RegisteredReader::LanternSnapshot,
-                    outcome_class: "UnexpectedRefusal",
-                    detail: r.message,
-                })?;
             let produced_proc = self
                 .book
                 .produce_procedure_report_bundle(
@@ -2415,13 +2418,13 @@ fn pairwise_admitted_shapes_never_break_a_registered_reader() {
             vec![
                 Action::ForeignValuedSale {
                     key: "c2-fx".into(),
-                    period_day: day(2026, 3, 12),
+                    period_day: day(2026, 3, 15),
                     eur_amount: 10_000,
                     entity_idx: 0,
                 },
                 Action::IntercompanyFxPair {
                     key: "c2-icfx".into(),
-                    period_day: day(2026, 3, 18),
+                    period_day: day(2026, 3, 15),
                     eur_amount: 4_000,
                     with_diff: false,
                 },
@@ -2541,7 +2544,7 @@ fn pairwise_admitted_shapes_never_break_a_registered_reader() {
                 },
                 Action::ForeignValuedSale {
                     key: "c6-eur".into(),
-                    period_day: day(2026, 3, 10),
+                    period_day: day(2026, 3, 15),
                     eur_amount: 5_000,
                     entity_idx: 0,
                 },
@@ -2586,7 +2589,7 @@ fn planted_unsupported_pair_is_found_and_shrunk() {
         },
         Action::ForeignValuedSale {
             key: "noise-3".into(),
-            period_day: day(2026, 3, 6),
+            period_day: day(2026, 3, 15),
             eur_amount: 2_000,
             entity_idx: 1,
         },

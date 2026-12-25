@@ -195,3 +195,26 @@ code = 4
 scope = "adjustment_pass"
 name = "Other"
 meaning = "passed for another reason; the record's description carries the particulars"
+
+# Scope `untested_procedure` (plan §11.12, bead fa-r8zg.42) records why an
+# engagement's documentation is completed on a procedure whose certificate
+# says it had nothing to test. Such a run is no result, so it stands only with
+# one of these reasons. Registered after certificates had begun to bind this
+# registry: a copy archived before it has no reason in this scope.
+[[reason]]
+code = 1
+scope = "untested_procedure"
+name = "NotApplicable"
+meaning = "the entity has nothing of the kind this procedure examines in the engagement's scope"
+
+[[reason]]
+code = 2
+scope = "untested_procedure"
+name = "RecordsUnavailable"
+meaning = "the records this procedure needs were requested and are not available to the auditor"
+
+[[reason]]
+code = 3
+scope = "untested_procedure"
+name = "TestedOtherwise"
+meaning = "another procedure run, finding or workpaper filed in this engagement covers what this procedure examines"

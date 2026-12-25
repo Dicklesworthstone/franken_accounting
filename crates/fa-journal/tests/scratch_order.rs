@@ -231,6 +231,89 @@ fn accounting_property_updates_keep_their_exact_values_and_sequence_mapping() {
     assert!(map.is_monotone());
 }
 
+/// A limit change takes bounds off an account. The replay takes the same ones
+/// off, and only from the value the source had.
+#[test]
+fn a_cleared_balance_limit_replays_and_a_diverged_one_refuses() {
+    let mut h = Harness::new();
+    let (early, late) = relations();
+    let account = VId(9251);
+    let mut create = WriteBatch::new(late);
+    create.create_vertex(
+        account,
+        vec![label::ACCOUNT],
+        vec![
+            (property::LOWER_BOUND, CanonicalScalar::Int(0)),
+            (property::UPPER_BOUND, CanonicalScalar::Int(500)),
+            (property::LIMIT_SCOPE, CanonicalScalar::Int(1)),
+        ],
+    );
+    h.write(vec![create]);
+    let mut raise = WriteBatch::new(early);
+    raise.set_vertex_property(
+        account,
+        property::UPPER_BOUND,
+        Some(CanonicalScalar::Int(900)),
+    );
+    h.write(vec![raise]);
+    let mut clear = WriteBatch::new(early);
+    clear.set_vertex_property(account, property::LOWER_BOUND, None);
+    clear.set_vertex_property(account, property::UPPER_BOUND, None);
+    clear.set_vertex_property(account, property::LIMIT_SCOPE, None);
+    h.write(vec![clear]);
+
+    // Without the raise, the scratch book still has the old upper bound when
+    // the clear arrives.
+    let mut diverged = Harness::new();
+    let cx = diverged.cx();
+    let batches: Vec<_> = h
+        .source
+        .delta_since(CommitSeq(0))
+        .unwrap()
+        .enumerate()
+        .filter(|(index, _)| *index != 1)
+        .map(|(_, batch)| batch.clone())
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let refusal = diverged
+        .runtime
+        .block_on(replay_batches(
+            &mut diverged.target,
+            &cx,
+            Id128([97; 16]),
+            CommitSeq(3),
+            &batches,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-134");
+    assert!(refusal.message.contains("diverged"), "{}", refusal.message);
+    let kept = diverged.target.vertex(account).unwrap().unwrap();
+    assert_eq!(
+        prop(&kept, property::LOWER_BOUND),
+        Some(&CanonicalScalar::Int(0))
+    );
+
+    let map = h.replay().unwrap();
+    assert_eq!(map.pairs.len(), 3);
+    let target = h.target.vertex(account).unwrap().unwrap();
+    for key in [
+        property::LOWER_BOUND,
+        property::UPPER_BOUND,
+        property::LIMIT_SCOPE,
+    ] {
+        assert_eq!(prop(&target, key), None);
+    }
+    let source = h.source.vertex(account).unwrap().unwrap();
+    assert_eq!(target.props, source.props);
+    // The state before the clear is there as well.
+    let before = h.target.vertex_at(account, CommitSeq(2)).unwrap().unwrap();
+    assert_eq!(
+        prop(&before, property::UPPER_BOUND),
+        Some(&CanonicalScalar::Int(900))
+    );
+}
+
 #[test]
 fn unsupported_accounting_removals_still_refuse_without_a_partial_commit() {
     let mut h = Harness::new();

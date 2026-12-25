@@ -69,9 +69,14 @@ pub fn run_planted_panic_selftest(budget: &FuzzBudget) -> Result<SelftestReport,
             .wrapping_add(u64::try_from(idx + 1).unwrap_or(1).wrapping_mul(0x9e37));
         let outcome = run_guided_campaign(name, harness, &seeds, &target_budget);
         let Some(crash) = outcome.crash else {
+            // The campaign also ends at its time or memory limit, so say how
+            // far it came.
             return Err(format!(
-                "planted panic on `{name}` was not found within {} executions",
-                target_budget.max_executions
+                "planted panic on `{name}` was not found: the campaign ended after {} of {} executions, {} ms and {:?} resident bytes",
+                outcome.record.executions,
+                target_budget.max_executions,
+                outcome.record.elapsed_ms,
+                outcome.record.observed_rss_bytes
             ));
         };
         if std::panic::catch_unwind(|| harness(&crash.minimized)).is_err() {
@@ -106,10 +111,13 @@ pub fn run_planted_panic_selftest(budget: &FuzzBudget) -> Result<SelftestReport,
 #[cfg(test)]
 #[test]
 fn planted_panic_found_within_budget() {
+    // The seeded execution count is the budget. Time and memory depend on the
+    // machine and on the tests that share this process, so they only stop a
+    // campaign that has run away.
     let budget = FuzzBudget {
         max_executions: 1024,
-        max_seconds: 15,
-        max_rss_bytes: crate::guided::DEFAULT_MAX_RSS_BYTES,
+        max_seconds: 600,
+        max_rss_bytes: 16 * crate::guided::DEFAULT_MAX_RSS_BYTES,
         max_corpus_entries: 128,
         seed: 0x000f_a77e_2026,
         minimize_budget: 2048,

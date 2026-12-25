@@ -507,8 +507,11 @@ fn functional_company_report_requires_every_foreign_contribution_to_be_valued() 
             None,
         ));
     assert!(
-        matches!(read, Err(BookError::Registers(fa_registers::RegisterError::ProjectionDrift(message)))
-        if message.contains("foreign unit") && message.contains("without a functional base_amount"))
+        matches!(&read, Err(BookError::Registers(fa_registers::RegisterError::InvalidSelection(message)))
+        if message.contains("foreign monetary unit `EUR`")
+            && message.contains("without a functional base_amount")
+            && message.contains("--fx-rate")),
+        "{read:?}"
     );
     let certified = harness
         .runtime
@@ -519,8 +522,9 @@ fn functional_company_report_requires_every_foreign_contribution_to_be_valued() 
             None,
         ));
     assert!(
-        matches!(certified, Err(BookError::Registers(fa_registers::RegisterError::ProjectionDrift(message)))
-        if message.contains("without a functional base_amount"))
+        matches!(&certified, Err(BookError::Registers(fa_registers::RegisterError::InvalidSelection(message)))
+        if message.contains("without a functional base_amount")),
+        "{certified:?}"
     );
     assert_eq!(
         harness.head(),

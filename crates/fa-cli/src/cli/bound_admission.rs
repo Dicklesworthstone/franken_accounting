@@ -732,6 +732,12 @@ pub(super) enum HostPath {
     PackageMember,
 }
 
+/// Whether a certificate argument names one the book retains, not a file.
+fn names_retained_certificate(value: &str) -> bool {
+    let digits = value.strip_prefix("C:").unwrap_or(value);
+    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Every host path a command line names, in argument order within each kind.
 /// Both containment checks (a launch-bound session's `--files` root and
 /// fad's `--files-root`) walk this one list, so a file argument cannot be
@@ -794,9 +800,7 @@ pub(super) fn host_path_arguments<'a>(
         "--golden",
     ] {
         for value in args.flag_all(flag) {
-            let digits = value.strip_prefix("C:").unwrap_or(value);
-            let retained = digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit());
-            if value != "-" && !retained {
+            if value != "-" && !names_retained_certificate(value) {
                 paths.push((flag, value.into(), HostPath::Input));
             }
         }
@@ -815,6 +819,24 @@ pub(super) fn host_path_arguments<'a>(
         for value in args.flag_all("--layout") {
             if value != "-" && !crate::bank::inline_layout(value) {
                 paths.push(("--layout", value.into(), HostPath::BankLayout));
+            }
+        }
+    }
+    if (verb, sub, detail)
+        == (
+            "procedure",
+            Some("run"),
+            Some(crate::filing_tieout::PROCEDURE),
+        )
+    {
+        for value in args.flag_all("--map") {
+            if value != "-" {
+                paths.push(("--map", value.into(), HostPath::Content));
+            }
+        }
+        for value in args.flag_all("--against") {
+            if value != "-" && !names_retained_certificate(value) {
+                paths.push(("--against", value.into(), HostPath::Input));
             }
         }
     }

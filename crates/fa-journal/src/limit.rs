@@ -2046,27 +2046,18 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
     }
     let rows = crate::op_witness::vertices_at(db, at)?;
     let mut entries: Vec<(VId, Entry, CommitSeq)> = Vec::new();
-    let mut account_births: BTreeMap<VId, CommitSeq> = BTreeMap::new();
-    let mut period_births: Vec<(CommitSeq, PeriodRow)> = Vec::new();
-    let mut all_period_codes: Vec<String> = Vec::new();
-
     for row in &rows {
-        if row.labels.contains(&label::ACCOUNT) && accounts.contains_key(&row.vid) {
-            account_births.insert(row.vid, row.created_at);
-        } else if row.labels.contains(&label::PERIOD) {
-            let p = PeriodRow::decode(row)?;
-            all_period_codes.push(p.code.clone());
-            period_births.push((row.created_at, p));
-        } else if row.labels.contains(&label::ENTRY) {
-            let entry = crate::entry_storage::decode_at(db, row, at)?;
-            if entry.proposal.book_id == book.book_id && entry.proposal.branch_id == Id128::TRUNK {
-                entries.push((row.vid, entry, row.created_at));
-            }
+        if !row.labels.contains(&label::ENTRY) {
+            continue;
         }
+        let entry = crate::entry_storage::decode_at(db, row, at)?;
+        if entry.proposal.book_id != book.book_id || entry.proposal.branch_id != Id128::TRUNK {
+            return Err(KernelError::Corrupt(
+                "entry coordinate does not belong to this trunk book".into(),
+            ));
+        }
+        entries.push((row.vid, entry, row.created_at));
     }
-    all_period_codes.sort();
-    all_period_codes.dedup();
-    period_births.sort_by_key(|(seq, p)| (*seq, p.start, p.ordinal));
 
     // Determine each account's initial limit (before its first AccountLimitChange).
     let mut first_limit_change: BTreeMap<VId, (CommitSeq, VId, Option<BalanceLimit>)> =
@@ -2089,6 +2080,31 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
             }
         }
     }
+
+    // Which cells a limit change finds depends on whether the period or the
+    // account came first. A row's `created_at` dates its last change (a close,
+    // a reopening, the account's newest limit), so a row changed after the
+    // first limit change is asked for its first version. An older row was
+    // there before any of them.
+    let first_change = first_limit_change.values().map(|(seq, _, _)| *seq).min();
+    let born = |row: &VertexRow| -> Result<CommitSeq, KernelError> {
+        if first_change.is_none_or(|change| row.created_at <= change) {
+            return Ok(row.created_at);
+        }
+        crate::rows::first_visible_at(db, row.vid, at)?.ok_or_else(|| {
+            KernelError::Corrupt(format!("{:032x} has no version at {}", row.vid.0, at.0))
+        })
+    };
+    let mut account_births: BTreeMap<VId, CommitSeq> = BTreeMap::new();
+    let mut period_births: Vec<(CommitSeq, PeriodRow)> = Vec::new();
+    for row in &rows {
+        if row.labels.contains(&label::ACCOUNT) && accounts.contains_key(&row.vid) {
+            account_births.insert(row.vid, born(row)?);
+        } else if row.labels.contains(&label::PERIOD) {
+            period_births.push((born(row)?, PeriodRow::decode(row)?));
+        }
+    }
+    period_births.sort_by_key(|(seq, p)| (*seq, p.start, p.ordinal));
 
     let mut current_limit: BTreeMap<VId, Option<BalanceLimit>> = BTreeMap::new();
     let mut cells: BTreeMap<(VId, Option<String>), FoldedCell> = BTreeMap::new();
@@ -2129,19 +2145,8 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
         }
     }
 
-    // Collect hold -> resolution commit sequence map for zero-duration holds.
-    let mut resolved_at: BTreeMap<VId, CommitSeq> = BTreeMap::new();
-    for (_, entry, seq) in &entries {
-        if entry.proposal.class == EntryClass::RESOLUTION
-            && let Some(target) = entry
-                .proposal
-                .pending
-                .as_ref()
-                .and_then(|p| p.resolution_of)
-        {
-            resolved_at.insert(target.vid, *seq);
-        }
-    }
+    // Each hold's one valid resolution, for zero-duration holds.
+    let resolved_at = crate::rows::resolutions(&entries)?;
 
     // Collect visible migration chunks grouped by run_ref, tracking BOTH lifetime
     // and per-period movements for every tracked account.
@@ -2221,6 +2226,27 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
             })?;
             Ok(())
         };
+    let apply_movements = |cells: &mut BTreeMap<(VId, Option<String>), FoldedCell>,
+                           moves: BTreeMap<(VId, Option<String>), Movement>,
+                           zero_duration: bool|
+     -> Result<(), KernelError> {
+        for (key, movement) in moves {
+            if let Some(slot) = cells.get_mut(&key) {
+                apply_cell_movement(&mut slot.cell, &movement, zero_duration)?;
+            } else if accounts
+                .get(&key.0)
+                .copied()
+                .flatten()
+                .is_some_and(|limit| limit.scope == LimitScope::Period)
+            {
+                return Err(KernelError::Corrupt(format!(
+                    "account {:032x} moved in period {:?}, which has no expected cell",
+                    key.0.0, key.1
+                )));
+            }
+        }
+        Ok(())
+    };
 
     // Helper to apply any period births with `p_born <= up_to` so newly created
     // periods inherit the account's active Period limit at the moment they are born.
@@ -2263,11 +2289,7 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
         }) = &p.control
             && let Some(moves) = migration_by_run.remove(run_ref)
         {
-            for (k, m) in moves {
-                if let Some(slot) = cells.get_mut(&k) {
-                    apply_cell_movement(&mut slot.cell, &m, false)?;
-                }
-            }
+            apply_movements(&mut cells, moves, false)?;
             continue;
         }
 
@@ -2481,11 +2503,12 @@ pub fn fold_limit_cells_at<V: asupersync::fs::Vfs + Clone>(
                 }
             }
         }
-        for (k, m) in moves {
-            if let Some(slot) = cells.get_mut(&k) {
-                apply_cell_movement(&mut slot.cell, &m, zero_duration)?;
-            }
-        }
+        apply_movements(&mut cells, moves, zero_duration)?;
+    }
+    if !migration_by_run.is_empty() {
+        return Err(KernelError::Corrupt(
+            "visible migration chunk lacks a later finalization".into(),
+        ));
     }
     apply_period_births_up_to(at, &mut next_period_birth, &current_limit, &mut cells);
     Ok(cells)

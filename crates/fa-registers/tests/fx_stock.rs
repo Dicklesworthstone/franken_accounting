@@ -845,10 +845,12 @@ fn unvalued_foreign_legs_refuse_only_when_selected_and_stock_sums_are_checked() 
     let head = f.db.frontier().unwrap();
     assert_eq!(f.stock(day(2026, 1, 31), None).total_debits().unwrap(), 100);
     assert_eq!(f.stock(day(2026, 4, 30), Some(original.known_at)), original);
-    assert!(matches!(
-        fold_functional_stock(&f.db, &f.book, day(2026, 3, 5), None),
-        Err(RegisterError::ProjectionDrift(_))
-    ));
+    let refused = fold_functional_stock(&f.db, &f.book, day(2026, 3, 5), None).unwrap_err();
+    assert!(
+        matches!(&refused, RegisterError::InvalidSelection(what)
+            if what.contains("`EUR`") && what.contains("--fx-rate")),
+        "{refused}"
+    );
     assert_eq!(f.db.frontier().unwrap(), head);
 
     let mut large = Fixture::new();
@@ -1370,7 +1372,15 @@ fn share_and_hour_legs_are_excluded_and_listed_not_refused() {
     let native = balance_as_of(&f.db, &f.book, day(2026, 1, 31), None).unwrap();
     let hour = f.book.units.lookup("HOUR").unwrap();
     let share = f.book.units.lookup("SHARE").unwrap();
-    assert_eq!(native.unit_totals.get(&hour.0), Some(&(8_000, 0)));
+    // Hours stand on a statistical account: in its row, never in a total.
+    let hours: Vec<_> = native
+        .rows
+        .iter()
+        .filter(|row| row.unit_id == hour.0)
+        .map(|row| (row.code.as_str(), row.debits, row.credits))
+        .collect();
+    assert_eq!(hours, [("9010", 8_000, 0)]);
+    assert!(!native.unit_totals.contains_key(&hour.0));
     assert_eq!(
         native.unit_totals.get(&share.0),
         Some(&(50_000_000, 50_000_000))
@@ -1641,10 +1651,11 @@ fn historical_book_spec_and_claim_verification_preserve_the_selected_coordinate(
     f.runtime
         .block_on(f.db.write(&ctx.commit(), batch))
         .unwrap();
-    assert!(matches!(
-        fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None),
-        Err(RegisterError::ProjectionDrift(_))
-    ));
+    let refused = fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None).unwrap_err();
+    assert!(
+        matches!(&refused, RegisterError::InvalidSelection(what) if what.contains("`USD`")),
+        "under the damaged base unit the dollars are unvalued foreign money: {refused}"
+    );
     assert_eq!(f.stock(day(2026, 1, 31), Some(original.known_at)), original);
 }
 

@@ -919,9 +919,28 @@ pub(crate) fn drift(oid: &Oid, why: &str) -> Refusal {
     )
 }
 
+/// When the book took a held document in: the commit of its custody event 0,
+/// as in [`list_documents`]. The Document row's own `created_at` moves with
+/// every custody transfer.
+fn intake_recorded_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    doc: &DocumentRecord,
+) -> Result<CommitSeq, KernelError> {
+    let oid = doc.oid();
+    db.vertex(crate::custody::custody_vid(doc.book_id, &oid, 0))?
+        .map(|receipt| receipt.created_at)
+        .ok_or_else(|| {
+            KernelError::Corrupt(format!(
+                "document {}: its custody receipt (event 0) is missing",
+                hex(&oid.0)
+            ))
+        })
+}
+
 /// The intake outcome a stored row reports, after it verifies (a repeat
 /// intake never vouches for a drifted row).
-fn added_from_row(
+fn added_from_row<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
     row: &VertexRow,
     policy: &EvidencePolicy,
     oid: &Oid,
@@ -931,6 +950,7 @@ fn added_from_row(
         Ok(doc) => doc,
         Err(why) => return Ok(Err(drift(oid, &why))),
     };
+    let recorded_at = intake_recorded_at(db, &doc)?;
     Ok(Ok(DocumentAdded {
         oid: doc.oid(),
         doc_commit: doc.doc_commit,
@@ -938,7 +958,7 @@ fn added_from_row(
         kind: doc.kind,
         grade: doc.grade,
         size: doc.size,
-        recorded_at: row.created_at,
+        recorded_at,
         already_recorded,
     }))
 }
@@ -1497,7 +1517,7 @@ pub async fn add_document<V: asupersync::fs::Vfs + Clone>(
     let vid = document_vid(&oid);
     crate::op_witness::record_point_read(1);
     if let Some(row) = db.vertex(vid)? {
-        return added_from_row(&row, &policy, &oid, true);
+        return added_from_row(db, &row, &policy, &oid, true);
     }
     let mut batch = WriteBatch::new(relation::CUSTODY_OF);
     stage_document(&mut batch, book, doc, &kind_name)?;
@@ -1523,7 +1543,7 @@ pub async fn add_document<V: asupersync::fs::Vfs + Clone>(
             })),
             // A concurrent intake of the same bytes won: that is the outcome.
             Err(fgdb::WriteError::AlreadyLive { .. }) => match db.vertex(vid)? {
-                Some(row) => added_from_row(&row, &policy, &oid, true),
+                Some(row) => added_from_row(db, &row, &policy, &oid, true),
                 None => Err(KernelError::Corrupt(format!(
                     "document {} reported live but is absent",
                     hex(&commit)
@@ -1561,7 +1581,7 @@ pub async fn add_document<V: asupersync::fs::Vfs + Clone>(
             })),
             Err(fgdb::WriteTxnError::Write(fgdb::WriteError::AlreadyLive { .. })) => {
                 match db.vertex(vid)? {
-                    Some(row) => added_from_row(&row, &policy, &oid, true),
+                    Some(row) => added_from_row(db, &row, &policy, &oid, true),
                     None => Err(KernelError::Corrupt(format!(
                         "document {} reported live but is absent",
                         hex(&commit)
@@ -1758,7 +1778,7 @@ where
     let vid = document_vid(&oid);
     crate::op_witness::record_point_read(1);
     if let Some(row) = db.vertex(vid)? {
-        return added_from_row(&row, &policy, &oid, true);
+        return added_from_row(db, &row, &policy, &oid, true);
     }
     let locator = crate::blob::locator_of(&commit);
     if let Err(e) = store.put(&ctx.commit(), &locator, &doc.bytes).await {
@@ -1788,7 +1808,7 @@ where
             already_recorded: false,
         })),
         Err(fgdb::WriteError::AlreadyLive { .. }) => match db.vertex(vid)? {
-            Some(row) => added_from_row(&row, &policy, &oid, true),
+            Some(row) => added_from_row(db, &row, &policy, &oid, true),
             None => Err(KernelError::Corrupt(format!(
                 "document {} reported live but is absent",
                 hex(&commit)
@@ -1994,7 +2014,7 @@ pub async fn add_document_by_reference<V: asupersync::fs::Vfs + Clone>(
     crate::op_witness::record_point_read(1);
     if let Some(row) = txn.vertex(db, vid)? {
         txn.abort();
-        return added_from_row(&row, &policy, &oid, true);
+        return added_from_row(db, &row, &policy, &oid, true);
     }
 
     let mut batch = WriteBatch::new(relation::CUSTODY_OF);
@@ -2039,7 +2059,7 @@ pub async fn add_document_by_reference<V: asupersync::fs::Vfs + Clone>(
         })),
         Err(fgdb::WriteTxnError::Write(fgdb::WriteError::AlreadyLive { .. })) => {
             match db.vertex(vid)? {
-                Some(row) => added_from_row(&row, &policy, &oid, true),
+                Some(row) => added_from_row(db, &row, &policy, &oid, true),
                 None => Err(KernelError::Corrupt(format!(
                     "document {} reported live but is absent",
                     hex(&reference.doc_commit)
@@ -3003,7 +3023,7 @@ fn walk_derived_from<V: asupersync::fs::Vfs + Clone>(
             grade: prec.grade,
             size: prec.size,
             retrieved_by: prec.retrieved_by,
-            recorded_at: prow.created_at,
+            recorded_at: intake_recorded_at(db, &prec)?,
             edge_recorded,
             extraction: extraction_info_from_record(&prec),
             derived_from: grand_parents,
@@ -3219,11 +3239,11 @@ fn closure_of<V: asupersync::fs::Vfs + Clone>(
             entry_vid.0, vid.0
         ))
     };
+    // A schedule's row changes with every occurrence and a document's with
+    // every custody transfer; the member keeps the commit that recorded it.
+    let head = db.frontier()?;
     let created = |vid: VId, what: &str| -> Result<CommitSeq, KernelError> {
-        Ok(db
-            .vertex(vid)?
-            .ok_or_else(|| missing(what, vid))?
-            .created_at)
+        crate::rows::first_visible_at(db, vid, head)?.ok_or_else(|| missing(what, vid))
     };
     let mut members = Vec::new();
     for document in documents {
@@ -3536,6 +3556,7 @@ fn explain_entry_evidence_at<V: asupersync::fs::Vfs + Clone>(
         }
         let extraction = extraction_info_from_record(&rec);
         let derived_from = walk_derived_from(db, book, &policy, dvid, &rec)?;
+        let recorded_at = intake_recorded_at(db, &rec)?;
         documents.push(DocumentEvidenceSummary {
             document_oid: ev.document_oid,
             doc_commit: ev.doc_commit,
@@ -3545,7 +3566,7 @@ fn explain_entry_evidence_at<V: asupersync::fs::Vfs + Clone>(
             grade: rec.grade,
             size: rec.size,
             retrieved_by: rec.retrieved_by,
-            recorded_at: doc_row.created_at,
+            recorded_at,
             custody_events,
             review,
             extraction,

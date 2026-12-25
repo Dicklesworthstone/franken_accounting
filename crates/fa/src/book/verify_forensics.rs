@@ -587,6 +587,19 @@ impl Book {
         ))
     }
 
+    /// Compare a retained filing with statement certificates of this book
+    /// (plan §12.1 `tieout.filing`; [`crate::AsyncBook::tie_out_filing`]).
+    pub fn tie_out_filing(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::filing_tieout::FilingTieOutRequest,
+    ) -> Outcome<crate::filing_tieout::FilingTieOut> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.tie_out_filing(&purposes, capability, request)
+        ))
+    }
+
     /// Incrementally advance a derived bitemporal Z-set projection index via
     /// `delta_since` (`fa-r8zg.8`, `FA-INV-04`, Doctrine #8 capability-checked).
     pub fn advance_projection_index(

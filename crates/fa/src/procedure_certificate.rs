@@ -36,7 +36,11 @@ pub const PROCEDURE_CERTIFICATE_FORMAT: &[u8] = b"fa:procedure-certificate:v1";
 pub const EXTENDED_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = extended::FORMAT;
 pub const BANK_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = bank::FORMAT;
 pub const KITING_PROCEDURE_CERTIFICATE_FORMAT: &[u8] = kiting::FORMAT;
+/// A run certified before runs stated what they tested. Still replayed, never
+/// written.
 pub const PROCEDURE_OUTPUT_FORMAT: &[u8] = b"fa:procedure-output:v1";
+/// V1's fields, then the threshold card the run cited (if any), then its
+/// coverage: the records it had and whether it tested the book.
 pub const PROCEDURE_OUTPUT_FORMAT_V2: &[u8] = b"fa:procedure-output:v2";
 pub const MAX_PROCEDURE_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -1186,6 +1190,16 @@ fn check_run(run: &ProcedureRun) -> Result<(), Refusal> {
     if run.decision_card.digest().map_err(encode_error)? != run.decision_card_digest {
         return Err(invalid("procedure decision card digest differs"));
     }
+    if !run.findings.is_empty()
+        && run
+            .coverage
+            .as_ref()
+            .is_some_and(fa_lantern::ProcedureCoverageReport::is_not_tested)
+    {
+        return Err(invalid(
+            "a procedure run that tested nothing cannot report a finding",
+        ));
+    }
     Ok(())
 }
 
@@ -1199,8 +1213,13 @@ fn encode_run_with_card(
     threshold_card: Option<(u8, &fa_lantern::RetainedThresholdCard)>,
 ) -> Result<Vec<u8>, Refusal> {
     check_run(run)?;
+    if run.coverage.is_none() && threshold_card.is_some() {
+        return Err(invalid(
+            "a run that cites a threshold card must state its coverage",
+        ));
+    }
     let mut w = Writer::new();
-    let format = if threshold_card.is_some() {
+    let format = if run.coverage.is_some() {
         PROCEDURE_OUTPUT_FORMAT_V2
     } else {
         PROCEDURE_OUTPUT_FORMAT
@@ -1230,9 +1249,18 @@ fn encode_run_with_card(
     w.fixed(&run.findings_digest)
         .bytes(&run.decision_card.canonical_bytes().map_err(encode_error)?)
         .fixed(&run.decision_card_digest);
-    if let Some((doc_kind, card)) = threshold_card {
-        w.u8(doc_kind)
-            .bytes(&card.canonical_bytes().map_err(encode_error)?);
+    if let Some(coverage) = &run.coverage {
+        match threshold_card {
+            Some((doc_kind, card)) => {
+                w.u8(1)
+                    .u8(doc_kind)
+                    .bytes(&card.canonical_bytes().map_err(encode_error)?);
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        coverage.encode(&mut w);
     }
     let bytes = w.finish().map_err(encode_error)?;
     if bytes.len() > MAX_OUTPUT {
@@ -1325,13 +1353,19 @@ fn decode_run_with_card(
         let findings_digest = r.fixed("findings digest")?;
         let decision_card = fa_policy::DecisionCard::decode(r.bytes(MAX_NATIVE, "decision card")?)?;
         let decision_card_digest = r.fixed("decision digest")?;
-        let threshold_card = if output_v2 {
-            let doc_kind = r.u8("threshold card kind")?;
-            let card_bytes = r.bytes(MAX_OUTPUT, "threshold card")?;
-            let card = fa_lantern::RetainedThresholdCard::decode(card_bytes)?;
-            Some((doc_kind, card))
+        let (threshold_card, coverage) = if output_v2 {
+            let card = r.opt("threshold card presence", |r| {
+                let doc_kind = r.u8("threshold card kind")?;
+                let card_bytes = r.bytes(MAX_OUTPUT, "threshold card")?;
+                Ok((
+                    doc_kind,
+                    fa_lantern::RetainedThresholdCard::decode(card_bytes)?,
+                ))
+            })?;
+            let coverage = fa_lantern::ProcedureCoverageReport::decode(&mut r, &procedure)?;
+            (card, Some(coverage))
         } else {
-            None
+            (None, None)
         };
         r.finish()?;
         // The measured precision and recall belong to one version at its
@@ -1359,7 +1393,7 @@ fn decode_run_with_card(
                 findings_digest,
                 decision_card,
                 decision_card_digest,
-                coverage: None,
+                coverage,
                 calibration,
             },
             threshold_card,
@@ -1396,6 +1430,21 @@ fn decode_run_with_card(
         return Err(invalid("noncanonical procedure output"));
     }
     Ok((run, threshold_card))
+}
+
+/// Whether `run` had anything to test, as it states itself. A run from a
+/// certificate issued before runs stated it says nothing, and nothing is
+/// inferred.
+#[must_use]
+pub fn coverage_outcome(run: &ProcedureRun) -> fa_journal::ProcedureRunOutcome {
+    use fa_journal::ProcedureRunOutcome as Outcome;
+    use fa_lantern::CoverageOutcome;
+    match run.coverage.as_ref().map(|coverage| &coverage.outcome) {
+        None => Outcome::NotRecorded,
+        Some(CoverageOutcome::Tested) => Outcome::Tested,
+        Some(CoverageOutcome::NotTested { .. }) => Outcome::NotTested,
+        Some(CoverageOutcome::PartlyTested { .. }) => Outcome::PartlyTested,
+    }
 }
 
 impl ProcedureCertificate {
@@ -1832,6 +1881,33 @@ impl ProcedureCertificate {
             return Err(invalid("noncanonical procedure certificate"));
         }
         Ok(certificate)
+    }
+    /// Run the certified procedure over `snapshot` under the rule its output
+    /// was written by, so that like is compared with like: a run certified
+    /// before coverage was recorded is not held to its record requirements.
+    fn rerun(
+        &self,
+        snapshot: &Snapshot,
+        book: &fa_journal::BookContext,
+        procedure: &dyn fa_lantern::Procedure,
+        cx: &PurposeContexts,
+    ) -> Result<(ProcedureRun, fa_lantern::ProcedureDetail), fa_lantern::LanternError> {
+        if self.report.coverage.is_none() {
+            return fa_lantern::replay_without_coverage(
+                snapshot,
+                book,
+                procedure,
+                Some(&cx.query()),
+            );
+        }
+        fa_lantern::run_over_with_threshold_card(
+            snapshot,
+            book,
+            procedure,
+            None,
+            Some(&cx.query()),
+            self.threshold_card.as_ref().map(|(_, card)| card),
+        )
     }
     fn request(&self) -> Result<ProcedureRequest, Refusal> {
         if !supported(&self.report.procedure, self.report.version)
@@ -2621,14 +2697,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(refusal) = unchanged_approvals(db, &snapshot)? {
                 return Ok(Err(refusal));
             }
-            let (report, _) = fa_lantern::run_over_with_threshold_card(
-                &snapshot,
-                book,
-                built.as_ref(),
-                None,
-                Some(&cx.query()),
-                certificate.threshold_card.as_ref().map(|(_, card)| card),
-            )?;
+            let (report, _) = certificate.rerun(&snapshot, book, built.as_ref(), cx)?;
             Ok(Ok(report))
         })?;
         if let Err(refusal) = authorize(self, cx, principal, capability, false, &request.procedure)?
@@ -2650,9 +2719,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         normalized.coordinate.known_at = original.coordinate.known_at;
         normalized.inputs_digest = original.inputs_digest;
         normalized.findings_digest = original.findings_digest;
-        if original.coverage.is_none() {
-            normalized.coverage = None;
-        }
         if original.decision_card.version == fa_policy::DECISION_CARD_VERSION_V1 {
             let policy_oid = fa_policy::Steward::embedded()
                 .map_err(|e| BookError::Kernel(KernelError::Corrupt(e.to_string())))?
@@ -2983,14 +3049,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             // A replay re-executes the certified run under the caller's
             // cancellation; its work is the certificate's, never budgeted.
-            let (mut report, detail) = match fa_lantern::run_over_with_threshold_card(
-                &snapshot,
-                book,
-                built.as_ref(),
-                None,
-                Some(&cx.query()),
-                certificate.threshold_card.as_ref().map(|(_, card)| card),
-            ) {
+            let (mut report, detail) = match certificate.rerun(&snapshot, book, built.as_ref(), cx)
+            {
                 Ok(report) => report,
                 // These parameters and role requirements came from the
                 // retained artifact, not a new request. A domain violation

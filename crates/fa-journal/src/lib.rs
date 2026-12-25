@@ -154,15 +154,16 @@ pub use engagement::{
     AdjustmentDecided, AdjustmentDecision, AdjustmentProposed, AdjustmentState, Carried,
     CarriedForward, CarriedItem, CarryForward, CarryForwardSource, CarryForwardView,
     CompletionView, DocumentationCompleted, DocumentationCompletion, EngagementKind,
-    EngagementOpened, EngagementProfile, EngagementRequest, EngagementState, EngagementView,
-    FindingFiled, FindingInIndex, Materiality, OutOfPeriodCorrection, OutOfPeriodItem, ProposalLeg,
-    ProposalView, ProposedAdjustment, RecordedDecision, StatementEffect, Uncorrected,
-    UncorrectedItem, UncorrectedSummary, WorkpaperConfirmation, WorkpaperFiled,
-    WorkpaperRepresentation, WorkpaperView, carry_forward, carry_forward_qualified,
-    complete_documentation, decide_adjustment, file_finding, file_workpaper, list_engagements,
-    open_engagement, prior_period_error, propose_adjustment, read_engagement,
-    read_uncorrected_engagement_chain, superseder_at, uncorrected_misstatements,
-    with_prior_period_error,
+    EngagementOpened, EngagementProcedureRun, EngagementProfile, EngagementRequest,
+    EngagementState, EngagementView, FindingFiled, FindingInIndex, Materiality,
+    OutOfPeriodCorrection, OutOfPeriodItem, ProcedureRunFiled, ProcedureRunInIndex,
+    ProcedureRunOutcome, ProposalLeg, ProposalView, ProposedAdjustment, RecordedDecision,
+    StatementEffect, Uncorrected, UncorrectedItem, UncorrectedSummary, UntestedReason,
+    WorkpaperConfirmation, WorkpaperFiled, WorkpaperRepresentation, WorkpaperView, carry_forward,
+    carry_forward_qualified, complete_documentation, decide_adjustment, file_finding,
+    file_procedure_run, file_workpaper, list_engagements, open_engagement, prior_period_error,
+    propose_adjustment, read_engagement, read_uncorrected_engagement_chain, superseder_at,
+    uncorrected_misstatements, with_prior_period_error,
 };
 pub use entry_history::{EntryHistoryVerification, verify_entry_history};
 pub use evidence::{
@@ -276,8 +277,8 @@ pub use proportional::{PreparedProportionalPost, prepare_proportional_post};
 pub use rea::{
     DIMENSION_KIND_PARTY, DepositProfileRow, EventRow, ExternalIdRow, InstrumentRow,
     LegalEntityRow, PartyRow, ReaControlRecorded, ReaSnapshot, RelatedPartyHit, RelationshipRow,
-    bind_external_id, create_instrument, create_legal_entity, create_party, read_rea_at,
-    record_deposit_profile, record_event, record_relationship, relationship_edge_id,
+    bind_external_id, create_instrument, create_legal_entity, create_party, event_company,
+    read_rea_at, record_deposit_profile, record_event, record_relationship, relationship_edge_id,
     update_party_identifiers,
 };
 pub use redaction::{

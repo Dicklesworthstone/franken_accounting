@@ -292,6 +292,10 @@ pub const ASSET_IMPAIRMENT_EXTENSION: u16 = 47;
 /// `(event, rule_name)` derivation to its place action and optional
 /// `--allow-duplicate` reason (`fa-r8zg.38`).
 pub const DOCUMENT_CLAIM_EXTENSION: u16 = 48;
+/// Extension 49 (`fa:engagement-procedure-run:v1`): a forensic procedure's
+/// retained certificate in an engagement's index, and whether the run had
+/// anything to test (`fa-r8zg.42`).
+pub const ENGAGEMENT_PROCEDURE_RUN_EXTENSION: u16 = 49;
 pub const PRIOR_PERIOD_ADJUSTMENT_SCHEMA_MINOR: u16 = 3;
 
 const FX_CARRYING_TRANSFER_FORMAT: &[u8] = b"fa:fx-carrying-transfer:v1";
@@ -505,6 +509,7 @@ pub const KNOWN_EXTENSION_TAGS: &[u16] = &[
     ASSET_DISPOSAL_EXTENSION,
     ASSET_IMPAIRMENT_EXTENSION,
     DOCUMENT_CLAIM_EXTENSION,
+    ENGAGEMENT_PROCEDURE_RUN_EXTENSION,
 ];
 
 // ---------------------------------------------------------------------------

@@ -63,7 +63,7 @@ mod book_setup;
 #[cfg(test)]
 use book_setup::demo_error_to_fail;
 pub use book_setup::parse_cli_invocation;
-use book_setup::{book_cmd, book_dir, demo_cmd, req_str};
+use book_setup::{book_cmd, book_dir, demo_cmd, optional_str, req_str};
 pub(crate) use book_setup::{date_flag, hex, keys_path, named_book, parse_json, principal};
 mod books_io;
 use books_io::resolve_in;
@@ -159,8 +159,8 @@ pub(crate) use posting::{
 mod procedure;
 use procedure::{benford_cmd, jet_cmd, trace_cmd};
 pub(crate) use procedure::{
-    emit_run as emit_procedure_run, finding_json, procedure_cmd, procedure_parameters,
-    procedure_selector, refuse_untaken_date,
+    coverage_json, emit_run as emit_procedure_run, finding_json, procedure_cmd,
+    procedure_parameters, procedure_selector, refuse_untaken_date,
 };
 mod registers_ops;
 use registers_ops::{

@@ -40,6 +40,24 @@ fn integer(value: &Json, key: &str) -> i128 {
     }
 }
 
+/// A replayed close rehearsal is the recorded one, field for field, but for
+/// `waiting_reversals`. That list is read from the journal of the day the
+/// rehearsal runs, so a replay states null there, never an empty list.
+#[track_caller]
+fn assert_rehearsal_replays(replay: &Json, review: &Json) {
+    let certified = |value: &Json| {
+        let Json::Obj(fields) = data(value) else {
+            panic!("expected a rehearsal: {value:?}");
+        };
+        let mut fields = fields.clone();
+        fields.retain(|(key, _)| key != "waiting_reversals");
+        fields
+    };
+    assert!(rows(data(review), "waiting_reversals").is_empty());
+    assert_eq!(data(replay).get("waiting_reversals"), Some(&Json::Null));
+    assert_eq!(certified(replay), certified(review));
+}
+
 fn rows<'a>(value: &'a Json, key: &str) -> &'a [Json] {
     value.get(key).and_then(Json::as_arr).expect(key)
 }
@@ -838,7 +856,7 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
     assert_eq!(text(certificate, "event"), "report_certificate");
     let locator = format!("C:{}", text(data(certificate), "oid"));
     let replay = ok(&f.book, &["replay", &locator]);
-    assert_eq!(data(&replay), data(review));
+    assert_rehearsal_replays(&replay, review);
 }
 
 #[test]
@@ -1568,7 +1586,7 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
 
     let cert_locator = format!("C:{}", text(data(certificate), "oid"));
     let replayed = ok(&book, &["replay", &cert_locator, "--grant", "reconcile"]);
-    assert_eq!(data(&replayed), data(review));
+    assert_rehearsal_replays(&replayed, review);
     assert_eq!(
         rows(data(&ok(&book, &["tb", "--period", PERIOD])), "rows"),
         rows(data(&baseline_tb), "rows"),

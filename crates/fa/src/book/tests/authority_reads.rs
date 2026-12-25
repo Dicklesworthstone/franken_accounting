@@ -1008,11 +1008,25 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
         bytes: b"INVOICE (facade fixture source document)".to_vec(),
     };
     let before_cache = book_head(&book);
+    // A posting in another month: March stays as it was, and the first
+    // checkpoint covers a later prefix than `before_cache`.
+    post_rent_citing(
+        &mut book,
+        usd,
+        principal,
+        DateDay::from_ymd(2026, 4, 15).unwrap(),
+        b"next-month",
+        (500, 500),
+        &source,
+    )
+    .unwrap()
+    .unwrap();
     let advance = book
         .advance_registers(principal, &maintenance_capability(principal), &periods[0])
         .unwrap()
         .unwrap();
     assert!(advance.wrote);
+    assert!(advance.through > before_cache);
     let selected = post_rent_citing(
         &mut book,
         usd,
@@ -1148,20 +1162,31 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-011", 7));
         assert!(refusal.message.contains("`known_at` caveat"));
     }
-    // A prefix preceding all caches uses the complete literal report.
-    for (report, served) in [
-        scope
-            .trial_balance_served_at(&periods, Some(before_cache))
-            .unwrap()
-            .unwrap(),
-        scope
-            .period_activity_served_at(&periods, Some(before_cache))
-            .unwrap()
-            .unwrap(),
-    ] {
-        assert!(matches!(served, Served::Literal(_)), "{served:?}");
-        assert_eq!(report.known_at, before_cache);
-        assert_eq!(report.unit_totals[&usd.0], (150_000, 150_000));
+    // A prefix preceding all caches uses the complete literal report. The
+    // prefix the first checkpoint covers is answered by that checkpoint, which
+    // was stored one commit later and holds nothing from after it (plan §5.3).
+    for at in [before_cache, advance.through] {
+        for (report, served) in [
+            scope
+                .trial_balance_served_at(&periods, Some(at))
+                .unwrap()
+                .unwrap(),
+            scope
+                .period_activity_served_at(&periods, Some(at))
+                .unwrap()
+                .unwrap(),
+        ] {
+            if at == before_cache {
+                assert!(matches!(served, Served::Literal(_)), "{served:?}");
+            } else {
+                assert_eq!(
+                    served,
+                    Served::Maintained(vec![(periods[0].clone(), at, 0)])
+                );
+            }
+            assert_eq!(report.known_at, at);
+            assert_eq!(report.unit_totals[&usd.0], (150_000, 150_000));
+        }
     }
     // A period caveat still disallows inspecting the global delta window,
     // even when that window contains an otherwise admissible historical tail.

@@ -860,20 +860,18 @@ fn ponzi_scan_shuffle_draws_only_post_subscription_dates_and_avoids_downward_p_b
     let run = run_over(&snap, &h.book, &proc).expect("ponzi v2 scan");
     assert_eq!(run.findings.len(), 1);
     let narrative = &run.findings[0].narrative;
-    // Extract `p=X.XX%` from the narrative; with only 29 feasible days in June
+    // Extract `p=<n> bps` from the narrative; with only 29 feasible days in June
     // (Jun 2..Jun 30) and a 30-day/60-day/90-day scan covering Jun 15..Jun 30,
     // nearly every feasible post-subscription draw hits the window, so p must be
     // high (>= 20%), never biased down to ~3-10% by impossible Jan..May draws.
-    let p_str = narrative
-        .split("p=")
+    let p_bps: u64 = narrative
+        .split("(p=")
         .nth(1)
-        .and_then(|s| s.split('%').next())
-        .expect("p=...% in ponzi scan narrative");
-    let parts: Vec<&str> = p_str.split('.').collect();
-    assert_eq!(parts.len(), 2, "expected X.XX% in {narrative}");
-    let p_bps: u64 = parts[0].parse::<u64>().unwrap() * 100 + parts[1].parse::<u64>().unwrap();
+        .and_then(|s| s.split(" bps").next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("no `(p=<n> bps` in {narrative}"));
     assert!(
         p_bps >= 2_000,
-        "conditional post-subscription shuffle p must be >= 20.00% here, got {p_str}% in: {narrative}"
+        "conditional post-subscription shuffle p must be >= 20.00% here, got {p_bps} bps in: {narrative}"
     );
 }

@@ -283,6 +283,20 @@ fn json(out: &mut Text, id: &str, run: &RecordedFindings) -> fmt::Result {
         "{{\"event\":\"work\",\"entries\":\"{}\",\"legs\":\"{}\",\"comparisons\":\"{}\"}}",
         report.work.entries, report.work.legs, report.work.comparisons
     )?;
+    // Only a run that states its coverage has this line: the workpaper of an
+    // older certificate replays to the bytes it was issued with.
+    if let Some(coverage) = &report.coverage {
+        write!(
+            out,
+            "{{\"event\":\"coverage\",\"outcome\":\"{}\",\"summary\":",
+            coverage.label()
+        )?;
+        match coverage.human_summary() {
+            Some(summary) => quote(out, &summary)?,
+            None => out.write_str("null")?,
+        }
+        out.write_str("}\n")?;
+    }
     for (ordinal, (vid, finding)) in run.finding_ids.iter().zip(&report.findings).enumerate() {
         write!(
             out,
@@ -345,7 +359,15 @@ fn markdown(out: &mut Text, id: &str, run: &RecordedFindings) -> fmt::Result {
         inert(out, value)?;
         out.write_str("  \n")?;
     }
-    if report.findings.is_empty() {
+    let coverage = report.coverage.as_ref();
+    if let Some(summary) = coverage.and_then(|coverage| coverage.human_summary()) {
+        out.write_char('\n')?;
+        inert(out, &summary)?;
+        out.write_char('\n')?;
+    }
+    if coverage.is_some_and(|coverage| coverage.is_not_tested()) {
+        out.write_str("\nThis run had nothing to test. It is not a result, clean or otherwise.\n")?;
+    } else if report.findings.is_empty() {
         out.write_str("\nNo observations were emitted by this complete recorded run. This does not assert the absence of matters outside its scope.\n")?;
     }
     for (i, (vid, finding)) in run.finding_ids.iter().zip(&report.findings).enumerate() {

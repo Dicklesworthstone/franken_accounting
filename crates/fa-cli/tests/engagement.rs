@@ -1975,6 +1975,215 @@ fn findings_are_filed_in_the_index_once_and_marked_after_completion() {
     );
 }
 
+/// Plan §11.12 (fa-r8zg.42): an engagement holds procedure runs by their
+/// certificates. A run that had nothing to test found nothing and is no
+/// result: it stands in the index as `not_tested`, and the documentation is
+/// not completed on it until a filing gives a registered reason.
+#[test]
+fn an_engagement_cannot_complete_on_an_untested_procedure_without_a_reason() {
+    let f = Fixture::new();
+    f.ok(OPEN);
+    // Weekend cash sales. No entry names a party or a document date, and no
+    // period has closed.
+    f.post("saturday", "2026-03-14", "1000", "4000", "10.00");
+    f.post("sunday", "2026-03-15", "1000", "4000", "20.00");
+    // Certifying prints the report and then its certificate: two lines.
+    let certified = |args: &[&str]| -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.dir)
+            .args(["--book", "book"])
+            .args(args)
+            .args(["--certify", "--json"])
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa");
+        let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+        assert!(output.status.success(), "{args:?}: {stdout}");
+        let line = json::parse(stdout.lines().last().expect("a line")).expect("robot line");
+        assert_eq!(text(&line, "event"), "report_certificate", "{stdout}");
+        format!("C:{}", text(data(&line), "oid"))
+    };
+    let run_of = |procedure: &str| certified(&["procedure", "run", procedure]);
+    let weekend = run_of("jet.weekend");
+    let layering = run_of("graph.party_layering");
+    let cutoff = run_of("cutoff.period_boundary");
+    let file = |certificate: &str, more: &[&str]| {
+        let mut args = vec![
+            "engagement",
+            "file",
+            "FY26-audit",
+            "--certificate",
+            certificate,
+        ];
+        args.extend_from_slice(more);
+        f.run(&args)
+    };
+    let filed = |certificate: &str, more: &[&str]| {
+        let (status, output) = file(certificate, more);
+        assert_eq!(status, 0, "{}", output.render());
+        output
+    };
+    let refused = |certificate: &str, more: &[&str], exit: i32, words: &str| {
+        let before = f.head();
+        let (status, output) = file(certificate, more);
+        assert_eq!(status, exit, "{}", output.render());
+        assert!(
+            text(data(&output), "message").contains(words),
+            "{words}: {}",
+            output.render()
+        );
+        assert_eq!(
+            f.head(),
+            before + f.access_events_since(before),
+            "{words}: a refused filing journals nothing"
+        );
+        output
+    };
+
+    // What each run says about itself is read from its certificate.
+    let tested = filed(&weekend, &[]);
+    assert_eq!(text(&tested, "event"), "engagement_procedure_filed");
+    assert_eq!(text(data(&tested), "procedure"), "jet.weekend");
+    assert_eq!(text(data(&tested), "coverage"), "tested");
+    assert_eq!(data(&tested).get("reason"), Some(&Json::Null));
+    let untested = filed(&layering, &[]);
+    assert_eq!(text(data(&untested), "coverage"), "not_tested");
+    assert_eq!(data(&untested).get("reason"), Some(&Json::Null));
+    assert_eq!(
+        data(&filed(&layering, &[])).get("already_recorded"),
+        Some(&Json::Bool(true)),
+        "the same filing retried is the recorded one"
+    );
+
+    // Planted negatives: the run filed again under another key; a
+    // certificate this book does not retain; one that is no procedure run;
+    // a reason for a run that tested something; an unregistered reason; a
+    // reason beside a document.
+    let again = refused(&weekend, &["--key", "again"], 6, "is already in engagement");
+    assert_eq!(text(data(&again), "refusal_id"), "FA-REF-032");
+    refused(
+        &format!("C:{}", "1".repeat(64)),
+        &[],
+        8,
+        "is not retained in this book",
+    );
+    let balances = certified(&["tb", "--period", "FY2026-P03"]);
+    refused(&balances, &[], 2, "is of the family native");
+    refused(
+        &weekend,
+        &["--reason", "NotApplicable"],
+        2,
+        "the coverage of `jet.weekend` is tested",
+    );
+    refused(&layering, &["--reason", "TooBusy"], 2, "`TooBusy`");
+    let (status, output) = f.run(&[
+        "engagement",
+        "file",
+        "FY26-audit",
+        "--document",
+        &f.evidence,
+        "--reason",
+        "NotApplicable",
+    ]);
+    assert_eq!(status, 2, "{}", output.render());
+
+    // The engagement does not complete on the untested run. The refusal
+    // names it, not the tested one, and the command that explains it.
+    const COMPLETE: &[&str] = &[
+        "engagement",
+        "complete",
+        "FY26-audit",
+        "--report-release",
+        "2026-04-15",
+        "--completion-date",
+        "2026-04-30",
+    ];
+    let blocked = f.refused(COMPLETE, 3, "FA-REF-190");
+    let message = text(data(&blocked), "message");
+    assert!(message.contains(&format!("`graph.party_layering` ({layering})")));
+    assert!(!message.contains("jet.weekend"), "{message}");
+    assert!(
+        text(data(&blocked), "fix").contains(&format!(
+            "fa engagement file FY26-audit --certificate {layering} --reason"
+        )),
+        "{}",
+        blocked.render()
+    );
+
+    // A reason can follow the filing, or come with it.
+    let explained = filed(&layering, &["--reason", "NotApplicable"]);
+    assert_eq!(text(data(&explained), "reason"), "NotApplicable");
+    assert_ne!(
+        text(data(&explained), "control_entry"),
+        text(data(&untested), "control_entry"),
+        "the first filing stays as it was recorded"
+    );
+    refused(
+        &layering,
+        &["--reason", "TestedOtherwise"],
+        6,
+        "is already in engagement",
+    );
+    filed(&cutoff, &["--reason", "2"]);
+    refused(&cutoff, &[], 2, "is already in engagement");
+    f.ok(COMPLETE);
+
+    // After the completion an untested run needs its reason at once, and is
+    // marked an addition after completion (AS 1215.16).
+    let late = run_of("jet.post_closing");
+    let blocked = refused(&late, &[], 3, "`jet.post_closing`");
+    assert_eq!(text(data(&blocked), "refusal_id"), "FA-REF-190");
+    filed(&late, &["--reason", "TestedOtherwise"]);
+
+    let shown = f.ok(&["engagement", "show", "FY26-audit"]);
+    let index: Vec<_> = rows(data(&shown), "procedures")
+        .iter()
+        .map(|run| {
+            (
+                format!("C:{}", text(run, "certificate")),
+                text(run, "coverage").to_string(),
+                run.get("reason")
+                    .and_then(|reason| reason.get("reason"))
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                run.get("added_after_completion").cloned(),
+            )
+        })
+        .collect();
+    let row = |certificate: &String, coverage: &str, reason: Option<&str>, after: bool| {
+        (
+            certificate.clone(),
+            coverage.to_string(),
+            reason.map(str::to_string),
+            Some(Json::Bool(after)),
+        )
+    };
+    assert_eq!(
+        index,
+        [
+            row(&weekend, "tested", None, false),
+            row(&layering, "not_tested", Some("NotApplicable"), false),
+            row(&cutoff, "not_tested", Some("RecordsUnavailable"), false),
+            row(&late, "not_tested", Some("TestedOtherwise"), true),
+        ]
+    );
+
+    // The records replay with the rest of the journal.
+    let verified = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&f.dir)
+        .args(["--book", "book", "verify", "book", "--json"])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .expect("run fa");
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stdout)
+    );
+}
+
 /// Two findings filed under one request key are two records, and each
 /// stores the key its identity derives from, so an independent verifier
 /// that recomputes `vid(Entry)` from the stored key (Appendix A) sees two

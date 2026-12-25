@@ -864,6 +864,28 @@ fn every_intake_writes_its_receipt_and_custody_passes_only_from_its_holder() {
     let posted = h.post_citing(&doc, b"txf-custody-ok");
     eprintln!("txf custody: post citing it -> {posted:?}");
     assert!(matches!(posted, Ok(Posted::Committed { .. })), "{posted:?}");
+
+    // A later transfer changes who holds the document, not when the book took
+    // it in: a repeat intake and the entry's evidence name the first commit,
+    // and the closure as posted keeps its digest.
+    let entry = posted.unwrap().entry_ref().vid;
+    let explain = |h: &Harness| {
+        fa_journal::explain_entry_evidence(&h.db, &h.book, entry)
+            .expect("kernel")
+            .expect("a committed entry")
+    };
+    let before = explain(&h);
+    let handed_on = h
+        .transfer(REVIEWER, oid, REVIEWER, OTHER_REVIEWER)
+        .expect("the holder hands it on");
+    assert_eq!(handed_on.index, 2);
+    let repeat = h.add_document(&doc).expect("recorded");
+    assert!(repeat.already_recorded);
+    assert_eq!(repeat.recorded_at, added.recorded_at);
+    let after = explain(&h);
+    assert_eq!(after.documents[0].recorded_at, added.recorded_at);
+    assert_eq!(after.documents[0].custody_events, 3);
+    assert_eq!(after.closure, before.closure);
 }
 
 #[test]

@@ -14,12 +14,13 @@ use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::args::Args;
+use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
     ApprovalContent, Ctx, Fail, Files, Out, RetainedReview, approval_content, bound_scope_refusal,
-    emit_approved, hex, parse_vid, render_amount, req_str, side_name, usage, write_new_output_file,
-    write_review_file,
+    emit_approved, hex, optional_str, parse_vid, render_amount, req_str, side_name, usage,
+    write_new_output_file, write_review_file,
 };
 
 pub(super) fn approve_any_review_bytes(
@@ -467,19 +468,50 @@ fn parse_rounding_law(name: &str) -> Result<fa_money::RoundingLaw, Fail> {
     }
 }
 
+/// Refuses a document that states one value under two of its accepted names:
+/// only one of them would be read.
+fn one_name(doc: &Json, names: &[&str], what: &str) -> Result<(), Fail> {
+    let given: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| doc.get(name).is_some())
+        .collect();
+    if let [first, second, ..] = given.as_slice() {
+        return Err(usage(
+            format!("{what}: `{first}` and `{second}` name the same field"),
+            format!("keep `{first}` or `{second}`, not both"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_allocation_method(
     doc: &Json,
     book_id: Id128,
 ) -> Result<AllocationMethod, Fail> {
-    let method_name = doc
-        .get("method")
-        .or_else(|| doc.get("law"))
-        .and_then(Json::as_str)
-        .unwrap_or("largest_remainder");
+    const WHAT: &str = "allocation intent";
+    one_name(doc, &["method", "law"], WHAT)?;
+    one_name(doc, &["recipient", "residual_account"], WHAT)?;
+    let method_name = match optional_str(doc, "method", WHAT)? {
+        Some(name) => name,
+        None => optional_str(doc, "law", WHAT)?.unwrap_or("largest_remainder"),
+    };
     if doc.get("brackets").is_some() && !matches!(method_name, "tiered" | "Tiered") {
         return Err(usage(
             "only method tiered accepts a bracket schedule",
             "select method: tiered, or remove brackets",
+        ));
+    }
+    if !matches!(
+        method_name,
+        "pro_rata_residual_to_named" | "ProRataResidualToNamed" | "pro_rata"
+    ) && let Some(field) = ["rounding", "recipient", "residual_account"]
+        .into_iter()
+        .find(|field| doc.get(field).is_some())
+    {
+        return Err(usage(
+            format!("allocation method `{method_name}` does not use `{field}`"),
+            format!("select method: pro_rata_residual_to_named, or remove `{field}`"),
         ));
     }
     match method_name {
@@ -499,7 +531,7 @@ pub(super) fn parse_allocation_method(
             Ok(AllocationMethod::ByUnitsThenValue { values: Vec::new() })
         }
         "pro_rata_residual_to_named" | "ProRataResidualToNamed" | "pro_rata" => {
-            let rounding = match doc.get("rounding").and_then(Json::as_str) {
+            let rounding = match optional_str(doc, "rounding", WHAT)? {
                 Some(r) => parse_rounding_law(r)?,
                 None => fa_money::RoundingLaw::HalfEven,
             };
@@ -514,7 +546,15 @@ pub(super) fn parse_allocation_method(
                 })?;
             let recipient_code = match recipient {
                 Json::Str(code) => code.as_str(),
-                Json::Obj(_) => req_str(recipient, "account", "allocation recipient")?,
+                Json::Obj(_) => {
+                    strict_object(
+                        recipient,
+                        &["account", "dimensions", "dims"],
+                        "allocation recipient",
+                        "recipient: {\"account\":\"6100\",\"dimensions\":{\"cost_center\":\"SALES\"}}",
+                    )?;
+                    req_str(recipient, "account", "allocation recipient")?
+                }
                 _ => {
                     return Err(usage(
                         "allocation recipient must name an account or a complete target cell",
@@ -608,6 +648,20 @@ pub(super) fn parse_allocation_targets(
     let mut values = Vec::new();
     for (i, item) in targets_arr.iter().enumerate() {
         let what = format!("targets[{i}]");
+        strict_object(
+            item,
+            &[
+                "account",
+                "basis",
+                "weight",
+                "cap",
+                "value",
+                "dimensions",
+                "dims",
+            ],
+            &what,
+            "targets: [{\"account\": \"5100\", \"basis\": 60, \"dimensions\": {\"cost_center\": \"SALES\"}}]",
+        )?;
         if item.get("value").is_some() && !two_key {
             return Err(usage(
                 format!("{what}: only by_units_then_value accepts a secondary `value`"),
@@ -623,6 +677,7 @@ pub(super) fn parse_allocation_targets(
             }
             values.push(parse_allocation_integer(item.get("value"), &what, "value")?);
         }
+        one_name(item, &["basis", "weight", "cap"], &what)?;
         let account_code = req_str(item, "account", &what)?;
         let account = account_vid(book_id, account_code);
         let id = if dimensional {
@@ -922,6 +977,12 @@ pub(super) fn parse_allocation_dimensions(
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let what = format!("{what}.dimensions[{i}]");
+        strict_object(
+            item,
+            &["dimension", "value"],
+            &what,
+            "dimensions: [{\"dimension\": 1, \"value\": \"<32-hex-vid>\"}]",
+        )?;
         let dim = match item.get("dimension") {
             Some(Json::Int(n)) => u32::try_from(*n).map_err(|_| {
                 usage(

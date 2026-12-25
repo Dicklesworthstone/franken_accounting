@@ -1083,12 +1083,14 @@ impl McpRegistry {
     }
 
     /// The tool calls named in free text: every backticked `fa …` command,
-    /// and a line that is itself an `fa …` command.
+    /// and a line that is itself an `fa …` command. A bare verb that needs
+    /// input (`fa post`) is a name in the text, not a call to make.
     #[must_use]
     pub fn calls_in_text(&self, reg: &Registry, text: &str) -> Vec<ToolCall> {
         let mut out = Vec::new();
         let mut push = |cmd: &str| {
-            if let Some(call) = self.command_to_call(reg, cmd.trim())
+            if !lacks_input(reg, cmd)
+                && let Some(call) = self.command_to_call(reg, cmd.trim())
                 && !out.iter().any(|c: &ToolCall| c.command == call.command)
             {
                 out.push(call);
@@ -2321,6 +2323,20 @@ fn strip_usage_decoration(u: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether `command` names an `fa` verb and gives nothing of what it needs.
+fn lacks_input(reg: &Registry, command: &str) -> bool {
+    let tokens = shell_split(command);
+    let Some((_, rest)) = tokens.split_first() else {
+        return false;
+    };
+    args::parse(rest, &reg.value_flags(), &reg.switches()).is_ok_and(|parsed| {
+        reg.lacks_input(
+            &reg.expand_alias(&parsed.positional),
+            parsed.flags.keys().chain(&parsed.switches),
+        )
+    })
+}
+
 /// Split a command line the way a shell would for double and single quotes
 /// and backslashes; good enough for the registry's own examples and fixes.
 #[must_use]
@@ -2698,6 +2714,12 @@ mod tests {
         );
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].tool, "fa_time_period_status");
+        let calls = mcp.calls_in_text(
+            reg,
+            "`fa entry show 00ab` shows the entry; `fa post`, `fa post --json` and `fa chart import` are named only",
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].tool, "fa_read_show_entry");
         // Round trip: the call's invocation is the command's argv plus --json.
         let tool = mcp.tool_by_wire("fa_time_period_transition").expect("tool");
         let inv = tool
