@@ -306,6 +306,16 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         Some(&Json::Null),
         "{march_balance:?}"
     );
+    assert_eq!(
+        data(&march_balance).get("opening"),
+        Some(&Json::Null),
+        "{march_balance:?}"
+    );
+    assert_eq!(
+        data(&march_balance).get("other_periods"),
+        Some(&Json::Null),
+        "{march_balance:?}"
+    );
     assert_ne!(
         data(&f.ok(&["explain", "balance", "1000", "--period", "FY2026-P03"])).get("closing"),
         Some(&Json::Null),

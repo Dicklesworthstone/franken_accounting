@@ -656,24 +656,43 @@ fn explain_balance_names_the_movement_and_shows_the_closing_balance_the_trial_ba
     let march_at = post("capital", "2026-03-05", "1000", "3000", "1000.00");
     post("rent", "2026-04-07", "6000", "1000", "100.00");
 
-    // (period, known at, the period's movement, the balance at its end)
+    // (period, the period before, known at, the period's movement, the
+    // balance carried in, the balance at its end)
     let at_march = march_at.to_string();
-    for (period, at, movement, balance) in [
-        ("FY2026-P02", "HEAD", None, None),
+    for (period, before, at, movement, opening, balance) in [
+        ("FY2026-P02", "FY2026-P01", "HEAD", None, None, None),
         (
             "FY2026-P03",
+            "FY2026-P02",
             "HEAD",
             Some("1000.00 USD"),
+            None,
             Some("1000.00 USD"),
         ),
         (
             "FY2026-P04",
+            "FY2026-P03",
             "HEAD",
             Some("-100.00 USD"),
+            Some("1000.00 USD"),
             Some("900.00 USD"),
         ),
-        ("FY2026-P05", "HEAD", None, Some("900.00 USD")),
-        ("FY2026-P04", at_march.as_str(), None, Some("1000.00 USD")),
+        (
+            "FY2026-P05",
+            "FY2026-P04",
+            "HEAD",
+            None,
+            Some("900.00 USD"),
+            Some("900.00 USD"),
+        ),
+        (
+            "FY2026-P04",
+            "FY2026-P03",
+            at_march.as_str(),
+            None,
+            Some("1000.00 USD"),
+            Some("1000.00 USD"),
+        ),
     ] {
         let explain = [
             "explain",
@@ -689,10 +708,24 @@ fn explain_balance_names_the_movement_and_shows_the_closing_balance_the_trial_ba
             assert!(rows.len() <= 1, "one unit in this book: {rows:?}");
             rows.first().map(|row| text(row, "net").to_string())
         };
-        assert_eq!(net(arr(&ex, "cells")).as_deref(), movement, "{period} {at}");
         assert_eq!(
-            net(arr(&ex, "closing")).as_deref(),
+            net(array_field(&ex, "cells")).as_deref(),
+            movement,
+            "{period} {at}"
+        );
+        assert_eq!(
+            net(array_field(&ex, "closing")).as_deref(),
             balance,
+            "{period} {at}"
+        );
+        assert_eq!(
+            net(array_field(&ex, "opening")).as_deref(),
+            opening,
+            "{period} {at}"
+        );
+        // No special period posts within these months.
+        assert!(
+            array_field(&ex, "other_periods").is_empty(),
             "{period} {at}"
         );
 
@@ -710,6 +743,21 @@ fn explain_balance_names_the_movement_and_shows_the_closing_balance_the_trial_ba
             .cloned()
             .collect();
         assert_eq!(net(&shown).as_deref(), balance, "{period} {at}: fa tb");
+        // What it carries in is what the trial balance shows for the period before.
+        let tb_before = doc(&ok(&[
+            "tb",
+            "--period",
+            before,
+            "--as-known-at",
+            at,
+            "--json",
+        ]));
+        let carried: Vec<Json> = arr(&tb_before, "rows")
+            .iter()
+            .filter(|row| text(row, "code") == "1000")
+            .cloned()
+            .collect();
+        assert_eq!(net(&carried).as_deref(), opening, "{before} {at}: fa tb");
 
         let human = ok(&explain);
         assert!(
@@ -723,8 +771,140 @@ fn explain_balance_names_the_movement_and_shows_the_closing_balance_the_trial_ba
             None => format!("balance at the end of {period}: none, nothing is posted by then"),
         };
         assert!(human.contains(&line), "{line}\n{human}");
+        let carried_line = match opening {
+            Some(amount) => format!(
+                "balance carried into {period}, every posting dated before it: {amount} (debits minus credits)"
+            ),
+            None => format!("balance carried into {period}: none, nothing is posted before it"),
+        };
+        assert!(human.contains(&carried_line), "{carried_line}\n{human}");
+        assert!(!human.contains("by other periods"), "{human}");
         assert!(!human.contains("balance of 1000"), "{human}");
     }
+    // A flow account has the same two figures: May carries in April's rent.
+    let rent = doc(&ok(&[
+        "explain",
+        "balance",
+        "6000",
+        "--period",
+        "FY2026-P05",
+        "--json",
+    ]));
+    let net_of = |field: &str| -> Vec<String> {
+        array_field(&rent, field)
+            .iter()
+            .map(|row| text(row, "net").to_string())
+            .collect()
+    };
+    assert_eq!(net_of("opening"), ["100.00 USD"], "{rent:?}");
+    assert_eq!(net_of("closing"), ["100.00 USD"], "{rent:?}");
+    assert!(net_of("cells").is_empty(), "{rent:?}");
+    assert!(net_of("other_periods").is_empty(), "{rent:?}");
+    Ok(())
+}
+
+/// The array `field` of an explanation holds: a balance an owner reads is
+/// never null, and `arr` would read null as empty.
+fn array_field<'a>(ex: &'a Json, field: &str) -> &'a [Json] {
+    ex.get(field)
+        .and_then(Json::as_arr)
+        .unwrap_or_else(|| panic!("{field} is not an array: {ex:?}"))
+}
+
+/// fa-t7qx: an Opening period shares the year's first day with January, and
+/// `fa tb --period FY2026-P01` counts its postings, because it takes every
+/// posting dated by the period's last day. The explanation shows them on a
+/// line of their own, so the balance carried in, the period's own movement
+/// and what other periods post within its days add up to the closing balance.
+#[test]
+fn explain_balance_shows_what_other_periods_post_within_the_period() -> std::io::Result<()> {
+    let dir = tmp("explain-shared-days")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Shared Days Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-OPEN", "--json"]);
+    ok(&["period", "open", "FY2026-P01", "--json"]);
+    let ev = source_doc(&dir, &book);
+    let post = |key: &str, date: &str, period: Option<&str>, amount: &str| {
+        // A special period admits only registered classes (FA-REF-010).
+        let period = period.map_or(String::new(), |p| {
+            format!(r#","class":"Adjusting","effective_period":"{p}""#)
+        });
+        let path = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"{date}"{period},"idempotency_key":"{key}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"3000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        ok(&["post", "--intent", &path, "--evidence", &ev, "--json"]);
+    };
+    post("opening", "2026-01-01", Some("FY2026-OPEN"), "500.00");
+    post("january", "2026-01-20", None, "200.00");
+
+    let nets = |ex: &Json, field: &str| -> Vec<String> {
+        array_field(ex, field)
+            .iter()
+            .map(|row| text(row, "net").to_string())
+            .collect()
+    };
+    let january = doc(&ok(&[
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-P01",
+        "--json",
+    ]));
+    assert_eq!(nets(&january, "cells"), ["200.00 USD"], "{january:?}");
+    assert!(nets(&january, "opening").is_empty(), "{january:?}");
+    assert_eq!(
+        nets(&january, "other_periods"),
+        ["500.00 USD"],
+        "{january:?}"
+    );
+    assert_eq!(nets(&january, "closing"), ["700.00 USD"], "{january:?}");
+    let tb = doc(&ok(&["tb", "--period", "FY2026-P01", "--json"]));
+    let cash: Vec<String> = arr(&tb, "rows")
+        .iter()
+        .filter(|row| text(row, "code") == "1000")
+        .map(|row| text(row, "net").to_string())
+        .collect();
+    assert_eq!(cash, ["700.00 USD"], "{tb:?}");
+    let human = ok(&["explain", "balance", "1000", "--period", "FY2026-P01"]);
+    for line in [
+        "balance carried into FY2026-P01: none, nothing is posted before it",
+        "posted within FY2026-P01 by other periods (special periods share its days): 500.00 USD (debits minus credits)",
+        "balance at the end of FY2026-P01, every earlier period included: 700.00 USD (debits",
+    ] {
+        assert!(human.contains(line), "{line}\n{human}");
+    }
+
+    // The Opening period itself: its posting is its own movement, and
+    // January's is dated after its one day.
+    let opening = doc(&ok(&[
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-OPEN",
+        "--json",
+    ]));
+    assert_eq!(nets(&opening, "cells"), ["500.00 USD"], "{opening:?}");
+    assert!(nets(&opening, "opening").is_empty(), "{opening:?}");
+    assert!(nets(&opening, "other_periods").is_empty(), "{opening:?}");
+    assert_eq!(nets(&opening, "closing"), ["500.00 USD"], "{opening:?}");
     Ok(())
 }
 

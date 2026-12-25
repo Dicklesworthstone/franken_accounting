@@ -3020,8 +3020,8 @@ fields = ["found:bool", "vid:string", "class:string?", "effective_date:date?", "
 [[event]]
 name = "balance_explained"
 book = true
-doc = "A leaf account's register cells in one period at the `known_at` snapshot: the cells (one per unit, both columns), the fold they belong to (its digest and watermark), every contributing leg with its entry and recorded sequence, and the cells' known-at history. The legs re-add to the cells exactly or the command fails. The cells are the period's movement; `closing` is the account's balance at the end of the period, as fa tb --period shows it. `closing` is null when the capability may not read the earlier periods it includes, and no certificate covers it. With --certify, `certificate` identifies the retained native-read certificate emitted next; otherwise it is null."
-fields = ["account:string", "account_vid:hex", "name:string", "type:string", "period:string", "known_at:seq", "watermark:seq?", "fold_digest:hex", "certificate:hex?", "cells:[explained_cell]", "closing:[closing_cell]?", "contributions:[contribution]", "history:[cell_change]", "last_changed_at:seq?"]
+doc = "A leaf account's register cells in one period at the `known_at` snapshot: the cells (one per unit, both columns), the fold they belong to (its digest and watermark), every contributing leg with its entry and recorded sequence, and the cells' known-at history. The legs re-add to the cells exactly or the command fails. The cells are the period's movement; `closing` is the account's balance at the end of the period as fa tb --period shows it: every posting dated by the period's last day, whichever period it belongs to. `opening` is the balance carried in: every posting dated before the period's first day, as fa tb --period shows it for the period before, with earlier versions of a unit folded as in `closing`. `other_periods` is what other periods post within this one's days (special periods share days with normal ones: an Opening period the year's first, adjustment and Closing periods its last). `opening`, the posted movement in `cells` and `other_periods` add up to `closing`; a unit with nothing in either column is left out. All three are null when the capability may not read the earlier periods they include (`opening` and `other_periods` alone when only the days before the period are out of its reach), and no certificate covers them. With --certify, `certificate` identifies the retained native-read certificate emitted next; otherwise it is null."
+fields = ["account:string", "account_vid:hex", "name:string", "type:string", "period:string", "known_at:seq", "watermark:seq?", "fold_digest:hex", "certificate:hex?", "cells:[explained_cell]", "closing:[closing_cell]?", "opening:[closing_cell]?", "other_periods:[closing_cell]?", "contributions:[contribution]", "history:[cell_change]", "last_changed_at:seq?"]
 
 [[event]]
 name = "balance_page"
@@ -4494,7 +4494,7 @@ fields = ["unit:string", "debits:amount", "credits:amount", "net:amount", "entry
 
 [[shape]]
 name = "closing_cell"
-doc = "The account's posted balance in one unit at the end of the period, every earlier period included. `net` is debits minus credits."
+doc = "The account's posted balance in one unit: at the end of the period (`closing`), carried into it (`opening`), or posted within its days by other periods (`other_periods`). `net` is debits minus credits."
 fields = ["unit:string", "debits:amount", "credits:amount", "net:amount"]
 
 [[shape]]

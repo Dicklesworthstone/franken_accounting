@@ -1872,16 +1872,30 @@ fn balance_page(
     Ok(())
 }
 
-/// The account's balance at the end of the explained period: the rows
-/// `fa tb --period` shows for it (fa-t7qx). An explanation covers one period's
-/// postings and the balance every earlier one too, so a capability may be
-/// allowed the first and not the second: `None` then.
-fn closing_rows(
+/// How a trial balance folded earlier versions of a unit into its latest: a
+/// unit id, mapped to the id it was folded into and the factor that rescaled
+/// its amounts.
+type UnitFolds = std::collections::BTreeMap<u32, (u32, i128)>;
+
+/// Per unit, (debits, credits).
+type UnitSums = std::collections::BTreeMap<u32, (i128, i128)>;
+
+/// The account's balance at the end of the explained period, as `fa tb
+/// --period` shows it (every posting dated by the period's last day), and the
+/// balance carried into it (every posting dated before its first day, as `fa
+/// tb --period` shows it for the period before), with how the first folds
+/// earlier versions of a unit (fa-t7qx). The carried-in rows are folded the
+/// same way, into the units the closing balance is shown in; the closing rows
+/// come folded and are only summed. An explanation covers one period's postings and these reach
+/// earlier ones too, so a capability may be allowed the first and not these:
+/// `None` then, and `None` for the carried-in balance alone when only that
+/// is out of reach.
+fn balances(
     out: &Out,
     book: &impl super::ReadSource,
     capability: &Capability,
     ex: &fa_registers::explain::BalanceExplanation,
-) -> Result<Option<Vec<fa_registers::TbRow>>, Fail> {
+) -> Result<Option<(UnitSums, Option<UnitSums>, UnitFolds)>, Fail> {
     let who = capability.holder();
     let at = Some(ex.known_at);
     let periods = [ex.period.clone()];
@@ -1891,13 +1905,87 @@ fn closing_rows(
         return Ok(None);
     }
     let (mut tb, _) = scope.trial_balance_served_at(&periods, at)??;
+    let mut folded = UnitFolds::new();
     if out.said.borrow().branch.is_none() {
         let state = book.book().unit_evolution_state_at(who, capability, at)??;
-        fa_registers::consolidate_trial_balance_unit_versions(&mut tb, &state)
-            .map_err(BookError::from)?;
+        for conversion in fa_registers::consolidate_trial_balance_unit_versions(&mut tb, &state)
+            .map_err(BookError::from)?
+        {
+            folded.insert(
+                conversion.from_unit.0,
+                (conversion.to_unit.0, conversion.factor),
+            );
+        }
     }
-    tb.rows.retain(|row| row.account == ex.account);
-    Ok(Some(tb.rows))
+    let of_account = |rows: Vec<fa_registers::TbRow>| {
+        rows.into_iter()
+            .filter(|row| row.account == ex.account)
+            .map(|row| (row.unit_id, row.debits, row.credits))
+            .collect::<Vec<_>>()
+    };
+    let closing = fold_units(of_account(tb.rows), &UnitFolds::new())?;
+    let start = scope
+        .period_at(&ex.period, at)??
+        .ok_or_else(|| {
+            Fail::Internal(format!(
+                "explain balance: period {} is not in the book at the explained snapshot",
+                ex.period
+            ))
+        })?
+        .start;
+    let opening = match start.0.checked_sub(1) {
+        None => Some(UnitSums::new()),
+        Some(day) => match scope.balance_as_of(fa_time::DateDay(day), at)? {
+            Ok(tb) => Some(fold_units(of_account(tb.rows), &folded)?),
+            Err(_) => None,
+        },
+    };
+    Ok(Some((closing, opening, folded)))
+}
+
+/// Rows summed per unit, each earlier version of a unit folded into its
+/// latest by its factor, as `fa tb --period` folds them.
+fn fold_units(
+    rows: impl IntoIterator<Item = (u32, i128, i128)>,
+    folded: &UnitFolds,
+) -> Result<UnitSums, Fail> {
+    let overflow = || Fail::Internal("explain balance: a balance overflows".into());
+    let mut sums = UnitSums::new();
+    for (unit, debits, credits) in rows {
+        let (into, factor) = folded.get(&unit).copied().unwrap_or((unit, 1));
+        let sum = sums.entry(into).or_insert((0, 0));
+        sum.0 = debits
+            .checked_mul(factor)
+            .and_then(|d| sum.0.checked_add(d))
+            .ok_or_else(overflow)?;
+        sum.1 = credits
+            .checked_mul(factor)
+            .and_then(|c| sum.1.checked_add(c))
+            .ok_or_else(overflow)?;
+    }
+    sums.retain(|_, (debits, credits)| *debits != 0 || *credits != 0);
+    Ok(sums)
+}
+
+/// `closing` less every part, per unit, leaving out a unit with nothing in
+/// either column. The closing balance holds every posting a part holds, so a
+/// unit only a part has is a defect in the fold.
+fn remainder(closing: &UnitSums, parts: &[&UnitSums]) -> Result<UnitSums, Fail> {
+    let overflow = || Fail::Internal("explain balance: a balance overflows".into());
+    let mut left = closing.clone();
+    for part in parts {
+        for (unit, (debits, credits)) in *part {
+            let Some(row) = left.get_mut(unit) else {
+                return Err(Fail::Internal(format!(
+                    "explain balance: unit {unit} is posted by the end of the period but has no balance there"
+                )));
+            };
+            row.0 = row.0.checked_sub(*debits).ok_or_else(overflow)?;
+            row.1 = row.1.checked_sub(*credits).ok_or_else(overflow)?;
+        }
+    }
+    left.retain(|_, (debits, credits)| *debits != 0 || *credits != 0);
+    Ok(left)
 }
 
 /// Original and replay share the exact contribution and history rendering.
@@ -1954,22 +2042,55 @@ pub(crate) fn render_balance_explanation(
     if let Some(offset) = page {
         return balance_page(out, ex, capability, cells, offset, render);
     }
-    // (unit, debits, credits, net) at the end of the period.
-    let closing: Option<Vec<[String; 4]>> = closing_rows(out, book, capability, ex)?
-        .map(|rows| {
+    // (unit, debits, credits, net): at the end of the period, carried into
+    // it, and posted within it by other periods.
+    let shown = |rows: &UnitSums| -> Result<Vec<[String; 4]>, Fail> {
+        rows.iter()
+            .map(|(&unit, &(debits, credits))| {
+                let net = super::tb_net(&account.code, debits, credits)?;
+                Ok([
+                    unit_code(unit)?,
+                    render(unit, debits)?,
+                    render(unit, credits)?,
+                    render(unit, net)?,
+                ])
+            })
+            .collect()
+    };
+    type Shown = Option<Vec<[String; 4]>>;
+    let (closing, opening, others): (Shown, Shown, Shown) =
+        match balances(out, book, capability, ex)? {
+            None => (None, None, None),
+            Some((closing, opening, folded)) => {
+                let movement = fold_units(
+                    by_unit.iter().map(|(&unit, row)| (unit, row[0], row[1])),
+                    &folded,
+                )?;
+                let others = opening
+                    .as_ref()
+                    .map(|opening| remainder(&closing, &[opening, &movement]))
+                    .transpose()?;
+                (
+                    Some(shown(&closing)?),
+                    opening.as_ref().map(shown).transpose()?,
+                    others.as_ref().map(shown).transpose()?,
+                )
+            }
+        };
+    let cells_json = |rows: &[[String; 4]]| {
+        Json::Arr(
             rows.iter()
-                .map(|row| {
-                    let net = super::tb_net(&row.code, row.debits, row.credits)?;
-                    Ok([
-                        unit_code(row.unit_id)?,
-                        render(row.unit_id, row.debits)?,
-                        render(row.unit_id, row.credits)?,
-                        render(row.unit_id, net)?,
+                .map(|[unit, debits, credits, net]| {
+                    obj(vec![
+                        ("unit", s(unit)),
+                        ("debits", s(debits)),
+                        ("credits", s(credits)),
+                        ("net", s(net)),
                     ])
                 })
-                .collect::<Result<_, Fail>>()
-        })
-        .transpose()?;
+                .collect(),
+        )
+    };
     let contributions: Vec<Json> = ex
         .contributions
         .iter()
@@ -2083,22 +2204,11 @@ pub(crate) fn render_balance_explanation(
                 ("fold_digest", s(hex(&ex.fold_digest))),
                 ("certificate", certificate.map_or(Json::Null, s)),
                 ("cells", Json::Arr(cells)),
+                ("closing", closing.as_deref().map_or(Json::Null, cells_json)),
+                ("opening", opening.as_deref().map_or(Json::Null, cells_json)),
                 (
-                    "closing",
-                    closing.map_or(Json::Null, |rows| {
-                        Json::Arr(
-                            rows.iter()
-                                .map(|[unit, debits, credits, net]| {
-                                    obj(vec![
-                                        ("unit", s(unit)),
-                                        ("debits", s(debits)),
-                                        ("credits", s(credits)),
-                                        ("net", s(net)),
-                                    ])
-                                })
-                                .collect(),
-                        )
-                    }),
+                    "other_periods",
+                    others.as_deref().map_or(Json::Null, cells_json),
                 ),
                 ("contributions", Json::Arr(contributions)),
                 ("history", Json::Arr(history)),
@@ -2123,6 +2233,36 @@ pub(crate) fn render_balance_explanation(
         hex(&ex.fold_digest[..8]),
         ex.watermark.map_or("none".to_string(), |w| w.0.to_string())
     ));
+    // Shown with the closing balance: what they reveal is in that one too.
+    let nets = |rows: &[[String; 4]]| {
+        rows.iter()
+            .map(|[_, _, _, net]| net.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (&closing, &opening) {
+        (None, _) => {}
+        (Some(_), None) => out.line(format!(
+            "balance carried into {}: not shown, because this capability cannot read the earlier periods it includes",
+            ex.period
+        )),
+        (Some(_), Some(rows)) if rows.is_empty() => out.line(format!(
+            "balance carried into {}: none, nothing is posted before it",
+            ex.period
+        )),
+        (Some(_), Some(rows)) => out.line(format!(
+            "balance carried into {}, every posting dated before it: {} (debits minus credits)",
+            ex.period,
+            nets(rows)
+        )),
+    }
+    if let Some(rows) = others.as_ref().filter(|rows| !rows.is_empty()) {
+        out.line(format!(
+            "posted within {} by other periods (special periods share its days): {} (debits minus credits)",
+            ex.period,
+            nets(rows)
+        ));
+    }
     out.line(match &closing {
         None => format!(
             "balance at the end of {}: not shown, because this capability cannot read the earlier periods it includes",
