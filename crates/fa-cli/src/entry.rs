@@ -243,11 +243,16 @@ fn fa_with_token(
     let keys = parsed
         .flag("--keys")
         .map(|_| cli::keys_path(parsed, &dir, files.cwd.as_deref()));
+    // `fa doctor` looks beside the token file for keys an agent should not
+    // hold (fa-unfy).
+    let token_file = files.resolve(path);
+    let token_file = std::fs::canonicalize(&token_file).unwrap_or(token_file);
     // Host paths are confined to the working directory the holder runs
     // `fa` in (relative paths only, fa-yha's containment rule): the session
     // reads and writes no file the same OS user could not already reach.
     let authority = match LaunchAuthority::from_operator_token(dir.clone(), keys, &token)
         .and_then(|authority| authority.with_files(std::env::current_dir().ok()))
+        .map(|authority| authority.with_token_file(token_file))
     {
         Ok(authority) => authority,
         Err(message) => {

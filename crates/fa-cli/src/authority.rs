@@ -105,6 +105,10 @@ pub struct LaunchAuthority {
     issued: Option<[u8; 32]>,
     /// That token, which a session presents to the book's fad (fa-r3q).
     token: Option<CapabilityToken>,
+    /// The file `fa --token` read it from, canonical. Data only: `fa doctor`
+    /// looks beside it for keys an agent should not hold (fa-unfy); it
+    /// grants nothing and is never read again for authority.
+    token_file: Option<PathBuf>,
     pub(crate) member_access: Option<std::sync::Arc<MemberAccess>>,
 }
 
@@ -157,6 +161,7 @@ impl LaunchAuthority {
             capability,
             issued: None,
             token: None,
+            token_file: None,
             member_access: None,
         })
     }
@@ -207,6 +212,7 @@ impl LaunchAuthority {
             capability,
             issued: Some(issued),
             token: Some(token.clone()),
+            token_file: None,
             member_access: None,
         })
     }
@@ -254,6 +260,7 @@ impl LaunchAuthority {
             capability: capability.clone(),
             issued: Some(issued),
             token: Some(token.clone()),
+            token_file: None,
             member_access: None,
         })
     }
@@ -276,6 +283,21 @@ impl LaunchAuthority {
     #[must_use]
     pub fn token(&self) -> Option<&CapabilityToken> {
         self.token.as_ref()
+    }
+
+    /// Record the file the session's token was read from (data only).
+    #[must_use]
+    pub fn with_token_file(mut self, path: PathBuf) -> Self {
+        self.token_file = Some(path);
+        self
+    }
+
+    /// The file `fa --token` read this session's token from, if any. A
+    /// command fad answers never has one: the caller's files stay with the
+    /// caller.
+    #[must_use]
+    pub fn token_file(&self) -> Option<&Path> {
+        self.token_file.as_deref()
     }
 
     /// Mark a launch-bound session as an MCP AI operator (plan §14.4, bead

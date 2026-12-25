@@ -294,6 +294,112 @@ fn own_note() -> String {
     format!("fa pid={}", std::process::id())
 }
 
+/// Larger files are not key files: a key file is one line of 64 hex
+/// characters.
+const KEY_FILE_MAX_BYTES: u64 = 4096;
+
+/// A connector key the book enrols, stored beside the agent's token file
+/// (fa-unfy). Whoever can read the token can usually read that folder, sign
+/// the connector's statements and have them graded `Connector`, cited without
+/// review. `None` when this session has no token file: the book's owner runs
+/// it, or fad answers it and the caller's files are not visible here.
+fn connector_keys(
+    book: &mut Book,
+    capability: &fa_policy::Capability,
+    token_file: Option<&Path>,
+) -> Option<Check> {
+    const NAME: &str = "connector_keys";
+    let token_file = token_file?;
+    let folder = token_file.parent()?;
+    let connector = fa_journal::witness_policy::KeyPurpose::Connector.bit();
+    let enrolled: Vec<(String, [u8; 32])> = match book.current_witness_policy(capability) {
+        Ok(Ok(active)) => active
+            .iter()
+            .flat_map(|active| &active.record.anchors)
+            .filter(|anchor| anchor.purposes & connector != 0)
+            .map(|anchor| {
+                let name = anchor.connector_scope.as_ref().map_or_else(
+                    || anchor.label.clone(),
+                    |scope| scope.connector_name.clone(),
+                );
+                (name, anchor.public_key)
+            })
+            .collect(),
+        Ok(Err(refusal)) => {
+            return Some(Check::skipped(NAME, Class::Environment, &refusal.message));
+        }
+        Err(e) => return Some(Check::skipped(NAME, Class::Environment, &e.to_string())),
+    };
+    if enrolled.is_empty() {
+        return Some(Check::ok(
+            NAME,
+            Class::Environment,
+            "the witness policy in force enrols no connector key",
+        ));
+    }
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return Some(Check::skipped(
+                NAME,
+                Class::Environment,
+                &format!("cannot list {}, the token's folder: {e}", folder.display()),
+            ));
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Not followed: a link may point out of the folder.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > KEY_FILE_MAX_BYTES || path == token_file {
+            continue;
+        }
+        let Some(seed) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| crate::notary::key_file_seed(&text))
+        else {
+            continue;
+        };
+        let public = fa::SigningKey::from_seed(&seed).public_key();
+        for (name, key) in &enrolled {
+            if public == *key {
+                found.push(format!(
+                    "{} holds the private key of connector {name} (key {}…)",
+                    path.display(),
+                    crate::cli::hex(&key[..8])
+                ));
+            }
+        }
+    }
+    found.sort();
+    Some(if found.is_empty() {
+        Check::ok(
+            NAME,
+            Class::Environment,
+            format!(
+                "{} enrolled connector key(s), none stored beside the token {}",
+                enrolled.len(),
+                token_file.display()
+            ),
+        )
+    } else {
+        Check::not_ok(
+            NAME,
+            Class::Environment,
+            Status::Warn,
+            format!(
+                "{}, in the folder of the token {}: whoever can read the token can sign that connector's statements, and their Connector grade proves nothing",
+                found.join("; "),
+                token_file.display()
+            ),
+            "keep a connector's key under its own OS account or process, where no agent can read it, then enrol a new key with fa checkpoint policy-set: this one may have been read",
+        )
+    })
+}
+
 /// One materialized period's register cache against the journal: how far
 /// its watermark trails the journal (plan §15.3 `register_watermark_lag`).
 struct RegisterLag {
@@ -687,6 +793,12 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             checks.push(keys_check);
             checks.push(writer_lease(&dir, held));
+            // Taken first: the open book borrows the context.
+            let token_file = ctx
+                .authority()
+                .filter(|_| !ctx.routed_through_daemon())
+                .and_then(crate::authority::LaunchAuthority::token_file)
+                .map(Path::to_path_buf);
             match ctx.books.open_admitted(args, |book| {
                 crate::cli::admit_whole_book_read(book, &capability, &[], "diagnosing the book")
             }) {
@@ -782,6 +894,14 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             e.to_string(),
                             "fa unit list --json",
                         )),
+                    }
+                    if let Some(check) =
+                        connector_keys(&mut book, &capability, token_file.as_deref())
+                    {
+                        if check.status == Status::Warn {
+                            ctx.out.warn(format!("connector_keys: {}", check.detail));
+                        }
+                        checks.push(check);
                     }
                 }
             }

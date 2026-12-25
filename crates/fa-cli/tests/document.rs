@@ -5789,3 +5789,224 @@ fn external_connector_statement_is_citable_without_review() -> std::io::Result<(
     );
     Ok(())
 }
+
+/// A book whose witness policy in force enrols the bank feed's connector key
+/// (seed 0x61…) and the bank's own document-signer key (seed 0x63…), and an
+/// agent token in `dir`: (dir, book, token path).
+fn book_with_an_enrolled_connector(name: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
+    use fa_notary::sign::ed25519::SigningKey;
+
+    let dir = tmp(name)?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &["book", "create", "--name", "Connected Co", "--json"],
+    );
+    let token = dir.join("agent.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "agent-bot",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+            "--grant",
+            "read",
+            "--out",
+            &token,
+            "--json",
+        ],
+    );
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let feed = format!(
+        "{}:bank-feed|purposes=connector|connector=fa-import|kinds=BankStatement|party=first-national-bank|accounts=1000",
+        hex(&SigningKey::from_seed(&[0x61; 32]).public_key())
+    );
+    let bank = format!(
+        "{}:bank|purposes=document_signer|kinds=BankStatement|party=first-national-bank",
+        hex(&SigningKey::from_seed(&[0x63; 32]).public_key())
+    );
+    let plan = dir.join("policy.plan").display().to_string();
+    let planned = ok(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &feed,
+            "--witness",
+            &bank,
+            "--quorum",
+            "0",
+            "--reason",
+            "enrol the bank feed",
+            "--dry-run",
+            "--plan-out",
+            &plan,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+    let proposal = field(&planned, "proposal_digest").expect("proposal_digest");
+    let approvals: Vec<String> = ["controller", "auditor"]
+        .into_iter()
+        .map(|who| {
+            let approved = ok(
+                &book,
+                &[
+                    "approve",
+                    "--proposal",
+                    proposal,
+                    "--as",
+                    who,
+                    "--sign-key",
+                    &signing_key(&book, who),
+                    "--json",
+                ],
+            );
+            field(&approved, "approval_vid")
+                .expect("approval_vid")
+                .to_string()
+        })
+        .collect();
+    ok(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &plan,
+            "--approval",
+            &approvals[0],
+            "--approval",
+            &approvals[1],
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+    Ok((dir, book, token))
+}
+
+/// `fa doctor`'s `connector_keys` check, as `{"name":…,"status":…,"detail":…`.
+/// The `connector_keys` check of `fa doctor --json`, as its status and detail;
+/// `None` when the report has no such check.
+fn connector_keys_check(out: &str) -> Option<(String, String)> {
+    let line = out
+        .lines()
+        .find_map(|line| fa_cli::json::parse(line.trim()).ok())?;
+    let checks = line
+        .get("data")
+        .and_then(|data| data.get("checks"))
+        .and_then(fa_cli::json::Json::as_arr)?;
+    let check = checks.iter().find(|check| {
+        check.get("name").and_then(fa_cli::json::Json::as_str) == Some("connector_keys")
+    })?;
+    let text = |key: &str| {
+        check
+            .get(key)
+            .and_then(fa_cli::json::Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some((text("status"), text("detail")))
+}
+
+/// fa-unfy: the bank feed's private key sits in the folder of the agent's
+/// token, so the agent could sign the feed's statements. `fa doctor` warns,
+/// names the file and the connector, and never prints the seed. The bank's
+/// own document-signer key beside it is not a connector key and is not named.
+#[test]
+fn doctor_flags_a_connector_key_beside_the_agent_token() -> std::io::Result<()> {
+    let (dir, book, token) = book_with_an_enrolled_connector("doctor-connector-beside")?;
+    let feed_seed = "61".repeat(32);
+    let bank_seed = "63".repeat(32);
+    write(&dir, "bank-feed.key", format!("{feed_seed}\n").as_bytes());
+    write(&dir, "bank.key", format!("{bank_seed}\n").as_bytes());
+
+    let (_, out, err) = fa(&book, &["--token", &token, "doctor", "--json"]);
+    let (status, detail) = connector_keys_check(&out).unwrap_or_else(|| panic!("{out}\n{err}"));
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.contains("bank-feed.key holds the private key of connector fa-import (key "),
+        "{detail}"
+    );
+    assert!(!detail.contains("bank.key holds"), "{detail}");
+    assert!(detail.contains("agent.token"), "{detail}");
+    // Robot mode carries the warning in the envelope's `warnings`, not on stderr.
+    let envelope = out
+        .lines()
+        .find_map(|line| fa_cli::json::parse(line.trim()).ok())
+        .unwrap_or_else(|| panic!("{out}\n{err}"));
+    let warnings = envelope
+        .get("warnings")
+        .and_then(fa_cli::json::Json::as_arr)
+        .unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .filter_map(fa_cli::json::Json::as_str)
+            .any(|warning| warning.starts_with("connector_keys: ")),
+        "{out}"
+    );
+    for seed in [&feed_seed, &bank_seed] {
+        assert!(
+            !out.contains(seed.as_str()) && !err.contains(seed.as_str()),
+            "{out}\n{err}"
+        );
+    }
+
+    // Named by its bare file name from its own folder, the token is found
+    // too: fa resolves the token's path before the check lists its folder.
+    let (_, out, err) = fa_in_dir(&book, &dir, &["--token", "agent.token", "doctor", "--json"]);
+    let (status, detail) = connector_keys_check(&out).unwrap_or_else(|| panic!("{out}\n{err}"));
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.contains("bank-feed.key holds the private key of connector fa-import (key "),
+        "{detail}"
+    );
+    Ok(())
+}
+
+/// fa-unfy: the same key kept in a folder of its own passes, and a session
+/// without a token (the book's owner) has no such check: no token, no folder
+/// to look in.
+#[test]
+fn doctor_passes_when_the_connector_key_is_kept_elsewhere() -> std::io::Result<()> {
+    let (dir, book, token) = book_with_an_enrolled_connector("doctor-connector-elsewhere")?;
+    let connector = dir.join("connector");
+    std::fs::create_dir(&connector)?;
+    write(
+        &connector,
+        "bank-feed.key",
+        format!("{}\n", "61".repeat(32)).as_bytes(),
+    );
+
+    let (_, out, err) = fa(&book, &["--token", &token, "doctor", "--json"]);
+    let (status, detail) = connector_keys_check(&out).unwrap_or_else(|| panic!("{out}\n{err}"));
+    assert_eq!(status, "ok", "{detail}");
+    assert!(
+        detail.contains("1 enrolled connector key(s), none stored beside the token "),
+        "{detail}"
+    );
+    assert!(!err.contains("connector_keys"), "{err}");
+
+    let (_, owner, _) = fa(&book, &["doctor", "--json"]);
+    assert!(connector_keys_check(&owner).is_none(), "{owner}");
+    Ok(())
+}

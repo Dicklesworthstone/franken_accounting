@@ -2439,6 +2439,19 @@ fn load_witness_key(files: &Files, path: &str) -> Result<fa::SigningKey, Fail> {
     )
 }
 
+/// The seed a key file's text holds: one line of 64 hex characters.
+pub(crate) fn key_file_seed(text: &str) -> Option<[u8; 32]> {
+    let line = text.trim();
+    if line.len() != 64 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    for (i, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&line[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(seed)
+}
+
 /// An Ed25519 key file: one line of 64 hex characters (the seed), mode at
 /// most 0600 and owned by the caller, checked before it is read.
 pub(crate) fn load_key_file(
@@ -2450,17 +2463,8 @@ pub(crate) fn load_key_file(
     let resolved = files.resolve(path);
     fa::book::BookKeys::check_permissions(&resolved)?;
     let text = files.read_text(path)?;
-    let line = text.trim();
-    let seed: Option<[u8; 32]> = (line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| {
-            let mut seed = [0u8; 32];
-            for (i, byte) in seed.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&line[2 * i..2 * i + 2], 16).ok()?;
-            }
-            Some(seed)
-        })
-        .flatten();
-    seed.map(|seed| fa::SigningKey::from_seed(&seed))
+    key_file_seed(&text)
+        .map(|seed| fa::SigningKey::from_seed(&seed))
         .ok_or_else(|| {
             usage(
                 format!("{path} is not {what} (one line of 64 hex characters)"),

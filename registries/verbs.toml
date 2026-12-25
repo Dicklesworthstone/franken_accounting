@@ -2864,7 +2864,7 @@ fields = ["scope:string", "policy_name:string", "policy_version:int", "policy_di
 
 [[event]]
 name = "doctor"
-doc = "`fa doctor`: every check in order (registries, book_dir, keys, writer_lease, book, symbols, registers, projections, availability, accumulator), each ok, warn, fail or skipped (what it needs is missing), with what it found and the fix when it is not ok. `healthy` is false when any check failed; the exit is then the first failing check's class and an `error` line follows."
+doc = "`fa doctor`: every check in order (registries, book_dir, keys, writer_lease, book, symbols, registers, projections, availability, accumulator), each ok, warn, fail or skipped (what it needs is missing), with what it found and the fix when it is not ok. `healthy` is false when any check failed; the exit is then the first failing check's class and an `error` line follows. A command run directly with `fa --token <file>` adds `connector_keys`: a warning when a file in the token's folder holds the private key of a connector the witness policy in force enrols (a command fad answers cannot see the caller's files and leaves it out)."
 fields = ["healthy:bool", "checks:[doctor_check]"]
 
 [[event]]

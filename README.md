@@ -2822,7 +2822,12 @@ more, so `fa document add --connector ... --transcript ...` alone is refused
 connector's own Ed25519 signature, under a key the book enrolled for that
 connector, document kind, party and account. The private key belongs to the
 connector's own process or principal, never to the agent that posts entries:
-an agent that can read it can give any bytes the grade.
+an agent that can read it can give any bytes the grade. `fa --token <file>
+doctor` warns (`connector_keys`) when a file in that token's folder holds the
+private key of a connector the witness policy in force enrols. It looks only
+there, at files of the key-file form (one line of 64 hex characters), and a
+command fad answers does not make the check: the caller's files are not
+visible to the daemon.
 
 Enrol the key with `fa checkpoint policy-set`. Like any witness policy change
 it is planned, approved with `fa approve --proposal <proposal_digest>`, and
