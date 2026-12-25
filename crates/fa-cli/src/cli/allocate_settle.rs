@@ -4,11 +4,13 @@
 use fa::book::Book;
 use fa::{
     AllocationPosting, AllocationRequest, AllocationReview, BalanceAllocationRequest,
-    BalanceAllocationReview, PostIntent, SettlementGroupRequest, SettlementGroupReview,
+    BalanceAllocationReview, PostIntent, PostPlan, SettlementGroupRequest, SettlementGroupReview,
     SettlementLegSelection, SettlementPostRequest, SettlementReview,
 };
-use fa_journal::{Refusal, exit};
-use fa_model::{EntryClass, EntryOrigin, EntryPayload, Id128, Oid, PeriodRef, account_vid};
+use fa_journal::{PostRequest, Refusal, exit};
+use fa_model::{
+    ApprovalRef, EntryClass, EntryOrigin, EntryPayload, Id128, Oid, PeriodRef, account_vid,
+};
 use fa_money::{Amount, Side};
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
@@ -19,14 +21,55 @@ use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
-    Ctx, Fail, Files, Out, admit_allocation, admit_allocation_restore, allocation_review_refusal,
-    approve_allocation_review_bytes, approve_settlement_review_bytes, batch_plan,
-    build_proposal_from_intent, check_post_planning_options, emit_allocation_reviewed,
+    ApprovalNeed, Completion, Ctx, Fail, Files, Out, admit_allocation, admit_allocation_restore,
+    allocation_review_refusal, approve_allocation_review_bytes, approve_settlement_review_bytes,
+    batch_plan, build_proposal_from_intent, check_post_planning_options, emit_allocation_reviewed,
     emit_draft_intent_planned, emit_post_plan, emit_posted, hex, optional_str,
     parse_allocation_dimensions, parse_allocation_method, parse_allocation_targets, parse_digest,
     parse_json, parse_vid, plan_intent_into_draft, read_review_bytes, render_amount,
-    render_proposal_legs, req_str, resolve_unit_on, usage, with_driver_evidence, write_review_file,
+    render_proposal_legs, req_str, resolve_unit_on, steps_text, usage, with_driver_evidence,
+    write_review_file,
 };
+
+/// Post `proposal` once under its idempotency key, through the plan `plan`
+/// makes of it. A repeat of what the key already names answers with the
+/// recorded entry, as `fa post` does. `--dry-run` only shows the plan, and
+/// refuses a repeat: no effects are left to plan.
+fn record_once(
+    out: &Out,
+    files: &Files,
+    args: &Args,
+    capability: &fa_policy::Capability,
+    book: &mut Book,
+    proposal: &EntryPayload,
+    plan: impl FnOnce(&mut Book, Vec<ApprovalRef>) -> Result<PostPlan, Fail>,
+) -> Result<(), Fail> {
+    let class_name = proposal.class.name().unwrap_or("Original");
+    let approvals = crate::disposal::approvals(
+        args,
+        proposal,
+        "name each approval once: --approval <approval-vid>",
+    )?;
+    let dry_run = args.switch("--dry-run");
+    if !dry_run
+        && let Some(posted) = book.recorded_post(PostRequest {
+            proposal: proposal.clone(),
+            approvals: approvals.clone(),
+            plan_certificate: None,
+            capability: capability.clone(),
+        })??
+    {
+        out.at_book(book)?;
+        return emit_posted(out, posted, class_name, false, None, None);
+    }
+    let plan = plan(book, approvals)?;
+    if dry_run {
+        return emit_post_plan(out, book, files, args, &plan, capability);
+    }
+    let posted = book.commit_plan(plan, capability)??;
+    out.at_book(book)?;
+    emit_posted(out, posted, class_name, false, None, None)
+}
 
 fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Result<(), Fail> {
     const EXAMPLE: &str = "fa allocate --review <file|-|hex> --digest <review_digest> --draft <name> [--approval <vid>]...";
@@ -217,8 +260,8 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
         enum RestoredAllocation {
-            Balance(Box<BalanceAllocationReview>, Vec<fa_model::ApprovalRef>),
-            Explicit(Box<AllocationReview>, Vec<fa_model::ApprovalRef>),
+            Balance(Box<BalanceAllocationReview>),
+            Explicit(Box<AllocationReview>),
         }
         let mut restored = None;
         // Current authority (holder, book, expiry, revocation) and review
@@ -235,23 +278,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 admit_allocation_restore(book, &capability, review.review().proposal(), || {
                     review.verify_for(&digest)
                 })?;
-                let prop_digest = review.review().proposal_digest().map_err(|e| {
-                    usage(
-                        format!("invalid allocation review proposal: {e}"),
-                        "supply an unchanged review",
-                    )
-                })?;
-                let approvals = args
-                    .flag_all("--approval")
-                    .iter()
-                    .map(|v| {
-                        Ok(fa_model::ApprovalRef {
-                            approval_vid: parse_vid(v, "--approval")?,
-                            approved_digest: prop_digest,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                RestoredAllocation::Balance(Box::new(review), approvals)
+                RestoredAllocation::Balance(Box::new(review))
             } else {
                 let review = AllocationReview::decode(&bytes).map_err(|e| {
                     usage(
@@ -262,42 +289,38 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 admit_allocation_restore(book, &capability, review.proposal(), || {
                     review.verify_for(&digest)
                 })?;
-                let prop_digest = review.proposal_digest().map_err(|e| {
-                    usage(
-                        format!("invalid allocation review proposal: {e}"),
-                        "supply an unchanged review",
-                    )
-                })?;
-                let approvals = args
-                    .flag_all("--approval")
-                    .iter()
-                    .map(|v| {
-                        Ok(fa_model::ApprovalRef {
-                            approval_vid: parse_vid(v, "--approval")?,
-                            approved_digest: prop_digest,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                RestoredAllocation::Explicit(Box::new(review), approvals)
+                RestoredAllocation::Explicit(Box::new(review))
             });
             Ok(())
         })?;
         let restored = restored
             .ok_or_else(|| Fail::Internal("restored allocation review is missing".into()))?;
-        let plan = match restored {
-            RestoredAllocation::Balance(review, approvals) => {
-                book.plan_balance_allocation_with_driver(&review, digest, approvals, &capability)??
-            }
-            RestoredAllocation::Explicit(review, approvals) => {
-                book.plan_allocation_with_driver(&review, digest, approvals, &capability)??
-            }
+        let proposal = match &restored {
+            RestoredAllocation::Balance(review) => review.review().proposal(),
+            RestoredAllocation::Explicit(review) => review.proposal(),
         };
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        return emit_posted(out, posted, "Allocation", false, None, None);
+        return record_once(
+            out,
+            &ctx.files,
+            args,
+            &capability,
+            &mut book,
+            proposal,
+            |book, approvals| {
+                Ok(match &restored {
+                    RestoredAllocation::Balance(review) => book
+                        .plan_balance_allocation_with_driver(
+                            review,
+                            digest,
+                            approvals,
+                            &capability,
+                        )??,
+                    RestoredAllocation::Explicit(review) => {
+                        book.plan_allocation_with_driver(review, digest, approvals, &capability)??
+                    }
+                })
+            },
+        );
     }
 
     if review_mode && dry_run {
@@ -331,6 +354,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "source_period",
             "total",
             "unit",
+            "entity",
             "dimensions",
             "dims",
             "effective_date",
@@ -370,7 +394,9 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let key = req_str(&doc, "idempotency_key", "allocation intent")?;
     let description = optional_str(&doc, "description", "allocation intent")?.unwrap_or("");
     let method = parse_allocation_method(&doc, book_ctx.book_id)?;
-    let dimensions = parse_allocation_dimensions(&doc, "allocation intent", book_ctx.book_id)?;
+    let entity = crate::dimension::intent_entity(&doc, "allocation intent", book_ctx.book_id)?;
+    let dimensions =
+        parse_allocation_dimensions(&doc, "allocation intent", book_ctx.book_id, entity)?;
 
     let source_period = optional_str(&doc, "source_period", "allocation intent")?
         .or_else(|| args.flag("--period"))
@@ -419,7 +445,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             targets: parsed.targets,
             target_cells: parsed.cells,
         };
-        let prepared = book.prepare_balance_allocation(&bal_req, &capability)??;
+        let prepared = book.prepare_balance_allocation(&bal_req, key.as_bytes(), &capability)??;
         let driver_ev = prepared.posting().driver_evidence(book_ctx.book_id)?;
         let mut evidence = document::parse_evidence(&doc, args, &mut book)?;
         with_driver_evidence(&mut evidence, driver_ev);
@@ -488,28 +514,22 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &bytes,
             );
         }
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|v| {
-                Ok(fa_model::ApprovalRef {
-                    approval_vid: parse_vid(v, "--approval")?,
-                    approved_digest: proposal_digest,
-                })
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        let plan = book.plan_balance_allocation_with_driver(
-            &review,
-            review_digest,
-            approvals,
+        record_once(
+            out,
+            &ctx.files,
+            args,
             &capability,
-        )??;
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        emit_posted(out, posted, "Allocation", false, None, None)
+            &mut book,
+            review.review().proposal(),
+            |book, approvals| {
+                Ok(book.plan_balance_allocation_with_driver(
+                    &review,
+                    review_digest,
+                    approvals,
+                    &capability,
+                )??)
+            },
+        )
     } else {
         let total_s = req_str(
             &doc,
@@ -627,24 +647,22 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &bytes,
             );
         }
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|v| {
-                Ok(fa_model::ApprovalRef {
-                    approval_vid: parse_vid(v, "--approval")?,
-                    approved_digest: proposal_digest,
-                })
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        let plan =
-            book.plan_allocation_with_driver(&review, review_digest, approvals, &capability)??;
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        emit_posted(out, posted, "Allocation", false, None, None)
+        record_once(
+            out,
+            &ctx.files,
+            args,
+            &capability,
+            &mut book,
+            review.proposal(),
+            |book, approvals| {
+                Ok(book.plan_allocation_with_driver(
+                    &review,
+                    review_digest,
+                    approvals,
+                    &capability,
+                )??)
+            },
+        )
     }
 }
 
@@ -725,12 +743,19 @@ fn emit_settlement_reviewed(
     let review_hex = hex(&review_digest);
     let proposal_hex = hex(&proposal_digest);
     let encoded = hex(bytes);
+    let steps = Completion {
+        record: "fa settle",
+        options: "",
+        approval: ApprovalNeed::IfAsked,
+    }
+    .steps(args, &review_hex);
     let human = format!(
-        "Reviewed {kind} settlement at sequence {}\nReview digest: {review_hex}\nProposal digest: {proposal_hex}\n{}",
+        "Reviewed {kind} settlement at sequence {}\nReview digest: {review_hex}\nProposal digest: {proposal_hex}\n{}{}",
         known_at.0,
-        human_legs.join("\n")
+        human_legs.join("\n"),
+        steps_text(&steps)
     );
-    out.event(
+    out.event_with_actions(
         "settlement_reviewed",
         vec![
             ("kind", s(kind)),
@@ -743,6 +768,7 @@ fn emit_settlement_reviewed(
             ("file", args.flag("--review-out").map_or(Json::Null, s)),
         ],
         &human,
+        &steps,
     );
     Ok(())
 }
@@ -823,12 +849,8 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
         enum RestoredSettlement {
-            Group(
-                Box<SettlementGroupReview>,
-                Vec<fa_model::ApprovalRef>,
-                String,
-            ),
-            Single(Box<SettlementReview>, Vec<fa_model::ApprovalRef>, String),
+            Group(Box<SettlementGroupReview>),
+            Single(Box<SettlementReview>),
         }
         let mut restored = None;
         let mut book = ctx.books.open_admitted(args, |book| {
@@ -858,29 +880,7 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         .into());
                     }
                 }
-                let prop_digest = review.proposal().proposal_digest().map_err(|e| {
-                    usage(
-                        format!("invalid settlement proposal: {e}"),
-                        "supply an unchanged review",
-                    )
-                })?;
-                let approvals = args
-                    .flag_all("--approval")
-                    .iter()
-                    .map(|v| {
-                        Ok(fa_model::ApprovalRef {
-                            approval_vid: parse_vid(v, "--approval")?,
-                            approved_digest: prop_digest,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                let class_name = review
-                    .proposal()
-                    .class
-                    .name()
-                    .unwrap_or("Original")
-                    .to_string();
-                RestoredSettlement::Group(Box::new(review), approvals, class_name)
+                RestoredSettlement::Group(Box::new(review))
             } else {
                 let review = SettlementReview::decode(&bytes).map_err(|e| {
                     usage(
@@ -906,52 +906,34 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         .into());
                     }
                 }
-                let prop_digest = review.proposal().proposal_digest().map_err(|e| {
-                    usage(
-                        format!("invalid settlement proposal: {e}"),
-                        "supply an unchanged review",
-                    )
-                })?;
-                let approvals = args
-                    .flag_all("--approval")
-                    .iter()
-                    .map(|v| {
-                        Ok(fa_model::ApprovalRef {
-                            approval_vid: parse_vid(v, "--approval")?,
-                            approved_digest: prop_digest,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                let class_name = review
-                    .proposal()
-                    .class
-                    .name()
-                    .unwrap_or("Original")
-                    .to_string();
-                RestoredSettlement::Single(Box::new(review), approvals, class_name)
+                RestoredSettlement::Single(Box::new(review))
             });
             Ok(())
         })?;
         let restored = restored
             .ok_or_else(|| Fail::Internal("restored settlement review is missing".into()))?;
-        let (plan, class_name) = match restored {
-            RestoredSettlement::Group(review, approvals, class_name) => {
-                let group_plan =
-                    book.plan_settlement_group_review(&review, approvals, &capability)??;
-                (group_plan.into_post_plan(), class_name)
-            }
-            RestoredSettlement::Single(review, approvals, class_name) => {
-                let single_plan =
-                    book.plan_settlement_review(&review, approvals, &capability)??;
-                (single_plan.into_post_plan(), class_name)
-            }
+        let proposal = match &restored {
+            RestoredSettlement::Group(review) => review.proposal(),
+            RestoredSettlement::Single(review) => review.proposal(),
         };
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        return emit_posted(out, posted, &class_name, false, None, None);
+        return record_once(
+            out,
+            &ctx.files,
+            args,
+            &capability,
+            &mut book,
+            proposal,
+            |book, approvals| {
+                Ok(match &restored {
+                    RestoredSettlement::Group(review) => book
+                        .plan_settlement_group_review(review, approvals, &capability)??
+                        .into_post_plan(),
+                    RestoredSettlement::Single(review) => book
+                        .plan_settlement_review(review, approvals, &capability)??
+                        .into_post_plan(),
+                })
+            },
+        );
     }
 
     if review_mode && dry_run {
@@ -1007,7 +989,6 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let proposal =
         build_proposal_from_intent(out, &mut book, args, &base_doc, who, capability.clone())?;
-    let class_name = proposal.class.name().unwrap_or("Original").to_string();
     let accounts: std::collections::BTreeMap<_, _> = book
         .accounts(&capability)??
         .into_iter()
@@ -1102,29 +1083,20 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &bytes,
             );
         }
-        let prop_digest = prepared
-            .proposal()
-            .proposal_digest()
-            .map_err(|e| Fail::Internal(format!("settlement group proposal digest: {e}")))?;
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|v| {
-                Ok(fa_model::ApprovalRef {
-                    approval_vid: parse_vid(v, "--approval")?,
-                    approved_digest: prop_digest,
-                })
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        let plan = book
-            .plan_prepared_settlement_group(prepared, approvals, &capability)??
-            .into_post_plan();
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        emit_posted(out, posted, &class_name, false, None, None)
+        let proposal = prepared.proposal().clone();
+        record_once(
+            out,
+            &ctx.files,
+            args,
+            &capability,
+            &mut book,
+            &proposal,
+            |book, approvals| {
+                Ok(book
+                    .plan_prepared_settlement_group(prepared, approvals, &capability)??
+                    .into_post_plan())
+            },
+        )
     } else {
         let payment_leg = parse_payment_leg(&doc, "settlement intent")?;
         let targets = parse_settlement_targets(&doc, "settlement intent")?;
@@ -1180,28 +1152,19 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &bytes,
             );
         }
-        let prop_digest = prepared
-            .proposal()
-            .proposal_digest()
-            .map_err(|e| Fail::Internal(format!("settlement proposal digest: {e}")))?;
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|v| {
-                Ok(fa_model::ApprovalRef {
-                    approval_vid: parse_vid(v, "--approval")?,
-                    approved_digest: prop_digest,
-                })
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        let plan = book
-            .plan_prepared_settlement(prepared, approvals, &capability)??
-            .into_post_plan();
-        if args.switch("--dry-run") {
-            return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
-        }
-        let posted = book.commit_plan(plan, &capability)??;
-        out.at_book(&book)?;
-        emit_posted(out, posted, &class_name, false, None, None)
+        let proposal = prepared.proposal().clone();
+        record_once(
+            out,
+            &ctx.files,
+            args,
+            &capability,
+            &mut book,
+            &proposal,
+            |book, approvals| {
+                Ok(book
+                    .plan_prepared_settlement(prepared, approvals, &capability)??
+                    .into_post_plan())
+            },
+        )
     }
 }

@@ -916,8 +916,16 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
                 "--json",
             ],
         );
-        assert_eq!(code, 2, "{out}\n{err}");
-        assert_eq!(field(&out, "code"), Some("FA-REF-100"));
+        // Posting the same approved review again names the recorded entry.
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert_eq!(field(&out, "event"), Some("recorded"));
+        let repeated = doc(&out);
+        assert_eq!(text(&repeated, "vid"), text(&committed, "vid"));
+        assert_eq!(
+            text(&repeated, "entry_digest"),
+            text(&committed, "entry_digest")
+        );
+        assert_eq!(int(&repeated, "recorded_at"), Some(i128::from(after.0)));
         assert_eq!(book_head(&open()), after);
         let (code, out, err) = fa(
             Some(&book),

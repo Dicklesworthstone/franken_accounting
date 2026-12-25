@@ -25,8 +25,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Out, check_post_planning_options, emit_post_plan, emit_posted, hex, parse_digest,
-    parse_vid, read_review_bytes, registered_unit_code, render_amount, usage, write_review_file,
+    ApprovalNeed, Completion, Ctx, Fail, Out, check_post_planning_options, emit_post_plan,
+    emit_posted, hex, parse_digest, parse_vid, read_review_bytes, registered_unit_code,
+    render_amount, review_author, steps_text, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -830,7 +831,32 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if let Some(path) = args.flag("--review-out") {
             write_review_file(&ctx.files, path, &bytes)?;
         }
-        ctx.out.event(
+        // A case's close enters the book with its restatement, so its review
+        // goes into the scenario that case will rehearse, never on trunk.
+        let steps = if case_review {
+            let mut steps = vec![(
+                format!("fa scenario fork <scenario>{} --json", review_author(args)),
+                "open the scenario a restatement case can rehearse; skip this where the case has one"
+                    .to_string(),
+            )];
+            steps.extend(
+                Completion {
+                    record: "fa close year-end",
+                    options: "--scenario <scenario>",
+                    approval: ApprovalNeed::Never,
+                }
+                .steps(args, &hex(&review_digest)),
+            );
+            steps
+        } else {
+            Completion {
+                record: "fa close year-end",
+                options: "--yes",
+                approval: ApprovalNeed::IfAsked,
+            }
+            .steps(args, &hex(&review_digest))
+        };
+        ctx.out.event_with_actions(
             "closing_reviewed",
             vec![
                 ("fiscal_year", Json::Int(i128::from(request.fiscal_year))),
@@ -863,10 +889,12 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ("scope", s("year-end-close-proposal")),
             ],
             &format!(
-                "review FY{} closing proposal {}; native and retained functional amounts; nothing was published",
+                "review FY{} closing proposal {}; native and retained functional amounts; nothing was published{}",
                 request.fiscal_year,
-                hex(&proposal_digest)
+                hex(&proposal_digest),
+                steps_text(&steps)
             ),
+            &steps,
         );
         return Ok(());
     }

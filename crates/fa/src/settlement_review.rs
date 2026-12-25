@@ -345,6 +345,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// full target digests, sealed text, offsets and amounts), eligible target,
     /// allocation order, before/after amount and unapplied amount must match.
     /// Even a competing payment that leaves enough capacity requires new review.
+    /// Once the review's own payment is recorded, it is compared with the state
+    /// preceding that payment, and only planning it again is refused.
     /// This does not authenticate the claimed OLD snapshot or the review author.
     pub async fn refresh_settlement_review(
         &mut self,

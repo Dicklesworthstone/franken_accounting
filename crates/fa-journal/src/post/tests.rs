@@ -9,15 +9,51 @@ use fa_money::{Amount, Side, UnitRegistry};
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::{DateDay, FiscalCalendar, PeriodKind, PeriodTransition};
 use fgdb::{Database, DatabaseKeys};
-use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
+use fgdb_types::{CommitSeq, VId};
 
 use super::lineage::{reclassification_admissible, revision_admissible};
-use super::{Capability, PostRequest, post};
+use super::{Capability, DerivationBasis, PostRequest, post};
 use crate::genesis::{AccountSpec, BookContext, BookSpec, UnitPolicy};
 use crate::migration::{RunBody, RunControlRequest, RunMode, TrialBalanceLine, open_proposal};
-use crate::refusal::{code, exit};
+use crate::refusal::{Refusal, code, exit};
+
+/// fa-nkew: a recorded key turns a request that no longer derives into a key
+/// conflict, which still says why. It never hides a refusal of authority.
+#[test]
+fn a_recorded_key_explains_a_refused_request_and_keeps_a_refused_caller() {
+    let basis = |recorded| DerivationBasis {
+        at: CommitSeq(7),
+        recorded,
+    };
+    let empty = Refusal::new(
+        code::STRUCTURE,
+        exit::USAGE,
+        "the source balance is zero",
+        "law",
+        "fix",
+    );
+    let revoked = Refusal::new(
+        code::CAPABILITY,
+        exit::SAFETY,
+        "the capability was revoked",
+        "law",
+        "fix",
+    );
+
+    let conflict = basis(Some(VId(0x5a))).refused(empty.clone());
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+    let entry = format!("{:032x}", 0x5a);
+    for part in [entry.as_str(), "the source balance is zero"] {
+        assert!(conflict.message.contains(part), "{conflict}");
+    }
+    assert_eq!(basis(Some(VId(0x5a))).refused(revoked.clone()), revoked);
+    assert_eq!(basis(None).refused(empty.clone()), empty);
+}
 
 #[test]
 fn reclassification_and_revision_refuse_non_entry_pending_and_unfinalized_migration_targets() {

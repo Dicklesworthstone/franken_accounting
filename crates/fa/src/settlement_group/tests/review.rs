@@ -64,12 +64,29 @@ fn complete_proposal_approval_refresh_reopen_and_exact_commit_retry() {
     let committed_at = h.head();
     assert_eq!(h.open(invoice, 0), 0);
     assert_eq!(h.open(bill, 1), 10);
-    assert!(
-        h.runtime
-            .block_on(h.book.refresh_settlement_group(&cx, &reviewed, &cap()))
-            .unwrap()
-            .is_err()
+    // The payment does not count against its own review: that is compared with
+    // the state before it. Only planning the recorded payment is refused.
+    let repeated = h
+        .runtime
+        .block_on(h.book.refresh_settlement_group(&cx, &reviewed, &cap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(repeated.known_at(), at);
+    assert_eq!(repeated.proposal(), reviewed.proposal());
+    let planned_again = h
+        .runtime
+        .block_on(
+            h.book
+                .plan_reviewed_settlement_group(&cx, &reviewed, vec![approval], &cap()),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        planned_again.code,
+        fa_journal::refusal::code::PLAN_INVALIDATED
     );
+    let entry = format!("{:032x}", posted.entry_ref().vid.0);
+    assert!(planned_again.message.contains(&entry), "{planned_again}");
     let retry = h
         .runtime
         .block_on(

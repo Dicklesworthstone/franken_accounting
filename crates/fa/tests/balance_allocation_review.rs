@@ -162,7 +162,7 @@ impl Harness {
         self.runtime
             .block_on(
                 self.book
-                    .prepare_balance_allocation(&cx, request, &post_cap()),
+                    .prepare_balance_allocation(&cx, request, b"free-key", &post_cap()),
             )
             .unwrap()
             .unwrap()

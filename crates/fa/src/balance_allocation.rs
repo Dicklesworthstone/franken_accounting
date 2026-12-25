@@ -13,13 +13,15 @@
 //! digest independently. Before planning, re-read the current source: even a
 //! same-net replacement of its contributing entries requires a new review.
 //! Unrelated publications and approvals may advance HEAD. After attempting
-//! publication, retry the original native PostPlan, NEVER this preparation.
+//! publication, commit the original native PostPlan again, or repeat the request
+//! under its key: preparation then observes the balance as it was before that
+//! entry emptied it, and `AsyncBook::recorded_post` answers with the entry.
 
 use asupersync::fs::Vfs;
 use fa_journal::allocation::{BalanceSourceSelector, observe_balance_source};
-use fa_journal::{AllocationPosting, AllocationTargetCell, KernelError, Refusal, exit};
+use fa_journal::{AllocationPosting, AllocationTargetCell, Refusal, exit};
 use fa_model::limits::MAX_DIMENSIONS_PER_LEG;
-use fa_model::{ApprovalRef, EntryPayload, Id128};
+use fa_model::{ApprovalRef, EntryOrigin, EntryPayload, Id128, LegPayload, Oid, domain_digest};
 use fa_money::allocation::{AllocationMethod, AllocationRequest, AllocationTarget};
 use fa_money::{Amount, Side, UnitId};
 use fa_policy::{Capability, Op};
@@ -127,10 +129,21 @@ impl PreparedBalanceAllocation {
 
     /// The template must cite the exact driver, imported separately with its
     /// real grade/uploader. No source attestation or approval is manufactured.
+    ///
+    /// The instruction states an amount, not where it came from: two periods
+    /// can hold the same balance. The proposal's intent id therefore commits
+    /// to the observed source, so an approval of one source, or the key of an
+    /// entry that allocated it, never stands for another.
     pub fn review(
         &self,
-        template: EntryPayload,
+        mut template: EntryPayload,
     ) -> Result<AllocationReview, AllocationReviewError> {
+        if let EntryOrigin::Intent { intent_oid, .. } = &mut template.origin {
+            *intent_oid = Oid(domain_digest(
+                b"fa:balance-allocation-intent:v1",
+                &[&intent_oid.0, &self.source_digest],
+            ));
+        }
         AllocationReview::new(self.posting.clone(), template)
     }
 }
@@ -151,7 +164,7 @@ fn changed() -> Refusal {
         exit::CONFLICT,
         "the allocation source or reviewed instruction has changed",
         "plan §5.3 / §6.3 / §10.4 (exact source observations and reviewed proposal)",
-        "prepare and review the changed allocation again; after an attempted commit retry its original PostPlan instead",
+        "if it may be posted already, repeat the same posting command: a posted allocation answers with its entry; otherwise prepare and review the allocation again",
     )
 }
 
@@ -183,10 +196,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// expiry/revocation precede the fold. All computed leg ceilings are then
     /// checked, including signed residuals, not merely the net source amount.
     /// No evidence import, approval, sealing, planning or journal write occurs.
+    /// `idempotency_key` is the one the allocation will be posted under: if it
+    /// is recorded already, the balance is the one that entry allocated.
     pub async fn prepare_balance_allocation(
         &mut self,
         cx: &PurposeContexts,
         request: &BalanceAllocationRequest,
+        idempotency_key: &[u8],
         capability: &Capability,
     ) -> Outcome<PreparedBalanceAllocation> {
         if let Err(refusal) = admit(
@@ -204,9 +220,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
-        let prepared = match self.observe_balance_allocation(cx, request, capability, false)? {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Ok(Err(refusal)),
+        let basis =
+            match self.derivation_basis(cx, capability.holder(), idempotency_key, capability)? {
+                Ok(basis) => basis,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        if let Err(refusal) = request.validate() {
+            return Ok(Err(refusal));
+        }
+        let prepared = match self.observe_balance_allocation(cx, request, capability, basis.at)? {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                // In a book of several companies every posting names one. A
+                // source without a company is empty for that reason only.
+                let mut source =
+                    LegPayload::simple(Side::Credit, request.source, Amount::new(request.unit, 1));
+                source.dimension_set.clone_from(&request.dimensions);
+                let spec = self.spec_at(cx, basis.at)?;
+                let refusal = fa_journal::entity::document_entity(&spec, &[source], None)
+                    .err()
+                    .unwrap_or_else(|| structure("selected posted source balance is zero"));
+                return Ok(Err(basis.refused(refusal)));
+            }
+            Err(refusal) => return Ok(Err(basis.refused(refusal))),
         };
         let outcome = match prepared.posting.request.execute() {
             Ok(outcome) => outcome,
@@ -311,13 +347,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
-        let prepared = match self.observe_balance_allocation(cx, request, capability, true)? {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        if prepared.source_digest != expected_source_digest || prepared.posting != *review.posting()
+        if let Err(refusal) =
+            self.revalidate_source(cx, request, expected_source_digest, review, capability)?
         {
-            return Ok(Err(changed()));
+            return Ok(Err(refusal));
         }
         self.plan_allocation_review_mode(
             cx,
@@ -330,23 +363,47 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await
     }
 
-    // Read-only shared observation. Callers separately admit their actual
-    // operation (Post or Approve); no operation is added to this capability.
+    // The reviewed instruction still follows from the current source.
+    fn revalidate_source(
+        &self,
+        cx: &PurposeContexts,
+        request: &BalanceAllocationRequest,
+        expected_source_digest: [u8; 32],
+        review: &AllocationReview,
+        capability: &Capability,
+    ) -> Outcome<()> {
+        if let Err(refusal) = request.validate() {
+            return Ok(Err(refusal));
+        }
+        let head = self.head(cx)?;
+        Ok(
+            match self.observe_balance_allocation(cx, request, capability, head)? {
+                Ok(Some(prepared))
+                    if prepared.source_digest == expected_source_digest
+                        && prepared.posting == *review.posting() =>
+                {
+                    Ok(())
+                }
+                Ok(_) => Err(changed()),
+                Err(refusal) => Err(refusal),
+            },
+        )
+    }
+
+    // Read-only shared observation as of `at`: `None` when nothing is left in
+    // the source. Callers validate the request and separately admit their
+    // actual operation (Post or Approve); none is added to this capability.
     fn observe_balance_allocation(
         &self,
         cx: &PurposeContexts,
         request: &BalanceAllocationRequest,
         capability: &Capability,
-        revalidating: bool,
-    ) -> Outcome<PreparedBalanceAllocation> {
+        at: CommitSeq,
+    ) -> Outcome<Option<PreparedBalanceAllocation>> {
         let book = self.context();
-        if let Err(refusal) = request.validate() {
-            return Ok(Err(refusal));
-        }
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
-        query.with_restriction(|| -> Outcome<PreparedBalanceAllocation> {
-            let at = self.db.frontier().map_err(KernelError::from)?;
+        query.with_restriction(|| -> Outcome<Option<PreparedBalanceAllocation>> {
             let observed = match observe_balance_source(
                 &self.db,
                 &query,
@@ -365,11 +422,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             };
             let net = observed.net()?;
             if net == 0 {
-                return Ok(Err(if revalidating {
-                    changed()
-                } else {
-                    structure("selected posted source balance is zero")
-                }));
+                return Ok(Ok(None));
             }
             let total = net
                 .checked_abs()
@@ -380,7 +433,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Ok(Err(refusal));
             }
             query.checkpoint().map_err(BookError::Context)?;
-            Ok(Ok(PreparedBalanceAllocation {
+            Ok(Ok(Some(PreparedBalanceAllocation {
                 request: request.clone(),
                 known_at: at,
                 source_digest: observed.digest,
@@ -388,7 +441,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 credits: observed.credits,
                 contributions: observed.contributions,
                 posting,
-            }))
+            })))
         })
     }
 }
@@ -455,13 +508,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
-        let prepared = match self.observe_balance_allocation(cx, request, capability, true)? {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        if prepared.source_digest != expected_source_digest || prepared.posting != *review.posting()
+        if let Err(refusal) =
+            self.revalidate_source(cx, request, expected_source_digest, review, capability)?
         {
-            return Ok(Err(changed()));
+            return Ok(Err(refusal));
         }
         // The exclusive book handle is retained through native publication.
         // Native approval checks expiry/revocation and policy again; the exact

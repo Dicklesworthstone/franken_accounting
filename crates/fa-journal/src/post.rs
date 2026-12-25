@@ -511,6 +511,103 @@ pub fn prepare_post<V: asupersync::fs::Vfs + Clone>(
     )
 }
 
+/// The prefix a command derives its entry from, for commands whose legs come
+/// out of the journal itself (an allocated balance, the items a payment
+/// settles). See [`derivation_basis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivationBasis {
+    /// Head for a free key; for a recorded one, the prefix preceding it.
+    pub at: CommitSeq,
+    /// The entry this principal's key already names.
+    pub recorded: Option<VId>,
+}
+
+impl DerivationBasis {
+    /// What a refused derivation means. The recorded request was derivable at
+    /// this prefix, so one that is not is another request under a taken key.
+    /// A refusal of the caller's authority says nothing about the request.
+    #[must_use]
+    pub fn refused(&self, refusal: Refusal) -> Refusal {
+        match self.recorded {
+            Some(vid) if refusal.exit != exit::SAFETY => {
+                let conflict = identity_conflict(Identity::Key, vid);
+                Refusal {
+                    message: format!("{}; {}", conflict.message, refusal.message),
+                    ..conflict
+                }
+            }
+            _ => refusal,
+        }
+    }
+}
+
+/// A repeat is derived again at the prefix preceding its first publication:
+/// the entry itself has since consumed what it was derived from. The ordinary
+/// key comparison then judges the complete proposal, so an altered request is
+/// never accepted as a repeat. A plan commits only over an unchanged
+/// accounting state, so that prefix is the state the entry was derived from.
+pub fn derivation_basis<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    principal: VId,
+    idempotency_key: &[u8],
+) -> Result<DerivationBasis, KernelError> {
+    let head = db.frontier()?;
+    let vid = entry_vid(book.book_id, &principal.0.to_le_bytes(), idempotency_key);
+    let Some(entry) = db.vertex_at(vid, head)? else {
+        return Ok(DerivationBasis {
+            at: head,
+            recorded: None,
+        });
+    };
+    let at = entry
+        .created_at
+        .0
+        .checked_sub(1)
+        .ok_or_else(|| KernelError::Corrupt("an entry has sequence zero".into()))?;
+    Ok(DerivationBasis {
+        at: CommitSeq(at),
+        recorded: Some(vid),
+    })
+}
+
+/// What this exact request already recorded: `None` while its key is free,
+/// the recorded entry for a repeat, and the key conflict for anything else.
+/// Nothing is published in any case. A command that posts through a plan asks
+/// this first, because a plan describes effects still to come and refuses a
+/// request that has none left.
+pub async fn recorded_post<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    req: PostRequest,
+) -> Outcome<Option<Posted>> {
+    if let Err(refusal) = authorize_request(db, book, &req, Admission::Commit)? {
+        return Ok(Err(refusal));
+    }
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    let proposal = &req.proposal;
+    if derivation_basis(db, book, proposal.principal_ref, &proposal.idempotency_key)?
+        .recorded
+        .is_none()
+    {
+        return Ok(Ok(None));
+    }
+    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
+        return Ok(Err(refusal));
+    }
+    match prepare_post(db, ctx, book, req)? {
+        Err(refusal) => Ok(Err(refusal)),
+        Ok(PostPreparation::AlreadyRecorded(posted)) => Ok(Ok(Some(posted))),
+        Ok(PostPreparation::Ready(prepared)) => {
+            prepared.abort();
+            Ok(Ok(None))
+        }
+    }
+}
+
 /// Reproduce an authenticated portable plan with every ordinary posting law.
 /// The verifier must still compare effects and retain the certificate in this
 /// transaction before publication. No public request can construct its token.

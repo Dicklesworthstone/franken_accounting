@@ -19,11 +19,12 @@ use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
-    Ctx, Fail, Files, HoldTiming, Out, RetainedReview, batch_plan, build_scenario_source_request,
-    correction_review, display_reader, document_claim, emit_post_plan, emit_posted_timed, gate,
-    hex, hold_deadline, optional_str, parse_json, plan_batch_into_draft, plan_document_into_draft,
-    plan_document_into_scenario, read_review_bytes, render_amount, req_str, scenario_batch,
-    timeout_of, usage, write_review_file,
+    ApprovalNeed, Completion, Ctx, Fail, Files, HoldTiming, Out, RetainedReview, batch_plan,
+    build_scenario_source_request, correction_review, display_reader, document_claim,
+    emit_post_plan, emit_posted_timed, gate, hex, hold_deadline, optional_str, parse_json,
+    plan_batch_into_draft, plan_document_into_draft, plan_document_into_scenario,
+    read_review_bytes, render_amount, req_str, scenario_batch, steps_text, timeout_of, usage,
+    write_review_file,
 };
 
 /// A 64-hex digest from a flag.
@@ -2899,7 +2900,13 @@ fn emit_post_review(
     if let Some(path) = args.flag("--review-out") {
         write_review_file(files, path, &bytes)?;
     }
-    out.event(
+    let steps = Completion {
+        record: "fa post",
+        options: "",
+        approval: ApprovalNeed::IfAsked,
+    }
+    .steps(args, &hex(&review_digest));
+    out.event_with_actions(
         "post_reviewed",
         vec![
             ("class", s(class_name)),
@@ -2912,7 +2919,9 @@ fn emit_post_review(
             ("proposal_digest", s(hex(&proposal_digest))),
             (
                 "requested",
-                amounts.as_ref().map_or(Json::Null, |(requested, _)| s(requested)),
+                amounts
+                    .as_ref()
+                    .map_or(Json::Null, |(requested, _)| s(requested)),
             ),
             (
                 "moved",
@@ -2922,12 +2931,16 @@ fn emit_post_review(
             ("file", args.flag("--review-out").map_or(Json::Null, s)),
         ],
         &format!(
-            "review {class_name} proposal {}{}; an approver records fa approve --review <file|hex> --digest {} --sign-key <key file> --as <approver>, then fa post --review <file|hex> --digest {} --approval <vid>; nothing was published",
+            "review {class_name} proposal {}{}; nothing was published{}",
             hex(&proposal_digest),
-            amounts.as_ref().map_or(String::new(), |(requested, moved)| format!(" (requested {requested}, reviewed movement {moved})")),
-            hex(&review_digest),
-            hex(&review_digest)
+            amounts
+                .as_ref()
+                .map_or(String::new(), |(requested, moved)| format!(
+                    " (requested {requested}, reviewed movement {moved})"
+                )),
+            steps_text(&steps)
         ),
+        &steps,
     );
     Ok(())
 }

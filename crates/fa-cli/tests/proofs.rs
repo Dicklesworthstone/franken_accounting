@@ -2152,13 +2152,12 @@ fn an_account_month_ads_extract_is_proven_by_its_scope_index_offline() {
             ],
         );
         assert_eq!(code, 2, "{format}: {}", refused.render());
-        assert!(
-            text(&refused, "message").contains("--account scopes an ADS extract"),
-            "{format}: {}",
-            refused.render()
+        assert_eq!(
+            text(&refused, "message"),
+            format!("--account is not a flag of `fa export {format}`; it belongs to export ads")
         );
         assert!(
-            text(&refused, "fix").contains("fa export ads --account"),
+            text(&refused, "fix").starts_with(&format!("flags of `fa export {format}`: --")),
             "{format}: {}",
             refused.render()
         );

@@ -104,7 +104,7 @@ pub(crate) fn leg_entities(
                     ),
                     "plan §4.1, §5.2 (legal_entity is a mandatory balancing dimension in a multi-entity book; FA-INV-01 per-entity)",
                     format!(
-                        "add the legal-entity dimension to leg {i}: one of {}",
+                        "name the company in the intent's or the leg's `entity` field, or with --entity on a command that takes flags: one of {}",
                         codes.join(", ")
                     ),
                 )

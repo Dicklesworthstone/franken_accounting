@@ -139,9 +139,10 @@ use migrate::migrate_cmd;
 mod outcome_recovery;
 mod plan_commit;
 pub(crate) use plan_commit::{
-    HoldTiming, RetainedReview, decode_hex_bytes, display_reader, emit_post_plan, emit_posted,
-    emit_posted_timed, hold_deadline, read_bounded_plan_bytes, read_plan_bytes, read_review_bytes,
-    timeout_of, write_new_output_file, write_post_plan, write_review_file,
+    ApprovalNeed, Completion, HoldTiming, RetainedReview, decode_hex_bytes, display_reader,
+    emit_post_plan, emit_posted, emit_posted_timed, hold_deadline, read_bounded_plan_bytes,
+    read_plan_bytes, read_review_bytes, review_author, steps_text, timeout_of,
+    write_new_output_file, write_post_plan, write_review_file,
 };
 use plan_commit::{commit_cmd, emit_replacement_plan, fresh_batch, stale_plan};
 mod posting;

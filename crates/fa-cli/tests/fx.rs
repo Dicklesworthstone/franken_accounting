@@ -731,6 +731,12 @@ fn same_unit_foreign_and_native_group_use_retained_quotes_and_exact_cold_retry()
         Some(&Json::Bool(true))
     );
     assert_eq!(head(&f.book), after);
+    // The command repeats like its plan (fa-nkew): it names the payment
+    // instead of finding two receivables that are paid already.
+    let again = ok(&f.book, &["settle", "--intent", &path]);
+    assert_eq!(text(&again, "event"), "recorded");
+    assert_eq!(text(data(&again), "vid"), text(data(&posted), "vid"));
+    assert_eq!(head(&f.book), after);
     let verified = ok(&f.book, &["verify", "fx-conversion"]);
     assert_eq!(integer(data(&verified), "valued_entries"), 2);
     assert_eq!(
@@ -6277,4 +6283,222 @@ fn reversing_a_foreign_reclass_restores_the_source_item() {
     for account in ["1200", "1210", "1290", "1291", "3900"] {
         assert_eq!(ended.get(account), None, "{account} is not zero: {ended:?}");
     }
+}
+
+/// A new book of the companies MAIN and WEST with `accounts`, March 2026 open
+/// and one supplier invoice on file: its folder, the book, the document.
+fn book_of_two_companies(label: &str, accounts: &str) -> (PathBuf, PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "fa-cli-{label}-{}-{}",
+        std::process::id(),
+        head_nonce()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let book = dir.join("book");
+    let file = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    ok(
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Importers",
+            "--entity",
+            "MAIN:Main Co",
+            "--entity",
+            "WEST:West Co",
+        ],
+    );
+    ok(&book, &["chart", "import", &file("chart.json", accounts)]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let added = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &file("invoice.txt", "Commercial invoice INV-7"),
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let invoice = format!("D:{}", text(data(&added), "oid"));
+    (dir, book, invoice)
+}
+
+/// Commit what `command` plans from `body`: the entry's identity and digest.
+fn commit_planned(dir: &Path, book: &Path, command: &[&str], body: &str) -> (String, String) {
+    let n = head_nonce();
+    let intent = dir.join(format!("{n}.json")).display().to_string();
+    let plan = dir.join(format!("{n}.plan")).display().to_string();
+    std::fs::write(&intent, body).unwrap();
+    let mut dry_run = command.to_vec();
+    dry_run.extend(["--from-json", &intent, "--dry-run", "--plan-out", &plan]);
+    ok(book, &dry_run);
+    let mut commit = vec!["commit", "--plan", &plan];
+    commit.extend(["--grant", "read", "--grant", "post"]);
+    let committed = ok(book, &commit);
+    let entry = data(&committed);
+    (
+        text(entry, "vid").to_string(),
+        text(entry, "entry_digest").to_string(),
+    )
+}
+
+/// `command` refuses to plan `body` and writes nothing.
+fn refused_plan(dir: &Path, book: &Path, command: &[&str], body: &str) -> Json {
+    let intent = dir.join(format!("{}.json", head_nonce()));
+    std::fs::write(&intent, body).unwrap();
+    let intent = intent.display().to_string();
+    let before = head(book);
+    let mut dry_run = command.to_vec();
+    dry_run.extend(["--from-json", &intent, "--dry-run"]);
+    let (exit, refused) = run(book, &dry_run, None);
+    assert_ne!(exit, 0, "{}", refused.render());
+    assert_eq!(head(book), before);
+    refused
+}
+
+/// The one company that all `count` legs of an entry belong to.
+fn company_of(book: &Path, vid: &str, count: usize) -> String {
+    let entry = ok(book, &["entry", "show", vid]);
+    let legs = rows(data(&entry), "legs");
+    assert_eq!(legs.len(), count, "{}", entry.render());
+    let mut companies = legs.iter().map(|leg| {
+        let [tag] = rows(leg, "dimensions") else {
+            panic!("one dimension expected: {}", leg.render());
+        };
+        assert_eq!(text(tag, "dimension"), "legal_entity");
+        text(tag, "value")
+    });
+    let first = companies.next().unwrap();
+    assert!(companies.all(|company| company == first));
+    first.to_string()
+}
+
+fn names_the_entity_field(refused: &Json) {
+    assert_eq!(text(data(refused), "refusal_id"), "FA-REF-005");
+    let fix = text(data(refused), "fix");
+    assert!(
+        fix.contains("`entity`") && fix.contains("MAIN, WEST"),
+        "{fix}"
+    );
+}
+
+/// A purchase in foreign currency belongs to one company of the book: its
+/// JSON names it once, for every leg of the advance and of the goods.
+#[test]
+fn a_foreign_purchase_in_a_book_of_several_companies_names_its_company() {
+    let (dir, book, invoice) = book_of_two_companies(
+        "purchase-company",
+        r#"{"accounts":[
+            {"code":"1010","name":"Cash EUR","type":"Asset","unit":"EUR"},
+            {"code":"1350","name":"Supplier prepayments","type":"Asset","unit":"USD"},
+            {"code":"1410","name":"Inventory in transit","type":"Asset","unit":"USD"},
+            {"code":"2010","name":"Payables EUR","type":"Liability","unit":"EUR"},
+            {"code":"2991","name":"Conversion clearing","type":"Equity","unit":"any-currency"}
+        ]}"#,
+    );
+    let rate = |num: &str, as_of: &str| {
+        let path = dir.join(format!("rate-{as_of}.json"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"100","rounding":"HalfEven","as_of":"{as_of}","retrieved_at_ns":1700000000000000000,"purpose":"spot_close","source":"ecb-official"}}"#
+            ),
+        )
+        .unwrap();
+        let path = path.display().to_string();
+        let added = ok(&book, &["fx", "rate", "add", "--from-json", &path]);
+        format!("D:{}", text(data(&added), "oid"))
+    };
+    let (advance_rate, goods_rate) = (rate("110", "2026-03-05"), rate("120", "2026-03-10"));
+    let purchase = ["fx", "purchase"];
+    let advance = |entity: &str| {
+        format!(
+            r#"{{"kind":"prepayment",{entity}"date":"2026-03-05","key":"advance","description":"Advance to the supplier","evidence":["{invoice}"],"prepayment_account":"1350","foreign_cash_account":"1010","conversion_account":"2991","foreign_amount":"4000.00 EUR","rate":"{advance_rate}"}}"#
+        )
+    };
+    names_the_entity_field(&refused_plan(&dir, &book, &purchase, &advance("")));
+    let (vid, digest) = commit_planned(&dir, &book, &purchase, &advance(r#""entity":"MAIN","#));
+    let main = company_of(&book, &vid, 4);
+
+    let goods = |entity: &str| {
+        format!(
+            r#"{{"kind":"recognition",{entity}"date":"2026-03-10","key":"goods","description":"The goods","evidence":["{invoice}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"10000.00 EUR","rate":"{goods_rate}","prepayment":{{"prepayment_entry":"E:{vid}","prepayment_entry_digest":"{digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"4400.00 USD","prepayment_rate_oid":"{advance_rate}"}}}}"#
+        )
+    };
+    // The advance is MAIN's, so WEST cannot use it up.
+    for entity in ["", r#""entity":"WEST","#] {
+        refused_plan(&dir, &book, &purchase, &goods(entity));
+    }
+    let (goods, _) = commit_planned(&dir, &book, &purchase, &goods(r#""entity":"MAIN","#));
+    assert_eq!(company_of(&book, &goods, 5), main);
+}
+
+/// So does a lot whose purchase cost and freight are capitalized.
+#[test]
+fn a_landed_cost_capitalization_in_a_book_of_several_companies_names_its_company() {
+    let (dir, book, invoice) = book_of_two_companies(
+        "landed-company",
+        r#"{"accounts":[
+            {"code":"1400","name":"Inventory lots","type":"Asset","unit":"any"},
+            {"code":"1410","name":"Inventory in transit","type":"Asset","unit":"USD"},
+            {"code":"1490","name":"Quantity offset","type":"Equity","unit":"SHARE"},
+            {"code":"2050","name":"Freight clearing","type":"Liability","unit":"USD"}
+        ]}"#,
+    );
+    let landed = ["rule", "landed-cost"];
+    let request = |key: &str, entity: &str| {
+        format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-7",
+                "effective_date": "2026-03-10",
+                "lots": [{{"lot_code": "LOT-A", "quantity": 100, "weight": 600, "fob_value": "6000.00 USD"}}]
+              }},
+              "rule": {{
+                "name": "importer_lc",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [{{
+                  "name": "ocean_freight",
+                  "kind": "ocean_freight",
+                  "clearing_account": "2050",
+                  "value_spec": {{"kind": "declared_amount"}},
+                  "basis": "weight",
+                  "allocation": {{"law": "LargestRemainder"}}
+                }}]
+              }},
+              "inputs": [{{"component": "ocean_freight", "source_document": "{invoice}", "amount": "1000.00 USD"}}],
+              "capitalize": {{
+                "lot_code": "LOT-A",{entity}
+                "inventory_account": "1400",
+                "quantity_offset_account": "1490",
+                "quantity": "100.000000 SHARE",
+                "purchase_cost_account": "1410",
+                "purchase_cost": "6000.00 USD",
+                "key": "{key}",
+                "description": "LOT-A arrives",
+                "evidence": ["{invoice}"]
+              }}
+            }}"#
+        )
+    };
+    names_the_entity_field(&refused_plan(&dir, &book, &landed, &request("nobody", "")));
+    let [west, main] = ["WEST", "MAIN"].map(|company| {
+        let body = request(company, &format!(r#""entity": "{company}","#));
+        let (vid, _) = commit_planned(&dir, &book, &landed, &body);
+        company_of(&book, &vid, 5)
+    });
+    assert_ne!(west, main);
 }

@@ -8,8 +8,10 @@
 //! kernel at exactly the allocation's basis; commit uses its authenticated
 //! portable PostPlan and atomically retains the ordinary posting evidence.
 //!
-//! After an uncertain acknowledgement, retry the SAME PostPlan. Reallocating
-//! against the now-changed open items would describe a different payment.
+//! After an uncertain acknowledgement, commit the SAME PostPlan again, or repeat
+//! the request: under a key already recorded, preparation allocates against the
+//! state preceding that payment, never against the open items it left, and
+//! `AsyncBook::recorded_post` answers with the recorded entry.
 
 use std::collections::BTreeMap;
 
@@ -160,7 +162,9 @@ fn allocation_request(request: &SettlementPostRequest) -> Result<SettlementReque
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
-    /// Resolve allocation and full target digests at one HEAD snapshot. Both
+    /// Resolve allocation and full target digests at one snapshot: HEAD, or for
+    /// a key already recorded the state that payment was derived from, so that
+    /// a repeat reproduces it instead of finding its items paid. Both
     /// whole-book read admission and explicit posting admission precede any
     /// storage observation. This follows the existing book-scoped read posture:
     /// selecting an account does not turn a narrow capability into a read grant.
@@ -220,17 +224,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
+        let basis = match self.derivation_basis(
+            cx,
+            principal,
+            &request.proposal.idempotency_key,
+            capability,
+        )? {
+            Ok(basis) => basis,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = basis.at;
         let book = self.context();
-        query.with_restriction(|| {
-            let at = self.db.frontier().map_err(KernelError::from)?;
-            if let Err(denial) = fa_policy::current(capability, at) {
-                return Ok(Err(fa_journal::policy::refusal(&denial)));
-            }
-            if let Err(refusal) =
-                fa_journal::policy::capability_admitted(&self.db, book, capability)?
-            {
-                return Ok(Err(refusal));
-            }
+        let prepared = query.with_restriction(|| -> Outcome<PreparedSettlement> {
             let report = match fa_registers::open_items::open_items_report(
                 &self.db,
                 book,
@@ -325,7 +330,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 allocation,
                 proposal,
             }))
-        })
+        })?;
+        Ok(prepared.map_err(|refusal| basis.refused(refusal)))
     }
 
     /// Rehearse the completed proposal through all ordinary production laws.

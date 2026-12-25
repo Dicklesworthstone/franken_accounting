@@ -320,6 +320,7 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "conversion_account",
                     "foreign_amount",
                     "rate",
+                    "entity",
                     "dimensions",
                 ],
                 "purchase(prepayment)",
@@ -356,7 +357,7 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "purchase.rate",
                 PURCHASE_USAGE,
             )?;
-            let dimensions = crate::dimension::leg_dimensions(&doc, "purchase", book_id)?;
+            let dimensions = crate::dimension::intent_dimensions(&doc, "purchase", book_id)?;
             let template = empty_original_template(
                 &book,
                 capability.holder(),
@@ -453,6 +454,7 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "total_foreign_invoice",
                     "rate",
                     "prepayment",
+                    "entity",
                     "dimensions",
                 ],
                 "purchase(recognition)",
@@ -630,7 +632,7 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 }
             };
-            let dimensions = crate::dimension::leg_dimensions(&doc, "purchase", book_id)?;
+            let dimensions = crate::dimension::intent_dimensions(&doc, "purchase", book_id)?;
             let template = empty_original_template(
                 &book,
                 capability.holder(),

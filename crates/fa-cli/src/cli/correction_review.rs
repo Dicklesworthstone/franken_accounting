@@ -323,11 +323,16 @@ fn emit(
         );
     }
     let mut members = Vec::new();
-    for member in [review.reversal(), review.replacement()] {
+    let mut needed = Vec::new();
+    for (member, flag) in [
+        (review.reversal(), "--reversal-approval"),
+        (review.replacement(), "--approval"),
+    ] {
         let proposal = member.proposal();
         let proposal_digest = proposal
             .proposal_digest()
             .map_err(|error| Fail::Internal(format!("correction proposal digest: {error}")))?;
+        needed.push((hex(&proposal_digest), flag));
         human.push_str(&format!(
             "\n{} effective {} · proposal {}:",
             proposal.class.name().unwrap_or("?"),
@@ -373,11 +378,15 @@ fn emit(
     if let Some(path) = args.flag("--review-out") {
         write_review_file(files, path, &bytes)?;
     }
-    human.push_str(&format!(
-        "\nApprove each required member's proposal_digest with fa approve --proposal <digest> --sign-key <key file>. Restore the unchanged pair with fa replace --review <file|hex|-> --digest {} --approval <replacement-approval-vid> (and --reversal-approval for the reversal). The kernel will then check all current laws and approvals; this review is not a successful rehearsal or a posting permit.",
-        hex(&digest)
-    ));
-    out.event(
+    let steps = Completion {
+        record: "fa replace",
+        options: "",
+        approval: ApprovalNeed::OfEach(&needed),
+    }
+    .steps(args, &hex(&digest));
+    human.push_str("\nRecording the pair checks all current laws and approvals; this review is not a successful rehearsal or a posting permit.");
+    human.push_str(&steps_text(&steps));
+    out.event_with_actions(
         "replacement_reviewed",
         vec![
             ("target", s(format!("{:032x}", review.target().vid.0))),
@@ -395,6 +404,7 @@ fn emit(
             ("file", args.flag("--review-out").map_or(Json::Null, s)),
         ],
         &human,
+        &steps,
     );
     Ok(())
 }

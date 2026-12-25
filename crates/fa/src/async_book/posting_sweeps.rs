@@ -17,6 +17,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
     }
 
+    /// What this exact request already recorded, without posting anything:
+    /// `None` while its key is free, the entry for a repeat, and the key
+    /// conflict for any other content. A plan refuses a recorded request, so
+    /// ask this before planning one.
+    pub async fn recorded_post(
+        &mut self,
+        cx: &PurposeContexts,
+        req: PostRequest,
+    ) -> Outcome<Option<Posted>> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::recorded_post(&mut self.db, cx, &self.context, req).await?)
+    }
+
     /// Compute the review digests for `name` using the closed non-housekeeping
     /// effective-position rule (`fa-r8zg.43` item 4).
     pub async fn draft_review_digest(

@@ -1007,3 +1007,37 @@ pub(crate) fn leg_dimensions(leg: &Json, what: &str, book: Id128) -> Result<Vec<
     }
     Ok(out)
 }
+
+/// The legal entity an intent's `"entity": "MAIN"` names for every leg it
+/// makes, as a `dimension_set` entry. A book with several companies needs one
+/// on each leg; the kernel checks the code is one of the book's.
+pub(crate) fn intent_entity(
+    intent: &Json,
+    what: &str,
+    book: Id128,
+) -> Result<Option<(u32, VId)>, Fail> {
+    match intent.get("entity") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(code)) if !code.is_empty() => Ok(Some((
+            fa_model::LEGAL_ENTITY_DIMENSION,
+            fa_model::entity_value_vid(book, code),
+        ))),
+        Some(_) => Err(usage(
+            format!("{what}: entity must be a non-empty code"),
+            "\"entity\": \"MAIN\"; `fa entity list` names this book's companies",
+        )),
+    }
+}
+
+/// The dimensions every leg of an intent carries: its `entity` and its
+/// `dimensions`, ascending by dimension as the model requires.
+pub(crate) fn intent_dimensions(
+    intent: &Json,
+    what: &str,
+    book: Id128,
+) -> Result<Vec<(u32, VId)>, Fail> {
+    let mut out = leg_dimensions(intent, what, book)?;
+    out.extend(intent_entity(intent, what, book)?);
+    out.sort_by_key(|(dimension, _)| *dimension);
+    Ok(out)
+}

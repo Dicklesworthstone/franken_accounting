@@ -87,6 +87,13 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.post(&purposes, req)))
     }
 
+    /// What this exact request already recorded, without posting anything:
+    /// `None` while its key is free. See [`crate::AsyncBook::recorded_post`].
+    pub fn recorded_post(&mut self, req: PostRequest) -> Outcome<Option<Posted>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.recorded_post(&purposes, req)))
+    }
+
     /// Commit one entry or retain a catalog-admitted refusal under its key.
     /// Corrected content requires a fresh key after a durable refusal.
     pub fn post_recording_refusal(&mut self, req: PostRequest) -> Outcome<fa_journal::PostOutcome> {

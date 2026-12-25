@@ -76,6 +76,22 @@ fn write(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> String {
     path.display().to_string()
 }
 
+fn new_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!(
+            "fa-allocation-dimensions-{}-{n}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("create {}: {error}", candidate.display()),
+        }
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     book: PathBuf,
@@ -84,19 +100,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!(
-                "fa-allocation-dimensions-{}-{n}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => break candidate,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("create {}: {error}", candidate.display()),
-            }
-        };
+        let dir = new_dir();
         let book = dir.join("book");
         ok(
             &book,
@@ -1197,6 +1201,78 @@ fn balance_derived_allocation_keeps_source_and_target_dimension_cells_separate()
     assert_eq!(f.head(), before);
 }
 
+/// fa-nkew: an allocation empties the balance it is computed from. Its repeat
+/// is therefore computed from the state before its own entry, and answers
+/// with that entry like every other posting command.
+#[test]
+fn an_exact_repeat_of_an_allocation_returns_the_recorded_entry() {
+    const LAW: &str = r#""method":"largest_remainder""#;
+    const BALANCE: &str = r#""source_period":"FY2026-P03","unit":"USD""#;
+    const EXPLICIT: &str = r#""source_side":"credit","total":"30.00 USD""#;
+    const APRIL: &str = r#""source_period":"FY2026-P04","unit":"USD""#;
+    let f = Fixture::new();
+    // April's rent is the same amount as March's.
+    ok(&f.book, &["period", "open", "FY2026-P04"]);
+    let bill = write(&f.dir, "april.txt", "April rent bill: 100.00 USD");
+    let bill = ["document", "add", &bill, "--kind", "Invoice"];
+    let bill = ok(&f.book, &[&bill[..], &["--grade", "HumanUpload"]].concat());
+    let rent = write(
+        &f.dir,
+        "april.json",
+        r#"{"effective_date":"2026-04-05","idempotency_key":"april-rent","legs":[{"side":"debit","account":"6100","amount":"100.00 USD","dimensions":{"cost_center":"SHARED"}},{"side":"credit","account":"1000","amount":"100.00 USD"}]}"#,
+    );
+    let post = ["post", "--intent", &rent, "--evidence", text(&bill, "oid")];
+    ok(&f.book, &post);
+    let mut commands = Vec::new();
+    for (key, source) in [("rent-balance", BALANCE), ("rent-explicit", EXPLICIT)] {
+        let intent = f.allocation(key, source, LAW, TARGETS);
+        let (review, path) = f.review(key, &intent);
+        let posted = ok(&f.book, &["allocate", "--intent", &intent]);
+        assert_eq!(text(&posted, "event"), "posted");
+        let digest = text(&review, "review_digest").to_string();
+        commands.push((intent, path, digest, text(&posted, "vid").to_string()));
+    }
+    // The explicit allocation left the source at -30.00 USD: neither repeat
+    // may follow from what the book holds now.
+    f.assert_cell("SHARED", "100.00 USD", "130.00 USD");
+    let before = f.head();
+    let conflict = |args: &[&str], refusal: &str| {
+        let (code, refused) = run(&f.book, args);
+        assert_eq!(code, 6, "args={args:?}: {}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), refusal, "{args:?}");
+        assert_eq!(f.head(), before, "{args:?}");
+    };
+    for (intent, path, digest, vid) in &commands {
+        let fresh: [&str; 3] = ["allocate", "--intent", intent];
+        let restored: [&str; 5] = ["allocate", "--review", path, "--digest", digest];
+        for args in [&fresh[..], &restored[..]] {
+            let again = ok(&f.book, args);
+            assert_eq!(text(&again, "event"), "recorded", "{args:?}");
+            assert_eq!(text(&again, "vid"), vid, "{args:?}");
+            assert_eq!(f.head(), before, "{args:?} wrote something");
+        }
+        // A plan shows effects still to come, and there are none.
+        conflict(&["allocate", "--intent", intent, "--dry-run"], "FA-REF-034");
+    }
+    // Another request under a recorded key is a conflict, whether or not the
+    // book could have satisfied it, and also where its entry would have had
+    // the same legs.
+    let halves = r#"[{"account":"6100","weight":1,"dimensions":{"cost_center":"ENG"}},{"account":"6100","weight":1,"dimensions":{"cost_center":"SALES"}}]"#;
+    let empty = r#""source_period":"FY2026-P05","unit":"USD""#;
+    for (key, source, targets) in [
+        ("rent-balance", BALANCE, halves),
+        ("rent-balance", empty, TARGETS),
+        ("rent-balance", APRIL, TARGETS),
+        ("rent-explicit", EXPLICIT, halves),
+    ] {
+        let changed = f.allocation(key, source, LAW, targets);
+        conflict(&["allocate", "--intent", &changed], "FA-REF-032");
+    }
+    let april = f.allocation("rent-april", APRIL, LAW, TARGETS);
+    let posted = ok(&f.book, &["allocate", "--intent", &april]);
+    assert_eq!(text(&posted, "event"), "posted");
+}
+
 #[test]
 fn dimensional_residual_recipient_is_explicit_and_target_dimensions_are_never_ignored() {
     let f = Fixture::new();
@@ -1725,4 +1801,170 @@ fn dimension_constraint_cli_rejects_ambiguous_or_unknown_policies_without_writes
     );
     assert_eq!(get(&denied, "allowed"), &Json::Null);
     assert_eq!(get(&denied, "forbidden").render(), r#"["SALES"]"#);
+}
+
+/// The legs of an entry as `side amount dimension=value …`.
+fn shown_legs(book: &Path, vid: &str) -> Vec<String> {
+    let entry = ok(book, &["entry", "show", vid]);
+    let legs = get(&entry, "legs").as_arr().unwrap();
+    legs.iter()
+        .map(|leg| {
+            let mut line = format!("{} {}", text(leg, "side"), text(leg, "amount"));
+            for tag in get(leg, "dimensions").as_arr().unwrap() {
+                line += &format!(" {}={}", text(tag, "dimension"), text(tag, "value"));
+            }
+            line
+        })
+        .collect()
+}
+
+/// In a book of several companies an allocation belongs to one of them. Its
+/// intent names it once, in `entity`, for the source and for every target.
+#[test]
+fn an_allocation_in_a_book_of_several_companies_names_its_company() {
+    let f = Fixture {
+        dir: new_dir(),
+        book: PathBuf::new(),
+        dimensions: BTreeMap::new(),
+    };
+    let f = Fixture {
+        book: f.dir.join("book"),
+        ..f
+    };
+    ok(
+        &f.book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Group",
+            "--entity",
+            "MAIN:Main Co",
+            "--entity",
+            "WEST:West Co",
+        ],
+    );
+    let chart = write(
+        &f.dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"},{"code":"6100","name":"Office rent","type":"Expense","unit":"USD"},{"code":"6200","name":"Shop rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&f.book, &["chart", "import", &chart]);
+    ok(&f.book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&f.book, &["period", "open", "FY2026-P03"]);
+    let added = ok(
+        &f.book,
+        &["dimension", "add", "cost_center", "ENG", "--name", "Eng"],
+    );
+    let eng = format!("cost_center={}", text(get(&added, "value"), "vid"));
+    let bill = write(&f.dir, "rent.txt", "March rent: 40.00 and 50.00 USD");
+    let bill = ok(
+        &f.book,
+        &[
+            "document",
+            "add",
+            &bill,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let [main, west] = [("MAIN", "40.00 USD"), ("WEST", "50.00 USD")].map(|(company, amount)| {
+        let intent = write(
+            &f.dir,
+            &format!("{company}.json"),
+            format!(
+                r#"{{"effective_date":"2026-03-05","idempotency_key":"rent-{company}","legs":[{{"side":"debit","account":"6000","amount":"{amount}","entity":"{company}"}},{{"side":"credit","account":"1000","amount":"{amount}","entity":"{company}"}}]}}"#
+            ),
+        );
+        let posted = ok(
+            &f.book,
+            &["post", "--intent", &intent, "--evidence", text(&bill, "oid")],
+        );
+        let leg = shown_legs(&f.book, text(&posted, "vid")).swap_remove(0);
+        leg.strip_prefix(&format!("debit {amount} "))
+            .unwrap_or_else(|| panic!("{leg}"))
+            .to_string()
+    });
+    assert_ne!(main, west);
+
+    let intent = |key: &str, named: &str, rest: &str| {
+        write(
+            &f.dir,
+            &format!("{key}.json"),
+            format!(
+                r#"{{"source":"6000",{named}"effective_date":"2026-03-10","idempotency_key":"{key}","description":"Rent by use","method":"largest_remainder",{rest}}}"#
+            ),
+        )
+    };
+    let whole = r#""source_period":"FY2026-P03","targets":[{"account":"6100","weight":1},{"account":"6200","weight":1}]"#;
+    let before = f.head();
+    let explicit = r#""source_side":"credit","total":"40.00 USD","targets":[{"account":"6100","weight":1,"dimensions":{"cost_center":"ENG"}},{"account":"6200","weight":3}]"#;
+    // The balance is not zero: it belongs to two companies, and none is named.
+    for (key, amount) in [("unnamed", whole), ("unnamed-total", explicit)] {
+        let unnamed = intent(key, "", amount);
+        let (exit, refused) = run(&f.book, &["allocate", "--intent", &unnamed]);
+        assert_eq!(
+            (exit, text(&refused, "refusal_id")),
+            (3, "FA-REF-005"),
+            "{}",
+            refused.render()
+        );
+        let fix = text(&refused, "fix");
+        assert!(
+            fix.contains("`entity`") && fix.contains("MAIN, WEST"),
+            "{fix}"
+        );
+    }
+    let unknown = intent("unknown", r#""entity":"NORTH","#, explicit);
+    let (exit, refused) = run(&f.book, &["allocate", "--intent", &unknown]);
+    assert_eq!(
+        (exit, text(&refused, "refusal_id")),
+        (3, "FA-REF-104"),
+        "{}",
+        refused.render()
+    );
+    let value = main.strip_prefix("legal_entity=").unwrap();
+    let twice = format!(r#""entity":"MAIN","dimensions":[{{"dimension":1,"value":"{value}"}}],"#);
+    for (key, named, why) in [
+        ("twice", twice.as_str(), "names a dimension twice"),
+        (
+            "blank",
+            r#""entity":"","#,
+            "entity must be a non-empty code",
+        ),
+    ] {
+        let refused_intent = intent(key, named, explicit);
+        let (exit, refused) = run(&f.book, &["allocate", "--intent", &refused_intent]);
+        assert_eq!(exit, 2, "{}", refused.render());
+        assert!(
+            text(&refused, "message").contains(why),
+            "{}",
+            refused.render()
+        );
+    }
+    assert_eq!(f.head(), before);
+
+    // One company's balance is what is allocated, not the book's.
+    let shared = intent("west", r#""entity":"WEST","#, whole);
+    let posted = ok(&f.book, &["allocate", "--intent", &shared]);
+    assert_eq!(
+        shown_legs(&f.book, text(&posted, "vid")),
+        [
+            format!("credit 50.00 USD {west}"),
+            format!("debit 25.00 USD {west}"),
+            format!("debit 25.00 USD {west}"),
+        ]
+    );
+    let shared = intent("main", r#""entity":"MAIN","#, explicit);
+    let posted = ok(&f.book, &["allocate", "--intent", &shared]);
+    assert_eq!(
+        shown_legs(&f.book, text(&posted, "vid")),
+        [
+            format!("credit 40.00 USD {main}"),
+            format!("debit 10.00 USD {main} {eng}"),
+            format!("debit 30.00 USD {main}"),
+        ]
+    );
 }

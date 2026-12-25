@@ -8747,6 +8747,107 @@ fn one_payout_for_two_funds_is_matched_to_both_cash_legs_of_its_entry() {
     assert_eq!(integer(record, "selected_matches"), 1);
 }
 
+/// Selling an asset, taking money in advance and collecting a foreign invoice
+/// all post cash, and none of these commands has a place for the bank's words.
+/// Each line still has one leg of its amount, and a person's selection closes it.
+#[test]
+fn cash_from_commands_that_take_no_bank_reference_is_matched_by_selection() {
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables in euro","type":"Asset","unit":"EUR"},{"code":"1510","name":"Vehicles","type":"Asset","unit":"USD"},{"code":"1590","name":"Accumulated depreciation","type":"Asset","unit":"USD","normal_balance":"credit"},{"code":"2400","name":"Customer deposits","type":"Liability","unit":"USD"},{"code":"3000","name":"Owner","type":"Equity","unit":"USD"},{"code":"3900","name":"FX conversion","type":"Equity","unit":"any-currency"},{"code":"4000","name":"Export sales","type":"Revenue","unit":"EUR"},{"code":"4900","name":"Gains and losses","type":"Revenue","unit":"USD"},{"code":"6700","name":"Depreciation","type":"Expense","unit":"USD"}]}"#,
+    );
+    let vid = |posted: &Json| text(data(posted), "vid").to_string();
+    let post = |name: &str, intent: &str| {
+        let intent = f.file(name, intent);
+        vid(&ok(
+            &f.book,
+            &["post", "--intent", &intent, "--evidence", &f.evidence],
+        ))
+    };
+    let evidence = format!("D:{}", f.evidence);
+
+    let van = post(
+        "van.json",
+        r#"{"effective_date":"2026-03-02","idempotency_key":"van","legs":[{"side":"debit","account":"1510","amount":"1200.00 USD"},{"side":"credit","account":"3000","amount":"1200.00 USD"}]}"#,
+    );
+    let schedule = "schedule asset create VAN --kind depreciation --leg 0 --first-period FY2026-P03 --periods 10 --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2026-03-02 --key van-schedule";
+    let mut schedule: Vec<&str> = schedule.split(' ').collect();
+    schedule.extend(["--acquisition", &van, "--salvage", "0.00 USD"]);
+    ok(&f.book, &schedule);
+    let sale = "asset dispose --schedule VAN --date 2026-03-10 --final-period none --proceeds-account 1000 --gain-loss 4900 --key van-sale";
+    let mut sale: Vec<&str> = sale.split(' ').collect();
+    sale.extend(["--proceeds", "1100.00 USD", "--evidence", &evidence]);
+    let sold = vid(&ok(&f.book, &sale));
+
+    let mut advance: Vec<&str> = "defer --date 2026-03-10 --debit 1000 --credit 2400"
+        .split(' ')
+        .collect();
+    advance.extend(["--amount", "300.00 USD", "--evidence", &evidence]);
+    let advance = vid(&ok(&f.book, &advance));
+
+    let customer = f.file(
+        "customer.json",
+        r#"{"code":"CUST","kind":"Customer","name":"Foreign customer"}"#,
+    );
+    ok(&f.book, &["party", "add", &customer]);
+    let rate = |purpose: &str, day: &str, num: &str| {
+        let quote = f.file(
+            &format!("{purpose}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"10","rounding":"HalfEven","as_of":"{day}","retrieved_at_ns":1772712000000000000,"purpose":"{purpose}","source":"uploaded fixture"}}"#
+            ),
+        );
+        let added = ok(&f.book, &["fx", "rate", "add", "--from-json", &quote]);
+        format!("D:{}", text(data(&added), "oid"))
+    };
+    let spot = rate("spot_close", "2026-03-05", "11");
+    let invoice = post(
+        "invoice.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-05","idempotency_key":"invoice","legs":[{{"side":"debit","account":"1200","party":"CUST","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["{spot}"]}}}}"#
+        ),
+    );
+    let settled = rate("settlement", "2026-03-10", "12");
+    let applies = format!("{invoice}:0=100.00 EUR");
+    let mut receipt: Vec<&str> = "receipt --party CUST --number R-1 --date 2026-03-10 --cash 1000 --receivable 1200 --conversion 3900 --realized-fx 4900"
+        .split(' ')
+        .collect();
+    receipt.extend(["--amount", "120.00 USD", "--applies", &applies]);
+    receipt.extend(["--fx-rate", &settled, "--evidence", &evidence]);
+    let collected = vid(&ok(&f.book, &receipt));
+
+    let imported = f.import(
+        "march.csv",
+        "csv",
+        &march_statement(&[
+            (110_000, "WIRE IN VAN SALE"),
+            (30_000, "ACH 4471 RETAINER"),
+            (12_000, "INTL WIRE 9913"),
+        ]),
+    );
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = bank_match(&f.book, manifest);
+    assert_eq!(integer(data(&matched), "proposed_count"), 0);
+    for (index, entry, amount) in [
+        (0, &sold, "1100.00 USD"),
+        (1, &advance, "300.00 USD"),
+        (2, &collected, "120.00 USD"),
+    ] {
+        let command = only_command(offered(&matched, index), "same_amount");
+        assert!(command.contains(entry.as_str()), "{command}");
+        let confirmed = propose_and_confirm(&f, command);
+        let [line] = selected_matches(&confirmed) else {
+            panic!("one line: {}", confirmed.render());
+        };
+        assert_eq!(parts(line), [(amount, amount)]);
+    }
+    let args = reconciliation_args(manifest, head(&f.book));
+    let closed = reconcile_selection(&f.book, &args);
+    let record = data(&closed).get("reconciliation").unwrap();
+    assert_eq!(text(record, "scope"), "exact_statement_close");
+    assert_eq!(text(record, "cash_balance"), "1520.00 USD");
+    assert_eq!(integer(record, "selected_matches"), 3);
+}
+
 /// Cheques clear when their payees bank them. The report finds the cash behind
 /// a late line and prints the way: the wider window where the words agree, and
 /// a person's selection where they do not.

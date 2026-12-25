@@ -9,6 +9,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// amounts and unapplied balances must remain unchanged. Every selected
     /// target's eligibility and dimensions are checked again, including unused
     /// targets; unused targets' unrecorded balances are not historical claims.
+    /// Once the group's own payment is recorded, it is compared with the state
+    /// preceding that payment, and only planning it again is refused.
     ///
     /// This requires current read+post authority through the ordinary preparer.
     /// It writes nothing, grants no approval and does not reserve capacity.
@@ -65,8 +67,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// advance the basis, but never silently change any reviewed effects or
     /// allocation observations. Review the returned kernel plan before commit.
     ///
-    /// After an uncertain commit, retry the SAVED PostPlan instead: refreshing
-    /// would inspect balances which the successful payment already changed.
+    /// After an uncertain commit, retry the SAVED PostPlan instead: a recorded
+    /// payment has no effects left to plan, so planning it again is refused.
     pub async fn plan_reviewed_settlement_group(
         &mut self,
         cx: &PurposeContexts,

@@ -14,7 +14,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// known-at may advance: exact sealed proposal, full applied-target digests,
     /// eligible targets, FIFO order, before/after and unapplied amounts must
     /// match. Even competing consumption which leaves enough capacity requires
-    /// new review. No journal object is published and no old history is proved.
+    /// new review. Once the review's own payment is recorded, it is compared
+    /// with the state preceding that payment, and only planning it again is
+    /// refused. No journal object is published and no old history is proved.
     pub async fn refresh_settlement_group_review(
         &mut self,
         cx: &PurposeContexts,

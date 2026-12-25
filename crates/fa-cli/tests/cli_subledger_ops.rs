@@ -1489,6 +1489,149 @@ fn allocate_and_settle_review_approve_plan_and_commit_workflows() -> std::io::Re
     Ok(())
 }
 
+/// fa-nkew: a payment consumes the items it settles. A repeat used to look at
+/// what was left of them and to answer that no payment had been prepared,
+/// although it was in the book. It is now derived from the state before its
+/// own entry and answers with that entry, like every other posting command.
+#[test]
+fn an_exact_repeat_of_a_settlement_returns_the_recorded_payment() -> std::io::Result<()> {
+    let dir = tmp("settle-repeat")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1100","name":"Receivable","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&["book", "create", "--name", "Repeats", "--json"]);
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let evidence = source_doc(&dir, &book);
+    let intent = |key: &str, legs: &str, more: &str| -> String {
+        write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"{key}","description":"{key}","evidence":["{evidence}"],"legs":[{legs}]{more}}}"#
+            ),
+        )
+    };
+    let leg = |side: &str, account: &str, amount: &str| {
+        format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}"}}"#)
+    };
+    let invoice = |key: &str, amount: &str| -> String {
+        let legs = [leg("debit", "1100", amount), leg("credit", "4000", amount)].join(",");
+        let posted = ok(&["post", "--intent", &intent(key, &legs, ""), "--json"]);
+        text_of(&posted, "vid")
+    };
+    // One receipt over `total` that pays each invoice with its own leg.
+    let payment = |key: &str, total: &str, parts: &[(&str, &String)]| -> String {
+        let mut legs = vec![leg("debit", "1000", total)];
+        let mut selections = Vec::new();
+        for (index, (amount, target)) in parts.iter().enumerate() {
+            legs.push(leg("credit", "1100", amount));
+            selections.push(format!(
+                r#""payment_leg":{},"targets":[{{"entry":"{target}","ordinal":0}}]"#,
+                index + 1
+            ));
+        }
+        let selection = match selections.as_slice() {
+            [one] => one.clone(),
+            many => format!(r#""payments":[{{{}}}]"#, many.join("},{")),
+        };
+        intent(key, &legs.join(","), &format!(",{selection}"))
+    };
+    let whole = invoice("inv-whole", "60.00 USD");
+    let part = invoice("inv-part", "40.00 USD");
+    let left = invoice("inv-left", "30.00 USD");
+    let right = invoice("inv-right", "20.00 USD");
+    let payments = [
+        payment("pay-whole", "60.00 USD", &[("60.00 USD", &whole)]),
+        payment("pay-part", "25.00 USD", &[("25.00 USD", &part)]),
+        payment(
+            "pay-both",
+            "50.00 USD",
+            &[("30.00 USD", &left), ("20.00 USD", &right)],
+        ),
+    ];
+    let mut commands = Vec::new();
+    for (index, intent) in payments.iter().enumerate() {
+        let review = dir.join(format!("{index}.review")).display().to_string();
+        let reviewed = ok(&[
+            "settle",
+            "--intent",
+            intent,
+            "--review-out",
+            &review,
+            "--json",
+        ]);
+        let digest = text_of(&reviewed, "review_digest");
+        let posted = ok(&["settle", "--intent", intent, "--json"]);
+        assert_eq!(field(&posted, "event"), Some("posted"));
+        commands.push((intent, review, digest, text_of(&posted, "vid")));
+    }
+    // What is left of an item may change again without touching the answer.
+    let rest = payment("pay-rest", "15.00 USD", &[("15.00 USD", &part)]);
+    ok(&["settle", "--intent", &rest, "--json"]);
+    ok(&[
+        "reverse",
+        &commands[0].3,
+        "--reason",
+        "WrongAmount",
+        "--json",
+    ]);
+
+    let state = || {
+        let head = robot_line(&ok(&["book", "info", "--json"]));
+        let open = doc(&ok(&["open-items", "--account", "1100", "--json"]));
+        (head.get("coordinate").cloned(), open.get("items").cloned())
+    };
+    let before = state();
+    let conflict = |args: &[&str], refusal: &str| {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 6, "args={args:?}\n{out}\n{err}");
+        assert_eq!(text(&doc(&out), "refusal_id"), refusal, "{out}");
+        assert_eq!(state(), before, "{args:?} wrote something");
+        out
+    };
+    for (intent, review, digest, vid) in &commands {
+        let fresh: [&str; 4] = ["settle", "--intent", intent, "--json"];
+        let restored: [&str; 6] = ["settle", "--review", review, "--digest", digest, "--json"];
+        for args in [&fresh[..], &restored[..]] {
+            let again = ok(args);
+            assert_eq!(field(&again, "event"), Some("recorded"), "{again}");
+            assert_eq!(&text_of(&again, "vid"), vid, "{args:?}");
+            assert_eq!(state(), before, "{args:?} wrote something");
+        }
+        // A plan shows effects still to come. There are none, and the refusal
+        // names the command that shows what the payment recorded.
+        let refused = conflict(
+            &["settle", "--intent", intent, "--dry-run", "--json"],
+            "FA-REF-034",
+        );
+        assert!(
+            refused.contains(&format!("fa entry show {vid}")),
+            "{refused}"
+        );
+    }
+    // Another request under a recorded key stays a conflict, whether the
+    // items could have paid for it at that time or not.
+    for (key, amount, target) in [
+        ("pay-part", "24.00 USD", &part),
+        ("pay-part", "25.00 USD", &left),
+        ("pay-rest", "15.00 USD", &whole),
+    ] {
+        let changed = payment(key, amount, &[(amount, target)]);
+        conflict(&["settle", "--intent", &changed, "--json"], "FA-REF-032");
+    }
+    Ok(())
+}
+
 /// fa-y5yz (FA-INV-07 / Engineering Doctrine #6): `recorded_at` is the commit
 /// stream's `CommitSeq` assignment and is never user-supplied across the
 /// domain model, CLI flags, intent JSON payloads, or MCP tool schemas.

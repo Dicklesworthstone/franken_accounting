@@ -22,9 +22,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Out, check_post_planning_options, emit_post_plan, emit_posted, hex,
-    known_at_read_flag, parse_digest, parse_vid, plan_fx_close_batch_into_draft,
-    plan_intent_into_draft, read_review_bytes, render_amount, usage, write_review_file,
+    ApprovalNeed, Completion, Ctx, Fail, Out, check_post_planning_options, emit_post_plan,
+    emit_posted, hex, known_at_read_flag, parse_digest, parse_vid, plan_fx_close_batch_into_draft,
+    plan_intent_into_draft, read_review_bytes, render_amount, steps_text, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -1226,7 +1226,15 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
                 hex(&bytes)
             ));
         }
-        ctx.out.event("fx_revaluation_reviewed", fields, &human);
+        let steps = Completion {
+            record: "fa fx revalue",
+            options: "--yes",
+            approval: ApprovalNeed::IfAsked,
+        }
+        .steps(args, &hex(&review_digest));
+        human.push_str(&steps_text(&steps));
+        ctx.out
+            .event_with_actions("fx_revaluation_reviewed", fields, &human, &steps);
         return Ok(());
     }
     if args.switch("--dry-run") {

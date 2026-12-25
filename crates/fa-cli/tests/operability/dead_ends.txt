@@ -6,6 +6,9 @@
 #   task ID         a required task of registries/known_dead_ends.toml, in the
 #                   order a bookkeeper works
 #   sometimes ID    the same, on every third book only
+#   review EVENT    a command that prepares a change: the last line, `prepare ...`,
+#                   answers with EVENT, and the commands that answer names have
+#                   to record the change. EVENT may be followed by a name
 #
 #   fa ...          run it. In a task, a refusal is followed through its own
 #                   advice until the command is accepted
@@ -547,3 +550,102 @@ task verify_trace_and_procedure_offline
 task verify_book
   fa verify book
   fa verify availability
+
+review post_reviewed
+  file office.json: {"effective_date":"2025-01-15","idempotency_key":"office","evidence":["$evidence"],"description":"office","legs":[{"side":"debit","account":"6100","amount":"150.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"150.00 USD","entity":"MAIN"}]}
+  prepare post --intent office.json
+
+review post_reviewed in_a_closed_month
+  fa period soft-close FY2025-P01
+  fa period close FY2025-P01 --reason Scheduled --yes
+  file audit.json: {"class":"Adjusting","effective_date":"2025-01-15","idempotency_key":"audit","evidence":["$evidence"],"description":"found by the auditor","legs":[{"side":"debit","account":"6100","amount":"151.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"151.00 USD","entity":"MAIN"}]}
+  prepare post --intent audit.json --grant post_closed
+
+review replacement_reviewed
+  post rent-paid 2025-01-15 | debit 6100 152.00 USD; credit 1010 152.00 USD
+  file right.json: {"legs":[{"side":"debit","account":"6100","amount":"125.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"125.00 USD","entity":"MAIN"}]}
+  prepare replace $entry --reason WrongAmount --evidence $evidence --intent right.json
+
+review replacement_reviewed as_a_reversal
+  post rent-paid 2025-01-15 | debit 6100 152.00 USD; credit 1010 152.00 USD
+  file right.json: {"legs":[{"side":"debit","account":"6100","amount":"125.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"125.00 USD","entity":"MAIN"}]}
+  prepare reverse $entry --reason WrongAmount --evidence $evidence --replace-with right.json
+
+review replacement_reviewed in_a_closed_month
+  post rent-paid 2025-01-15 | debit 6100 152.00 USD; credit 1010 152.00 USD
+  file right.json: {"legs":[{"side":"debit","account":"6100","amount":"125.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"125.00 USD","entity":"MAIN"}]}
+  fa period soft-close FY2025-P01
+  fa period close FY2025-P01 --reason Scheduled --yes
+  prepare replace $entry --reason WrongAmount --evidence $evidence --intent right.json --grant post_closed
+
+review settlement_reviewed
+  fa invoice --party CUST --number S-1 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="253.00 USD"' --evidence $evidence --entity MAIN -> entry=vid
+  file receipt.json: {"effective_date":"2025-01-20","idempotency_key":"receipt","description":"paid","evidence":["$evidence"],"legs":[{"side":"debit","account":"1010","amount":"253.00 USD","entity":"MAIN"},{"side":"credit","account":"1200","amount":"253.00 USD","entity":"MAIN","party":"CUST"}],"payment_leg":1,"targets":[{"entry":"$entry","ordinal":0}]}
+  prepare settle --intent receipt.json
+
+review settlement_reviewed of_two_legs
+  fa invoice --party CUST --number S-1 --date 2025-01-10 --receivable 1200 --revenue 4000 --line 'amount="253.00 USD"' --evidence $evidence --entity MAIN -> entry=vid, first=vid
+  fa invoice --party CUST --number S-2 --date 2025-01-11 --receivable 1200 --revenue 4000 --line 'amount="47.00 USD"' --evidence $evidence --entity MAIN -> entry=vid
+  file receipt.json: {"effective_date":"2025-01-20","idempotency_key":"receipt","description":"paid","evidence":["$evidence"],"legs":[{"side":"debit","account":"1010","amount":"300.00 USD","entity":"MAIN"},{"side":"credit","account":"1200","amount":"253.00 USD","entity":"MAIN","party":"CUST"},{"side":"credit","account":"1200","amount":"47.00 USD","entity":"MAIN","party":"CUST"}],"payments":[{"payment_leg":1,"targets":[{"entry":"$first","ordinal":0}]},{"payment_leg":2,"targets":[{"entry":"$entry","ordinal":0}]}]}
+  prepare settle --intent receipt.json
+
+review allocation_reviewed
+  post whole-rent 2025-01-15 | debit 6000 40.00 USD; credit 1010 40.00 USD
+  file share.json: {"source":"6000","source_side":"credit","total":"40.00 USD","effective_date":"2025-01-20","idempotency_key":"share","description":"rent by use","evidence":["$evidence"],"method":"largest_remainder","entity":"MAIN","targets":[{"account":"6100","weight":1},{"account":"6200","weight":3}]}
+  prepare allocate --intent share.json
+
+review allocation_reviewed of_a_balance
+  post whole-rent 2025-01-15 | debit 6000 40.00 USD; credit 1010 40.00 USD
+  file share.json: {"source":"6000","source_period":"FY2025-P01","effective_date":"2025-01-20","idempotency_key":"share","description":"rent by use","evidence":["$evidence"],"method":"largest_remainder","entity":"MAIN","targets":[{"account":"6100","weight":1},{"account":"6200","weight":3}]}
+  prepare allocate --intent share.json
+
+review closing_reviewed
+  prepare close year-end --fiscal-year 2025 --period FY2025-CLOSE --key close-2025 --evidence $memo
+
+review closing_reviewed for_a_restatement_case
+  fa close year-end --fiscal-year 2025 --period FY2025-CLOSE --key close-2025 --evidence $memo --yes
+  post late-sale 2025-02-10 | debit 1010 30.00 USD; credit 4000 30.00 USD
+  fa period close FY2025-CLOSE --reason Scheduled --yes
+  fa period lock FY2025-CLOSE --reason Scheduled --plan-out lock.plan -> proposal_digest
+  sign $proposal_digest
+  fa period lock FY2025-CLOSE --plan lock.plan $votes --yes
+  prepare close year-end --fiscal-year 2025 --period FY2025-CLOSE --key reclose --evidence $memo --case-review --as analyst
+
+review fx_revaluation_reviewed
+  fa invoice --party CUST --number E-4 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="1000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
+  prepare fx revalue --period FY2025-P01 --account 1205 --rate D:$january --key revalue --allocate-open-items --entity MAIN --evidence $evidence
+
+review asset_schedule_review
+  post press 2025-01-03 | debit 1530 3600.00 USD; credit 1010 3600.00 USD
+  prepare schedule asset create PRESS --kind depreciation --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key press-schedule
+
+review asset_charge_review
+  post press 2025-01-03 | debit 1530 3600.00 USD; credit 1010 3600.00 USD
+  fa schedule asset create PRESS --kind depreciation --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key press-schedule
+  prepare depreciate --schedule PRESS --period FY2025-P01 --key press-1 --evidence D:$memo
+
+review asset_charge_review of_an_amortization
+  post license 2025-01-03 | debit 1530 3600.00 USD; credit 1010 3600.00 USD
+  fa schedule asset create LICENSE --kind amortization --acquisition $entry --leg 0 --first-period FY2025-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date 2025-01-03 --key license-schedule
+  prepare amortize --schedule LICENSE --period FY2025-P01 --key license-1 --evidence D:$memo
+
+review lot_policy_review
+  prepare chart lot-policy set --account 1410 --law WeightedAverage --regime US-GAAP --date 2025-01-15 --key law-2
+
+review account_limit_review
+  prepare chart limit set 6900 --lower '0.00 USD' --upper '500.00 USD' --reason budget
+
+review account_limit_review of_a_removal
+  fa chart limit set 6900 --lower '0.00 USD' --upper '500.00 USD' --reason budget --review-out set.review -> proposal_digest, review_digest
+  sign $proposal_digest
+  fa chart limit set --review set.review --digest $review_digest $votes
+  prepare chart limit clear 6900 --reason budget-withdrawn
+
+review lot_disposal_review
+  post shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1000.00 USD; credit 1010 1000.00 USD
+  prepare dispose --account 1410 --quantity '4 SHARE' --dimension legal_entity:MAIN --quantity-offset 1419 --cost-offset 4910 --date 2025-01-20 --key sold --evidence $evidence
+
+review lot_disposal_review in_a_scenario
+  post shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1000.00 USD; credit 1010 1000.00 USD
+  fa scenario fork what-if
+  prepare dispose --account 1410 --quantity '4 SHARE' --dimension legal_entity:MAIN --quantity-offset 1419 --cost-offset 4910 --date 2025-01-20 --key sold --evidence $evidence --scenario what-if

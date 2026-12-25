@@ -61,19 +61,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
+        // A repeat is allocated against the state preceding its own payment.
+        let basis = match self.derivation_basis(
+            cx,
+            request.proposal.principal_ref,
+            &request.proposal.idempotency_key,
+            capability,
+        )? {
+            Ok(basis) => basis,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = basis.at;
         let book = self.context();
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
-        query.with_restriction(|| {
-            let at = self.db.frontier().map_err(KernelError::from)?;
-            if let Err(denial) = fa_policy::current(capability, at) {
-                return Ok(Err(fa_journal::policy::refusal(&denial)));
-            }
-            if let Err(refusal) =
-                fa_journal::policy::capability_admitted(&self.db, book, capability)?
-            {
-                return Ok(Err(refusal));
-            }
+        let prepared = query.with_restriction(|| -> Outcome<PreparedSettlementGroup> {
             // Read authority is whole-book, even when the caller selects only
             // one account. All currencies and both application directions are
             // evaluated at this same sequence, never at a fresh HEAD per leg.
@@ -192,6 +194,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 allocations,
                 known_at: at,
             }))
-        })
+        })?;
+        Ok(prepared.map_err(|refusal| basis.refused(refusal)))
     }
 }

@@ -853,6 +853,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// The prefix a posting is derived from: head, or for a repeat the state
+    /// its recorded entry was derived from. Authority is judged at head in
+    /// both cases. Load the history first with [`Self::prepare_source_history`].
+    pub(crate) fn derivation_basis(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        idempotency_key: &[u8],
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_journal::DerivationBasis> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) = fa_journal::policy::current_at(db, book, capability)? {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(fa_journal::derivation_basis(
+                db,
+                book,
+                principal,
+                idempotency_key,
+            )?))
+        })
+    }
+
     /// Prepare retained history for an admitted report without publishing.
     /// An older label registry needs its native Book creation record; an
     /// explicit historical selector may also require loading past a checkpoint.

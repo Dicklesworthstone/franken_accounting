@@ -1815,3 +1815,107 @@ pub(crate) fn write_review_file(files: &Files, path: &str, bytes: &[u8]) -> Resu
     }
     write_new_output_file(files, path, bytes, "review", "--review-out")
 }
+
+/// Which approvals a prepared change needs before it is recorded.
+pub(crate) enum ApprovalNeed<'a> {
+    /// Always one or more, of the whole review.
+    Required,
+    /// Those the policy in force asks for, which the refusal then says.
+    IfAsked,
+    /// As `IfAsked`, for each member of the review by its own proposal digest
+    /// and under its own flag.
+    OfEach(&'a [(String, &'static str)]),
+    /// None; the command that records the change takes no approval.
+    Never,
+}
+
+/// How a prepared review becomes a record of the book. Every review names its
+/// commands, so nobody has to know them (fa-qcb8).
+pub(crate) struct Completion<'a> {
+    /// The command that records it, as far as its `--review`.
+    pub record: &'a str,
+    /// What else that command takes, such as `--yes`; may be empty.
+    pub options: &'a str,
+    pub approval: ApprovalNeed<'a>,
+}
+
+impl Completion<'_> {
+    /// The commands that complete the review `digest` and why, the next first.
+    pub(crate) fn steps(&self, args: &Args, digest: &str) -> Vec<(String, String)> {
+        // Without a file the review is the event's own `bytes` field.
+        let review = args
+            .flag("--review-out")
+            .map_or_else(|| "<bytes>".to_string(), quoted_argument);
+        let record = |approval: &str| {
+            let mut command = format!("{} --review {review} --digest {digest}", self.record);
+            for option in [approval, self.options] {
+                if !option.is_empty() {
+                    command.push(' ');
+                    command.push_str(option);
+                }
+            }
+            command.push_str(&review_author(args));
+            // What the preparer was granted, the record needs too; a grant that
+            // reaches a Closed period is confirmed besides (`[[dangerous]]`).
+            let grants = args.flag_all("--grant");
+            for grant in &grants {
+                command.push_str(" --grant ");
+                command.push_str(&quoted_argument(grant));
+            }
+            if grants.contains(&"post_closed") && !self.options.contains("--yes") {
+                command.push_str(" --yes");
+            }
+            command.push_str(" --json");
+            command
+        };
+        let approve =
+            |what: &str| format!("fa approve {what} --as <approver> --sign-key <key-file> --json");
+        let whole = format!("--review {review} --digest {digest}");
+        let as_reviewed = "record the change as reviewed; where the policy asks for an approval this is refused and nothing is written";
+        match &self.approval {
+            ApprovalNeed::Required => vec![
+                (
+                    approve(&whole),
+                    "someone who did not prepare the change reads it and signs it; where two approvals are needed, another person does the same".to_string(),
+                ),
+                (
+                    record("--approval <approval-vid>"),
+                    "record the approved change, with one --approval for each approval".to_string(),
+                ),
+            ],
+            ApprovalNeed::IfAsked => vec![
+                (record(""), as_reviewed.to_string()),
+                (
+                    approve(&whole),
+                    "only where the policy asks for it: someone who did not prepare the change reads it and signs it, and the first command runs again with one --approval <approval-vid> for each approval".to_string(),
+                ),
+            ],
+            ApprovalNeed::OfEach(members) => {
+                let mut steps = vec![(record(""), as_reviewed.to_string())];
+                steps.extend(members.iter().map(|(proposal, flag)| {
+                    (
+                        approve(&format!("--proposal {proposal}")),
+                        format!("only where the policy asks for it: someone who did not prepare the change reads it and signs it, and the first command runs again with one {flag} <approval-vid> for each approval"),
+                    )
+                }));
+                steps
+            }
+            ApprovalNeed::Never => vec![(record(""), "record the change as reviewed".to_string())],
+        }
+    }
+}
+
+/// ` --as <who>` as the reviewed change was prepared: a review names its
+/// author, and only they can restore it.
+pub(crate) fn review_author(args: &Args) -> String {
+    args.flag("--as")
+        .map_or_else(String::new, |who| format!(" --as {}", quoted_argument(who)))
+}
+
+/// `steps` below the human text of a review, one per line.
+pub(crate) fn steps_text(steps: &[(String, String)]) -> String {
+    steps
+        .iter()
+        .map(|(command, why)| format!("\n`{command}`: {why}"))
+        .collect()
+}

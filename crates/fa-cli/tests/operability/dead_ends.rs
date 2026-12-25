@@ -16,6 +16,10 @@
 //!
 //! `registries/known_dead_ends.toml` lists the dead ends still waiting for
 //! their repair. Each one is tried too, and has to be there still.
+//!
+//! A command that only prepares a change leaves its caller half way as well.
+//! Every such command of the program is run once, and the change it prepared is
+//! recorded by the commands its answer names and no others (`fa-qcb8`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -52,11 +56,19 @@ struct Section {
     always: bool,
 }
 
+impl Section {
+    /// The event a `review` section's last line answers with.
+    fn event(&self) -> &str {
+        self.name.split(' ').next().unwrap_or_default()
+    }
+}
+
 /// `dead_ends.txt`, by section.
 struct Script {
     base: Vec<String>,
     shapes: Vec<Section>,
     tasks: Vec<Section>,
+    reviews: Vec<Section>,
 }
 
 fn script() -> &'static Script {
@@ -69,6 +81,7 @@ fn read(text: &str) -> Script {
         base: Vec::new(),
         shapes: Vec::new(),
         tasks: Vec::new(),
+        reviews: Vec::new(),
     };
     let mut kind = "";
     let mut line = String::new();
@@ -88,6 +101,7 @@ fn read(text: &str) -> Script {
                 "base" => {}
                 "shape" => script.shapes.push(section),
                 "task" | "sometimes" => script.tasks.push(section),
+                "review" => script.reviews.push(section),
                 _ => panic!("no such section: {part}"),
             }
             continue;
@@ -100,6 +114,7 @@ fn read(text: &str) -> Script {
         let into = match kind {
             "base" => &mut script.base,
             "shape" => &mut script.shapes.last_mut().expect("a shape").lines,
+            "review" => &mut script.reviews.last_mut().expect("a review").lines,
             _ => &mut script.tasks.last_mut().expect("a task").lines,
         };
         into.push(std::mem::take(&mut line));
@@ -235,6 +250,13 @@ impl Book {
         })
     }
 
+    fn copy_of_base() -> Self {
+        let mut book = Self::base().clone();
+        book.dir = short_tmp("ends");
+        copy(&Self::base().dir, &book.dir);
+        book
+    }
+
     /// A copy of the base book that takes in `shapes`, then is asked for
     /// `tasks`, up to the first one that gets stuck.
     fn keep(
@@ -242,9 +264,7 @@ impl Book {
         tasks: &[&'static Section],
         plant: Option<&Plant>,
     ) -> (Self, Option<DeadEnd>) {
-        let mut book = Self::base().clone();
-        book.dir = short_tmp("ends");
-        copy(&Self::base().dir, &book.dir);
+        let mut book = Self::copy_of_base();
         book.plant = plant.cloned();
         for &name in shapes {
             let shape = script()
@@ -434,17 +454,14 @@ impl Book {
         if *field(said, "review_digest") == Json::Null {
             return Ok(());
         }
-        for step in list(said, "next_actions").iter().rev() {
-            let command = field(step, "command").as_str().unwrap_or_default();
-            let mut next = words(command.strip_prefix("fa ").unwrap_or(command));
-            next.retain(|word| word != "--json");
-            for word in &mut next {
-                match word.as_str() {
-                    "<approver>" => *word = "controller".to_string(),
-                    "<key-file>" => *word = "controller.key".to_string(),
-                    _ => {}
-                }
-            }
+        let mut steps = next_steps(said);
+        // An approval named after the command that records the change is only
+        // for a book whose policy asks for one.
+        if let Some(record) = steps.iter().position(|(step, _)| !is_approval(step)) {
+            steps.truncate(record + 1);
+        }
+        for (mut next, _) in steps.into_iter().rev() {
+            sign_as(&mut next, "controller");
             if next
                 .iter()
                 .any(|word| SKIPS_A_CHECK.contains(&word.as_str()))
@@ -454,6 +471,119 @@ impl Book {
             todo.push(next);
         }
         Ok(())
+    }
+
+    /// The number of the book's newest record.
+    fn head(&mut self) -> i128 {
+        let (_, lines) = self.run(&words("period list"));
+        let last = lines.last().expect("an answer");
+        match field(field(last, "coordinate"), "known_at") {
+            Json::Int(sequence) => *sequence,
+            _ => panic!("no known_at in {}", last.render()),
+        }
+    }
+
+    /// Run one command of the review `case`: its exit code and its answer.
+    fn do_step(&mut self, case: &str, step: &[String]) -> (i32, Json) {
+        let (code, lines) = self.run(step);
+        let said = lines.last().cloned().unwrap_or(Json::Null);
+        eprintln!(
+            "[reviews] {case}: exit {code} {} fa {:.300}",
+            field(&said, "refusal_id").as_str().unwrap_or("-"),
+            step.join(" ")
+        );
+        (code, said)
+    }
+
+    /// Do the lines of `case`. The last one prepares its change, and is given
+    /// `how` besides. The answer; preparing wrote nothing.
+    fn prepare(&mut self, case: &Section, how: &[&str]) -> Json {
+        let (last, before) = case.lines.split_last().expect("a review has lines");
+        for line in before {
+            if let Err(end) = self.line(None, line) {
+                panic!("{}: {:#?}", case.name, end.trail);
+            }
+        }
+        let command = last
+            .strip_prefix("prepare ")
+            .unwrap_or_else(|| panic!("{}: the last line has to prepare the change", case.name));
+        let mut command = words(&self.fill(command));
+        command.extend(how.iter().map(|word| (*word).to_string()));
+        let head = self.head();
+        let (code, said) = self.do_step(&case.name, &command);
+        assert_eq!(code, 0, "{}: {}", case.name, said.render());
+        assert_eq!(field(&said, "event").as_str(), Some(case.event()));
+        assert_eq!(self.head(), head, "{}: preparing wrote", case.name);
+        said
+    }
+
+    /// Record a prepared change by the commands its answer names. An approval
+    /// named after the recording command is given only when that is refused for
+    /// want of one, by one reviewer after the other.
+    fn record(&mut self, case: &str, prepared: &Json) {
+        let mut steps = next_steps(prepared);
+        for (step, why) in &mut steps {
+            assert!(!why.is_empty(), "{case}: fa {}", step.join(" "));
+            for word in step {
+                match word.as_str() {
+                    // Without a file, the answer itself carries the review.
+                    "<bytes>" => *word = super::firm::word(prepared, "bytes"),
+                    "<scenario>" => *word = "the-case".to_string(),
+                    _ => {}
+                }
+            }
+        }
+        let recording = steps
+            .iter()
+            .rposition(|(step, _)| !is_approval(step))
+            .unwrap_or_else(|| panic!("{case}: no command records it: {}", prepared.render()));
+        let if_asked = steps.split_off(recording + 1);
+        let (mut record, _) = steps.pop().expect("the recording command");
+        for (mut step, _) in steps {
+            sign_as(&mut step, "controller");
+            let (code, said) = self.do_step(case, &step);
+            assert_eq!(code, 0, "{case}: {}", said.render());
+            if is_approval(&step) {
+                let approval = super::firm::word(&said, "approval_vid");
+                for word in &mut record {
+                    if word == "<approval-vid>" {
+                        word.clone_from(&approval);
+                    }
+                }
+            }
+        }
+        let mut reviewers = ["controller", "partner"].into_iter();
+        loop {
+            let head = self.head();
+            let (code, said) = self.do_step(case, &record);
+            if code == 0 {
+                assert!(self.head() > head, "{case}: {}", said.render());
+                return;
+            }
+            assert_eq!(self.head(), head, "{case}: a refusal wrote");
+            assert_eq!(
+                field(&said, "refusal_id").as_str(),
+                Some("FA-REF-012"),
+                "{case}: {}",
+                said.render()
+            );
+            assert!(!if_asked.is_empty(), "{case}: no approval is named");
+            let reviewer = reviewers
+                .next()
+                .unwrap_or_else(|| panic!("{case}: two approvals of each part are not enough"));
+            for (step, why) in &if_asked {
+                let mut step = step.clone();
+                sign_as(&mut step, reviewer);
+                let (code, said) = self.do_step(case, &step);
+                assert_eq!(code, 0, "{case}: {}", said.render());
+                // What the step is for says which flag takes its approval.
+                let flag = why
+                    .split_whitespace()
+                    .find(|word| word.starts_with("--"))
+                    .unwrap_or_else(|| panic!("{case}: no flag in `{why}`"));
+                record.extend([flag.to_string(), super::firm::word(&said, "approval_vid")]);
+            }
+        }
     }
 
     /// The first command of `text` that leaves a blank only the bookkeeper can
@@ -672,6 +802,35 @@ impl Book {
     /// Remove a book nobody has to look at.
     fn discard(self) {
         let _ = std::fs::remove_dir_all(self.dir);
+    }
+}
+
+/// The commands an answer names next, and what each one is for.
+fn next_steps(said: &Json) -> Vec<(Vec<String>, String)> {
+    let text = |step: &Json, key| field(step, key).as_str().unwrap_or_default().to_string();
+    list(said, "next_actions")
+        .iter()
+        .map(|step| {
+            let command = text(step, "command");
+            let mut command = words(command.strip_prefix("fa ").unwrap_or(&command));
+            command.retain(|word| word != "--json");
+            (command, text(step, "why"))
+        })
+        .collect()
+}
+
+fn is_approval(command: &[String]) -> bool {
+    command.first().is_some_and(|word| word == "approve")
+}
+
+/// Fill in who signs, and with which key.
+fn sign_as(command: &mut [String], who: &str) {
+    for word in command {
+        match word.as_str() {
+            "<approver>" => *word = who.to_string(),
+            "<key-file>" => *word = format!("{who}.key"),
+            _ => {}
+        }
     }
 }
 
@@ -1049,6 +1208,50 @@ pub fn finish_every_task() {
         wrong.push(format!("no book took in {never:?}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Prepare the change of every `review` section, kept as the flags `how` say,
+/// and record it by the commands the answer names.
+fn complete_every_review(how: &[&str]) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                while let Some(case) = script().reviews.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut book = Book::copy_of_base();
+                    let prepared = book.prepare(case, how);
+                    book.record(&case.name, &prepared);
+                    book.discard();
+                }
+            });
+        }
+    });
+}
+
+/// `every_prepared_review_names_the_command_that_completes_it`.
+pub fn complete_reviews_from_their_answers() {
+    // A new command that prepares a review has to be added to dead_ends.txt.
+    let has = |event: &fa_cli::verbs::Schema, name: &str, ty: &str| {
+        event
+            .fields
+            .iter()
+            .any(|field| field.name == name && field.type_text == ty)
+    };
+    let prepared: BTreeSet<&str> = super::registry()
+        .expect("verbs.toml")
+        .events
+        .iter()
+        .filter(|event| has(event, "review_digest", "hex") && has(event, "bytes", "hex"))
+        .map(|event| event.name.as_str())
+        .collect();
+    let tried: BTreeSet<&str> = script().reviews.iter().map(Section::event).collect();
+    assert_eq!(tried, prepared);
+    complete_every_review(&["--review-only"]);
+}
+
+/// `the_steps_a_prepared_review_names_complete_it`.
+pub fn complete_reviews_from_their_files() {
+    complete_every_review(&["--review-out", "the change.review"]);
 }
 
 /// `a_planted_dead_end_is_found_and_reduced_to_five_entries`.

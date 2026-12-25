@@ -21,6 +21,8 @@
 //!    consulting firm runs in the normal lane, the others in `company-years`.
 //! 6. From every state the ledger accepts, a required task succeeds, or is
 //!    refused with advice that leads to its success (`fa-r8zg.49`).
+//! 7. Every command that only prepares a change names the commands that record
+//!    it (`fa-qcb8`).
 
 #[path = "operability/consulting_year.rs"]
 mod consulting_year;
@@ -102,6 +104,16 @@ fn required_tasks_succeed_by_following_the_refusals_own_fixes() {
 #[test]
 fn a_planted_dead_end_is_found_and_reduced_to_five_entries() {
     dead_ends::find_what_is_planted();
+}
+
+#[test]
+fn every_prepared_review_names_the_command_that_completes_it() {
+    dead_ends::complete_reviews_from_their_answers();
+}
+
+#[test]
+fn the_steps_a_prepared_review_names_complete_it() {
+    dead_ends::complete_reviews_from_their_files();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

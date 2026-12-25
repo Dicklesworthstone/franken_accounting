@@ -1637,7 +1637,10 @@ fn close_stages_shared_acquisition_schedules_in_separate_drafts() {
         ],
         2,
     );
-    assert!(text(data(&unused), "message").contains("--schedule-entry is not used"));
+    assert_eq!(
+        text(data(&unused), "message"),
+        "--schedule-entry is not a flag of `fa close dry-run`; it belongs to close stage-assets"
+    );
     assert_eq!(head(&f.book), before);
     let mut expected = Vec::new();
     for (name, amount) in [("press", "33.33 USD"), ("mill", "30.00 USD")] {

@@ -1009,6 +1009,7 @@ fn build_capitalized_proposal(
             "key",
             "description",
             "evidence",
+            "entity",
             "dimensions",
         ],
         "capitalize",
@@ -1118,7 +1119,7 @@ fn build_capitalized_proposal(
     let key = req_str(cap_doc, "key", "capitalize")?;
     let description = req_str(cap_doc, "description", "capitalize")?;
     let evidence = crate::document::parse_evidence(cap_doc, args, book)?;
-    let dimensions = crate::dimension::leg_dimensions(cap_doc, "capitalize", book_id)?;
+    let dimensions = crate::dimension::intent_dimensions(cap_doc, "capitalize", book_id)?;
 
     // Gather exact derived component + excise capitalized credits for this lot.
     let mut credits: Vec<(fgdb_types::VId, Amount)> = Vec::new();

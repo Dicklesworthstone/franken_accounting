@@ -28,6 +28,8 @@ use signed_approval::ApproveWithKeyAsync;
 
 const BOOK: Id128 = Id128([0xBA; 16]);
 const PRINCIPAL: VId = VId(7);
+/// A key no entry of these books was posted under.
+const FREE_KEY: &[u8] = b"free-key";
 fn account(code: &str) -> VId {
     account_vid(BOOK, code)
 }
@@ -242,10 +244,20 @@ impl Harness {
     }
 
     fn prepare(&mut self, request: &BalanceAllocationRequest) -> PreparedBalanceAllocation {
+        self.prepare_under(request, FREE_KEY).unwrap()
+    }
+
+    fn prepare_under(
+        &mut self,
+        request: &BalanceAllocationRequest,
+        key: &[u8],
+    ) -> Result<PreparedBalanceAllocation, Refusal> {
         let cx = self.cx();
         self.runtime
-            .block_on(self.book.prepare_balance_allocation(&cx, request, &cap()))
-            .unwrap()
+            .block_on(
+                self.book
+                    .prepare_balance_allocation(&cx, request, key, &cap()),
+            )
             .unwrap()
     }
 
@@ -323,6 +335,72 @@ fn journal_balance_to_review_native_plan_commit_and_exact_retry() {
     assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
     assert_eq!(retry.entry_ref(), posted.entry_ref());
     assert_eq!(h.head(), head);
+}
+
+#[test]
+fn a_recorded_key_is_derived_from_the_balance_its_entry_allocated() {
+    let mut h = Harness::new();
+    h.movement("pool", "source", "offset", h.usd, 10_000, "2026-03-10");
+    h.movement("april", "source", "offset", h.usd, 10_000, "2026-04-10");
+    let request = h.request();
+    let first = h.prepare(&request);
+    let review = h.review(&first, "allocate-pool");
+    let plan = h.plan(&first, &review).unwrap();
+    let posted = h.commit(plan).unwrap();
+    // The entry emptied the pool; a later cost has gone into it since.
+    h.movement("later", "source", "offset", h.usd, 700, "2026-03-12");
+    let head = h.head();
+
+    let again = h.prepare_under(&request, b"allocate-pool").unwrap();
+    assert_eq!(again.known_at(), CommitSeq(posted.recorded_at().0 - 1));
+    assert_eq!(again.source_digest(), first.source_digest());
+    assert_eq!(again.posting(), first.posting());
+    // April held the same amount, so its instruction is the same.
+    let mut april = request.clone();
+    april.period = "FY2026-P04".into();
+    let april = h.prepare_under(&april, b"allocate-pool").unwrap();
+    assert_eq!(april.posting(), first.posting());
+    let driver = review.proposal().evidence[0];
+    let april = april.review(h.template("allocate-pool", driver)).unwrap();
+    assert_eq!(april.proposal().legs, review.proposal().legs);
+    let mut free = review.proposal().clone();
+    free.idempotency_key = b"free".to_vec();
+
+    let cx = h.cx();
+    let mut recorded = |proposal: &EntryPayload| {
+        h.runtime
+            .block_on(h.book.recorded_post(
+                &cx,
+                PostRequest {
+                    proposal: proposal.clone(),
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: cap(),
+                },
+            ))
+            .unwrap()
+    };
+    let repeat = recorded(review.proposal()).unwrap();
+    let repeat = repeat.expect("the key names this entry");
+    assert!(matches!(repeat, Posted::AlreadyRecorded { .. }));
+    assert_eq!(repeat.entry_ref(), posted.entry_ref());
+    assert!(recorded(&free).unwrap().is_none());
+    let refused = recorded(april.proposal()).err();
+    assert_eq!(
+        refused.map(|refusal| refusal.code),
+        Some(code::IDEMPOTENCY_CONFLICT)
+    );
+
+    // Another request under the taken key is a conflict, never a repeat.
+    let mut other = request.clone();
+    other.dimensions = vec![(1, VId(99))];
+    assert_eq!(
+        h.prepare_under(&other, b"allocate-pool").unwrap_err().code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    // A free key allocates what is in the pool now.
+    assert_eq!(h.prepare(&request).posting().request.total.mantissa, 700);
+    assert_eq!(h.head(), head, "nothing above publishes");
 }
 
 #[test]
@@ -449,7 +527,10 @@ fn zero_sources_and_nonmatching_dimensions_never_create_an_allocation() {
     let cx = h.cx();
     assert!(
         h.runtime
-            .block_on(h.book.prepare_balance_allocation(&cx, &request, &cap()))
+            .block_on(
+                h.book
+                    .prepare_balance_allocation(&cx, &request, FREE_KEY, &cap())
+            )
             .unwrap()
             .is_err()
     );
@@ -459,7 +540,10 @@ fn zero_sources_and_nonmatching_dimensions_never_create_an_allocation() {
     let at = h.head();
     assert!(
         h.runtime
-            .block_on(h.book.prepare_balance_allocation(&cx, &dimensioned, &cap()))
+            .block_on(
+                h.book
+                    .prepare_balance_allocation(&cx, &dimensioned, FREE_KEY, &cap())
+            )
             .unwrap()
             .is_err()
     );
@@ -484,7 +568,10 @@ fn read_post_scope_expiry_and_derived_leg_ceilings_are_required() {
     for authority in denied {
         assert!(
             h.runtime
-                .block_on(h.book.prepare_balance_allocation(&cx, &request, &authority))
+                .block_on(
+                    h.book
+                        .prepare_balance_allocation(&cx, &request, FREE_KEY, &authority)
+                )
                 .unwrap()
                 .is_err()
         );
@@ -493,7 +580,10 @@ fn read_post_scope_expiry_and_derived_leg_ceilings_are_required() {
     let exact = cap().with_ceiling(h.usd, 100).unwrap();
     assert!(
         h.runtime
-            .block_on(h.book.prepare_balance_allocation(&cx, &request, &exact))
+            .block_on(
+                h.book
+                    .prepare_balance_allocation(&cx, &request, FREE_KEY, &exact)
+            )
             .unwrap()
             .is_ok()
     );
@@ -506,6 +596,7 @@ fn read_post_scope_expiry_and_derived_leg_ceilings_are_required() {
             .block_on(h.book.prepare_balance_allocation(
                 &cx,
                 &hidden,
+                FREE_KEY,
                 &Capability::embedded(PRINCIPAL, &["post"]).unwrap(),
             ))
             .unwrap()

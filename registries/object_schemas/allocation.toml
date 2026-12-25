@@ -34,3 +34,9 @@ scope = "explicit-total-single-unit-source-and-target-dimensions"
 # fa:allocation-basis:v2. The law digest is unchanged. Declared target cells,
 # including zero-share cells, pass account and dimension admission. Version 1
 # records and reviews retain their original bytes and interpretation.
+#
+# A posting states an amount, not the balance it was read from. The intent id
+# of a balance allocation (plan §5.3) therefore commits to its source:
+# domain_digest("fa:balance-allocation-intent:v1", [intent_oid, source_digest])
+# over the caller's id and the digest under "fa:balance-allocation-source:v1",
+# which names the period, the cell and every contributing entry.

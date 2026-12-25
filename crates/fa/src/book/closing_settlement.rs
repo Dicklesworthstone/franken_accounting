@@ -248,14 +248,16 @@ impl Book {
             core.verify_year_end_close_checkpoint(&purposes, fiscal_year, known_at, capability)))
     }
 
-    /// Derive a period-balance allocation instruction from the current immutable journal.
+    /// Derive a period-balance allocation instruction from the immutable journal
+    /// for the posting that will carry `idempotency_key`.
     pub fn prepare_balance_allocation(
         &mut self,
         request: &crate::BalanceAllocationRequest,
+        idempotency_key: &[u8],
         capability: &fa_policy::Capability,
     ) -> Outcome<crate::PreparedBalanceAllocation> {
         let purposes = self.purposes();
-        with_store!(&mut self.store, core => self.runtime.block_on(core.prepare_balance_allocation(&purposes, request, capability)))
+        with_store!(&mut self.store, core => self.runtime.block_on(core.prepare_balance_allocation(&purposes, request, idempotency_key, capability)))
     }
 
     /// Revalidate a source-bound balance allocation review and rehearse through the real kernel.

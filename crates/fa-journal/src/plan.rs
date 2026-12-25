@@ -129,11 +129,21 @@ pub fn plan_post<V: Vfs + Clone>(
         intent.stages_allocation_driver(),
     )? {
         Err(refusal) => Ok(Err(refusal)),
-        Ok(PostPreparation::AlreadyRecorded(posted)) => Ok(Err(invalidated(format!(
-            "this intent is already recorded as {:032x} at sequence {}; no new effects were planned",
-            posted.entry_ref().vid.0,
-            posted.recorded_at().0,
-        )))),
+        Ok(PostPreparation::AlreadyRecorded(posted)) => {
+            let vid = posted.entry_ref().vid.0;
+            Ok(Err(Refusal::new(
+                code::PLAN_INVALIDATED,
+                exit::CONFLICT,
+                format!(
+                    "this intent is already recorded as {vid:032x} at sequence {}; no new effects were planned",
+                    posted.recorded_at().0,
+                ),
+                "plan §10.4; fa-we7 (a plan shows effects that are still to come)",
+                format!(
+                    "read what it recorded with `fa entry show {vid:032x}`; a different transaction needs an idempotency_key of its own"
+                ),
+            )))
+        }
         Ok(PostPreparation::Ready(prepared)) => {
             let entry = prepared.entry().clone();
             let mut certificate = PlanCertificate {

@@ -18,9 +18,9 @@ use crate::fx::strict_object;
 use crate::json::{Json, obj, s};
 
 use super::{
-    ApprovalContent, Ctx, Fail, Files, Out, RetainedReview, approval_content, bound_scope_refusal,
-    emit_approved, hex, optional_str, parse_vid, render_amount, req_str, side_name, usage,
-    write_new_output_file, write_review_file,
+    ApprovalContent, ApprovalNeed, Completion, Ctx, Fail, Files, Out, RetainedReview,
+    approval_content, bound_scope_refusal, emit_approved, hex, optional_str, parse_vid,
+    render_amount, req_str, side_name, steps_text, usage, write_new_output_file, write_review_file,
 };
 
 pub(super) fn approve_any_review_bytes(
@@ -622,6 +622,7 @@ pub(super) fn parse_allocation_targets(
 ) -> Result<ParsedAllocationTargets, Fail> {
     let book_id = book.context().book_id;
     let units = &book.context().units;
+    let entity = crate::dimension::intent_entity(doc, "allocation intent", book_id)?;
     let targets_arr = doc
         .get("targets")
         .and_then(Json::as_arr)
@@ -684,7 +685,7 @@ pub(super) fn parse_allocation_targets(
             let cell = fa::AllocationTargetCell {
                 account,
                 dimensions: if item.get("dimensions").is_some() || item.get("dims").is_some() {
-                    parse_allocation_dimensions(item, &what, book_id)?
+                    parse_allocation_dimensions(item, &what, book_id, entity)?
                 } else {
                     source_dimensions.to_vec()
                 },
@@ -775,7 +776,12 @@ pub(super) fn parse_allocation_targets(
                         dimensions: if recipient_doc.get("dimensions").is_some()
                             || recipient_doc.get("dims").is_some()
                         {
-                            parse_allocation_dimensions(recipient_doc, "recipient", book_id)?
+                            parse_allocation_dimensions(
+                                recipient_doc,
+                                "recipient",
+                                book_id,
+                                entity,
+                            )?
                         } else {
                             source_dimensions.to_vec()
                         },
@@ -946,10 +952,14 @@ fn parse_allocation_brackets(
     Ok(brackets)
 }
 
+/// The dimensions of one allocation cell. `entity` is the company the intent
+/// names: an entry balances per company, so it holds for the source and for
+/// every target, whatever else a cell names.
 pub(super) fn parse_allocation_dimensions(
     doc: &Json,
     what: &str,
     book_id: Id128,
+    entity: Option<(u32, VId)>,
 ) -> Result<Vec<(u32, VId)>, Fail> {
     if doc.get("dimensions").is_some() && doc.get("dims").is_some() {
         return Err(usage(
@@ -958,11 +968,12 @@ pub(super) fn parse_allocation_dimensions(
         ));
     }
     let Some(dims) = doc.get("dimensions").or_else(|| doc.get("dims")) else {
-        return Ok(Vec::new());
+        return Ok(entity.into_iter().collect());
     };
     if matches!(dims, Json::Obj(_)) {
         let wrapper = obj(vec![("dimensions", dims.clone())]);
         let mut dimensions = crate::dimension::leg_dimensions(&wrapper, what, book_id)?;
+        dimensions.extend(entity);
         dimensions.sort_by_key(|(id, _)| *id);
         return Ok(dimensions);
     }
@@ -974,7 +985,7 @@ pub(super) fn parse_allocation_dimensions(
             "dimensions: {\"cost_center\":\"ENG\"}, or [{\"dimension\": 1, \"value\": \"<32-hex-vid>\"}]",
         ));
     };
-    let mut out = Vec::with_capacity(arr.len());
+    let mut out: Vec<(u32, VId)> = entity.into_iter().collect();
     for (i, item) in arr.iter().enumerate() {
         let what = format!("{what}.dimensions[{i}]");
         strict_object(
@@ -1005,7 +1016,7 @@ pub(super) fn parse_allocation_dimensions(
     if out.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(usage(
             format!("{what}: dimensions names a dimension twice"),
-            "an allocation cell carries one value of each dimension",
+            "an allocation cell carries one value of each dimension; dimension 1 is the company that `entity` names",
         ));
     }
     Ok(out)
@@ -1241,11 +1252,18 @@ pub(super) fn emit_allocation_reviewed(
         }
         _ => (Json::Null, String::new()),
     };
+    let steps = Completion {
+        record: "fa allocate",
+        options: "",
+        approval: ApprovalNeed::IfAsked,
+    }
+    .steps(args, &review_hex);
     let human = format!(
-        "Reviewed {kind} allocation from {source_code} ({side_str} {total_str}, {method_str})\nReview digest: {review_hex}\nProposal digest: {proposal_hex}\nDriver workpaper: {driver_hex}\n{}{basis_text}",
-        human_legs.join("\n")
+        "Reviewed {kind} allocation from {source_code} ({side_str} {total_str}, {method_str})\nReview digest: {review_hex}\nProposal digest: {proposal_hex}\nDriver workpaper: {driver_hex}\n{}{basis_text}{}",
+        human_legs.join("\n"),
+        steps_text(&steps)
     );
-    out.event(
+    out.event_with_actions(
         "allocation_reviewed",
         vec![
             ("kind", s(kind)),
@@ -1267,6 +1285,7 @@ pub(super) fn emit_allocation_reviewed(
             ("file", args.flag("--review-out").map_or(Json::Null, s)),
         ],
         &human,
+        &steps,
     );
     Ok(())
 }

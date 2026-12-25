@@ -15,8 +15,8 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::{Args, nearest};
 use crate::cli::{
-    Ctx, Fail, RetainedReview, admit_whole_book_read_class, hex, known_at_read_flag, render_amount,
-    units_at_known_at, usage,
+    ApprovalNeed, Completion, Ctx, Fail, RetainedReview, admit_whole_book_read_class, hex,
+    known_at_read_flag, render_amount, units_at_known_at, usage,
 };
 use crate::disposal::{approvals, emit_review, options, restore};
 use crate::json::{Json, obj, s};
@@ -252,11 +252,15 @@ fn review(ctx: &mut Ctx<'_>, args: &Args, code: &str, clear: bool) -> Result<(),
         (
             "account_limit_review",
             &summary,
-            Some(if clear {
-                "fa chart limit clear"
-            } else {
-                "fa chart limit set"
-            }),
+            &Completion {
+                record: if clear {
+                    "fa chart limit clear"
+                } else {
+                    "fa chart limit set"
+                },
+                options: "",
+                approval: ApprovalNeed::Required,
+            },
         ),
         fields,
     )

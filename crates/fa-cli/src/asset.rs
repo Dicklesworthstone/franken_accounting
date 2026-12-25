@@ -18,10 +18,11 @@ use fgdb_types::VId;
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Files, Out, RetainedReview, check_post_planning_options, emit_post_plan,
-    emit_posted, hex, known_at_read_flag, parse_digest, parse_vid, plan_intent_into_draft,
-    read_review_bytes, render_amount, usage, write_review_file,
+    ApprovalNeed, Completion, Ctx, Fail, Files, RetainedReview, check_post_planning_options,
+    emit_post_plan, emit_posted, hex, known_at_read_flag, parse_digest, parse_vid,
+    plan_intent_into_draft, quoted_argument, read_review_bytes, render_amount, usage,
 };
+use crate::disposal::emit_review;
 use crate::json::{Json, obj, s};
 
 const SCHEDULE_USAGE: &str = "fa schedule asset create NAME --kind depreciation|amortization --acquisition VID --leg N --first-period FY2026-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date YYYY-MM-DD --key KEY [--review-only]; or schedule asset show NAME | list | register [--as-known-at SEQ]";
@@ -190,39 +191,6 @@ fn approvals(args: &Args, proposal: &EntryPayload) -> Result<Vec<ApprovalRef>, F
             })
         })
         .collect()
-}
-
-fn emit_review<R: RetainedReview>(
-    out: &Out,
-    files: &Files,
-    args: &Args,
-    book: &Book,
-    intent: &R,
-    event: &str,
-    mut fields: Vec<(&str, Json)>,
-) -> Result<(), Fail> {
-    let bytes = intent
-        .review_bytes()
-        .map_err(|error| Fail::Internal(error.to_string()))?;
-    let digest = intent
-        .review_digest()
-        .map_err(|error| Fail::Internal(error.to_string()))?;
-    let proposal_digest = intent
-        .reviewed()
-        .proposal_digest()
-        .map_err(|error| Fail::Internal(error.to_string()))?;
-    if let Some(path) = args.flag("--review-out") {
-        write_review_file(files, path, &bytes)?;
-    }
-    fields.extend([
-        ("review_digest", s(hex(&digest))),
-        ("proposal_digest", s(hex(&proposal_digest))),
-        ("bytes", s(hex(&bytes))),
-        ("file", args.flag("--review-out").map_or(Json::Null, s)),
-    ]);
-    out.at_book(book)?;
-    out.event(event, fields, &format!("Asset review {}\nProposal {}\nRetain the exact bytes for approval or posting. No accounting entry was published.", hex(&digest), hex(&proposal_digest)));
-    Ok(())
 }
 
 fn spec_json(spec: &AssetScheduleSpec, units: &fa_money::UnitRegistry) -> Result<Json, Fail> {
@@ -627,7 +595,15 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             args,
             &book,
             &intent,
-            "asset_schedule_review",
+            (
+                "asset_schedule_review",
+                "Asset schedule, not recorded yet",
+                &Completion {
+                    record: &format!("fa schedule asset create {}", quoted_argument(name)),
+                    options: "",
+                    approval: ApprovalNeed::IfAsked,
+                },
+            ),
             vec![("terms", spec_json(&spec, &book.context().units)?)],
         );
     }
@@ -944,7 +920,18 @@ fn charge(ctx: &mut Ctx<'_>, args: &Args, kind: AssetCostKind) -> Result<(), Fai
             args,
             &book,
             &intent,
-            "asset_charge_review",
+            (
+                "asset_charge_review",
+                "Asset charge, not posted yet",
+                &Completion {
+                    record: match kind {
+                        AssetCostKind::Depreciation => "fa depreciate",
+                        AssetCostKind::Amortization => "fa amortize",
+                    },
+                    options: "",
+                    approval: ApprovalNeed::IfAsked,
+                },
+            ),
             vec![
                 ("kind", s(kind.name())),
                 (
