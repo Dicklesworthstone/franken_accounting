@@ -1527,6 +1527,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             documents: book_source
                 .map(|(_, _, rates)| rates.into_iter().map(|(oid, _)| oid).collect())
                 .unwrap_or_default(),
+            connector_proofs_omitted: 0,
         })))
     }
 }

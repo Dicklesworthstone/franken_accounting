@@ -6,7 +6,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
 use super::{AsyncBook, bundle_basis_at};
-use crate::book::{BookError, Outcome, ProducedBundle};
+use crate::book::{BookError, BundleExtras, Outcome, ProducedBundle};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub(crate) fn scenario_dimension_history_at(
@@ -464,33 +464,27 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         state: Option<fa_model::Oid>,
         request: &fa_notary::BundleRequest,
     ) -> Outcome<Option<ProducedBundle>> {
-        self.produce_bundle_inner(cx, principal, capability, state, request, false)
-            .await
+        self.produce_bundle_with(
+            cx,
+            principal,
+            capability,
+            state,
+            request,
+            BundleExtras::default(),
+        )
+        .await
     }
 
-    /// [`AsyncBook::produce_bundle`], embedding each in-scope entry's
-    /// `ProvenanceClosure` as known at the checkpoint's `through_seq`
-    /// (`fa:closure:v1`, format 1.3; plan §9.2, §13.2, bead `fa-ge0y`).
-    pub async fn produce_bundle_with_closures(
+    /// [`AsyncBook::produce_bundle`] with the `extras` its recipient gets
+    /// only when asked.
+    pub async fn produce_bundle_with(
         &mut self,
         cx: &PurposeContexts,
         principal: VId,
         capability: &fa_policy::Capability,
         state: Option<fa_model::Oid>,
         request: &fa_notary::BundleRequest,
-    ) -> Outcome<Option<ProducedBundle>> {
-        self.produce_bundle_inner(cx, principal, capability, state, request, true)
-            .await
-    }
-
-    async fn produce_bundle_inner(
-        &mut self,
-        cx: &PurposeContexts,
-        principal: VId,
-        capability: &fa_policy::Capability,
-        state: Option<fa_model::Oid>,
-        request: &fa_notary::BundleRequest,
-        include_closures: bool,
+        extras: BundleExtras,
     ) -> Outcome<Option<ProducedBundle>> {
         cx.query().checkpoint().map_err(BookError::Context)?;
         // Admission judges the operation's actual reads, not just its
@@ -599,7 +593,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let approvals = self.query(cx, |db, _book| {
             Ok(fa_journal::policy::approval_records(db, &cited_approvals)?)
         })?;
-        let closures = if include_closures {
+        let closures = if extras.closures {
             let entry_vids = match fa_notary::bundle::in_scope_entry_vids(&journal, request)? {
                 Ok(vids) => vids,
                 Err(refusal) => return Ok(Err(refusal)),
@@ -624,7 +618,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         } else {
             None
         };
-        let bundle = match fa_notary::bundle::assemble_with_closures(
+        // The signed connector attestation of each cited document, so the
+        // recipient can check the `Connector` grade offline. It names parties
+        // and accounts outside the bundle's scope, so a bundle made without
+        // it only counts what it left out.
+        let mut connector_proofs = self.query(cx, |db, book| {
+            let mut proofs = BTreeMap::new();
+            for read in documents.values() {
+                let commit = match read {
+                    fa_journal::redaction::DocumentRead::Full(document) => document.doc_commit(),
+                    fa_journal::redaction::DocumentRead::Redacted(view) => view.doc_commit,
+                };
+                if let Some(attestation) =
+                    fa_journal::evidence::read_connector_attestation(db, book.book_id, &commit)?
+                {
+                    proofs.insert(commit, attestation.canonical_bytes()?);
+                }
+            }
+            Ok(proofs)
+        })?;
+        let connector_proofs_omitted = if extras.connector_proofs {
+            0
+        } else {
+            std::mem::take(&mut connector_proofs).len()
+        };
+        let bundle = match fa_notary::bundle::assemble_with_connector_proofs(
             &journal,
             &checkpoint,
             request,
@@ -632,6 +650,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &run_bodies,
             &approvals,
             closures.as_ref(),
+            &connector_proofs,
         )? {
             Ok(bundle) => bundle,
             Err(refusal) => return Ok(Err(refusal)),
@@ -654,6 +673,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             receipt,
             checkpoint,
             documents: cited_order,
+            connector_proofs_omitted,
         })))
     }
 
@@ -750,6 +770,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             receipt,
             checkpoint,
             documents: Vec::new(),
+            connector_proofs_omitted: 0,
         })))
     }
 

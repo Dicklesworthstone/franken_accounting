@@ -460,12 +460,6 @@ reason = "Counted no-totals-key convenience wrapper around verify_accumulator_wi
 # ---- In-progress library halves awaiting CLI/surface wiring under their open/in_progress beads ----
 
 [[unwired_item]]
-path = "fa_journal::evidence::read_connector_attestation"
-owner_bead = "fa-r8zg.25"
-reason = "Connector attestation reader; surface wiring lands with SilentLeopard's opt-in --with-connector-proofs bundle export."
-expires = "2027-01-21"
-
-[[unwired_item]]
 path = "fa_notary::production::ClockBound"
 owner_bead = "fa-r8zg.46"
 reason = "FRE 902(11) clock-bound fact struct awaiting MatterProductionPackage / fa production surface wiring."

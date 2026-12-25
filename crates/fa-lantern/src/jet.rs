@@ -674,8 +674,11 @@ impl Procedure for SelfSourcedEvidence {
                     .into());
                 };
                 let is_self_sourced = fa_journal::evidence::self_sourced(&policy, doc.grade);
-                let is_legacy_connector =
-                    fa_journal::evidence::legacy_self_asserted_connector(&policy, doc.grade);
+                let is_legacy_connector = fa_journal::evidence::legacy_self_asserted_connector(
+                    &policy,
+                    doc.grade,
+                    doc.connector_signed,
+                );
                 if !is_self_sourced && !is_legacy_connector {
                     self_sourced = false;
                     break;

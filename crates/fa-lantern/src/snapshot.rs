@@ -66,6 +66,9 @@ pub struct SnapshotDocument {
     pub grade: u8,
     /// The principal that brought its bytes into the book.
     pub uploader: VId,
+    /// Whether the book holds the signed connector attestation it was
+    /// admitted under.
+    pub connector_signed: bool,
 }
 
 /// One journaled period transition (a `PeriodControl` record).
@@ -250,12 +253,18 @@ impl Snapshot {
                         KernelError::Corrupt(format!("document vertex {:032x}: {why}", row.vid.0))
                     })?;
                 if doc.book_id == book.book_id {
+                    let proof =
+                        fa_journal::evidence::connector_doc_proof_vid(doc.book_id, &doc.doc_commit);
                     documents.insert(
                         doc.oid(),
                         SnapshotDocument {
                             kind: doc.kind,
                             grade: doc.grade,
                             uploader: doc.retrieved_by,
+                            // vertices_at returns the prefix in VId order.
+                            connector_signed: rows
+                                .binary_search_by_key(&proof, |row| row.vid)
+                                .is_ok(),
                         },
                     );
                 }

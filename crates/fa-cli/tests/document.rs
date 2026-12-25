@@ -5295,3 +5295,497 @@ fn bank_signer_key_does_not_count_toward_checkpoint_quorum() -> std::io::Result<
     );
     Ok(())
 }
+
+/// Real-binary acceptance test for `fa-r8zg.25`: two people enrol a bank
+/// feed's key for one connector, kind, account and two parties. The feed's
+/// signed transcript then makes an agent's upload outside evidence: citable
+/// without a review, no forensic finding, and provable from the bundle
+/// offline. Whatever the key or the signature does not cover is refused and
+/// leaves nothing behind.
+#[test]
+fn external_connector_statement_is_citable_without_review() -> std::io::Result<()> {
+    use fa_journal::evidence::{
+        connector_transcript_digest, connector_transcript_signature_message, doc_commit,
+    };
+    use fa_notary::sign::ed25519::SigningKey;
+
+    #[derive(Clone, Copy)]
+    struct Claim<'a> {
+        file: &'a str,
+        bytes: &'a [u8],
+        kind: &'a str,
+        transcript: &'a str,
+        party: &'a str,
+        account: &'a str,
+        sequence: u64,
+    }
+    const RETRIEVED_AT: &str = "2026-03-31T18:00:00Z";
+    const RETRIEVED_AT_UNIX_SECS: i64 = 1_774_980_000;
+    const MARCH: &[u8] = b"date,memo,amount\n2026-03-15,March rent,-1500.00\n";
+    const APRIL: &[u8] = b"date,memo,amount\n2026-04-15,April rent,-1500.00\n";
+
+    let dir = tmp("signed-connector")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &["book", "create", "--name", "Connected Co", "--json"],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+    let agent_token = dir.join("agent.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "agent-bot",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+            "--grant",
+            "read",
+            "--out",
+            &agent_token,
+            "--json",
+        ],
+    );
+
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let info = ok(&book, &["book", "info", "--json"]);
+    let book_id = field(&info, "book_id").expect("book_id");
+    let book_id = fa_model::Id128(
+        u128::from_str_radix(book_id, 16)
+            .expect("32 hex digits")
+            .to_be_bytes(),
+    );
+    let feed = SigningKey::from_seed(&[0x61; 32]);
+    let stranger = SigningKey::from_seed(&[0x62; 32]);
+    let bank = SigningKey::from_seed(&[0x63; 32]);
+
+    // Enrolment. A connector key without its scope would be recorded and then
+    // refused every transcript it signs, so the proposal is refused instead.
+    let plan = dir.join("policy.plan").display().to_string();
+    let propose = |feed_scope: &str| {
+        let feed_key = format!("{}:bank-feed|{feed_scope}", hex(&feed.public_key()));
+        let bank_key = format!(
+            "{}:bank|purposes=document_signer|kinds=BankStatement|party=first-national-bank",
+            hex(&bank.public_key())
+        );
+        fa(
+            &book,
+            &[
+                "checkpoint",
+                "policy-set",
+                "--witness",
+                &feed_key,
+                "--witness",
+                &bank_key,
+                "--quorum",
+                "0",
+                "--reason",
+                "enrol the bank feed",
+                "--dry-run",
+                "--plan-out",
+                &plan,
+                "--grant",
+                "rule_change",
+                "--as",
+                "operator",
+                "--json",
+            ],
+        )
+    };
+    for (scope, says) in [
+        ("purposes=connector", "to scope its connector key"),
+        (
+            "purposes=connector|connector=fa-import|kinds=BankStatement|party=first-national-bank",
+            "to scope its connector key",
+        ),
+        (
+            "purposes=checkpoint_witness|connector=fa-import|accounts=1000",
+            "without the connector purpose",
+        ),
+    ] {
+        let (code, out, _) = propose(scope);
+        assert_eq!(code, 2, "{scope}: {out}");
+        assert!(out.contains(says), "{scope}: {out}");
+    }
+    let (code, planned, err) = propose(
+        "purposes=connector|connector=fa-import|kinds=BankStatement|party=second-bank|party=first-national-bank|accounts=1000",
+    );
+    assert_eq!(code, 0, "{planned}\n{err}");
+    // Its approvers read what the key may vouch for.
+    assert!(
+        planned.contains(
+            r#""connector_scope":{"accounts":["1000"],"connector":"fa-import","kinds":["BankStatement"],"parties":["first-national-bank","second-bank"]}"#
+        ),
+        "{planned}"
+    );
+    let proposal = field(&planned, "proposal_digest").expect("proposal_digest");
+    let approvals: Vec<String> = ["controller", "auditor"]
+        .into_iter()
+        .map(|who| {
+            let approved = ok(
+                &book,
+                &[
+                    "approve",
+                    "--proposal",
+                    proposal,
+                    "--as",
+                    who,
+                    "--sign-key",
+                    &signing_key(&book, who),
+                    "--json",
+                ],
+            );
+            field(&approved, "approval_vid")
+                .expect("approval_vid")
+                .to_string()
+        })
+        .collect();
+    ok(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &plan,
+            "--approval",
+            &approvals[0],
+            "--approval",
+            &approvals[1],
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+
+    write(&dir, "march.csv", MARCH);
+    write(&dir, "april.csv", APRIL);
+    let policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let message = |book_id: fa_model::Id128, c: &Claim<'_>| {
+        let kind = policy.kind_by_name(c.kind).unwrap().tag;
+        let commit = doc_commit(kind, c.bytes);
+        let transcript = connector_transcript_digest(
+            book_id,
+            "fa-import",
+            "1",
+            &commit,
+            c.transcript.as_bytes(),
+        );
+        connector_transcript_signature_message(
+            book_id,
+            "fa-import",
+            "1",
+            kind,
+            c.party,
+            c.account,
+            &commit,
+            &transcript,
+            RETRIEVED_AT_UNIX_SECS,
+            c.sequence,
+        )
+    };
+    let upload = |key: &SigningKey, c: &Claim<'_>, signature: Option<&str>| {
+        let signer = format!("{}@{}", hex(&key.public_key()), c.party);
+        let sequence = c.sequence.to_string();
+        let mut args = vec![
+            "--token",
+            &agent_token,
+            "document",
+            "add",
+            c.file,
+            "--kind",
+            c.kind,
+            "--mime",
+            "text/csv",
+            "--connector",
+            "fa-import:1",
+            "--transcript",
+            c.transcript,
+            "--signer-key",
+            &signer,
+            "--account",
+            c.account,
+            "--sequence",
+            &sequence,
+            "--retrieved-at",
+            RETRIEVED_AT,
+            "--json",
+        ];
+        if let Some(signature) = signature {
+            args.extend(["--signature", signature]);
+        }
+        fa_in_dir(&book, &dir, &args)
+    };
+    let march = Claim {
+        file: "march.csv",
+        bytes: MARCH,
+        kind: "BankStatement",
+        transcript: "GET /statements/2026-03 200",
+        party: "first-national-bank",
+        account: "1000",
+        sequence: 1,
+    };
+
+    // Without a signature the answer is the exact message to sign.
+    let (code, unsigned, _) = upload(&feed, &march, None);
+    assert_eq!(code, 2, "{unsigned}");
+    assert!(
+        unsigned.contains(&hex(&message(book_id, &march))),
+        "{unsigned}"
+    );
+
+    // Each refusal has its own cause: only one thing is wrong in each.
+    let other_book = fa_model::Id128([0x77; 16]);
+    let altered = Claim {
+        transcript: "GET /statements/2026-03 201",
+        ..march
+    };
+    let invoice = Claim {
+        kind: "Invoice",
+        ..march
+    };
+    let third_bank = Claim {
+        party: "third-bank",
+        ..march
+    };
+    let rent = Claim {
+        account: "6000",
+        ..march
+    };
+    for (case, key, signed, sent, signed_for, says) in [
+        (
+            "a key nobody enrolled",
+            &stranger,
+            &march,
+            &march,
+            book_id,
+            "is not authorized by the book's active TrustAnchorSet",
+        ),
+        (
+            "a document signer's key",
+            &bank,
+            &march,
+            &march,
+            book_id,
+            "is not authorized by the book's active TrustAnchorSet",
+        ),
+        (
+            "a signature for another book",
+            &feed,
+            &march,
+            &march,
+            other_book,
+            "did not verify",
+        ),
+        (
+            "a transcript changed after signing",
+            &feed,
+            &march,
+            &altered,
+            book_id,
+            "did not verify",
+        ),
+        (
+            "a kind outside the scope",
+            &feed,
+            &invoice,
+            &invoice,
+            book_id,
+            "is not scoped for document kind",
+        ),
+        (
+            "a party outside the scope",
+            &feed,
+            &third_bank,
+            &third_bank,
+            book_id,
+            "is not scoped for party",
+        ),
+        (
+            "an account outside the scope",
+            &feed,
+            &rent,
+            &rent,
+            book_id,
+            "is not scoped for account",
+        ),
+    ] {
+        let signature = hex(&key.sign(&message(signed_for, signed)));
+        let (code, out, _) = upload(key, sent, Some(&signature));
+        assert_eq!(code, 3, "{case}: {out}");
+        assert_eq!(
+            field(&out, "refusal_id"),
+            Some("FA-REF-084"),
+            "{case}: {out}"
+        );
+        assert!(out.contains(says), "{case}: {out}");
+    }
+    let listed = ok(&book, &["document", "list", "--json"]);
+    assert_eq!(field(&listed, "count"), Some("0"), "{listed}");
+
+    let signature = hex(&feed.sign(&message(book_id, &march)));
+    for already_recorded in ["false", "true"] {
+        let (code, added, err) = upload(&feed, &march, Some(&signature));
+        assert_eq!(code, 0, "{added}\n{err}");
+        assert_eq!(field(&added, "grade"), Some("Connector"), "{added}");
+        assert_eq!(field(&added, "self_sourced"), Some("false"), "{added}");
+        assert_eq!(
+            field(&added, "already_recorded"),
+            Some(already_recorded),
+            "{added}"
+        );
+    }
+    // A used sequence number does not carry a second document.
+    let april = Claim {
+        file: "april.csv",
+        bytes: APRIL,
+        ..march
+    };
+    let replayed = hex(&feed.sign(&message(book_id, &april)));
+    let (code, out, _) = upload(&feed, &april, Some(&replayed));
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("replay refused"), "{out}");
+
+    let listed = ok(&book, &["document", "list", "--json"]);
+    assert_eq!(field(&listed, "count"), Some("1"), "{listed}");
+    let oid = field(&listed, "oid").expect("the statement's oid");
+    let intent = write(
+        &dir,
+        "rent.json",
+        format!(r#"{{"idempotency_key":"connector-rent",{RENT}}}"#).as_bytes(),
+    );
+    let posted = ok(
+        &book,
+        &["post", "--intent", &intent, "--evidence", oid, "--json"],
+    );
+    let entry = field(&posted, "vid").expect("posted entry vid");
+
+    let explained = ok(&book, &["explain", "evidence", entry, "--json"]);
+    assert_eq!(field(&explained, "satisfied"), Some("true"), "{explained}");
+    assert!(
+        explained.contains(
+            r#""connector_attestation":{"account":"1000","connector":"fa-import","key_id":""#
+        ) && explained.contains("does not prove that the remote system was honest"),
+        "{explained}"
+    );
+    assert!(!explained.contains("self-asserted"), "{explained}");
+    let human = ok(&book, &["explain", "evidence", entry]);
+    assert!(human.contains("vouched for these bytes"), "{human}");
+    let jet = ok(
+        &book,
+        &["procedure", "run", "jet.self_sourced_evidence", "--json"],
+    );
+    assert_eq!(field(&jet, "finding_count"), Some("0"), "{jet}");
+
+    // The recipient of a bundle checks the grade without the book.
+    let checkpoint = ok(
+        &book,
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let public_key = field(&checkpoint, "public_key").expect("public_key");
+    let key: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&public_key[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32-byte key");
+    // The statement shows account numbers (redaction contract
+    // `statement-account-block`), so a bundle cites it through its redacted
+    // view, which the owner derives once.
+    ok(&book, &["document", "redact", oid, "--json"]);
+    // Both bundles hold only the citing entry. A bundle of the whole prefix
+    // carries every journal record, the witness policy's among them, so it
+    // names every enrolled party whether asked or not.
+    // Unasked, it says what it left out and names no party.
+    let quiet = dir.join("quiet.fab");
+    let quiet_receipt = dir.join("quiet.receipt");
+    let produced = ok(
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--entry",
+            entry,
+            "--out",
+            quiet.to_str().unwrap(),
+            "--receipt-out",
+            quiet_receipt.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        produced.contains("1 cited document(s) carry a connector's signature"),
+        "{produced}"
+    );
+    let quiet = std::fs::read(&quiet)?;
+    let names = |bytes: &[u8], party: &str| {
+        bytes
+            .windows(party.len())
+            .any(|window| window == party.as_bytes())
+    };
+    for party in ["first-national-bank", "second-bank"] {
+        assert!(!names(&quiet, party), "{party} was disclosed unasked");
+    }
+    let report = fa_verify::verify_bundle(&quiet, &[key], Some(&std::fs::read(&quiet_receipt)?))
+        .expect("a well-formed bundle");
+    assert!(report.verified(), "{:#?}", report.checks);
+
+    let fab = dir.join("march.fab");
+    let receipt = dir.join("march.receipt");
+    let produced = ok(
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--entry",
+            entry,
+            "--with-connector-proofs",
+            "--out",
+            fab.to_str().unwrap(),
+            "--receipt-out",
+            receipt.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(produced.contains(r#""warnings":[]"#), "{produced}");
+    let fab = std::fs::read(&fab)?;
+    // What the switch's help says it discloses, even for the other bank.
+    for party in ["first-national-bank", "second-bank"] {
+        assert!(names(&fab, party), "{party} is not in the bundle");
+    }
+    let report = fa_verify::verify_bundle(&fab, &[key], Some(&std::fs::read(&receipt)?))
+        .expect("a well-formed bundle");
+    assert!(report.verified(), "{:#?}", report.checks);
+    let proofs: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|c| c.check == "connector_provenance")
+        .collect();
+    assert_eq!(proofs.len(), 1, "{:#?}", report.checks);
+    assert!(
+        matches!(proofs[0].grade, fa_verify::bundle::Grade::Pass),
+        "{:?}",
+        proofs[0]
+    );
+    Ok(())
+}

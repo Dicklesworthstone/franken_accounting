@@ -16,9 +16,9 @@ use crate::json::{Json, obj, s};
 use fa::{BookError, PostIntent};
 use fa_journal::custody::CustodyBody;
 use fa_journal::evidence::{
-    ConnectorTranscriptProof, Document, DocumentProvenanceProof, ThirdPartySignatureProof,
-    connector_transcript_digest, doc_commit, document_signature_message, document_vid,
-    self_sourced,
+    ConnectorTranscriptProof, Document, DocumentProvenanceProof, SignedConnectorTranscriptProof,
+    ThirdPartySignatureProof, connector_transcript_digest, connector_transcript_signature_message,
+    doc_commit, document_signature_message, document_vid, self_sourced,
 };
 use fa_journal::redaction::{DocumentRead, ViewChunk};
 use fa_model::{
@@ -39,6 +39,7 @@ use crate::proof::write_new;
 const MANUAL_REVIEW_EXAMPLE: &str = "fa document attest manual --review <file|hex|-> --digest <review_digest> --reason <name|code> --statement <text> --json";
 
 const ADD_EXAMPLE: &str = "fa document add invoice.pdf --kind Invoice --mime application/pdf --grade HumanUpload --book <dir> --json";
+const SIGNED_CONNECTOR_EXAMPLE: &str = "fa document add <file> --kind <Kind> --connector <name>:<version> --transcript <text> --signer-key <64-hex>@<party> --account <code> --sequence <n> --retrieved-at <RFC 3339 time> --signature <128-hex>";
 const EVIDENCE_EXAMPLE: &str = r#""evidence": ["<document oid hex>"] or [{"document_oid": "<hex>", "doc_commit": "<hex>", "role": "Source"}], or --evidence <oid>"#;
 /// The role a bare oid citation takes.
 const DEFAULT_ROLE: &str = "Source";
@@ -388,13 +389,70 @@ fn parse_signer_key_spec(text: &str) -> Result<([u8; 32], Option<String>), Fail>
         if party.is_empty() || party.trim() != party {
             return Err(usage(
                 format!("--signer-key `{text}` requires a trimmed non-empty party after `@`"),
-                "pass --signer-key <64-hex>@<party> matching the enrolled document_signer anchor",
+                "pass --signer-key <64-hex>@<party> matching the enrolled anchor",
             ));
         }
         Ok((public_key, Some(party.to_string())))
     } else {
         Ok((hex32(text, "--signer-key")?, None))
     }
+}
+
+/// What a connector signs about its retrieval besides the transcript
+/// (fa-r8zg.25).
+struct ConnectorClaim {
+    public_key: [u8; 32],
+    party: String,
+    account_code: String,
+    sequence: u64,
+    retrieved_at_unix_secs: i64,
+}
+
+fn parse_connector_claim(
+    args: &Args,
+    signer: Option<&([u8; 32], Option<String>)>,
+) -> Result<ConnectorClaim, Fail> {
+    let Some((public_key, Some(party))) = signer else {
+        return Err(usage(
+            "a signed connector transcript needs --signer-key <64-hex>@<party>",
+            SIGNED_CONNECTOR_EXAMPLE,
+        ));
+    };
+    let account_code = args.require("--account", "<the account code this document covers>")?;
+    let raw = args.require("--sequence", "<the connector's next unused number, from 1>")?;
+    let sequence = raw.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+        usage(
+            format!("--sequence `{raw}` is not a positive integer"),
+            SIGNED_CONNECTOR_EXAMPLE,
+        )
+    })?;
+    let raw = args.require(
+        "--retrieved-at",
+        "<RFC 3339 time, e.g. 2026-03-31T18:00:00Z>",
+    )?;
+    let retrieved_at = fa_time::UtcInstant::parse(raw).map_err(|error| {
+        usage(
+            format!("--retrieved-at `{raw}`: {error}"),
+            SIGNED_CONNECTOR_EXAMPLE,
+        )
+    })?;
+    // The signature binds whole seconds: a fraction is refused, not dropped.
+    let retrieved_at_unix_secs = Some(retrieved_at.unix_ns())
+        .filter(|ns| ns % 1_000_000_000 == 0)
+        .and_then(|ns| i64::try_from(ns / 1_000_000_000).ok())
+        .ok_or_else(|| {
+            usage(
+                format!("--retrieved-at `{raw}` must be a whole second"),
+                SIGNED_CONNECTOR_EXAMPLE,
+            )
+        })?;
+    Ok(ConnectorClaim {
+        public_key: *public_key,
+        party: party.clone(),
+        account_code: account_code.to_string(),
+        sequence,
+        retrieved_at_unix_secs,
+    })
 }
 
 fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -414,10 +472,15 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let has_sig_proof = signer_key_arg.is_some() || signature_arg.is_some();
     let has_conn_proof =
         connector_arg.is_some() || transcript_arg.is_some() || digest_arg.is_some();
-    if has_sig_proof && has_conn_proof {
+    let signed_connector = has_sig_proof && has_conn_proof;
+    if !signed_connector
+        && let Some(flag) = ["--account", "--sequence", "--retrieved-at"]
+            .into_iter()
+            .find(|flag| args.flag(flag).is_some())
+    {
         return Err(usage(
-            "cannot combine --signer-key/--signature with --connector/--transcript",
-            "supply either ThirdPartySigned proof (--signer-key + --signature) or Connector proof (--connector + --transcript)",
+            format!("{flag} belongs to a signed connector transcript"),
+            SIGNED_CONNECTOR_EXAMPLE,
         ));
     }
     if has_conn_proof && (connector_arg.is_none() || transcript_arg.is_none()) {
@@ -432,6 +495,11 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .transpose()?;
     let parsed_connector = connector_arg.map(parse_connector_spec).transpose()?;
     let parsed_digest = digest_arg.map(|d| hex32(d, "--digest")).transpose()?;
+    let connector_claim = if signed_connector {
+        Some(parse_connector_claim(args, parsed_signer_key.as_ref())?)
+    } else {
+        None
+    };
 
     let policy = policy()?;
     let kind_name = args.flag("--kind").unwrap_or("Other");
@@ -457,7 +525,64 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     crate::intake_provenance::check_mime(&policy, mime)?;
     let bytes = crate::intake::read_document(&ctx.files, path)?;
-    let proof = if has_sig_proof {
+    let proof = if let Some((connector_name, connector_version)) = parsed_connector {
+        let transcript = transcript_arg.unwrap_or_default().as_bytes().to_vec();
+        let book_id = book.context().book_id;
+        let commit = doc_commit(kind.tag, &bytes);
+        let computed = connector_transcript_digest(
+            book_id,
+            &connector_name,
+            &connector_version,
+            &commit,
+            &transcript,
+        );
+        let transcript_digest = parsed_digest.unwrap_or(computed);
+        Some(match connector_claim {
+            None => DocumentProvenanceProof::Connector(ConnectorTranscriptProof {
+                connector_name,
+                connector_version,
+                transcript,
+                transcript_digest,
+            }),
+            Some(claim) => {
+                let Some(signature) = parsed_signature else {
+                    let message = connector_transcript_signature_message(
+                        book_id,
+                        &connector_name,
+                        &connector_version,
+                        kind.tag,
+                        &claim.party,
+                        &claim.account_code,
+                        &commit,
+                        &computed,
+                        claim.retrieved_at_unix_secs,
+                        claim.sequence,
+                    );
+                    return Err(usage(
+                        format!(
+                            "a signed connector transcript needs --signature <128-hex> over fa:connector-transcript-signature:v1 (doc_commit={}, transcript_digest={}, message_hex={})",
+                            hex(&commit),
+                            hex(&computed),
+                            hex(&message)
+                        ),
+                        "have the connector sign the displayed message bytes with its enrolled Ed25519 key, then repeat this command with --signature <128-hex>",
+                    ));
+                };
+                DocumentProvenanceProof::SignedConnector(SignedConnectorTranscriptProof {
+                    connector_name,
+                    connector_version,
+                    public_key: claim.public_key,
+                    transcript,
+                    transcript_digest,
+                    retrieval_time_unix_secs: claim.retrieved_at_unix_secs,
+                    connector_sequence: claim.sequence,
+                    party: claim.party,
+                    account_code: claim.account_code,
+                    signature,
+                })
+            }
+        })
+    } else if has_sig_proof {
         let Some((public_key, signer_party)) = parsed_signer_key else {
             return Err(usage(
                 "--signature requires --signer-key <64-hex>[@<party>]",
@@ -481,25 +606,6 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 public_key,
                 signature,
                 signer_party,
-            },
-        ))
-    } else if let Some((connector_name, connector_version)) = parsed_connector {
-        let transcript = transcript_arg.unwrap_or_default().as_bytes().to_vec();
-        let commit = doc_commit(kind.tag, &bytes);
-        let computed = connector_transcript_digest(
-            book.context().book_id,
-            &connector_name,
-            &connector_version,
-            &commit,
-            &transcript,
-        );
-        let transcript_digest = parsed_digest.unwrap_or(computed);
-        Some(DocumentProvenanceProof::Connector(
-            ConnectorTranscriptProof {
-                connector_name,
-                connector_version,
-                transcript,
-                transcript_digest,
             },
         ))
     } else {

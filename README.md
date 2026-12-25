@@ -2812,6 +2812,68 @@ capability must include `--grant read --grant produce`; per-call authority
 and host output paths are refused. Complete-prefix and balance proofs disclose
 every journal envelope, so they require whole-book read authority.
 
+### Documents an enrolled connector signed
+
+A document an agent uploads is self-sourced: it needs a review before an entry
+may cite it as evidence, and `jet.self_sourced_evidence` reports entries that
+cite only such documents. A transcript the uploader writes itself proves nothing
+more, so `fa document add --connector ... --transcript ...` alone is refused
+(`FA-REF-084`). What turns a retrieval into outside evidence is the
+connector's own Ed25519 signature, under a key the book enrolled for that
+connector, document kind, party and account. The private key belongs to the
+connector's own process or principal, never to the agent that posts entries:
+an agent that can read it can give any bytes the grade.
+
+Enrol the key with `fa checkpoint policy-set`. Like any witness policy change
+it is planned, approved with `fa approve --proposal <proposal_digest>`, and
+committed with `--plan policy.plan --approval <approval_vid>...`:
+
+```bash
+fa checkpoint policy-set \
+  --witness '<64-hex>:bank-feed|purposes=connector|connector=fa-import|kinds=BankStatement|party=first-national-bank|accounts=1000' \
+  --quorum 0 --reason "enrol the bank feed" --dry-run --plan-out policy.plan \
+  --grant rule_change --book ./books/acme --json
+```
+
+A connector key needs `connector=`, `kinds=`, one or more `party=` and
+`accounts=`, and vouches for nothing outside them; a proposal without them is
+refused, because the key would be recorded and every transcript it signs
+refused. The plan shows the approvers the key's `connector_scope`.
+
+Then add the document with what the connector signs:
+
+```bash
+fa document add march.csv --kind BankStatement --mime text/csv \
+  --connector fa-import:1 --transcript "GET /statements/2026-03 200" \
+  --signer-key <64-hex>@first-national-bank --account 1000 --sequence 1 \
+  --retrieved-at 2026-03-31T18:00:00Z --book ./books/acme --json
+```
+
+Without `--signature` nothing is written: the refusal gives the document's
+`doc_commit`, the transcript digest and the exact message bytes
+(`fa:connector-transcript-signature:v1`) for the connector to sign. Repeated
+with `--signature <128-hex>`, the document is graded `Connector`, counts as
+outside evidence and is citable without a review; the same command repeated
+finds it recorded and writes nothing. A key not enrolled as a connector, a
+kind, party or account outside its scope, a signature made for another book or
+a transcript changed after signing is refused (`FA-REF-084`, exit 3), and so is
+a second document under a sequence number already used; none of them leaves
+anything behind. `--retrieved-at` must be a whole second.
+
+`fa explain evidence <entry>` shows each such document's
+`connector_attestation`: the connector, its version, the key, party, account,
+sequence, retrieval time, transcript digest, and what that proves and does
+not. An evidence bundle leaves the attestations out unless asked, because
+they name the document's party and account, and the witness policy they are
+checked against names those of every enrolled connector. A bundle of the whole
+journal prefix carries that policy anyway, as it carries every record; one
+scoped to an account or to entries carries it only with the switch. Without
+the switch, `fa bundle produce` warns how many cited documents carry a
+connector's signature it left out. With `--with-connector-proofs` (bundle
+format 1.4),
+`fa-verify bundle` checks each signature offline, under the policy in the
+bundle, as its `connector_provenance` check.
+
 ### Litigation productions
 
 A matter's Bates numbering is journaled, so it never restarts and never

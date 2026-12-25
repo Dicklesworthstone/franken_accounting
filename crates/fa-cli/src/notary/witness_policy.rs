@@ -2,7 +2,7 @@
 //! (plan §13.5, `FA-INV-14.witnessed`, `FA-THR-05`, bead `fa-qtfd`).
 
 use fa::{ActiveWitnessPolicy, WitnessAnchor, WitnessPolicyRecord};
-use fa_journal::witness_policy::KeyPurpose;
+use fa_journal::witness_policy::{ConnectorKeyScope, KeyPurpose};
 use fa_model::{ApprovalRef, Entry, EntryClass, EntryPayload, Oid, Reader, Writer};
 use fa_policy::{Capability, Intent, Observes, Op, Reach};
 use fa_registry::evidence_policy::EvidencePolicy;
@@ -19,7 +19,7 @@ use crate::json::{Json, obj, s};
 const PLAN_DOMAIN: &[u8; 25] = b"fa:witness-policy-plan:v1";
 const PLAN_VERSION: u16 = 1;
 
-const SET_EXAMPLE: &str = "fa checkpoint policy-set --witness <64-hex-pubkey>:<label>[|purposes=<checkpoint_witness,document_signer,connector>[|kinds=<Kind,...>][|party=<party>]]... --quorum <N> --reason <text> [--overlap-through <seq>] [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --grant read --book <dir> --json | fa checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --book <dir> --json";
+const SET_EXAMPLE: &str = "fa checkpoint policy-set --witness <64-hex-pubkey>:<label>[|purposes=<checkpoint_witness,document_signer,connector>[|kinds=<Kind,...>][|party=<party>]...[|connector=<name>|accounts=<code,...>]]... --quorum <N> --reason <text> [--overlap-through <seq>] [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --grant read --book <dir> --json | fa checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change --book <dir> --json";
 const SHOW_EXAMPLE: &str =
     "fa checkpoint policy-show [--as-known-at HEAD|<seq>] [--out <new-file>] --book <dir> --json";
 
@@ -74,11 +74,14 @@ fn parse_vid_arg(text: &str, what: &str) -> Result<VId, Fail> {
     })
 }
 
+/// One `--witness` value. `kinds=` and `party=` scope a `document_signer` or
+/// `connector` key; `connector=` and `accounts=` complete a connector key's
+/// scope, which may name several parties.
 fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
     let Some((pk_hex, rest)) = spec.split_once(':') else {
         return Err(usage(
             format!(
-                "--witness `{spec}` must use `<64-hex-public-key>:<label>[|purposes=<p,...>[|kinds=<Kind,...>][|party=<party>]]`"
+                "--witness `{spec}` must use `<64-hex-public-key>:<label>[|purposes=<p,...>[|kinds=<Kind,...>][|party=<party>]...[|connector=<name>|accounts=<code,...>]]`"
             ),
             SET_EXAMPLE,
         ));
@@ -100,7 +103,9 @@ fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
         .map_err(|e| Fail::Internal(format!("embedded evidence policy: {e}")))?;
     let mut purposes: Option<u8> = None;
     let mut document_kinds: Vec<u8> = Vec::new();
-    let mut signer_party: Option<String> = None;
+    let mut parties: Vec<String> = Vec::new();
+    let mut connector: Option<String> = None;
+    let mut accounts: Vec<String> = Vec::new();
     for attr in attrs {
         let Some((k, v)) = attr.split_once('=') else {
             return Err(usage(
@@ -162,9 +167,9 @@ fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
                 }
             }
             "party" => {
-                if signer_party.is_some() {
+                if parties.iter().any(|party| party == v) {
                     return Err(usage(
-                        format!("--witness `{spec}` repeats `party=`"),
+                        format!("--witness `{spec}` repeats `party={v}`"),
                         SET_EXAMPLE,
                     ));
                 }
@@ -174,12 +179,30 @@ fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
                         SET_EXAMPLE,
                     ));
                 }
-                signer_party = Some(v.to_string());
+                parties.push(v.to_string());
+            }
+            "connector" => {
+                if connector.is_some() {
+                    return Err(usage(
+                        format!("--witness `{spec}` repeats `connector=`"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                connector = Some(v.to_string());
+            }
+            "accounts" => {
+                if !accounts.is_empty() {
+                    return Err(usage(
+                        format!("--witness `{spec}` repeats `accounts=`"),
+                        SET_EXAMPLE,
+                    ));
+                }
+                accounts = v.split(',').map(str::to_string).collect();
             }
             other => {
                 return Err(usage(
                     format!(
-                        "--witness `{spec}` has unknown attribute `{other}`; expected purposes, kinds, or party"
+                        "--witness `{spec}` has unknown attribute `{other}`; expected purposes, kinds, party, connector, or accounts"
                     ),
                     SET_EXAMPLE,
                 ));
@@ -192,17 +215,64 @@ fn parse_witness_spec(spec: &str) -> Result<WitnessAnchor, Fail> {
             SET_EXAMPLE,
         ));
     };
-    Ok(WitnessAnchor::with_purposes(
-        public_key,
-        label,
-        bits,
-        document_kinds,
-        signer_party,
-    ))
+    let signs_documents = (bits & KeyPurpose::DocumentSigner.bit()) != 0;
+    if (bits & KeyPurpose::Connector.bit()) == 0 {
+        if connector.is_some() || !accounts.is_empty() {
+            return Err(usage(
+                format!(
+                    "--witness `{spec}` gives `connector=` or `accounts=` to a key without the connector purpose"
+                ),
+                SET_EXAMPLE,
+            ));
+        }
+    } else if connector.is_none()
+        || document_kinds.is_empty()
+        || parties.is_empty()
+        || accounts.is_empty()
+    {
+        // The policy law would record such a key, and every transcript it
+        // signs would then be refused.
+        return Err(usage(
+            format!(
+                "--witness `{spec}` needs connector=, kinds=, party= and accounts= to scope its connector key"
+            ),
+            SET_EXAMPLE,
+        ));
+    }
+    if signs_documents && parties.len() > 1 {
+        return Err(usage(
+            format!("--witness `{spec}`: a document_signer key speaks for one party"),
+            SET_EXAMPLE,
+        ));
+    }
+    let connector_scope = connector.map(|name| {
+        ConnectorKeyScope::new(name, document_kinds.clone(), parties.clone(), accounts)
+    });
+    let (signer_kinds, signer_party) = if connector_scope.is_some() && !signs_documents {
+        (Vec::new(), None)
+    } else {
+        (document_kinds, parties.into_iter().next())
+    };
+    let mut anchor =
+        WitnessAnchor::with_purposes(public_key, label, bits, signer_kinds, signer_party);
+    anchor.connector_scope = connector_scope;
+    Ok(anchor)
+}
+
+/// Document kinds by registered name, for the people who approve a policy.
+fn kind_names(tags: &[u8]) -> Vec<String> {
+    let policy = EvidencePolicy::embedded().ok();
+    tags.iter()
+        .map(|&tag| {
+            policy
+                .as_ref()
+                .and_then(|p| p.kind_by_tag(tag))
+                .map_or_else(|| tag.to_string(), |k| k.name.clone())
+        })
+        .collect()
 }
 
 fn format_anchors_human(record: &WitnessPolicyRecord) -> String {
-    let evidence_policy = EvidencePolicy::embedded().ok();
     record
         .anchors
         .iter()
@@ -211,20 +281,22 @@ fn format_anchors_human(record: &WitnessPolicyRecord) -> String {
             let purposes = KeyPurpose::names_from_bits(a.purposes).join(",");
             let mut extra = String::new();
             if !a.document_kinds.is_empty() {
-                let kind_names: Vec<String> = a
-                    .document_kinds
-                    .iter()
-                    .map(|&tag| {
-                        evidence_policy
-                            .as_ref()
-                            .and_then(|p| p.kind_by_tag(tag))
-                            .map_or_else(|| tag.to_string(), |k| k.name.clone())
-                    })
-                    .collect();
-                extra.push_str(&format!(" kinds=[{}]", kind_names.join(",")));
+                extra.push_str(&format!(
+                    " kinds=[{}]",
+                    kind_names(&a.document_kinds).join(",")
+                ));
             }
             if let Some(party) = &a.signer_party {
                 extra.push_str(&format!(" party={party}"));
+            }
+            if let Some(scope) = &a.connector_scope {
+                extra.push_str(&format!(
+                    " connector={} (kinds=[{}] parties=[{}] accounts=[{}])",
+                    scope.connector_name,
+                    kind_names(&scope.document_kinds).join(","),
+                    scope.parties.join(","),
+                    scope.account_codes.join(",")
+                ));
             }
             format!(
                 "\n  - {} ({key_short}…): purposes=[{purposes}]{extra}",
@@ -309,6 +381,7 @@ fn policy_date(
 }
 
 fn anchors_json(record: &WitnessPolicyRecord) -> Json {
+    let strings = |items: &[String]| Json::Arr(items.iter().map(s).collect());
     Json::Arr(
         record
             .anchors
@@ -318,6 +391,28 @@ fn anchors_json(record: &WitnessPolicyRecord) -> Json {
                     ("public_key", s(hex(&a.public_key))),
                     ("key_id", s(hex(&a.key_id()))),
                     ("label", s(&a.label)),
+                    (
+                        "purposes",
+                        Json::Arr(
+                            KeyPurpose::names_from_bits(a.purposes)
+                                .into_iter()
+                                .map(s)
+                                .collect(),
+                        ),
+                    ),
+                    ("kinds", strings(&kind_names(&a.document_kinds))),
+                    ("party", a.signer_party.as_ref().map_or(Json::Null, s)),
+                    (
+                        "connector_scope",
+                        a.connector_scope.as_ref().map_or(Json::Null, |scope| {
+                            obj(vec![
+                                ("connector", s(&scope.connector_name)),
+                                ("kinds", strings(&kind_names(&scope.document_kinds))),
+                                ("parties", strings(&scope.parties)),
+                                ("accounts", strings(&scope.account_codes)),
+                            ])
+                        }),
+                    ),
                 ])
             })
             .collect(),

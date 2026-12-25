@@ -949,6 +949,7 @@ impl Book {
             receipt: Vec::new(),
             checkpoint,
             documents: document_oids.into_iter().collect(),
+            connector_proofs_omitted: 0,
         };
         let signed = match self.finish_scenario_package(
             principal,

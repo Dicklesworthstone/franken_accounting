@@ -127,6 +127,7 @@ fn test_fixture(as_of: DateDay) -> (Snapshot, BookContext, VId, VId, Oid) {
             kind: 1,
             grade: 1,
             uploader: VId(7),
+            connector_signed: false,
         },
     );
 
@@ -1996,6 +1997,7 @@ pub(super) fn run_explicit_valuation_inputs_are_visible_applicable_and_cited() {
             kind: 1,
             grade: 1,
             uploader: VId(7),
+            connector_signed: false,
         },
     );
 

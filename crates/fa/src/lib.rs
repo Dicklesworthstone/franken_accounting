@@ -199,8 +199,8 @@ pub use bank::{
     BankUnmatchRequest,
 };
 pub use book::{
-    ApprovalSigningRequest, Book, BookError, BookKeys, DocumentStanding, Entropy, Outcome,
-    PLAN_BINDINGS, ProducedBundle, ReadScope, Replanned,
+    ApprovalSigningRequest, Book, BookError, BookKeys, BundleExtras, DocumentStanding, Entropy,
+    Outcome, PLAN_BINDINGS, ProducedBundle, ReadScope, Replanned,
 };
 pub use case_statements::{
     CaseEquityComparisonSelection, CaseEquityDisclosureComparison, CaseStatementBasis,

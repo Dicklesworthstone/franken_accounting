@@ -587,7 +587,7 @@ name = "GRADE_UNVERIFIED"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "registries/evidence_policy.toml [[grade]] (intake = false); plan §9.3"
-fix = "declare the upload honestly: --grade HumanUpload when a person supplied the bytes, AgentUpload when an agent did"
+fix = "declare the upload honestly: --grade HumanUpload when a person supplied the bytes, AgentUpload when an agent did. A signed document needs its signer's key enrolled first (`fa checkpoint policy-set --witness <64-hex>:<label>|<scope>`), then `fa document add <file> --signer-key <64-hex>@<party> --signature <128-hex>`, with --connector and --transcript when a connector fetched it"
 
 [[refusal]]
 code = "FA-REF-085"

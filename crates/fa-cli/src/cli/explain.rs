@@ -606,6 +606,29 @@ fn extraction_info_json(info: Option<&fa_journal::evidence::DerivedExtractionInf
     })
 }
 
+/// The `connector_attestation` shape: who vouched for a connector document,
+/// for what, and what that does and does not prove (fa-r8zg.25).
+fn connector_attestation_json(
+    attestation: Option<&fa_journal::evidence::SignedConnectorAttestation>,
+) -> Json {
+    attestation.map_or(Json::Null, |a| {
+        obj(vec![
+            ("connector", s(&a.connector_name)),
+            ("version", s(&a.connector_version)),
+            ("key_id", s(hex(&a.key_id()))),
+            ("party", s(&a.party)),
+            ("account", s(&a.account_code)),
+            ("sequence", Json::Int(i128::from(a.connector_sequence))),
+            (
+                "retrieved_at_unix_secs",
+                Json::Int(i128::from(a.retrieval_time_unix_secs)),
+            ),
+            ("transcript_digest", s(hex(&a.transcript_digest))),
+            ("statement", s(a.explanation())),
+        ])
+    })
+}
+
 fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let example = "fa explain evidence <entry-vid> --book <dir>";
@@ -653,6 +676,7 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let mut docs_json = Vec::with_capacity(ex.documents.len());
     let mut legacy_connector_count = 0usize;
+    let mut connector_note = String::new();
     for doc in &ex.documents {
         let role_name = policy
             .roles
@@ -667,7 +691,18 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let grade_row = policy.grades.iter().find(|g| g.tag == doc.grade);
         let grade_name = grade_row.map_or("?", |g| g.name.as_str());
         let is_self_sourced = grade_row.is_some_and(|g| g.self_sourced);
-        if fa_journal::evidence::legacy_self_asserted_connector(&policy, doc.grade) {
+        if let Some(attestation) = &doc.connector_attestation {
+            connector_note.push_str(&format!(
+                "\n  D:{}: {}",
+                hex(&doc.document_oid.0),
+                attestation.explanation()
+            ));
+        }
+        if fa_journal::evidence::legacy_self_asserted_connector(
+            &policy,
+            doc.grade,
+            doc.connector_attestation.is_some(),
+        ) {
             legacy_connector_count += 1;
             out.warn(format!(
                 "document D:{} carries legacy Connector grade whose transcript was self-asserted without an authenticated external connector signature (fa-r8zg.16 / fa-r8zg.25)",
@@ -763,6 +798,10 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("supplements", Json::Arr(supplements)),
             ("extraction", extraction_info_json(doc.extraction.as_ref())),
             ("derived_from", Json::Arr(lineage)),
+            (
+                "connector_attestation",
+                connector_attestation_json(doc.connector_attestation.as_ref()),
+            ),
             ("counts_toward_minimum", Json::Bool(counts)),
         ]));
     }
@@ -861,7 +900,7 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         String::new()
     };
     let human = format!(
-        "evidence of entry {:032x} ({}) · minimum {} document(s) · satisfied={} · {} cited document(s) · {} supplement(s) · closure of {} member(s) {}{}",
+        "evidence of entry {:032x} ({}) · minimum {} document(s) · satisfied={} · {} cited document(s) · {} supplement(s) · closure of {} member(s) {}{}{connector_note}",
         ex.entry_vid.0,
         ex.class,
         ex.min_documents,

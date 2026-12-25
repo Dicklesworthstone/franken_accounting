@@ -923,6 +923,24 @@ pub struct ProducedBundle {
     /// The documents its in-scope entries cite, each once, in journal order
     /// (a litigation production numbers them in this order; fa-6l9).
     pub documents: Vec<fa_model::Oid>,
+    /// How many of them a connector signed, when the bundle carries no proof
+    /// of that because [`BundleExtras::connector_proofs`] was not asked for.
+    pub connector_proofs_omitted: usize,
+}
+
+/// What an evidence bundle carries only when asked, because its recipient
+/// would learn more than the bundle's scope says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BundleExtras {
+    /// Each in-scope entry's `ProvenanceClosure` as known at the
+    /// checkpoint's `through_seq` (`fa:closure:v1`, format 1.3; plan §9.2,
+    /// §13.2, bead `fa-ge0y`).
+    pub closures: bool,
+    /// The signed connector attestation of each cited document
+    /// (`fa:connector-attestation:v1`, format 1.4, bead `fa-r8zg.25`). It
+    /// names the document's party and account code, and the witness policy
+    /// it is checked against names those of every enrolled connector.
+    pub connector_proofs: bool,
 }
 
 /// A stale plan's intent rehearsed again at the current head

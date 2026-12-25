@@ -2398,17 +2398,22 @@ pub fn self_sourced(policy: &EvidencePolicy, grade: u8) -> bool {
 /// beads `fa-r8zg.16` / `fa-r8zg.25`). Immutable historical records keep their
 /// stored grade, while forensic procedures and `fa explain evidence` disclose
 /// that their transcript was self-asserted rather than silently trusting it.
+/// `signed` says whether the book holds the document's signed attestation
+/// ([`read_connector_attestation`]): the grade alone cannot tell the two apart.
 #[must_use]
-pub fn legacy_self_asserted_connector(policy: &EvidencePolicy, grade: u8) -> bool {
-    policy
-        .grade_by_tag(grade)
-        .is_some_and(|g| g.name == "Connector")
+pub fn legacy_self_asserted_connector(policy: &EvidencePolicy, grade: u8, signed: bool) -> bool {
+    !signed
+        && policy
+            .grade_by_tag(grade)
+            .is_some_and(|g| g.name == "Connector")
 }
 
 /// Integrity-label monotonicity law for document intake (plan §9.3; bead
 /// `fa-r8zg.16`). A session may keep or lower its integrity grade, never raise
 /// it above `session_grade` without a verified external cryptographic
-/// signature (`externally_signed = true`).
+/// signature (`externally_signed = true`). The two grades a signature can
+/// give are the ones `verify_provenance_proof_in_txn` checks one for: an
+/// enrolled document signer's and an enrolled connector's (fa-r8zg.25).
 #[must_use]
 pub(crate) fn integrity_label_admits(
     policy: &EvidencePolicy,
@@ -2911,6 +2916,8 @@ pub struct DocumentEvidenceSummary {
     pub review: Option<ReviewedSummary>,
     pub extraction: Option<DerivedExtractionInfo>,
     pub derived_from: Vec<DerivedFromDocumentSummary>,
+    /// The signed connector attestation this document was admitted under.
+    pub connector_attestation: Option<SignedConnectorAttestation>,
 }
 
 fn extraction_info_from_record(rec: &DocumentRecord) -> Option<DerivedExtractionInfo> {
@@ -3543,6 +3550,7 @@ fn explain_entry_evidence_at<V: asupersync::fs::Vfs + Clone>(
             review,
             extraction,
             derived_from,
+            connector_attestation: read_connector_attestation(db, book.book_id, &ev.doc_commit)?,
         });
     }
 

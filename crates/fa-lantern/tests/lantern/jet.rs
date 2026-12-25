@@ -1368,6 +1368,16 @@ fn self_sourced_evidence_flags_agent_upload_only() {
         "legacy Connector finding must disclose self-asserted transcript: {:?}",
         r_conn.findings[0].narrative
     );
+    // The same grade with the connector's signature in the book is evidence
+    // from outside: nothing to report.
+    let mut signed_conn = legacy_conn.clone();
+    signed_conn
+        .documents
+        .get_mut(&agent.document_oid)
+        .unwrap()
+        .connector_signed = true;
+    let r_signed = run_over(&signed_conn, &h.book, &procedure).unwrap();
+    assert_eq!(flagged(&r_signed), vec![], "{:?}", r_signed.findings);
 
     // A supplement a person supplied takes the entry out of the population's
     // hits: its evidence is no longer only the book's own.
