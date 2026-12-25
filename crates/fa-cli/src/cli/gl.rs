@@ -1143,45 +1143,6 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let sub = args.positional.get(1).map(String::as_str);
-    if args.flag("--policy-name").is_some() && sub != Some("cash-flow") {
-        return Err(usage(
-            "--policy-name selects an approved cash-flow classification policy",
-            "fa gl cash-flow --policy-name <name> --account <code> --from YYYY-MM-DD --to YYYY-MM-DD",
-        ));
-    }
-    // The saved-source flags are gl aging's; any other subcommand would fold
-    // afresh and silently ignore the source, so they are refused there.
-    if sub != Some("aging")
-        && let Some(flag) = [
-            "--from-source",
-            "--aging-certificate",
-            "--control-certificate",
-        ]
-        .into_iter()
-        .find(|flag| args.flag(flag).is_some())
-    {
-        return Err(usage(
-            format!("{flag} is a saved source of gl aging, not of this subcommand"),
-            AGING_SOURCES_EXAMPLE,
-        ));
-    }
-    if certify
-        && !matches!(
-            sub,
-            Some("detail" | "roll-forward" | "aging" | "cash-flow" | "lots")
-        )
-    {
-        return Err(usage(
-            "certification is available for gl detail, roll-forward, aging, cash-flow, and lots",
-            "use gl detail|roll-forward|aging|cash-flow|lots --certify",
-        ));
-    }
-    if sub != Some("aging") && args.flag("--basis").is_some() {
-        return Err(usage(
-            "--basis selects gl aging's age measure, not this subcommand's",
-            "fa gl aging --basis due-date --as-of YYYY-MM-DD --book <dir>",
-        ));
-    }
     let who = ctx.principal(args);
     let capability = ctx.capability(
         args,

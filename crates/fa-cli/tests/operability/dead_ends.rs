@@ -7,8 +7,9 @@
 //! answered with the command it gives and nothing else. A book that gets stuck
 //! is reduced to the shapes it takes, and printed as a script.
 //!
-//! What advice may leave open is in a fixed kit: a paper for an `<oid>`, and a
-//! reviewer who signs an `fa approve`. The kit never skips a check: advice
+//! What advice may leave open is in a fixed kit: a paper for an `<oid>`, a
+//! reviewer who signs an `fa approve`, and the equity account a year closes to
+//! where nothing in the book decides it. The kit never skips a check: advice
 //! that names a flag which does is itself a dead end.
 //!
 //! `registries/known_dead_ends.toml` lists the dead ends still waiting for
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 use fa_cli::json::{self, Json};
 use fa_registry::known_dead_ends::KnownDeadEndsRegistry;
 
-use super::consulting_year::{field, list, words};
+use super::firm::{field, list, words};
 use super::{FA_BIN, FA_VERIFY_BIN, short_tmp, write_file};
 
 /// The gate's size: this many books of this many shapes. A longer campaign
@@ -377,12 +378,16 @@ impl Book {
                 .collect()
         };
         let (flags, command) = (texts("rerun_with"), texts("argv"));
-        let mut next = if flags.is_empty() {
-            command
-        } else {
-            let mut again = todo.last().cloned().unwrap_or_default();
+        let mut next = if !flags.is_empty() {
+            // The same command with more to it takes the refused one's place.
+            let mut again = todo.pop().unwrap_or_default();
             again.extend(flags);
             again
+        } else if command.is_empty() {
+            self.decided(field(fix, "text").as_str().unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            command
         };
         if next.is_empty() {
             return Err("the refusal gives no command");
@@ -410,6 +415,29 @@ impl Book {
         }
         todo.push(next);
         Ok(())
+    }
+
+    /// The first command of `text` that leaves a blank only the bookkeeper can
+    /// fill, with what `dead_ends.txt` says they decide:
+    /// `let decide_equity_code=3100` answers `<equity-code>`.
+    fn decided(&self, text: &str) -> Option<Vec<String>> {
+        let mut rest = text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find_map(|span| span.strip_prefix("fa ").filter(|line| line.contains('<')))?;
+        let mut command = String::new();
+        while let Some((before, after)) = rest.split_once('<') {
+            let (blank, after) = after.split_once('>')?;
+            command.push_str(before);
+            command.push_str(
+                self.kept
+                    .get(&format!("decide_{}", blank.replace('-', "_")))?,
+            );
+            rest = after;
+        }
+        command.push_str(rest);
+        Some(words(&command))
     }
 
     /// Do one line of `dead_ends.txt`, whose head explains the language.

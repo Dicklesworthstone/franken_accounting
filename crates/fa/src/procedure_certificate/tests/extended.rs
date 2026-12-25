@@ -799,9 +799,16 @@ fn ponzi_motif_certifies_native_inputs_and_replays_after_backdated_subscription(
         assert_eq!(refusal.exit, exit::VERIFICATION);
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
     }
+    // The decision card's digest is written beside the card, so a change of
+    // either is refused before anything runs again.
     let mut damaged = decoded.clone();
-    let last = damaged.output.len() - 1;
-    damaged.output[last] ^= 1;
+    let digest = decoded.report.decision_card_digest;
+    let at = damaged
+        .output
+        .windows(digest.len())
+        .position(|bytes| bytes == digest)
+        .expect("the output carries its decision card's digest");
+    damaged.output[at] ^= 1;
     rehash(&mut damaged);
     assert_eq!(
         f.book
@@ -811,6 +818,28 @@ fn ponzi_motif_certifies_native_inputs_and_replays_after_backdated_subscription(
             .exit,
         exit::VERIFICATION
     );
+    // The output ends with what the run could not test. Another wording reads
+    // well; only running the procedure again tells that it is not this run's.
+    let mut reworded = decoded.clone();
+    match reworded
+        .report
+        .coverage
+        .as_mut()
+        .map(|coverage| &mut coverage.outcome)
+    {
+        Some(fa_lantern::CoverageOutcome::PartlyTested { limits, .. }) => {
+            limits[0].push_str(" over ten years");
+        }
+        other => panic!("the number of shuffles limits this run: {other:?}"),
+    }
+    super::offline::reseal(&mut reworded);
+    let refusal = f
+        .book
+        .replay_procedure(&cx, PRINCIPAL, &cap(&["read"]), &reworded)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.exit, exit::VERIFICATION);
+    assert!(refusal.message.contains("does not replay exactly"));
     let mut forged = decoded.clone();
     forged.report.findings[0].statistic.value = 12_001;
     // Every checksum and the output encoding agree; only recomputing the
@@ -1261,7 +1290,7 @@ fn role_selected_procedures_refuse_without_their_role_and_certify_with_it() {
         // preserving each legal entity in that fallback moved it to 6.
         let version = match id {
             "lookback.preferences" | "recon.lapping" => 4,
-            "aging.inventory" | "jet.suspense_aging" | "recon.intercompany" => 3,
+            "aging.inventory" | "jet.suspense_aging" | "recon.intercompany" | "payroll.ghost" => 3,
             "solvency.cash_flow_test" => 7,
             "ponzi.net_investment" => 5,
             "distribution.rising_tide" | "distribution.pro_rata" => 4,

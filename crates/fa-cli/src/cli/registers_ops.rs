@@ -808,6 +808,13 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                                 ),
                                 ("account", s(format!("{:032x}", l.account_ref.0))),
                                 ("amount", s(render_amount(l.amount, units)?)),
+                                (
+                                    "base_amount",
+                                    match l.base_amount {
+                                        Some(base) => s(render_amount(base, units)?),
+                                        None => Json::Null,
+                                    },
+                                ),
                                 ("memo", memo),
                                 (
                                     "dimensions",

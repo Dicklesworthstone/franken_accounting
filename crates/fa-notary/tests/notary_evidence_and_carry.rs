@@ -1005,3 +1005,152 @@ fn carried_checkpoint_requires_the_same_signed_publication_on_an_identical_accou
     assert_eq!(work.journal_full_reads, literal_work.journal_full_reads);
     assert_eq!(other.db.frontier().unwrap(), head);
 }
+
+const TOTALS_KEY: [u8; 32] = [0x42; 32];
+
+/// fa-r8zg.55 over fa-u3zf: a checkpoint that commits the totals index reads
+/// as little of the book as one that does not, until the chart or the unit
+/// table changes.
+#[test]
+fn carried_totals_read_the_chart_again_only_when_it_changed() {
+    let mut h = harness();
+    let mut memo = fa_notary::CarriedAccumulator::default();
+    let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let march = DateDay::from_ymd(2026, 3, 1).unwrap();
+
+    h.post(h.rent, 100, b"first");
+    assert!(h.totals_checkpoint(&mut memo, &TOTALS_KEY).vertex_scans > 0);
+    for index in 0..3u8 {
+        h.post(h.utilities, 200 + i128::from(index), &[b'o', index]);
+        let census = h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+        assert_eq!(census.vertex_scans, 0, "{census:?}");
+        assert_eq!(census.point_reads, 2, "{census:?}");
+    }
+
+    // The new account has a leaf of its own, and an entry already uses it.
+    let insurance = AccountSpec {
+        code: "6100".into(),
+        name: "Insurance".into(),
+        account_type: 5,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(h.usd),
+        parent_code: None,
+        limit: None,
+    };
+    let ctx = h.ctx();
+    let description = seal_text(&h, "open insurance");
+    h.runtime
+        .block_on(open_account(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &insurance,
+            march,
+            None,
+            PRINCIPAL,
+            march,
+            b"open-6100",
+            description,
+            &schema,
+        ))
+        .expect("kernel")
+        .expect("opened");
+    h.post(account_vid(h.book.book_id, "6100"), 300, b"insured");
+    assert!(h.totals_checkpoint(&mut memo, &TOTALS_KEY).vertex_scans > 0);
+    h.post(account_vid(h.book.book_id, "6100"), 301, b"insured-2");
+    assert_eq!(
+        h.totals_checkpoint(&mut memo, &TOTALS_KEY).vertex_scans,
+        0,
+        "the new chart is carried on"
+    );
+
+    // A new unit is part of the unit table that the root commits.
+    let points = AddUnitRequest {
+        code: "POINTS".into(),
+        scale: 0,
+        kind: fa_money::UnitKind::Custom,
+        rounding_default: fa_money::RoundingLaw::HalfEven,
+    };
+    let description = seal_text(&h, "loyalty points");
+    h.runtime
+        .block_on(add_unit(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &points,
+            PRINCIPAL,
+            b"add-points",
+            description,
+            &schema,
+        ))
+        .expect("kernel")
+        .expect("registered");
+    assert!(h.totals_checkpoint(&mut memo, &TOTALS_KEY).vertex_scans > 0);
+
+    // An account row changed behind the journal's back is read, and refused.
+    let mut tamper = WriteBatch::new(relation::IN_BOOK);
+    tamper.set_vertex_property(
+        h.rent,
+        property::CODE,
+        Some(CanonicalScalar::ucs_basic_text("6001").unwrap()),
+    );
+    h.write_raw(tamper);
+    let head = h.db.frontier().unwrap();
+    let refused = h
+        .runtime
+        .block_on(fa_notary::checkpoint_carried_with_totals_counted(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &h.signer,
+            &mut memo,
+            &TOTALS_KEY,
+        ));
+    let Err(KernelError::Corrupt(what)) = refused else {
+        panic!("a rewritten account row stops the checkpoint");
+    };
+    assert!(what.contains("`6000`"), "{what}");
+    assert_eq!(h.db.frontier().unwrap(), head);
+}
+
+/// Verifying a chain counts every entry once more, not once per checkpoint.
+#[test]
+fn verifying_carried_totals_scans_the_book_as_often_for_two_checkpoints_as_for_eight() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let mut memo = fa_notary::CarriedAccumulator::default();
+    let mut scans = Vec::new();
+    for index in 0..8u8 {
+        h.post(h.rent, 100 + i128::from(index), &[b'v', index]);
+        h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+        if index != 1 && index != 7 {
+            continue;
+        }
+        let meter = fa_journal::op_witness::begin();
+        let (verified, work) = fa_notary::verify_accumulator_with_totals_counted(
+            &h.db,
+            &ctx,
+            &h.book,
+            &h.signer,
+            Some(&TOTALS_KEY),
+        )
+        .unwrap();
+        scans.push(meter.finish().vertex_scans);
+        assert!(verified.is_green(), "{verified:?}");
+        assert_eq!(work.shared_prefixes, usize::from(index) + 1, "{work:?}");
+        assert_eq!(work.literal_prefixes, 0, "{work:?}");
+    }
+    assert_eq!(scans[0], scans[1], "{scans:?}");
+
+    // Another key gives other roots, for old and new checkpoints alike.
+    let (foreign, _) = fa_notary::verify_accumulator_with_totals_counted(
+        &h.db,
+        &ctx,
+        &h.book,
+        &h.signer,
+        Some(&[0x43; 32]),
+    )
+    .unwrap();
+    assert!(!foreign.is_green());
+}

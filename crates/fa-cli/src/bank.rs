@@ -40,59 +40,7 @@ const RECONCILIATION_EXAMPLE: &str =
 
 pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
-    let allowed: &[&str] = match sub {
-        Some("import") => &[
-            "--draft",
-            "--bank-format",
-            "--account",
-            "--instrument",
-            "--previous-import",
-            "--expect-manifest",
-            "--layout",
-        ],
-        Some("fetch") => &[
-            "--account",
-            "--instrument",
-            "--previous-import",
-            "--expect-manifest",
-            "--connector",
-            "--connector-account",
-            "--since",
-        ],
-        Some("match") => &[
-            "--import",
-            "--previous-import",
-            "--expect-manifest",
-            "--bank-format",
-            "--layout",
-            "--date-window",
-            "--as-known-at",
-            "--draft",
-            "--instrument",
-        ],
-        Some("confirm") => &[
-            "--import",
-            "--line-ordinal",
-            "--proposal-digest",
-            "--source-known-at",
-            "--date-window",
-            "--proposer",
-        ],
-        Some("status") => &["--import", "--as-known-at"],
-        Some("reconcile") => &["--import", "--source-known-at", "--outstanding"],
-        Some("reconciliation") => &["--import", "--as-known-at"],
-        Some("history") => &["--account", "--import", "--as-known-at"],
-        Some("unmatch") => &["--match", "--digest"],
-        _ => &[],
-    };
-    if args.flag("--outstanding").is_some() && !allowed.contains(&"--outstanding") {
-        return Err(usage(
-            "--outstanding applies only to bank reconcile",
-            RECONCILE_EXAMPLE,
-        ));
-    }
-    let draft_import = sub == Some("import")
-        && args.flag("--bank-format") == Some("camt053")
+    let draft_import = args.flag("--bank-format") == Some("camt053")
         && args
             .flag("--instrument")
             .is_some_and(|code| !code.trim().is_empty())
@@ -100,17 +48,16 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         && args.flag("--previous-import").is_none()
         && args.flag("--layout").is_none();
     if sub == Some("confirm")
-        && (args.flag("--draft").is_some()
-            || args
-                .flag("--import")
-                .is_some_and(|s| s.starts_with("draft:")))
+        && args
+            .flag("--import")
+            .is_some_and(|s| s.starts_with("draft:"))
     {
         return Err(usage(
-            "bank confirm cannot use --draft or a draft: receipt",
+            "bank confirm cannot use a draft: receipt",
             "ask an authorized reviewer to verify the draft and promote any required postings. A separate bank import of the original statement with --expect-manifest must exist. Run bank match on that import without --draft and use its fresh confirmation command for a unique match",
         ));
     }
-    if args.flag("--draft").is_some() && sub != Some("match") && !draft_import {
+    if args.flag("--draft").is_some() && sub == Some("import") && !draft_import {
         return Err(usage(
             "--draft requires bank match or an unlinked CAMT.053 import with --instrument",
             DRAFT_IMPORT_EXAMPLE,
@@ -137,12 +84,6 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "--connector-account",
         "--since",
     ] {
-        if args.flag(flag).is_some() && !allowed.contains(&flag) {
-            return Err(usage(
-                format!("{flag} does not apply to bank {}", sub.unwrap_or("")),
-                "bank import binds the parser and cash account; match and status select a manifest; confirm selects a proposal; unmatch selects an exact confirmation; history filters native decisions",
-            ));
-        }
         one_flag(
             args,
             flag,

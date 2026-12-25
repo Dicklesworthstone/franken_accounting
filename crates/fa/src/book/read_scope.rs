@@ -1483,6 +1483,29 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// [`Self::spec`] at the recorded coordinate a report selects (`None`: the
+    /// head). A `known_at_most`-pinned capability reads the calendar its
+    /// report needs at its own coordinate, never at the head it may not see.
+    /// Like [`Self::spec`] it admits a reader of one period or entity;
+    /// [`Self::spec_at`] asks for the whole book.
+    pub fn genesis_spec_at(&self, known_at: Option<CommitSeq>) -> Outcome<BookSpec> {
+        let Some(at) = known_at else {
+            return self.spec();
+        };
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.frontier(Some(at))? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.spec_at(&self.purposes, at))?,
+        ))
+    }
+
     /// [`Book::periods`] under the scope caveats: whole-book reach at head.
     pub fn periods(&self) -> Outcome<Vec<PeriodRow>> {
         self.checkpoint()?;

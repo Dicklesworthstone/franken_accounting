@@ -2338,15 +2338,14 @@ fn depreciation_runs_on_every_shipped_chart_with_its_own_accounts() {
         // Check register, balance sheet, and income statement all succeed cleanly.
         let reg = ok(&book, "asset register", &["schedule", "asset", "register"]);
         let row = &rows(data(&reg), "rows")[0];
-        assert_eq!(
-            integer(row.get("recognized").unwrap(), "mantissa"),
-            30_000,
-            "{template}"
-        );
-        assert_eq!(
-            integer(row.get("carrying_amount").unwrap(), "mantissa"),
-            90_000,
-            "{template}"
+        assert_eq!(text(row, "recognized"), "300.00 USD", "{template}");
+        assert_eq!(text(row, "carrying_amount"), "900.00 USD", "{template}");
+        // The chart marks its cash account, so the cash the van cost is not
+        // listed as an asset that lacks a schedule.
+        let assets = ok(&book, "verify assets", &["verify", "assets"]);
+        assert!(
+            rows(data(&assets), "unscheduled_assets").is_empty(),
+            "{template}: {assets:?}"
         );
         ok(
             &book,
@@ -2632,11 +2631,8 @@ fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() 
     );
     let reg = ok(&book, "check register", &["schedule", "asset", "register"]);
     let row = &rows(data(&reg), "rows")[0];
-    assert_eq!(integer(row.get("recognized").unwrap(), "mantissa"), 10_000);
-    assert_eq!(
-        integer(row.get("carrying_amount").unwrap(), "mantissa"),
-        50_000
-    );
+    assert_eq!(text(row, "recognized"), "100.00 USD");
+    assert_eq!(text(row, "carrying_amount"), "500.00 USD");
 }
 
 fn setup_asset_disposal_book(tag: &str) -> (PathBuf, PathBuf, String, String) {
@@ -2948,11 +2944,8 @@ fn a_sold_asset_stops_depreciating_and_the_gain_is_exact() {
     );
     let register = ok(&book, "register", &["schedule", "asset", "register"]);
     let row = &rows(data(&register), "rows")[0];
-    assert_eq!(integer(row.get("recognized").unwrap(), "mantissa"), 30_000);
-    assert_eq!(
-        integer(row.get("carrying_amount").unwrap(), "mantissa"),
-        90_000
-    );
+    assert_eq!(text(row, "recognized"), "300.00 USD");
+    assert_eq!(text(row, "carrying_amount"), "900.00 USD");
     let (vcode, verified) = run_raw_json(&book, &["verify", "assets"]);
     assert_eq!(vcode, 0, "assets must tie after the reversal: {verified:?}");
     assert_eq!(data(&verified).get("tied"), Some(&Json::Bool(true)));

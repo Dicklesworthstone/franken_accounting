@@ -1951,7 +1951,8 @@ fn repaired_round_amount_outputs_cannot_fabricate_findings_population_work_or_de
                     .value += 1;
             }
             "decision choice" => {
-                run.decision_card.chosen = run.decision_card.candidates[1].clone();
+                // An uncalibrated run has one candidate; claim another choice.
+                run.decision_card.chosen.parameter += 1;
             }
             _ => unreachable!(),
         }
@@ -2861,7 +2862,8 @@ fn repaired_period_end_outputs_cannot_omit_or_forge_findings_periods_or_decision
                     .value += 1;
             }
             "decision choice" => {
-                run.decision_card.chosen = run.decision_card.candidates[1].clone();
+                // An uncalibrated run has one candidate; claim another choice.
+                run.decision_card.chosen.parameter += 1;
             }
             _ => unreachable!(),
         }

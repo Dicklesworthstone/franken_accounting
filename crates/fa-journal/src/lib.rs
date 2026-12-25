@@ -228,7 +228,7 @@ pub use limit::{
 pub use migration::{
     PeriodBalance, Run, RunBody, RunChunk, RunControlRequest, RunControlled, RunMode, RunState,
     TieOut, TieOutLine, TrialBalanceLine, open_proposal, open_run, plan_run_transition,
-    run_entries, tie_out, transition_run, visible_at,
+    rehearse_chunk, run_entries, tie_out, transition_run, visible_at,
 };
 pub use outcome::{
     DurableRefusal, OutcomeRebuild, OutcomeRebuildPreview, PostOutcome, PreparedOutcomeRebuild,

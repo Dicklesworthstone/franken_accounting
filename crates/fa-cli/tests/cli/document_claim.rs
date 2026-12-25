@@ -906,11 +906,13 @@ fn one_bill_number_typed_four_ways_is_one_document_and_a_missing_number_needs_a_
     assert!(!warnings_of(&close).is_empty(), "{}", close.render());
     // A character nobody sees would make it yet another one.
     let pasted = desk.bill("V-17", &["--number", "B-77\u{200b}"], HUNDRED, &[]);
-    let refusal = desk.refused("ben", &pasted, 2);
+    let head = desk.head();
+    let (exit, line) = desk.run("ben", &pasted);
+    assert_eq!((exit, desk.head()), (2, head), "{}", line.render());
     assert!(
-        text(&refusal, "what_failed").contains("U+200B"),
+        text(data_of(&line), "message").contains("U+200B"),
         "{}",
-        refusal.render()
+        line.render()
     );
 
     // No number: a reason, and a key that finds the entry again.

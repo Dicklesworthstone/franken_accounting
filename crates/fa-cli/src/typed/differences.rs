@@ -4,12 +4,14 @@
 
 use fa_model::application::ApplicationDifferenceKind;
 
-use crate::application::{USAGE, difference_kind};
+use crate::application::difference_kind;
 use crate::args::Args;
 use crate::cli::{Fail, usage};
 use crate::json::{Json, obj, s};
 
 use super::{Settle, Tags, exact, is_zero, leg_json, line_words, render, sum};
+
+const USAGE: &str = r#"--difference 'kind=Discount account=<code> amount="10.00 USD"', once for each reason. kind is Discount, Writeoff or BankCharge, account is the difference's own account, and amount is positive and in the cash's unit. A receipt applies cash + every difference; a payment applies cash + Discount + Writeoff - BankCharge. An exchange result is never declared: --fx-rate, --conversion and --realized-fx derive it"#;
 
 struct Difference {
     kind: ApplicationDifferenceKind,

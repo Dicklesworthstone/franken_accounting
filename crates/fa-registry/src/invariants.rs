@@ -1086,16 +1086,16 @@ mod tests {
             (
                 "shared negative across live clauses",
                 good.replacen(
-                    "negatives = [\"fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused\"]",
-                    "negatives = [\"fa-journal::tests/genesis.rs::unbalanced_entry_is_refused_with_exit_3_and_nothing_written\"]",
+                    "negatives = [\"fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused\"",
+                    "negatives = [\"fa-journal::tests/genesis.rs::unbalanced_entry_is_refused_with_exit_3_and_nothing_written\"",
                     1,
                 ),
             ),
             (
                 "negative also listed as positive checker",
                 good.replacen(
-                    "negatives = [\"fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused\"]",
-                    "negatives = [\"fa-journal::tests/genesis.rs::balanced_entry_commits_with_mirrors_and_edges_in_one_transaction\"]",
+                    "negatives = [\"fa-journal::tests/genesis.rs::summary_account_unknown_account_and_unit_policy_are_refused\"",
+                    "negatives = [\"fa-journal::tests/genesis.rs::balanced_entry_commits_with_mirrors_and_edges_in_one_transaction\"",
                     1,
                 ),
             ),

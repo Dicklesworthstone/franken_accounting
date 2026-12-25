@@ -461,23 +461,32 @@ impl RetainedThresholdCard {
         Ok(())
     }
 
-    /// Refuse if the card fails integrity checks or if any calibration entry
-    /// also appears in the tested `snapshot` (`fa-r8zg.20` items 2 & 5).
+    /// Refuse a run of `procedure` over `snapshot` if the card fails its
+    /// integrity checks or if a calibration entry is also tested
+    /// (`fa-r8zg.20` items 2 & 5).
     pub fn check_disjoint_from_snapshot(
         &self,
+        procedure: &str,
         snapshot: &Snapshot,
-    ) -> Result<(), ThresholdCitationError> {
-        self.validate_conformal_integrity()?;
-        for entry in &snapshot.entries {
-            if self
-                .calibration_entries
+    ) -> Result<(), LanternError> {
+        self.validate_conformal_integrity()
+            .map_err(|error| LanternError::Parameter {
+                procedure: procedure.into(),
+                name: "threshold_card".into(),
+                message: error.to_string(),
+            })?;
+        let shared = snapshot.entries.iter().find(|entry| {
+            self.calibration_entries
                 .binary_search(&entry.entry.entry_digest)
                 .is_ok()
-            {
-                return Err(ThresholdCitationError::OverlappingPopulation);
-            }
-        }
-        Ok(())
+        });
+        shared.map_or(Ok(()), |entry| {
+            Err(LanternError::CalibrationOverlap {
+                procedure: procedure.into(),
+                parameter: self.parameter_name.clone(),
+                entry: entry.vid,
+            })
+        })
     }
 
     /// Convert to the policy layer's [`CitedThresholdCard`] binding its digest.

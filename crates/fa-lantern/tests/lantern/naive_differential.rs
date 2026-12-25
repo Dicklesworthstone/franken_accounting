@@ -425,7 +425,7 @@ pub(crate) fn run_accusing_detectors_differential() {
         let prod_non_emp = pg_run
             .findings
             .iter()
-            .any(|f| f.statistic.name == "non_employee_payroll_payee");
+            .any(|f| f.statistic.name == "payee_without_employee_record");
         assert_eq!(
             prod_non_emp,
             !pg_naive.non_employee_payees.is_empty(),

@@ -70,6 +70,7 @@ use crate::checkpoint::{
 use crate::journal::{Journal, JournalReadWork, Leaf, LeafKinds, Record, protected_record_row};
 use crate::scope::{ScopeRequest, checkpoint_scope_root};
 use crate::sign::CheckpointSigner;
+use crate::totals::TotalsFold;
 use crate::tree::Digest;
 use crate::{Statement, code};
 
@@ -502,18 +503,55 @@ fn compute_totals_root_for_leaves<V: asupersync::fs::Vfs + Clone>(
     leaves: &[Leaf],
     k_book: &[u8; 32],
 ) -> Outcome<Digest> {
-    match crate::totals::TotalsIndex::from_leaves(
-        db,
-        book,
-        book_id,
-        branch_id,
-        through_seq,
-        journal_root,
-        leaves,
-        k_book,
-        crate::totals::TOTALS_FOLD_VERSION,
-    ) {
-        Ok(index) => Ok(Ok(index.root())),
+    match totals_fold(db, book, through_seq, leaves, None)? {
+        Ok(fold) => totals_root(&fold, book_id, branch_id, through_seq, journal_root, k_book),
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+/// The totals counted over `leaves`: `carried` with the entries that are new,
+/// or a complete reading when nothing is carried or it no longer holds.
+fn totals_fold<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    through_seq: CommitSeq,
+    leaves: &[Leaf],
+    carried: Option<TotalsFold>,
+) -> Outcome<TotalsFold> {
+    let advanced = match carried {
+        Some(fold) => fold.advance(db, through_seq, leaves),
+        None => Ok(None),
+    };
+    totals_outcome(advanced.and_then(|fold| match fold {
+        Some(fold) => Ok(fold),
+        None => TotalsFold::read(db, book, through_seq, leaves),
+    }))
+}
+
+fn totals_root(
+    fold: &TotalsFold,
+    book_id: Id128,
+    branch_id: Id128,
+    through_seq: CommitSeq,
+    journal_root: &Digest,
+    k_book: &[u8; 32],
+) -> Outcome<Digest> {
+    totals_outcome(
+        fold.index(
+            k_book,
+            book_id,
+            branch_id,
+            through_seq.0,
+            journal_root,
+            crate::totals::TOTALS_FOLD_VERSION,
+        )
+        .map(|index| index.root()),
+    )
+}
+
+fn totals_outcome<T>(result: Result<T, crate::totals::TotalsProofError>) -> Outcome<T> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
         Err(crate::totals::TotalsProofError::Overflow(msg)) => Ok(Err(Refusal::new(
             code::TOTALS_OVERFLOW,
             exit::REFUSAL,
@@ -1017,6 +1055,9 @@ struct CarriedState {
     journal: Journal,
     protected: BTreeSet<VId>,
     summary: PrefixSummary,
+    /// What the totals index counted of `journal`, for a checkpoint that
+    /// commits its root.
+    totals: Option<TotalsFold>,
 }
 
 /// Recompute the accumulator over the whole journal at the head and journal
@@ -1206,6 +1247,9 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                         {
                             return Ok(None);
                         }
+                        if labels.contains(&label::ACCOUNT) || labels.contains(&label::UNIT) {
+                            carried.totals = None;
+                        }
                         if labels.contains(&label::ENTRY_FRAGMENT) && !new_protected.insert(*vid) {
                             return Ok(None);
                         }
@@ -1268,10 +1312,21 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                     }
                     DeltaRow::Property {
                         elem: ElementId::Vertex(vid),
+                        property: key,
                         ..
                     } => {
                         if carried.protected.contains(vid) || new_protected.contains(vid) {
                             return Ok(None);
+                        }
+                        // The totals were counted with the accounts and the unit
+                        // table as they were. A complete reading checks both.
+                        if (*vid == book_root() && *key == property::UNIT_TABLE_DIGEST)
+                            || carried
+                                .totals
+                                .as_ref()
+                                .is_some_and(|fold| fold.rests_on(*vid))
+                        {
+                            carried.totals = None;
                         }
                     }
                     DeltaRow::CreateEdge { .. }
@@ -1391,9 +1446,15 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
         None
     };
 
-    let (journal, protected, previous_summary) = if let Some(carried) = carried_hit {
+    let (journal, protected, previous_summary, carried_totals) = if let Some(carried) = carried_hit
+    {
         work.shared_prefixes = work.shared_prefixes.saturating_add(1);
-        (carried.journal, carried.protected, Some(carried.summary))
+        (
+            carried.journal,
+            carried.protected,
+            Some(carried.summary),
+            carried.totals,
+        )
     } else {
         let mut jwork = JournalReadWork {
             full_reads: 1,
@@ -1613,7 +1674,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 }
             }
         }
-        (journal, protected, None)
+        (journal, protected, None, None)
     };
     let prev_oid = prev.map(|p| p.oid);
 
@@ -1659,24 +1720,37 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     // The signed checkpoint beside the state, in the same transaction.
     // Amounts the totals index cannot hold cost the book its single-balance
     // proofs, never its checkpoints: the journal itself is still committed.
+    let mut totals = None;
     let (new_totals_root, totals_omitted) = match totals_key {
-        Some(k_book) => match compute_totals_root_for_leaves(
-            db,
-            book,
-            journal.book_id,
-            journal.branch_id,
-            journal.through_seq,
-            &journal.root(),
-            &journal.leaves,
-            k_book,
-        )? {
-            Ok(root) => (Some(root), None),
-            Err(refusal) if refusal.code == code::TOTALS_OVERFLOW => (None, Some(refusal.message)),
-            Err(refusal) => {
-                txn.abort();
-                return Ok((Err(refusal), work));
+        Some(k_book) => {
+            let root = match totals_fold(
+                db,
+                book,
+                journal.through_seq,
+                &journal.leaves,
+                carried_totals,
+            )? {
+                Ok(fold) => totals_root(
+                    totals.insert(fold),
+                    journal.book_id,
+                    journal.branch_id,
+                    journal.through_seq,
+                    &journal.root(),
+                    k_book,
+                )?,
+                Err(refusal) => Err(refusal),
+            };
+            match root {
+                Ok(root) => (Some(root), None),
+                Err(refusal) if refusal.code == code::TOTALS_OVERFLOW => {
+                    (None, Some(refusal.message))
+                }
+                Err(refusal) => {
+                    txn.abort();
+                    return Ok((Err(refusal), work));
+                }
             }
-        },
+        }
         None => (None, None),
     };
     let summary = PrefixSummary::derive(&journal, previous_summary, true, &mut work)?;
@@ -1730,6 +1804,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                                 journal,
                                 protected,
                                 summary,
+                                totals,
                             }
                         })
                 } else {
@@ -2298,6 +2373,7 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
     let mut kinds = LeafKinds::default();
     let mut latest_time = None;
     let mut latest_witness_policy = None;
+    let mut totals: Option<TotalsFold> = None;
     // Coverage upgrades activate evidence only after their predecessor's
     // prefix, so a valid chain's old populations are exact borrowed prefixes
     // of this newest journal. The MMR already stores their roots and peaks.
@@ -2353,19 +2429,32 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
             let Some(k_book) = totals_key else {
                 return Ok(None);
             };
-            match compute_totals_root_for_leaves(
+            // Older prefixes are counted one after the other. The newest is
+            // read from the book again, so that a mistake in counting on would
+            // show here.
+            let carried = totals.take().filter(|_| stored.oid != newest.oid);
+            let Ok(fold) = totals_fold(
                 db,
                 book,
+                state.through_seq,
+                &journal.leaves[..count],
+                carried,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Ok(root) = totals_root(
+                totals.insert(fold),
                 journal.book_id,
                 journal.branch_id,
                 state.through_seq,
                 &expected.root,
-                &journal.leaves[..count],
                 k_book,
-            )? {
-                Ok(root) => Some(root),
-                Err(_) => return Ok(None),
-            }
+            )?
+            else {
+                return Ok(None);
+            };
+            Some(root)
         } else {
             None
         };

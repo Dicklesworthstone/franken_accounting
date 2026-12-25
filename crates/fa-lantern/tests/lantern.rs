@@ -6175,10 +6175,10 @@ fn a_backdated_entry_in_an_earlier_period_drifts_a_closing_claim() {
 
     // A reversed January entry: where no attestation states January's cash,
     // damages compares the cell with what was first posted; the attested
-    // closing balance replaces that baseline for the account it states.
-    // February's attested movement, with its entry, keeps the procedure
-    // tested: with nothing attested at all, its coverage is NotTested and it
-    // reports nothing (registries/procedure_coverage.toml).
+    // closing balance replaces that baseline for the account it states. With
+    // nothing attested at all that comparison is still made, and the run says
+    // that no attested balance was among what it tested
+    // (registries/procedure_coverage.toml).
     let reversed = make_snapshot_entry(
         &mut h,
         VId(1_006),
@@ -6220,16 +6220,15 @@ fn a_backdated_entry_in_an_earlier_period_drifts_a_closing_claim() {
             .count()
     };
     undone.attestations.clear();
-    let untested = damages(&undone);
-    assert!(
-        untested
-            .coverage
-            .as_ref()
-            .is_some_and(|coverage| coverage.is_not_tested()),
-        "{:?}",
-        untested.coverage
-    );
-    assert!(untested.findings.is_empty(), "{:?}", untested.findings);
+    let unattested = damages(&undone);
+    let coverage = unattested.coverage.as_ref().unwrap();
+    let fa_lantern::CoverageOutcome::PartlyTested { missing, limits } = &coverage.outcome else {
+        panic!("expected a partly tested run, got {coverage:?}");
+    };
+    assert!(limits.is_empty());
+    let missing: Vec<_> = missing.iter().map(|gap| gap.kind.as_str()).collect();
+    assert_eq!(missing, ["register_attestations"]);
+    assert_eq!(cash_baselines(&undone), 1);
     let february_movement = snapshot.attestations[&VId(95_002)].clone();
     undone.attestations = [(VId(95_002), february_movement.clone())].into();
     assert_eq!(cash_baselines(&undone), 1);

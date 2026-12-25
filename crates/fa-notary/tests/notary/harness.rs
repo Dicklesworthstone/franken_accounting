@@ -147,6 +147,55 @@ impl Harness {
             .expect_err("checkpoint refused")
     }
 
+    /// Checkpoint with what `memo` carries. The committed totals root must be
+    /// the one a complete reading of the book gives. Returns what the
+    /// checkpoint alone read.
+    pub(crate) fn totals_checkpoint(
+        &mut self,
+        memo: &mut fa_notary::CarriedAccumulator,
+        k_book: &[u8; 32],
+    ) -> op_witness::RawOpCensus {
+        let ctx = self.ctx();
+        let meter = op_witness::begin();
+        let (outcome, _) = self
+            .runtime
+            .block_on(fa_notary::checkpoint_carried_with_totals_counted(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                &self.signer,
+                memo,
+                k_book,
+            ))
+            .expect("kernel");
+        let census = meter.finish();
+        let published = outcome.expect("checkpoint admitted");
+        let state = &published.stored.state;
+        let journal = Journal::read_with_boundaries(
+            &self.db,
+            &self.book,
+            Some(state.through_seq),
+            state.evidence_after,
+            state.access_after,
+        )
+        .expect("kernel")
+        .expect("the prefix reads");
+        let complete = fa_notary::totals::TotalsIndex::from_journal(
+            &self.db,
+            &self.book,
+            &journal,
+            k_book,
+            fa_notary::totals::TOTALS_FOLD_VERSION,
+        )
+        .expect("the complete totals");
+        assert_eq!(
+            published.checkpoint.checkpoint.body.totals_index_root,
+            Some(complete.root()),
+            "the carried totals differ from a complete reading"
+        );
+        census
+    }
+
     pub(crate) fn tick(&mut self, observed_utc_ns: u64, monotonic_ok: bool) -> sweep::Ticked {
         let request = sweep::TickRequest {
             observed_utc_ns,

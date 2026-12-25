@@ -262,6 +262,14 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     ),
     ("FA-REF-146", "proof export exceeds inline transport limit"),
     (
+        "FA-REF-147",
+        "needs a checkpoint signed before the totals index existed, which no command makes any more; production.rs an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step refuses and runs the fix",
+    ),
+    (
+        "FA-REF-148",
+        "needs an account whose lifetime activity exceeds i128 at the unit's finest scale; exercised in fx_stock.rs retained_capacity_refuses_reports_but_preserves_historical_reads_inspection_and_export",
+    ),
+    (
         "FA-REF-150",
         "corrupt or tampered report certificate replay (exit 8)",
     ),
@@ -430,6 +438,10 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     (
         "FA-REF-219",
         "fixed-asset lifecycle and reporting-framework refusals (retired schedule depreciation, US GAAP impairment reversal, out-of-order lifecycle reversal); exercised in asset_cost.rs a_sold_van_cannot_depreciate_further_until_the_sale_is_reversed and a_partly_sold_van_is_impaired_and_restored_only_as_its_framework_allows",
+    ),
+    (
+        "FA-REF-220",
+        "its fix is three commands (record the clock, sign a checkpoint, repeat with it), outside this single-step loop; production.rs an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step refuses, runs them and verifies the bundle",
     ),
 ];
 

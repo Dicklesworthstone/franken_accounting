@@ -57,44 +57,6 @@ pub(crate) fn explain_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
     }
-    if matches!(sub, Some("evidence" | "period" | "refusal"))
-        && (args.flag("--as-known-at").is_some() || args.flag("--known-at").is_some())
-    {
-        return Err(usage(
-            "historical selectors apply only to explain balance, entry, lineage and register",
-            "fa explain entry E:<vid> --as-known-at <seq> --json shows the original evidence commitments and corrections visible then. Omit --as-known-at for current evidence including later reviews.",
-        ));
-    }
-    // verbs.toml registers flags per verb, so the other subcommands would
-    // otherwise accept these and silently answer without them.
-    if sub.is_some_and(|sub| sub != "balance") {
-        let balance_only = ["--certify"]
-            .into_iter()
-            .find(|switch| args.switch(switch))
-            .or_else(|| crate::issuance::view_flag(args))
-            .or_else(|| {
-                args.flag("--certificate-out")
-                    .is_some()
-                    .then_some("--certificate-out")
-            });
-        if let Some(flag) = balance_only {
-            return Err(usage(
-                format!("{flag} applies only to `fa explain balance`"),
-                "fa explain balance <account> --period <code> [--as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>] [--certify]",
-            ));
-        }
-    }
-    if sub.is_some_and(|sub| sub != "register" && sub != "lineage") {
-        let render_only = ["--render", "--out", "--fmd-bin"]
-            .into_iter()
-            .find(|flag| args.flag(flag).is_some());
-        if let Some(flag) = render_only {
-            return Err(usage(
-                format!("{flag} applies only to `fa explain register` and `fa explain lineage`"),
-                "fa explain register 1000 --period FY2026-P01 --render md, or fa explain lineage <vid> --render svg --out lineage.svg",
-            ));
-        }
-    }
     match sub {
         Some("balance") => explain_balance_cmd(ctx, args),
         Some("entry") => explain_entry_cmd(ctx, args),

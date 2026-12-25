@@ -1789,7 +1789,7 @@ pub async fn record_confirmation<V: asupersync::fs::Vfs + Clone>(
                 "the confirming party {:032x} is not a party of this book",
                 by_party.0
             ),
-            "record the party with `fa party add <code> --kind <kind> --json` first",
+            "record the party first (`fa party add <party.json>`)",
         )));
     }
     commit_attestation(

@@ -141,10 +141,14 @@ fn pinned_reviewer_sees_the_original_bank_decisions_but_not_a_later_release() {
     }
     assert_eq!(access_events_since(&f.book, before), 2);
     let settled = head(&f.book);
-    for command in ["history", "reconciliation"] {
+    for (command, other_scope) in [
+        ("history", vec!["--account", "1000"]),
+        // Reconciliation has no account selector: it reads one import.
+        ("reconciliation", vec![]),
+    ] {
         for selectors in [
             vec![],
-            vec!["--account", "1000"],
+            other_scope,
             vec!["--import", "bad"],
             vec!["--import", &manifest, "--import", &manifest],
             vec!["--import", &manifest, "--as-known-at", &at],

@@ -3328,14 +3328,31 @@ pub fn reconcile_asset_register<V: Vfs + Clone>(
     account_ties.sort_by(|a, b| a.account_code.cmp(&b.account_code));
     differences.sort_by(|a, b| a.account_code.cmp(&b.account_code));
 
-    // List non-scheduled debit-normal Asset accounts (e.g. Land) with nonzero balance as "not scheduled".
+    // List debit-normal Asset accounts with a balance and no schedule, such as
+    // Land, as "not scheduled". An account whose role says it holds something
+    // else, such as cash or inventory, is not a fixed asset. One without any
+    // role stays on the list, because nothing says what it holds.
+    let roles = crate::account_role::AccountRoles::fold(
+        history
+            .entries
+            .iter()
+            .map(|(&vid, (entry, recorded_at))| (vid, entry, *recorded_at)),
+    )?;
+    let other_assets: BTreeSet<VId> = roles
+        .assigned()
+        .map(|control| control.spec.account)
+        .filter(|&account| !roles.holds(account, "fixed_asset"))
+        .collect();
     let mut unscheduled_assets = Vec::new();
     let mut total_unscheduled_cost = 0i128;
     for (&acc_vid, acc) in &accounts_by_vid {
         if acc.account_type != AccountType::ASSET.0 || acc.normal_balance != 0 {
             continue;
         }
-        if governed_cost_accounts.contains(&acc_vid) || governed_accum_accounts.contains(&acc_vid) {
+        if governed_cost_accounts.contains(&acc_vid)
+            || governed_accum_accounts.contains(&acc_vid)
+            || other_assets.contains(&acc_vid)
+        {
             continue;
         }
         let led_val = *ledger_net_debit.get(&acc_vid).unwrap_or(&0);

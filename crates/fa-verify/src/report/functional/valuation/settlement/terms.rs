@@ -1,8 +1,12 @@
-//! Independent explicit FX settlement differences (extension 42, profile v2).
+//! Independent check of one carrying settlement's complete legs, with or
+//! without declared differences (extension 42, profile v2).
 //!
-//! The declaration selects complete ordered pairs; it never supplies a quote
-//! or carrying balance. Those values come from authenticated Rate documents
-//! and the preceding open-item history, independently of the producer.
+//! After the item and its foreign conversion, the cash, the realized FX and
+//! each declared difference stand as an economic leg and its opposite leg on
+//! the conversion account. A declaration selects complete ordered pairs; it
+//! never supplies a quote or carrying balance. Those values come from
+//! authenticated Rate documents and the preceding open-item history,
+//! independently of the producer.
 
 use super::*;
 
@@ -125,7 +129,7 @@ pub(super) fn component(
     let core = 4 + usize::from(realized != 0) * 2;
     if quote <= 0 || legs.len() != core + differences.len() * 2 || amounts[0] != relief {
         return Err(invalid(
-            "explicit FX settlement omits or adds a cash, realized or declared difference pair",
+            "FX settlement omits or adds a cash, realized or declared difference pair, or its recorded relief differs from RemainingCarryingValue",
         ));
     }
     let conversion = &legs[1];
@@ -146,12 +150,16 @@ pub(super) fn component(
         || base_conversion.debit != settled.debit
         || base_conversion.mantissa != cash.mantissa
         || amounts[3] != cash.mantissa
-        || details
-            .iter()
-            .any(|detail| detail.dimensions != details[0].dimensions)
+        // Plain cash carries its own dimensions in the component's legal
+        // entity; every other leg follows the item. Beside declared
+        // differences the cash follows the item too.
+        || details.iter().enumerate().any(|(ordinal, detail)| {
+            (ordinal != 2 || !differences.is_empty())
+                && detail.dimensions != details[0].dimensions
+        })
     {
         return Err(invalid(
-            "explicit FX cash, conversion or dimensions differ from the complete component",
+            "FX settlement cash, conversion or dimensions differ from the complete component",
         ));
     }
     let paired = |ordinal: usize, account: u128, debit: bool, amount: i128| {

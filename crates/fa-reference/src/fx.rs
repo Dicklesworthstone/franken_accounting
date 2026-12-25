@@ -500,7 +500,12 @@ pub fn value_entity_legs(
 }
 
 /// Independently verify a realized FX settlement entry under
-/// `SettlementCarryingBasis` (`FA-INV-01.realized-fx`).
+/// `SettlementCarryingBasis` (`FA-INV-01.realized-fx`, plan §5.2).
+///
+/// The foreign item is relieved against the conversion account at its carried
+/// basis. The consideration at the quoted rate and the realized gain or loss
+/// each stand against their own equal and opposite leg on that account. The
+/// legs are the complete entry, in any order; nothing else may be posted.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_realized_fx(
     legs: &[OracleRealizedLeg],
@@ -514,7 +519,6 @@ pub fn verify_realized_fx(
 ) -> Result<(), String> {
     let mut native_by_unit: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
     let mut base_by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
-    let mut by_account: BTreeMap<u128, Vec<&OracleRealizedLeg>> = BTreeMap::new();
 
     for leg in legs {
         if leg.mantissa <= 0 || leg.base_mantissa < 0 || leg.base_unit != base_unit {
@@ -547,7 +551,6 @@ pub fn verify_realized_fx(
                     .ok_or_else(|| "realized FX base credit overflow".to_string())?;
             }
         }
-        by_account.entry(leg.account).or_default().push(leg);
     }
 
     for (u, (d, c)) in native_by_unit {
@@ -561,99 +564,97 @@ pub fn verify_realized_fx(
         }
     }
 
-    // Zero functional relief preserves the positive foreign postings and
-    // omits the zero native base-conversion leg. Its complete four-leg
-    // vector has no free choice of a balancing amount.
-    if legs.iter().any(|leg| leg.base_mantissa == 0) {
-        let [settled, conversion, cash, realized] = legs else {
-            return Err("zero relief requires four complete realized FX legs".into());
-        };
-        let cash_amount = round_convert(
-            settled.mantissa,
-            quote_scale,
-            base_scale,
-            rate_num,
-            rate_den,
-            rounding_law,
-        )?;
-        let distinct: BTreeSet<_> = legs.iter().map(|leg| leg.account).collect();
-        if distinct.len() != 4
-            || settled.unit != quote_unit
-            || settled.base_mantissa != 0
-            || conversion.unit != quote_unit
-            || conversion.mantissa != settled.mantissa
-            || conversion.base_mantissa != 0
-            || conversion.side != settled.side.flipped()
-            || conversion.entity != settled.entity
-            || cash.side != conversion.side
-            || cash.unit != base_unit
-            || cash.mantissa != cash_amount
-            || realized.side != settled.side
-            || realized.unit != base_unit
-            || realized.mantissa != cash_amount
-        {
+    // The settled item and its conversion are the only two foreign legs.
+    let foreign: Vec<_> = legs.iter().filter(|leg| leg.unit == quote_unit).collect();
+    let functional: Vec<_> = legs.iter().filter(|leg| leg.unit == base_unit).collect();
+    let [one, other] = foreign.as_slice() else {
+        return Err("a settlement has one foreign item leg and one foreign conversion leg".into());
+    };
+    if foreign.len() + functional.len() != legs.len() {
+        return Err("a settlement posts only in its foreign and its base unit".into());
+    }
+    if one.account == other.account
+        || one.side == other.side
+        || one.mantissa != other.mantissa
+        || one.base_mantissa != other.base_mantissa
+        || legs.iter().any(|leg| leg.entity != one.entity)
+    {
+        return Err(
+            "the foreign item and its conversion differ in amount, basis or legal entity".into(),
+        );
+    }
+    // Of the two accounts, the conversion account is the one that also takes
+    // functional-currency legs.
+    let takes_functional = |account: u128| functional.iter().any(|leg| leg.account == account);
+    let (settled, conversion) = match (
+        takes_functional(one.account),
+        takes_functional(other.account),
+    ) {
+        (false, true) => (one, other),
+        (true, false) => (other, one),
+        _ => {
             return Err(
-                "zero relief does not reproduce its exact foreign, cash and realized FX effects"
-                    .into(),
+                "missing paired conversion account postings (FA-INV-01.realized-fx)".into(),
             );
         }
-        return Ok(());
-    }
-
-    let mut conversion = None;
-    for (&acct, acct_legs) in &by_account {
-        if acct_legs.len() == 2 {
-            let l0 = acct_legs[0];
-            let l1 = acct_legs[1];
-            if l0.side != l1.side
-                && l0.base_mantissa == l1.base_mantissa
-                && l0.entity == l1.entity
-                && ((l0.unit == quote_unit && l1.unit == base_unit)
-                    || (l1.unit == quote_unit && l0.unit == base_unit))
-            {
-                let fx_leg = if l0.unit == quote_unit { l0 } else { l1 };
-                conversion = Some((acct, fx_leg.side, fx_leg.mantissa, fx_leg.base_mantissa));
-                break;
-            }
-        }
-    }
-
-    let Some((conv_acct, conv_fx_side, foreign_mantissa, carrying_base)) = conversion else {
-        return Err("missing paired conversion account postings (FA-INV-01.realized-fx)".into());
     };
 
-    let expected_settlement = round_convert(
-        foreign_mantissa,
+    // What the settlement did in functional currency: the consideration at
+    // the quote, and the gain or loss against the carried basis.
+    let consideration = round_convert(
+        settled.mantissa,
         quote_scale,
         base_scale,
         rate_num,
         rate_den,
         rounding_law,
     )?;
-
-    let settled_side = conv_fx_side.flipped();
-    let has_settled = legs.iter().any(|l| {
-        l.account != conv_acct
-            && l.side == settled_side
-            && l.unit == quote_unit
-            && l.mantissa == foreign_mantissa
-            && l.base_mantissa == carrying_base
-    });
-    if !has_settled {
-        return Err("missing settled foreign-currency leg matching conversion account".into());
+    let gain = consideration
+        .checked_sub(settled.base_mantissa)
+        .ok_or_else(|| "realized FX difference overflow".to_string())?;
+    let is_debit = |side: Side| matches!(side, Side::Debit);
+    let mut expected = vec![(is_debit(conversion.side), consideration)];
+    if gain != 0 {
+        let side = if gain > 0 {
+            settled.side
+        } else {
+            conversion.side
+        };
+        let magnitude = gain
+            .checked_abs()
+            .ok_or_else(|| "realized FX magnitude overflow".to_string())?;
+        expected.push((is_debit(side), magnitude));
     }
+    expected.sort_unstable();
 
-    let has_consideration = legs.iter().any(|l| {
-        l.account != conv_acct
-            && l.side == conv_fx_side
-            && l.unit == base_unit
-            && l.mantissa == expected_settlement
-            && l.base_mantissa == expected_settlement
-    });
-    if !has_consideration {
-        return Err(
-            "missing settlement consideration leg matching rate document conversion".into(),
-        );
+    // Those effects, and nothing else, stand outside the conversion account.
+    let (on_conversion, effects): (Vec<_>, Vec<_>) = functional
+        .into_iter()
+        .partition(|leg| leg.account == conversion.account);
+    let accounts: BTreeSet<_> = effects.iter().map(|leg| leg.account).collect();
+    if accounts.len() != effects.len() {
+        return Err("settlement consideration and realized FX share one account".into());
+    }
+    let mut posted: Vec<_> = effects
+        .iter()
+        .map(|leg| (is_debit(leg.side), leg.mantissa))
+        .collect();
+    posted.sort_unstable();
+    if posted != expected {
+        return Err(format!(
+            "settlement consideration and realized FX do not follow from the rate document and the carried basis: expected (debit, amount) {expected:?}, posted {posted:?}"
+        ));
+    }
+    // Each of them has its own opposite leg on the conversion account.
+    let mut countered: Vec<_> = on_conversion
+        .iter()
+        .map(|leg| (is_debit(leg.side.flipped()), leg.mantissa))
+        .collect();
+    countered.sort_unstable();
+    if countered != expected {
+        return Err(format!(
+            "the conversion account does not take an equal and opposite leg for every functional effect: expected (debit, amount) {expected:?}, countered {countered:?}"
+        ));
     }
 
     Ok(())
@@ -1442,7 +1443,9 @@ mod carrying_tests {
             leg(Side::Credit, 10, 2, 1, 0),
             leg(Side::Debit, 20, 2, 1, 0),
             leg(Side::Debit, 30, 1, 2, 2),
+            leg(Side::Credit, 20, 1, 2, 2),
             leg(Side::Credit, 40, 1, 2, 2),
+            leg(Side::Debit, 20, 1, 2, 2),
         ];
         verify_realized_fx(&legs, 1, 2, 2, 2, 2, 1, "HalfEven").unwrap();
         let mut reversed = legs.clone();
@@ -1450,6 +1453,14 @@ mod carrying_tests {
             leg.side = leg.side.flipped();
         }
         verify_realized_fx(&reversed, 1, 2, 2, 2, 2, 1, "HalfEven").unwrap();
+        // Without its conversion legs the entry still balances per unit and
+        // in functional currency, but nothing pairs the cash or the gain.
+        let unpaired: Vec<_> = legs
+            .iter()
+            .filter(|leg| leg.account != 20 || leg.unit != 1)
+            .cloned()
+            .collect();
+        verify_realized_fx(&unpaired, 1, 2, 2, 2, 2, 1, "HalfEven").unwrap_err();
         let entries = [legs, reversed].map(|legs| OracleFunctionalEntry {
             period: "P1".into(),
             is_pending: false,
@@ -1457,8 +1468,84 @@ mod carrying_tests {
             legs,
         });
         let cells = fold_functional_period(&entries, 1, "P1").unwrap();
-        assert_eq!(cells[&(20, 1, "P1".into(), None)], (0, 0, 2));
+        assert_eq!(cells[&(20, 1, "P1".into(), None)], (4, 4, 2));
         assert_eq!(cells[&(30, 1, "P1".into(), None)], (2, 2, 2));
+    }
+
+    #[test]
+    fn a_settlement_pairs_every_functional_effect_on_the_conversion_account() {
+        let leg = |side, account, unit, mantissa, base_mantissa| OracleRealizedLeg {
+            side,
+            account,
+            unit,
+            mantissa,
+            base_unit: 1,
+            base_mantissa,
+            entity: None,
+        };
+        let check = |legs: &[OracleRealizedLeg], rate_num| {
+            verify_realized_fx(legs, 1, 2, 2, 2, rate_num, 100, "HalfEven")
+        };
+        // Plan §5.2: EUR 1,000 carried at USD 1,050 and settled at 1.10.
+        // Accounts: 10 receivable, 20 conversion, 30 cash, 40 realized FX.
+        let gain = vec![
+            leg(Side::Credit, 10, 2, 100_000, 105_000),
+            leg(Side::Debit, 20, 2, 100_000, 105_000),
+            leg(Side::Debit, 30, 1, 110_000, 110_000),
+            leg(Side::Credit, 20, 1, 110_000, 110_000),
+            leg(Side::Credit, 40, 1, 5_000, 5_000),
+            leg(Side::Debit, 20, 1, 5_000, 5_000),
+        ];
+        check(&gain, 110).unwrap();
+        // The same item settled at 1.00 loses USD 50.
+        let loss = vec![
+            leg(Side::Credit, 10, 2, 100_000, 105_000),
+            leg(Side::Debit, 20, 2, 100_000, 105_000),
+            leg(Side::Debit, 30, 1, 100_000, 100_000),
+            leg(Side::Credit, 20, 1, 100_000, 100_000),
+            leg(Side::Debit, 40, 1, 5_000, 5_000),
+            leg(Side::Credit, 20, 1, 5_000, 5_000),
+        ];
+        check(&loss, 100).unwrap();
+        // At the carried rate there is nothing to realize.
+        let level = vec![
+            leg(Side::Credit, 10, 2, 100_000, 105_000),
+            leg(Side::Debit, 20, 2, 100_000, 105_000),
+            leg(Side::Debit, 30, 1, 105_000, 105_000),
+            leg(Side::Credit, 20, 1, 105_000, 105_000),
+        ];
+        check(&level, 105).unwrap();
+
+        // The old five-leg entry nets the cash against the relief on the
+        // conversion account and leaves the gain without its own leg there.
+        let netted = [
+            gain[0].clone(),
+            gain[1].clone(),
+            leg(Side::Credit, 20, 1, 105_000, 105_000),
+            gain[2].clone(),
+            gain[4].clone(),
+        ];
+        // The gain on the wrong side, balanced by a wrong amount of cash.
+        let turned = [
+            gain[0].clone(),
+            gain[1].clone(),
+            leg(Side::Debit, 30, 1, 100_000, 100_000),
+            leg(Side::Credit, 20, 1, 100_000, 100_000),
+            loss[4].clone(),
+            loss[5].clone(),
+        ];
+        // A balanced extra pair that no part of the settlement explains.
+        let mut extra = gain.clone();
+        extra.push(leg(Side::Debit, 50, 1, 700, 700));
+        extra.push(leg(Side::Credit, 20, 1, 700, 700));
+        for (what, legs) in [
+            ("netted conversion", &netted[..]),
+            ("cash off the quote", &turned[..]),
+            ("unexplained pair", &extra[..]),
+            ("gain that is not there", &gain[..4]),
+        ] {
+            check(legs, 110).expect_err(what);
+        }
     }
 
     #[test]

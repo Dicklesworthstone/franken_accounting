@@ -505,6 +505,21 @@ impl Book {
         ))
     }
 
+    /// Rehearse one migration chunk before anyone approves it
+    /// ([`fa_journal::rehearse_chunk`]): a chunk whose run or period would
+    /// refuse it is refused here, not after its approvers signed it. A
+    /// missing approval is no refusal, and nothing is published.
+    pub fn rehearse_migration_chunk(
+        &mut self,
+        proposal: fa_model::EntryPayload,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<()> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.rehearse_migration_chunk(&purposes, proposal, capability)
+        ))
+    }
+
     /// Finalize or abandon a migration run (one control record).
     pub fn transition_migration_run(
         &mut self,

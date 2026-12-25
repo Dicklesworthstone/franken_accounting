@@ -16,8 +16,9 @@
 //!    `fa explain balance`, `fa verify book`, `fa procedure run jet.round_amounts`,
 //!    `fa bundle produce`, and offline `fa-verify`) with per-step structured
 //!    logging and refold verification.
-//! 5. A consulting firm's whole year, by `fa` commands alone, closes, ties to
-//!    totals worked out from its papers, and verifies offline (`fa-r8zg.50`).
+//! 5. A company's whole year, by `fa` commands alone, closes, ties to totals
+//!    worked out from its papers, and verifies offline (`fa-r8zg.50`). The
+//!    consulting firm runs in the normal lane, the others in `company-years`.
 //! 6. From every state the ledger accepts, a required task succeeds, or is
 //!    refused with advice that leads to its success (`fa-r8zg.49`).
 
@@ -25,6 +26,10 @@
 mod consulting_year;
 #[path = "operability/dead_ends.rs"]
 mod dead_ends;
+#[path = "operability/firm.rs"]
+mod firm;
+#[path = "operability/manufacturer_year.rs"]
+mod manufacturer_year;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -81,6 +86,12 @@ fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
 #[test]
 fn consulting_firm_year_closes_ties_and_verifies_offline() {
     consulting_year::keep_the_books();
+}
+
+#[test]
+#[ignore = "fa-r8zg.50 company-years lane: about 500 commands; run with --ignored"]
+fn manufacturer_year_sells_a_machine_and_closes() {
+    manufacturer_year::keep_the_books();
 }
 
 #[test]

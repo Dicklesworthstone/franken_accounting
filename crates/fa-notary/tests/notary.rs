@@ -1186,6 +1186,88 @@ fn stage_rent_chunk(
         .expect("the chunk stages");
 }
 
+/// fa-r8zg.55: finalizing a migration run makes entries count that an earlier
+/// checkpoint left out, so carried totals may not rest on that checkpoint.
+#[test]
+fn carried_totals_count_a_migration_chunk_once_its_run_is_finalized() {
+    const TOTALS_KEY: [u8; 32] = [0x42; 32];
+    let mut h = harness();
+    lock_opening(&mut h);
+    let opening = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let line = |account_code: &str, mantissa| TrialBalanceLine {
+        account_code: account_code.into(),
+        unit: h.usd,
+        mantissa,
+    };
+    let body = RunBody {
+        book_id: h.book.book_id,
+        run_key: "carried-totals".into(),
+        source_system: "legacy-gl".into(),
+        mode: RunMode::OpeningOnly,
+        trial_balance: h.evidence[0].document_oid,
+        opening_date: opening,
+        lines: vec![line("1000", -300), line("6000", 300)],
+        periods: Vec::new(),
+        detail_base: Vec::new(),
+        sole_opening_source: false,
+    };
+    let preparer = Capability::embedded(PRINCIPAL, &["post", "migrate"]).unwrap();
+    let proposal = open_proposal(
+        &h.book,
+        PRINCIPAL,
+        &body,
+        h.evidence.clone(),
+        b"open-carried",
+        seal_text(&h, "open"),
+    )
+    .unwrap();
+    let req = RunControlRequest {
+        proposal,
+        capability: preparer.clone(),
+        approvals: Vec::new(),
+    };
+    let ctx = h.ctx();
+    let run = h
+        .runtime
+        .block_on(open_run(&mut h.db, &ctx, &h.book, &body, req))
+        .expect("kernel")
+        .expect("opens")
+        .run;
+    stage_rent_chunk(&mut h, run, b"opening", ("FY2026-OPEN", opening), 300);
+
+    let mut memo = fa_notary::CarriedAccumulator::default();
+    h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+    h.post(h.utilities, 250, b"while-open");
+    h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+
+    let finalize = plan_run_transition(
+        &h.db,
+        &h.book,
+        run,
+        fa_journal::migration::kind::FINALIZE,
+        PRINCIPAL,
+        b"finalize-carried",
+        seal_text(&h, "finalize"),
+    )
+    .unwrap()
+    .expect("ties out");
+    let approvals = approve_two(&mut h, finalize.proposal_digest().unwrap());
+    let req = RunControlRequest {
+        proposal: finalize,
+        capability: preparer,
+        approvals,
+    };
+    h.runtime
+        .block_on(transition_run(&mut h.db, &ctx, &h.book, req))
+        .expect("kernel")
+        .expect("finalized");
+    // `totals_checkpoint` compares the root with a complete reading.
+    h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+    h.post(h.utilities, 260, b"after-finalize");
+    let census = h.totals_checkpoint(&mut memo, &TOTALS_KEY);
+    assert_eq!(census.vertex_scans, 0, "{census:?}");
+}
+
 /// fa-e00 (ruling 3675 F3, WhiteCreek 3897; the v2 resolution): a finalized,
 /// non-sole FullDetail run's detail dated before its opening date is
 /// summarized by the Opening chunk, so no fold counts it. A book going live

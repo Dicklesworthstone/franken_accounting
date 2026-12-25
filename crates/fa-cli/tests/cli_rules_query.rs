@@ -744,7 +744,7 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
                 "2026-03-30",
                 "--dry-run",
             ],
-            "--until belongs to rule activate",
+            "--until is not a flag of `fa rule withdraw`; it belongs to rule activate",
         ),
         (
             vec![
@@ -757,7 +757,7 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
                 "x",
                 "--dry-run",
             ],
-            "--reason belongs to rule withdraw",
+            "--reason is not a flag of `fa rule activate`; it belongs to rule withdraw",
         ),
         (vec!["rule", "withdraw", "sale"], "--dry-run"),
     ] {
@@ -1748,7 +1748,7 @@ fn a_rule_that_left_force_is_named_beside_the_rule_that_still_posts() -> std::io
   debit "1000" gross
   credit "6000" gross
 }"#;
-    let list = activated_rule(&book, &dir, "list", gross);
+    activated_rule(&book, &dir, "list", gross);
     let derive = |code: &str| doc(&ok(&["rule", "derive", "--event", code, "--json"]));
     let old = derive("OLD");
     assert_eq!(int(&old, "entries"), Some(2));
@@ -6048,7 +6048,7 @@ fn account_roles_choose_lantern_populations_by_role_not_by_name() -> std::io::Re
         (vec!["chart", "role", "1000"], "one account and one role"),
         (
             vec!["chart", "list", "--remove"],
-            "--remove is an input to chart role only",
+            "--remove is not a flag of `fa chart list`; it belongs to chart role",
         ),
     ] {
         let (code, out, err) = run(&args);

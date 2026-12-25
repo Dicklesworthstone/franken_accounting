@@ -523,10 +523,10 @@ fn functional_activity_refuses_unvalued_foreign_postings() {
     let result = f
         .book
         .functional_period_activity(&cap(&["read"]), PERIOD, None);
-    assert!(matches!(
-        result,
-        Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
-    ));
+    let Err(BookError::Registers(RegisterError::InvalidSelection(what))) = result else {
+        panic!("an unvalued foreign entry is lawful, but no functional report covers it");
+    };
+    assert!(what.contains("repost with a registered FX rate"), "{what}");
     assert_eq!(book_head(&f.book), head);
     let historical = f.activity(Some(before));
     assert_eq!(historical.entries, 0);

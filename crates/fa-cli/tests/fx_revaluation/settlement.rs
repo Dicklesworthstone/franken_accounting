@@ -380,11 +380,13 @@ fn allocated_cash_workflow(liability: bool) {
     assert_eq!(applying.base_amount.unwrap().mantissa, 3_666);
     // The typed receipt/payment names the party only on the open item. Its
     // cash stays untagged while conversion, realized FX and release copy it.
+    // The legs are the item and its conversion, then the cash, the realized
+    // FX and their conversion legs, then the valuation release.
     let source_dimensions = &original.proposal.legs[0].dimension_set;
     let partial_legs = &partial_entry.proposal.legs;
-    assert_eq!(partial_legs.len(), 7);
-    assert!(partial_legs[3].dimension_set.is_empty());
-    for ordinal in [0, 1, 2, 4, 5, 6] {
+    assert_eq!(partial_legs.len(), 8);
+    assert!(partial_legs[2].dimension_set.is_empty());
+    for ordinal in [0, 1, 3, 4, 5, 6, 7] {
         assert_eq!(&partial_legs[ordinal].dimension_set, source_dimensions);
     }
     assert_eq!(

@@ -332,9 +332,10 @@ pub fn fix_verb<'r>(
     reg: &'r fa_cli::verbs::Registry,
     fix_argv: &[String],
 ) -> Option<&'r fa_cli::verbs::Verb> {
-    let first = fix_argv.first()?;
-    reg.verb(first)
-        .or_else(|| reg.alias(first).and_then(|a| reg.verb(a.expands.first()?)))
+    reg.verb(fix_argv.first()?).or_else(|| {
+        let (alias, _) = reg.leading_alias(fix_argv)?;
+        reg.verb(alias.expands.first()?)
+    })
 }
 
 /// A case's own book, set up as it asks: its folder, the book, the source

@@ -3418,6 +3418,8 @@ fn cross_currency_settlement_matches_plan_example() {
         EntryClass::REVERSAL,
     );
     rev_prop.base_totals = settle_prop.base_totals.clone();
+    // A reversal keeps the original valuation and the Rate document it cites.
+    rev_prop.evidence = settle_prop.evidence.clone();
     rev_prop.supersession = vec![Supersession {
         kind: SupersessionKind::Reverses,
         target: settle_ref,

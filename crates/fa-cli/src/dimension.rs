@@ -55,7 +55,8 @@ pub(crate) fn value_codes(
     use fa_model::{LEGAL_ENTITY_DIMENSION, PARTY_DIMENSION};
     let mut codes = BTreeMap::new();
     if dimensions.contains(&LEGAL_ENTITY_DIMENSION)
-        && let Ok(spec) = book.spec(capability)?
+        && let Ok(scope) = book.read_scope(capability.holder(), capability)?
+        && let Ok(spec) = scope.genesis_spec_at(Some(known_at))?
     {
         let book_id = book.context().book_id;
         codes.extend(spec.entities.into_iter().map(|entity| {

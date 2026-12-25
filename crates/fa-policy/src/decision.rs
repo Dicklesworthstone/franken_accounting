@@ -79,7 +79,6 @@ pub enum ThresholdCitationError {
         declared: i128,
         recomputed: i128,
     },
-    OverlappingPopulation,
 }
 
 impl fmt::Display for ThresholdCitationError {
@@ -130,10 +129,6 @@ impl fmt::Display for ThresholdCitationError {
             } => write!(
                 f,
                 "cited threshold card declares threshold {declared}, but split-conformal recomputation yields {recomputed}"
-            ),
-            Self::OverlappingPopulation => write!(
-                f,
-                "cited threshold card was calibrated on entries overlapping the tested population"
             ),
         }
     }

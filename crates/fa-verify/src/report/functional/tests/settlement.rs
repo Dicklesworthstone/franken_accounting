@@ -212,19 +212,18 @@ fn component(
         leg(account, side, 1, native, relief),
         leg("1900", !side, 1, native, relief),
     ];
-    if relief != 0 {
-        legs.push(leg("1900", side, 0, relief, relief));
-    }
-    legs.push(leg("1000", !side, 0, cash, cash));
+    let mut push_pair = |code, debit: bool, amount| {
+        legs.push(leg(code, debit, 0, amount, amount));
+        legs.push(leg("1900", !debit, 0, amount, amount));
+    };
+    push_pair("1000", !side, cash);
     let difference = cash - relief;
     if difference != 0 {
-        legs.push(leg(
+        push_pair(
             "7000",
             if difference > 0 { side } else { !side },
-            0,
             difference.abs(),
-            difference.abs(),
-        ));
+        );
     }
     let (identity, digest) = handle(source);
     legs[0].applications.push(Application {
@@ -420,7 +419,8 @@ fn partial_zero_and_final_relief_recompute_remaining_native_and_base() {
     let report = replay_settlements(&records, &rates).unwrap();
     assert_eq!(totals(&report, "1100"), (2, 2));
     assert_eq!(totals(&report, "1000"), (3, 0));
-    assert_eq!(totals(&report, "1900"), (2, 2));
+    // The second payment relieves nothing, so its cash is all gain.
+    assert_eq!(totals(&report, "1900"), (3, 3));
     assert_eq!(totals(&report, "7000"), (0, 1));
     assert_eq!(totals(&report, "4000"), (0, 2));
     assert_eq!(report.entries, 4);
@@ -507,7 +507,9 @@ fn grouped_receivable_and_payable_applications_balance_separately() {
     assert_eq!(totals(&report, "1100"), (110, 110));
     assert_eq!(totals(&report, "2000"), (88, 88));
     assert_eq!(totals(&report, "1000"), (150, 120));
-    assert_eq!(totals(&report, "1900"), (198, 198));
+    // Receipt: relief 110 and gain 40 against cash 150. Payment: cash 120
+    // against relief 88 and loss 32.
+    assert_eq!(totals(&report, "1900"), (270, 270));
     assert_eq!(totals(&report, "7000"), (32, 40));
 }
 
@@ -549,8 +551,9 @@ fn reversal_and_reversal_of_reversal_restore_exact_recorded_relief() {
     assert_eq!(totals(&report, "1000"), (28, 8));
     assert_eq!(totals(&report, "7000"), (2, 7));
     // Every payment and exact undo posts both sides of the conversion
-    // account: 6 + 6 + 6 + 6 + 3 = 27 on each side, with no net balance.
-    assert_eq!(totals(&report, "1900"), (27, 27));
+    // account, relief and gain against the cash: 8 + 8 + 8 + 8 + 4 = 36 on
+    // each side, with no net balance.
+    assert_eq!(totals(&report, "1900"), (36, 36));
 }
 
 #[test]
@@ -629,7 +632,7 @@ fn balanced_but_wrong_carrying_cash_and_component_shapes_refuse() {
             "balanced variant {variant}"
         );
     }
-    for variant in 0..4 {
+    for variant in 0..6 {
         let mut effects = component(&source, 0, "1100", true, 4, 6, 8);
         match variant {
             0 => effects.swap(0, 1),
@@ -637,8 +640,16 @@ fn balanced_but_wrong_carrying_cash_and_component_shapes_refuse() {
                 effects.push(leg("1000", true, 0, 1, 1));
                 effects.push(leg("7000", false, 0, 1, 1));
             }
-            2 => effects[2].leg.code = "5000",
+            2 => effects[3].leg.code = "5000",
             3 => effects[4].leg.code = "1000",
+            4 => effects[5].leg.code = "5000",
+            // The cash and the gain netted against the relief on the
+            // conversion account, instead of a leg for each of them.
+            5 => {
+                effects.remove(5);
+                effects.remove(3);
+                effects.insert(2, leg("1900", false, 0, 6, 6));
+            }
             _ => unreachable!(),
         }
         let mut changed = records.clone();
@@ -968,7 +979,7 @@ fn only_cash_can_name_its_own_dimensions_within_the_item_entity() {
     {
         let (mut records, rates, source) = history(native, base, source_rate, (2, 1));
         let mut effects = component(&source, 0, "1100", true, applied, relief, cash);
-        let cash_ordinal = if relief == 0 { 2 } else { 3 };
+        let cash_ordinal = 2;
         // An omitted entity resolves to the sole declared entity. Recording it
         // explicitly on cash changes the signed tag set but no entity footing.
         effects[cash_ordinal].leg.entity = Some("alpha");
@@ -1723,7 +1734,7 @@ fn migrated_receivables_supply_carrying_value_only_after_finalization() {
     // the imported carrying amount is allowed.
     assert_eq!(totals(&report, "1100"), (110, 110));
     assert_eq!(totals(&report, "1000"), (150, 0));
-    assert_eq!(totals(&report, "1900"), (110, 110));
+    assert_eq!(totals(&report, "1900"), (150, 150));
     assert_eq!(totals(&report, "7000"), (0, 40));
     assert_eq!(totals(&report, "4000"), (0, 110));
     assert_eq!(report.entries, 2);

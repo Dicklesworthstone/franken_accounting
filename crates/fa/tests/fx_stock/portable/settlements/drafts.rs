@@ -168,15 +168,15 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             ("4900".to_string(), realized),
         ]);
         assert_eq!(functional_balances(&mut scratch), expected);
-        let mut expected_deltas = BTreeMap::from([
+        // The settlement moves the conversion account in the base currency even
+        // where nothing is relieved: its two legs cancel, and the row says so.
+        let expected_deltas = BTreeMap::from([
             (("1000", fixture.usd.0), cash),
             (("1200", fixture.eur.0), -(1 + second_amount)),
             (("1299", fixture.eur.0), 1 + second_amount),
+            (("1299", fixture.usd.0), -relief),
             (("4900", fixture.usd.0), realized),
         ]);
-        if relief != 0 {
-            expected_deltas.insert(("1299", fixture.usd.0), -relief);
-        }
         assert_eq!(
             certified
                 .report

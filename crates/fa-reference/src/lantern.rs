@@ -1711,7 +1711,8 @@ pub struct NaivePayrollGhostReport {
     pub same_day_duplicates: Vec<(u128, u32, i128, DateDay, Vec<u128>)>,
     /// Low: `(payee_id, period, unit, amount)` groups with >= 2 distinct dates.
     pub same_period_repeats: Vec<(u128, String, u32, i128, Vec<u128>)>,
-    /// High: shared normalized bank/tax identifier -> sorted distinct payee IDs.
+    /// High: shared normalized bank/tax identifier -> sorted distinct party
+    /// IDs, at least one of them paid.
     pub shared_identifiers: Vec<(String, Vec<u128>)>,
     /// High: payees paid without an Employee party record.
     pub non_employee_payees: Vec<u128>,
@@ -1800,9 +1801,10 @@ pub fn naive_payroll_ghost(
         }
     }
 
-    // 3. Shared bank/tax identifiers across distinct paid parties (High).
-    let mut id_to_payees: BTreeMap<String, BTreeSet<u128>> = BTreeMap::new();
-    let mut any_identifier = false;
+    // 3. Shared bank/tax identifiers across distinct parties (High). One of
+    // them is paid; the other need not be: an employee paid into the account
+    // of a vendor, or of somebody who left, is what this looks for.
+    let mut id_to_parties: BTreeMap<String, BTreeSet<u128>> = BTreeMap::new();
     let mut any_end_date = false;
     for &payee in &paid_payees {
         match parties.get(&payee) {
@@ -1814,29 +1816,24 @@ pub fn naive_payroll_ghost(
                 if meta.end_date.is_some() {
                     any_end_date = true;
                 }
-                if let Some(bank) = meta.bank_account.as_deref().map(str::trim)
-                    && !bank.is_empty()
-                {
-                    any_identifier = true;
-                    id_to_payees
-                        .entry(format!("bank:{}", bank.to_ascii_lowercase()))
-                        .or_default()
-                        .insert(payee);
-                }
-                if let Some(tax) = meta.tax_id.as_deref().map(str::trim)
-                    && !tax.is_empty()
-                {
-                    any_identifier = true;
-                    id_to_payees
-                        .entry(format!("tax:{}", tax.to_ascii_lowercase()))
-                        .or_default()
-                        .insert(payee);
-                }
             }
         }
     }
-    for (ident, owners) in id_to_payees {
-        if owners.len() >= 2 {
+    for (&party, meta) in parties {
+        for (kind, value) in [("bank", &meta.bank_account), ("tax", &meta.tax_id)] {
+            if let Some(value) = value.as_deref().map(str::trim)
+                && !value.is_empty()
+            {
+                id_to_parties
+                    .entry(format!("{kind}:{}", value.to_ascii_lowercase()))
+                    .or_default()
+                    .insert(party);
+            }
+        }
+    }
+    let any_identifier = !paid_payees.is_empty() && !id_to_parties.is_empty();
+    for (ident, owners) in id_to_parties {
+        if owners.len() >= 2 && !owners.is_disjoint(&paid_payees) {
             out.shared_identifiers
                 .push((ident, owners.into_iter().collect()));
         }

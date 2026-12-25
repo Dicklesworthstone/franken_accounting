@@ -76,7 +76,7 @@ use bound_admission::{
     OPERATOR_PLAN_GUIDANCE, admit_bound_command, admit_bound_files, admit_daemon_files,
     bound_scope_refusal, check_flags, close_task_plan_only, closing_draft_only, commit_grants,
     draft_preview_only, gate_from_argv, host_path_arguments, operator_command, period_plan_only,
-    post_plan_only, quoted_argument,
+    post_plan_only, quoted_argument, refuse_chosen_program,
 };
 pub use bound_admission::{bound_command_admissible, bound_command_ops};
 pub(crate) use bound_admission::{
@@ -2333,6 +2333,7 @@ fn dispatch_expanded(
     if !admitted {
         admit_bound_command(ctx, verb, args)?;
     }
+    refuse_chosen_program(ctx, args)?;
     // A files root grants no authority over member books. An explicit
     // request for the underlying FX plan also needs host authority,
     // regardless of its destination. Deny it before opening a cold group

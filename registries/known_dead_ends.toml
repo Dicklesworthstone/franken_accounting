@@ -126,13 +126,13 @@ state_description = "A retired principal signing key cannot be reactivated or si
 plan_section = "§14.2"
 
 [[known_dead_end]]
-id = "unvalued_fx_blocks_functional_statements"
-task = "trial_balance_and_statements"
+id = "unvalued_fx_blocks_year_close"
+task = "close_year"
 accepted_state = "Foreign-currency entry posted without base valuation"
 shape = "euro_without_a_rate"
 owner_bead = "fa-r8zg.32"
 expires_on = "2027-01-31"
-reproduction_summary = "Foreign entry without rate -> functional trial balance and statements refused"
+reproduction_summary = "Foreign entry without rate -> fa close year-end refused, and the functional trial balance and statements after it"
 
 [[known_dead_end]]
 id = "bank_wording_mismatch_blocks_reconciliation"
@@ -144,13 +144,31 @@ expires_on = "2027-01-31"
 reproduction_summary = "Statement line with different memo or batch deposit -> no matching route"
 
 [[known_dead_end]]
-id = "capability_event_breaks_offline_trace_and_procedure"
+id = "replaced_entry_keeps_a_procedure_in_the_book"
 task = "verify_trace_and_procedure_offline"
-accepted_state = "Capability issue/revoke or principal key event in traced range"
-shape = "capability_issued"
-owner_bead = "fa-r8zg.29"
+accepted_state = "Entry corrected with fa replace, and no later entry that refers to the correction"
+shape = "replaced"
+owner_bead = "fa-trhi"
 expires_on = "2027-01-31"
-reproduction_summary = "PolicyControl entry in range -> fa-verify report exits 8 on trace and procedure"
+reproduction_summary = "fa replace, fa procedure run --certify, fa bundle produce -> refused until the correction is reversed, replaced or paid"
+
+[[known_dead_end]]
+id = "quantity_unit_registered_in_the_traced_range"
+task = "verify_trace_and_procedure_offline"
+accepted_state = "A new version of a quantity unit, registered between the two statements"
+shape = "hour_version_later"
+owner_bead = "fa-caud"
+expires_on = "2027-01-31"
+reproduction_summary = "fa unit version HOUR (or fa unit add), then fa statement trace --before an earlier sequence -> refused, units differ"
+
+[[known_dead_end]]
+id = "currency_unit_registered_in_the_traced_range"
+task = "verify_trace_and_procedure_offline"
+accepted_state = "A new version of a currency, registered between the two statements"
+shape = "pound_version_later"
+owner_bead = "fa-caud"
+expires_on = "2027-01-31"
+reproduction_summary = "fa unit version GBP, then fa statement trace --before an earlier sequence -> refused, units differ"
 
 [[known_dead_end]]
 id = "early_closed_month_reopen_workflow"

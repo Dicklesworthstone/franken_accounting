@@ -528,13 +528,34 @@ fn impairment_respreads_the_rest_and_reverses_only_under_ifrs() {
     );
 }
 
-/// Equipment, its accumulated depreciation and the land become summaries. Their
-/// amounts still tie to the register, and the land is still listed.
+/// Once the press is scrapped, the equipment, its accumulated depreciation and
+/// the land become summaries. The retired asset still ties to its two
+/// accounts, and the land is still listed with what it holds.
 #[test]
 fn asset_accounts_that_became_summaries_stay_in_the_register_reconciliation() {
     let mut b = AssetBook::new(9);
     let sched = b.buy_and_schedule("press-09", 1_000_000, 100_000, 12, "p9");
     b.depreciate(sched.entry, 1, "dep-1");
+    // A schedule still in use keeps its accounts posting leaves (fa-udh9).
+    let scrapped = DateDay::from_ymd(2026, 2, 10).expect("feb 10");
+    let template = b.template(scrapped, None, b"scrap-press-09");
+    let request = AssetDisposalRequest {
+        schedule: sched.entry,
+        kind: AssetDisposalKind::Scrap,
+        disposal_date: scrapped,
+        final_period: FinalPeriodConvention::None,
+        fraction: AssetFraction::FULL,
+        proceeds: Amount::new(b.usd, 0),
+        proceeds_account: None,
+        gain_loss_account: b.gain_loss,
+        rounding_law: RoundingLaw::HalfEven,
+        replacement_asset_account: None,
+    };
+    let scrap = prepare_asset_disposal(&b.db, &b.ctx(), &b.book, &b.cap(), &request, &template)
+        .expect("kernel")
+        .expect("scrap prepared");
+    b.post_entry(scrap.proposal(template).expect("proposal"))
+        .expect("post the scrap");
     let mut land = b.template(
         DateDay::from_ymd(2026, 6, 1).expect("jun 1"),
         None,
@@ -562,6 +583,12 @@ fn asset_accounts_that_became_summaries_stay_in_the_register_reconciliation() {
             .iter()
             .any(|a| a.account_code == "1510" && a.ledger_balance.mantissa == 5_000_000)
     );
+    let tied: Vec<_> = expected
+        .account_ties
+        .iter()
+        .map(|tie| (tie.account_code.as_str(), tie.ledger_balance.mantissa))
+        .collect();
+    assert_eq!(tied, [("1500", 0), ("1590", 0)]);
     for code in ["1500", "1510", "1590"] {
         b.promote(code);
     }
@@ -1209,6 +1236,30 @@ mod disposal_assets_fixture {
                 .expect("schedule created")
         }
 
+        pub(super) fn assign_role(&mut self, code: &str, role: &str) {
+            let ctx = self.ctx();
+            let cap = self.schema_cap();
+            let description = self.seal("assign role", 34);
+            let spec = fa_journal::AccountRoleSpec {
+                account: account_vid(self.book.book_id, code),
+                role: role.into(),
+                assigned: true,
+            };
+            self.runtime
+                .block_on(fa_journal::record_account_role(
+                    &mut self.db,
+                    &ctx,
+                    &self.book,
+                    &spec,
+                    PRINCIPAL,
+                    format!("role:{code}:{role}").as_bytes(),
+                    description,
+                    &cap,
+                ))
+                .expect("kernel")
+                .expect("role assigned");
+        }
+
         /// The account becomes a summary at the end of the year.
         pub(super) fn promote(&mut self, code: &str) {
             let day = Self::period_end_day(12);
@@ -1309,7 +1360,7 @@ fn reconcile_asset_register_counts_resolution_and_ignores_unfinalized_migration(
     };
     use fa_money::{Amount, Side, UnitRegistry};
     use fa_policy::Capability;
-    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fa_time::{DateDay, FiscalCalendar, PeriodState, PeriodTransition};
     use fgdb::DatabaseKeys;
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
@@ -1340,10 +1391,26 @@ fn reconcile_asset_register_counts_resolution_and_ignores_unfinalized_migration(
             .unwrap()
             .unwrap();
     assert!(before_res.tied());
+    // Nothing says yet what account `1000` holds, so the list names it. Its
+    // role settles that, and the hold on Land still does not count.
+    assert_eq!(
+        before_res
+            .unscheduled_assets
+            .iter()
+            .map(|a| (a.account_code.as_str(), a.ledger_balance.mantissa))
+            .collect::<Vec<_>>(),
+        [("1000", -120_000)]
+    );
+    h.assign_role("1000", "cash");
+    let before_res =
+        reconcile_asset_register(&h.db, &h.ctx(), &h.book, &h.cap(), h.db.frontier().unwrap())
+            .unwrap()
+            .unwrap();
     assert!(
         before_res.unscheduled_assets.is_empty(),
         "unresolved Pending hold must not enter ledger balances"
     );
+    assert_eq!(before_res.total_unscheduled_cost.mantissa, 0);
 
     let mut res = h.template(jan15, Some("FY2026-P01"), b"land-resolve");
     res.class = EntryClass::RESOLUTION;
@@ -1488,6 +1555,71 @@ fn reconcile_asset_register_counts_resolution_and_ignores_unfinalized_migration(
         ))
         .unwrap()
         .unwrap();
+    // A migration run posts into the opening period only once it is Locked,
+    // and two approvers cite exactly the Lock this commits.
+    for (step, transition) in [
+        PeriodTransition::Open,
+        PeriodTransition::SoftClose,
+        PeriodTransition::Close,
+        PeriodTransition::Lock,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("opening-{step}");
+        let approvals: Vec<_> = if transition == PeriodTransition::Lock {
+            let digest = fa_journal::period::transition_proposal(
+                &book,
+                &fa_journal::policy::calendar_period(&book, "FY2026-OPEN").unwrap(),
+                PeriodState::Closed,
+                PeriodState::Locked,
+                p,
+                1,
+                key.as_bytes(),
+                seal("opening", 7),
+            )
+            .proposal_digest()
+            .unwrap();
+            [&appr1, &appr2]
+                .into_iter()
+                .map(|approver| {
+                    runtime
+                        .block_on(signed_approval::approve(
+                            &mut db,
+                            &ctx,
+                            &book,
+                            fa_journal::policy::ApprovalRequest {
+                                capability: approver.clone(),
+                                approved_proposal_digest: digest,
+                                role: 1,
+                            },
+                            None,
+                        ))
+                        .unwrap()
+                        .unwrap()
+                        .approval()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        runtime
+            .block_on(fa_journal::period::transition_period(
+                &mut db,
+                &ctx,
+                &book,
+                "FY2026-OPEN",
+                transition,
+                p,
+                1,
+                key.as_bytes(),
+                seal("opening", 7),
+                &cap,
+                &approvals,
+            ))
+            .unwrap()
+            .unwrap();
+    }
     let tb_doc = fa_journal::evidence::Document {
         book_id,
         kind: 1,

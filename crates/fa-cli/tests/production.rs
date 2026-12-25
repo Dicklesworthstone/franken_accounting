@@ -1589,11 +1589,59 @@ fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
     assert_eq!(text(data(&acc_v), "status"), "verified");
     assert_eq!(rows(data(&acc_v), "states").len(), 2);
 
-    // 3. Produce the totals-only bundle against the new minor-1 checkpoint and
-    //    verify it offline with standalone `fa-verify`, proving zero out-of-scope
-    //    accounts/text appear in the bundle bytes!
+    // 3. No clock record precedes that checkpoint, so nothing in it shows that
+    //    the day is over. A recipient would reject the bundle: the producer
+    //    refuses first, writes no file and names the way there.
     let out_bundle = f.path("totals-1000.fab");
     let out_receipt = f.path("totals-1000.receipt");
+    let not_over = |balance: &str, state: &str| {
+        let err = refused(
+            &f.book,
+            &[
+                "bundle",
+                "produce",
+                "--totals-only",
+                "--balance",
+                balance,
+                "--state",
+                state,
+                "--out",
+                &out_bundle,
+                "--receipt-out",
+                &out_receipt,
+            ],
+            3,
+            fa_notary::code::TOTALS_DAY_NOT_OVER,
+        );
+        assert!(!std::path::Path::new(&out_bundle).exists());
+        assert!(!std::path::Path::new(&out_receipt).exists());
+        (
+            text(data(&err), "message").to_string(),
+            text(data(&err), "fix").to_string(),
+        )
+    };
+    let (msg, fix) = not_over("1000:USD:2026-01-31", &minor1_oid);
+    assert!(msg.contains("2026-01-31"), "{msg}");
+    assert!(msg.contains("no clock record precedes"), "{msg}");
+    assert!(
+        fix.contains("`fa sweep now`") && fix.contains("`fa checkpoint create --grant witness`"),
+        "{fix}"
+    );
+
+    // Following it: record the clock, then sign a checkpoint that carries it.
+    ok(&f.book, &["sweep", "now"]);
+    let clocked_cp = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let clocked_oid = text(data(&clocked_cp), "oid").to_string();
+    // The record speaks for the days it lies behind, never for one to come.
+    let (msg, _) = not_over("1000:USD:2099-01-31", &clocked_oid);
+    assert!(
+        msg.contains("2099-01-31") && msg.contains("the last clock record"),
+        "{msg}"
+    );
+
+    // 4. Produce the totals-only bundle against that checkpoint and verify it
+    //    offline with standalone `fa-verify`, proving zero out-of-scope
+    //    accounts/text appear in the bundle bytes!
     let produced = ok(
         &f.book,
         &[
@@ -1603,7 +1651,7 @@ fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
             "--balance",
             "1000:USD:2026-01-31",
             "--state",
-            &minor1_oid,
+            &clocked_oid,
             "--out",
             &out_bundle,
             "--receipt-out",
@@ -1631,17 +1679,44 @@ fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
         "out-of-scope account name leaked into totals-only bundle"
     );
 
-    let verified = fa_verify::totals::verify_totals_bundle(
-        &bundle_bytes,
-        &[pk_bytes],
-        &fa_verify::totals::TotalsBundleExpectation {
-            account_code: "1000".into(),
-            unit_code: "USD".into(),
-            day: fa_time::DateDay::from_ymd(2026, 1, 31).unwrap().0,
-            utc_offset_seconds: None,
-        },
-    )
-    .expect("offline fa-verify must accept totals-only bundle");
-    assert_eq!(verified.balance.debits, Some(62_500));
-    assert_eq!(verified.balance.credits, Some(0));
+    let balance_of = |bundle_bytes: &[u8]| {
+        fa_verify::totals::verify_totals_bundle(
+            bundle_bytes,
+            &[pk_bytes],
+            &fa_verify::totals::TotalsBundleExpectation {
+                account_code: "1000".into(),
+                unit_code: "USD".into(),
+                day: fa_time::DateDay::from_ymd(2026, 1, 31).unwrap().0,
+                utc_offset_seconds: None,
+            },
+        )
+        .expect("offline fa-verify must accept totals-only bundle")
+        .balance
+    };
+    // The balance is proved; how much moved to reach it stays hidden until the
+    // producer discloses it with --with-movements.
+    let balance = balance_of(&bundle_bytes);
+    assert_eq!(balance.net, 62_500);
+    assert_eq!((balance.debits, balance.credits), (None, None));
+    let with_movements = f.path("totals-1000-movements.fab");
+    ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--totals-only",
+            "--balance",
+            "1000:USD:2026-01-31",
+            "--with-movements",
+            "--state",
+            &clocked_oid,
+            "--out",
+            &with_movements,
+            "--receipt-out",
+            &f.path("totals-1000-movements.receipt"),
+        ],
+    );
+    let balance = balance_of(&std::fs::read(&with_movements).expect("read totals bundle"));
+    assert_eq!(balance.net, 62_500);
+    assert_eq!((balance.debits, balance.credits), (Some(62_500), Some(0)));
 }

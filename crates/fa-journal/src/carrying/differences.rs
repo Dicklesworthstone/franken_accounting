@@ -1,4 +1,11 @@
-//! The explicit version-2 cash/difference profile of the carrying laws.
+//! The complete effect vector of one foreign settlement component (plan §5.2).
+//!
+//! The applied item and its foreign conversion leg carry the retained relief.
+//! Every functional-currency effect after them (the actual cash, realized FX,
+//! then each typed difference of the version-2 profile) is an economic leg
+//! followed by an equal and opposite leg on the conversion account. A plain
+//! settlement is the same vector without typed differences.
+//!
 //! Retained source relief and the Settlement quote remain independent inputs;
 //! a fee or discount never becomes a caller-authored realized-FX plug.
 
@@ -310,6 +317,94 @@ fn quote(
     Ok(quote)
 }
 
+/// The gross consideration a request's cash and declared differences come to.
+pub(super) fn accounted_for(
+    request: &FxSettlementRequest,
+    applying_side: Side,
+    differences: &[FxSettlementDifference],
+) -> Result<Amount, Refusal> {
+    quote(
+        request.settlement_amount,
+        applying_side,
+        differences
+            .iter()
+            .map(|difference| (difference.kind, difference.amount)),
+    )
+}
+
+/// The refusal of cash that misses the retained quote. It names every amount
+/// and the reasons that could explain this one. `book` is absent for a
+/// confined draft, whose caller may read neither the Rate document nor the
+/// item's open amount: that refusal names none of them.
+pub(super) fn unexplained(
+    book: Option<&BookContext>,
+    request: &FxSettlementRequest,
+    applying_side: Side,
+    accounted: Amount,
+    quoted: Amount,
+    open: Amount,
+) -> Refusal {
+    const WHERE: &str = "on receipt and payment, \"differences\" under \"fx\" in an entry file; the realized exchange result is never declared, it follows from the rate and the item";
+    let Some(book) = book else {
+        return Refusal {
+            fix: format!(
+                "correct the cash amount, or declare what explains it with --difference 'kind=<Discount|Writeoff|BankCharge> account=<code> amount=<amount>' {WHERE}"
+            ),
+            ..invalid(
+                "the cash and its declared differences do not come to the applied amount at the retained Settlement rate; an unexplained difference is not a plug",
+            )
+        };
+    };
+    let shown = |amount: Amount| book.shown(amount.unit, amount.mantissa);
+    let short = accounted.mantissa < quoted.mantissa;
+    let gap = if short {
+        quoted.checked_sub(accounted)
+    } else {
+        accounted.checked_sub(quoted)
+    };
+    let Ok(gap) = gap.map(shown) else {
+        return invalid(format!(
+            "the cash must be in {}, the currency the item is carried in",
+            book.unit_code(quoted.unit)
+        ));
+    };
+    let cash = if accounted == request.settlement_amount {
+        format!("the cash is {}", shown(accounted))
+    } else {
+        format!(
+            "the cash of {} with its declared differences comes to {}",
+            shown(request.settlement_amount),
+            shown(accounted)
+        )
+    };
+    let reasons = match (applying_side, short) {
+        (Side::Credit, true) => Some("<Discount|Writeoff|BankCharge>"),
+        (Side::Debit, true) => Some("<Discount|Writeoff>"),
+        (Side::Debit, false) => Some("BankCharge"),
+        (Side::Credit, false) => None,
+    };
+    let fix = match reasons {
+        Some(reasons) => format!(
+            "correct the cash amount, or declare the {gap} with --difference 'kind={reasons} account=<code> amount=\"{gap}\"' {WHERE}"
+        ),
+        None => format!(
+            "check the cash, the applied amount and the Rate document; a customer's {gap} beyond this item is a receipt of its own"
+        ),
+    };
+    Refusal {
+        fix,
+        ..invalid(format!(
+            "{} at the retained Settlement rate is {}, but {cash}; the difference of {gap} is unexplained, and {} is open on this item",
+            shown(request.amount),
+            shown(quoted),
+            shown(open),
+        ))
+    }
+    .at("entry", format!("{:032x}", request.target.vid.0))
+    .at("ordinal", u64::from(request.target_ordinal))
+    .at("open", shown(open))
+}
+
 fn base_leg(source: &LegPayload, side: Side, account: VId, amount: Amount) -> LegPayload {
     let mut leg = LegPayload::simple(side, account, amount);
     leg.base_amount = Some(amount);
@@ -321,31 +416,15 @@ pub(super) fn apply(
     proposal: &mut EntryPayload,
     request: &FxSettlementRequest,
     differences: &[FxSettlementDifference],
-    historical: Amount,
-    quoted: Amount,
 ) -> Result<(), Refusal> {
     if differences.is_empty() {
         return Ok(());
     }
-    validate_request_differences(request, differences)?;
     let source = proposal
         .legs
         .first()
         .cloned()
         .ok_or_else(|| invalid("settlement source is absent"))?;
-    if request.settlement_amount.unit != historical.unit
-        || quote(
-            request.settlement_amount,
-            source.side,
-            differences
-                .iter()
-                .map(|difference| (difference.kind, difference.amount)),
-        )? != quoted
-    {
-        return Err(invalid(
-            "actual cash and every explicit difference must reproduce the retained gross Settlement quote exactly",
-        ));
-    }
     if differences
         .iter()
         .any(|difference| difference.account == source.account_ref)
@@ -354,46 +433,15 @@ pub(super) fn apply(
             "FX differences cannot post to their source open-item account",
         ));
     }
-    let conversion = proposal
-        .legs
-        .get(1)
-        .cloned()
-        .ok_or_else(|| invalid("foreign conversion is absent"))?;
-    let mut legs = vec![source.clone(), conversion];
-    let mut push_pair = |side, account, amount| {
-        legs.push(base_leg(&source, side, account, amount));
-        legs.push(base_leg(
-            &source,
-            side.flipped(),
-            request.conversion_account,
-            amount,
-        ));
-    };
-    push_pair(
-        source.side.flipped(),
-        request.settlement_account,
-        request.settlement_amount,
-    );
-    let delta = quoted
-        .mantissa
-        .checked_sub(historical.mantissa)
-        .ok_or_else(|| invalid("realized FX difference overflow"))?;
-    if delta != 0 {
-        let side = if delta > 0 {
-            source.side
-        } else {
-            source.side.flipped()
-        };
-        push_pair(
-            side,
-            request.realized_fx_account,
-            Amount::new(
-                historical.unit,
-                delta
-                    .checked_abs()
-                    .ok_or_else(|| invalid("realized FX magnitude overflow"))?,
-            ),
-        );
+    // The planned vector already pairs the gross quote and the realized FX
+    // derived from it. Only the cash pair changes to what was really paid.
+    let mut legs = std::mem::take(&mut proposal.legs);
+    for leg in legs
+        .get_mut(2..4)
+        .ok_or_else(|| invalid("FX settlement cash is absent"))?
+    {
+        leg.amount = request.settlement_amount;
+        leg.base_amount = Some(request.settlement_amount);
     }
     let mut bindings = Vec::with_capacity(differences.len());
     for difference in differences {
@@ -483,19 +531,27 @@ pub(crate) fn bound_terms(
     Ok(terms)
 }
 
+fn declared(component: Option<&FxSettlementComponent>) -> &[ApplicationDifference] {
+    component.map_or(&[], |component| component.differences.as_slice())
+}
+
+/// The gross Settlement quote that one component's cash and typed
+/// differences add up to; `start` is its applying leg's ordinal in the entry.
+/// Without typed differences the cash is the quote.
 pub(super) fn quoted_effects(
     legs: &[LegPayload],
-    component: &FxSettlementComponent,
+    start: usize,
+    component: Option<&FxSettlementComponent>,
 ) -> Result<Amount, Refusal> {
-    let start = usize::from(component.applying_ordinal);
+    let differences = declared(component);
     let source = legs
         .first()
         .ok_or_else(|| invalid("FX settlement source is absent"))?;
     let cash = legs
         .get(2)
         .ok_or_else(|| invalid("FX settlement cash is absent"))?;
-    let mut values = Vec::with_capacity(component.differences.len());
-    for difference in &component.differences {
+    let mut values = Vec::with_capacity(differences.len());
+    for difference in differences {
         let ordinal = usize::from(difference.leg_ordinal)
             .checked_sub(start)
             .ok_or_else(|| invalid("FX difference ordinal precedes its source"))?;
@@ -507,30 +563,35 @@ pub(super) fn quoted_effects(
     quote(cash.amount, source.side, values.into_iter())
 }
 
-/// Check every leg against independently derived historical relief and gross
-/// quote. No search for a plausible conversion subset can hide extra effects.
+/// Check every leg of one component against independently derived historical
+/// relief and gross quote; `start` is its applying leg's ordinal in the
+/// entry. The whole ordered vector is accounted for: no search for a
+/// plausible conversion subset can hide extra effects.
 pub(crate) fn check_component(
     legs: &[LegPayload],
-    component: &FxSettlementComponent,
+    start: usize,
+    component: Option<&FxSettlementComponent>,
     historical: Amount,
     quoted: Amount,
 ) -> Result<(), Refusal> {
-    if legs.len() < 6 || component.differences.is_empty() {
+    let differences = declared(component);
+    let [source, foreign_conversion, cash, _, ..] = legs else {
         return Err(invalid(
-            "explicit FX differences require their complete paired component",
+            "an FX settlement component is its applied foreign leg and that leg's conversion, then its cash and that cash's conversion; realized FX and each typed difference follow as further pairs",
         ));
-    }
-    let source = &legs[0];
-    let foreign_conversion = &legs[1];
-    let cash = &legs[2];
+    };
+    let [application] = source.settles.as_slice() else {
+        return Err(invalid(
+            "an FX settlement component starts with its single applied foreign leg",
+        ));
+    };
     if historical.mantissa < 0
         || quoted.unit != historical.unit
         || quoted.mantissa <= 0
         || source.amount.unit == historical.unit
         || source.amount.mantissa <= 0
         || source.base_amount != Some(historical)
-        || source.settles.len() != 1
-        || source.settles[0].amount != source.amount
+        || application.amount != source.amount
         || foreign_conversion.side != source.side.flipped()
         || foreign_conversion.amount != source.amount
         || foreign_conversion.base_amount != Some(historical)
@@ -544,13 +605,17 @@ pub(crate) fn check_component(
         ])
         .len()
             != 3
-        || legs
-            .iter()
-            .any(|leg| leg.dimension_set != source.dimension_set)
+        // Plain cash keeps the dimensions its own line declares, and its
+        // conversion leg follows the item like every other leg. Next to
+        // typed differences the cash belongs to the item's dimensions too.
+        || legs.iter().enumerate().any(|(ordinal, leg)| {
+            (ordinal != 2 || !differences.is_empty())
+                && leg.dimension_set != source.dimension_set
+        })
         || legs.iter().skip(1).any(|leg| !leg.settles.is_empty())
     {
         return Err(invalid(
-            "FX net-cash core does not reproduce its applied source, historical relief, exact dimensions and distinct routes",
+            "FX settlement core does not reproduce its applied source, historical relief, cash, exact dimensions and distinct routes",
         ));
     }
     let conversion_account = foreign_conversion.account_ref;
@@ -607,8 +672,8 @@ pub(crate) fn check_component(
         )?;
         cursor += 2;
     }
-    for difference in &component.differences {
-        if usize::from(difference.leg_ordinal) != usize::from(component.applying_ordinal) + cursor {
+    for difference in differences {
+        if usize::from(difference.leg_ordinal) != start + cursor {
             return Err(invalid(
                 "FX differences must identify every remaining economic pair in exact order",
             ));
@@ -628,7 +693,7 @@ pub(crate) fn check_component(
         )?;
         cursor += 2;
     }
-    if cursor != legs.len() || quoted_effects(legs, component)? != quoted {
+    if cursor != legs.len() || quoted_effects(legs, start, component)? != quoted {
         return Err(invalid(
             "actual cash and every typed difference must exactly reproduce gross quote; no undeclared effect remains",
         ));

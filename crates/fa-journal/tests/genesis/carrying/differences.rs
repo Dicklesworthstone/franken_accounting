@@ -117,6 +117,44 @@ fn typed_foreign_receipt_and_payment_separate_cash_reductions_fees_and_realized_
             },
         );
         let before = f.h.db.frontier().unwrap();
+        // One cent off the quote is refused with the gap and the open amount,
+        // and offers only the kinds that can explain it in that direction. No
+        // kind explains a receipt above its quote.
+        for (off, offered) in if payment {
+            [
+                (-1, Some("kind=<Discount|Writeoff> ")),
+                (1, Some("kind=BankCharge ")),
+            ]
+        } else {
+            [
+                (-1, Some("kind=<Discount|Writeoff|BankCharge> ")),
+                (1, None),
+            ]
+        } {
+            let mut bad = input.clone();
+            bad.settlement.settlement_amount.mantissa += off;
+            let refused = prepare(&f, &bad, b"unexplained-cash").unwrap_err();
+            let gap = f.h.book.shown(f.h.usd, 1);
+            let open = f.h.book.shown(f.foreign, 100);
+            assert_eq!(refused.code, "FA-REF-071", "{refused}");
+            assert!(
+                refused
+                    .message
+                    .contains(&format!("the difference of {gap} is unexplained"))
+                    && refused
+                        .message
+                        .contains(&format!("{open} is open on this item")),
+                "{refused}"
+            );
+            match offered {
+                Some(kinds) => assert!(
+                    refused.fix.contains(kinds)
+                        && refused.fix.contains(&format!("amount=\"{gap}\"")),
+                    "{refused}"
+                ),
+                None => assert!(!refused.fix.contains("--difference"), "{refused}"),
+            }
+        }
         let prepared = prepare(&f, &input, b"net-cash-settlement").unwrap();
         assert_eq!(prepared.historical_base_relief().mantissa, 105);
         assert_eq!(prepared.base_relief().mantissa, 105);
@@ -456,6 +494,32 @@ fn confined_fx_differences_admit_every_declared_route_before_source_reads_and_pr
         let admission = fa_journal::draft::admit_sources(&f.h.db, &f.h.book, &permitted, name)
             .unwrap()
             .unwrap();
+        // This caller may not read the book. Its refusals say what to change
+        // and name neither the retained rate's quote nor the open amount.
+        let mut wrong_cash = input.clone();
+        wrong_cash.settlement.settlement_amount.mantissa += 1;
+        let mut too_much = input.clone();
+        too_much.settlement.amount.mantissa = 4;
+        for bad in [wrong_cash, too_much] {
+            let refused = fa_journal::carrying::prepare_fx_settlement_with_differences_in_draft(
+                &mut f.h.db,
+                &cx,
+                &f.h.book,
+                &admission,
+                &bad,
+                template.clone(),
+                &mut budget,
+            )
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(refused.code, "FA-REF-071", "{refused}");
+            assert!(
+                !refused.message.contains(|c: char| c.is_ascii_digit())
+                    && !refused.fix.contains(|c: char| c.is_ascii_digit())
+                    && refused.detail.is_none(),
+                "{refused}"
+            );
+        }
         let proposal = fa_journal::carrying::prepare_fx_settlement_with_differences_in_draft(
             &mut f.h.db,
             &cx,

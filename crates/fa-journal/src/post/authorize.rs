@@ -574,6 +574,34 @@ pub(crate) fn authorize_effects<V: asupersync::fs::Vfs + Clone>(
     )
 }
 
+/// The amounts a capability's ceilings bound, each with its leg's ordinal:
+/// every leg's own amount and, under the carrying settlement laws, the
+/// functional value at which a foreign leg relieves its item. No
+/// functional-currency leg repeats that value, so a token limited to less
+/// than the relieved carrying value must meet it here.
+fn ceiling_amounts(proposal: &EntryPayload) -> Vec<(usize, (fa_money::UnitId, i128))> {
+    let relieves = proposal.base_totals.as_ref().is_some_and(|totals| {
+        matches!(
+            crate::fx::FxLawId::from_oid(&totals.fx_law_oid),
+            Some(
+                crate::fx::FxLawId::SettlementCarryingBasis
+                    | crate::fx::FxLawId::SettlementAllocatedCarrying
+            )
+        )
+    });
+    let mut amounts = Vec::with_capacity(proposal.legs.len());
+    for (ordinal, leg) in proposal.legs.iter().enumerate() {
+        amounts.push((ordinal, (leg.amount.unit, leg.amount.mantissa)));
+        if relieves
+            && let Some(base) = leg.base_amount
+            && base.unit != leg.amount.unit
+        {
+            amounts.push((ordinal, (base.unit, base.mantissa)));
+        }
+    }
+    amounts
+}
+
 /// Only a private draft admission token substitutes its verified logical
 /// branch for the proposal's eventual trunk destination. It grants neither a
 /// new capability nor any exception to the other posting laws.
@@ -586,17 +614,14 @@ pub(crate) fn authorize_effects_in_branch<V: asupersync::fs::Vfs + Clone>(
     planning: bool,
     branch: Id128,
 ) -> Outcome<Option<fa_policy::AccountScope>> {
-    let explicit: Vec<(fa_money::UnitId, i128)> = proposal
-        .legs
-        .iter()
-        .map(|leg| (leg.amount.unit, leg.amount.mantissa))
-        .collect();
+    let (ordinals, explicit): (Vec<usize>, Vec<(fa_money::UnitId, i128)>) =
+        ceiling_amounts(proposal).into_iter().unzip();
     let admit_base = if planning {
         fa_policy::admit_base_for_plan
     } else {
         fa_policy::admit_base_for_post
     };
-    if let Err(denial) = admit_base(
+    if let Err(mut denial) = admit_base(
         capability,
         &fa_policy::Intent {
             principal,
@@ -606,6 +631,12 @@ pub(crate) fn authorize_effects_in_branch<V: asupersync::fs::Vfs + Clone>(
             legs: &explicit,
         },
     ) {
+        if let fa_policy::Denial::CeilingExceeded { leg, .. }
+        | fa_policy::Denial::UnboundedUnit { leg, .. } = &mut denial
+            && let Some(ordinal) = ordinals.get(*leg)
+        {
+            *leg = *ordinal;
+        }
         return Ok(Err(policy::refusal_in(book, &denial)));
     }
     if let Err(denial) = fa_policy::require_class(capability, Some(proposal.class)) {

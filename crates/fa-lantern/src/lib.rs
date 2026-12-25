@@ -199,6 +199,15 @@ pub enum LanternError {
         missing: Vec<String>,
         add: Vec<String>,
     },
+    /// The cited threshold card was calibrated on an entry this run tests,
+    /// so the error bound it measured does not hold here. The request is
+    /// well formed; what the book holds rules the card out.
+    CalibrationOverlap {
+        procedure: String,
+        parameter: String,
+        /// The first such entry in the snapshot.
+        entry: VId,
+    },
 }
 
 /// The account role each role-selected procedure draws its population from
@@ -271,6 +280,13 @@ impl LanternError {
             Self::RoleUnassigned { role, .. } => Some(format!(
                 "fa chart role <account> {role} assigns the role to each account it describes (fa chart roles lists what is assigned)"
             )),
+            Self::CalibrationOverlap {
+                procedure,
+                parameter,
+                ..
+            } => Some(format!(
+                "run it with the registered threshold, `fa procedure run {procedure}`, or cite a card calibrated on entries this run does not test: `fa procedure calibrate {procedure} --parameter {parameter} --file <calibration.json> --output <new-file>`"
+            )),
             _ => None,
         }
     }
@@ -332,6 +348,13 @@ impl fmt::Display for LanternError {
             Self::RoleUnassigned { procedure, role } => write!(
                 f,
                 "procedure `{procedure}` selects the accounts holding role `{role}`, and no account holds it; nothing was tested"
+            ),
+            Self::CalibrationOverlap {
+                procedure, entry, ..
+            } => write!(
+                f,
+                "the threshold card cited for `{procedure}` was calibrated on entries overlapping the tested population, among them {:032x}, so its error bound does not hold for this run",
+                entry.0
             ),
         }
     }
@@ -1569,6 +1592,7 @@ fn evaluate(
             Ok(_) => {}
             Err(LanternError::Parameter { name, .. })
                 if inputs.iter().any(|(input, _)| *input == name) => {}
+            Err(LanternError::Register(RegisterError::Missing(_))) if !inputs.is_empty() => {}
             Err(err) => return Err(err),
         }
         (Vec::new(), ProcedureDetail::None)
@@ -1644,12 +1668,7 @@ fn evaluate(
     let policy_oid = fa_policy::Steward::embedded()?.policy_oid;
     let (decision_card, calibration) = match threshold_card {
         Some(card) => {
-            card.check_disjoint_from_snapshot(snapshot)
-                .map_err(|e| LanternError::Parameter {
-                    procedure: row.id.clone(),
-                    name: "threshold_card".into(),
-                    message: e.to_string(),
-                })?;
+            card.check_disjoint_from_snapshot(&row.id, snapshot)?;
             let cited = card.to_cited()?;
             let dc = fa_policy::decide_lantern_threshold_with_card(
                 Some(policy_oid),
@@ -3134,7 +3153,13 @@ mod tests {
         )
         .expect_err("overlapping calibration entry must be refused");
         assert!(
-            overlap_err.to_string().contains("overlapping"),
+            matches!(
+                &overlap_err,
+                LanternError::CalibrationOverlap { procedure, parameter, entry }
+                    if procedure == jet::RoundAmounts::ID
+                        && parameter == "round_power"
+                        && *entry == snapshot.entries[0].vid
+            ),
             "{overlap_err}"
         );
 

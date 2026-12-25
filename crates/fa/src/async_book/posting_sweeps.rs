@@ -784,6 +784,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Rehearse one chunk of a run before its approvals; nothing is published.
+    pub async fn rehearse_migration_chunk(
+        &mut self,
+        cx: &PurposeContexts,
+        proposal: fa_model::EntryPayload,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        cx.txn().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::rehearse_chunk(
+            &mut self.db,
+            cx,
+            &self.context,
+            proposal,
+            capability.clone(),
+            Some(&mut self.carried),
+        )
+        .await?)
+    }
+
     pub async fn transition_migration_run(
         &mut self,
         cx: &PurposeContexts,

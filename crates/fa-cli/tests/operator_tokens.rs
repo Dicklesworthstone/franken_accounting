@@ -445,7 +445,7 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
         (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
         (
             &["--rate-binding", "invalid"][..],
-            "--rate-binding is not used by this close operation",
+            "--rate-binding is not a flag of `fa close step`",
         ),
     ];
     assert_malformed_close_refusals(&mut f, &controller, &base, &cases);
@@ -480,7 +480,7 @@ fn malformed_close_run_refuses_before_a_daemon_tick() {
         (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
         (
             &["--rate-binding", "invalid"][..],
-            "--rate-binding is not used by this close operation",
+            "--rate-binding is not a flag of `fa close run`",
         ),
     ];
     assert_malformed_close_refusals(

@@ -2394,6 +2394,8 @@ fn independent_schemas_from_raw_verbs_toml(
 
     let mut verb_flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut verb_switches: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The synopsis lines of `<verb> <subcommand>`, without their remarks.
+    let mut synopses: BTreeMap<(String, String), String> = BTreeMap::new();
     for v in doc
         .arrays
         .get("verb")
@@ -2401,9 +2403,43 @@ fn independent_schemas_from_raw_verbs_toml(
         .unwrap_or_default()
     {
         let name = req_str(v, "name")?.to_string();
+        for line in opt_strs(v, "usage")?.unwrap_or_default() {
+            let synopsis = line
+                .split_once("   (")
+                .map_or(line.as_str(), |(head, _)| head);
+            let mut words = synopsis.split(' ');
+            if words.next() != Some(name.as_str()) {
+                continue;
+            }
+            for sub in words.next().unwrap_or_default().split('|') {
+                let known = synopses.entry((name.clone(), sub.to_string())).or_default();
+                known.push(' ');
+                known.push_str(synopsis);
+            }
+        }
         verb_flags.insert(name.clone(), opt_strs(v, "flags")?.unwrap_or_default());
         verb_switches.insert(name, opt_strs(v, "switches")?.unwrap_or_default());
     }
+    // A tool without a flag list offers what its commands' synopses name.
+    let offered = |verb: &str, subcommands: &[String], registered: Option<&Vec<String>>| {
+        registered
+            .into_iter()
+            .flatten()
+            .filter(|flag| {
+                !hidden.contains(*flag)
+                    && (subcommands.is_empty()
+                        || subcommands.iter().any(|sub| {
+                            synopses
+                                .get(&(verb.to_string(), sub.clone()))
+                                .is_some_and(|text| {
+                                    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                                        .any(|word| word == flag.as_str())
+                                })
+                        }))
+            })
+            .cloned()
+            .collect::<Vec<String>>()
+    };
 
     let mut out = BTreeMap::new();
     for t in doc
@@ -2437,24 +2473,10 @@ fn independent_schemas_from_raw_verbs_toml(
                 via.clone()
             }
         });
-        let flags = opt_strs(t, "flags")?.unwrap_or_else(|| {
-            verb_flags
-                .get(verb)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|f| !hidden.contains(f))
-                .collect()
-        });
-        let switches = opt_strs(t, "switches")?.unwrap_or_else(|| {
-            verb_switches
-                .get(verb)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|f| !hidden.contains(f))
-                .collect()
-        });
+        let flags = opt_strs(t, "flags")?
+            .unwrap_or_else(|| offered(verb, &subcommands, verb_flags.get(verb)));
+        let switches = opt_strs(t, "switches")?
+            .unwrap_or_else(|| offered(verb, &subcommands, verb_switches.get(verb)));
         let raw_required = req_strs(t, "required")?;
 
         let mut properties = BTreeMap::new();

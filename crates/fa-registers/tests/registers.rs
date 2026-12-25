@@ -2305,8 +2305,9 @@ fn fx_valuation_residual_revaluation_and_realized_fx_match_oracle_and_fold_funct
             entity: None,
         })
         .unwrap();
-    assert_eq!(conv_cell.debits, 11_000);
-    assert_eq!(conv_cell.credits, 11_000);
+    // Dr the 110.00 relief and the 8.00 gain, Cr the 118.00 of cash.
+    assert_eq!(conv_cell.debits, 11_800);
+    assert_eq!(conv_cell.credits, 11_800);
     assert_eq!(conv_cell.net(), Some(0));
 
     let oracle_entries = vec![

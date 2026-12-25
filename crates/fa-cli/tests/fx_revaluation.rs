@@ -1750,7 +1750,7 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
     assert_eq!(head(&book), after_drift);
 
     let historical_replay = ok(&book, &["replay", &cert_locator, "--grant", "reconcile"]);
-    assert_eq!(data(&historical_replay), data(review));
+    assert_rehearsal_replays(&historical_replay, review);
 }
 
 #[test]

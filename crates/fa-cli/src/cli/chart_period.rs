@@ -364,36 +364,8 @@ fn parse_chart_specs_fail(
 
 pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
-    if args.switch("--remove") && sub != Some("role") {
-        return Err(usage(
-            "--remove is an input to chart role only",
-            "fa chart role <account> <role> --remove",
-        ));
-    }
-    // `chart limit` checks its own inputs; no other chart command reads these.
-    let limit_only = [
-        "--lower",
-        "--upper",
-        "--scope",
-        "--from-period",
-        "--reason",
-        "--evidence",
-    ];
-    let misplaced = limit_only
-        .into_iter()
-        .find(|name| args.flag(name).is_some())
-        .or_else(|| {
-            args.switch("--allow-existing-breach")
-                .then_some("--allow-existing-breach")
-        });
-    if let Some(name) = misplaced
-        && sub != Some("limit")
-    {
-        return Err(usage(
-            format!("{name} is an input to chart limit only"),
-            "fa chart limit set <code> --upper <amount> --reason <why> --review-out <new-file>",
-        ));
-    }
+    // The usage of `chart limit` and `chart lot-policy` names --as-known-at
+    // for their `show` alone.
     if args.flag("--as-known-at").is_some()
         && !matches!(
             (sub, args.positional.get(2).map(String::as_str)),

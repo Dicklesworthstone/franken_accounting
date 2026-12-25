@@ -230,6 +230,45 @@ impl Fixture {
             .unwrap()
     }
 
+    /// 50.00 EUR of revenue at 1.10, so 55.00 USD in the functional currency.
+    fn euro_sale(&mut self, date: DateDay, key: &[u8]) -> UnitId {
+        let eur = self.book.context().units.lookup("EUR").unwrap();
+        let posting = Capability::embedded(PRINCIPAL, &["read", "post"]).unwrap();
+        let rate = fa::FxRateDocument::new(
+            fa::FxRateTerms {
+                base_unit: self.usd,
+                quote_unit: eur,
+                rate_num: 11,
+                rate_den: 10,
+                rounding: fa_money::RoundingLaw::HalfEven,
+            },
+            date,
+            1_767_571_200_000_000_000,
+            fa::FxRatePurpose::SpotClose,
+            "Closing rate of the sale's date",
+        )
+        .unwrap();
+        let rate = self
+            .book
+            .upload_fx_rate(&posting, &rate)
+            .unwrap()
+            .unwrap()
+            .oid;
+        let proposal = self.proposal(
+            date,
+            key,
+            EntryClass::ORIGINAL,
+            self.legs(eur, ("1000", "4000"), 5_000),
+        );
+        let valued = self
+            .book
+            .value_fx_proposal(&posting, proposal, fa::FxLawId::SpotClose, &[rate])
+            .unwrap()
+            .unwrap();
+        self.commit(valued);
+        eur
+    }
+
     fn transfer(
         &mut self,
         date: DateDay,
@@ -1803,6 +1842,8 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
     let usd = fixture.usd;
     fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 300);
+    // The unit versioned below already has a posting in its old precision.
+    let eur_v0 = fixture.euro_sale(day(2026, 1, 20), b"eur-v0-sale");
     let before = book_head(&fixture.book);
     let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let produce_cap = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
@@ -1833,6 +1874,15 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
         .certify_report(&read_cap, tb_sel.into(), Some(before))
         .unwrap()
         .unwrap();
+
+    assert_eq!(
+        amounts(&bs_cert.statement, "assets", eur_v0),
+        [5_000, 5_000]
+    );
+    assert_eq!(
+        amounts(&func_bs_cert.statement, "assets", usd),
+        [6_800, 6_800]
+    );
 
     let bs_bytes_before = bs_cert.certificate.canonical_bytes().unwrap();
     let tb_bytes_before = tb_cert.certificate.canonical_bytes().unwrap();
@@ -2042,6 +2092,7 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
     let usd = fixture.usd;
     fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
     fixture.transfer(day(2026, 2, 15), b"sale-v0", usd, ("1000", "4000"), 300);
+    let eur_v0 = fixture.euro_sale(day(2026, 2, 16), b"eur-v0-sale");
 
     let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let produce_cap = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
@@ -2118,6 +2169,10 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
         .unwrap()
         .unwrap();
     assert_eq!(saved_func.digest, func_after.certificate.digest);
+    assert_eq!(
+        amounts(&func_after.statement, "assets", usd),
+        [6_800, 1_000]
+    );
 
     // Post entries in both NZD (added currency) and EUR@v1 (post-cutover scale 4).
     fixture.transfer(
@@ -2221,6 +2276,13 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
             .rows
             .iter()
             .any(|r| r.unit == eur_v1.spec.definition.id.0 && r.debits == 501_234)
+    );
+    // The euro sale from before the cutover keeps its own two-decimal row.
+    assert!(
+        verified_tb
+            .rows
+            .iter()
+            .any(|r| r.unit == eur_v0.0 && r.debits == 5_000)
     );
 
     let bs_bundle = fixture

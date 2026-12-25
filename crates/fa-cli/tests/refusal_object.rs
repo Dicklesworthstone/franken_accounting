@@ -440,8 +440,8 @@ fn parses(reg: &fa_cli::verbs::Registry, line: &str) -> Result<(), String> {
     }
     for flag in parsed.flags.keys().chain(&parsed.switches) {
         let global = reg.global.flags.contains(flag) || reg.global.switches.contains(flag);
-        if !global && !verb.accepts(flag) {
-            return Err(format!("{flag} is not a flag of `fa {}`", verb.name));
+        if !global && !verb.takes(positional.get(1).map(String::as_str), flag) {
+            return Err(format!("`{line}` does not take {flag}"));
         }
     }
     Ok(())
@@ -904,7 +904,7 @@ fn a_missing_object_refuses_with_one_id_and_exit_code_from_every_verb() {
                 "document read {oid}
                 document show {oid}
                 document custody {oid}
-                document redact {oid} --reason Privacy --yes
+                document redact {oid} --yes
                 exhibit mark {oid} --label Px-1 --matter M-1
                 post --intent {unproved} --evidence {oid}"
             ),

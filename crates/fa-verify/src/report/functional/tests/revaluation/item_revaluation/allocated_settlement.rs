@@ -3,6 +3,10 @@
 use super::super::super::settlement::{Application, AppliedLeg, application_entry, leg, swapped};
 use super::*;
 
+/// The valuation release of a settlement that also realized a difference:
+/// its six settlement legs come first.
+const RELEASE_LEG: usize = 6;
+
 #[derive(Clone)]
 struct Component {
     legs: Vec<AppliedLeg>,
@@ -130,20 +134,14 @@ fn component(
     let mut legs = vec![
         leg("1000", applying, 1, native, historical),
         leg("1900", !applying, 1, native, historical),
+        leg("1010", !applying, 0, cash, cash),
+        leg("1900", applying, 0, cash, cash),
     ];
-    if historical != 0 {
-        legs.push(leg("1900", applying, 0, historical, historical));
-    }
-    legs.push(leg("1010", !applying, 0, cash, cash));
     let realized = cash - historical;
     if realized != 0 {
-        legs.push(leg(
-            "7000",
-            if realized > 0 { applying } else { !applying },
-            0,
-            realized.abs(),
-            realized.abs(),
-        ));
+        let side = if realized > 0 { applying } else { !applying };
+        legs.push(leg("7000", side, 0, realized.abs(), realized.abs()));
+        legs.push(leg("1900", !side, 0, realized.abs(), realized.abs()));
     }
     let valuation = total - historical;
     if valuation != 0 {
@@ -331,7 +329,8 @@ fn explicit_fx_terms_preserve_allocated_source_relief_and_exact_undo() {
                 leg("8000", true, 0, 1, 1),
                 leg("1900", false, 0, 1, 1),
             ]);
-            legs.extend_from_slice(&member.legs[5..]);
+            // The valuation release stays the tail of the component.
+            legs.extend_from_slice(&member.legs[RELEASE_LEG..]);
             member.legs = legs;
             let paid = payment(10, 30, b"allocated-net-cash", &quote, &[member]);
             let mut terms = Writer::default();
@@ -548,7 +547,7 @@ fn allocated_settlement_then_revaluation_uses_each_remaining_carrying_component(
             (&source, 0),
             (&allocation, 0),
             (&partial.record, 0),
-            (&partial.record, 5),
+            (&partial.record, RELEASE_LEG),
         ],
         &[item],
     );
@@ -593,10 +592,10 @@ fn allocated_settlement_then_revaluation_uses_each_remaining_carrying_component(
             (&source, 0),
             (&allocation, 0),
             (&partial.record, 0),
-            (&partial.record, 5),
+            (&partial.record, RELEASE_LEG),
             (&reclose, 0),
             (&restored.record, 0),
-            (&restored.record, 5),
+            (&restored.record, RELEASE_LEG),
         ],
         &[Item {
             source: source.clone(),
@@ -682,9 +681,9 @@ fn allocated_reapplication_uses_recorded_signed_relief_after_a_later_revaluation
                     (&source, 0),
                     (&allocation, 0),
                     (&partial.record, 0),
-                    (&partial.record, 5),
+                    (&partial.record, RELEASE_LEG),
                     (&restored.record, 0),
-                    (&restored.record, 5),
+                    (&restored.record, RELEASE_LEG),
                 ],
                 &[Item {
                     source: source.clone(),
@@ -928,8 +927,8 @@ fn allocated_settlement_preserves_zero_relief_and_restores_it_without_repricing(
     );
     assert_eq!(
         zero.legs.len(),
-        4,
-        "zero historical/valuation relief has no artificial zero legs"
+        6,
+        "all of the cash is gain, and zero valuation relief has no legs"
     );
     records.push(zero.record.clone());
     rates.push(quote.clone());
@@ -1215,10 +1214,10 @@ fn allocated_settlement_groups_distinct_items_including_a_zero_valuation_item() 
     ];
     assert_eq!(
         components[0].legs.len(),
-        5,
+        6,
         "a zero valuation release adds no tail"
     );
-    assert_eq!(components[1].legs.len(), 7);
+    assert_eq!(components[1].legs.len(), 8);
     let group = payment(11, 30, b"two-item-group", &quote, &components);
     records.push(group.record.clone());
     rates.push(quote.clone());

@@ -648,10 +648,23 @@ pub fn run_entries<V: asupersync::fs::Vfs + Clone>(
 /// What [`visible_at`] needs of one run at one sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunVisibility {
-    finalized: bool,
+    state: RunState,
     /// A non-sole `FullDetail` run counts only chunks dated on or after this
     /// day (its opening date, ruling 3675); `None`: every chunk counts.
     counts_from: Option<DateDay>,
+}
+
+impl RunVisibility {
+    /// Whether finalizing the run can still make its chunks count. A
+    /// finalized or abandoned run never changes again (plan §8.6).
+    #[must_use]
+    pub fn is_open(self) -> bool {
+        self.state == RunState::Open
+    }
+
+    fn counts(self, effective: DateDay) -> bool {
+        self.state == RunState::Finalized && self.counts_from.is_none_or(|day| effective >= day)
+    }
 }
 
 /// The FA-INV-07 migration predicate: an entry whose origin names a run is
@@ -680,17 +693,14 @@ pub fn visible_at<V: asupersync::fs::Vfs + Clone>(
             })?;
             let run = run_from_row(db, &row, at)?;
             let v = RunVisibility {
-                finalized: run.state == RunState::Finalized,
+                state: run.state,
                 counts_from: counts_from(&run.body),
             };
             cache.insert(*run_ref, v);
             v
         }
     };
-    Ok(run.finalized
-        && run
-            .counts_from
-            .is_none_or(|day| entry.proposal.effective_date >= day))
+    Ok(run.counts(entry.proposal.effective_date))
 }
 
 /// The day from which a run's chunks count (ruling 3675 F3): a non-sole
@@ -722,17 +732,14 @@ pub(crate) fn visible_in<V: asupersync::fs::Vfs + Clone>(
                 RunState::from_scalar(txn.vertex_scalar(db, *run_ref, property::STATE)?.as_ref())
                     .ok_or_else(|| KernelError::Corrupt("migration run state is missing".into()))?;
             let visibility = RunVisibility {
-                finalized: state == RunState::Finalized,
+                state,
                 counts_from: counts_from(&run.body),
             };
             cache.insert(*run_ref, visibility);
             visibility
         }
     };
-    Ok(visibility.finalized
-        && visibility
-            .counts_from
-            .is_none_or(|day| entry.proposal.effective_date >= day))
+    Ok(visibility.counts(entry.proposal.effective_date))
 }
 
 /// A migrated leg as a settlement target (ruling 3733 C1): it is an open
@@ -1289,13 +1296,52 @@ pub fn plan_run_transition<V: asupersync::fs::Vfs + Clone>(
     )))
 }
 
+/// Rehearse one chunk nobody has approved yet: every law its commit checks
+/// before the approvals, the run and the period's state among them, read at
+/// the head. A chunk refused here would be refused after its approvers signed
+/// it; a missing approval is no refusal here. Nothing is published.
+pub async fn rehearse_chunk<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    proposal: EntryPayload,
+    capability: Capability,
+    carried: Option<&mut crate::post::CarriedHistory>,
+) -> Outcome<()> {
+    let req = crate::post::PostRequest {
+        proposal,
+        approvals: Vec::new(),
+        capability,
+        plan_certificate: None,
+    };
+    if let Err(refusal) =
+        crate::post::authorize_request(db, book, &req, crate::post::Admission::Plan)?
+    {
+        return Ok(Err(refusal));
+    }
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
+        return Ok(Err(refusal));
+    }
+    match crate::post::prepare_plan(db, ctx, book, req, carried, false)? {
+        Ok(crate::post::PostPreparation::Ready(prepared)) => prepared.abort(),
+        // A repeated chunk: its commit answers with the recorded entry.
+        Ok(crate::post::PostPreparation::AlreadyRecorded(_)) => {}
+        Err(refusal) if refusal.code == code::APPROVALS => {}
+        Err(refusal) => return Ok(Err(refusal)),
+    }
+    Ok(Ok(()))
+}
+
 pub(crate) fn unknown_run(run: VId) -> Refusal {
     Refusal::new(
         code::MIGRATION_OUTSIDE_RUN,
         exit::REFUSAL,
         format!("no migration run {:032x} in this book", run.0),
         "plan §8.6 (Migration entries and run controls name an opened MigrationRun)",
-        "open the run first (fa_journal::migration::open_run) and name its vid as run_ref",
+        "open the run first with `fa migrate open --intent <run.json>`, then name it by its run_key",
     )
 }
 
@@ -1666,7 +1712,11 @@ pub async fn transition_run<V: asupersync::fs::Vfs + Clone>(
                 tie.chunks.len()
             ),
             "plan §5.10 (an aggregate plan is valid only at its basis), §8.6",
-            "re-plan with fa_journal::migration::plan_run_transition and approve the new proposal",
+            format!(
+                "plan it again with `fa migrate {} {:032x} --plan-out <new-file>` and approve the new plan",
+                transition.to_ascii_lowercase(),
+                run.vid.0
+            ),
         )));
     }
     if let Err(r) = authorize(&txn, db, book, &req, &proposal_digest, transition)? {

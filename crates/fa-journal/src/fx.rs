@@ -29,7 +29,7 @@
 //!   native posting basis. Fresh claims are refused until the kernel can
 //!   reproduce their complete source populations and cumulative adjustments.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use asupersync::Cx;
 use fa_model::symbols::{label, property, relation};
@@ -589,10 +589,13 @@ pub fn plan_revaluation(
 ///
 /// The entry relieves `foreign_amount` on `settled_account` (on `settled_side`,
 /// e.g. `Side::Credit` to relieve a debit AR open item) at its `carrying_base_amount`,
-/// pairs it through `conversion_account` in both `quote_unit` and `base_unit`
-/// so `conversion_account` nets to zero in functional currency, posts the
-/// settlement consideration `settlement_base` on `settlement_account`, and
-/// posts any realized FX gain/loss on `realized_fx_account`.
+/// posts the settlement consideration `settlement_base` on `settlement_account`
+/// and any realized FX gain/loss on `realized_fx_account`. Each of these is
+/// followed by its own equal and opposite leg on `conversion_account`, which
+/// therefore nets to zero in functional currency. A settlement with a realized
+/// difference has six legs, one without has four:
+/// `Cr AR EUR 1,000 / Dr Conversion EUR 1,000; Dr Cash USD 1,100 / Cr Conversion
+/// USD 1,100; Cr RealizedFxGain USD 50 / Dr Conversion USD 50`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_realized_fx_settlement(
     budget: &mut ArithmeticBudget<'_, impl Sized>,
@@ -655,52 +658,56 @@ pub fn plan_realized_fx_settlement(
     }
 
     let opp_side = opposite(settled_side);
+    let leg = |side: Side, account: VId, amount: Amount, base: Amount| {
+        let mut leg = LegPayload::simple(side, account, amount);
+        leg.base_amount = Some(base);
+        leg.dimension_set = dimensions.clone();
+        leg
+    };
 
-    // 1. Relieve settled foreign-currency item at carrying functional basis.
-    let mut leg_settled = LegPayload::simple(settled_side, settled_account, foreign_amount);
-    leg_settled.base_amount = Some(carrying_base_amount);
-    leg_settled.dimension_set = dimensions.clone();
+    // 1. Relieve the foreign item and take it onto the conversion account,
+    // both at the carrying functional basis. A relief that rounds to zero
+    // stays recorded on these two legs.
+    let mut legs = vec![
+        leg(
+            settled_side,
+            settled_account,
+            foreign_amount,
+            carrying_base_amount,
+        ),
+        leg(
+            opp_side,
+            conversion_account,
+            foreign_amount,
+            carrying_base_amount,
+        ),
+    ];
+    // Every functional-currency effect is followed by its own equal and
+    // opposite leg on the conversion account.
+    let mut push_pair = |side: Side, account: VId, amount: Amount| {
+        legs.push(leg(side, account, amount, amount));
+        legs.push(leg(opposite(side), conversion_account, amount, amount));
+    };
 
-    // 2. Paired foreign-currency leg on conversion_account at carrying functional basis.
-    let mut leg_conv_fx = LegPayload::simple(opp_side, conversion_account, foreign_amount);
-    leg_conv_fx.base_amount = Some(carrying_base_amount);
-    leg_conv_fx.dimension_set = dimensions.clone();
+    // 2. The settlement consideration in base_unit.
+    push_pair(opp_side, settlement_account, settlement_base);
 
-    let mut legs = vec![leg_settled, leg_conv_fx];
-    // 3. Pair the carrying base amount on conversion_account when nonzero.
-    // A rounded zero relief remains recorded on the two foreign legs; it
-    // must not invent a zero native posting, which the model forbids.
-    if carrying_base_amount.mantissa != 0 {
-        let mut leg_conv_base =
-            LegPayload::simple(settled_side, conversion_account, carrying_base_amount);
-        leg_conv_base.base_amount = Some(carrying_base_amount);
-        leg_conv_base.dimension_set = dimensions.clone();
-        legs.push(leg_conv_base);
-    }
-
-    // 4. Settlement consideration leg on settlement_account in base_unit.
-    let mut leg_settlement = LegPayload::simple(opp_side, settlement_account, settlement_base);
-    leg_settlement.base_amount = Some(settlement_base);
-    leg_settlement.dimension_set = dimensions.clone();
-
-    legs.push(leg_settlement);
-
-    // 5. Realized FX gain/loss leg when settlement_base != carrying_base_amount.
+    // 3. The realized gain or loss, when the consideration differs from the
+    // carrying basis. Receiving more than a receivable carries (or paying
+    // more than a payable carries) falls on the settled item's own side.
     let diff = settlement_base
         .mantissa
         .checked_sub(carrying_base_amount.mantissa)
         .ok_or_else(|| fx_structure("realized FX difference overflow"))?;
     if diff != 0 {
-        let fx_amt = Amount::new(base_unit, diff.abs());
-        // On `settled_side` we have `carrying_base_amount` (from leg_conv_base);
-        // on `opp_side` we have `settlement_base` (from leg_settlement).
-        // If `settlement_base > carrying_base_amount` (`diff > 0`), `settled_side`
-        // needs `diff` to balance `opp_side`. Otherwise `opp_side` needs `|diff|`.
-        let fx_side = if diff > 0 { settled_side } else { opp_side };
-        let mut leg_fx = LegPayload::simple(fx_side, realized_fx_account, fx_amt);
-        leg_fx.base_amount = Some(fx_amt);
-        leg_fx.dimension_set = dimensions;
-        legs.push(leg_fx);
+        let magnitude = diff
+            .checked_abs()
+            .ok_or_else(|| fx_structure("realized FX magnitude overflow"))?;
+        push_pair(
+            if diff > 0 { settled_side } else { opp_side },
+            realized_fx_account,
+            Amount::new(base_unit, magnitude),
+        );
     }
 
     let mut base_debits = 0i128;
@@ -2105,6 +2112,7 @@ fn verify_realized_fx_component(
             "each FX component must balance within its own legal entity",
         ));
     }
+    let start = range.start;
     let legs = &proposal.legs[range];
     let bt = proposal.base_totals.as_ref().expect("checked in admit");
     if bt.residual.is_some() {
@@ -2122,169 +2130,31 @@ fn verify_realized_fx_component(
             "SettlementCarryingBasis requires HalfEven and a rate document as_of no later than the entry's effective_date",
         ));
     }
-    let quote_unit = rate_doc.quote_unit;
-    let base_unit = spec.base_unit;
-
-    if let Some(terms) = terms {
-        let source = legs
-            .first()
-            .ok_or_else(|| fx_structure("FX settlement source is absent"))?;
-        if rate_doc.purpose != FxRatePurpose::Settlement
-            || rate_doc.base_unit != base_unit
-            || source.amount.unit != quote_unit
-        {
-            return Err(fx_structure(
-                "explicit FX settlement uses the retained Settlement quote for its exact foreign/base unit pair",
-            ));
-        }
-        let historical = source
-            .base_amount
-            .ok_or_else(|| fx_structure("FX source relief is absent"))?;
-        if historical.unit != base_unit {
-            return Err(fx_structure(
-                "FX source relief has the wrong functional base unit",
-            ));
-        }
-        let rate = rate_doc.to_rate(budget)?;
-        let quoted = source
-            .amount
-            .convert(budget, base_unit, &rate, RoundingLaw::HalfEven, units)
-            .map_err(fx_structure)?;
-        return crate::carrying::differences::check_component(legs, terms, historical, quoted);
-    }
-
-    // Zero carrying relief omits the zero base conversion posting. The
-    // remaining four ordered legs still record every native effect, pair
-    // the foreign amount, and show the entire cash amount as realized FX.
-    if legs
+    let source = legs
         .first()
-        .is_some_and(|leg| leg.base_amount == Some(Amount::new(base_unit, 0)))
+        .ok_or_else(|| fx_structure("FX settlement source is absent"))?;
+    if rate_doc.purpose != FxRatePurpose::Settlement
+        || rate_doc.base_unit != spec.base_unit
+        || source.amount.unit != rate_doc.quote_unit
     {
-        let [settled, conversion, cash, realized] = legs else {
-            return Err(fx_structure(
-                "zero carrying relief requires exactly four settlement legs",
-            ));
-        };
-        let rate = rate_doc.to_rate(budget)?;
-        let expected_cash = settled
-            .amount
-            .convert(budget, base_unit, &rate, RoundingLaw::HalfEven, units)
-            .map_err(fx_structure)?;
-        let distinct: BTreeSet<_> = legs.iter().map(|leg| leg.account_ref).collect();
-        if distinct.len() != 4
-            || settled.amount.unit != quote_unit
-            || conversion.amount != settled.amount
-            || conversion.side != opposite(settled.side)
-            || conversion.base_amount != settled.base_amount
-            || leg_entities[0] != leg_entities[1]
-            || cash.side != conversion.side
-            || cash.amount != expected_cash
-            || cash.base_amount != Some(expected_cash)
-            || realized.side != settled.side
-            || realized.amount != expected_cash
-            || realized.base_amount != Some(expected_cash)
-        {
-            return Err(fx_structure(
-                "zero carrying relief does not reproduce its complete paired foreign, cash, and realized-FX effects",
-            ));
-        }
-        return Ok(());
-    }
-
-    // Group legs by account to find the paired conversion account (`FA-INV-01.realized-fx`):
-    // A conversion account must have one leg in `quote_unit` and one leg in `base_unit`
-    // on opposite sides with identical `base_amount` (so its functional balance nets to zero).
-    let mut by_account: BTreeMap<VId, Vec<(usize, &LegPayload)>> = BTreeMap::new();
-    for (idx, leg) in legs.iter().enumerate() {
-        by_account
-            .entry(leg.account_ref)
-            .or_default()
-            .push((idx, leg));
-    }
-
-    let mut conversion_pair: Option<(VId, Side, Amount, Amount)> = None;
-    for (&acct, acct_legs) in &by_account {
-        if acct_legs.len() == 2 {
-            let (i0, l0) = acct_legs[0];
-            let (i1, l1) = acct_legs[1];
-            let b0 = l0.base_amount.expect("checked in admit");
-            let b1 = l1.base_amount.expect("checked in admit");
-            if l0.side != l1.side
-                && b0 == b1
-                && leg_entities[i0] == leg_entities[i1]
-                && ((l0.amount.unit == quote_unit
-                    && l1.amount.unit == base_unit
-                    && l1.amount == b1)
-                    || (l1.amount.unit == quote_unit
-                        && l0.amount.unit == base_unit
-                        && l0.amount == b0))
-            {
-                let (fx_leg, _) = if l0.amount.unit == quote_unit {
-                    (l0, l1)
-                } else {
-                    (l1, l0)
-                };
-                conversion_pair = Some((acct, fx_leg.side, fx_leg.amount, b0));
-                break;
-            }
-        }
-    }
-
-    let Some((conv_acct, conv_fx_side, foreign_amt, carrying_base)) = conversion_pair else {
-        return Err(Refusal::new(
-            code::UNBALANCED,
-            exit::REFUSAL,
-            "SettlementCarryingBasis entry lacks paired conversion account postings (one quote_unit leg and one base_unit leg on opposite sides with equal functional base_amount)",
-            "plan §5.2, FA-INV-01 (`realized-fx`: realized FX uses the paired postings of plan §5.2)",
-            "construct the realized FX settlement via plan_realized_fx_settlement with a paired conversion account",
+        return Err(fx_structure(
+            "an FX settlement uses the retained Settlement quote for its exact foreign/base unit pair",
         ));
-    };
-
-    // Verify that the settled foreign-currency leg on the opposite side of `conv_fx_side`
-    // carries `foreign_amt` and `base_amount == Some(carrying_base)`, and that the settlement
-    // consideration leg in `base_unit` equals `foreign_amt` converted at `rate_doc`.
+    }
+    let historical = source
+        .base_amount
+        .ok_or_else(|| fx_structure("FX source relief is absent"))?;
+    if historical.unit != spec.base_unit {
+        return Err(fx_structure(
+            "FX source relief has the wrong functional base unit",
+        ));
+    }
     let rate = rate_doc.to_rate(budget)?;
-    let expected_settlement_base = foreign_amt
-        .convert(budget, base_unit, &rate, rate_doc.rounding, units)
+    let quoted = source
+        .amount
+        .convert(budget, spec.base_unit, &rate, RoundingLaw::HalfEven, units)
         .map_err(fx_structure)?;
-
-    let settled_side = opposite(conv_fx_side);
-    let has_settled_leg = legs.iter().any(|l| {
-        l.account_ref != conv_acct
-            && l.side == settled_side
-            && l.amount == foreign_amt
-            && l.base_amount == Some(carrying_base)
-    });
-    if !has_settled_leg {
-        return Err(Refusal::new(
-            code::UNBALANCED,
-            exit::REFUSAL,
-            "SettlementCarryingBasis entry is missing the settled foreign-currency leg matching the conversion account's foreign amount and carrying base amount",
-            "plan §5.2, FA-INV-01 (`realized-fx`)",
-            "ensure the settled foreign-currency leg carries the same foreign amount and carrying base amount as the conversion account",
-        ));
-    }
-
-    let has_settlement_consideration_leg = legs.iter().any(|l| {
-        l.account_ref != conv_acct
-            && l.side == conv_fx_side
-            && l.amount == expected_settlement_base
-            && l.base_amount == Some(expected_settlement_base)
-    });
-    if !has_settlement_consideration_leg {
-        return Err(Refusal::new(
-            code::UNBALANCED,
-            exit::REFUSAL,
-            format!(
-                "SettlementCarryingBasis entry has no settlement consideration leg matching the Rate document conversion ({})",
-                expected_settlement_base.render(units)
-            ),
-            "plan §5.2, FA-INV-01 (`realized-fx`)",
-            "value the settlement consideration leg at the cited Settlement FxRateDocument",
-        ));
-    }
-
-    Ok(())
+    crate::carrying::differences::check_component(legs, start, terms, historical, quoted)
 }
 
 fn valuation_refusal(err: ValuationError) -> Refusal {

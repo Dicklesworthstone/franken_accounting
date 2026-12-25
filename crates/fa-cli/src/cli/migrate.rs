@@ -508,13 +508,6 @@ fn admit_migration(
 }
 
 pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.switch("--bind-source") && args.positional.get(1).map(String::as_str) != Some("import")
-    {
-        return Err(usage(
-            "--bind-source applies only to migrate import --action prepare",
-            "fa migrate import --action prepare --intent import.json --bind-source",
-        ));
-    }
     match args.positional.get(1).map(String::as_str) {
         Some("import") => crate::migration_import::import_cmd(ctx, args),
         Some("open") => {
@@ -787,6 +780,9 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "commit it with `fa migrate stage --plan <file> --approval <vid> --approval <vid>`",
                     ));
                 }
+                // Two people sign this plan next: say now what its commit
+                // would refuse, above all a period that is not Locked yet.
+                book.rehearse_migration_chunk(proposal.clone(), &capability)??;
                 let bytes = encode_migrate_plan(0, run_vid, &proposal)?;
                 let plan_out = args.flag("--plan-out");
                 if let Some(out_path) = plan_out {

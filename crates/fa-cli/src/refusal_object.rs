@@ -322,11 +322,12 @@ fn parse(reg: &Registry, line: &str) -> Option<Vec<String>> {
         }
     }
     let global = |f: &String| reg.global.flags.contains(f) || reg.global.switches.contains(f);
+    let sub = positional.get(1).map(String::as_str);
     if !parsed
         .flags
         .keys()
         .chain(&parsed.switches)
-        .all(|f| global(f) || verb.accepts(f))
+        .all(|f| global(f) || verb.takes(sub, f))
     {
         return None;
     }
@@ -461,6 +462,7 @@ mod tests {
         for (text, argv) in [
             ("`fa period list --json`", "period list --json"),
             ("fa sweep now", "sweep now"),
+            ("fa query --help lists the profile", "query --help"),
             ("`fa verify accumulator`", "verify accumulator"),
             ("`fa entry show 00ab`", "entry show 00ab"),
             ("`fa period open FY2026-P03`", "period open FY2026-P03"),

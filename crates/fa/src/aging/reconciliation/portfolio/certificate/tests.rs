@@ -575,7 +575,8 @@ fn valued_foreign_workpaper_preserves_carrying_relief_controls_and_replay() {
         .iter()
         .find(|cell| cell.key.account == h.id("ap"))
         .unwrap();
-    assert_eq!((clearing.debits, clearing.credits), (14, 14));
+    // Relief 14 and gain 7 against cash 21.
+    assert_eq!((clearing.debits, clearing.credits), (21, 21));
     let ar = functional
         .cells
         .iter()

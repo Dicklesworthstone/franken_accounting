@@ -163,6 +163,21 @@ impl Verb {
         self.flags.iter().chain(&self.switches).any(|f| f == flag)
     }
 
+    /// Whether the command `fa <verb> <sub>` takes `flag`: a subcommand takes
+    /// the flags its own synopsis names, a verb without subcommands all of its
+    /// flags. `--grant` is every command's, since any may need authority.
+    /// Without `sub` the verb's default subcommand is meant.
+    #[must_use]
+    pub fn takes(&self, sub: Option<&str>, flag: &str) -> bool {
+        self.accepts(flag)
+            && match sub.or(self.default_subcommand.as_deref()) {
+                Some(sub) if flag != "--grant" && self.subcommands.iter().any(|s| s == sub) => self
+                    .usage_of(sub)
+                    .any(|line| synopsis_words(line).any(|word| word == flag)),
+                _ => true,
+            }
+    }
+
     /// The usage lines of one subcommand. One line may name several
     /// (`open|close`).
     pub fn usage_of<'a>(&'a self, sub: &'a str) -> impl Iterator<Item = &'a str> + 'a {
@@ -175,15 +190,10 @@ impl Verb {
         })
     }
 
-    /// The flags and switches the synopsis of one subcommand names. The
-    /// remark in parentheses behind a synopsis is prose, which may name any.
+    /// The flags and switches the synopsis of one subcommand names.
     #[must_use]
     pub fn flags_of(&self, sub: &str) -> Vec<&str> {
-        let named: BTreeSet<&str> = self
-            .usage_of(sub)
-            .filter_map(|line| line.split("   (").next())
-            .flat_map(|synopsis| synopsis.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
-            .collect();
+        let named: BTreeSet<&str> = self.usage_of(sub).flat_map(synopsis_words).collect();
         self.flags
             .iter()
             .chain(&self.switches)
@@ -223,13 +233,23 @@ impl Verb {
     }
 }
 
-/// The words a usage line does not mark as optional: those outside `[…]` and
-/// before the remark in parentheses.
+/// A usage line without the remark in parentheses behind it, which is prose
+/// and may name the flags of any command.
+fn synopsis(line: &str) -> &str {
+    line.split("   (").next().unwrap_or(line)
+}
+
+/// The words and flags a usage line's synopsis names.
+fn synopsis_words(line: &str) -> impl Iterator<Item = &str> {
+    synopsis(line).split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// The words a usage line's synopsis does not mark as optional: those
+/// outside `[…]`.
 fn required_words(line: &str) -> Vec<String> {
-    let synopsis = line.split("   (").next().unwrap_or(line);
     let mut required = String::new();
     let mut depth = 0_usize;
-    let mut chars = synopsis.chars().peekable();
+    let mut chars = synopsis(line).chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '[' => depth += 1,
@@ -930,7 +950,14 @@ impl Registry {
             {
                 let global =
                     self.global.flags.contains(flag) || self.global.switches.contains(flag);
-                if let Some(v) = verbs.iter().find(|v| !global && !v.accepts(flag)) {
+                let taken = |v: &Verb| {
+                    if rule.subcommands.is_empty() {
+                        v.accepts(flag)
+                    } else {
+                        rule.subcommands.iter().any(|sub| v.takes(Some(sub), flag))
+                    }
+                };
+                if let Some(v) = verbs.iter().find(|v| !global && !taken(v)) {
                     return Err(format!("{what}: {} does not accept {flag}", v.name));
                 }
             }
@@ -1408,13 +1435,17 @@ impl Registry {
     /// Whether a command names a verb and gives nothing of what the verb
     /// cannot run without: `fa post`, `fa document add --json`. `words` are
     /// its positionals with aliases expanded and `flags` its flags and
-    /// switches; any flag beyond the global ones counts as given.
+    /// switches; any flag beyond the global ones counts as given. `--help`
+    /// runs on every verb as it stands.
     pub fn lacks_input<'a>(
         &self,
         words: &[String],
         mut flags: impl Iterator<Item = &'a String>,
     ) -> bool {
-        flags.all(|f| self.global.flags.contains(f) || self.global.switches.contains(f))
+        let global = |f: &String| {
+            f != "--help" && (self.global.flags.contains(f) || self.global.switches.contains(f))
+        };
+        flags.all(global)
             && words
                 .first()
                 .and_then(|name| self.verb(name))
@@ -1524,9 +1555,9 @@ impl Registry {
                 .iter()
                 .chain(&global.switches)
                 .any(|f| f == flag)
-                && !verb.is_some_and(|v| v.accepts(flag))
+                && !verb.is_some_and(|v| v.takes(words.get(1).copied(), flag))
             {
-                return Err(format!("`{flag}` is not a flag of `fa {first}`"));
+                return Err(format!("`{flag}` is not a flag of `{line}`"));
             }
         }
         Ok(())

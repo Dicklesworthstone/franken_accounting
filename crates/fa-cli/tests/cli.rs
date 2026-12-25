@@ -880,9 +880,11 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
                 .find(|cell| cell.key.account == account(code))
                 .unwrap()
         };
+        // Plan §5.2: the conversion account takes the cash (210.00) and gives
+        // up the relief (168.00) and the realized gain (42.00).
         assert_eq!(
             (cell("2990").debits, cell("2990").credits),
-            (16_800, 16_800)
+            (21_000, 21_000)
         );
         assert_eq!(cell("1000").net(), Some(21_000));
         assert_eq!(
@@ -5858,7 +5860,9 @@ fn verify_book_passes_unmaterialized_periods_and_names_only_drifting_ones() -> s
         );
         assert_eq!(code, 2, "{out}{err}");
         assert!(
-            format!("{out}{err}").contains("supported only by verify book and verify registers"),
+            format!("{out}{err}").contains(&format!(
+                "--require-materialized is not a flag of `fa verify {target}`; it belongs to verify book|registers"
+            )),
             "{out}{err}"
         );
         assert!(!absent.exists());
@@ -6705,5 +6709,346 @@ fn every_from_to_report_accepts_a_period_code() -> std::io::Result<()> {
             assert_eq!(code, 2, "{report:?} {dates:?}\n{out}");
         }
     }
+    Ok(())
+}
+
+/// fa-pvt7 (plan §5.2, §5.7): an invoice of 1,000.00 EUR carried at 1,050.00 USD and paid
+/// with 1,100.00 USD posts the plan's six legs, and reversing the receipt opens the whole
+/// item at that carrying value again. Cash that misses the retained Settlement rate is
+/// refused with the gap and the open amount until a declared difference names its kind.
+#[test]
+fn receipt_difference_requires_kind() -> std::io::Result<()> {
+    let dir = tmp("receipt-difference")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| -> (i32, Json) {
+        let (code, out, _) = fa(Some(&book), &[args, &["--json"]].concat());
+        (code, doc(&out))
+    };
+    let ok = |args: &[&str]| -> Json {
+        let (code, data) = run(args);
+        assert_eq!(code, 0, "{args:?}\n{}", data.render());
+        data
+    };
+    ok(&["book", "create", "--name", "Euro Sales Co"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"EUR"},
+            {"code":"3900","name":"FX Conversion","type":"Equity","unit":"any-currency"},
+            {"code":"4000","name":"Sales","type":"Revenue","unit":"EUR"},
+            {"code":"4900","name":"Realized FX Gain","type":"Revenue","unit":"USD"},
+            {"code":"6100","name":"Bank Charges","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    let customer = write(
+        &dir,
+        "customer.json",
+        r#"{"code":"CUST","kind":"Customer","name":"Euro Customer"}"#,
+    );
+    ok(&["party", "add", &customer]);
+    let evidence = source_doc(&dir, &book);
+    let rate = |purpose: &str, date: &str, num: &str, den: &str| -> String {
+        let path = write(
+            &dir,
+            &format!("{purpose}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"{den}","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1772712000000000000,"purpose":"{purpose}","source":"uploaded fixture rate"}}"#
+            ),
+        );
+        let added = ok(&["fx", "rate", "add", "--from-json", &path]);
+        format!("D:{}", text(&added, "oid"))
+    };
+    let spot = rate("spot_close", "2026-03-05", "21", "20");
+    let settlement = rate("settlement", "2026-03-06", "11", "10");
+    let invoiced = ok(&[
+        "invoice",
+        "--party",
+        "CUST",
+        "--number",
+        "T-1",
+        "--date",
+        "2026-03-05",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        r#"amount="1000.00 EUR""#,
+        "--fx-rate",
+        &spot,
+        "--evidence",
+        &evidence,
+    ]);
+    let invoice = text(&invoiced, "vid").to_string();
+    let receipt = |number: &str, applied: &str, cash: &str, more: &[&str]| -> (i32, Json) {
+        let applies = format!("{invoice}:0={applied}");
+        let args = [
+            "receipt",
+            "--party",
+            "CUST",
+            "--number",
+            number,
+            "--date",
+            "2026-03-06",
+            "--cash",
+            "1000",
+            "--receivable",
+            "1200",
+            "--amount",
+            cash,
+            "--applies",
+            applies.as_str(),
+            "--fx-rate",
+            settlement.as_str(),
+            "--conversion",
+            "3900",
+            "--realized-fx",
+            "4900",
+            "--evidence",
+            evidence.as_str(),
+        ];
+        run(&[&args[..], more].concat())
+    };
+    // The reviewed plan and the entry it becomes, leg by leg in order.
+    let post = |number: &str, applied: &str, cash: &str, more: &[&str], legs: &[&str]| -> String {
+        let (code, plan) = receipt(number, applied, cash, &[more, &["--dry-run"]].concat());
+        assert_eq!(code, 0, "{}", plan.render());
+        let valued = plan
+            .get("valuation")
+            .map(|valuation| arr(valuation, "legs"))
+            .unwrap_or_default();
+        let planned = arr(&plan, "legs");
+        assert_eq!(planned.len(), valued.len(), "{}", plan.render());
+        let shown = |leg: &Json, account: &str, base: &Json| {
+            format!(
+                "{} {account} {} = {}",
+                text(leg, "side"),
+                text(leg, "amount"),
+                text(base, "base_amount")
+            )
+        };
+        let reviewed: Vec<String> = planned
+            .iter()
+            .zip(valued)
+            .map(|(leg, base)| shown(leg, text(leg, "account"), base))
+            .collect();
+        assert_eq!(reviewed, legs);
+        let (code, posted) = receipt(number, applied, cash, more);
+        assert_eq!(code, 0, "{}", posted.render());
+        let vid = text(&posted, "vid").to_string();
+        let entry = ok(&["entry", "show", &vid]);
+        let recorded: Vec<String> = arr(&entry, "legs")
+            .iter()
+            .zip(planned)
+            .map(|(leg, reviewed)| {
+                assert_eq!(text(leg, "account"), text(reviewed, "account_vid"));
+                shown(leg, text(reviewed, "account"), leg)
+            })
+            .collect();
+        assert_eq!(recorded, legs);
+        vid
+    };
+    let functional = |expected: &[(&str, &str)]| {
+        let report = ok(&["tb", "--functional", "--as-of", "2026-03-31"]);
+        for (account, net) in expected {
+            let row = arr(&report, "rows")
+                .iter()
+                .find(|row| text(row, "account") == *account);
+            assert_eq!(
+                row.map(|row| text(row, "net")),
+                Some(*net),
+                "{account}: {}",
+                report.render()
+            );
+        }
+    };
+    let open = || -> String {
+        let report = ok(&["open-items", "--account", "1200"]);
+        arr(&report, "items")
+            .iter()
+            .find(|item| text(item, "entry") == invoice)
+            .map_or_else(String::new, |item| text(item, "open").to_string())
+    };
+
+    let paid = post(
+        "R-1",
+        "1000.00 EUR",
+        "1100.00 USD",
+        &[],
+        &[
+            "credit 1200 1000.00 EUR = 1050.00 USD",
+            "debit 3900 1000.00 EUR = 1050.00 USD",
+            "debit 1000 1100.00 USD = 1100.00 USD",
+            "credit 3900 1100.00 USD = 1100.00 USD",
+            "credit 4900 50.00 USD = 50.00 USD",
+            "debit 3900 50.00 USD = 50.00 USD",
+        ],
+    );
+    functional(&[
+        ("1200", "0.00 USD"),
+        ("3900", "0.00 USD"),
+        ("4900", "-50.00 USD"),
+    ]);
+    ok(&[
+        "reverse",
+        &paid,
+        "--reason",
+        "WrongAmount",
+        "--evidence",
+        &evidence,
+    ]);
+    assert_eq!(open(), "1000.00 EUR");
+    functional(&[
+        ("1000", "0.00 USD"),
+        ("1200", "1050.00 USD"),
+        ("3900", "0.00 USD"),
+        ("4900", "0.00 USD"),
+    ]);
+
+    // A partial receipt first, so what is open differs from what was invoiced.
+    post(
+        "R-2",
+        "400.00 EUR",
+        "440.00 USD",
+        &[],
+        &[
+            "credit 1200 400.00 EUR = 420.00 USD",
+            "debit 3900 400.00 EUR = 420.00 USD",
+            "debit 1000 440.00 USD = 440.00 USD",
+            "credit 3900 440.00 USD = 440.00 USD",
+            "credit 4900 20.00 USD = 20.00 USD",
+            "debit 3900 20.00 USD = 20.00 USD",
+        ],
+    );
+    assert_eq!(open(), "600.00 EUR");
+    let head = || int(&ok(&["verify", "open-items"]), "known_at");
+    let before = head();
+    for (applied, cash, difference, exit, said, advised) in [
+        (
+            "600.00 EUR",
+            "655.00 USD",
+            None,
+            3,
+            &[
+                "600.00 EUR at the retained Settlement rate is 660.00 USD",
+                "the cash is 655.00 USD",
+                "the difference of 5.00 USD is unexplained",
+                "600.00 EUR is open on this item",
+            ][..],
+            &[
+                "--difference 'kind=<Discount|Writeoff|BankCharge> account=<code>",
+                r#"amount="5.00 USD""#,
+            ][..],
+        ),
+        (
+            "600.00 EUR",
+            "655.00 USD",
+            Some(r#"kind=BankCharge account=6100 amount="4.00 USD""#),
+            3,
+            &[
+                "the cash of 655.00 USD with its declared differences comes to 659.00 USD",
+                "the difference of 1.00 USD is unexplained",
+            ],
+            &[r#"amount="1.00 USD""#],
+        ),
+        (
+            "600.00 EUR",
+            "661.00 USD",
+            None,
+            3,
+            &["the difference of 1.00 USD is unexplained"],
+            &["1.00 USD beyond this item is a receipt of its own"],
+        ),
+        (
+            "1000.00 EUR",
+            "1100.00 USD",
+            None,
+            3,
+            &["1000.00 EUR is applied", "only 600.00 EUR is open"],
+            &["apply at most 600.00 EUR"],
+        ),
+        (
+            "600.00 EUR",
+            "655.00 USD",
+            Some(r#"account=6100 amount="5.00 USD""#),
+            2,
+            &["kind is required"],
+            &[
+                "--difference 'kind=Discount account=<code>",
+                "kind is Discount, Writeoff or BankCharge",
+            ],
+        ),
+        (
+            "600.00 EUR",
+            "655.00 USD",
+            Some(r#"kind=RealizedFx account=6100 amount="5.00 USD""#),
+            2,
+            &["RealizedFx must be derived"],
+            &["--realized-fx"],
+        ),
+    ] {
+        let more = difference.map_or_else(Vec::new, |declared| vec!["--difference", declared]);
+        let (code, refused) = receipt("R-3", applied, cash, &more);
+        let printed = refused.render();
+        assert_eq!(code, exit, "{printed}");
+        for part in said {
+            assert!(
+                text(&refused, "message").contains(part),
+                "{part}: {printed}"
+            );
+        }
+        for part in advised {
+            assert!(text(&refused, "fix").contains(part), "{part}: {printed}");
+        }
+        if exit == 3 {
+            assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{printed}");
+            let place = refused
+                .get("refusal")
+                .and_then(|refusal| refusal.get("where"))
+                .cloned()
+                .unwrap_or(Json::Null);
+            assert_eq!(text(&place, "entry"), invoice, "{printed}");
+            assert_eq!(text(&place, "open"), "600.00 EUR", "{printed}");
+        }
+    }
+    assert_eq!(head(), before, "a refusal records nothing");
+
+    post(
+        "R-3",
+        "600.00 EUR",
+        "655.00 USD",
+        &[
+            "--difference",
+            r#"kind=BankCharge account=6100 amount="5.00 USD""#,
+        ],
+        &[
+            "credit 1200 600.00 EUR = 630.00 USD",
+            "debit 3900 600.00 EUR = 630.00 USD",
+            "debit 1000 655.00 USD = 655.00 USD",
+            "credit 3900 655.00 USD = 655.00 USD",
+            "credit 4900 30.00 USD = 30.00 USD",
+            "debit 3900 30.00 USD = 30.00 USD",
+            "debit 6100 5.00 USD = 5.00 USD",
+            "credit 3900 5.00 USD = 5.00 USD",
+        ],
+    );
+    functional(&[
+        ("1000", "1095.00 USD"),
+        ("1200", "0.00 USD"),
+        ("3900", "0.00 USD"),
+        ("4900", "-50.00 USD"),
+        ("6100", "5.00 USD"),
+    ]);
+    let valued = ok(&["verify", "fx-conversion"]);
+    // The invoice, three receipts and one reversal.
+    assert_eq!(int(&valued, "valued_entries"), Some(5));
+    assert!(arr(&valued, "drift").is_empty(), "{}", valued.render());
+    let items = ok(&["verify", "open-items"]);
+    assert!(arr(&items, "drift").is_empty(), "{}", items.render());
     Ok(())
 }

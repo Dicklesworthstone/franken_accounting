@@ -375,7 +375,7 @@ fn unregistered(reg: &Registry, line: &str) -> Option<String> {
             .iter()
             .chain(&reg.global.switches)
             .any(|g| g == flag);
-        if !global && !verb.accepts(flag) {
+        if !global && !verb.takes(rest.get(1).map(String::as_str), flag) {
             return Some(format!(
                 "`{line}`: `{}` does not accept `{flag}`",
                 verb.name

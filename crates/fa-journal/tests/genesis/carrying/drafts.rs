@@ -713,7 +713,7 @@ fn confined_carrying_checks_declared_and_generated_ceilings_without_source_balan
         assert_eq!(f.h.db.frontier().unwrap(), head);
     }
     // Requested cash is 2, but one third of the retained basis relieves 3.
-    // The larger generated USD conversion effect must also fit the token.
+    // No USD leg repeats that relief, but the token must cover it as well.
     let generated_limit = confined_planner(&f, name, 3, 2);
     let denied = prepare_confined_group(
         &mut f,
@@ -741,11 +741,13 @@ fn confined_carrying_plan_does_not_disclose_withheld_relief_for_a_forged_proposa
     let planner = confined_planner(&f, name, 3, 2);
     f.h.open_draft(planner.clone(), name).unwrap();
     // The real historical relief is 3, which this capability cannot disclose.
-    // A caller can still author a balanced proposal claiming relief of 2.
+    // A caller can still author a balanced proposal claiming relief of 2,
+    // the cash itself, and so without a realized loss and its conversion leg.
     let mut forged = f.prepare(1, b"understated-foreign-relief").into_proposal();
     forged.principal_ref = AGENT;
-    forged.legs.retain(|leg| leg.account_ref != f.realized);
-    assert_eq!(forged.legs.len(), 4);
+    assert_eq!(forged.legs.len(), 6);
+    assert_eq!(forged.legs[4].account_ref, f.realized);
+    forged.legs.truncate(4);
     for leg in &mut forged.legs {
         leg.base_amount = Some(Amount::new(f.h.usd, 2));
         if leg.amount.unit == f.h.usd {

@@ -338,11 +338,13 @@ fn unvalued_foreign_entries_refuse_only_when_their_effective_and_known_prefixes_
         f.stock(day(2, 28), Some(pin)).total_debits().unwrap(),
         11_000
     );
-    assert!(matches!(
-        f.book
-            .functional_balance_as_of(&cap(&["read"]), day(2, 28), None),
-        Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
-    ));
+    let Err(BookError::Registers(RegisterError::InvalidSelection(what))) = f
+        .book
+        .functional_balance_as_of(&cap(&["read"]), day(2, 28), None)
+    else {
+        panic!("a balance over the unvalued entry is refused");
+    };
+    assert!(what.contains("repost with a registered FX rate"), "{what}");
     assert_eq!(book_head(&f.book), head);
 }
 
@@ -676,11 +678,17 @@ fn functional_statement_refuses_unvalued_foreign_contributions_at_the_selected_p
         statement_amounts(&historical, "assets", f.usd),
         &[11_000, 11_000]
     );
-    assert!(matches!(
-        f.book
-            .functional_statement(PRINCIPAL, &cap(&["read"]), selection, None),
-        Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
-    ));
+    let refusal = f
+        .book
+        .functional_statement(PRINCIPAL, &cap(&["read"]), selection, None)
+        .unwrap()
+        .expect_err("a statement over the unvalued entry is refused");
+    assert_eq!(refusal.code, fa::statements::STATEMENT_INVALID);
+    assert!(
+        refusal.message.contains("repost with a registered FX rate"),
+        "{}",
+        refusal.message
+    );
     assert_eq!(book_head(&f.book), head);
 }
 

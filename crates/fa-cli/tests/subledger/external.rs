@@ -256,13 +256,14 @@ fn native_subledger_commands_refuse_feed_only_scenario_mode_without_writes() {
         vec!["subledger", "show", "AR"],
         vec!["subledger", "verify", "AR", "--as-of", "2026-03-31"],
     ] {
+        let expected = format!(
+            "--scenario is not a flag of `fa subledger {}`; it belongs to subledger feed",
+            command[1]
+        );
         command.extend(["--scenario", "feed-only"]);
         let (exit, refusal) = f.run(&command);
         assert_eq!(exit, 2, "unsupported scenario mode: {command:?}: {refusal}");
-        assert!(
-            refusal.contains("--scenario is not an input to subledger"),
-            "{refusal}"
-        );
+        assert!(refusal.contains(&expected), "{refusal}");
         assert_eq!(
             f.head(),
             before,

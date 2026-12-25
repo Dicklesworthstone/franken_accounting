@@ -631,22 +631,20 @@ impl McpRegistry {
             let verb_row = reg
                 .verb(&verb)
                 .ok_or_else(|| format!("verbs.toml [mcp]: {what}: names unknown verb `{verb}`"))?;
-            let flags = opt_strs(t, "flags", &what)?.unwrap_or_else(|| {
-                verb_row
-                    .flags
+            // Without a list of its own a tool offers what its commands take,
+            // not every flag of the verb.
+            let offered = |registered: &[String]| -> Vec<String> {
+                registered
                     .iter()
-                    .filter(|f| !hidden_flags.contains(f))
+                    .filter(|f| {
+                        !hidden_flags.contains(f) && covered_takes(verb_row, &subcommands, f)
+                    })
                     .cloned()
                     .collect()
-            });
-            let switches = opt_strs(t, "switches", &what)?.unwrap_or_else(|| {
-                verb_row
-                    .switches
-                    .iter()
-                    .filter(|f| !hidden_flags.contains(f))
-                    .cloned()
-                    .collect()
-            });
+            };
+            let flags = opt_strs(t, "flags", &what)?.unwrap_or_else(|| offered(&verb_row.flags));
+            let switches =
+                opt_strs(t, "switches", &what)?.unwrap_or_else(|| offered(&verb_row.switches));
             tools.push(ToolSpec {
                 cluster,
                 name,
@@ -780,11 +778,12 @@ impl McpRegistry {
                     ));
                 }
             }
+            let taken = |f: &str| covered_takes(verb, &t.subcommands, f);
             for f in &t.flags {
                 if self.hidden_flags.contains(f) {
                     return err(format!("{what}: hidden flag {f} cannot be exposed"));
                 }
-                if !verb.flags.contains(f) {
+                if !verb.flags.contains(f) || !taken(f) {
                     return err(format!("{what}: {f} is not a flag of `{}`", t.verb));
                 }
             }
@@ -792,7 +791,7 @@ impl McpRegistry {
                 if self.hidden_flags.contains(f) {
                     return err(format!("{what}: hidden switch {f} cannot be exposed"));
                 }
-                if !verb.switches.contains(f) {
+                if !verb.switches.contains(f) || !taken(f) {
                     return err(format!("{what}: {f} is not a switch of `{}`", t.verb));
                 }
             }
@@ -2321,6 +2320,13 @@ fn strip_usage_decoration(u: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether one of the commands a tool covers takes `flag`. A command refuses
+/// a flag its subcommand does not take, so a property that none of them takes
+/// could never be used.
+fn covered_takes(verb: &Verb, subcommands: &[String], flag: &str) -> bool {
+    subcommands.is_empty() || subcommands.iter().any(|sub| verb.takes(Some(sub), flag))
 }
 
 /// Whether `command` names an `fa` verb and gives nothing of what it needs.

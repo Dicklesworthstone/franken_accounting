@@ -309,6 +309,23 @@ fn invalid(detail: impl core::fmt::Display) -> Refusal {
     )
 }
 
+/// An application larger than its item, refused with the open amount (§5.7).
+fn beyond_open(book: &BookContext, request: &FxSettlementRequest, open: Amount) -> Refusal {
+    let open = book.shown(open.unit, open.mantissa);
+    Refusal {
+        fix: format!("apply at most {open}; money beyond this item is an entry of its own"),
+        ..invalid(format!(
+            "{} is applied to entry {:032x} leg {}, but only {open} is open",
+            book.shown(request.amount.unit, request.amount.mantissa),
+            request.target.vid.0,
+            request.target_ordinal,
+        ))
+    }
+    .at("entry", format!("{:032x}", request.target.vid.0))
+    .at("ordinal", u64::from(request.target_ordinal))
+    .at("open", open)
+}
+
 pub(crate) fn unsupported_batch() -> Refusal {
     Refusal::new(
         code::CLASS_NOT_IMPLEMENTED,
@@ -2022,6 +2039,15 @@ fn prepare_fx_settlement_inner<V: Vfs + Clone>(
             "settlement date precedes the target or an already recorded application/undo",
         )));
     }
+    // A refusal names the item's amounts to a reader of the whole book. A
+    // confined draft learns only that its request does not fit.
+    let reader = draft.is_none().then_some(book);
+    if let Some(book) = reader
+        && request.amount.unit == carrying.open_native.unit
+        && request.amount.mantissa > carrying.open_native.mantissa
+    {
+        return Ok(Err(beyond_open(book, request, carrying.open_native)));
+    }
     let relief = match remaining_carrying_relief(
         budget,
         carrying.open_native,
@@ -2116,16 +2142,26 @@ fn prepare_fx_settlement_inner<V: Vfs + Clone>(
         Ok(value) => value,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if differences.is_empty() && converted != request.settlement_amount {
-        return Ok(Err(invalid(
-            "declared cash amount does not equal the retained Settlement rate conversion; an unexplained difference is not a plug",
+    let applying_side = carrying.side.flipped();
+    let accounted = match differences::accounted_for(request, applying_side, differences) {
+        Ok(value) => value,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if accounted != converted {
+        return Ok(Err(differences::unexplained(
+            reader,
+            request,
+            applying_side,
+            accounted,
+            converted,
+            carrying.open_native,
         )));
     }
     template = match crate::fx::plan_realized_fx_settlement(
         budget,
         template,
         carrying.account,
-        carrying.side.flipped(),
+        applying_side,
         request.amount,
         historical_relief,
         request.settlement_account,
@@ -2148,13 +2184,7 @@ fn prepare_fx_settlement_inner<V: Vfs + Clone>(
             "FX differences cannot post to allocated valuation or unrealized-FX destinations",
         )));
     }
-    if let Err(refusal) = differences::apply(
-        &mut template,
-        request,
-        differences,
-        historical_relief,
-        converted,
-    ) {
+    if let Err(refusal) = differences::apply(&mut template, request, differences) {
         return Ok(Err(refusal));
     }
     template.legs[0].settles = vec![Settlement {
@@ -2765,81 +2795,14 @@ fn validate_component<V: Vfs + Clone>(
             if has_allocated_basis(proposal) { return Ok(Err(invalid("a legacy unallocated item cannot acquire a caller-authored valuation-release basis"))); }
             legs
         };
-        if let Some(terms) = terms {
-            let quoted = match differences::quoted_effects(legs, terms) {
-                Ok(value) => value,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            return Ok(differences::check_component(legs, terms, expected, quoted));
-        }
         // This law's complete effect vector is explicit and bounded. Merely
         // finding one plausible pair somewhere in arbitrary extra legs would
         // leave other foreign valuations unchecked.
-        let core_len = if expected.mantissa == 0 { 3 } else { 4 };
-        if !(core_len..=core_len + 1).contains(&legs.len())
-            || legs[0].settles.len() != 1
-        {
-            return Ok(Err(invalid(
-                "a source-bound settlement has its ordered core legs and, only when needed, one explicit realized-FX leg; a zero base conversion leg is omitted",
-            )));
-        }
-        let settled = &legs[0];
-        let conversion_foreign = &legs[1];
-        let cash = &legs[core_len - 1];
-        if conversion_foreign.account_ref == settled.account_ref
-            || conversion_foreign.account_ref == cash.account_ref
-            || settled.account_ref == cash.account_ref
-            || conversion_foreign.side != settled.side.flipped()
-            || conversion_foreign.amount != settled.amount
-            || conversion_foreign.base_amount != Some(expected)
-            || conversion_foreign.dimension_set != settled.dimension_set
-            || cash.side != settled.side.flipped()
-            || cash.amount.unit != expected.unit
-            || cash.base_amount != Some(cash.amount)
-        {
-            return Ok(Err(invalid(
-                "settlement core legs do not reproduce the target relief, paired conversion, and declared functional cash",
-            )));
-        }
-        if expected.mantissa != 0 {
-            let conversion_base = &legs[2];
-            if conversion_base.account_ref != conversion_foreign.account_ref
-                || conversion_base.side != settled.side
-                || conversion_base.amount != expected
-                || conversion_base.base_amount != Some(expected)
-                || conversion_base.dimension_set != settled.dimension_set
-            {
-                return Ok(Err(invalid("base conversion leg differs from the exact recorded carrying relief")));
-            }
-        }
-        let difference = cash.amount.mantissa.checked_sub(expected.mantissa)
-            .ok_or_else(|| KernelError::Corrupt("settlement difference overflow".into()))?;
-        if difference == 0 {
-            if legs.len() != core_len {
-                return Ok(Err(invalid("a zero realized-FX difference has no extra posting")));
-            }
-        } else {
-            let Some(realized) = legs.get(core_len) else {
-                return Ok(Err(invalid("the nonzero realized-FX difference requires its explicit paired leg")));
-            };
-            let magnitude = difference.checked_abs()
-                .ok_or_else(|| KernelError::Corrupt("realized FX magnitude overflow".into()))?;
-            let expected_side = if difference > 0 { settled.side } else { settled.side.flipped() };
-            if BTreeSet::from([
-                settled.account_ref, conversion_foreign.account_ref,
-                cash.account_ref, realized.account_ref,
-            ]).len() != 4
-                || realized.side != expected_side
-                || realized.amount != Amount::new(expected.unit, magnitude)
-                || realized.base_amount != Some(realized.amount)
-                || realized.dimension_set != settled.dimension_set
-            {
-                return Ok(Err(invalid(
-                    "realized-FX leg differs from the exact cash-minus-recorded-relief difference",
-                )));
-            }
-        }
-        Ok(Ok(()))
+        let quoted = match differences::quoted_effects(legs, applying_ordinal, terms) {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(differences::check_component(legs, applying_ordinal, terms, expected, quoted))
     })
 }
 

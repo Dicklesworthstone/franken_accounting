@@ -2778,15 +2778,19 @@ mod bank_draft {
         let manifest = text(data(&imported), "manifest_oid");
         let at = head(&f.book);
         let selector = format!("draft:{manifest}");
-        for args in [
-            vec!["bank", "confirm", "--import", manifest, "--draft", "march"],
-            vec!["bank", "confirm", "--import", &selector],
+        for (args, says) in [
+            (
+                vec!["bank", "confirm", "--import", manifest, "--draft", "march"],
+                "--draft is not a flag of `fa bank confirm`; it belongs to bank import|match",
+            ),
+            (
+                vec!["bank", "confirm", "--import", &selector],
+                "without --draft",
+            ),
         ] {
             let (rc, error) = run_privileged(&f.book, &args);
             assert_eq!(rc, 2, "{}", error.render());
-            assert!(text(data(&error), "message").contains("--draft"));
-            assert!(error.render().contains("--expect-manifest"));
-            assert!(error.render().contains("without --draft"));
+            assert!(error.render().contains(says), "{}", error.render());
             assert!(!error.render().contains(manifest));
         }
         for args in [

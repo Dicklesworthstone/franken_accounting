@@ -372,6 +372,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// [`Self::spec`] as the prefix at `at` holds it. The book root is written
+    /// by the first commit, so a coordinate outside the recorded range reads
+    /// the nearest one inside it; the report that follows judges the range.
+    pub fn spec_at(&self, cx: &PurposeContexts, at: CommitSeq) -> Result<BookSpec, BookError> {
+        self.query(cx, |db, _| {
+            let at = at
+                .min(db.frontier().map_err(KernelError::from)?)
+                .max(CommitSeq(1));
+            fa_journal::genesis::read_book_spec_at(db, at)?.ok_or(BookError::NoBook)
+        })
+    }
+
     /// Seal text using this book's explicitly supplied entropy capability.
     pub fn seal_text(
         &self,

@@ -620,8 +620,8 @@ fn item_revaluation_replays_partial_carrying_settlements_and_their_exact_undos()
                 vec![
                     leg("1000", false, 1, 4, 4),
                     leg("1900", true, 1, 4, 4),
-                    leg("1900", false, 0, 4, 4),
                     leg("1010", true, 0, 4, 4),
+                    leg("1900", false, 0, 4, 4),
                 ]
             } else {
                 vec![leg("1000", false, 1, 4, 4), leg("3000", true, 1, 4, 4)]
@@ -863,8 +863,8 @@ fn later_settlement_of_a_future_effective_unallocated_item_remains_supported() {
             vec![
                 leg("1000", false, 1, 4, 4),
                 leg("1900", true, 1, 4, 4),
-                leg("1900", false, 0, 4, 4),
                 leg("1010", true, 0, 4, 4),
+                leg("1900", false, 0, 4, 4),
             ]
         } else {
             vec![leg("1000", false, 1, 4, 4), leg("3000", true, 1, 4, 4)]

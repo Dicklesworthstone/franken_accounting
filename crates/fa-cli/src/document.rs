@@ -3323,22 +3323,17 @@ fn import_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => None,
             };
             let mime = args.flag("--mime").unwrap_or("application/octet-stream");
-            let date_str = args
-                .flag("--date")
-                .or_else(|| args.flag("--effective"))
-                .unwrap_or("2026-01-01");
-            let date = DateDay::parse(date_str).map_err(|e| {
-                usage(
-                    format!("invalid date `{date_str}`: {e}"),
-                    "--date YYYY-MM-DD",
-                )
-            })?;
+            // The run is undated: without a date it stores day zero, as the
+            // other undated controls do, never a day that looks chosen.
+            let date = match args.flag("--date").or_else(|| args.flag("--effective")) {
+                Some(day) => DateDay::parse(day).map_err(|e| {
+                    usage(format!("invalid date `{day}`: {e}"), "--date YYYY-MM-DD")
+                })?,
+                None => DateDay(0),
+            };
             let description = args.flag("--description").unwrap_or("import run");
             let mut paths: Vec<&str> = args.flag_all("--file");
             paths.extend(args.positional.iter().skip(3).map(String::as_str));
-            if paths.is_empty() && args.flag("--plan") == Some("-") {
-                paths.push("-");
-            }
             if paths.is_empty() {
                 return Err(usage(
                     "`fa import run` needs at least one --file <path> (or - for stdin)",

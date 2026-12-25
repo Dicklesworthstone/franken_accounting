@@ -181,7 +181,7 @@ fn due_date_aging_reads_journaled_maturity_through_the_binary() -> std::io::Resu
                 "due-date",
                 "--json",
             ],
-            "--basis selects gl aging",
+            "--basis is not a flag of `fa gl detail`; it belongs to gl aging",
         ),
     ] {
         let (code, out, err) = run(&args);

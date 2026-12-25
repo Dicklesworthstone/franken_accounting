@@ -1751,7 +1751,10 @@ fn investigation_actions_replay_the_prefix_after_a_later_correction() -> std::io
         ],
     );
     assert_eq!(code, 2, "{out}");
-    assert!(text_of(&out, "fix").contains("original evidence commitments"));
+    assert!(
+        text_of(&out, "message").contains("it belongs to explain balance|entry|register|lineage"),
+        "{out}"
+    );
     assert_eq!(robot_line(&out).get("coordinate"), Some(&Json::Null));
     Ok(())
 }
@@ -2285,9 +2288,11 @@ fn verify_periods_reports_refolded_lifecycle_and_rejects_period_filters() -> std
         assert_eq!(code, 2, "target={target}: {out}\n{err}");
         let error = doc(&out);
         assert_eq!(text(&error, "class"), "usage");
-        assert_eq!(
-            text(&error, "message"),
-            "--as-known-at is supported only by verify periods, verify close, verify usage, verify fx-conversion and verify search"
+        assert!(
+            text(&error, "message").starts_with(&format!(
+                "--as-known-at is not a flag of `fa verify {target}`; it belongs to verify "
+            )),
+            "{out}"
         );
     }
     Ok(())
@@ -2911,12 +2916,16 @@ fn capability_revocation_journals_policy_control_and_refuses_revoked_tokens_idem
     .to_string();
     assert_eq!(clerk_post_commitment.len(), 64, "{caps_post_out}");
 
+    // A revocation covers one capability, and a close acts under two ops: it
+    // names the scheduled reversals it leaves out, which are book content.
     let (code, caps_close_out, _) = fa_b(&[
         "capabilities",
         "--as",
         "clerk",
         "--grant",
         "close",
+        "--grant",
+        "read",
         "--json",
     ]);
     assert_eq!(code, 0, "{caps_close_out}");

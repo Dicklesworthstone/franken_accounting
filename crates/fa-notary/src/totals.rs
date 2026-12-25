@@ -27,11 +27,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use fa_journal::KernelError;
 use fa_journal::genesis::{BookContext, UnitPolicy};
 use fa_journal::refusal::{Refusal, exit};
-use fa_model::{EncodeError, EntryClass, Id128, Writer, account_vid};
+use fa_model::{
+    ControlPayload, EncodeError, Entry, EntryClass, Id128, Writer, account_vid, unit_vid,
+};
 use fa_money::{Side, UnitId};
+use fa_time::{DateDay, UtcInstant};
 use fgdb::Database;
 use fgdb_crypto::{Hasher, keyed_hash};
-use fgdb_types::CommitSeq;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::journal::{Journal, Leaf, Record};
 use crate::state::StoredCheckpoint;
@@ -294,96 +297,146 @@ fn too_large(account: &str, unit: &str, side: &str) -> TotalsProofError {
     ))
 }
 
-/// Complete derived totals index at one checkpoint frontier.
+/// What the totals index counts of one journal prefix, before a checkpoint's
+/// salts: posted debits and credits per account, unit version and day.
+///
+/// The next checkpoint adds its new entries with [`Self::advance`], so an open
+/// book reads its chart and its earlier entries once, not at every checkpoint.
 #[derive(Clone, Debug)]
-pub struct TotalsIndex {
-    pub book_id: Id128,
-    pub branch_id: Id128,
-    pub through_seq: u64,
-    pub fold_version: u16,
-    pub checkpoint_key: Digest,
-    pub unit_scales: BTreeMap<String, u8>,
-    pub unit_table_digest: Digest,
-    pub known_accounts: BTreeSet<String>,
-    /// Sorted ascending by `leaf_hash` so position leaks nothing about account identity.
-    pub leaves: Vec<TotalsLeaf>,
-    tree: Tree,
+pub struct TotalsFold {
+    /// Every unit version with its code and scale.
+    units: BTreeMap<UnitId, (String, u8)>,
+    /// Every account id with its code.
+    accounts: BTreeMap<u128, String>,
+    /// The account and unit code pairs that have a leaf before any leg.
+    covered: BTreeSet<(u128, String)>,
+    days: BTreeMap<(u128, UnitId), BTreeMap<i32, (i128, i128)>>,
+    /// The vertices the unit versions were read from.
+    unit_vids: BTreeSet<VId>,
+    /// How many leaves of the journal are counted.
+    leaves: usize,
+    /// An entry was left out because its migration run is still open.
+    /// Finalizing the run makes it count.
+    awaits_run: bool,
 }
 
-impl TotalsIndex {
-    /// Derive the complete totals index directly from a real [`Database`] and
-    /// its verified [`Journal`] prefix (`fa-r8zg.55`), reconstructing the chart,
-    /// unit evolution table, and FA-INV-07 migration visibility at
-    /// `journal.through_seq`.
-    pub fn from_journal<V: asupersync::fs::Vfs + Clone>(
-        db: &Database<V>,
-        book: &BookContext,
-        journal: &Journal,
-        k_book: &[u8; 32],
-        fold_version: u16,
-    ) -> Result<Self, TotalsProofError> {
-        Self::from_leaves(
-            db,
-            book,
-            journal.book_id,
-            journal.branch_id,
-            journal.through_seq,
-            &journal.root(),
-            &journal.leaves,
-            k_book,
-            fold_version,
-        )
+impl TotalsFold {
+    fn new(book_id: Id128, units: &[TotalsUnitDef], accounts: &[TotalsAccountMeta]) -> Self {
+        let units: BTreeMap<_, _> = units
+            .iter()
+            .map(|unit| (unit.unit_id, (unit.code.clone(), unit.scale)))
+            .collect();
+        let mut codes = BTreeMap::new();
+        let mut covered = BTreeSet::new();
+        for account in accounts {
+            let vid = account_vid(book_id, &account.code).0;
+            codes.insert(vid, account.code.clone());
+            match &account.unit_policy {
+                UnitPolicy::Single(unit) => {
+                    if account.ever_posting
+                        && let Some((code, _)) = units.get(unit)
+                    {
+                        covered.insert((vid, code.clone()));
+                    }
+                }
+                // Names no unit code: a leaf appears only with a counted leg.
+                UnitPolicy::AnyCurrency | UnitPolicy::AnyUnit => {}
+            }
+        }
+        Self {
+            units,
+            accounts: codes,
+            covered,
+            days: BTreeMap::new(),
+            unit_vids: BTreeSet::new(),
+            leaves: 0,
+            awaits_run: false,
+        }
     }
 
-    /// Derive the totals index over a verified slice of [`Leaf`] records at
-    /// `through_seq` (used both by [`Self::from_journal`] and by single-scan
-    /// shared prefix checks in [`crate::state`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_leaves<V: asupersync::fs::Vfs + Clone>(
+    /// Read the chart and the unit table at `through_seq` and count every
+    /// entry of `leaves`, the journal's complete prefix at that sequence.
+    pub fn read<V: asupersync::fs::Vfs + Clone>(
         db: &Database<V>,
         book: &BookContext,
-        book_id: Id128,
-        branch_id: Id128,
         through_seq: CommitSeq,
-        journal_root: &Digest,
         leaves: &[Leaf],
-        k_book: &[u8; 32],
-        fold_version: u16,
     ) -> Result<Self, TotalsProofError> {
         let chart = fa_journal::chart::read_at(db, book, through_seq)?;
-        let evo = fa_journal::unit_evolution::read_unit_evolution_at(
+        let evolution = fa_journal::unit_evolution::read_unit_evolution_at(
             db,
             book.book_id,
             &book.units,
             through_seq,
         )?;
-        let units: Vec<TotalsUnitDef> = evo
+        let units: Vec<TotalsUnitDef> = evolution
             .units
             .iter()
-            .map(|(unit_id, u)| TotalsUnitDef {
+            .map(|(unit_id, unit)| TotalsUnitDef {
                 unit_id,
-                code: u.code.clone(),
-                scale: u.scale,
+                code: unit.code.clone(),
+                scale: unit.scale,
             })
             .collect();
         let accounts: Vec<TotalsAccountMeta> = chart
             .accounts()
             .iter()
-            .map(|(&vid, acct)| {
-                let ever_posting = acct.is_leaf
-                    || chart
-                        .account_effectivity(vid)
-                        .is_some_and(|eff| eff.promoted_on.is_some());
-                TotalsAccountMeta {
-                    code: acct.code.clone(),
-                    ever_posting,
-                    unit_policy: acct.unit_policy,
-                }
+            .map(|(&vid, account)| TotalsAccountMeta {
+                code: account.code.clone(),
+                ever_posting: account.is_leaf || chart.is_promoted(vid),
+                unit_policy: account.unit_policy,
             })
             .collect();
+        let mut fold = Self::new(book.book_id, &units, &accounts);
+        fold.unit_vids = evolution
+            .units
+            .iter()
+            .map(|(_, unit)| unit_vid(book.book_id, &format!("{}@v{}", unit.code, unit.version)))
+            .collect();
+        fold.count(db, through_seq, leaves)?;
+        Ok(fold)
+    }
 
-        let mut mig_cache = BTreeMap::new();
-        let mut entries = Vec::new();
+    /// Count the entries `leaves` holds beyond this fold, up to `through_seq`.
+    /// `None` asks for a complete [`Self::read`]: the chart or the unit table
+    /// changed, or an entry left out earlier may count by now.
+    pub fn advance<V: asupersync::fs::Vfs + Clone>(
+        mut self,
+        db: &Database<V>,
+        through_seq: CommitSeq,
+        leaves: &[Leaf],
+    ) -> Result<Option<Self>, TotalsProofError> {
+        if self.awaits_run {
+            return Ok(None);
+        }
+        let Some(new) = leaves.get(self.leaves..) else {
+            return Ok(None);
+        };
+        // Only a schema control changes accounts or units, and an entry after
+        // it may already post to what it declared.
+        if new.iter().any(|leaf| {
+            leaf.envelope.is_entry() && leaf.envelope.class == EntryClass::SCHEMA_CONTROL
+        }) {
+            return Ok(None);
+        }
+        self.count(db, through_seq, new)?;
+        Ok(Some(self))
+    }
+
+    /// Whether the fold was read from this account or unit vertex, so that a
+    /// change to it asks for a new reading.
+    #[must_use]
+    pub fn rests_on(&self, vid: VId) -> bool {
+        self.accounts.contains_key(&vid.0) || self.unit_vids.contains(&vid)
+    }
+
+    fn count<V: asupersync::fs::Vfs + Clone>(
+        &mut self,
+        db: &Database<V>,
+        through_seq: CommitSeq,
+        leaves: &[Leaf],
+    ) -> Result<(), TotalsProofError> {
+        let mut runs = BTreeMap::new();
         for leaf in leaves {
             if !leaf.envelope.is_entry() {
                 continue;
@@ -396,54 +449,123 @@ impl TotalsIndex {
             if entry.proposal.class == EntryClass::PENDING || entry.proposal.legs.is_empty() {
                 continue;
             }
-            let visible =
-                fa_journal::migration::visible_at(db, &entry, through_seq, &mut mig_cache)?;
-            let legs = entry
-                .proposal
-                .legs
-                .iter()
-                .map(|l| TotalsLegInput {
-                    account_vid: l.account_ref.0,
-                    unit_id: l.amount.unit,
-                    side: l.side,
-                    mantissa: l.amount.mantissa,
-                })
-                .collect();
-            entries.push(TotalsEntryInput {
+            self.add(&TotalsEntryInput {
                 class: entry.proposal.class,
                 effective_day: entry.proposal.effective_date.0,
-                visible,
-                legs,
-            });
+                visible: fa_journal::migration::visible_at(db, &entry, through_seq, &mut runs)?,
+                legs: entry
+                    .proposal
+                    .legs
+                    .iter()
+                    .map(|leg| TotalsLegInput {
+                        account_vid: leg.account_ref.0,
+                        unit_id: leg.amount.unit,
+                        side: leg.side,
+                        mantissa: leg.amount.mantissa,
+                    })
+                    .collect(),
+            })?;
         }
-
-        Self::build(
-            k_book,
-            book_id,
-            branch_id,
-            through_seq.0,
-            journal_root,
-            fold_version,
-            &units,
-            &accounts,
-            &entries,
-        )
+        self.awaits_run |= runs.values().any(|run| run.is_open());
+        self.leaves += leaves.len();
+        Ok(())
     }
 
-    /// Build the totals index over `accounts`, `units`, and `entries` using
-    /// per-checkpoint key `K_c = derive_checkpoint_key(k_book, ...)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
+    /// Add one entry's legs, each in its own unit version.
+    fn add(&mut self, entry: &TotalsEntryInput) -> Result<(), TotalsProofError> {
+        if !entry.visible || entry.class == EntryClass::PENDING {
+            return Ok(());
+        }
+        for leg in &entry.legs {
+            let Some((unit, _)) = self.units.get(&leg.unit_id) else {
+                return Err(TotalsProofError::Encoding(format!(
+                    "leg references unknown unit id {}",
+                    leg.unit_id.0
+                )));
+            };
+            let Some(account) = self.accounts.get(&leg.account_vid) else {
+                return Err(TotalsProofError::Encoding(format!(
+                    "leg references unknown account vid {:032x}",
+                    leg.account_vid
+                )));
+            };
+            // A damaged journal, not a large one: it must stop a checkpoint.
+            if leg.mantissa < 0 {
+                return Err(TotalsProofError::Encoding(format!(
+                    "account `{account}` has a leg with the negative mantissa {}",
+                    leg.mantissa
+                )));
+            }
+            let day = self
+                .days
+                .entry((leg.account_vid, leg.unit_id))
+                .or_default()
+                .entry(entry.effective_day)
+                .or_insert((0, 0));
+            let (sum, side) = match leg.side {
+                Side::Debit => (&mut day.0, "debits"),
+                Side::Credit => (&mut day.1, "credits"),
+            };
+            *sum = sum
+                .checked_add(leg.mantissa)
+                .ok_or_else(|| too_large(account, unit, side))?;
+        }
+        Ok(())
+    }
+
+    /// The finest scale of every unit code, over all its versions.
+    fn finest_scales(&self) -> BTreeMap<String, u8> {
+        let mut scales = BTreeMap::new();
+        for (code, scale) in self.units.values() {
+            scales
+                .entry(code.clone())
+                .and_modify(|finest: &mut u8| *finest = (*finest).max(*scale))
+                .or_insert(*scale);
+        }
+        scales
+    }
+
+    /// The day sums per account and unit code, every version lifted to the
+    /// code's finest scale.
+    fn series(&self, scales: &BTreeMap<String, u8>) -> Result<TotalsSeries, TotalsProofError> {
+        let mut series: TotalsSeries = self
+            .covered
+            .iter()
+            .map(|pair| (pair.clone(), BTreeMap::new()))
+            .collect();
+        for ((vid, unit), days) in &self.days {
+            let (account, (code, scale)) = (&self.accounts[vid], &self.units[unit]);
+            let factor = 10i128.checked_pow(u32::from(scales[code] - scale));
+            let lift = |to: i128, sum: i128, side: &str| {
+                factor
+                    .and_then(|factor| sum.checked_mul(factor))
+                    .and_then(|lifted| to.checked_add(lifted))
+                    .ok_or_else(|| too_large(account, code, side))
+            };
+            let slots = series.entry((*vid, code.clone())).or_default();
+            for (day, (debits, credits)) in days {
+                let slot = slots.entry(*day).or_insert((0, 0));
+                *slot = (
+                    lift(slot.0, *debits, "debits")?,
+                    lift(slot.1, *credits, "credits")?,
+                );
+            }
+        }
+        Ok(series)
+    }
+
+    /// Salt this fold for the checkpoint at `through_seq`. Every leaf is
+    /// hashed again, because each checkpoint has its own salts; nothing is
+    /// read from the book.
+    pub fn index(
+        &self,
         k_book: &[u8; 32],
         book_id: Id128,
         branch_id: Id128,
         through_seq: u64,
         journal_root: &Digest,
         fold_version: u16,
-        units: &[TotalsUnitDef],
-        accounts: &[TotalsAccountMeta],
-        entries: &[TotalsEntryInput],
-    ) -> Result<Self, TotalsProofError> {
+    ) -> Result<TotalsIndex, TotalsProofError> {
         let k_c = derive_checkpoint_key(
             k_book,
             book_id,
@@ -452,106 +574,13 @@ impl TotalsIndex {
             journal_root,
             fold_version,
         );
-
-        // Map unit_id -> (code, scale) and unit_code -> max_scale across all versions.
-        let mut unit_by_id: BTreeMap<UnitId, (&str, u8)> = BTreeMap::new();
-        let mut max_scale_by_code: BTreeMap<String, u8> = BTreeMap::new();
-        for u in units {
-            unit_by_id.insert(u.unit_id, (u.code.as_str(), u.scale));
-            max_scale_by_code
-                .entry(u.code.clone())
-                .and_modify(|s| *s = (*s).max(u.scale))
-                .or_insert(u.scale);
-        }
-
-        // Map account_vid -> code and seed every (account, unit_code) named by a posting account's policy.
-        let mut vid_to_code: BTreeMap<u128, String> = BTreeMap::new();
-        let mut known_accounts: BTreeSet<String> = BTreeSet::new();
-        let mut series: BTreeMap<(u128, String), BTreeMap<i32, (i128, i128)>> = BTreeMap::new();
-
-        for acct in accounts {
-            let vid = account_vid(book_id, &acct.code).0;
-            vid_to_code.insert(vid, acct.code.clone());
-            known_accounts.insert(acct.code.clone());
-            if acct.ever_posting {
-                match &acct.unit_policy {
-                    UnitPolicy::Single(uid) => {
-                        if let Some((code, _)) = unit_by_id.get(uid) {
-                            series.entry((vid, (*code).to_string())).or_default();
-                        }
-                    }
-                    UnitPolicy::AnyCurrency | UnitPolicy::AnyUnit => {
-                        // Names no unit code: leaves appear only once a counted leg exists.
-                    }
-                }
-            }
-        }
-
-        // Fold visible non-Pending posting legs, lifting every unit version to max_scale.
-        for entry in entries {
-            if !entry.visible || entry.class == EntryClass::PENDING || entry.legs.is_empty() {
-                continue;
-            }
-            for leg in &entry.legs {
-                let Some(&(unit_code, leg_scale)) = unit_by_id.get(&leg.unit_id) else {
-                    return Err(TotalsProofError::Encoding(format!(
-                        "leg references unknown unit id {}",
-                        leg.unit_id.0
-                    )));
-                };
-                if !vid_to_code.contains_key(&leg.account_vid) {
-                    return Err(TotalsProofError::Encoding(format!(
-                        "leg references unknown account vid {:032x}",
-                        leg.account_vid
-                    )));
-                }
-                let max_scale = max_scale_by_code[unit_code];
-                let scale_diff = u32::from(max_scale - leg_scale);
-                // A damaged journal, not a large one: it must stop a checkpoint.
-                if leg.mantissa < 0 {
-                    return Err(TotalsProofError::Encoding(format!(
-                        "account `{}` has a leg with the negative mantissa {}",
-                        vid_to_code[&leg.account_vid], leg.mantissa
-                    )));
-                }
-                let lifted = 10i128
-                    .checked_pow(scale_diff)
-                    .and_then(|factor| leg.mantissa.checked_mul(factor))
-                    .ok_or_else(|| {
-                        too_large(
-                            &vid_to_code[&leg.account_vid],
-                            unit_code,
-                            match leg.side {
-                                Side::Debit => "debits",
-                                Side::Credit => "credits",
-                            },
-                        )
-                    })?;
-                let day_slot = series
-                    .entry((leg.account_vid, unit_code.to_string()))
-                    .or_default()
-                    .entry(entry.effective_day)
-                    .or_insert((0, 0));
-                match leg.side {
-                    Side::Debit => {
-                        day_slot.0 = day_slot.0.checked_add(lifted).ok_or_else(|| {
-                            too_large(&vid_to_code[&leg.account_vid], unit_code, "debits")
-                        })?;
-                    }
-                    Side::Credit => {
-                        day_slot.1 = day_slot.1.checked_add(lifted).ok_or_else(|| {
-                            too_large(&vid_to_code[&leg.account_vid], unit_code, "credits")
-                        })?;
-                    }
-                }
-            }
-        }
+        let scales = self.finest_scales();
 
         // Build salted interval leaves for every (account, unit_code) series.
         let mut leaves = Vec::new();
-        for ((vid, unit_code), day_map) in series {
-            let account_code = &vid_to_code[&vid];
-            let scale = max_scale_by_code[&unit_code];
+        for ((vid, unit_code), day_map) in self.series(&scales)? {
+            let account_code = &self.accounts[&vid];
+            let scale = scales[&unit_code];
             let tag_salt = derive_salt(&k_c, SALT_KIND_TAG, vid, &unit_code, 0);
             let tag_part = tag_part_hash(&tag_salt, vid, account_code, &unit_code, scale);
 
@@ -626,20 +655,89 @@ impl TotalsIndex {
         for leaf in &leaves {
             tree.push(leaf.leaf_hash);
         }
-        let u_digest = unit_table_digest(&max_scale_by_code);
 
-        Ok(Self {
+        Ok(TotalsIndex {
             book_id,
             branch_id,
             through_seq,
             fold_version,
             checkpoint_key: k_c,
-            unit_scales: max_scale_by_code,
-            unit_table_digest: u_digest,
-            known_accounts,
+            unit_table_digest: unit_table_digest(&scales),
+            unit_scales: scales,
+            known_accounts: self.accounts.values().cloned().collect(),
             leaves,
             tree,
         })
+    }
+}
+
+/// Debits and credits per day, for every account id and unit code.
+type TotalsSeries = BTreeMap<(u128, String), BTreeMap<i32, (i128, i128)>>;
+
+/// Complete derived totals index at one checkpoint frontier.
+#[derive(Clone, Debug)]
+pub struct TotalsIndex {
+    pub book_id: Id128,
+    pub branch_id: Id128,
+    pub through_seq: u64,
+    pub fold_version: u16,
+    pub checkpoint_key: Digest,
+    pub unit_scales: BTreeMap<String, u8>,
+    pub unit_table_digest: Digest,
+    pub known_accounts: BTreeSet<String>,
+    /// Sorted ascending by `leaf_hash` so position leaks nothing about account identity.
+    pub leaves: Vec<TotalsLeaf>,
+    tree: Tree,
+}
+
+impl TotalsIndex {
+    /// Derive the complete totals index directly from a real [`Database`] and
+    /// its verified [`Journal`] prefix (`fa-r8zg.55`), reconstructing the chart,
+    /// unit evolution table, and FA-INV-07 migration visibility at
+    /// `journal.through_seq`.
+    pub fn from_journal<V: asupersync::fs::Vfs + Clone>(
+        db: &Database<V>,
+        book: &BookContext,
+        journal: &Journal,
+        k_book: &[u8; 32],
+        fold_version: u16,
+    ) -> Result<Self, TotalsProofError> {
+        TotalsFold::read(db, book, journal.through_seq, &journal.leaves)?.index(
+            k_book,
+            journal.book_id,
+            journal.branch_id,
+            journal.through_seq.0,
+            &journal.root(),
+            fold_version,
+        )
+    }
+
+    /// The index of a book given as plain values.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        k_book: &[u8; 32],
+        book_id: Id128,
+        branch_id: Id128,
+        through_seq: u64,
+        journal_root: &Digest,
+        fold_version: u16,
+        units: &[TotalsUnitDef],
+        accounts: &[TotalsAccountMeta],
+        entries: &[TotalsEntryInput],
+    ) -> Result<Self, TotalsProofError> {
+        let mut fold = TotalsFold::new(book_id, units, accounts);
+        for entry in entries {
+            fold.add(entry)?;
+        }
+        fold.index(
+            k_book,
+            book_id,
+            branch_id,
+            through_seq,
+            journal_root,
+            fold_version,
+        )
     }
 
     #[must_use]
@@ -767,11 +865,20 @@ impl TotalsOnlyBundle {
     }
 }
 
+/// When civil day `day` is over in every time zone, in Unix nanoseconds:
+/// 12:00 UTC on the next day. A recipient of a totals-only bundle asks for a
+/// clock record at or after it.
+fn over_everywhere_ns(day: i32) -> i128 {
+    ((i128::from(day) + 1) * 86_400 + 43_200) * 1_000_000_000
+}
+
 /// Assemble a self-contained single-account totals-only bundle
 /// (`fa:totals-bundle:v1`, `fa-r8zg.55`) against a verified journal prefix and
 /// its stored minor-1 checkpoint. Refuses older minor-0 checkpoints explicitly
-/// naming the next step (`fa checkpoint`), refuses any root mismatch, and
-/// includes zero out-of-scope entries, accounts, amounts, or documents.
+/// naming the next step (`fa checkpoint`), refuses any root mismatch, refuses
+/// a day the checkpoint's clock record does not show to be over (a recipient
+/// rejects such a bundle), and includes zero out-of-scope entries, accounts,
+/// amounts, or documents.
 #[allow(clippy::too_many_arguments)]
 pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
@@ -856,6 +963,7 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
                 && day < l.until
         })
         .expect("prove succeeded so matching interval leaf exists");
+    let mut clock_ns = None;
     let time_evidence = if let Some(te_oid) = checkpoint.checkpoint.body.time_evidence_oid {
         let Some((leaf_index, te_leaf)) = journal
             .leaves
@@ -867,6 +975,15 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
                 "checkpoint time_evidence_oid is absent from its journal prefix".into(),
             ));
         };
+        let Some(ControlPayload::TimeTick {
+            observed_utc_ns, ..
+        }) = Entry::decode(&te_leaf.payload)?.proposal.control
+        else {
+            return Err(KernelError::Corrupt(
+                "checkpoint time_evidence_oid does not name a clock record".into(),
+            ));
+        };
+        clock_ns = Some(observed_utc_ns);
         let inclusion_path = journal.leaf_path(leaf_index).ok_or_else(|| {
             KernelError::Corrupt("failed to build inclusion path for TimeEvidence leaf".into())
         })?;
@@ -882,6 +999,29 @@ pub fn produce_totals_only_bundle<V: asupersync::fs::Vfs + Clone>(
     } else {
         None
     };
+    if clock_ns.is_none_or(|ns| i128::from(ns) < over_everywhere_ns(day)) {
+        let (asked, next) = (DateDay(day), DateDay(day.saturating_add(1)));
+        let last = clock_ns.map_or_else(
+            || "no clock record precedes this checkpoint".to_string(),
+            |ns| {
+                format!(
+                    "the last clock record before this checkpoint is {}",
+                    UtcInstant::from_unix_ns(ns)
+                )
+            },
+        );
+        return Ok(Err(Refusal::new(
+            crate::code::TOTALS_DAY_NOT_OVER,
+            exit::REFUSAL,
+            format!(
+                "the book's clock does not show that {asked} is over everywhere (12:00 UTC on {next}): {last}"
+            ),
+            "fa-r8zg.55 (a balance is proved for a day the book's own clock shows to be over; the recipient's verifier rejects any other)",
+            format!(
+                "after 12:00 UTC on {next}, run `fa sweep now`, which records the clock and carries out what is due, then `fa checkpoint create --grant witness`, and repeat this command with that checkpoint as --state"
+            ),
+        )));
+    }
     let manifest = format!(
         "scope=totals_only account={account_code} unit={unit_code} day={day} interval=[{},{}) with_movements={with_movements} book_leaves={} through_seq={} record_count={} time_evidence={}",
         leaf.from,
@@ -1232,6 +1372,8 @@ mod tests {
         for day in [
             20_399, 20_400, 20_404, 20_405, 20_410, 20_412, 20_415, 20_500,
         ] {
+            // The producer refuses exactly the days the verifier would.
+            assert_eq!(over_everywhere_ns(day), day_over_cutoff_ns(day, None));
             let tick_ok = u64::try_from(day_over_cutoff_ns(day, None)).unwrap();
             for (acct, unit) in check_pairs {
                 let (exp_d, exp_c, exp_net) =
@@ -1839,7 +1981,8 @@ mod tests {
 
         // The kernel bounds each version by itself, so a lawful amount of the
         // older version can be past the bound at the finer scale. The refusal
-        // names the account. A negative leg is damage, never a large amount.
+        // names an account it is too large for; here both legs are. A negative
+        // leg is damage, never a large amount.
         let build = |mantissa: i128| {
             let mut entries = entries.clone();
             for leg in &mut entries[0].legs {
@@ -1861,8 +2004,9 @@ mod tests {
             panic!("an amount past the bound at the finer scale is refused as too large");
         };
         assert!(
-            message.contains("`1000` in `USD`"),
-            "the account and the unit are named: {message}"
+            message.contains("debits of account `1000` in `USD`")
+                || message.contains("credits of account `4000` in `USD`"),
+            "the account, its side and the unit are named: {message}"
         );
         assert!(matches!(build(-1), Err(TotalsProofError::Encoding(_))));
     }

@@ -28,7 +28,7 @@ schema_version = 1
 [durable_outcome]
 admitted_exits = ["refusal"]
 admitted_safety_codes = ["FA-REF-008", "FA-REF-010", "FA-REF-012", "FA-REF-015", "FA-REF-016", "FA-REF-017", "FA-REF-021", "FA-REF-040", "FA-REF-111", "FA-REF-117", "FA-REF-166", "FA-REF-199", "FA-REF-205", "FA-REF-206"]
-excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-147", "FA-REF-148", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211", "FA-REF-212", "FA-REF-213", "FA-REF-216"]
+excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-147", "FA-REF-148", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211", "FA-REF-212", "FA-REF-213", "FA-REF-216", "FA-REF-220"]
 
 # ---- Folio: balance law, chart, units, entities (001–005) ---------------
 [[refusal]]
@@ -1427,6 +1427,14 @@ owners = ["fa-notary"]
 exit = "refusal"
 cite = "plan §6.1, §13.2; fa-r8zg.55 (per-account totals index arithmetic and scale lifting must not overflow i128)"
 fix = "repeat the command without `--totals-only`: the complete bundle proves one balance by recomputing it from the entries"
+
+[[refusal]]
+code = "FA-REF-220"
+name = "TOTALS_DAY_NOT_OVER"
+owners = ["fa-notary"]
+exit = "refusal"
+cite = "plan §7.1a, §13.2; fa-r8zg.55 (a balance is proved for a day the book's own clock record shows to be over)"
+fix = "once the day is over everywhere (12:00 UTC on the next day), run `fa sweep now`, which records the clock and carries out what is due, then `fa checkpoint create --grant witness`, and repeat the command with that checkpoint as `--state`"
 
 # ---- Closing over a missing scheduled reversal (fa-r8zg.33, 216) -------------
 [[refusal]]

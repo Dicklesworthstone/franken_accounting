@@ -596,7 +596,9 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             comparative: compare_raw.iter().cloned().collect(),
         };
         let mut book = ctx.books.open_admitted(args, |book| {
-            let spec = book.read_scope(who, &capability)??.spec()??;
+            let spec = book
+                .read_scope(who, &capability)??
+                .genesis_spec_at(after)??;
             let (periods, _) = expand_statement_selector(&spec.calendar, period)?;
             let comparative = match &compare_raw {
                 Some(raw) => expand_statement_selector(&spec.calendar, raw)?.0,
@@ -723,7 +725,14 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             admit_direct_certification(book, &capability, "certifying and retaining a statement")?;
         }
         let scope = book.read_scope(who, &capability)??;
-        let spec = scope.spec()??;
+        let coordinate = if is_scenario_branch {
+            None
+        } else {
+            Some(known_at_read_flag(args, book, out, &capability)?)
+        };
+        // The calendar is read at the statement's own coordinate: a token
+        // pinned to an earlier state may not read the head.
+        let spec = scope.genesis_spec_at(coordinate.and_then(|(seq, _)| seq))??;
         let (periods, last_period) = expand_statement_selector(&spec.calendar, period)?;
         let comparative = match &compare_raw {
             Some(raw) => expand_statement_selector(&spec.calendar, raw)?.0,
@@ -740,8 +749,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         } else {
             ReportSelection::from(selection.clone())
         };
-        if !is_scenario_branch {
-            let coordinate = known_at_read_flag(args, book, out, &capability)?;
+        if let Some(coordinate) = coordinate {
             let seq = scope.admit_report(&reach, coordinate.0)??;
             resolved_coordinate = Some(coordinate);
             admitted_seq = Some(seq);

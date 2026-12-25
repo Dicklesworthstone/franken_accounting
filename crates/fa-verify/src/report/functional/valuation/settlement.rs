@@ -666,11 +666,8 @@ impl History<'_> {
                 "settlement requires no residual, an eligible Settlement Rate, and a date no earlier than the target or any recorded application/undo",
             ));
         }
-        let legs = &self.legs[index][range.clone()];
-        let details = &entry.details[range.clone()];
-        let amounts = entry.values(range.clone())?;
         let entities = &entry.entities[range.clone()];
-        let settled = &legs[0];
+        let settled = &self.legs[index][range.start];
         if settled.unit != rate.quote
             || settled.mantissa > carrying.native
             || carrying.native <= 0
@@ -691,103 +688,12 @@ impl History<'_> {
                 carrying.native as u128,
             )?
         };
-        if let Some(differences) = self
+        let differences = self
             .terms
             .get(&index)
             .and_then(|components| components.get(&range.start))
-        {
-            return terms::component(self, index, range, target, relief, differences);
-        }
-        let core = if relief == 0 { 3 } else { 4 };
-        if !(core..=core + 1).contains(&legs.len()) || amounts[0] != relief {
-            return Err(invalid(
-                "settlement shape or recorded relief differs from RemainingCarryingValue",
-            ));
-        }
-        let conversion = &legs[1];
-        let cash = &legs[core - 1];
-        let expected_cash = super::super::arithmetic::convert(
-            settled.mantissa,
-            self.registry.units[&rate.quote].scale,
-            self.registry.units[&self.spec.base].scale,
-            rate.numerator,
-            rate.denominator,
-        )?;
-        if BTreeSet::from([settled.account, conversion.account, cash.account]).len() != 3
-            || conversion.unit != settled.unit
-            || conversion.mantissa != settled.mantissa
-            || conversion.debit == settled.debit
-            || amounts[1] != relief
-            || details[1].dimensions != details[0].dimensions
-            || cash.unit != self.spec.base
-            || cash.debit == settled.debit
-            || cash.mantissa != expected_cash
-            || amounts[core - 1] != expected_cash
-        {
-            return Err(invalid(
-                "settlement does not reproduce its foreign relief, conversion pair, dimensions and exact Rate-valued cash",
-            ));
-        }
-        // The signed cash leg carries its own dimensions in the component's
-        // legal entity. The conversion and realized-FX legs follow the item.
-        if relief != 0 {
-            let base_conversion = &legs[2];
-            if base_conversion.account != conversion.account
-                || base_conversion.unit != self.spec.base
-                || base_conversion.debit != settled.debit
-                || base_conversion.mantissa != relief
-                || amounts[2] != relief
-                || details[2].dimensions != details[0].dimensions
-            {
-                return Err(invalid(
-                    "base conversion leg differs from the recorded carrying relief",
-                ));
-            }
-        }
-        let difference = sub(expected_cash, relief)?;
-        if difference == 0 {
-            if legs.len() != core {
-                return Err(invalid("zero realized FX has no additional posting"));
-            }
-        } else {
-            let Some(realized) = legs.get(core) else {
-                return Err(invalid(
-                    "nonzero realized FX requires its complete explicit posting",
-                ));
-            };
-            let magnitude = difference
-                .checked_abs()
-                .ok_or_else(|| invalid("realized FX magnitude overflow"))?;
-            if BTreeSet::from([
-                settled.account,
-                conversion.account,
-                cash.account,
-                realized.account,
-            ])
-            .len()
-                != 4
-                || realized.unit != self.spec.base
-                || realized.debit
-                    != if difference > 0 {
-                        settled.debit
-                    } else {
-                        !settled.debit
-                    }
-                || realized.mantissa != magnitude
-                || amounts[core] != magnitude
-                || details[core].dimensions != details[0].dimensions
-            {
-                return Err(invalid(
-                    "realized FX differs from cash minus exact recorded relief",
-                ));
-            }
-        }
-        Ok(Effect {
-            target,
-            native: settled.mantissa,
-            base: relief,
-            valuation: 0,
-        })
+            .map_or(&[][..], Vec::as_slice);
+        terms::component(self, index, range, target, relief, differences)
     }
 
     fn spot_component(

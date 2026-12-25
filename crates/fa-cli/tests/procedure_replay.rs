@@ -2410,6 +2410,15 @@ fn calibrate_then_run_binds_the_threshold_card() {
     );
     assert_eq!(exit, 3, "overlapping calibration entry must refuse: {out}");
     assert!(!out.contains("split_conformal"), "{out}");
+    let posted_vid = text(data(&posted_round[0]), "vid");
+    assert!(
+        out.contains(posted_vid),
+        "the refusal names the entry that was used for calibration: {out}"
+    );
+    assert!(
+        out.contains("`fa procedure run jet.round_amounts`"),
+        "{out}"
+    );
 
     // 8. Planted negative: small labeled sample (4 items -> wide Wilson interval)
     //    falls back to registry_default and NEVER claims split_conformal.

@@ -49,71 +49,17 @@ const GOLDEN: &str = "a golden case: [event] kind = \"sale\", occurred_on = \"20
 const BACKTEST: &str = "fa rule backtest (<rule-file|-> | --rule <ir_digest>) [--compare <ir_digest>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--input <name>=<value>]... [--as-known-at HEAD|<seq>]";
 
 pub(crate) fn rule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    // The registry admits options for the whole verb. Reject unsupported
-    // modes before any handler reads inputs or publishes a control/entry.
     let subcommand = args.positional.get(1).map(String::as_str);
-    if args.flag("--from-json").is_some() && subcommand != Some("landed-cost") {
-        return Err(usage(
-            "--from-json is supported only by rule landed-cost",
-            landed_cost::LANDED_COST,
-        ));
-    }
-    if args.flag("--draft").is_some() && !matches!(subcommand, Some("derive" | "landed-cost")) {
-        return Err(usage(
-            "--draft is supported only by rule derive and rule landed-cost",
-            format!("{DERIVE} | {}", landed_cost::LANDED_COST),
-        ));
-    }
-    if args.switch("--dry-run")
-        && !matches!(
-            subcommand,
-            Some("activate" | "withdraw" | "derive" | "landed-cost")
-        )
-    {
-        return Err(usage(
-            "--dry-run is supported only by rule activate, rule withdraw, rule derive and rule landed-cost",
-            format!(
-                "{ACTIVATE} | {WITHDRAW} | {DERIVE} | {}",
-                landed_cost::LANDED_COST
-            ),
-        ));
-    }
-    if args.flag("--until").is_some() && subcommand != Some("activate") {
-        return Err(usage(
-            "--until belongs to rule activate: the last date the version is in force",
-            ACTIVATE,
-        ));
-    }
-    if args.flag("--reason").is_some() && subcommand != Some("withdraw") {
-        return Err(usage(
-            "--reason belongs to rule withdraw: why the rule leaves force",
-            WITHDRAW,
-        ));
-    }
     if args.flag("--plan-out").is_some()
-        && !match subcommand {
-            Some("derive" | "landed-cost") => true,
-            Some("activate" | "withdraw") => args.switch("--dry-run"),
-            _ => false,
-        }
+        && matches!(subcommand, Some("activate" | "withdraw"))
+        && !args.switch("--dry-run")
     {
         return Err(usage(
-            "--plan-out saves the plan that rule activate, withdraw, derive or landed-cost makes with --dry-run",
-            format!(
-                "{ACTIVATE} | {WITHDRAW} | {DERIVE} | {}",
-                landed_cost::LANDED_COST
-            ),
+            "--plan-out saves the plan that rule activate or withdraw makes with --dry-run",
+            format!("{ACTIVATE} | {WITHDRAW}"),
         ));
     }
-    if (args.flag("--plan").is_some() || !args.flag_all("--approval").is_empty())
-        && !matches!(subcommand, Some("activate" | "withdraw"))
-    {
-        return Err(usage(
-            "--plan and --approval belong to rule activate and rule withdraw; commit a derivation with fa commit --plan",
-            format!("{COMMIT} | {COMMIT_WITHDRAWAL}"),
-        ));
-    }
-    match args.positional.get(1).map(String::as_str) {
+    match subcommand {
         Some("check") => check(ctx, args),
         Some("propose") => propose(ctx, args),
         Some("list") => list(ctx, args),

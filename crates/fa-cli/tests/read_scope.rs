@@ -73,14 +73,29 @@ fn assert_entry_absent(event: &Json, vid: &str) {
 /// and one posting in each month.
 struct Fixture {
     dir: PathBuf,
+    /// The leaves both postings use.
+    cash: &'static str,
+    revenue: &'static str,
     march: Json,
     april: Json,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::on_chart("1000", "4000", &["chart.json"])
+    }
+
+    /// The same book on the shipped bank chart, which holds every account the
+    /// FFIEC schedules map.
+    fn bank() -> Self {
+        Self::on_chart("1110", "4110", &["--template", "us-bank-call-report"])
+    }
+
+    fn on_chart(cash: &'static str, revenue: &'static str, chart: &[&str]) -> Self {
         let mut fixture = Self {
             dir: temporary(),
+            cash,
+            revenue,
             march: Json::Null,
             april: Json::Null,
         };
@@ -90,7 +105,7 @@ impl Fixture {
             r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}]}"#,
         )
         .unwrap();
-        fixture.ok(&["chart", "import", "chart.json"]);
+        fixture.ok(&[&["chart", "import"][..], chart].concat());
         fixture.ok(&["period", "create", "--fiscal-year", "2026"]);
         fixture.ok(&["period", "open", "FY2026-P03"]);
         fixture.ok(&["period", "open", "FY2026-P04"]);
@@ -199,10 +214,11 @@ impl Fixture {
 
     fn post(&self, evidence: &str, key: &str, date: &str, amount: &str) -> Json {
         let name = format!("{key}.json");
+        let (cash, revenue) = (self.cash, self.revenue);
         std::fs::write(
             self.dir.join(&name),
             format!(
-                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"{cash}","amount":"{amount} USD"}},{{"side":"credit","account":"{revenue}","amount":"{amount} USD"}}]}}"#
             ),
         )
         .unwrap();
@@ -3080,7 +3096,7 @@ fn a_statement_reaches_what_its_basis_folds() {
 
 #[test]
 fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access_on_refusal() {
-    let f = Fixture::new();
+    let f = Fixture::bank();
     let march_vid = text(data(&f.march), "vid").to_string();
     let pin = number(data(&f.march), "recorded_at");
     let pin_text = pin.to_string();
@@ -3099,7 +3115,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
         &["--period", "FY2026-P03"],
     );
     let (through_march, _) = f.issue("w23-through-march", &["--effective-through", "2026-03-31"]);
-    let (cash_only, _) = f.issue("w23-cash-only", &["--account", "1000"]);
+    let (cash_only, _) = f.issue("w23-cash-only", &["--account", f.cash]);
     let (readonly_whole, _) = f.issue("w23-readonly-whole", &[]);
 
     let head = |f: &Fixture| {
@@ -3118,7 +3134,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
         "lot-policy",
         "show",
         "--account",
-        "1000",
+        f.cash,
         "--as-known-at",
         &pin_text,
     ];
@@ -3210,7 +3226,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
         "reconcile-feed",
         "payroll",
         "--control",
-        "1000",
+        f.cash,
         "--as-of",
         "2026-03-31",
         "--as-known-at",
@@ -3230,54 +3246,25 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
     //    requesting HEAD or a sequence past the pin, or using an out-of-scope token,
     //    must refuse BEFORE `open_admitted` stamps book/HEAD or publishes an AccessEvent.
     let settled = head(&f);
-    f.out_of_scope_unstamped(
-        &[
-            "--token",
-            pinned.as_str(),
-            "chart",
-            "lot-policy",
-            "show",
-            "--account",
-            "1000",
-        ],
-        "`known_at`",
-    );
-    f.out_of_scope_unstamped(
-        &[
-            "--token",
-            march_only.as_str(),
-            "chart",
-            "lot-policy",
-            "show",
-            "--account",
-            "1000",
-        ],
-        "`periods`",
-    );
-    f.out_of_scope_unstamped(
-        &[
-            "--token",
-            through_march.as_str(),
-            "chart",
-            "lot-policy",
-            "show",
-            "--account",
-            "1000",
-        ],
-        "`effective`",
-    );
-    f.out_of_scope_unstamped(
-        &[
-            "--token",
-            cash_only.as_str(),
-            "chart",
-            "lot-policy",
-            "show",
-            "--account",
-            "1000",
-        ],
-        "`accounts`",
-    );
+    for (token, caveat) in [
+        (&pinned, "`known_at`"),
+        (&march_only, "`periods`"),
+        (&through_march, "`effective`"),
+        (&cash_only, "`accounts`"),
+    ] {
+        f.out_of_scope_unstamped(
+            &[
+                "--token",
+                token,
+                "chart",
+                "lot-policy",
+                "show",
+                "--account",
+                f.cash,
+            ],
+            caveat,
+        );
+    }
 
     let commands: Vec<Vec<&str>> = vec![
         vec!["chart", "roles"],
@@ -3300,7 +3287,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
             "reconcile-feed",
             "payroll",
             "--control",
-            "1000",
+            f.cash,
             "--as-of",
             "2026-03-31",
         ],
@@ -3388,7 +3375,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
                 "reconcile-feed",
                 "payroll",
                 "--control",
-                "1000",
+                f.cash,
                 "--as-of",
                 "2026-03-31",
                 "--certify",
@@ -3427,7 +3414,7 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
                 "reconcile-feed",
                 "payroll",
                 "--control",
-                "1000",
+                f.cash,
                 "--as-of",
                 "2026-03-31",
                 "--as-known-at",
@@ -4414,6 +4401,8 @@ fn entities_and_dimensions_tokens_issue_show_admitted_entries_and_refuse_outside
     // 1. Create a multi-entity book (US, EU declared at genesis) and cost_center values (ENG, OPS).
     let f = Fixture {
         dir: temporary(),
+        cash: "1000",
+        revenue: "4000",
         march: Json::Null,
         april: Json::Null,
     };
@@ -4763,76 +4752,79 @@ fn a_claimed_number_outside_the_callers_scope_names_no_entry() {
         number(read.get("coordinate").unwrap(), "known_at")
     };
 
-    let refused = |token: &str, name: &str| -> Json {
+    let refused = |token: &str, exit: i32, code: &str| -> Json {
         let before = head();
-        let (exit, event) = f.run(&[
+        let (status, event) = f.run(&[
             "--token",
             token,
             "post",
             "--intent",
-            name,
+            "again.json",
             "--evidence",
             &evidence,
         ]);
-        assert_eq!(exit, 6, "{event:?}");
-        assert_eq!(text(data(&event), "refusal_id"), "FA-REF-032", "{event:?}");
+        assert_eq!(status, exit, "{event:?}");
+        assert_eq!(text(data(&event), "refusal_id"), code, "{event:?}");
         assert_eq!(head(), before, "a refused post writes nothing");
         event
     };
-    let april = invoice("again", "2026-04-12", "32.00", "");
+    invoice("again", "2026-04-12", "32.00", "");
     let (april_only, _) = f.issue_ops(
         "april-clerk",
         &["read", "post"],
         &["--period", "FY2026-P04"],
     );
     let (post_only, _) = f.issue_ops("post-clerk", &["post"], &[]);
-    let mut told = Vec::new();
-    for token in [&april_only, &post_only] {
-        let event = refused(token, &april);
-        let said = event.render();
-        told.push(text(data(&event), "message").to_string());
-        for hidden in [held.as_str(), "31.00", "2026-03-12", "at sequence"] {
+    let (reader, _) = f.issue_ops("reading-clerk", &["read", "post"], &[]);
+
+    // A token for one period posts nothing to trunk, so it is refused before
+    // any number is looked at and does not even learn that this one is taken.
+    let scoped_clerk = || {
+        let said = refused(&april_only, 7, "FA-REF-011").render();
+        for hidden in [held.as_str(), "31.00", "2026-03-12", "already"] {
             assert!(!said.contains(hidden), "{hidden}: {said}");
         }
-        assert!(
-            text(data(&event), "message").contains("is already used in this book"),
-            "{said}"
-        );
-        // Nothing to run: they have to ask someone.
-        let fix = data(&event)
-            .get("refusal")
-            .and_then(|refusal| refusal.get("fix"))
-            .unwrap();
-        assert_eq!(fix.get("command"), Some(&Json::Null), "{said}");
-        assert_eq!(fix.get("rerun_with"), Some(&Json::Null), "{said}");
+    };
+    scoped_clerk();
+
+    // Whoever may post but not read learns that it is taken, and no more.
+    let event = refused(&post_only, 6, "FA-REF-032");
+    let said = event.render();
+    let told = text(data(&event), "message").to_string();
+    assert!(told.contains("is already used in this book"), "{said}");
+    for hidden in [held.as_str(), "31.00", "2026-03-12", "at sequence"] {
+        assert!(!said.contains(hidden), "{hidden}: {said}");
     }
+    // Nothing to run: they have to ask someone.
+    let fix = data(&event)
+        .get("refusal")
+        .and_then(|refusal| refusal.get("fix"))
+        .unwrap();
+    assert_eq!(fix.get("command"), Some(&Json::Null), "{said}");
+    assert_eq!(fix.get("rerun_with"), Some(&Json::Null), "{said}");
 
-    // The same caveats where they do reach the entry: it is named.
-    let march = invoice("march-again", "2026-03-20", "33.00", "");
-    let (march_only, _) = f.issue_ops(
-        "march-clerk",
-        &["read", "post"],
-        &["--period", "FY2026-P03"],
-    );
-    let event = refused(&march_only, &march);
-    assert!(
-        text(data(&event), "message").contains(&held),
-        "{}",
-        event.render()
-    );
+    // Whoever may read the entry is told which one it is.
+    let named = |event: &Json, vid: &str| {
+        let message = text(data(event), "message");
+        assert!(
+            message.contains(vid) && message.contains("31.00 USD"),
+            "{message}"
+        );
+    };
+    named(&refused(&reader, 6, "FA-REF-032"), &held);
 
-    // Once the number is reversed, they are told the same: that it was is for
-    // someone who may read it.
+    // Once the number is reversed, the others are told the same: that it was
+    // is for someone who may read it.
     let reversal = f.ok(&["reverse", &held, "--reason", "WrongAmount"]);
     let reversal = text(data(&reversal), "vid").to_string();
-    for (token, told) in [&april_only, &post_only].into_iter().zip(&told) {
-        let event = refused(token, &april);
-        let said = event.render();
-        assert_eq!(text(data(&event), "message"), told, "{said}");
-        for hidden in [held.as_str(), reversal.as_str(), "31.00"] {
-            assert!(!said.contains(hidden), "{hidden}: {said}");
-        }
+    scoped_clerk();
+    let event = refused(&post_only, 6, "FA-REF-032");
+    let said = event.render();
+    assert_eq!(text(data(&event), "message"), told, "{said}");
+    for hidden in [held.as_str(), reversal.as_str(), "31.00"] {
+        assert!(!said.contains(hidden), "{hidden}: {said}");
     }
+    named(&refused(&reader, 6, "FA-REF-032"), &reversal);
     // Told the reversal by a colleague, a clerk may enter it again.
     let place = format!(r#","after_reversal":"{reversal}""#);
     let again = invoice("april-place", "2026-04-12", "32.00", &place);

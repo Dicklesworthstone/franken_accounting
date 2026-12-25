@@ -52,6 +52,297 @@ fn handlers_and_the_verb_registry_name_the_same_verbs() {
     assert_eq!(handled, registered);
 }
 
+/// The commands a synopsis names: its leading literal words, once for each
+/// alternative (`subledger detail|feed` is two commands).
+fn commands_named(synopsis: &str) -> Vec<Vec<String>> {
+    let literal = |word: &&str| {
+        word.starts_with(|c: char| c.is_ascii_lowercase())
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.|".contains(&b))
+    };
+    let mut commands = vec![Vec::new()];
+    for word in synopsis.split_whitespace().take_while(literal) {
+        commands = word
+            .split('|')
+            .flat_map(|name| {
+                commands.iter().map(move |command: &Vec<String>| {
+                    let mut command = command.clone();
+                    command.push(name.to_string());
+                    command
+                })
+            })
+            .collect();
+    }
+    commands
+}
+
+/// Whether a slot takes a host file: it says so, shows a file extension, or
+/// offers `-` for stdin in its place.
+fn takes_a_file(slot: &str) -> bool {
+    slot.split('|').any(|choice| choice == "-")
+        || [".json", ".toml", ".csv", ".md", ".fab"]
+            .iter()
+            .any(|extension| slot.contains(extension))
+        || slot
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "file" | "dir" | "directory" | "path"))
+}
+
+/// The file arguments a synopsis declares: the flag in front of the slot, or
+/// for a positional the number of positional slots before it.
+fn files_declared(synopsis: &str) -> Vec<Result<&str, usize>> {
+    let mut declared = Vec::new();
+    let mut positionals = 0;
+    let mut rest = synopsis;
+    while let Some((before, tail)) = rest.split_once('<') {
+        let Some((slot, after)) = tail.split_once('>') else {
+            break;
+        };
+        let flag = before
+            .strip_suffix(' ')
+            .and_then(|text| text.rsplit([' ', '[', '(']).next())
+            .filter(|word| word.starts_with("--"));
+        if takes_a_file(slot) {
+            declared.push(flag.ok_or(positionals));
+        }
+        if flag.is_none() {
+            positionals += 1;
+        }
+        rest = after;
+    }
+    declared
+}
+
+/// Two routes confine host paths, a launch-bound session and fad, and both
+/// ask `host_path_arguments`. An argument missing there is read or written
+/// outside the root (fa-8ng9), so each file a usage line declares is in that
+/// list or stays out for a reason given here.
+#[test]
+fn every_declared_file_argument_is_confined_or_exempt() {
+    const PROBE: &str = "../outside";
+    const SIGNING_KEY: &str = "the client reads the principal's own 0600 key; fad refuses the flag";
+    const PARENT_BOOK: &str =
+        "the handler opens no other book or host file in a bound or daemon session";
+    const EXEMPT: &[(&str, &str, &str)] = &[
+        ("allocate", "--sign-key", SIGNING_KEY),
+        ("approve", "--sign-key", SIGNING_KEY),
+        ("assert-balance", "--sign-key", SIGNING_KEY),
+        ("bank", "--sign-key", SIGNING_KEY),
+        ("document", "--sign-key", SIGNING_KEY),
+        ("exhibit", "--sign-key", SIGNING_KEY),
+        ("principal", "--sign-key", SIGNING_KEY),
+        ("principal", "--endorse-key", SIGNING_KEY),
+        ("settle", "--sign-key", SIGNING_KEY),
+        (
+            "approve",
+            "--proposals",
+            "inline JSON or stdin, never a path",
+        ),
+        (
+            "document",
+            "--entries",
+            "inline JSON or stdin, never a path",
+        ),
+        (
+            "consolidate",
+            "--input",
+            "admit_request takes only forwarded stdin",
+        ),
+        ("consolidate", "--token", "read when the session starts"),
+        ("recon", "--parent-book", PARENT_BOOK),
+        ("recon", "--ancestor-book", PARENT_BOOK),
+        ("recon", "--parent-bundle", PARENT_BOOK),
+        ("recon", "--parent-certificate", PARENT_BOOK),
+        ("recon", "--parent-checkpoint", PARENT_BOOK),
+        ("recon", "--parent-receipt", PARENT_BOOK),
+    ];
+
+    let reg = verbs::registry().expect("verbs.toml");
+    let (value_flags, switches) = (reg.value_flags(), reg.switches());
+    let confined = |verb: &str, argv: &[String]| {
+        let args = crate::args::parse(argv, &value_flags, &switches)
+            .unwrap_or_else(|error| panic!("{argv:?}: {}", error.message));
+        host_path_arguments(verb, &args)
+            .iter()
+            .any(|(_, value, _)| value.starts_with(PROBE))
+    };
+
+    let mut checked = 0;
+    let mut open = std::collections::BTreeSet::new();
+    let mut exempted = std::collections::BTreeSet::new();
+    for verb in &reg.verbs {
+        for line in &verb.usage {
+            // The remark behind a synopsis is prose, and so is a line that
+            // does not start with the verb.
+            let synopsis = line.split("   (").next().unwrap_or(line);
+            if synopsis.split_whitespace().next() != Some(verb.name.as_str()) {
+                continue;
+            }
+            for command in commands_named(synopsis) {
+                for declared in files_declared(synopsis) {
+                    let mut argv = command.clone();
+                    let argument = match declared {
+                        Ok(flag) => {
+                            argv.push(format!("{flag}={PROBE}"));
+                            flag
+                        }
+                        Err(before) => {
+                            argv.extend(std::iter::repeat_n("x".to_string(), before));
+                            argv.push(PROBE.to_string());
+                            "a positional file"
+                        }
+                    };
+                    checked += 1;
+                    if confined(&verb.name, &argv) {
+                        continue;
+                    }
+                    match EXEMPT
+                        .iter()
+                        .find(|(name, flag, _)| *name == verb.name && *flag == argument)
+                    {
+                        Some(row) => {
+                            exempted.insert(*row);
+                        }
+                        None => {
+                            open.insert(format!("{}: {argument}", command.join(" ")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // An output flag needs no usage line to be found by its name.
+    for flag in value_flags
+        .iter()
+        .filter(|flag| **flag == "--output" || flag.ends_with("-out"))
+    {
+        checked += 1;
+        if !confined("any", &["any".to_string(), format!("{flag}={PROBE}")]) {
+            open.insert(format!("any command: {flag}"));
+        }
+    }
+    assert!(
+        open.is_empty(),
+        "host files no containment check sees; add them to host_path_arguments: {open:#?}"
+    );
+    let stale: Vec<_> = EXEMPT
+        .iter()
+        .filter(|row| !exempted.contains(*row))
+        .collect();
+    assert!(stale.is_empty(), "exemptions nothing needs: {stale:#?}");
+    // The scan reads prose; one that found nothing would pass as well.
+    assert!(checked > 250, "only {checked} file arguments found");
+}
+
+/// A subcommand takes the flags its usage lines name, so a flag no line names
+/// can be given to no command, and one help never mentions is found by nobody
+/// (fa-mlpa).
+#[test]
+fn every_registered_flag_is_named_in_a_usage_line() {
+    let reg = verbs::registry().expect("verbs.toml");
+    let mut missing = Vec::new();
+    for verb in &reg.verbs {
+        for sub in &verb.subcommands {
+            if verb.usage_of(sub).next().is_none() {
+                missing.push(format!("{} {sub}: no usage line", verb.name));
+            }
+        }
+        // `--grant` belongs to every command; the global help explains it.
+        for flag in verb
+            .flags
+            .iter()
+            .chain(&verb.switches)
+            .filter(|flag| *flag != "--grant")
+        {
+            let named = if verb.subcommands.is_empty() {
+                verb.usage.iter().any(|line| {
+                    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                        .any(|word| word == flag)
+                })
+            } else {
+                verb.subcommands
+                    .iter()
+                    .any(|sub| verb.takes(Some(sub), flag))
+            };
+            if !named {
+                missing.push(format!("{}: {flag}", verb.name));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "verbs.toml: {missing:#?}");
+}
+
+/// Every flag of a verb against every subcommand of it: either the usage of
+/// the subcommand names the flag or the command is refused. Handlers do not
+/// look for flags they do not know, so a flag let through here is dropped
+/// (fa-ee2m).
+#[test]
+fn a_flag_its_subcommand_does_not_name_is_refused_before_anything_runs() {
+    let reg = verbs::registry().expect("verbs.toml");
+    let mut refused = 0;
+    for verb in &reg.verbs {
+        for sub in &verb.subcommands {
+            let typed = vec![verb.name.clone(), sub.clone()];
+            for flag in verb.flags.iter().chain(&verb.switches) {
+                let mut args = Args {
+                    positional: typed.clone(),
+                    ..Args::default()
+                };
+                if verb.flags.contains(flag) {
+                    args.flags.insert(flag.clone(), vec!["x".into()]);
+                } else {
+                    args.switches.push(flag.clone());
+                }
+                match check_flags(reg, Some(verb), &args, &typed) {
+                    Ok(()) => assert!(
+                        verb.takes(Some(sub), flag),
+                        "{} {sub} dropped {flag}",
+                        verb.name
+                    ),
+                    Err(Fail::Usage(error)) => {
+                        assert!(!verb.takes(Some(sub), flag), "{} {sub} {flag}", verb.name);
+                        assert!(
+                            error.message.starts_with(&format!(
+                                "{flag} is not a flag of `fa {}`; it belongs to {} ",
+                                reg.typed_command(&typed),
+                                verb.name
+                            )),
+                            "{}",
+                            error.message
+                        );
+                        refused += 1;
+                    }
+                    Err(_) => panic!("{} {sub} {flag}: not a usage error", verb.name),
+                }
+            }
+        }
+    }
+    assert!(refused > 3_000, "only {refused} foreign flags tried");
+
+    // The check comes before the book is looked for: this one does not exist.
+    let argv: Vec<String> = [
+        "period",
+        "close",
+        "FY2026-P01",
+        "--to",
+        "Open",
+        "--book",
+        "./no-such-book",
+        "--json",
+    ]
+    .map(String::from)
+    .to_vec();
+    let (code, out) = run(&argv, Books::Dir, Files::default(), true);
+    assert_eq!(code, exit::USAGE, "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("--to is not a flag of `fa period close`"),
+        "{}",
+        out.stdout
+    );
+}
+
 fn render_fixture(unit: fa_money::UnitId) -> fa_registers::TrialBalance {
     fa_registers::TrialBalance {
         periods: vec!["FY2026-P03".into()],

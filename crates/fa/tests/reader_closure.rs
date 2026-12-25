@@ -38,7 +38,7 @@ use fa_model::{
     SupersessionKind, Tag, TagValue, account_vid, entity_value_vid, party_value_vid,
 };
 use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
-use fa_policy::{Op, Profile};
+use fa_policy::{Op, Profile, possession_digest};
 use fa_registry::readers::ReadersRegistry;
 use fa_registry::refusal_catalog::RefusalCatalog;
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
@@ -80,6 +80,14 @@ fn human_cap(holder: VId) -> Capability {
 
 fn cap_all() -> Capability {
     human_cap(PRINCIPAL)
+}
+
+/// The read-only capability `PRINCIPAL` issues to `DELEGATE`. An issued one
+/// must carry its holder's possession digest.
+fn delegate_cap() -> Capability {
+    Capability::new(DELEGATE, Profile::Human, &[Op::Read], PRINCIPAL)
+        .expect("delegate read capability")
+        .holder_bound(possession_digest(&[0x5c; 32]))
 }
 
 /// Acceptance test 1 (`fa-r8zg.21`): every registered reader in
@@ -765,6 +773,8 @@ struct ClosureBook {
     key_a_registered: bool,
     key_b_registered: bool,
     last_issued_commitment: Option<[u8; 32]>,
+    /// Actions the kernel refused, with its reason: their shapes were not tested.
+    refused: Vec<String>,
 }
 
 impl ClosureBook {
@@ -1070,7 +1080,20 @@ impl ClosureBook {
             key_a_registered: false,
             key_b_registered: false,
             last_issued_commitment: None,
+            refused: Vec::new(),
         }
+    }
+
+    /// Record a refused action. The shrinker lives with one (dropping an
+    /// action can make a later one inadmissible); the pairwise campaign not.
+    fn refused(
+        &mut self,
+        action: &Action,
+        refusal: &fa_journal::Refusal,
+    ) -> Option<(VId, EntryShape)> {
+        self.refused
+            .push(format!("{action:?}: {}", refusal.message));
+        None
     }
 
     fn ensure_approver_keys(&mut self, effective_date: DateDay) -> Result<(), ClosureFailure> {
@@ -1298,7 +1321,7 @@ impl ClosureBook {
                             EntryShape::ControlPrincipalKeyRegistration,
                         )))
                     }
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1321,7 +1344,7 @@ impl ClosureBook {
                         rec.control_entry,
                         EntryShape::ControlPrincipalKeyRetirement,
                     ))),
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1330,11 +1353,9 @@ impl ClosureBook {
                 }
             }
             Action::IssueCapability { key, period_day } => {
-                let issued_cap = Capability::new(DELEGATE, Profile::Human, &[Op::Read], PRINCIPAL)
-                    .expect("delegate read capability");
                 match self.book.issue_capability(
                     self.cap.clone(),
-                    issued_cap,
+                    delegate_cap(),
                     *period_day,
                     key.as_bytes(),
                     "reader-closure issue capability",
@@ -1366,7 +1387,7 @@ impl ClosureBook {
                             EntryShape::ControlCapabilityIssue,
                         )))
                     }
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1378,14 +1399,11 @@ impl ClosureBook {
                 let commitment = match self.last_issued_commitment {
                     Some(c) => c,
                     None => {
-                        let issued_cap =
-                            Capability::new(DELEGATE, Profile::Human, &[Op::Read], PRINCIPAL)
-                                .expect("delegate read capability");
                         let issued = self
                             .book
                             .issue_capability(
                                 self.cap.clone(),
-                                issued_cap,
+                                delegate_cap(),
                                 *period_day,
                                 format!("{key}-auto-issue").as_bytes(),
                                 "reader-closure auto issue before revoke",
@@ -1415,7 +1433,7 @@ impl ClosureBook {
                         rec.control_entry,
                         EntryShape::ControlCapabilityRevoke,
                     ))),
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1466,7 +1484,7 @@ impl ClosureBook {
                         rec.control_entry,
                         EntryShape::ControlExternalEvidencePolicy,
                     ))),
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1520,7 +1538,7 @@ impl ClosureBook {
                     approvals,
                 ) {
                     Ok(Ok(rec)) => Ok(Some((rec.control_entry, EntryShape::ControlWitnessPolicy))),
-                    Ok(Err(_)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -1825,7 +1843,7 @@ impl ClosureBook {
                         }
                         Ok(Some((entry_ref.vid, shape)))
                     }
-                    Ok(Err(_refusal)) => Ok(None),
+                    Ok(Err(refusal)) => Ok(self.refused(action, &refusal)),
                     Err(e) => Err(ClosureFailure {
                         reader: RegisteredReader::VerifyBook,
                         outcome_class: "KernelError",
@@ -2287,11 +2305,13 @@ impl ClosureBook {
     }
 }
 
+/// Apply `actions` and run every reader after each; the actions the kernel
+/// refused come back with its reasons.
 fn evaluate_sequence(
     seed: u8,
     actions: &[Action],
     faults: PlantedFaults,
-) -> Result<(), ClosureFailure> {
+) -> Result<Vec<String>, ClosureFailure> {
     let mut b = ClosureBook::new(seed);
     let mut has_unvalued_foreign = false;
     for action in actions {
@@ -2337,7 +2357,7 @@ fn evaluate_sequence(
             b.run_all_readers(Some(vid), None, !has_unvalued_foreign)?;
         }
     }
-    Ok(())
+    Ok(b.refused)
 }
 
 /// Delta-shrink a failing action list to a minimal reproducing subsequence and
@@ -2557,16 +2577,22 @@ fn pairwise_admitted_shapes_never_break_a_registered_reader() {
         ),
     ];
 
+    let mut refused = Vec::new();
     for (seed, label, actions) in cases {
-        if let Err(failure) = evaluate_sequence(seed, &actions, PlantedFaults::default()) {
-            panic!(
+        match evaluate_sequence(seed, &actions, PlantedFaults::default()) {
+            Ok(skipped) => refused.extend(skipped.into_iter().map(|why| format!("{label}: {why}"))),
+            Err(failure) => panic!(
                 "reader_closure failed for seed={seed} case={label} reader={} outcome_class={} detail={}",
                 failure.reader.id(),
                 failure.outcome_class,
                 failure.detail
-            );
+            ),
         }
     }
+    assert!(
+        refused.is_empty(),
+        "the kernel refused these, so no reader met their shapes: {refused:#?}"
+    );
 }
 
 /// Acceptance test 3 (`fa-r8zg.21` discrimination #1): reintroducing the

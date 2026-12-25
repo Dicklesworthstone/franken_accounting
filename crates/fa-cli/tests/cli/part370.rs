@@ -690,19 +690,25 @@ fn recipient_expectations_are_exact_even_for_an_empty_book() -> std::io::Result<
         let duplicate = verify(&[flag, value, flag, value], 2);
         assert!(text(&duplicate, "message").contains("only once"));
     }
-    for target in [
-        &["book"][..],
-        &["registers", "--functional", "--period", "FY2026-P04"],
-        &["export", "saft", "absent.xml"],
+    for (target, told) in [
+        (
+            &["book"][..],
+            "--expect-accounts is not a flag of `fa verify book`; it belongs to verify export",
+        ),
+        (
+            &["registers", "--functional", "--period", "FY2026-P04"],
+            "--expect-accounts is not a flag of `fa verify registers`; it belongs to verify export",
+        ),
+        (
+            &["export", "saft", "absent.xml"],
+            "--expect-accounts applies only to verify export part370",
+        ),
     ] {
         let mut args = vec!["verify", "--expect-accounts", "0", "--json"];
         args.extend_from_slice(target);
         let (code, out, _) = fa(Some(&book), &args);
         assert_eq!(code, 2, "{target:?}: {out}");
-        assert!(
-            out.contains("applies only to verify export part370"),
-            "{out}"
-        );
+        assert!(out.contains(told), "{target:?}: {out}");
     }
     Ok(())
 }

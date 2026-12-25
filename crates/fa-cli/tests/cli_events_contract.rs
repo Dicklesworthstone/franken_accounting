@@ -418,15 +418,18 @@ fn verbs_toml_is_the_single_verb_registry_and_the_binary_agrees() -> std::io::Re
         );
     }
 
-    // Flags belong to verbs: another verb's flag is refused with this verb's
-    // flags as the fix (the subcommand's synopsis names none of its own); a
-    // flag with no verb names the commands.
+    // Flags belong to commands: another verb's flag is refused with this
+    // command's own flags as the fix, here none beyond the global ones; a flag
+    // with no verb names the commands.
     let (code, out, _) = fa(None, &["verify", "open-items", "--activity", "--json"]);
     assert_eq!(code, 2, "{out}");
     let refused = doc(&out);
     assert!(
         text(&refused, "message").contains("--activity is not a flag of `fa verify open-items`")
-            && text(&refused, "fix").contains("--period"),
+            && text(&refused, "fix").contains(
+                "`fa verify open-items` takes only the global flags; \
+                 see `fa verify open-items --help`"
+            ),
         "{out}"
     );
     let (code, out, _) = fa(None, &["--period", "FY2026-P03", "--json"]);
@@ -2699,6 +2702,18 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .0,
         0
     );
+    // The run behind the finding is filed by its certificate (plan §11.12).
+    let (code, out) = run(
+        true,
+        &[
+            "engagement",
+            "file",
+            "events-next",
+            "--certificate",
+            &format!("C:{certificate}"),
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
     let (code, out) = run(
         true,
         &[
@@ -4298,6 +4313,49 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         0
     );
 
+    // A filed report compared with the certified statement (fa-r8zg.47).
+    let filing = write(
+        &dir,
+        "filed.csv",
+        "concept,period,unit,value\nRevenue,2026-03-01..2026-03-31,USD,0.00\n",
+    );
+    let (code, out) = run(
+        true,
+        &[
+            "document",
+            "add",
+            &filing,
+            "--kind",
+            "Disclosure",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    let filing = text_of(&out, "oid");
+    let filing_map = write(
+        &dir,
+        "filed-map.json",
+        r#"{"facts":[{"concept":"Revenue","row":"income-statement/revenue"}],
+            "csv":{"delimiter":",","header":true,"concept":1,"period":2,"unit":3,"value":4}}"#,
+    );
+    let issued = format!("C:{issued}");
+    let (code, out) = run(
+        true,
+        &[
+            "procedure",
+            "run",
+            "tieout.filing",
+            "--document",
+            &filing,
+            "--map",
+            &filing_map,
+            "--against",
+            &issued,
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+
     // Additional report, docket, steward, migration, allocation, and settlement events.
     let book2 = dir.join("book2");
     let mut run2 = |args: &[&str]| -> (i32, String) {
@@ -5004,6 +5062,44 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         field(&second, "approval_vid").unwrap_or_default(),
     ]);
     run2(&["rule", "derive", "--event", "EV-1001"]);
+    // fa-r8zg.37: the rule leaves force later, under the same dual control.
+    let (_, withdrawal) = run2(&[
+        "rule",
+        "withdraw",
+        "fee",
+        "--from",
+        "2026-03-20",
+        "--reason",
+        "fee schedule ended",
+        "--dry-run",
+    ]);
+    let withdrawal_plan = write(
+        &dir,
+        "fee-withdraw.plan",
+        field(&withdrawal, "bytes").unwrap_or_default(),
+    );
+    let withdrawal_approvals = ["rule-approver-a", "rule-approver-b"].map(|approver| {
+        let (_, approved) = run2(&[
+            "approve",
+            "--proposal",
+            field(&withdrawal, "proposal_digest").unwrap_or_default(),
+            "--as",
+            approver,
+            "--sign-key",
+            &signing_key(&book2, approver),
+        ]);
+        text_of(&approved, "approval_vid")
+    });
+    run2(&[
+        "rule",
+        "withdraw",
+        "--plan",
+        &withdrawal_plan,
+        "--approval",
+        &withdrawal_approvals[0],
+        "--approval",
+        &withdrawal_approvals[1],
+    ]);
     run2(&["verify", "periods"]);
     run2(&[
         "capability",
@@ -6180,6 +6276,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         arr(&run_feed(&["schedule", "recurring", "list"]), "schedules").len(),
         1
     );
+    // The rent waits in the list of scheduled work too (fa-r8zg.37).
+    assert!(!arr(&run_feed(&["schedule", "list"]), "scheduled").is_empty());
     let stopped = run_feed(&[
         "schedule",
         "recurring",

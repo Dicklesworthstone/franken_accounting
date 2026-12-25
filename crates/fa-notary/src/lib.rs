@@ -129,6 +129,9 @@ pub mod code {
     /// Computing the per-account totals index overflowed `i128` arithmetic or
     /// scale lifting (`fa-r8zg.55`).
     pub const TOTALS_OVERFLOW: &str = "FA-REF-148";
+    /// The clock record a checkpoint carries does not show the requested day
+    /// to be over, so no recipient could accept its balance (`fa-r8zg.55`).
+    pub const TOTALS_DAY_NOT_OVER: &str = "FA-REF-220";
 }
 
 /// What a checkpoint commits: the root over the first `leaf_count` leaves

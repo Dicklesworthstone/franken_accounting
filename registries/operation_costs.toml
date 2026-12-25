@@ -639,7 +639,7 @@ cas_moves = 1
 edges_written = 2
 vertices_written = 2
 transactions = 1
-complexity_witness = "1 prior state read + 1 new entry leaf + 1 AccumulatorState vertex + 1 TransparencyCheckpoint vertex + 1 book accumulator_head CAS + 2 lineage edges (DERIVED_FROM, CHECKPOINTS)"
+complexity_witness = "1 prior state read + 1 new entry leaf + 1 AccumulatorState vertex + 1 TransparencyCheckpoint vertex + 1 book accumulator_head CAS + 2 lineage edges (DERIVED_FROM, CHECKPOINTS); the totals index is counted on in memory without a read, and every one of its interval leaves is hashed again under the checkpoint's own salts, so hashing grows with the number of intervals"
 
 [[kernel_op_witness]]
 id = "fold_per_entry"

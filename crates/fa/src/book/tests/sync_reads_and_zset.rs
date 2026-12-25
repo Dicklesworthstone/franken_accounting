@@ -4205,6 +4205,41 @@ fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
     );
     let scope = book.read_scope(principal, &read_cap).unwrap().unwrap();
     assert_eq!(scope.spec().unwrap().unwrap().book_id, book_id);
+    // A pinned reader gets the specification at its own coordinate, where a
+    // statement needs the calendar, and still nothing at the head or past it.
+    let pinned = book
+        .read_scope(principal, &capped_seq_cap)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pinned.genesis_spec_at(Some(earlier_seq)).unwrap().unwrap(),
+        scope.spec().unwrap().unwrap()
+    );
+    for beyond in [None, Some(head)] {
+        assert_eq!(
+            pinned.genesis_spec_at(beyond).unwrap().unwrap_err().code,
+            "FA-REF-011"
+        );
+    }
+    // A reader of one period needs the calendar of an earlier state as well,
+    // which the whole-book reading refuses.
+    let one_period = book.read_scope(principal, &p03_only_cap).unwrap().unwrap();
+    assert_eq!(
+        one_period
+            .genesis_spec_at(Some(earlier_seq))
+            .unwrap()
+            .unwrap()
+            .book_id,
+        book_id
+    );
+    assert_eq!(
+        one_period
+            .spec_at(Some(earlier_seq))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
     assert!(!scope.periods().unwrap().unwrap().is_empty());
     assert_eq!(scope.accounts().unwrap().unwrap().len(), 2);
     assert_eq!(

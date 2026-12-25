@@ -389,21 +389,18 @@ fn false_later_fx_component_refuses_and_valid_group_posts_atomically() {
     let mut proposal = group.into_proposal();
     // Preserve both native and functional balance, and conversion neutrality.
     // Only the second item's claimed carrying relief is wrong.
-    for ordinal in [second_start, second_start + 1, second_start + 2] {
-        proposal.legs[ordinal]
+    for ordinal in [0, 1, 4, 5] {
+        proposal.legs[second_start + ordinal]
             .base_amount
             .as_mut()
             .unwrap()
             .mantissa += 1;
     }
-    proposal.legs[second_start + 2].amount.mantissa += 1;
-    proposal.legs[second_start + 4].amount.mantissa += 1;
-    proposal.legs[second_start + 4]
-        .base_amount
-        .as_mut()
-        .unwrap()
-        .mantissa += 1;
-    // Cash is2 while carrying is3, so the loss grows from1 to2.
+    for ordinal in [4, 5] {
+        proposal.legs[second_start + ordinal].amount.mantissa += 1;
+    }
+    // Cash is 2 while carrying is 3, so the loss and its conversion leg grow
+    // from 1 to 2.
     let totals = proposal.base_totals.as_mut().unwrap();
     totals.debits += 2;
     totals.credits += 2;
@@ -1312,7 +1309,7 @@ fn zero_rounded_relief_and_final_base_remainder_post_without_a_plug() {
     let first = f.prepare(1, b"zero-relief");
     assert_eq!(first.base_relief().mantissa, 0);
     let proposal = first.into_proposal();
-    assert_eq!(proposal.legs.len(), 4);
+    assert_eq!(proposal.legs.len(), 6);
     assert!(proposal.legs.iter().all(|leg| leg.amount.mantissa > 0));
     let posted = f.h.post(request(proposal.clone())).unwrap();
     f.verify();

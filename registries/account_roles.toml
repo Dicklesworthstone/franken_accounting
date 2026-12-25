@@ -47,6 +47,7 @@ name = "fixed_asset"
 account_types = ["Asset"]
 meaning = "Property, plant and equipment or another long-lived asset whose cost the book capitalizes rather than expenses."
 consumers = ["expense.capitalization"]
+verbs = ["verify"]
 
 [[role]]
 name = "accrued_expense"

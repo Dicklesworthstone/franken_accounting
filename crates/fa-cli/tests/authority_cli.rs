@@ -225,15 +225,6 @@ fn owner_mutations_are_refused_before_input_files_or_book_creation() {
         vec!["book", "create", "--name", "Forged book", "--json"],
         vec!["chart", "import", "unread-chart.json", "--json"],
         vec!["period", "create", "--fiscal-year", "2026", "--json"],
-        vec![
-            "period",
-            "create",
-            "--fiscal-year",
-            "2026",
-            "--plan-out",
-            "true",
-            "--json",
-        ],
         vec!["period", "open", "FY2026-P03", "--json"],
         vec!["period", "soft-close", "FY2026-P03", "--json"],
         vec![
@@ -247,6 +238,27 @@ fn owner_mutations_are_refused_before_input_files_or_book_creation() {
     ] {
         refused_before_open(&authority, &argv, "FA-REF-011");
     }
+    // Creating periods has no plan-only form: the flag is refused, never
+    // taken as a promise to write nothing.
+    let (exit, out) = run(
+        &authority,
+        &[
+            "period",
+            "create",
+            "--fiscal-year",
+            "2026",
+            "--plan-out",
+            "true",
+            "--json",
+        ],
+    );
+    assert_eq!(exit, 2, "{out:?}");
+    assert!(
+        out.stdout
+            .contains("--plan-out is not a flag of `fa period create`"),
+        "{out:?}"
+    );
+    assert!(!authority.book().exists());
 }
 
 #[test]
@@ -989,6 +1001,323 @@ fn external_subledger_inputs_respect_launch_and_daemon_files_roots() {
     assert_eq!(book_head(&book), before, "preflight publishes nothing");
     assert_eq!(std::fs::read(&outside).unwrap(), CONTENT);
     assert_eq!(std::fs::read(allowed.join("inside.json")).unwrap(), CONTENT);
+}
+
+/// Six arguments that named a host file outside the root and were opened
+/// anyway (fa-8ng9).
+#[test]
+fn report_package_and_reference_files_stay_inside_both_files_roots() {
+    use fa::{Book, BookKeys, Entropy};
+    use fa_cli::cli::preflight_for_daemon;
+    use fa_journal::BookSpec;
+    use fa_model::Id128;
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+
+    const PACKAGE: [&str; 10] = [
+        "bundle",
+        "produce",
+        "--scope",
+        "scenario:next-year",
+        "--redaction",
+        "privileged-v2",
+        "--claim",
+        "conditional-arithmetic",
+        "--period",
+        "FY2026-P03",
+    ];
+    // What the refusal names, the command up to its path, and whether an
+    // agent's launch ceiling admits the command at all.
+    let commands: [(&str, Vec<&str>, bool); 6] = [
+        (
+            "--certificate",
+            vec!["bundle", "produce", "--certificate"],
+            true,
+        ),
+        (
+            "--expect-request",
+            [&PACKAGE[..], &["--expect-request"]].concat(),
+            true,
+        ),
+        (
+            "--privilege-manifest-out",
+            [&PACKAGE[..], &["--privilege-manifest-out"]].concat(),
+            true,
+        ),
+        ("file", vec!["document", "add-by-reference"], true),
+        ("file", vec!["instrument", "profile"], false),
+        (
+            "--report",
+            vec!["export", "warehouse", "--connector", "fwc", "--report"],
+            false,
+        ),
+    ];
+    let argv = |command: &[&str], path: &str| -> Vec<String> {
+        command
+            .iter()
+            .chain(&[path, "--json"])
+            .map(|word| (*word).to_string())
+            .collect()
+    };
+    let refused = |(status, out): (u8, Captured), argument: &str, reason: &str| {
+        assert_eq!(status, 2, "{argument}: {out:?}");
+        let event = json::parse(out.stdout.lines().next().unwrap()).unwrap();
+        assert_eq!(event.get("book"), Some(&Json::Null), "{out:?}");
+        assert_eq!(event.get("coordinate"), Some(&Json::Null), "{out:?}");
+        let message = event
+            .get("data")
+            .and_then(|data| data.get("message"))
+            .and_then(Json::as_str)
+            .unwrap();
+        assert!(message.starts_with(argument), "{out:?}");
+        assert!(message.contains(reason), "{out:?}");
+    };
+
+    let dir = fixture();
+    let book_dir = dir.join("held-report-book");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let allowed = fa_cli::authority::validate_files_root(allowed).unwrap();
+    // A command that read this would answer with a word out of it.
+    const CONTENT: &[u8] = b"{\"secret\": \"unread\"}";
+    std::fs::write(allowed.join("inside.json"), CONTENT).unwrap();
+    let outside = dir.join("outside.json");
+    std::fs::write(&outside, CONTENT).unwrap();
+    let units = UnitRegistry::embedded().unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x7c),
+        BookSpec {
+            book_id: Id128([0x7c; 16]),
+            name: "Report file containment".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: FiscalCalendar::monthly("report-file-paths", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(124),
+    )
+    .unwrap();
+    let no_files = LaunchAuthority::new(
+        book_dir.clone(),
+        None,
+        "report-agent",
+        LaunchProfile::Agent,
+        &["read", "post", "produce"],
+    )
+    .unwrap();
+    let authority = no_files.clone().with_files(Some(allowed.clone())).unwrap();
+    let before = book_head(&book);
+
+    for (argument, command, bound) in &commands {
+        let output = argument.ends_with("-out");
+        let inside = if output { "new.json" } else { "inside.json" };
+        let sessions = [bound.then_some(&authority), None];
+        if *bound {
+            refused(
+                run(
+                    &no_files,
+                    &[command.as_slice(), &[inside, "--json"]].concat(),
+                ),
+                argument,
+                "host filesystem path",
+            );
+            assert!(!book_dir.exists(), "no book is opened for a refused path");
+        }
+        // The last round is the daemon's own caller, who holds no token.
+        for session in sessions.iter().skip(usize::from(!*bound)) {
+            let permitted = preflight_for_daemon(
+                &argv(command, inside),
+                &mut book,
+                book_dir.clone(),
+                Some(allowed.clone()),
+                None,
+                *session,
+            );
+            assert!(permitted.is_ok(), "{argument}: {permitted:?}");
+            for path in ["../outside.json", outside.to_str().unwrap()] {
+                refused(
+                    preflight_for_daemon(
+                        &argv(command, path),
+                        &mut book,
+                        book_dir.clone(),
+                        Some(allowed.clone()),
+                        None,
+                        *session,
+                    )
+                    .expect_err("a path outside the root is refused"),
+                    argument,
+                    if session.is_some() {
+                        "outside the launch --files root"
+                    } else {
+                        "outside the daemon --files-root"
+                    },
+                );
+            }
+        }
+        refused(
+            preflight_for_daemon(
+                &argv(command, inside),
+                &mut book,
+                book_dir.clone(),
+                None,
+                None,
+                None,
+            )
+            .expect_err("a daemon without a files root opens no file"),
+            argument,
+            "without --files-root",
+        );
+        // Stdin and a report the book keeps are not host paths.
+        let retained = format!("C:{}", "1".repeat(64));
+        let mut inline = Vec::new();
+        if !output {
+            inline.push("-");
+        }
+        if matches!(*argument, "--certificate" | "--report") {
+            inline.push(&retained);
+        }
+        for value in inline {
+            let permitted = preflight_for_daemon(
+                &argv(command, value),
+                &mut book,
+                book_dir.clone(),
+                None,
+                None,
+                None,
+            );
+            assert!(permitted.is_ok(), "{argument} {value}: {permitted:?}");
+        }
+    }
+    assert_eq!(book_head(&book), before, "preflight publishes nothing");
+    assert_eq!(std::fs::read(&outside).unwrap(), CONTENT);
+    assert!(!allowed.join("new.json").exists());
+}
+
+/// `--fmd-bin` names the program that renders. A session that may only read,
+/// or any client of fad, could start whatever the host has (fa-6rbf). It is
+/// refused inside the files root too: the session may write there.
+#[test]
+fn a_confined_session_and_a_daemon_request_cannot_choose_the_program_that_renders() {
+    use fa::{Book, BookKeys, Entropy};
+    use fa_cli::cli::preflight_for_daemon;
+    use fa_journal::BookSpec;
+    use fa_model::Id128;
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+
+    const RENDER: [&str; 8] = [
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--render",
+        "html",
+        "--out",
+        "report.html",
+        "--json",
+    ];
+    let argv = |program: Option<&str>| -> Vec<String> {
+        let chosen = program.map(|program| format!("--fmd-bin={program}"));
+        RENDER
+            .iter()
+            .map(|word| (*word).to_string())
+            .chain(chosen)
+            .collect()
+    };
+    let refused = |(status, out): (u8, Captured), case: &str| {
+        assert_eq!(status, 2, "{case}: {out:?}");
+        let event = json::parse(out.stdout.lines().next().unwrap()).unwrap();
+        assert_eq!(event.get("book"), Some(&Json::Null), "{case}: {out:?}");
+        let message = event
+            .get("data")
+            .and_then(|data| data.get("message"))
+            .and_then(Json::as_str)
+            .unwrap();
+        assert!(
+            message.starts_with("--fmd-bin names a program"),
+            "{case}: {out:?}"
+        );
+    };
+
+    let dir = fixture();
+    let book_dir = dir.join("held-render-book");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let allowed = fa_cli::authority::validate_files_root(allowed).unwrap();
+    let units = UnitRegistry::embedded().unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x6b),
+        BookSpec {
+            book_id: Id128([0x6b; 16]),
+            name: "Renderer choice".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: FiscalCalendar::monthly("renderer-choice", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(107),
+    )
+    .unwrap();
+    let unrooted = LaunchAuthority::new(
+        book_dir.clone(),
+        None,
+        "render-agent",
+        LaunchProfile::Agent,
+        &["read"],
+    )
+    .unwrap();
+    let rooted = unrooted.clone().with_files(Some(allowed.clone())).unwrap();
+    let before = book_head(&book);
+
+    let outside = dir.join("planted");
+    for program in [
+        outside.to_str().unwrap(),
+        "../planted",
+        "inside-the-root",
+        "fmd",
+    ] {
+        let words = argv(Some(program));
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        for (route, session) in [("no files root", &unrooted), ("files root", &rooted)] {
+            refused(run(session, &words), &format!("token, {route}: {program}"));
+        }
+        for (route, root, session) in [
+            ("owner over fad", Some(&allowed), None),
+            ("owner over fad, no files root", None, None),
+            ("session over fad", Some(&allowed), Some(&rooted)),
+        ] {
+            refused(
+                preflight_for_daemon(
+                    &argv(Some(program)),
+                    &mut book,
+                    book_dir.clone(),
+                    root.cloned(),
+                    None,
+                    session,
+                )
+                .expect_err("a chosen program is refused before any handler"),
+                &format!("{route}: {program}"),
+            );
+        }
+    }
+    assert!(
+        !book_dir.exists(),
+        "no book is opened for a refused program"
+    );
+    // The same report without a program of the caller's own is admitted.
+    for session in [None, Some(&rooted)] {
+        let permitted = preflight_for_daemon(
+            &argv(None),
+            &mut book,
+            book_dir.clone(),
+            Some(allowed.clone()),
+            None,
+            session,
+        );
+        assert!(permitted.is_ok(), "{permitted:?}");
+    }
+    assert_eq!(book_head(&book), before, "preflight publishes nothing");
 }
 
 #[test]
@@ -1835,7 +2164,7 @@ mod source_draft_tests {
             let entries = f.book.draft_entries(&cap, name).unwrap().unwrap();
             assert_eq!(entries.len(), 1);
             let proposal = &entries[0].proposal;
-            assert_eq!(proposal.legs.len(), count * 5);
+            assert_eq!(proposal.legs.len(), count * 6);
             assert_eq!(
                 proposal.base_totals.as_ref().unwrap().fx_law_oid,
                 fa::FxLawId::SettlementCarryingBasis.oid()
@@ -1843,7 +2172,7 @@ mod source_draft_tests {
             let book_id = f.book.context().book_id;
             for (legs, (native, carried, cash, loss)) in proposal
                 .legs
-                .as_chunks::<5>()
+                .as_chunks::<6>()
                 .0
                 .iter()
                 .zip([(4_000, 4_400, 5_200, 800), (6_000, 6_600, 7_800, 1_200)])
@@ -2484,7 +2813,7 @@ mod source_draft_tests {
         let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
         assert_eq!(reviewed.len(), 1);
         let proposal = &reviewed[0].proposal;
-        assert_eq!(proposal.legs.len(), 5);
+        assert_eq!(proposal.legs.len(), 6);
         let applying = proposal
             .legs
             .iter()
@@ -2775,7 +3104,7 @@ mod source_draft_tests {
             let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
             assert_eq!(reviewed.len(), 1);
             let proposal = &reviewed[0].proposal;
-            assert_eq!(proposal.legs.len(), if allocated { 7 } else { 5 });
+            assert_eq!(proposal.legs.len(), if allocated { 8 } else { 6 });
             assert_eq!(proposal.base_totals.as_ref().unwrap().fx_law_oid, law.oid());
             if allocated {
                 let (_, bytes) = proposal
@@ -2806,7 +3135,7 @@ mod source_draft_tests {
             assert_eq!(control.settles[0].target.entry_digest, source.entry_digest);
             assert_eq!(control.settles[0].ordinal, 1);
             assert_eq!(control.settles[0].amount, control.amount);
-            let cash = &proposal.legs[3];
+            let cash = &proposal.legs[2];
             assert_eq!(
                 cash.account_ref,
                 fa_model::account_vid(f.book.context().book_id, "1000")
@@ -2906,7 +3235,7 @@ mod source_draft_tests {
         assert_eq!(reviewed.len(), 2);
         assert_eq!(reviewed[0], source);
         let p = &reviewed[1].proposal;
-        assert_eq!(p.legs.len(), 5);
+        assert_eq!(p.legs.len(), 6);
         assert_eq!(
             p.base_totals.as_ref().unwrap().fx_law_oid,
             fa::FxLawId::SettlementCarryingBasis.oid()
@@ -2915,8 +3244,8 @@ mod source_draft_tests {
         assert_eq!(p.legs[0].base_amount.unwrap().mantissa, 11_000);
         assert_eq!(p.legs[0].settles[0].target, source.entry_ref(target_vid));
         assert_eq!(p.legs[0].settles[0].ordinal, 1);
-        assert_eq!(p.legs[3].amount.mantissa, 12_000);
-        assert_eq!(p.legs[3].side, fa_money::Side::Credit);
+        assert_eq!(p.legs[2].amount.mantissa, 12_000);
+        assert_eq!(p.legs[2].side, fa_money::Side::Credit);
         assert_eq!(p.legs[4].amount.mantissa, 1_000);
         assert_eq!(p.legs[4].side, fa_money::Side::Debit);
         for vid in [target_vid, payment_vid] {

@@ -16,7 +16,9 @@
 #   check ...       run fa-verify
 #   file NAME: ...  write a file; \n is a line break
 #   let NAME=VALUE  and `-> name, name=field` after a command keep a value for
-#                   $name. Every value kept as $entry is one for `undo`.
+#                   $name. Every value kept as $entry is one for `undo`, and
+#                   decide_equity_code fills <equity-code> in an advice that
+#                   leaves the choice to the bookkeeper.
 #
 # Legs belong to the company MAIN unless they say entity=. A line that ends
 # with a backslash goes on in the next one.
@@ -91,6 +93,7 @@ base
      --route 6100:3200 --route 6150:3200 --route 6200:3200 --route 6300:3200 --route 6400:3200 \
      --route 6500:3200 --route 6600:3200 --route 6700:3200 --route 6800:3200 --route 6900:3200 \
      --route 6990:3200 --route 7000:3200 --route 7100:3200
+  let decide_equity_code=3100
   fa fx routes set --route 1205:1206:4700 --effective-from 2025-01-01 --key fx-routes
   file paper.txt: A paper that supports the entries.\n
   file memo.txt: A computation.\n
@@ -204,8 +207,9 @@ shape account_promoted_later
 shape account_reversed_then_closed
   file a6960.json: {"code":"6960","name":"Trial account","type":"Expense","unit":"USD","parent":"6"}
   fa chart open a6960.json --opened 2025-01-01
-  post trial 2025-01-15 | debit 6960 131.00 USD; credit 1010 131.00 USD
-  fa reverse $entry --reason WrongAccount
+  file trial.json: {"effective_date":"2025-01-15","idempotency_key":"trial","evidence":["$evidence"],"description":"trial","legs":[{"side":"debit","account":"6960","amount":"131.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"131.00 USD","entity":"MAIN"}]}
+  fa post --intent trial.json -> wrong=vid
+  fa reverse $wrong --reason WrongAccount
   fa chart close 6960 --on 2025-02-01
 
 shape receivable_promoted_with_a_balance
@@ -221,8 +225,9 @@ shape retained_earnings_closed
 shape cash_account_closed
   file a1016.json: {"code":"1016","name":"Second bank account","type":"Asset","unit":"USD","parent":"1","roles":["cash"]}
   fa chart open a1016.json --opened 2025-01-01
-  post wrong-bank 2025-01-15 | debit 6100 133.00 USD; credit 1016 133.00 USD
-  fa reverse $entry --reason WrongAccount
+  file wrong-bank.json: {"effective_date":"2025-01-15","idempotency_key":"wrong-bank","evidence":["$evidence"],"description":"wrong-bank","legs":[{"side":"debit","account":"6100","amount":"133.00 USD","entity":"MAIN"},{"side":"credit","account":"1016","amount":"133.00 USD","entity":"MAIN"}]}
+  fa post --intent wrong-bank.json -> wrong=vid
+  fa reverse $wrong --reason WrongAccount
   fa chart close 1016 --on 2025-02-01
 
 # ------------------------------------------------------------------ companies

@@ -1198,7 +1198,9 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
     // for every other statement (`fa-r8zg.35`).
     let selected = period
         .map(|selector| -> Result<_, Fail> {
-            let spec = book.read_scope(who, &capability)??.spec()??;
+            let spec = book
+                .read_scope(who, &capability)??
+                .genesis_spec_at(known_at)??;
             let (periods, last) = expand_statement_selector(&spec.calendar, selector)?;
             let last = last.unwrap_or_else(|| selector.to_string());
             Ok((selector, periods, last))

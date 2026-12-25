@@ -666,6 +666,22 @@ fn a_totals_only_bundle_contains_nothing_outside_its_scope() {
     )
     .expect("produce kernel")
     .expect("totals-only bundle produced");
+    // The same record does not show the next day to be over: no bundle.
+    let refusal = produce_totals_only_bundle(
+        &h.db,
+        &h.book,
+        &journal,
+        &stored_cp,
+        &k_book,
+        "1000",
+        "USD",
+        query_day + 1,
+        false,
+    )
+    .expect("produce kernel")
+    .expect_err("a day the clock record does not show to be over");
+    assert_eq!(refusal.code, fa_notary::code::TOTALS_DAY_NOT_OVER);
+    assert!(refusal.fix.contains("`fa sweep now`"), "{}", refusal.fix);
     let bundle_bytes = bundle.encode().unwrap();
     let pk = h.signer.public_key();
 

@@ -379,7 +379,7 @@ fn binding_is_opt_in_and_never_retrofits_staged_or_terminal_legacy_runs() {
         ],
     );
     assert_eq!(status, 2, "{refused:?}");
-    assert!(refused.render().contains("only to migrate import"));
+    assert!(refused.render().contains("it belongs to migrate import"));
     assert_eq!(head(&fixture.book), before);
 }
 

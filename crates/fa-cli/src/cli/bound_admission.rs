@@ -723,10 +723,13 @@ pub(super) enum HostPath {
     /// An input file of `fa document import run`.
     ImportRun,
     /// An input file: a positional chart, account, party, instrument, entity,
-    /// statement, document, certificate, rule or export, a saved-certificate source flag
-    /// (`--before-certificate`, `--after-certificate`, `--from-diff`,
-    /// `--from-source`, `--aging-certificate`, `--control-certificate`), or a
-    /// rule's golden corpus (`--golden`, a file or directory).
+    /// deposit profile, statement, document, certificate, rule or export, a
+    /// saved-certificate source flag (`--before-certificate`,
+    /// `--after-certificate`, `--from-diff`, `--from-source`,
+    /// `--aging-certificate`, `--control-certificate`, a bundle's
+    /// `--certificate`, a warehouse export's `--report`), a scenario package's
+    /// `--expect-request`, or a rule's golden corpus (`--golden`, a file or
+    /// directory).
     Input,
     /// One of the fixed files read by `verify export ads|part370`.
     PackageMember,
@@ -743,7 +746,9 @@ fn names_retained_certificate(value: &str) -> bool {
 /// fad's `--files-root`) walk this one list, so a file argument cannot be
 /// confined on one route and read unconfined on the other. Stdin (`-`), a
 /// review given as inline hex and a retained `C:<oid>` are not paths and are
-/// left out; an output flag is listed whatever its value.
+/// left out; an output flag is listed whatever its value. The unit test
+/// `every_declared_file_argument_is_confined_or_exempt` reads the usage lines
+/// and names the arguments that stay out, with the reason for each.
 pub(super) fn host_path_arguments<'a>(
     verb: &str,
     args: &'a Args,
@@ -767,6 +772,7 @@ pub(super) fn host_path_arguments<'a>(
         "--receipt-out",
         "--csv-out",
         "--applications-csv-out",
+        "--privilege-manifest-out",
     ] {
         if let Some(value) = args.flag(flag) {
             paths.push((flag, value.into(), HostPath::Output));
@@ -847,11 +853,25 @@ pub(super) fn host_path_arguments<'a>(
         ("schedule", Some("recurring"), Some("create")) => &["--template"],
         ("case", Some("rehearse"), _) => &["--certificate"],
         ("checkpoint", Some("witness"), _) => &["--key", "--previous", "--onto"],
+        ("bundle", Some("produce"), _) => &["--expect-request"],
         _ => &[],
     };
     for &flag in scoped {
         for value in args.flag_all(flag) {
             if value != "-" {
+                paths.push((flag, value.into(), HostPath::Input));
+            }
+        }
+    }
+    // The report these two carry is a retained `C:<oid>` or a saved file.
+    let report = match (verb, sub) {
+        ("bundle", Some("produce")) => Some("--certificate"),
+        ("export", Some("warehouse")) => Some("--report"),
+        _ => None,
+    };
+    if let Some(flag) = report {
+        for value in args.flag_all(flag) {
+            if value != "-" && !names_retained_certificate(value) {
                 paths.push((flag, value.into(), HostPath::Input));
             }
         }
@@ -875,9 +895,10 @@ pub(super) fn host_path_arguments<'a>(
     let input = match (verb, sub) {
         ("bank", Some("import")) if args.positional.len() == 4 => args.positional.get(3),
         ("chart" | "bank", Some("import"))
-        | ("document", Some("add"))
+        | ("document", Some("add" | "add-by-reference"))
         | ("chart", Some("open"))
         | ("party" | "instrument" | "entity", Some("add"))
+        | ("instrument", Some("profile"))
         | ("entity", Some("acquisition-allocation"))
         | ("certificate", Some("status"))
         | ("finding", Some("replay"))
@@ -918,6 +939,22 @@ pub(super) fn host_path_arguments<'a>(
         }
     }
     paths
+}
+
+/// `--fmd-bin` names a program to start, so a session confined to a few reads,
+/// or any client of fad, could run whatever the host has, under the account
+/// that holds the book's keys (fa-6rbf). A path inside the files root is no
+/// safer: the session may write there. Only a direct, unbound command chooses
+/// its renderer; the built-in one writes every format.
+pub(super) fn refuse_chosen_program(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let confined = ctx.authority.is_some() || ctx.daemon_files.is_some();
+    if !confined || args.flag("--fmd-bin").is_none() {
+        return Ok(());
+    }
+    Err(usage(
+        "--fmd-bin names a program to start; a launch-bound session and a command routed through fad start none",
+        "leave --fmd-bin out: the built-in renderer writes every format",
+    ))
 }
 
 /// Bound hosts receive content through forwarded stdin unless launched with an
@@ -1303,9 +1340,12 @@ pub(crate) fn gate(
     }
 }
 
-/// Every supplied flag must be global or belong to the verb (verbs.toml).
-/// `typed` holds the command words before an alias was expanded: the refusal
-/// names that command and the flags of its own synopsis.
+/// Every supplied flag must be global or belong to the command: a subcommand
+/// takes the flags its own synopsis names (verbs.toml). A handler never reads
+/// another subcommand's flag, so `fa recon post --draft` would post to the
+/// trunk as if the flag were not there. `typed` holds the command words before
+/// an alias was expanded: the refusal names that command, the flags of its
+/// synopsis, and the subcommands that do take the flag.
 pub(super) fn check_flags(
     reg: &Registry,
     verb: Option<&Verb>,
@@ -1313,9 +1353,10 @@ pub(super) fn check_flags(
     typed: &[String],
 ) -> Result<(), Fail> {
     let supplied = args.flags.keys().chain(args.switches.iter());
+    let sub = args.positional.get(1).map(String::as_str);
     for flag in supplied {
         let global = reg.global.flags.contains(flag) || reg.global.switches.contains(flag);
-        if global || verb.is_some_and(|v| v.accepts(flag)) {
+        if global || verb.is_some_and(|v| v.takes(sub, flag)) {
             continue;
         }
         return Err(match verb {
@@ -1325,9 +1366,11 @@ pub(super) fn check_flags(
             ),
             Some(v) => {
                 let command = reg.typed_command(typed);
-                let own = args.positional.get(1).map(|sub| v.flags_of(sub));
-                let (of, flags) = match own {
-                    Some(own) if !own.is_empty() => (command.as_str(), own),
+                let registered = |sub: &str| v.subcommands.iter().any(|s| s == sub);
+                let (of, flags) = match sub.map(|sub| (sub, v.flags_of(sub))) {
+                    Some((sub, own)) if registered(sub) || !own.is_empty() => {
+                        (command.as_str(), own)
+                    }
                     _ => (
                         v.name.as_str(),
                         v.flags
@@ -1337,8 +1380,22 @@ pub(super) fn check_flags(
                             .collect(),
                     ),
                 };
+                let owners: Vec<&str> = v
+                    .subcommands
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|owner| v.takes(Some(owner), flag))
+                    .collect();
                 usage(
-                    format!("{flag} is not a flag of `fa {command}`"),
+                    if owners.is_empty() {
+                        format!("{flag} is not a flag of `fa {command}`")
+                    } else {
+                        format!(
+                            "{flag} is not a flag of `fa {command}`; it belongs to {} {}",
+                            v.name,
+                            owners.join("|")
+                        )
+                    },
                     if flags.is_empty() {
                         format!(
                             "`fa {command}` takes only the global flags; see `fa {command} --help`"

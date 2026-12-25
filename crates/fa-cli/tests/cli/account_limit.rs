@@ -596,7 +596,7 @@ fn a_limit_change_the_book_would_refuse_is_refused_before_anyone_signs_it() -> s
         "a limit flag on another chart command",
         &["chart", "list", "--upper", "250.00", "--json"],
         2,
-        "chart limit only",
+        "it belongs to chart limit",
     );
     refused(
         "an unknown account",

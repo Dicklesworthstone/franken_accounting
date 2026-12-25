@@ -680,7 +680,8 @@ depreciation then continues where it stopped.
 
 `fa verify assets` compares the register with the ledger, account by account,
 and exits 8 if they differ. It lists asset accounts without a schedule, such as
-land, separately.
+land, separately. Accounts whose role names another use, such as cash or
+inventory, are left out.
 
 ### Stored unit identity
 

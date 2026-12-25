@@ -970,7 +970,8 @@ fn foreign_receipt_relief_is_derived_partial_final_reversed_and_retry_safe() {
         &first.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert_eq!(text(&planned, "event"), "plan");
-    assert_eq!(rows(data(&planned), "legs").len(), 5);
+    // Plan §5.2: relief, cash and realized gain, each against conversion.
+    assert_eq!(rows(data(&planned), "legs").len(), 6);
     let commit = ["commit", "--plan", &plan_path, "--grant", "read"];
     let first_post = ok(&f.book, &commit);
     let first_vid = text(data(&first_post), "vid");

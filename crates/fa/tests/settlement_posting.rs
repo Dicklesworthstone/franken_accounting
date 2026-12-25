@@ -594,9 +594,11 @@ fn independent_fx_public_workflow(group: bool) {
             .find(|cell| cell.key.account == account(code))
             .unwrap()
     };
+    // Conversion account: debits are the relief 4,800 + 12,000 and the gains
+    // 1,200 + 3,000; credits are the cash 6,000 + 15,000.
     assert_eq!(
         (cell("payable").debits, cell("payable").credits),
-        (16_800, 16_800)
+        (21_000, 21_000)
     );
     assert_eq!(cell("receivable").net(), Some(7_200));
     assert_eq!(cell("cash").net(), Some(21_000));

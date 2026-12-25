@@ -1184,3 +1184,101 @@ fn book_to_book_schedule_m1_bridge_and_planted_negatives() {
         unexp_err.render()
     );
 }
+
+/// `recon post` posts to the trunk of the layer and nowhere else. A flag that
+/// would keep the posting off it is refused, not dropped (fa-ee2m).
+#[test]
+fn recon_post_refuses_a_draft_a_scenario_and_a_review_instead_of_posting() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "fa-recon-flags-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let (parent, layer) = (dir.join("parent"), dir.join("layer"));
+    for book in [&parent, &layer] {
+        ok(book, &["book", "create", "--name", "Schedule M-1"]);
+        ok(book, &["chart", "import", "--template", "us-gaap-smb"]);
+        ok(book, &["period", "create", "--fiscal-year", "2026"]);
+        ok(book, &["period", "open", "FY2026-P01"]);
+    }
+    let parent = parent.to_str().unwrap();
+    ok(
+        &layer,
+        &[
+            "recon",
+            "anchor",
+            "--parent-book",
+            parent,
+            "--grant",
+            "schema_change",
+        ],
+    );
+    ok(&layer, &["draft", "new", "tax"]);
+    ok(&layer, &["scenario", "fork", "whatif"]);
+    let memo = dir.join("memo.txt");
+    std::fs::write(&memo, "Meals that are not deductible").unwrap();
+    let added = ok(
+        &layer,
+        &[
+            "document",
+            "add",
+            memo.to_str().unwrap(),
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(data(&added), "oid");
+    let intent = dir.join("meals.json");
+    std::fs::write(
+        &intent,
+        r#"{
+            "idempotency_key": "m1-meals",
+            "effective_date": "2026-01-31",
+            "description": "Meals that are not deductible",
+            "legs": [
+                {"side": "debit", "account": "6800", "amount": "10.00 USD"},
+                {"side": "credit", "account": "2200", "amount": "10.00 USD"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let review = dir.join("review.bin");
+    let post = [
+        "recon",
+        "post",
+        "--reason-code",
+        "M1-PERM-MEALS",
+        "--intent",
+        intent.to_str().unwrap(),
+        "--evidence",
+        evidence,
+    ];
+    let before = head(&layer);
+    for dropped in [
+        &["--draft", "tax"][..],
+        &["--scenario", "whatif"],
+        &["--review-only"],
+        &["--review-out", review.to_str().unwrap()],
+        &["--review", "00", "--digest", "00"],
+        &["--balancing", "0"],
+    ] {
+        let (status, refused) = run(&layer, &[&post[..], dropped].concat());
+        assert_eq!(status, 2, "{dropped:?}: {}", refused.render());
+        let message = text(data(&refused), "message");
+        assert!(
+            message.contains("is not a flag of `fa recon post`"),
+            "{dropped:?}: {message}"
+        );
+        assert_eq!(head(&layer), before, "{dropped:?} wrote to the book");
+    }
+    assert!(!review.exists());
+
+    // The same command without them posts.
+    let posted = ok(&layer, &post);
+    assert_eq!(text(&posted, "event"), "posted");
+    assert!(head(&layer) > before);
+}

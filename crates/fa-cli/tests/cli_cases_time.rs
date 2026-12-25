@@ -360,7 +360,10 @@ fn revision_case_statement_comparison(
     // never ignored.
     let (code, out) = run(&["case", "diff", "1", "--certificate", &rehearsal, "--json"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("takes only the case number"), "{out}");
+    assert!(
+        out.contains("--certificate is not a flag of `fa case diff`"),
+        "{out}"
+    );
     // fa-g8em: triage counts the rehearsed case among pending approvals and
     // points at it.
     let triage = ok(&["triage", "--json"]);

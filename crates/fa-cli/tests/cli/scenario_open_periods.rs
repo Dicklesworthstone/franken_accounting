@@ -556,10 +556,15 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
         rows.iter()
             .find(|r| r.get("code").and_then(Json::as_str) == Some(code))
     };
-    assert!(
-        find_row("4000").is_none(),
-        "Revenue 4000 must net to 0 delta after branch reclose: {rows:?}"
-    );
+    // Revenue is still a changed row: the branch earned 1,000.00 more and closed
+    // all of it, so both sides grew and the net did not.
+    let revenue_row = find_row("4000").expect("Revenue 4000 diff row");
+    assert_eq!(str_of(revenue_row, "trunk_debits"), "500.00 USD");
+    assert_eq!(str_of(revenue_row, "trunk_credits"), "500.00 USD");
+    assert_eq!(str_of(revenue_row, "scenario_debits"), "1500.00 USD");
+    assert_eq!(str_of(revenue_row, "scenario_credits"), "1500.00 USD");
+    assert_eq!(str_of(revenue_row, "delta"), "0.00 USD");
+    assert_eq!(rows.len(), 3, "nothing else changes: {rows:?}");
     let cash_row = find_row("1000").expect("Cash 1000 diff row");
     assert_eq!(str_of(cash_row, "delta"), "1000.00 USD");
     let re_row = find_row("3000").expect("Retained earnings 3000 diff row");
