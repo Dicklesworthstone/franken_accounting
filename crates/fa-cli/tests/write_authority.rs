@@ -1232,6 +1232,12 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             &[Op::SchemaChange],
             Reaches,
         ),
+        // fa-r8zg.51: correcting a side counts the earlier corrections.
+        row(
+            &["chart", "side", "6100", "credit"],
+            &[Op::Read, Op::SchemaChange],
+            Reaches,
+        ),
         // fa-kxc4: an account role is a schema control read back by Lantern.
         row(
             &["chart", "role", "1000", "suspense"],

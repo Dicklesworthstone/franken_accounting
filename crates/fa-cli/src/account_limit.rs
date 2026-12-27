@@ -174,10 +174,18 @@ fn review(ctx: &mut Ctx<'_>, args: &Args, code: &str, clear: bool) -> Result<(),
     } else {
         Some(stated_limit(args, code, old, unit, &book.context().units)?)
     };
-    let key = args.flag("--key").map_or_else(
-        || format!("account-limit:{code}:{}", history.changes.len() + 1),
-        str::to_string,
-    );
+    let key = match args.flag("--key") {
+        Some(key) => key.to_string(),
+        // The same bounds mean something else once the side was corrected, so
+        // a correction moves the key on as a limit change does.
+        None => {
+            let turned = book.chart_at(head, &capability)??.side_corrections(vid);
+            format!(
+                "account-limit:{code}:{}",
+                history.changes.len() + 1 + turned as usize
+            )
+        }
+    };
     let description = book.seal_text(args.flag("--description").unwrap_or(&reason))?;
     let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, &mut book)?;
     let spec = AccountLimitChangeSpec {

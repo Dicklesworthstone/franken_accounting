@@ -656,3 +656,82 @@ fn a_limit_change_the_book_would_refuse_is_refused_before_anyone_signs_it() -> s
     assert_eq!(now.get("limit"), Some(&Json::Null));
     Ok(())
 }
+
+/// fa-r8zg.51: bounds are stated in the account's normal side. A limit approved
+/// before that side was corrected would mean the opposite afterwards, so it is
+/// refused, and the same bounds can be reviewed and approved again.
+#[test]
+fn a_limit_approved_before_its_account_was_turned_is_not_recorded() -> std::io::Result<()> {
+    let (dir, book, _) = credit_line()?;
+    let review = |name: &str| {
+        let path = dir.join(name).display().to_string();
+        let review = ok(
+            &book,
+            name,
+            &[
+                "chart",
+                "limit",
+                "set",
+                "4000",
+                "--lower",
+                "0.00",
+                "--reason",
+                "sales never fall below zero",
+                "--review-out",
+                &path,
+                "--json",
+            ],
+        );
+        let digest = text(&review, "review_digest").to_string();
+        let approval = approve(&book, &path, &digest, "controller");
+        (path, digest, approval)
+    };
+    let record = |step: &str, (path, digest, approval): &(String, String, String)| {
+        run(
+            &book,
+            step,
+            &[
+                "chart",
+                "limit",
+                "set",
+                "--review",
+                path,
+                "--digest",
+                digest,
+                "--approval",
+                approval,
+                "--json",
+            ],
+        )
+    };
+
+    let approved = review("before-the-turn.review");
+    ok(
+        &book,
+        "turn 4000",
+        &["chart", "side", "4000", "debit", "--json"],
+    );
+    let before = head(&book);
+    let (code, out, _) = record("record the earlier approval", &approved);
+    assert_eq!(code, 6, "{out}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-034");
+    assert!(
+        text(&refused, "fix").contains("`fa chart limit set 4000 "),
+        "{out}"
+    );
+    assert_eq!(head(&book), before);
+
+    let again = review("after-the-turn.review");
+    assert_ne!(again.1, approved.1, "a new review, not the old approval");
+    let (code, out, err) = record("record the new approval", &again);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let now = ok(
+        &book,
+        "the limit in force",
+        &["chart", "limit", "show", "4000", "--json"],
+    );
+    let limit = now.get("limit").expect("a limit");
+    assert_eq!(text(limit, "lower"), "0.00 USD");
+    Ok(())
+}

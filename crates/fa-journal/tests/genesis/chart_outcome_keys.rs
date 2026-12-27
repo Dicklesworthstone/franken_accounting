@@ -9,7 +9,10 @@ enum Kind {
     Open,
     Close,
     Promote,
+    Side,
 }
+
+const KINDS: [Kind; 4] = [Kind::Open, Kind::Close, Kind::Promote, Kind::Side];
 
 #[derive(Clone)]
 struct Request {
@@ -91,6 +94,23 @@ fn execute(
             request.description.clone(),
             capability,
         )),
+        Kind::Side => h.runtime.block_on(fa_journal::correct_account_side(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &request.code,
+            // The revenue account is credit-normal, every other one debit-normal.
+            if request.code == "4000" {
+                Side::Debit
+            } else {
+                Side::Credit
+            },
+            PRINCIPAL,
+            request.day,
+            &request.key,
+            request.description.clone(),
+            capability,
+        )),
     }
 }
 
@@ -140,7 +160,7 @@ fn posting_family_keys_cannot_open_close_or_promote_accounts() {
     h.post_batch(h.batch(b"chart-batch-key", vec![member]))
         .unwrap();
 
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         for key in [
             b"chart-source".as_slice(),
             b"chart-reversal-key".as_slice(),
@@ -155,7 +175,7 @@ fn posting_family_keys_cannot_open_close_or_promote_accounts() {
 
 #[test]
 fn lifecycle_claims_publish_atomically_with_state_and_block_posting_keys() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness();
         let source = h.proposal(h.rent_legs(100), b"lifecycle-source", EntryClass::ORIGINAL);
         let target = h.post(h.request(source, &["post"])).unwrap().entry_ref();
@@ -191,6 +211,13 @@ fn lifecycle_claims_publish_atomically_with_state_and_block_posting_keys() {
                     Some(&CanonicalScalar::Int(0))
                 );
             }
+            Kind::Side => {
+                assert!(effectivity.is_empty());
+                assert_eq!(
+                    fa_journal::rows::prop(&account, property::NORMAL_BALANCE),
+                    Some(&CanonicalScalar::Int(1))
+                );
+            }
         }
         let head = h.db.frontier().unwrap();
         let vertices = h.db.vertices().unwrap();
@@ -214,7 +241,7 @@ fn lifecycle_claims_publish_atomically_with_state_and_block_posting_keys() {
 
 #[test]
 fn lifecycle_retries_return_original_outcomes_and_bind_semantic_content() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness();
         let original = request(&h, kind, b"lifecycle-retry");
         let first = mutate(&mut h, &original).unwrap();
@@ -244,7 +271,7 @@ fn lifecycle_retries_return_original_outcomes_and_bind_semantic_content() {
 
 #[test]
 fn prepared_reversal_loses_to_a_lifecycle_control_with_the_same_key() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness();
         let source = h.proposal(h.rent_legs(100), b"chart-race-source", EntryClass::ORIGINAL);
         let target = h.post(h.request(source, &["post"])).unwrap().entry_ref();
@@ -312,9 +339,13 @@ fn write_legacy(
                 vec![],
             );
         }
-        Kind::Close | Kind::Promote => {
+        Kind::Close | Kind::Promote | Kind::Side => {
             let before = h.db.vertex(account.vid).unwrap().unwrap();
-            for key in [property::FA_PAYLOAD, property::POSTING] {
+            for key in [
+                property::FA_PAYLOAD,
+                property::POSTING,
+                property::NORMAL_BALANCE,
+            ] {
                 let old = fa_journal::rows::prop(&before, key).cloned();
                 let new = fa_journal::rows::prop(&account, key).cloned();
                 if old != new {
@@ -338,7 +369,7 @@ fn write_legacy(
 
 #[test]
 fn legacy_lifecycle_retries_survive_recovery_and_reopen_without_claim_rewrites() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness_legacy();
         let source = h.proposal(h.rent_legs(100), b"chart-old-source", EntryClass::ORIGINAL);
         let target = write_legacy_entry(&mut h, source);
@@ -400,7 +431,7 @@ fn legacy_lifecycle_retries_survive_recovery_and_reopen_without_claim_rewrites()
             original_row
         );
         assert!(h.db.vertex(outcome(&h, &old)).unwrap().is_none());
-        for next in [Kind::Open, Kind::Close, Kind::Promote] {
+        for next in KINDS {
             let occupied = request(&h, next, b"chart-old-reversal");
             refused_without_publication(&mut h, &occupied, "FA-REF-032");
         }
@@ -410,7 +441,7 @@ fn legacy_lifecycle_retries_survive_recovery_and_reopen_without_claim_rewrites()
 
 #[test]
 fn lifecycle_retries_cannot_discard_a_recorded_approval_or_plan_transcript() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         for plan in [None, Some(Oid([105; 32]))] {
             let mut h = harness_legacy();
             let request = request(&h, kind, b"lifecycle-altered-envelope");
@@ -430,7 +461,7 @@ fn lifecycle_retries_cannot_discard_a_recorded_approval_or_plan_transcript() {
 
 #[test]
 fn scoped_and_revoked_chart_authority_cannot_read_an_occupied_claim() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness();
         let request = request(&h, kind, b"unread-chart-key");
         let evid = entry_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), &request.key);
@@ -481,7 +512,7 @@ fn scoped_and_revoked_chart_authority_cannot_read_an_occupied_claim() {
 
 #[test]
 fn a_deleted_lifecycle_claim_cannot_masquerade_as_a_legacy_control() {
-    for kind in [Kind::Open, Kind::Close, Kind::Promote] {
+    for kind in KINDS {
         let mut h = harness();
         let request = request(&h, kind, b"chart-deleted-claim");
         let recorded = mutate(&mut h, &request).unwrap();

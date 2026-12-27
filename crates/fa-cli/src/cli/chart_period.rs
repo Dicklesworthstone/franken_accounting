@@ -6,7 +6,7 @@ use std::io::Read;
 use fa::book::{Book, BookError};
 use fa_journal::{AccountSpec, BalanceLimit, Capability, UnitPolicy};
 use fa_model::{AccountType, EntryClass};
-use fa_money::Amount;
+use fa_money::{Amount, Side};
 use fa_registry::reason_codes::ReasonCodes;
 use fa_time::{DateDay, PeriodState, PeriodTransition};
 use fgdb_types::VId;
@@ -149,11 +149,29 @@ fn chart_lifecycle(ctx: &mut Ctx<'_>, args: &Args, action: &str) -> Result<(), F
         }
     };
     let (code, recorded, role_items) = recorded;
+    let done = match action {
+        "open" => format!("opened account {code}"),
+        "close" => format!("closed account {code}"),
+        _ => format!("promoted to summary account {code}"),
+    };
+    lifecycle_event(out, action, &code, &recorded, role_items, &done);
+    Ok(())
+}
+
+/// One recorded step of an account's life cycle.
+fn lifecycle_event(
+    out: &Out,
+    action: &str,
+    code: &str,
+    recorded: &fa_journal::AccountLifecycleRecorded,
+    roles: Vec<Json>,
+    done: &str,
+) {
     out.event(
         "account_lifecycle",
         vec![
             ("action", s(action)),
-            ("code", s(&code)),
+            ("code", s(code)),
             ("account", s(format!("{:032x}", recorded.account_vid.0))),
             (
                 "control_entry",
@@ -161,15 +179,10 @@ fn chart_lifecycle(ctx: &mut Ctx<'_>, args: &Args, action: &str) -> Result<(), F
             ),
             ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
             ("already_recorded", Json::Bool(recorded.already_recorded)),
-            ("roles", Json::Arr(role_items)),
+            ("roles", Json::Arr(roles)),
         ],
         &format!(
-            "{} account {code} (control entry {:032x}, recorded at {}){}",
-            match action {
-                "open" => "opened",
-                "close" => "closed",
-                _ => "promoted to summary",
-            },
+            "{done} (control entry {:032x}, recorded at {}){}",
             recorded.control_entry.0,
             recorded.recorded_at.0,
             if recorded.already_recorded {
@@ -178,6 +191,70 @@ fn chart_lifecycle(ctx: &mut Ctx<'_>, args: &Args, action: &str) -> Result<(), F
                 ""
             },
         ),
+    );
+}
+
+/// `fa chart side <code> debit|credit [--key K]` (plan §4.3, fa-r8zg.51): give
+/// an account that was opened or imported with the wrong normal side the other
+/// one, while nothing recorded rests on it. It needs read as well as
+/// schema_change, for the default key counts the corrections already made: an
+/// exact retry finds the recorded one, and a later correction back is new.
+fn chart_side(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    const EXAMPLE: &str = "fa chart side <code> debit|credit [--key K]";
+    let [_, _, code, side] = args.positional.as_slice() else {
+        return Err(usage(
+            "chart side needs one account code and the side it should have",
+            EXAMPLE,
+        ));
+    };
+    let wanted = match side.as_str() {
+        "debit" => Side::Debit,
+        "credit" => Side::Credit,
+        _ => {
+            return Err(usage(
+                format!("`{side}` is not a side of an account"),
+                "name debit or credit, the side on which the account's balance normally stands",
+            ));
+        }
+    };
+    for flag in ["--key", "--date"] {
+        if args.flag_all(flag).len() > 1 {
+            return Err(usage(format!("chart side takes only one {flag}"), EXAMPLE));
+        }
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "schema_change"])?;
+    let date = date_flag(args, DateDay(0))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        crate::rea::admit_read(book, who, &capability)
+    })?;
+    let key = match args.flag("--key") {
+        Some(key) => key.to_string(),
+        None => {
+            let chart = book.chart_at(book.head(&capability)??, &capability)??;
+            let vid = fa_model::account_vid(book.context().book_id, code);
+            let made = chart.side_corrections(vid);
+            let stands = chart
+                .accounts()
+                .get(&vid)
+                .is_some_and(|account| (account.normal_balance == 1) == (wanted == Side::Credit));
+            format!(
+                "account-side:{code}:{side}:{}",
+                if stands { made.saturating_sub(1) } else { made }
+            )
+        }
+    };
+    let recorded =
+        book.correct_account_side(code, wanted, who, date, key.as_bytes(), &capability)??;
+    ctx.out.at_book(&book)?;
+    lifecycle_event(
+        &ctx.out,
+        "side",
+        code,
+        &recorded,
+        Vec::new(),
+        &format!("account {code} is now {side}-normal"),
     );
     Ok(())
 }
@@ -489,6 +566,7 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("lot-policy") => crate::disposal::policy_cmd(ctx, args),
         Some("limit") => crate::account_limit::limit_cmd(ctx, args),
         Some(action @ ("open" | "close" | "promote")) => chart_lifecycle(ctx, args, action),
+        Some("side") => chart_side(ctx, args),
         Some("templates") => {
             if let Some(extra) = args.positional.get(2) {
                 return Err(usage(

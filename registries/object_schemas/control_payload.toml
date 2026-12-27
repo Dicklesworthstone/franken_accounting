@@ -126,6 +126,13 @@ rationale = "One immutable canonical version-1 body (fa:bank-self-confirmation:v
 tracking_bead = "fa-r8zg.34"
 
 [[decision]]
+field = "SchemaChange.kind=36"
+appendix_a = "Corrected normal side of an account (plan §4.3, bead fa-r8zg.51)"
+code_type = "fa-journal::chart (SCHEMA_CHANGE_ACCOUNT_SIDE); SchemaChange subkind 36"
+rationale = "One immutable canonical version-1 body (fa:account-side-change:v1) holds the account's code and the normal side it has from this control on, 0 debit or 1 credit; the side it had is the other one, so the body does not repeat it. An imported chart could give an account the wrong side, such as a debit-normal accumulated depreciation, and the only repair was a second account. Whole-book schema authority with current read records it. The control and the account's new row publish together, after one scan of the journal in the same transaction finds no entry with a leg on the account and no lot policy or asset schedule that names it; an account with a balance limit is refused because the bounds are stated in its normal side. Chart replay and fa-verify's fold apply it at its sequence and refuse a control that repeats the side the account has or turns an account with a limit. It changes no amount: balances are debit-positive folds of the legs, and the account has none."
+tracking_bead = "fa-r8zg.51"
+
+[[decision]]
 field = "SchemaChange.kind=21"
 appendix_a = "Journaled account lot cost-flow policy (plan §6.5)"
 code_type = "fa-model::lot_disposal::LotPolicy; fa-journal::chart::lots; SchemaChange subkind 21"

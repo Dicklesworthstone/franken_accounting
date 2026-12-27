@@ -3168,8 +3168,8 @@ pub(crate) fn status<V: Vfs + Clone>(
             Entry::decode(&leaf.payload).map_err(fa_journal::KernelError::from)?,
         );
     }
-    // A close, a promotion, a native subledger or a new balance limit gives an
-    // account another row.
+    // A close, a promotion, a native subledger, a new balance limit or a
+    // corrected side gives an account another row.
     let mut rewriting = BTreeMap::new();
     for leaf in &journal.leaves {
         if leaf.envelope.commit_seq > certificate.known_at
@@ -3508,14 +3508,15 @@ fn statement_chart_additions<V: Vfs + Clone>(
                     | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION
                     | fa_journal::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT
                     | fa_journal::rule::SCHEMA_CHANGE_RULE_NO_ENTRY
-                    | fa_journal::bank::SCHEMA_CHANGE_BANK_SELF_CONFIRMATION,
+                    | fa_journal::bank::SCHEMA_CHANGE_BANK_SELF_CONFIRMATION
+                    | fa_journal::chart::SCHEMA_CHANGE_ACCOUNT_SIDE,
                 ..
             }) => {
                 // Closing and FX routes, native subledger designations,
                 // dimension values, requirements, closes and constraints,
                 // Canon rule versions and their runs without an entry, account
-                // limits, lot policies, asset schedules and the bank
-                // self-confirmation setting change no account membership.
+                // limits and corrected sides, lot policies, asset schedules and
+                // the bank self-confirmation setting change no account membership.
                 // Validate the complete canonical chart history before
                 // treating one as an unrelated control; a malformed control is
                 // not skippable.

@@ -657,6 +657,10 @@ pub mod code {
     /// so no functional report and no year-end close could read the entry
     /// (plan §5.2; bead fa-r8zg.32).
     pub const FOREIGN_UNVALUED: &str = "FA-REF-222";
+    /// An account's normal side stays as it is once an entry, a balance limit,
+    /// a lot policy, an asset schedule or a retained bank statement rests on it
+    /// (plan §4.3; bead fa-r8zg.51).
+    pub const SIDE_IN_USE: &str = "FA-REF-223";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).

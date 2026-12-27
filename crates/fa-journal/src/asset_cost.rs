@@ -1879,7 +1879,21 @@ fn accounts<V: Vfs + Clone>(
             let declared_side = side_label(account.normal_balance);
             let declared_type = type_label(account.account_type);
             let needed_side = side_label(normal);
-            let fix = if slot == "accumulated"
+            // Until something rests on the account, its side can be corrected.
+            let correctable = account.account_type == kind
+                && account.limit.is_none()
+                && crate::chart::lots::policy_at(db, book, vid, at)?.is_none()
+                && !history
+                    .entries
+                    .values()
+                    .any(|(entry, _)| entry.proposal.legs.iter().any(|leg| leg.account_ref == vid));
+            let fix = if correctable {
+                format!(
+                    "nothing is posted to `{}`, so correct its side with `fa chart side {} {needed_side}` and repeat the command",
+                    account.code,
+                    crate::refusal::command_word(&account.code)
+                )
+            } else if slot == "accumulated"
                 && account.account_type == AccountType::ASSET.0
                 && account.normal_balance == 0
             {

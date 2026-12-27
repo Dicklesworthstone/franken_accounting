@@ -2991,6 +2991,34 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
             "re-read the account's current limit (`fa chart show`) and re-approve with the actual old bounds",
         )));
     }
+    // Bounds are stated in the account's normal side: an approval given before
+    // that side was corrected was given for the opposite direction.
+    if req.spec.new_limit.is_some()
+        && !req.approvals.is_empty()
+        && let Some(turned) = crate::chart::last_side_correction(db, book, &acct.code, txn.basis())?
+    {
+        for cited in &req.approvals {
+            let approval = txn
+                .vertex(db, cited.approval_vid)?
+                .ok_or_else(|| KernelError::Corrupt("an authorized approval is absent".into()))?;
+            if approval.created_at < turned {
+                txn.abort();
+                return Ok(Err(Refusal::new(
+                    code::PLAN_INVALIDATED,
+                    exit::CONFLICT,
+                    format!(
+                        "the normal side of account `{}` was corrected after this limit was approved, so its bounds now mean the opposite",
+                        acct.code
+                    ),
+                    "plan §4.3 / §5.5 (bounds are stated in the account's normal side)",
+                    format!(
+                        "state the bounds in the side the account has now, in a new review, and have that one approved: `fa chart limit set {} --lower <amount> --reason <text> --review-out <file>`",
+                        crate::refusal::command_word(&acct.code)
+                    ),
+                )));
+            }
+        }
+    }
 
     let old_scope = req.spec.old_limit.map(|l| l.scope);
     let new_scope = req.spec.new_limit.map(|l| l.scope);

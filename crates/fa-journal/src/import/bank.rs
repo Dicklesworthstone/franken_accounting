@@ -1414,6 +1414,48 @@ pub(crate) fn verify_all_at<V: Vfs + Clone>(
     Ok(drift)
 }
 
+/// Whether a bank statement of `account` is retained among `rows`: its
+/// manifest, or the native link that names the account. The manifest of a very
+/// long statement lies in the blob store; without a link such a statement is
+/// not seen here.
+pub(crate) fn has_statement_of(
+    rows: &[VertexRow],
+    book: Id128,
+    account: VId,
+) -> Result<bool, KernelError> {
+    let policy = policy()?;
+    for row in rows {
+        let named = if row.labels.as_slice() == [label::BANK_STATEMENT_LINK] {
+            match decode_link(payload(row)?) {
+                Ok((_, LinkManifest::Legacy(manifest), ..)) => {
+                    Some((manifest.book_id, manifest.account))
+                }
+                Ok((
+                    _,
+                    LinkManifest::Retained {
+                        book_id, account, ..
+                    },
+                    ..,
+                )) => Some((book_id, account)),
+                Err(_) => None,
+            }
+        } else if row.labels.as_slice() == [label::DOCUMENT]
+            && let Ok(record) = verify_row(row, &policy)
+            && record.mime == BANK_MANIFEST_MIME
+            && let Storage::Inline(bytes) = &record.storage
+            && let Ok(manifest) = BankImportManifest::decode(bytes)
+        {
+            Some((manifest.book_id, manifest.account))
+        } else {
+            None
+        };
+        if named == Some((book, account)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Count bank statement lines across all retained `BankImportManifest`s at `at`
 /// that have no active confirmation, returning `(unmatched_lines, first_unmatched_manifest)`
 /// (`fa-g8em`).

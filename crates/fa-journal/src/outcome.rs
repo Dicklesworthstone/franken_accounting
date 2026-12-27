@@ -877,7 +877,8 @@ fn normal_key_control(entry: &Entry, vid: VId) -> bool {
                         | 28
                         | fa_model::SCHEMA_CHANGE_UNIT_REGISTER
                         | crate::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT
-                        | crate::rule::SCHEMA_CHANGE_RULE_NO_ENTRY,
+                        | crate::rule::SCHEMA_CHANGE_RULE_NO_ENTRY
+                        | crate::chart::SCHEMA_CHANGE_ACCOUNT_SIDE,
                     ..
                 })
             ));

@@ -128,8 +128,8 @@ pub use case::{
     post_case_with_crash, posting_class, read_case, rehearse_case, validate_disclosure_comparison,
 };
 pub use chart::{
-    AccountEffectivity, AccountLifecycleRecorded, ChartSnapshot, close_account, open_account,
-    promote_to_summary,
+    AccountEffectivity, AccountLifecycleRecorded, ChartSnapshot, close_account,
+    correct_account_side, open_account, promote_to_summary,
 };
 pub use close_run::{
     CloseRunDefinition, CloseRunView, CloseTaskAction, CloseTaskDefinition, CloseTaskReceipt,

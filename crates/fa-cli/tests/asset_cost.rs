@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2436,8 +2437,95 @@ fn printed_schedule_examples_use_the_right_accounts_of_the_shipped_chart() {
     );
 }
 
-#[test]
-fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() {
+/// A book imported from the old v2 template, whose accumulated depreciation
+/// 1590 was debit-normal, with equipment bought for 600.00 USD.
+struct OldTemplateBook {
+    dir: PathBuf,
+    book: PathBuf,
+    evidence: String,
+    acquisition: String,
+}
+
+impl OldTemplateBook {
+    /// `fa schedule asset create van-1`, six months, charged to `accumulated`.
+    fn schedule(&self, step: &str, accumulated: &str, exit: i32) -> Json {
+        call(
+            &self.book,
+            step,
+            &[
+                "schedule",
+                "asset",
+                "create",
+                "van-1",
+                "--kind",
+                "depreciation",
+                "--acquisition",
+                &self.acquisition,
+                "--leg",
+                "0",
+                "--first-period",
+                "FY2026-P01",
+                "--periods",
+                "6",
+                "--salvage",
+                "0.00 USD",
+                "--expense",
+                "6700",
+                "--accumulated",
+                accumulated,
+                "--rounding-law",
+                "HalfEven",
+                "--date",
+                "2026-01-05",
+                "--key",
+                "sched-van",
+            ],
+            exit,
+        )
+    }
+
+    /// The first month's charge, and what the register then says of the van.
+    fn depreciate(&self) {
+        ok(
+            &self.book,
+            "depreciate P01",
+            &[
+                "depreciate",
+                "--schedule",
+                "van-1",
+                "--period",
+                "FY2026-P01",
+                "--key",
+                "depr-van-p01",
+                "--evidence",
+                &self.evidence,
+            ],
+        );
+        let register = ok(
+            &self.book,
+            "check register",
+            &["schedule", "asset", "register"],
+        );
+        let row = &rows(data(&register), "rows")[0];
+        assert_eq!(text(row, "recognized"), "100.00 USD");
+        assert_eq!(text(row, "carrying_amount"), "500.00 USD");
+    }
+
+    /// The January trial balance: account code to net amount.
+    fn balances(&self) -> BTreeMap<String, String> {
+        let report = ok(
+            &self.book,
+            "January trial balance",
+            &["tb", "--period", "FY2026-P01"],
+        );
+        rows(data(&report), "rows")
+            .iter()
+            .map(|row| (text(row, "code").into(), text(row, "net").into()))
+            .collect()
+    }
+}
+
+fn old_template_book() -> OldTemplateBook {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = loop {
         let path = std::env::temp_dir().join(format!(
@@ -2514,66 +2602,171 @@ fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() 
             &ev,
         ],
     );
-    let acq_vid = text(data(&acq), "vid").to_string();
+    let acquisition = text(data(&acq), "vid").to_string();
+    OldTemplateBook {
+        dir,
+        book,
+        evidence: ev,
+        acquisition,
+    }
+}
 
-    // Step 1: attempting schedule creation against old debit-side 1590 refuses,
-    // naming account 1590, its declared side (debit), the needed side (credit),
-    // and the working `fa chart open` route.
-    let refused = call(
-        &book,
-        "refuse old debit-side 1590",
-        &[
-            "schedule",
-            "asset",
-            "create",
-            "van-1",
-            "--kind",
-            "depreciation",
-            "--acquisition",
-            &acq_vid,
-            "--leg",
-            "0",
-            "--first-period",
-            "FY2026-P01",
-            "--periods",
-            "6",
-            "--salvage",
-            "0.00 USD",
-            "--expense",
-            "6700",
-            "--accumulated",
-            "1590",
-            "--rounding-law",
-            "HalfEven",
-            "--date",
-            "2026-01-05",
-            "--key",
-            "sched-van-fail",
-        ],
-        2,
-    );
+/// Nothing is posted to 1590 yet: the refusal names the command that gives the
+/// account its side, and the same schedule is then admitted.
+#[test]
+fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() {
+    let f = old_template_book();
+    let refused = f.schedule("refuse old debit-side 1590", "1590", 2);
     let msg = text(data(&refused), "message");
     let fix = text(data(&refused), "fix");
-    assert!(msg.contains("1590"), "refusal must name 1590: {msg}");
+    println!("old-v2-chart: {msg}; fix: {fix}; exit 2");
     assert!(
-        msg.contains("debit") && msg.contains("credit"),
+        msg.contains("1590") && msg.contains("Accumulated depreciation (contra-asset)"),
+        "refusal must name the account: {msg}"
+    );
+    assert!(
+        msg.contains("declared side debit") && msg.contains("requires side credit"),
         "refusal must name declared and needed sides: {msg}"
     );
+    assert!(fix.contains("`fa chart side 1590 credit`"), "{fix}");
+
+    let before = f.balances();
+    let corrected = ok(
+        &f.book,
+        "follow the refusal",
+        &["chart", "side", "1590", "credit"],
+    );
+    assert_eq!(text(&corrected, "event"), "account_lifecycle");
+    assert_eq!(text(data(&corrected), "action"), "side");
+    assert_eq!(f.balances(), before, "a side changes no amount");
+    f.schedule("the same schedule again", "1590", 0);
+    f.depreciate();
+    let after = f.balances();
+    assert_eq!(after["1590"], "-100.00 USD");
+    assert_eq!(after["6700"], "100.00 USD");
+
+    // The charge rests on the corrected side, so it can not be turned back.
+    let head_before = head(&f.book);
+    let refused = call(
+        &f.book,
+        "turn the side back",
+        &["chart", "side", "1590", "debit"],
+        3,
+    );
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-223");
+    // Its expense account has no contra side to need, and is posted to as well.
+    let refused = call(
+        &f.book,
+        "turn the expense account",
+        &["chart", "side", "6700", "credit"],
+        3,
+    );
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-223");
+    assert_eq!(head(&f.book), head_before, "a refusal writes nothing");
+}
+
+/// A schedule that has charged nothing yet needs its accounts' sides too.
+#[test]
+fn a_side_an_asset_schedule_needs_stays_before_the_first_charge() {
+    let f = old_template_book();
+    ok(
+        &f.book,
+        "correct 1590",
+        &["chart", "side", "1590", "credit"],
+    );
+    f.schedule("schedule the van", "1590", 0);
+    for (account, side) in [("1590", "debit"), ("6700", "credit")] {
+        let refused = call(
+            &f.book,
+            "turn an account of the schedule",
+            &["chart", "side", account, side],
+            3,
+        );
+        let refused = data(&refused);
+        assert_eq!(text(refused, "refusal_id"), "FA-REF-223");
+        assert!(
+            text(refused, "message").contains("asset schedule `van-1` charges it"),
+            "{}",
+            text(refused, "message")
+        );
+        assert!(
+            text(refused, "fix").contains("fa chart open"),
+            "{}",
+            text(refused, "fix")
+        );
+    }
+    f.depreciate();
+}
+
+/// Depreciation was already recorded by hand on the debit-normal 1590: its side
+/// stays, and both refusals lead to a new contra account and a
+/// reclassification into it.
+#[test]
+fn a_posted_account_of_the_old_template_moves_to_a_new_contra_account() {
+    let f = old_template_book();
+    let by_hand = f.dir.join("by-hand.json");
+    std::fs::write(
+        &by_hand,
+        r#"{"effective_date":"2026-01-10","idempotency_key":"by-hand","legs":[
+            {"side":"debit","account":"6700","amount":"50.00 USD"},
+            {"side":"credit","account":"1590","amount":"50.00 USD"}
+        ]}"#,
+    )
+    .unwrap();
+    let posted = ok(
+        &f.book,
+        "depreciation by hand",
+        &[
+            "post",
+            "--intent",
+            by_hand.to_str().unwrap(),
+            "--evidence",
+            &f.evidence,
+        ],
+    );
+    let by_hand = text(data(&posted), "vid").to_string();
+
+    let refused = f.schedule("refuse posted debit-side 1590", "1590", 2);
+    let fix = text(data(&refused), "fix");
     assert!(
-        fix.contains("fa chart open") && fix.contains("credit"),
-        "fix must guide opening credit-normal contra leaf: {fix}"
+        fix.contains("fa chart open") && fix.contains("credit") && !fix.contains("fa chart side"),
+        "a posted account keeps its side: {fix}"
+    );
+    let refused = call(
+        &f.book,
+        "refuse to turn a posted account",
+        &["chart", "side", "1590", "credit"],
+        3,
+    );
+    let refused = data(&refused);
+    assert_eq!(text(refused, "refusal_id"), "FA-REF-223");
+    let msg = text(refused, "message");
+    let fix = text(refused, "fix");
+    println!("old-v2-chart: {msg}; fix: {fix}; exit 3");
+    assert!(
+        msg.contains("2026-01-10"),
+        "the refusal names the entry's day: {msg}"
+    );
+    let place = refused
+        .get("refusal")
+        .and_then(|refusal| refusal.get("where"));
+    assert_eq!(text(place.unwrap(), "entry"), by_hand);
+    assert!(
+        fix.contains("fa chart open <account.json> --opened <YYYY-MM-DD>")
+            && fix.contains("fa reclass <vid> --from 1590 --to <new code>"),
+        "{fix}"
     );
 
-    // Step 2: follow the refusal's route — open a credit-normal contra-asset leaf
-    // 1595 via `fa chart open`, create the schedule, and depreciate cleanly.
-    let contra_file = dir.join("1595.json");
+    // Follow it: open a credit-normal contra-asset leaf, reclassify the entry
+    // into it, then schedule and charge there.
+    let contra_file = f.dir.join("1595.json");
     std::fs::write(
         &contra_file,
         r#"{"code":"1595","name":"Accumulated depreciation (credit contra)","type":"Asset","normal_balance":"credit","unit":"base"}"#,
     )
     .unwrap();
     ok(
-        &book,
+        &f.book,
         "open credit-normal contra account",
         &[
             "chart",
@@ -2586,56 +2779,30 @@ fn a_book_from_the_old_template_reaches_depreciation_by_following_the_refusal() 
         ],
     );
     ok(
-        &book,
-        "create schedule on new contra account",
+        &f.book,
+        "move the entry's amount into it",
         &[
-            "schedule",
-            "asset",
-            "create",
-            "van-1",
-            "--kind",
-            "depreciation",
-            "--acquisition",
-            &acq_vid,
-            "--leg",
-            "0",
-            "--first-period",
-            "FY2026-P01",
-            "--periods",
-            "6",
-            "--salvage",
-            "0.00 USD",
-            "--expense",
-            "6700",
-            "--accumulated",
+            "reclass",
+            &by_hand,
+            "--from",
+            "1590",
+            "--to",
             "1595",
-            "--rounding-law",
-            "HalfEven",
-            "--date",
-            "2026-01-05",
-            "--key",
-            "sched-van-ok",
+            "--amount",
+            "50.00 USD",
+            "--reason",
+            "WrongAccount",
         ],
     );
-    ok(
-        &book,
-        "depreciate P01",
-        &[
-            "depreciate",
-            "--schedule",
-            "van-1",
-            "--period",
-            "FY2026-P01",
-            "--key",
-            "depr-van-p01",
-            "--evidence",
-            &ev,
-        ],
-    );
-    let reg = ok(&book, "check register", &["schedule", "asset", "register"]);
-    let row = &rows(data(&reg), "rows")[0];
-    assert_eq!(text(row, "recognized"), "100.00 USD");
-    assert_eq!(text(row, "carrying_amount"), "500.00 USD");
+    let moved = f.balances();
+    assert_eq!(moved["1590"], "0.00 USD");
+    assert_eq!(moved["1595"], "-50.00 USD");
+    f.schedule("create schedule on new contra account", "1595", 0);
+    f.depreciate();
+    let after = f.balances();
+    assert_eq!(after["1590"], "0.00 USD");
+    assert_eq!(after["1595"], "-150.00 USD");
+    assert_eq!(after["6700"], "150.00 USD");
 }
 
 fn setup_asset_disposal_book(tag: &str) -> (PathBuf, PathBuf, String, String) {

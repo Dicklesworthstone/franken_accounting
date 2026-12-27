@@ -299,6 +299,50 @@ fn an_empty_statement_can_close_and_pending_holds_are_not_posted_cash() {
     assert!(!result.reconciliations[0].cash_drift);
 }
 
+/// fa-r8zg.51: a bank account keeps its side once a statement of it is
+/// retained, although nothing was ever posted there. A credit-normal asset
+/// could no longer be matched, and its closed statement no longer read.
+#[test]
+fn a_retained_statement_keeps_the_side_of_its_account() {
+    let mut h = Harness::new();
+    let closing = DateDay::from_ymd(2026, 3, 23).unwrap();
+    let (import, _) = statement(&mut h, "", &[], day(), closing, 0, b"empty-statement");
+    let request = close_request(&h, import.clone());
+    close(&mut h, request).unwrap();
+    let schema = Capability::embedded(OWNER, &["read", "schema_change"]).unwrap();
+    let turn = |h: &mut Harness, code: &str, side: Side| {
+        let cx = h.cx();
+        let description = seal(&h.book, "correct a side");
+        h.runtime
+            .block_on(correct_account_side(
+                &mut h.db,
+                &cx,
+                &h.book,
+                code,
+                side,
+                OWNER,
+                closing,
+                format!("side-{code}").as_bytes(),
+                description,
+                &schema,
+            ))
+            .unwrap()
+    };
+    let before = h.head();
+    let refused = turn(&mut h, "1000", Side::Credit).unwrap_err();
+    assert_eq!(refused.code, "FA-REF-223", "{refused}");
+    assert!(refused.message.contains("a bank statement"), "{refused}");
+    assert_eq!(h.head(), before);
+    // No statement names this one.
+    turn(&mut h, "4000", Side::Debit).unwrap();
+    assert_eq!(
+        status(&mut h, import.manifest_oid(), None)
+            .unwrap()
+            .reconciled_through,
+        Some(closing)
+    );
+}
+
 #[test]
 fn missing_confirmations_and_unexplained_cash_differences_cannot_close() {
     let mut h = Harness::new();

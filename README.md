@@ -3775,6 +3775,8 @@ fa entity add acme-de.json --book acme.fabook --json
 fa party bind V-17 --external-id qbo:55 --book acme.fabook --json
 fa party identifiers V-17 --identifier bank_routing=<routing> --identifier bank_account=<account> --key chg-2026-03-17 --book acme.fabook --json
 fa chart open office-supplies.json --opened 2026-03-01 --book acme.fabook --json
+# An account opened or imported with the wrong normal side is corrected while nothing rests on it; once an entry posts to it the refusal (FA-REF-223) names the way to a new account.
+fa chart side 1590 credit --book acme.fabook --json
 
 # Dimensions beside the legal entity and the party: a cost center (also department, project, product, region, fund, grant, segment) with a parent and valid time, which a leg tags with "dimensions": {"cost_center": "CC10"}; the kernel refuses a value the book does not hold, or one outside its window (FA-REF-195). An account may require a dimension on every leg: a leg that names none is refused (FA-REF-005); reversals, closings and settlements carry the values their source dictates, and a cost center closes with its account at year end. fa tb --dimension folds only the legs tagged with a value or one under it; --certify retains a replayable v8 certificate, which fa bundle produce exports for independent fa-verify report recomputation (fa-ficc).
 fa dimension add cost_center CC --name "All operations" --book acme.fabook --json

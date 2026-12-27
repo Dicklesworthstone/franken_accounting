@@ -425,6 +425,40 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn correct_account_side(
+        &mut self,
+        cx: &PurposeContexts,
+        code: &str,
+        side: fa_money::Side,
+        principal: VId,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::AccountLifecycleRecorded> {
+        let side_name = match side {
+            fa_money::Side::Debit => "debit",
+            fa_money::Side::Credit => "credit",
+        };
+        let description = self.seal_text(
+            cx,
+            &format!("correct the normal side of account `{code}` to {side_name}"),
+        )?;
+        Ok(fa_journal::correct_account_side(
+            &mut self.db,
+            cx,
+            &self.context,
+            code,
+            side,
+            principal,
+            effective_date,
+            idempotency_key,
+            description,
+            capability,
+        )
+        .await?)
+    }
+
     /// Journal a new v0 book unit (`fa unit add`, plan §4.4, `fa-thp`/`fa-waow`).
     pub async fn add_unit(
         &mut self,

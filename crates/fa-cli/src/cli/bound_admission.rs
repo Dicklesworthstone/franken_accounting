@@ -364,7 +364,7 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
             Some(EntryClass::PERIOD_CONTROL)
         }
         ("period", Some("add")) => Some(EntryClass::SCHEMA_CONTROL),
-        ("chart", Some("import" | "open" | "close" | "promote" | "role")) => {
+        ("chart", Some("import" | "open" | "close" | "promote" | "side" | "role")) => {
             Some(EntryClass::SCHEMA_CONTROL)
         }
         ("chart", Some("lot-policy")) if sub2 == Some("set") => Some(EntryClass::SCHEMA_CONTROL),

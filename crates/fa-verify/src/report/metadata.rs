@@ -1620,6 +1620,27 @@ impl Schema {
                 // change retires its prior version like a lifecycle control.
                 account.created_at = recorded_at;
             }
+            // An account opened with the wrong normal side takes the other one.
+            // Its bounds are stated in that side, so it carries none.
+            36 => {
+                const FORMAT: &[u8; 25] = b"fa:account-side-change:v1";
+                if &r.fixed::<{ FORMAT.len() }>("account_side.format")? != FORMAT {
+                    return Err(failed("account_metadata", "unknown account-side change"));
+                }
+                let id = crate::ads::account_vid(book, text(&mut r, 64, "account.code")?);
+                let side = r.u8("account.normal_balance")?;
+                let account = self.accounts.get_mut(&id).ok_or_else(|| {
+                    failed("account_metadata", "a corrected side precedes its account")
+                })?;
+                if side > 1 || account.normal_balance == side || account.limit.is_some() {
+                    return Err(failed(
+                        "account_metadata",
+                        "a corrected side is the one the account has, or changes how its limit reads",
+                    ));
+                }
+                account.normal_balance = side;
+                account.created_at = recorded_at;
+            }
             // A role is assigned to an account or removed from it. A chart
             // import journals the roles beside the accounts, in any order, so
             // `held_roles` checks that the account exists.
@@ -2202,6 +2223,92 @@ mod account_hierarchy_tests {
         let mut trailing = valid;
         trailing.push(0);
         assert!(schema.apply(33, &trailing, &book, 7).is_err());
+    }
+
+    #[test]
+    fn a_corrected_side_replaces_the_account_row_and_refuses_every_other_body() {
+        let book = [25; 16];
+        let id = crate::ads::account_vid(&book, "1590");
+        let limited = crate::ads::account_vid(&book, "2100");
+        let side_change = |code: &[u8], side: u8| {
+            let mut w = Writer::default();
+            w.fixed(b"fa:account-side-change:v1").bytes(code).u8(side);
+            w.buf
+        };
+        let mut chart = Writer::default();
+        chart
+            .count(2)
+            .bytes(b"1590")
+            .bytes(b"Accumulated depreciation")
+            .u8(1)
+            .u8(0)
+            .u8(1)
+            .fixed(&0_i64.to_le_bytes())
+            .u8(0)
+            .bytes(b"2100")
+            .bytes(b"Credit line")
+            .u8(2)
+            .u8(1)
+            .u8(1)
+            .fixed(&0_i64.to_le_bytes())
+            .u8(0);
+        let mut schema = Schema::default();
+        schema.apply(1, &chart.buf, &book, 3).unwrap();
+        for (side, sequence) in [(1, 4), (0, 5), (1, 6)] {
+            schema
+                .apply(36, &side_change(b"1590", side), &book, sequence)
+                .unwrap();
+            let account = &schema.accounts[&id];
+            assert_eq!(account.normal_balance, side);
+            assert_eq!(account.created_at, sequence, "the correction is a new row");
+            assert_eq!(account.name, "Accumulated depreciation");
+            assert_eq!(account.account_type, 1);
+        }
+
+        // Bounds are stated in the side, so an account with a limit keeps it.
+        let first = (None, Some(10_000), 0);
+        schema
+            .apply(33, &limit_change(limited, None, Some(first)), &book, 7)
+            .unwrap();
+        for (code, side, why) in [
+            (&b"1590"[..], 1, "the side the account has"),
+            (b"1590", 2, "no side"),
+            (b"2100", 0, "an account with a limit"),
+            (b"1595", 1, "an account that does not exist"),
+        ] {
+            assert!(
+                schema
+                    .apply(36, &side_change(code, side), &book, 8)
+                    .is_err(),
+                "{why}"
+            );
+        }
+        assert_eq!(schema.accounts[&limited].normal_balance, 1);
+        schema
+            .apply(33, &limit_change(limited, Some(first), None), &book, 8)
+            .unwrap();
+        schema
+            .apply(36, &side_change(b"2100", 0), &book, 9)
+            .unwrap();
+        assert_eq!(schema.accounts[&limited].normal_balance, 0);
+
+        let valid = side_change(b"1590", 0);
+        for end in 0..valid.len() {
+            assert!(
+                schema.apply(36, &valid[..end], &book, 10).is_err(),
+                "truncation {end}"
+            );
+        }
+        let mut unknown = valid.clone();
+        unknown[0] ^= 1;
+        assert!(schema.apply(36, &unknown, &book, 10).is_err());
+        assert_eq!(schema.accounts[&id].normal_balance, 1);
+        schema.apply(36, &valid, &book, 10).unwrap();
+        assert_eq!(schema.accounts[&id].normal_balance, 0);
+
+        let mut trailing = side_change(b"1590", 1);
+        trailing.push(0);
+        assert!(schema.apply(36, &trailing, &book, 11).is_err());
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //!
 //! Supports chart installation (`kind = 1`) and journaled account lifecycle
 //! controls (`kind = 2` open_account, `kind = 3` close_account, `kind = 4`
-//! promote_to_summary), effective closing maps (`kind = 12`) and balance-limit
-//! changes (`kind = 33`). Unknown
+//! promote_to_summary), effective closing maps (`kind = 12`), balance-limit
+//! changes (`kind = 33`) and corrected account sides (`kind = 36`). Unknown
 //! schema controls fail closed until their chart
 //! effect is understood. The low-level reader follows the register-read
 //! contract: callers admit authority and enter their query context before
@@ -49,6 +49,10 @@ use crate::refusal::{Outcome, Refusal, code, exit};
 use crate::rows::{
     AccountRow, PeriodRow, ScalarReads, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text,
 };
+
+/// The schema change that corrects an account opened with the wrong normal side
+/// (plan §4.3, bead fa-r8zg.51).
+pub const SCHEMA_CHANGE_ACCOUNT_SIDE: u16 = 36;
 
 /// Optional effectivity and lifecycle metadata for an Account vertex (plan §5.6, fa-up7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,12 +167,19 @@ pub struct ChartSnapshot {
     children: BTreeMap<VId, Vec<VId>>,
     closing_routes: Vec<ClosingRoutes>,
     fx_revaluation_routes: Vec<FxRevaluationRoutes>,
+    side_corrections: BTreeMap<VId, u32>,
 }
 
 impl ChartSnapshot {
     #[must_use]
     pub fn known_at(&self) -> CommitSeq {
         self.known_at
+    }
+
+    /// How many times the account's normal side has been corrected.
+    #[must_use]
+    pub fn side_corrections(&self, vid: VId) -> u32 {
+        self.side_corrections.get(&vid).copied().unwrap_or(0)
     }
 
     #[must_use]
@@ -276,6 +287,10 @@ enum ChartOp {
         promotion_date: DateDay,
     },
     AccountLimit(crate::limit::AccountLimitChangeSpec),
+    AccountSide {
+        code: String,
+        side: Side,
+    },
 }
 
 /// Rebuild the journaled chart at `known_at` and check every Account
@@ -504,6 +519,15 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::limit::AccountLimitChangeSpec::decode(canonical_bytes)
                     .map_err(|error| corrupt(format!("control {:032x}: {error}", row.vid.0)))?,
             ),
+            // A corrected side replaces the side its account was opened with.
+            Some(ControlPayload::SchemaChange {
+                kind: SCHEMA_CHANGE_ACCOUNT_SIDE,
+                canonical_bytes,
+            }) => {
+                let (code, side) = decode_account_side(canonical_bytes)
+                    .map_err(|error| corrupt(format!("control {:032x}: {error}", row.vid.0)))?;
+                ChartOp::AccountSide { code, side }
+            }
             // A rule version is policy data; it changes no account.
             Some(ControlPayload::SchemaChange {
                 kind: crate::rule::SCHEMA_CHANGE_RULE_VERSION,
@@ -664,6 +688,7 @@ fn replay_controls(
     let mut fx_revaluation_routes = Vec::new();
     let mut native_control_accounts = BTreeSet::new();
     let mut native_codes = BTreeSet::new();
+    let mut side_corrections: BTreeMap<VId, u32> = BTreeMap::new();
     for (created_at, control_entry, op) in controls {
         match op {
             ChartOp::NativeSubledger(spec) => {
@@ -852,16 +877,44 @@ fn replay_controls(
                 // The bounds are properties of the account row.
                 account.created_at = created_at;
             }
+            ChartOp::AccountSide { code, side } => {
+                if created_at > known_at {
+                    return Err(corrupt(
+                        "a corrected account side lies after the selected frontier",
+                    ));
+                }
+                let vid = account_vid(book, &code);
+                let account = accounts.get_mut(&vid).ok_or_else(|| {
+                    corrupt(format!(
+                        "a corrected side references absent account `{code}`"
+                    ))
+                })?;
+                // Bounds are read in the account's normal side, so no journaled
+                // correction ever changes the meaning of a limit.
+                if account.normal_balance == normal_balance_of(side) || account.limit.is_some() {
+                    return Err(corrupt(format!(
+                        "a corrected side on `{code}`, which has that side or carries a limit"
+                    )));
+                }
+                account.normal_balance = normal_balance_of(side);
+                account.created_at = created_at;
+                let corrections = side_corrections.entry(vid).or_default();
+                *corrections = corrections
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("too many corrected sides on one account"))?;
+            }
         }
     }
-    finalize_snapshot(
+    let mut chart = finalize_snapshot(
         known_at,
         accounts,
         effectivity,
         parents,
         closing_routes,
         fx_revaluation_routes,
-    )
+    )?;
+    chart.side_corrections = side_corrections;
+    Ok(chart)
 }
 
 #[cfg(test)]
@@ -938,6 +991,7 @@ fn finalize_snapshot(
         children,
         closing_routes,
         fx_revaluation_routes,
+        side_corrections: BTreeMap::new(),
     })
 }
 
@@ -1143,6 +1197,48 @@ fn decode_promote_to_summary(payload: &[u8]) -> Result<(String, DateDay), Decode
     Ok((code, promotion_date))
 }
 
+const ACCOUNT_SIDE_FORMAT: &[u8; 25] = b"fa:account-side-change:v1";
+
+/// The stored mark of a normal side (`Account.normal_balance`).
+fn normal_balance_of(side: Side) -> u8 {
+    match side {
+        Side::Debit => 0,
+        Side::Credit => 1,
+    }
+}
+
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Debit => "debit",
+        Side::Credit => "credit",
+    }
+}
+
+/// A corrected side names the account and the side it has from now on. The
+/// side it had is the other one, so the body does not repeat it.
+pub(crate) fn encode_account_side(code: &str, side: Side) -> Result<Vec<u8>, EncodeError> {
+    let mut w = Writer::new();
+    w.fixed(ACCOUNT_SIDE_FORMAT)
+        .str(code)
+        .u8(normal_balance_of(side));
+    w.finish()
+}
+
+fn decode_account_side(payload: &[u8]) -> Result<(String, Side), DecodeError> {
+    let mut r = Reader::new(payload);
+    if &r.fixed::<{ ACCOUNT_SIDE_FORMAT.len() }>("account_side.format")? != ACCOUNT_SIDE_FORMAT {
+        return Err(r.invalid("account_side.format"));
+    }
+    let code = r.str(64, "account.code")?.to_string();
+    let side = match r.u8("account.normal_balance")? {
+        0 => Side::Debit,
+        1 => Side::Credit,
+        tag => return Err(r.bad_tag("account.normal_balance", tag)),
+    };
+    r.finish()?;
+    Ok((code, side))
+}
+
 /// The account that opening it by itself (schema change 2) adds, with the row
 /// that control writes at `recorded_at`. `None` for every other control; a
 /// chart install (1) declares its accounts in one body of its own.
@@ -1173,8 +1269,9 @@ pub fn opened_account(
 }
 
 /// The existing account a schema control gives a new row: by closing it (3),
-/// promoting it (4), making it a native subledger's control account (15) or
-/// changing its balance limit (33). `None` when it rewrites no account.
+/// promoting it (4), making it a native subledger's control account (15),
+/// changing its balance limit (33) or correcting its normal side (36). `None`
+/// when it rewrites no account.
 pub fn rewritten_account(
     book: Id128,
     control: &ControlPayload,
@@ -1202,12 +1299,16 @@ pub fn rewritten_account(
         crate::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT => {
             Some(crate::limit::AccountLimitChangeSpec::decode(canonical_bytes)?.account)
         }
+        SCHEMA_CHANGE_ACCOUNT_SIDE => {
+            let (code, _) = decode_account_side(canonical_bytes).map_err(decoded)?;
+            Some(account_vid(book, &code))
+        }
         _ => None,
     })
 }
 
 /// Recorded outcome of a journaled chart lifecycle mutation (`open_account`,
-/// `close_account`, or `promote_to_summary`).
+/// `close_account`, `promote_to_summary`, or `correct_account_side`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountLifecycleRecorded {
     pub recorded_at: CommitSeq,
@@ -2391,6 +2492,355 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
+const SIDE_LAW: &str =
+    "plan §4.3 (an account's side is corrected only while nothing recorded rests on it)";
+
+/// What the journal rests on an account's normal side.
+enum SideDependency {
+    /// Entries with a leg on the account: how many, and the first of them.
+    Entries(u64, VId, DateDay),
+    /// A lot policy, an asset schedule or a bank statement that names the
+    /// account.
+    Term(String),
+}
+
+impl SideDependency {
+    fn refusal(&self, code_str: &str, side: Side) -> Refusal {
+        let side = side_name(side);
+        let (why, then) = match self {
+            Self::Entries(count, _, day) => (
+                if *count == 1 {
+                    format!("an entry of {day} posts to it")
+                } else {
+                    format!("{count} entries post to it, the first recorded one of {day}")
+                },
+                format!(
+                    ". Then move what belongs there with `fa reclass <vid> --from {} --to <new code> --amount \"<amount>\" --reason WrongAccount`, once for each entry that is neither reversed nor an open hold",
+                    crate::refusal::command_word(code_str)
+                ),
+            ),
+            Self::Term(term) => (term.clone(), " and use it instead".to_string()),
+        };
+        let refusal = Refusal::new(
+            code::SIDE_IN_USE,
+            exit::REFUSAL,
+            format!("account `{code_str}` cannot be made {side}-normal: {why}"),
+            SIDE_LAW,
+            format!(
+                "keep `{code_str}` as it is and open a new account with \"normal_balance\": \"{side}\" by `fa chart open <account.json> --opened <YYYY-MM-DD>`{then}"
+            ),
+        );
+        match self {
+            Self::Entries(_, vid, _) => refusal.at("entry", format!("{:032x}", vid.0)),
+            Self::Term(_) => refusal,
+        }
+    }
+}
+
+/// What the journal at `basis` rests on the account's normal side; `None` when
+/// the side can still be corrected.
+fn side_dependency<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    avid: VId,
+    basis: CommitSeq,
+) -> Result<Option<SideDependency>, KernelError> {
+    let mut posted = 0_u64;
+    let mut first: Option<(CommitSeq, VId, DateDay)> = None;
+    let mut term = None;
+    let rows = crate::op_witness::vertices_at(db, basis)?;
+    for row in &rows {
+        if !row.labels.contains(&label::ENTRY) {
+            continue;
+        }
+        let entry = crate::entry_storage::decode_at(db, row, basis)?;
+        let proposal = &entry.proposal;
+        if proposal.book_id != book.book_id || proposal.branch_id != Id128::TRUNK {
+            continue;
+        }
+        if proposal.legs.iter().any(|leg| leg.account_ref == avid) {
+            posted = posted
+                .checked_add(1)
+                .ok_or_else(|| corrupt("too many entries on one account"))?;
+            let this = (row.created_at, row.vid, proposal.effective_date);
+            if first.is_none_or(|earliest| this < earliest) {
+                first = Some(this);
+            }
+        }
+        match &proposal.control {
+            Some(ControlPayload::SchemaChange {
+                kind: lots::SCHEMA_CHANGE_LOT_POLICY,
+                canonical_bytes,
+            }) => {
+                let policy = LotPolicy::decode(canonical_bytes)
+                    .map_err(|error| corrupt(format!("lot policy: {error}")))?;
+                if policy.account == avid {
+                    term = Some(
+                        "a lot policy governs it, and only a debit account holds lots".to_string(),
+                    );
+                }
+            }
+            Some(ControlPayload::SchemaChange {
+                kind: fa_model::asset_cost::SCHEMA_CHANGE_ASSET_SCHEDULE,
+                canonical_bytes,
+            }) => {
+                let spec = fa_model::asset_cost::AssetScheduleSpec::decode(canonical_bytes)
+                    .map_err(|error| corrupt(format!("asset schedule: {error}")))?;
+                if [spec.expense_account, spec.accumulated_account].contains(&avid) {
+                    term = Some(format!("asset schedule `{}` charges it", spec.name));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, vid, day)) = first {
+        return Ok(Some(SideDependency::Entries(posted, vid, day)));
+    }
+    if term.is_none() && crate::import::bank::has_statement_of(&rows, book.book_id, avid)? {
+        term = Some(
+            "a bank statement of it is retained, and statements are matched only with a debit-normal asset or a credit-normal liability".to_string(),
+        );
+    }
+    Ok(term.map(SideDependency::Term))
+}
+
+/// When the account's normal side was last corrected by a journaled control at
+/// `basis`, if it ever was.
+pub(crate) fn last_side_correction<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    code_str: &str,
+    basis: CommitSeq,
+) -> Result<Option<CommitSeq>, KernelError> {
+    let mut last = None;
+    for row in &crate::op_witness::vertices_at(db, basis)? {
+        if !row.labels.contains(&label::ENTRY)
+            || !crate::entry_storage::has_class_mirror(row, EntryClass::SCHEMA_CONTROL)
+        {
+            continue;
+        }
+        let proposal = crate::entry_storage::decode_at(db, row, basis)?.proposal;
+        if proposal.book_id != book.book_id || proposal.branch_id != Id128::TRUNK {
+            continue;
+        }
+        if let Some(ControlPayload::SchemaChange {
+            kind: SCHEMA_CHANGE_ACCOUNT_SIDE,
+            canonical_bytes,
+        }) = &proposal.control
+        {
+            let (code, _) = decode_account_side(canonical_bytes)
+                .map_err(|error| corrupt(format!("account side: {error}")))?;
+            if code == code_str {
+                last = last.max(Some(row.created_at));
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// Give an account the other normal side as a journaled `SchemaChange`
+/// (`kind = 36`, plan §4.3, bead fa-r8zg.51): the repair for an account that
+/// was opened, or imported from a chart, with the wrong one.
+///
+/// The side says how the account's balance is shown and how its limits are
+/// read. Refuses if:
+/// - the account does not exist or already has `side`,
+/// - it carries a balance limit, whose bounds are stated in its normal side,
+/// - any recorded entry has a leg on it, reversed or not, or
+/// - a lot policy, an asset schedule or a bank statement names it, for each
+///   needs its side.
+#[allow(clippy::too_many_arguments)]
+pub async fn correct_account_side<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    code_str: &str,
+    side: Side,
+    principal_ref: VId,
+    effective_date: DateDay,
+    idempotency_key: &[u8],
+    description: Erasable<String>,
+    capability: &Capability,
+) -> Outcome<AccountLifecycleRecorded> {
+    if let Some(refusal) = admit_schema_change(db, book, principal_ref, capability)? {
+        return Ok(Err(refusal));
+    }
+    if code_str.is_empty() || code_str.len() > 64 {
+        return Ok(Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("account code `{code_str}` must be 1..=64 bytes"),
+            "Appendix A Account.code",
+            "provide a valid 1..=64 byte account code",
+        )));
+    }
+    let canonical_bytes =
+        encode_account_side(code_str, side).map_err(fa_model::EntryError::from)?;
+    let proposal = schema_control_proposal(
+        book,
+        SCHEMA_CHANGE_ACCOUNT_SIDE,
+        canonical_bytes,
+        principal_ref,
+        effective_date,
+        idempotency_key,
+        description,
+    );
+    let proposal_digest = proposal.proposal_digest()?;
+    let entry: Entry = proposal.clone().seal(Vec::new(), None)?;
+    let evid = entry_vid(
+        book.book_id,
+        &principal_ref.0.to_le_bytes(),
+        idempotency_key,
+    );
+    let avid = account_vid(book.book_id, code_str);
+
+    if let Err(r) = crate::policy::capability_admitted(db, book, capability)? {
+        return Ok(Err(r));
+    }
+    if let Err(r) = crate::scratch::ensure_history(db, ctx).await? {
+        return Ok(Err(r));
+    }
+
+    let txn_cx = ctx.txn();
+    let mut txn = db.begin(&txn_cx)?;
+    if let Err(r) = crate::policy::capability_witness(&txn, db, book, capability)? {
+        txn.abort();
+        return Ok(Err(r));
+    }
+    let _epoch = crate::policy::epoch_witness(&txn, db)?;
+    if let Err(r) = crate::outcome::witness_named_key(
+        &txn,
+        db,
+        book.book_id,
+        principal_ref,
+        idempotency_key,
+        evid,
+    )? {
+        txn.abort();
+        return Ok(Err(r));
+    }
+    if let Some(row) = txn.vertex(db, evid)? {
+        txn.abort();
+        return check_lifecycle_idempotency(db, book, &row, avid, &proposal, &proposal_digest);
+    }
+    if let Err(r) = crate::outcome::require_unused_legacy_key(
+        &txn,
+        db,
+        book,
+        crate::outcome::entry_outcome_vid(&proposal),
+    )? {
+        txn.abort();
+        return Ok(Err(r));
+    }
+    let Some(row) = txn
+        .vertex(db, avid)?
+        .filter(|row| row.labels.contains(&label::ACCOUNT))
+    else {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::UNKNOWN_ACCOUNT,
+            exit::REFUSAL,
+            format!("account `{code_str}` does not exist in this book"),
+            SIDE_LAW,
+            "fa chart list --json to inspect existing accounts",
+        )));
+    };
+    let account = AccountRow::decode(&row)?;
+    if account.normal_balance == normal_balance_of(side) {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("account `{code_str}` is {}-normal already", side_name(side)),
+            SIDE_LAW,
+            format!(
+                "nothing is left to correct; `fa chart show {}` shows the account",
+                crate::refusal::command_word(code_str)
+            ),
+        )));
+    }
+    let basis = txn.basis();
+    if let Some(dependency) = side_dependency(db, book, avid, basis)? {
+        txn.abort();
+        return Ok(Err(dependency.refusal(code_str, side)));
+    }
+    if account.limit.is_some() {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::SIDE_IN_USE,
+            exit::REFUSAL,
+            format!(
+                "account `{code_str}` cannot be made {}-normal while it carries a balance limit: the bounds are stated in its normal side and would change their meaning",
+                side_name(side)
+            ),
+            SIDE_LAW,
+            format!(
+                "clear the limit with `fa chart limit clear {} --reason <text> --review-out <file>` and a second person's approval, correct the side, then set the limit again in the new sign",
+                crate::refusal::command_word(code_str)
+            ),
+        )));
+    }
+
+    let witnessed_side = txn.vertex_scalar(db, avid, property::NORMAL_BALANCE)?;
+    let mut batch = WriteBatch::new(relation::CHILD_OF);
+    batch.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
+    crate::outcome::stage_control(&mut batch, &entry, evid)?;
+    batch.compare_and_set_vertex_property(
+        avid,
+        property::NORMAL_BALANCE,
+        witnessed_side,
+        CanonicalScalar::Int(i64::from(normal_balance_of(side))),
+        WriteMismatchPolicy::AbortWrite,
+    );
+    if let Err(e) = txn.write(db, batch) {
+        txn.abort();
+        return Err(e.into());
+    }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    let moved = |what: String| {
+        Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            what,
+            "FG-LAW-FCW-01 (first committer wins)",
+            format!(
+                "read the account again with `fa chart show {word}`, then repeat `fa chart side {word} {}`",
+                side_name(side),
+                word = crate::refusal::command_word(code_str)
+            ),
+        )
+    };
+    if db.frontier()? != basis {
+        txn.abort();
+        return Ok(Err(moved(
+            "the journal moved after the account was checked for postings".into(),
+        )));
+    }
+    match txn.commit(db, &ctx.commit()).await {
+        Ok(seq) => Ok(Ok(AccountLifecycleRecorded {
+            recorded_at: seq,
+            control_entry: evid,
+            account_vid: avid,
+            already_recorded: false,
+        })),
+        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+            Ok(Err(moved(format!(
+                "a concurrent commit invalidated the account's check: {detail}"
+            ))))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => Ok(Err(moved(
+            "a concurrent commit changed the account before its side was corrected".into(),
+        ))),
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => lifecycle_identity_race(db, book, evid, avid, &proposal, &proposal_digest),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2578,6 +3028,117 @@ mod tests {
         let mut trailing = raw;
         trailing.push(0xff);
         assert!(decode_install(&trailing).is_err());
+    }
+
+    #[test]
+    fn corrected_side_codec_refuses_every_other_body() {
+        for (side, tag) in [(Side::Debit, 0), (Side::Credit, 1)] {
+            let raw = encode_account_side("1590", side).unwrap();
+            let mut expected = Writer::new();
+            expected
+                .fixed(b"fa:account-side-change:v1")
+                .str("1590")
+                .u8(tag);
+            assert_eq!(raw, expected.finish().unwrap());
+            assert_eq!(
+                decode_account_side(&raw).unwrap(),
+                ("1590".to_string(), side)
+            );
+            let control = ControlPayload::SchemaChange {
+                kind: SCHEMA_CHANGE_ACCOUNT_SIDE,
+                canonical_bytes: raw.clone(),
+            };
+            assert_eq!(
+                rewritten_account(BOOK, &control).unwrap(),
+                Some(account_vid(BOOK, "1590"))
+            );
+            for end in 0..raw.len() {
+                assert!(
+                    decode_account_side(&raw[..end]).is_err(),
+                    "truncation {end}"
+                );
+            }
+            let mut unknown = raw.clone();
+            unknown[0] ^= 1;
+            assert!(decode_account_side(&unknown).is_err());
+            let mut no_side = raw.clone();
+            *no_side.last_mut().unwrap() = 2;
+            assert!(decode_account_side(&no_side).is_err());
+            let mut trailing = raw;
+            trailing.push(0);
+            assert!(decode_account_side(&trailing).is_err());
+        }
+    }
+
+    #[test]
+    fn a_journaled_side_that_corrects_nothing_or_turns_a_limit_is_corrupt() {
+        let vid = account_vid(BOOK, "1590");
+        let turn = |code: &str, side| ChartOp::AccountSide {
+            code: code.into(),
+            side,
+        };
+        let replay = |known_at: u64, ops: Vec<(u64, ChartOp)>| {
+            let mut controls = vec![(
+                CommitSeq(1),
+                VId(1),
+                ChartOp::Install(vec![account("1590", None, true)]),
+            )];
+            controls.extend(
+                ops.into_iter()
+                    .map(|(at, op)| (CommitSeq(at), VId(u128::from(at)), op)),
+            );
+            replay_controls(BOOK, CommitSeq(known_at), controls)
+        };
+        let chart = replay(
+            9,
+            vec![
+                (2, turn("1590", Side::Credit)),
+                (3, turn("1590", Side::Debit)),
+                (4, turn("1590", Side::Credit)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chart.accounts()[&vid].normal_balance, 1);
+        assert_eq!(chart.accounts()[&vid].created_at, CommitSeq(4));
+        assert_eq!(chart.side_corrections(vid), 3);
+        assert_eq!(chart.side_corrections(account_vid(BOOK, "1591")), 0);
+
+        let limit = |old_limit, new_limit| {
+            ChartOp::AccountLimit(crate::limit::AccountLimitChangeSpec {
+                account: vid,
+                old_limit,
+                new_limit,
+                effective_from_period: None,
+                allow_existing_breach: false,
+                reason: "an overdraft was agreed".into(),
+            })
+        };
+        let floor = Some(BalanceLimit {
+            lower: Some(0),
+            upper: None,
+            scope: LimitScope::Lifetime,
+        });
+        for (why, ops) in [
+            ("the side it has", vec![(2, turn("1590", Side::Debit))]),
+            ("an absent account", vec![(2, turn("1591", Side::Credit))]),
+            ("a later control", vec![(10, turn("1590", Side::Credit))]),
+            (
+                "an account with a limit",
+                vec![(2, limit(None, floor)), (3, turn("1590", Side::Credit))],
+            ),
+        ] {
+            assert!(replay(9, ops).is_err(), "{why}");
+        }
+        let cleared = replay(
+            9,
+            vec![
+                (2, limit(None, floor)),
+                (3, limit(floor, None)),
+                (4, turn("1590", Side::Credit)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cleared.accounts()[&vid].normal_balance, 1);
     }
 
     #[test]

@@ -1623,6 +1623,20 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
     );
 
     // Negative 6: Parent advances past child's anchor -> ParentBookRestated.
+    // The advanced parent also corrected the side of an unused account: its
+    // bundle stays readable.
+    f.parent
+        .book
+        .correct_account_side(
+            "6100",
+            fa_money::Side::Credit,
+            PRINCIPAL,
+            day(2026, 1, 20),
+            b"parent-side-6100",
+            &Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     f.parent.transfer(
         day(2026, 1, 25),
         b"parent-post-anchor-restatement",

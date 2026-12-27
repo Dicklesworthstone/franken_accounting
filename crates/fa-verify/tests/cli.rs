@@ -12,6 +12,7 @@ use fa_verify::{Checkpoint, verify_state};
 const FIXTURE: &str = include_str!("fixtures/accumulator_v1.txt");
 const FOREIGN_MONEY: &str = include_str!("fixtures/foreign_money_v1.txt");
 const COMPANY_LAYOUT: &str = include_str!("fixtures/company_layout_v1.txt");
+const CORRECTED_SIDE: &str = include_str!("fixtures/corrected_side_v1.txt");
 
 fn hex_of<'a>(fixture: &'a str, name: &str) -> &'a str {
     fixture
@@ -1607,6 +1608,31 @@ fn a_statement_by_role_verifies_offline_against_the_roles_at_its_sequence() {
                 ("accounts_receivable", receivable),
                 ("other_assets", other),
                 ("total_assets", "30000"),
+            ],
+        );
+    }
+}
+
+/// Accumulated depreciation was opened as a debit account, as the older chart
+/// templates did. Its side was corrected between the two statements, and the
+/// first 100.00 USD of depreciation posted after that. The verifier replays the
+/// correction with the other schema changes; the change itself moves no amount.
+#[test]
+fn a_book_with_a_corrected_account_side_verifies_offline() {
+    for (name, assets, expense) in [
+        ("before_the_side", "150000", "0"),
+        ("after_the_side", "140000", "10000"),
+    ] {
+        assert_statement_verifies(
+            CORRECTED_SIDE,
+            name,
+            "stock",
+            &[
+                ("assets", assets),
+                ("liabilities", "0"),
+                ("equity", "150000"),
+                ("unclosed_expense", expense),
+                ("liabilities_and_equity", assets),
             ],
         );
     }

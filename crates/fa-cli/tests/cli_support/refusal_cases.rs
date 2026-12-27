@@ -1469,6 +1469,20 @@ pub const MORE_CASES: &[Case] = &[
         steps: &[("FA-REF-185", Apply::FieldChange)],
     },
     Case {
+        name: "side-in-use",
+        entities: &[],
+        setup: &[],
+        base: Some(rent_base),
+        prepare: None,
+        trigger: |_| Request::Argv(argv(&["chart", "side", "6000", "credit", "--json"])),
+        steps: &[(
+            "FA-REF-223",
+            Apply::Judgment(
+                "which amounts belong on an account with the other side is for the bookkeeper to say; asset_cost.rs follows the route to its end",
+            ),
+        )],
+    },
+    Case {
         name: "query-profile-unknown-period",
         entities: &[],
         setup: &[],

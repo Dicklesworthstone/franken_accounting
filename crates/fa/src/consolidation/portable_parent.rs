@@ -281,8 +281,9 @@ impl ReconstructedSchema {
             // account labels/types or fiscal period boundaries. Kind 24
             // (principal key registration) belongs solely to PolicyControl.
             // 33 is an account limit, 34 a rule run without an entry, 35 the
-            // bank self-confirmation setting.
-            5..=12 | 14..=23 | 25 | 28 | 33..=35 => {}
+            // bank self-confirmation setting, 36 a corrected account side,
+            // which this reader does not keep.
+            5..=12 | 14..=23 | 25 | 28 | 33..=36 => {}
             other => {
                 return Err(verify_refusal(
                     format!("unsupported parent schema control kind {other}"),

@@ -91,6 +91,23 @@ impl Book {
         )))
     }
 
+    /// Give an account the other normal side as a journaled `SchemaChange`
+    /// (`kind = 36`, plan §4.3), while nothing recorded rests on the side it has.
+    pub fn correct_account_side(
+        &mut self,
+        code: &str,
+        side: fa_money::Side,
+        principal: VId,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::AccountLifecycleRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.correct_account_side(
+            &purposes, code, side, principal, effective_date, idempotency_key, capability,
+        )))
+    }
+
     /// Journal a new v0 book unit (`fa unit add`, plan §4.4, `fa-thp`/`fa-waow`).
     pub fn add_unit(
         &mut self,

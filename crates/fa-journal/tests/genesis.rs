@@ -3841,6 +3841,159 @@ fn account_lifecycle_open_close_promote_and_historical_chart_replay_match_oracle
     );
 }
 
+/// fa-r8zg.51: an account opened with the wrong normal side takes the other one
+/// as a journaled schema change, but only while nothing recorded rests on it.
+#[test]
+fn a_wrong_normal_side_is_corrected_until_something_rests_on_it() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let day = h.day();
+    let cap = Capability::embedded(PRINCIPAL, &["read", "schema_change", "post"]).expect("ops");
+    let open = |h: &mut Harness, code: &str, limit: Option<BalanceLimit>| {
+        let spec = AccountSpec {
+            code: code.into(),
+            name: "Accumulated depreciation".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(h.usd),
+            parent_code: Some("1".into()),
+            limit,
+        };
+        let description = h.statement("open a contra account", 1);
+        let key = format!("open-{code}");
+        h.runtime
+            .block_on(open_account(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                &spec,
+                day,
+                None,
+                PRINCIPAL,
+                day,
+                key.as_bytes(),
+                description,
+                &cap,
+            ))
+            .unwrap()
+            .expect("the account opens")
+    };
+    let correct = |h: &mut Harness, code: &str, side: Side, key: &str, cap: &Capability| {
+        let description = h.statement("correct a side", 2);
+        h.runtime
+            .block_on(correct_account_side(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                code,
+                side,
+                PRINCIPAL,
+                day,
+                key.as_bytes(),
+                description,
+                cap,
+            ))
+            .unwrap()
+    };
+    let refused = |h: &mut Harness, code: &str, side: Side, cap: &Capability| {
+        let head = h.db.frontier().unwrap();
+        let refusal = correct(h, code, side, "refused", cap).unwrap_err();
+        assert_eq!(h.db.frontier().unwrap(), head, "{refusal}");
+        refusal
+    };
+
+    let account = open(&mut h, "1590", None).account_vid;
+    let before = h.db.frontier().unwrap();
+    let first = correct(&mut h, "1590", Side::Credit, "to-credit", &cap).expect("nothing posted");
+    assert_eq!(first.account_vid, account);
+    let chart = |h: &Harness, at| fa_journal::chart::read_at(&h.db, &h.book, at).unwrap();
+    assert_eq!(chart(&h, before).accounts()[&account].normal_balance, 0);
+    assert_eq!(chart(&h, before).side_corrections(account), 0);
+    let after = chart(&h, first.recorded_at);
+    assert_eq!(after.accounts()[&account].normal_balance, 1);
+    assert_eq!(after.accounts()[&account].created_at, first.recorded_at);
+    assert_eq!(after.side_corrections(account), 1);
+
+    // The side it has already, and an account the book does not have.
+    let same = refused(&mut h, "1590", Side::Credit, &cap);
+    assert_eq!((same.code, same.exit), (code::STRUCTURE, exit::USAGE));
+    let absent = refused(&mut h, "1591", Side::Credit, &cap);
+    assert_eq!(absent.code, code::UNKNOWN_ACCOUNT);
+    let unauthorized = Capability::embedded(PRINCIPAL, &["read", "post"]).unwrap();
+    let denied = refused(&mut h, "1590", Side::Debit, &unauthorized);
+    assert_eq!((denied.code, denied.exit), ("FA-REF-011", exit::SAFETY));
+
+    // A second mistake is a second control, and the count tells them apart.
+    correct(&mut h, "1590", Side::Debit, "back", &cap).expect("still nothing posted");
+    let last = correct(&mut h, "1590", Side::Credit, "again", &cap).expect("still nothing posted");
+    assert_eq!(chart(&h, last.recorded_at).side_corrections(account), 3);
+    let retried = correct(&mut h, "1590", Side::Credit, "again", &cap).expect("an exact retry");
+    assert!(retried.already_recorded);
+    assert_eq!(retried.recorded_at, last.recorded_at);
+
+    // Bounds are stated in the normal side: turning it would change the limit.
+    let floor = BalanceLimit {
+        lower: Some(0),
+        upper: None,
+        scope: LimitScope::Lifetime,
+    };
+    open(&mut h, "1592", Some(floor));
+    let limited = refused(&mut h, "1592", Side::Credit, &cap);
+    assert_eq!(
+        (limited.code, limited.exit),
+        (code::SIDE_IN_USE, exit::REFUSAL)
+    );
+    assert!(
+        limited.fix.contains("`fa chart limit clear 1592 "),
+        "{limited}"
+    );
+
+    // One posting is enough, and its reversal does not take it back: the
+    // reversed entry stays in the register of the account.
+    let charge = h.proposal(
+        vec![
+            LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 400)),
+            LegPayload::simple(Side::Credit, account, Amount::new(h.usd, 400)),
+        ],
+        b"charge",
+        EntryClass::ORIGINAL,
+    );
+    let posted = h.post(h.request(charge, &["post"])).unwrap();
+    let (charge, _) = committed(&posted).expect("fresh commit");
+    let used = refused(&mut h, "1590", Side::Debit, &cap);
+    assert_eq!((used.code, used.exit), (code::SIDE_IN_USE, exit::REFUSAL));
+    let first = vec![(
+        "entry",
+        fa_journal::Locus::Text(format!("{:032x}", charge.vid.0)),
+    )];
+    assert!(
+        used.message
+            .ends_with(": an entry of 2026-03-15 posts to it"),
+        "{used}"
+    );
+    assert_eq!(used.detail.as_ref().unwrap().at, first);
+    assert!(
+        used.fix.contains("`fa reclass <vid> --from 1590 "),
+        "{used}"
+    );
+    let reversal = h.reversal_of_entry(charge, b"charge-back");
+    h.post(h.request(reversal, &["post"])).unwrap();
+    let used = refused(&mut h, "1590", Side::Debit, &cap);
+    assert!(
+        used.message
+            .ends_with(": 2 entries post to it, the first recorded one of 2026-03-15"),
+        "{used}"
+    );
+    assert_eq!(used.detail.as_ref().unwrap().at, first);
+    // The retry of the recorded correction is still its recorded outcome.
+    assert!(
+        correct(&mut h, "1590", Side::Credit, "again", &cap)
+            .expect("an exact retry")
+            .already_recorded
+    );
+}
+
 #[test]
 fn posting_outside_account_effective_interval_or_invalid_close_and_promote_is_refused() {
     let mut h = harness();

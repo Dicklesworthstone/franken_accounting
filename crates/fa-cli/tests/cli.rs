@@ -3763,6 +3763,87 @@ fn chart_open_close_and_promote_are_journaled_lifecycle_controls() -> std::io::R
     Ok(())
 }
 
+/// fa-r8zg.51: `fa chart side` turns an account opened with the wrong normal
+/// side while nothing is posted to it. The default key tells an exact retry,
+/// which records nothing, from a later correction of a second mistake.
+#[test]
+fn chart_side_corrects_an_unused_account_and_repeats_are_recognised() -> std::io::Result<()> {
+    let dir = tmp("chart-side")?;
+    let book = dir.join("book");
+    assert_eq!(
+        fa(Some(&book), &["book", "create", "--name", "Side Co"]).0,
+        0
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1590","name":"Accumulated depreciation","type":"Asset","unit":"USD"}]}"#,
+    );
+    assert_eq!(fa(Some(&book), &["chart", "import", &chart]).0, 0);
+    let shown = || {
+        let (code, out, _) = fa(Some(&book), &["chart", "show", "1590", "--json"]);
+        assert_eq!(code, 0, "{out}");
+        field(&out, "normal_side").unwrap_or_default().to_string()
+    };
+    let side = |side: &str| {
+        let (code, out, err) = fa(Some(&book), &["chart", "side", "1590", side, "--json"]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert_eq!(field(&out, "event"), Some("account_lifecycle"), "{out}");
+        assert_eq!(field(&out, "action"), Some("side"));
+        assert_eq!(field(&out, "code"), Some("1590"));
+        (
+            field(&out, "control_entry").unwrap().to_string(),
+            field(&out, "already_recorded") == Some("true"),
+        )
+    };
+
+    assert_eq!(shown(), "debit");
+    for args in [
+        &["chart", "side", "1590", "--json"][..],
+        &["chart", "side", "1590", "left", "--json"],
+        &["chart", "side", "1590", "debit", "--json"],
+        &[
+            "chart",
+            "side",
+            "1590",
+            "credit",
+            "--on",
+            "2026-03-01",
+            "--json",
+        ],
+    ] {
+        let (code, out, _) = fa(Some(&book), args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+    }
+    assert_eq!(shown(), "debit");
+
+    let (first, recorded) = side("credit");
+    assert!(!recorded);
+    assert_eq!(shown(), "credit");
+    assert_eq!(side("credit"), (first.clone(), true), "an exact retry");
+    let (back, recorded) = side("debit");
+    assert!(!recorded);
+    assert_eq!(shown(), "debit");
+    assert_eq!(side("debit"), (back.clone(), true), "an exact retry");
+    let (again, recorded) = side("credit");
+    assert!(
+        !recorded,
+        "a later correction is not the first one repeated"
+    );
+    assert_eq!(shown(), "credit");
+    assert!(again != first && again != back);
+    let (code, out, _) = fa(Some(&book), &["chart", "side", "1599", "credit", "--json"]);
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-004"), "{out}");
+    let (code, human, _) = fa(Some(&book), &["chart", "side", "1590", "debit"]);
+    assert_eq!(code, 0, "{human}");
+    assert!(
+        human.contains("account 1590 is now debit-normal"),
+        "{human}"
+    );
+    Ok(())
+}
+
 /// fa-formats on the product surface (plan §8.6, §15.9): `fa export` writes
 /// the trial balance's selection in every interop format. Each export
 /// re-imports through fa-formats' own reader (to the same content digest

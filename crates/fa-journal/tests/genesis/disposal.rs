@@ -850,6 +850,88 @@ fn changing_lot_policy_requires_dual_control_and_backdating_cannot_restore_the_o
     assert_eq!(next.outcome().total_relieved_cost, 40);
 }
 
+/// fa-r8zg.51: only a debit account holds lots, so a policy keeps an account's
+/// normal side before anything is posted to it.
+#[test]
+fn a_lot_policy_keeps_the_side_of_an_account_nothing_is_posted_to() {
+    let mut h = harness();
+    let cx = h.ctx();
+    let day = h.day();
+    let capability = Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap();
+    let spec = AccountSpec {
+        code: "1450".into(),
+        name: "Spare parts".into(),
+        account_type: fa_model::AccountType::ASSET.0,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::AnyUnit,
+        parent_code: None,
+        limit: None,
+    };
+    let description = h.statement("open an inventory account", 71);
+    let opened = h
+        .runtime
+        .block_on(open_account(
+            &mut h.db,
+            &cx,
+            &h.book,
+            &spec,
+            day,
+            None,
+            PRINCIPAL,
+            day,
+            b"open-1450",
+            description,
+            &capability,
+        ))
+        .unwrap()
+        .unwrap();
+    let policy = LotPolicyRequest {
+        principal: PRINCIPAL,
+        policy: LotPolicy {
+            account: opened.account_vid,
+            law: LotLaw::Fifo,
+            regime: AccountingRegime::UsGaap,
+            rounding_law: RoundingLaw::HalfEven,
+        },
+        effective_date: day,
+        idempotency_key: b"parts-policy".to_vec(),
+        description: h.statement("govern the parts", 72),
+        approvals: vec![],
+    };
+    h.runtime
+        .block_on(set_lot_policy(&mut h.db, &cx, &h.book, &capability, policy))
+        .unwrap()
+        .unwrap();
+    let head = h.db.frontier().unwrap();
+    let description = h.statement("turn the parts account", 73);
+    let refusal = h
+        .runtime
+        .block_on(correct_account_side(
+            &mut h.db,
+            &cx,
+            &h.book,
+            "1450",
+            Side::Credit,
+            PRINCIPAL,
+            day,
+            b"turn-1450",
+            description,
+            &capability,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (refusal.code, refusal.exit),
+        (
+            fa_journal::refusal::code::SIDE_IN_USE,
+            fa_journal::refusal::exit::REFUSAL
+        )
+    );
+    assert!(refusal.message.contains("a lot policy governs it"));
+    assert_eq!(h.db.frontier().unwrap(), head);
+}
+
 #[test]
 fn governed_inventory_rejects_unpaired_cost_adjustments() {
     let mut f = Fixture::new(LotLaw::Fifo);
