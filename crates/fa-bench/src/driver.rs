@@ -35,7 +35,8 @@ pub struct Sampled {
     pub scale_flag: Option<&'static str>,
 }
 
-/// Every §17 bench with a real workload (all 19 of 19 rows in `registries/slo.toml`).
+/// Every §17 bench with a real workload: all 20 benches the 21 rows of
+/// `registries/slo.toml` name (two rows share `register_watermark_lag`).
 pub const SAMPLED: &[Sampled] = &[
     Sampled {
         bench_name: "single_entry_post",
@@ -143,6 +144,13 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: Some("--entries"),
     },
     Sampled {
+        bench_name: "totals_only_balance",
+        workload: "totals_only_balance",
+        counter: "records_covered",
+        scale: Scale::Fixed(100_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
         bench_name: "cli_first_try_latency",
         workload: "cli_first_try_latency",
         counter: "invocations_timed",
@@ -236,6 +244,25 @@ pub fn run_sample(
                     ));
                 }
                 counted = run.entries_verified;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "totals_only_balance" => {
+            let entries = args
+                .scale
+                .ok_or("totals_only_balance needs --entries <count>")?;
+            let mut book =
+                crate::bundle::build_totals(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.prove_and_verify().map_err(|e| e.to_string())?;
+                if run.records_covered < entries {
+                    return Err(format!(
+                        "a verified totals proof was bound to {} records of the {entries} posted; no sample is drawn from it",
+                        run.records_covered
+                    ));
+                }
+                counted = run.records_covered;
                 samples_us.push(run.elapsed_us);
             }
             entries
@@ -845,7 +872,7 @@ mod tests {
             Some(Scale::PerRound(crate::surface::ENDURANCE_BATCH_ENTRIES))
         );
         assert!(sampled("no_such_bench").is_none());
-        assert_eq!(SAMPLED.len(), 19);
+        assert_eq!(SAMPLED.len(), 20);
         // Every embedded §17 manifest has a live sampled driver, and vice versa.
         let names: Vec<String> = load_embedded_manifests()
             .expect("manifests")
@@ -886,6 +913,11 @@ mod tests {
         );
         assert!(
             run_sample("bundle_production_and_verify", &args(None, None))
+                .unwrap_err()
+                .contains("--entries")
+        );
+        assert!(
+            run_sample("totals_only_balance", &args(None, None))
                 .unwrap_err()
                 .contains("--entries")
         );

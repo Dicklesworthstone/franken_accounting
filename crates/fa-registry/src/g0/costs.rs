@@ -15,7 +15,7 @@ use crate::{RegistryError, invalid, load, req_int, req_str};
 // The 19 Appendix G classes plus the registered native accounting extensions.
 // Require their identities, not merely a row count: an unrelated class cannot
 // replace an existing operation's cost contract.
-pub(super) const REQUIRED_OPERATION_CLASS_IDS: [&str; 46] = [
+pub(super) const REQUIRED_OPERATION_CLASS_IDS: [&str; 47] = [
     "balance_read_at_watermark",
     "certified_report",
     "single_entry_post",
@@ -52,6 +52,7 @@ pub(super) const REQUIRED_OPERATION_CLASS_IDS: [&str; 46] = [
     "accumulator_checkpoint",
     "expiry_sweep_tick",
     "bundle_production",
+    "totals_only_proof",
     "external_profile_read",
     "ceiling_bearing_post",
     "bulk_migration",

@@ -92,9 +92,9 @@ trace = ["FA-INV-07.core", "FA-INV-11.core", "FA-INV-11.finding-replay"]
 sample = ["FA-INV-07.core", "FA-INV-11.core"]
 engagement = ["FA-INV-02.control-record", "FA-INV-02.lifecycle-by-transition", "FA-INV-09.core", "FA-INV-10.core", "FA-INV-10.sod"]
 adjustment = ["FA-INV-02.control-record", "FA-INV-02.lifecycle-by-transition", "FA-INV-09.core", "FA-INV-10.core", "FA-INV-10.sod"]
-checkpoint = ["FA-INV-14.leaf-envelope", "FA-INV-14.consistency", "FA-INV-14.signed", "FA-INV-14.witnessed"]
+checkpoint = ["FA-INV-14.leaf-envelope", "FA-INV-14.consistency", "FA-INV-14.signed", "FA-INV-14.witnessed", "FA-INV-14.totals-index"]
 proof = ["FA-INV-04.outsider-recomputation", "FA-INV-14.inclusion", "FA-INV-14.seq-range-complete", "FA-INV-14.scope-index-complete"]
-bundle = ["FA-INV-14.scope-index-complete", "FA-INV-14.public-commitment"]
+bundle = ["FA-INV-14.scope-index-complete", "FA-INV-14.public-commitment", "FA-INV-14.totals-index"]
 production = ["FA-INV-02.control-record", "FA-INV-02.lifecycle-by-transition", "FA-INV-14.public-commitment"]
 produce = ["FA-INV-05.closure", "FA-INV-14.public-commitment", "FA-INV-14.scope-index-complete"]
 exhibit = ["FA-INV-02.payload-immutable", "FA-INV-05.closure", "FA-INV-14.public-commitment"]
@@ -207,7 +207,7 @@ enforcement = "Pair-matching oracle; consolidation replay; bridge completeness t
 [[invariant]]
 id = "FA-INV-14"
 name = "Tamper evidence and accumulator continuity"
-statement = "**Tamper evidence and accumulator continuity.** Each `AccumulatorState` extends the previous (consistency); leaf envelopes bind record kind, coordinate, commit sequence, and within-commit ordinal (`leaf-envelope`); every checkpoint binds a root and a scope-index root the verifier recomputes from the journal prefix; inclusion proofs verify against checkpoints and scope-completeness proofs are sound for their labeled scope (`scope-complete`); public document commitments are recomputable from bytes alone (`public-commitment`); erasure leaves a typed tombstone whose digest the prior proofs still bind; amounts, dates, accounts, and lineage are never in erasure scope."
+statement = "**Tamper evidence and accumulator continuity.** Each `AccumulatorState` extends the previous (consistency); leaf envelopes bind record kind, coordinate, commit sequence, and within-commit ordinal (`leaf-envelope`); every checkpoint binds a root and a scope-index root the verifier recomputes from the journal prefix, and from body minor 1 a totals-index root recomputed from that prefix and the book key, against which one balance is proved only as a signed claim (`totals-index`); inclusion proofs verify against checkpoints and scope-completeness proofs are sound for their labeled scope (`scope-complete`); public document commitments are recomputable from bytes alone (`public-commitment`); erasure leaves a typed tombstone whose digest the prior proofs still bind; amounts, dates, accounts, and lineage are never in erasure scope."
 enforcement = "`fa-verify` as independent oracle; consistency-proof CI across checkpoints; erasure negatives; rollback-detection tests with witnessed checkpoints."
 
 [[invariant]]
@@ -1185,6 +1185,20 @@ owner = "fa-l3c"
 checkers = ["fa-notary::tests/notary.rs::scope_proofs_list_exactly_the_brute_force_filter"]
 negatives = ["fa-notary::tests/notary.rs::planted_scope_defects_are_refused", "fa-notary::tests/notary.rs::bundles_refuse_scopes_the_index_cannot_prove_and_entries_beyond_the_prefix"]
 depends = ["FA-INV-14.leaf-envelope", "FA-INV-14.seq-range-complete"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-14"
+id = "totals-index"
+status = "live"
+statement = "From body minor 1, every checkpoint binds a totals-index root recomputed from the journal prefix and the book key; every proved balance equals the reference trial balance, a totals proof is accepted only as a claim signed by the checkpoint's signers and never as recomputed, an altered interval, amount, account, unit or leaf is refused, and an index with a dropped entry or a second leaf for one account fails recomputation."
+evidence_class = "invariant"
+checker_strength = "differential"
+first_gate = "G2"
+owner = "fa-r8zg.55"
+checkers = ["fa-notary::lib::totals::tests::every_balance_equals_the_reference_trial_balance_on_every_day", "fa-notary::lib::totals::tests::a_book_with_an_older_checkpoint_makes_a_new_one_and_both_verify"]
+negatives = ["fa-verify::tests/golden.rs::a_totals_proof_refuses_every_listed_cheat", "fa-verify::tests/golden.rs::a_dishonest_index_passes_only_as_signed_and_fails_recomputation"]
+depends = ["FA-INV-14.signed"]
 waiver = "forbidden"
 
 [[clause]]

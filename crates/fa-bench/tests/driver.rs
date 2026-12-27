@@ -248,3 +248,21 @@ fn a_bundle_sample_counts_what_fa_verify_verified() {
     assert_eq!(run.samples_us.len(), 2);
     assert!(stdout.contains("\"stated\":50,\"witness\":{\"counter\":\"entries_verified\""));
 }
+
+#[test]
+fn a_totals_sample_counts_the_records_its_verified_proof_is_bound_to() {
+    let (code, stdout, stderr) = fa_bench(&[
+        "sample",
+        "totals_only_balance",
+        "--entries",
+        "50",
+        "--rounds",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let run = parse_samples_line(stdout.trim()).expect("bench_samples line");
+    // The 50 posted entries, the book's control entries and its clock record.
+    assert!(run.counted > 50, "{stdout}");
+    assert_eq!(run.samples_us.len(), 2);
+    assert!(stdout.contains("\"stated\":50,\"witness\":{\"counter\":\"records_covered\""));
+}

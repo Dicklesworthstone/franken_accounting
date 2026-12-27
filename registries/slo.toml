@@ -767,3 +767,30 @@ unit = "pass_fail"
 direction = "pass"
 gating = true
 predicate = "checkpoint_cadence <= retention_floor so delta_since never hits DeltaCursorRetired in steady state"
+
+[[slo]]
+id = "FA-BENCH-21"
+name = "totals_only_balance"
+domain = "Totals-only proof of one account's balance over 100k entries + fa-verify (fa-r8zg.55)"
+operation_class = "totals_only_proof"
+claim_class = "benchmark"
+counting_unit = "proof_and_verify"
+pinned_fsync_p50_us = 1000
+target_p99_us = 10000000
+required_entry_count = 100000
+requires_watermark_disclosure = false
+activated = false
+provisional_gate = "< 10 s to produce and verify one account's balance proof over 100k entries, a cost linear in the checkpoint prefix until fa-u3zf maintains the totals in commit order off the write path"
+derivation = "totals_only_proof has barrier_count = 0; the totals index is rebuilt from every payload of the checkpoint prefix (O(N) reads and decodes, O(L log L) leaf hashing), then one O(log L) path; the verifier checks one signature, one leaf and one clock record"
+measurement_command = "cargo run -p fa-bench --bin fa-bench -- --bench totals_only_balance"
+manifest = "bench/manifests/totals_only_balance.toml"
+
+[[target]]
+slo_id = "FA-BENCH-21"
+clause = "totals_proof_p99"
+kind = "latency_percentile"
+percentile_bps = 9900
+max_us = 10000000
+unit = "us"
+direction = "lt"
+gating = true

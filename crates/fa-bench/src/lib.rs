@@ -23,14 +23,15 @@
 //!    checked against `registries/operation_costs.toml`.
 //!
 //! **Current §17 workload coverage (`fa-ykbp`, `fa-0hs4.27`):** `driver::SAMPLED`
-//! executes all 19 of the 19 registered §17 workloads against a live incumbent
+//! executes all 20 of the 20 registered §17 workloads against a live incumbent
 //! in the same invocation (`single_entry_post`, `batched_post`, `bulk_migration`,
 //! `balance_read_watermark`, `trial_balance_100k`, `register_rebuild_10m`,
 //! `register_watermark_lag`, `known_at_trial_balance`, `close_dry_run`,
 //! `restatement_diff_certificate`, `bundle_production_and_verify`,
 //! `lantern_jet_benford`, `lantern_graph_trace`, `consolidation_branch`,
-//! `accumulator_checkpoint`, `cli_first_try_latency`, `mcp_tool_round_trip`,
-//! `memory_bytes_per_leg`, and `endurance_sustained_post`). Without
+//! `accumulator_checkpoint`, `totals_only_balance`, `cli_first_try_latency`,
+//! `mcp_tool_round_trip`, `memory_bytes_per_leg`, and
+//! `endurance_sustained_post`). Without
 //! `--incumbent <previous-release>`, every benchmark truthfully reports
 //! [`BenchOutcome::Unmeasured`] with no self-speedup timing claimed.
 
@@ -62,7 +63,7 @@ use fa_registry::g0::{OperationCosts, SloRegistry};
 use fa_registry::toml::{self, Table, Value};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 
-/// Embedded `bench/manifests/*.toml` baseline manifests (19 §17 targets).
+/// Embedded `bench/manifests/*.toml` baseline manifests (20 §17 targets).
 pub const EMBEDDED_MANIFESTS: &[(&str, &str)] = &[
     (
         "bench/manifests/single_entry_post.toml",
@@ -123,6 +124,10 @@ pub const EMBEDDED_MANIFESTS: &[(&str, &str)] = &[
     (
         "bench/manifests/accumulator_checkpoint.toml",
         include_str!("../../../bench/manifests/accumulator_checkpoint.toml"),
+    ),
+    (
+        "bench/manifests/totals_only_balance.toml",
+        include_str!("../../../bench/manifests/totals_only_balance.toml"),
     ),
     (
         "bench/manifests/cli_first_try_latency.toml",
@@ -581,7 +586,7 @@ impl BenchManifest {
     }
 }
 
-/// Load and validate all 19 embedded §17 baseline manifests against `slo.toml` and `operation_costs.toml`.
+/// Load and validate all 20 embedded §17 baseline manifests against `slo.toml` and `operation_costs.toml`.
 pub fn load_embedded_manifests() -> Result<Vec<BenchManifest>, BenchError> {
     let op_costs =
         OperationCosts::embedded().map_err(|e| BenchError::ManifestParse(e.to_string()))?;
@@ -1433,7 +1438,7 @@ pub fn run_benchmark(bench_name: &str, smoke: bool) -> Result<BenchOutcome, Benc
     })
 }
 
-/// Run all 19 §17 benchmarks in deterministic manifest order.
+/// Run all 20 §17 benchmarks in deterministic manifest order.
 pub fn run_all_benchmarks(smoke: bool) -> Result<Vec<BenchOutcome>, BenchError> {
     let manifests = load_embedded_manifests()?;
     let mut outcomes = Vec::with_capacity(manifests.len());
@@ -1450,8 +1455,8 @@ mod tests {
 
     #[test]
     fn all_embedded_manifests_parse_and_none_claims_a_measurement() {
-        let manifests = load_embedded_manifests().expect("all 19 manifests valid");
-        assert_eq!(manifests.len(), 19);
+        let manifests = load_embedded_manifests().expect("all 20 manifests valid");
+        assert_eq!(manifests.len(), 20);
         let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
         let slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
         for m in &manifests {
@@ -1681,7 +1686,7 @@ mod tests {
         // fa-e75k: no §17 workload is executed yet, so no run may emit a timing,
         // a baseline, or a bytes-per-leg figure.
         let outcomes = run_all_benchmarks(true).expect("benchmarks resolve");
-        assert_eq!(outcomes.len(), 19);
+        assert_eq!(outcomes.len(), 20);
         for o in &outcomes {
             let BenchOutcome::Unmeasured { reason, .. } = o else {
                 panic!("a §17 benchmark claimed a measurement: {o:?}");

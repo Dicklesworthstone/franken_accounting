@@ -33,11 +33,11 @@ fn embedded_g0_registries_parse_and_agree_with_code() {
 
     let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
     assert_eq!(op_costs.hot_object_exceptions.len(), 2);
-    assert_eq!(op_costs.classes.len(), 46);
+    assert_eq!(op_costs.classes.len(), 47);
     assert_eq!(op_costs.kernel_op_witnesses.len(), 9);
 
     let slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
-    assert_eq!(slo.rows.len(), 20);
+    assert_eq!(slo.rows.len(), 21);
     // fa-e75k: no §17 row is measured, so none may be activated.
     assert_eq!(slo.activated_manifest_ids().len(), 0);
 

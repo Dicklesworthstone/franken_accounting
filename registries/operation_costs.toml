@@ -515,6 +515,21 @@ complexity_witness = "O(scope_entries * log N) MMR inclusion/scope proofs + dete
 notes = "deterministic"
 
 [[operation_class]]
+id = "totals_only_proof"
+name = "Totals-only balance proof"
+substrate_class = "reads"
+substrate_transactions = "0"
+today_posture = "SnapshotQuery reads over the committed checkpoint prefix; 0 book writes"
+today_transactions = 0
+barrier_count = 0
+today_barrier_count = 0
+derived_objects = "0"
+hot_object_exceptions = []
+external_authorities = "none"
+complexity_witness = "O(N) payload reads and decodes of the checkpoint prefix to rebuild the totals index, which is never stored, + O(L log L) hashing and ordering of its L interval leaves + 1 O(log L) path and 1 clock-record inclusion proof; fa-verify checks 1 checkpoint signature, 1 leaf, 1 path and 1 clock record"
+notes = "deterministic; discloses one account, unit and day (plan §13.1)"
+
+[[operation_class]]
 id = "external_profile_read"
 name = "External-profile read (Auditor/Regulator/Investigator/Production)"
 substrate_class = "SnapshotQuery + 1 maintenance publication"

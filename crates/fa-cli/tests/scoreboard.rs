@@ -397,7 +397,7 @@ fn run_registry_probe(probe_name: &str) -> ProbeOutcome {
         "operation_costs_derivability" => {
             let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
             match SloRegistry::embedded(&op_costs) {
-                Ok(slo) if slo.rows.len() == 20 => ProbeOutcome::ok("registry_ok"),
+                Ok(slo) if slo.rows.len() == 21 => ProbeOutcome::ok("registry_ok"),
                 other => ProbeOutcome::err(format!("{other:?}")),
             }
         }
@@ -1989,7 +1989,7 @@ fn performance_states_are_printed_from_the_registry() {
     // 1. Live registry state: every row is recomputed and rendered plainly.
     let live_judgements = slo.recompute_states(&artifacts);
     assert_eq!(live_judgements.len(), slo.rows.len());
-    assert_eq!(live_judgements.len(), 20);
+    assert_eq!(live_judgements.len(), 21);
     let live_table = render_performance_states_markdown(&live_judgements);
     for judgement in &live_judgements {
         let expected_cell = format!("| `{}` |", judgement.slo_id);

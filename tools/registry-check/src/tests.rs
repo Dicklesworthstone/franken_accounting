@@ -1836,7 +1836,7 @@ fn every_clause_of_a_performance_promise_has_a_typed_target() {
     let op_costs = OperationCosts::parse(&op_costs_text).expect("parse operation_costs");
     let slo = SloRegistry::parse(&slo_text, &op_costs).expect("parse typed slo.toml");
 
-    assert_eq!(slo.rows.len(), 20);
+    assert_eq!(slo.rows.len(), 21);
     let mut saw_latency = false;
     let mut saw_throughput = false;
     let mut saw_bytes = false;
@@ -1895,10 +1895,10 @@ fn every_clause_of_a_performance_promise_has_a_typed_target() {
         assert_eq!(row.target_p99_us, None, "{non_latency_id} target_p99_us");
     }
 
-    // All 20 rows currently recompute to `unmeasured` against live artifacts.
+    // All 21 rows currently recompute to `unmeasured` against live artifacts.
     let artifacts = EvidenceArtifacts::embedded().expect("embedded artifacts");
     let states = slo.recompute_states(&artifacts);
-    assert_eq!(states.len(), 20);
+    assert_eq!(states.len(), 21);
     assert!(
         states
             .iter()

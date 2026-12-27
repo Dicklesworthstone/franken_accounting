@@ -1,0 +1,24 @@
+# bench/manifests/totals_only_balance.toml — §17 baseline manifest (bead fa-r8zg.55)
+schema_version = 1
+slo_id = "FA-BENCH-21"
+bench_name = "totals_only_balance"
+operation_class = "totals_only_proof"
+worker_class = "apple-silicon-nvme-m4"
+cpu_model = "Apple M-series arm64"
+os_filesystem = "macOS apfs"
+pinned_fsync_p50_us = 1000
+toolchain = "nightly-2026-08-31"
+substrate_rev = "7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7"
+fixture_seed = 42
+incumbent_sha = "6deef75"
+incumbent_status = "pending_bootstrap"
+incumbent_owner = "fa-0hs4.17"
+incumbent_in_same_invocation = true
+variance_budget_pct = 25
+
+# No [baseline]: a baseline comes only from a real measurement with the
+# incumbent live in the same invocation (fa-ykbp). The totals workload has no
+# incumbent before this change: an older fa-bench has no `sample
+# totals_only_balance`, so `fa-bench --bench` reports this row unmeasured.
+# `fa-bench sample totals_only_balance` gives development numbers only,
+# never a §17 number or a speedup.
