@@ -270,8 +270,11 @@ report reads are unfinished.
 
 Company balance sheets and income statements can use an editable TOML layout.
 Generate a template, give it a company-specific name and version, and edit its
-account mappings and formula lines. Lint reports missing or multiply mapped
-accounts. A saved review binds the exact layout, its effective date and the
+account mappings and formula lines. A mapping selects accounts by type, by
+code, by code prefix or by the roles `fa chart role` gave them; start from
+`us_gaap_small_company_balance_sheet` or
+`us_gaap_small_company_income_statement` for a layout by role. Lint reports
+missing or multiply mapped accounts. A saved review binds the exact layout, its effective date and the
 accounting schema; activation requires two independent Human approvers, neither
 of whom is the preparer.
 

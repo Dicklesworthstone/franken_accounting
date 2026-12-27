@@ -15,6 +15,8 @@ pub(in crate::report) enum AccountSet {
     Prefixes(Vec<String>),
     Union(Vec<Self>),
     Difference(Box<Self>, Box<Self>),
+    /// Accounts holding any of these roles at the report's sequence.
+    Roles(Vec<String>),
     /// Accounts listed by exact code together with the type each must have.
     Typed(Vec<TypedCode>),
 }
@@ -120,12 +122,20 @@ impl AccountSet {
                 Box::new(Self::read(r, activity, depth + 1)?),
                 Box::new(Self::read(r, activity, depth + 1)?),
             ),
-            // The certificate does not carry the roles accounts held at its
-            // sequence, so a set chosen by role cannot be recomputed from it.
             6 => {
-                return Err(invalid(
-                    "this statement places accounts by role, which its certificate does not pin; it cannot be verified offline",
-                ));
+                let roles = names(r, 1024, "custom.account_roles")?;
+                if roles.is_empty()
+                    || roles.iter().any(|role| {
+                        !role.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                        })
+                    })
+                {
+                    return Err(invalid(
+                        "account roles require a nonempty set of lowercase role names",
+                    ));
+                }
+                Self::Roles(roles)
             }
             7 => {
                 let count = r.count(1024, 6, "custom.typed_codes")?;
@@ -172,7 +182,7 @@ impl AccountSet {
                 include.explicit_codes(out);
                 exclude.explicit_codes(out);
             }
-            Self::Types(_) | Self::Prefixes(_) | Self::Typed(_) => {}
+            Self::Types(_) | Self::Prefixes(_) | Self::Roles(_) | Self::Typed(_) => {}
         }
     }
 
@@ -188,13 +198,67 @@ impl AccountSet {
                 include.typed_codes(out);
                 exclude.typed_codes(out);
             }
-            Self::Types(_) | Self::Codes(_) | Self::Prefixes(_) => {}
+            Self::Types(_) | Self::Codes(_) | Self::Prefixes(_) | Self::Roles(_) => {}
+        }
+    }
+
+    /// Whether the set takes every account of the type, whatever its code or
+    /// role.
+    fn takes_type(&self, account_type: u8) -> bool {
+        match self {
+            Self::Types(types) => types.contains(&account_type),
+            Self::Union(children) => children.iter().any(|child| child.takes_type(account_type)),
+            Self::Codes(_)
+            | Self::Prefixes(_)
+            | Self::Roles(_)
+            | Self::Typed(_)
+            | Self::Difference(..) => false,
+        }
+    }
+
+    /// Whether the set takes what the other lines leave of the type.
+    fn catches_all(&self, account_type: u8) -> bool {
+        match self {
+            Self::Difference(include, _) => include.takes_type(account_type),
+            Self::Union(children) => children.iter().any(|child| child.catches_all(account_type)),
+            Self::Types(_)
+            | Self::Codes(_)
+            | Self::Prefixes(_)
+            | Self::Roles(_)
+            | Self::Typed(_) => false,
+        }
+    }
+
+    /// Whether any part that adds accounts selects them by role. What a set
+    /// subtracts selects nothing.
+    fn selects_by_role(&self) -> bool {
+        match self {
+            Self::Roles(_) => true,
+            Self::Union(children) => children.iter().any(Self::selects_by_role),
+            Self::Difference(include, _) => include.selects_by_role(),
+            Self::Types(_) | Self::Codes(_) | Self::Prefixes(_) | Self::Typed(_) => false,
+        }
+    }
+
+    /// Whether an account of this type belongs here because of a role it
+    /// holds. A set that subtracts the whole type claims none of its accounts.
+    fn claims(&self, held: &BTreeSet<&str>, account_type: u8) -> bool {
+        match self {
+            Self::Roles(roles) => roles.iter().any(|role| held.contains(role.as_str())),
+            Self::Union(children) => children
+                .iter()
+                .any(|child| child.claims(held, account_type)),
+            Self::Difference(include, exclude) => {
+                include.claims(held, account_type) && !exclude.takes_type(account_type)
+            }
+            Self::Types(_) | Self::Codes(_) | Self::Prefixes(_) | Self::Typed(_) => false,
         }
     }
 
     fn matches(
         &self,
         account: &metadata::Account,
+        held: &BTreeSet<&str>,
         remaining: &mut usize,
     ) -> Result<bool, ReportError> {
         fn spend(remaining: &mut usize, work: usize) -> Result<(), ReportError> {
@@ -232,10 +296,19 @@ impl AccountSet {
                 }
                 matched
             }
+            Self::Roles(roles) => {
+                let lookup = 64 * (roles.len().ilog2() as usize + 1);
+                spend(remaining, lookup.saturating_mul(held.len()))?;
+                held.iter().any(|role| {
+                    roles
+                        .binary_search_by(|named| named.as_str().cmp(role))
+                        .is_ok()
+                })
+            }
             Self::Union(children) => {
                 let mut matched = false;
                 for child in children {
-                    if child.matches(account, remaining)? {
+                    if child.matches(account, held, remaining)? {
                         matched = true;
                         break;
                     }
@@ -243,7 +316,8 @@ impl AccountSet {
                 matched
             }
             Self::Difference(include, exclude) => {
-                include.matches(account, remaining)? && !exclude.matches(account, remaining)?
+                include.matches(account, held, remaining)?
+                    && !exclude.matches(account, held, remaining)?
             }
         })
     }
@@ -437,6 +511,17 @@ pub(in crate::report) fn mappings_with(
             ));
         }
     }
+    let roles = schema.held_roles()?;
+    let no_role = BTreeSet::new();
+    let sets = || {
+        definition
+            .lines
+            .iter()
+            .filter_map(|line| match &line.source {
+                Source::CustomAccounts { set, .. } => Some((line, set)),
+                _ => None,
+            })
+    };
     let mut remaining = MAX_MATCH_WORK;
     let mut output_bytes = 0usize;
     let mut mappings = Vec::new();
@@ -447,11 +532,10 @@ pub(in crate::report) fn mappings_with(
         if !placed || !definition.covered(account.account_type) {
             continue;
         }
+        let held = roles.get(id).unwrap_or(&no_role);
         let mut mapped = None;
-        for line in &definition.lines {
-            if let Source::CustomAccounts { set, .. } = &line.source
-                && set.matches(account, &mut remaining)?
-                && mapped.replace(line).is_some()
+        for (line, set) in sets() {
+            if set.matches(account, held, &mut remaining)? && mapped.replace((line, set)).is_some()
             {
                 return Err(failed(
                     "statement_partition",
@@ -459,12 +543,28 @@ pub(in crate::report) fn mappings_with(
                 ));
             }
         }
-        let line = mapped.ok_or_else(|| {
+        let (line, set) = mapped.ok_or_else(|| {
             failed(
                 "statement_partition",
                 format!("custom account {code} has no mapping, including zero balances"),
             )
         })?;
+        // A line for whatever is left must not hide an account whose role
+        // names the line it belongs on.
+        if !held.is_empty()
+            && set.catches_all(account.account_type)
+            && let Some((owner, _)) = sets().find(|(other, set)| {
+                other.code != line.code && set.claims(held, account.account_type)
+            })
+        {
+            return Err(failed(
+                "statement_partition",
+                format!(
+                    "custom account {code} stands on line {} although its role belongs on line {}",
+                    line.code, owner.code
+                ),
+            ));
+        }
         output_bytes = output_bytes
             .checked_add(16 + 4 + code.len() + 4 + account.name.len() + 2 + 4 + line.code.len())
             .ok_or_else(|| failed("bounded_input", "custom account mapping size overflow"))?;
@@ -482,6 +582,14 @@ pub(in crate::report) fn mappings_with(
             is_leaf: account.is_leaf,
             line_code: line.code.clone(),
         });
+    }
+    // A chart where no account has a role gives such a layout nothing to place
+    // accounts by; everything would fall to its catch-all lines.
+    if roles.is_empty() && !mappings.is_empty() && sets().any(|(_, set)| set.selects_by_role()) {
+        return Err(failed(
+            "statement_partition",
+            "the layout places accounts by role and no account of this chart holds a role",
+        ));
     }
     Ok(mappings)
 }

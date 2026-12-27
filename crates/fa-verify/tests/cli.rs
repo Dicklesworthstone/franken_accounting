@@ -11,6 +11,7 @@ use fa_verify::{Checkpoint, verify_state};
 
 const FIXTURE: &str = include_str!("fixtures/accumulator_v1.txt");
 const FOREIGN_MONEY: &str = include_str!("fixtures/foreign_money_v1.txt");
+const COMPANY_LAYOUT: &str = include_str!("fixtures/company_layout_v1.txt");
 
 fn hex_of<'a>(fixture: &'a str, name: &str) -> &'a str {
     fixture
@@ -1584,4 +1585,29 @@ fn a_functional_statement_with_a_share_lot_and_a_repaired_entry_verifies_offline
             ("liabilities_and_equity", "14600"),
         ],
     );
+}
+
+/// The company places its accounts by role. When the first statement was
+/// certified, account 1250 held no role and its 10.00 USD stood on the line for
+/// other assets. The role `receivable` was assigned after it, and the second
+/// statement shows the account among the receivables. The journal in both
+/// bundles holds that role change.
+#[test]
+fn a_statement_by_role_verifies_offline_against_the_roles_at_its_sequence() {
+    for (name, receivable, other) in [
+        ("before_the_role", "9000", "1000"),
+        ("after_the_role", "10000", "0"),
+    ] {
+        assert_statement_verifies(
+            COMPANY_LAYOUT,
+            name,
+            "custom_statement",
+            &[
+                ("cash", "20000"),
+                ("accounts_receivable", receivable),
+                ("other_assets", other),
+                ("total_assets", "30000"),
+            ],
+        );
+    }
 }

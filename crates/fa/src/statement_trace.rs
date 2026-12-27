@@ -194,6 +194,23 @@ pub(crate) fn invalid(message: impl Into<String>) -> Refusal {
     )
 }
 
+/// The layout gives no statement at one sequence of the interval, so there is
+/// nothing to attribute there. Moving an account to another line can pass
+/// through such a sequence: it takes two role changes, and an account gets its
+/// role only after it is opened.
+fn no_statement_at(at: CommitSeq, why: &Refusal) -> Refusal {
+    Refusal::new(
+        crate::statements::STATEMENT_INVALID,
+        exit::REFUSAL,
+        format!(
+            "the layout gives no statement at sequence {}: {}",
+            at.0, why.message
+        ),
+        "plan §7.1 / §8.3 / §12.5 (complete historical statement-publication attribution)",
+        "end one trace before that sequence and start another at a later one where every account has its line; `fa statement diff --before-certificate <C:oid> --after-certificate <C:oid>` compares the statements on both sides",
+    )
+}
+
 fn size(parts: impl IntoIterator<Item = usize>) -> Result<usize, Refusal> {
     let bytes = parts
         .into_iter()
@@ -1035,6 +1052,9 @@ fn read_custom_trace<V: Vfs + Clone, B: Vfs + Clone>(
         cx.query().checkpoint().map_err(BookError::Context)?;
         let report = match book.custom_statement(cx, capability, (**selection).clone(), Some(at))? {
             Ok(report) => report,
+            Err(refusal) if refusal.code == crate::statements::STATEMENT_INVALID => {
+                return Ok(Err(no_statement_at(at, &refusal)));
+            }
             Err(refusal) => return Ok(Err(refusal)),
         };
         let entries = match publication_entries(book, cx, at)? {

@@ -8,7 +8,7 @@ use fa_journal::{AccountSpec, BookSpec, UnitPolicy};
 use fa_model::AccountType;
 use fa_statements::{
     StatementDefinition,
-    custom::{CustomLineDefinition, CustomLineSource},
+    custom::{AccountSetExpr, CustomLineDefinition, CustomLineSource},
 };
 use fa_time::FiscalCalendar;
 use fgdb::MemVfs;
@@ -36,6 +36,102 @@ fn definition(version: u32) -> CustomStatementDefinition {
     definition.name = "company-income".into();
     definition.version = version;
     definition
+}
+
+fn held(role: &str) -> AccountSetExpr {
+    AccountSetExpr::AccountRoles(vec![role.into()])
+}
+
+/// The company layout with a line of its own for each of the `parts` of
+/// revenue; sales are what they leave.
+fn split_by(version: u32, parts: Vec<(&str, AccountSetExpr)>) -> CustomStatementDefinition {
+    let line = |code: &str, expr: AccountSetExpr, sign: fa_statements::Sign| CustomLineDefinition {
+        code: code.into(),
+        label: code.into(),
+        source: CustomLineSource::AccountSet { expr, sign },
+    };
+    let mut add: Vec<String> = parts.iter().map(|(code, _)| (*code).into()).collect();
+    add.push("revenue".into());
+    add.sort();
+    let mut taken: Vec<AccountSetExpr> = parts.iter().map(|(_, expr)| expr.clone()).collect();
+    let taken = if taken.len() == 1 {
+        taken.remove(0)
+    } else {
+        AccountSetExpr::Union(taken)
+    };
+    let sales = AccountSetExpr::Difference {
+        include: Box::new(AccountSetExpr::AccountTypes(vec![AccountType::REVENUE.0])),
+        exclude: Box::new(taken),
+    };
+    let expenses = AccountSetExpr::AccountTypes(vec![AccountType::EXPENSE.0]);
+    let mut definition = definition(version);
+    definition.lines = vec![line("revenue", sales, fa_statements::Sign::Credit)];
+    definition.lines.extend(
+        parts
+            .into_iter()
+            .map(|(code, expr)| line(code, expr, fa_statements::Sign::Credit)),
+    );
+    definition
+        .lines
+        .push(line("expense", expenses, fa_statements::Sign::Debit));
+    definition.lines.push(CustomLineDefinition {
+        code: "net_income".into(),
+        label: "Net income".into(),
+        source: CustomLineSource::Formula {
+            add,
+            subtract: vec!["expense".into()],
+        },
+    });
+    definition
+}
+
+/// The company layout with a line of its own for revenue that holds the role
+/// `other_income`.
+fn by_role(version: u32) -> CustomStatementDefinition {
+    split_by(version, vec![("other_income", held("other_income"))])
+}
+
+/// The January statement of an approved layout.
+fn january(active: ActivatedStatementDefinition) -> crate::CustomStatementSelection {
+    crate::CustomStatementSelection {
+        definition: active.definition,
+        activation: active.activation,
+        activated_at: active.recorded_at,
+        functional: false,
+        periods: vec!["FY2026-P01".into()],
+        comparative: Vec::new(),
+        presentation: None,
+    }
+}
+
+/// A book with a sale of 123.45 on account 4000, which holds `other_income`,
+/// and the January statement of a layout that role changes can break: its line
+/// for affiliates passes over account 4100, and it lists the expense account
+/// instead of taking the whole type.
+fn split_income() -> (Harness, crate::CustomStatementSelection) {
+    let mut harness = Harness::new();
+    harness.open("4100", AccountType::REVENUE, b"second-revenue");
+    harness.post_revenue(b"sale", 12_345);
+    harness.set_role("4000", "other_income", true, b"other-income");
+    let affiliates = AccountSetExpr::Difference {
+        include: Box::new(held("intercompany_activity")),
+        exclude: Box::new(AccountSetExpr::AccountCodes(vec!["4100".into()])),
+    };
+    let mut layout = split_by(
+        1,
+        vec![
+            ("affiliates", affiliates),
+            ("other_income", held("other_income")),
+        ],
+    );
+    layout.lines[3].source = CustomLineSource::AccountSet {
+        expr: AccountSetExpr::AccountCodes(vec!["6000".into()]),
+        sign: fa_statements::Sign::Debit,
+    };
+    let plan = harness.plan(layout, day(1), b"split-income");
+    let approvals = harness.approve(&plan);
+    let active = harness.activate(plan, approvals).unwrap().unwrap();
+    (harness, january(active))
 }
 
 fn account(code: &str, kind: AccountType) -> AccountSpec {
@@ -176,6 +272,104 @@ impl Harness {
                 plan,
                 approvals,
             ))
+    }
+
+    /// Give the account the role, or take it away; the control that did it.
+    fn set_role(&mut self, code: &str, role: &str, assigned: bool, key: &[u8]) -> VId {
+        let cx = self.cx();
+        let spec = fa_journal::account_role::AccountRoleSpec {
+            account: fa_model::account_vid(self.book.context.book_id, code),
+            role: role.into(),
+            assigned,
+        };
+        let recorded = self
+            .runtime
+            .block_on(self.book.record_account_role(
+                &cx,
+                &spec,
+                PREPARER,
+                key,
+                &cap(PREPARER, &["schema_change"]),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!recorded.already_recorded);
+        recorded.control.entry.vid
+    }
+
+    /// Open an account; the control that did it.
+    fn open(&mut self, code: &str, kind: AccountType, key: &[u8]) -> VId {
+        let cx = self.cx();
+        self.runtime
+            .block_on(self.book.open_account(
+                &cx,
+                &account(code, kind),
+                day(1),
+                None,
+                PREPARER,
+                day(1),
+                key,
+                &cap(PREPARER, &["schema_change"]),
+            ))
+            .unwrap()
+            .unwrap()
+            .control_entry
+    }
+
+    fn certify(
+        &self,
+        selection: &crate::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Result<crate::CertifiedReport, Refusal> {
+        self.book
+            .certify_custom_statement(
+                &self.cx(),
+                &cap(PREPARER, &["read", "produce"]),
+                selection.clone(),
+                known_at,
+            )
+            .unwrap()
+    }
+
+    /// The later entries that supersede the certificate; none while it is
+    /// current.
+    fn superseding(&self, certificate: &crate::ReportCertificate) -> Vec<VId> {
+        match self
+            .book
+            .certificate_status(&self.cx(), certificate)
+            .unwrap()
+            .unwrap()
+        {
+            crate::CertificateStatus::Current { .. } => Vec::new(),
+            crate::CertificateStatus::SupersededBy { later_entries, .. } => later_entries,
+        }
+    }
+
+    /// Compare two certified statements: each account that stands on another
+    /// line, with the line before and after.
+    fn moved(
+        &self,
+        before: &crate::ReportCertificate,
+        after: &crate::ReportCertificate,
+    ) -> Vec<(String, String)> {
+        let line = |side: &Option<fa_statements::AccountMapping>| {
+            side.as_ref()
+                .map_or_else(String::new, |mapping| mapping.line_code.clone())
+        };
+        self.book
+            .diff_statement_certificates(
+                &self.cx(),
+                PREPARER,
+                &cap(PREPARER, &["read", "produce"]),
+                before,
+                after,
+            )
+            .unwrap()
+            .unwrap()
+            .mapping_changes()
+            .iter()
+            .map(|change| (line(&change.before), line(&change.after)))
+            .collect()
     }
 
     fn post_revenue(&mut self, key: &[u8], amount: i128) {
@@ -561,41 +755,58 @@ fn malformed_mappings_are_refused_before_review_and_authority_precedes_chart_obs
             .unwrap()
             .is_err()
     );
-    // The certificate does not record the roles accounts held, so a company
-    // layout by role could not be verified offline (fa-r8zg.36).
-    let mut by_role = definition(1);
-    by_role.lines[0].source = CustomLineSource::AccountSet {
-        expr: fa_statements::custom::AccountSetExpr::AccountRoles(vec!["cash".into()]),
-        sign: fa_statements::Sign::Credit,
-    };
+    // No account of this chart holds a role, so a layout by role has nothing
+    // to place accounts by.
     let linted = harness
         .book
         .lint_statement_definition(
             &harness.cx(),
             &cap(PREPARER, &["read"]),
-            &by_role,
+            &by_role(1),
             harness.head(),
         )
         .unwrap()
-        .unwrap_err();
-    let planned = harness
+        .unwrap();
+    assert_eq!(linted.missing_required_roles, ["other_income"]);
+    let refusal = harness
         .book
         .plan_statement_definition(
             &harness.cx(),
             &cap(PREPARER, &["rule_change"]),
-            by_role,
+            by_role(1),
             day(1),
             b"by-role",
         )
         .unwrap()
         .unwrap_err();
-    for refusal in [linted, planned] {
-        assert!(
-            refusal.message.contains("places accounts by role"),
-            "{}",
-            refusal.message
-        );
-    }
+    assert!(
+        refusal
+            .message
+            .contains("no account of this chart has a role (it uses other_income)"),
+        "{refusal}"
+    );
+    assert!(refusal.fix.contains("fa chart role"), "{refusal}");
+    let mut mistyped = by_role(1);
+    mistyped.lines[1].source = CustomLineSource::AccountSet {
+        expr: AccountSetExpr::AccountRoles(vec!["other_incme".into()]),
+        sign: fa_statements::Sign::Credit,
+    };
+    let refusal = harness
+        .book
+        .lint_statement_definition(
+            &harness.cx(),
+            &cap(PREPARER, &["read"]),
+            &mistyped,
+            harness.head(),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("`other_incme`, which is not a registered account role"),
+        "{refusal}"
+    );
 
     let cx = harness.cx();
     let mut damage = WriteBatch::new(relation::IN_BOOK);
@@ -791,6 +1002,210 @@ fn approved_custom_certificate_replays_after_later_posts_and_layout_activation()
             .verify_projections(&harness.cx(), None)
             .unwrap()
             .is_green()
+    );
+}
+
+/// A layout may place accounts by the roles they hold. The roles are those of
+/// the sequence a statement is read at, so its certificate replays unchanged
+/// after a role moves an account to another line, and names that role control
+/// as what superseded it.
+#[test]
+fn a_layout_by_role_reads_the_roles_held_at_its_sequence() {
+    let mut harness = Harness::new();
+    harness.post_revenue(b"scrap-sale", 12_345);
+    harness.set_role("4000", "other_income", true, b"scrap-is-other-income");
+    let plan = harness.plan(by_role(1), day(1), b"by-role-early");
+    let approvals = harness.approve(&plan);
+    harness.set_role("1000", "cash", true, b"cash-role");
+    let refusal = harness.activate(plan, approvals).unwrap().unwrap_err();
+    assert_eq!(
+        refusal.code,
+        fa_journal::refusal::code::PLAN_INVALIDATED,
+        "a role change after the review needs a new one: {refusal}"
+    );
+
+    let plan = harness.plan(by_role(1), day(1), b"by-role");
+    let approvals = harness.approve(&plan);
+    let selection = january(harness.activate(plan, approvals).unwrap().unwrap());
+    let usd = harness.book.context.units.lookup("USD").unwrap().0;
+    let lines = |output: &crate::ReportOutput| {
+        let crate::ReportOutput::CustomStatement(report) = output else {
+            panic!("a company layout yields a custom statement");
+        };
+        ["revenue", "other_income", "net_income"].map(|code| {
+            report
+                .statement
+                .lines
+                .iter()
+                .find(|line| line.code == code && line.unit_id == usd)
+                .unwrap()
+                .amounts[0]
+        })
+    };
+
+    let issued = harness.certify(&selection, None).unwrap();
+    assert_eq!(lines(&issued.report), [0, 12_345, 12_345]);
+    harness.set_role("1000", "receivable", true, b"moves-nothing");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+
+    let removed = harness.set_role("4000", "other_income", false, b"scrap-is-revenue");
+    assert_eq!(harness.superseding(&issued.certificate), [removed]);
+    assert_eq!(
+        harness
+            .book
+            .replay_report(&harness.cx(), &issued.certificate)
+            .unwrap()
+            .unwrap(),
+        issued.report
+    );
+    let current = harness.certify(&selection, None).unwrap();
+    assert_eq!(lines(&current.report), [12_345, 0, 12_345]);
+    assert_eq!(
+        harness.moved(&issued.certificate, &current.certificate),
+        [("other_income".to_string(), "revenue".to_string())]
+    );
+
+    // Taken back, the change no longer separates the first statement from the
+    // books, and it now separates the second.
+    let restored = harness.set_role("4000", "other_income", true, b"other-income-again");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+    assert_eq!(harness.superseding(&current.certificate), [restored]);
+}
+
+/// A role change or a new account can leave the layout without a statement: an
+/// account hidden on a catch-all line, on two lines or on none, or a chart
+/// without any role. The certificate issued before still answers for its own
+/// sequence, and names exactly the changes that separate it from the books.
+#[test]
+fn a_change_that_leaves_no_statement_supersedes_the_certificate() {
+    let (mut harness, selection) = split_income();
+    let issued = harness.certify(&selection, None).unwrap();
+    let refused = |harness: &Harness| harness.certify(&selection, None).unwrap_err();
+
+    // On the statement, but no line of the layout reads this role.
+    harness.set_role("6000", "payroll", true, b"payroll");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+
+    let hidden = harness.set_role("4100", "intercompany_activity", true, b"hidden");
+    assert_eq!(harness.superseding(&issued.certificate), [hidden]);
+    let refusal = refused(&harness);
+    assert!(
+        refusal
+            .message
+            .contains("`4100` stands on `revenue` although its role intercompany_activity"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.fix.contains("fa statement lint --file"),
+        "{refusal}"
+    );
+    assert_eq!(
+        harness
+            .book
+            .replay_report(&harness.cx(), &issued.certificate)
+            .unwrap()
+            .unwrap(),
+        issued.report
+    );
+    harness.set_role("4100", "intercompany_activity", false, b"not-hidden");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+
+    let twice = harness.set_role("4000", "intercompany_activity", true, b"twice");
+    assert_eq!(harness.superseding(&issued.certificate), [twice]);
+    let once = harness.set_role("4000", "other_income", false, b"once");
+    assert_eq!(harness.superseding(&issued.certificate), [twice, once]);
+    harness.set_role("4000", "other_income", true, b"twice-again");
+    assert_eq!(harness.superseding(&issued.certificate), [twice]);
+    harness.set_role("4000", "intercompany_activity", false, b"as-before");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+
+    let sales = harness.set_role("4000", "other_income", false, b"sales");
+    assert_eq!(harness.superseding(&issued.certificate), [sales]);
+    let last = harness.set_role("6000", "payroll", false, b"last-role");
+    assert_eq!(harness.superseding(&issued.certificate), [sales, last]);
+    let refusal = refused(&harness);
+    assert!(
+        refusal.message.contains("no account of the chart has one"),
+        "{refusal}"
+    );
+    harness.set_role("4000", "other_income", true, b"a-role-again");
+    assert!(harness.superseding(&issued.certificate).is_empty());
+
+    let opened = harness.open("4200", AccountType::REVENUE, b"third-revenue");
+    assert_eq!(harness.superseding(&issued.certificate), [opened]);
+    let placed = harness.set_role("4200", "other_income", true, b"third-is-other");
+    assert_eq!(harness.superseding(&issued.certificate), [opened, placed]);
+    let unlisted = harness.open("6100", AccountType::EXPENSE, b"unlisted-expense");
+    assert_eq!(
+        harness.superseding(&issued.certificate),
+        [opened, placed, unlisted]
+    );
+    let refusal = refused(&harness);
+    assert!(refusal.message.contains("6100"), "{refusal}");
+}
+
+/// Moving an account to another role takes two controls, and between them it
+/// can stand on two lines. A trace across that sequence has nothing to
+/// attribute there, so it names the sequence; the traces on both sides and the
+/// comparison across it work.
+#[test]
+fn a_trace_names_the_sequence_at_which_the_layout_gives_no_statement() {
+    let (mut harness, selection) = split_income();
+    let before = harness.head();
+    harness.set_role("4000", "intercompany_activity", true, b"twice");
+    let between = harness.head();
+    harness.set_role("4000", "other_income", false, b"once");
+    let after = harness.head();
+    harness.post_revenue(b"affiliate-sale", 500);
+    let last = harness.head();
+
+    let trace = |before: CommitSeq, after: CommitSeq| {
+        harness
+            .book
+            .custom_statement_trace(
+                &harness.cx(),
+                PREPARER,
+                &cap(PREPARER, &["read"]),
+                &crate::CustomStatementTraceRequest {
+                    selection: selection.clone(),
+                    before,
+                    after: Some(after),
+                    max_publications: 16,
+                },
+            )
+            .unwrap()
+    };
+    let refusal = trace(before, last).unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains(&format!("no statement at sequence {}: ", between.0)),
+        "{refusal}"
+    );
+    assert!(refusal.fix.contains("fa statement diff"), "{refusal}");
+
+    let later = trace(after, last).unwrap();
+    assert_eq!(later.publications().len() as u64, last.0 - after.0);
+    assert_eq!(
+        later
+            .publications()
+            .iter()
+            .filter(|publication| !publication.changes.is_empty())
+            .count(),
+        1,
+        "only the sale changes the statement"
+    );
+    let at = |known_at| harness.certify(&selection, Some(known_at)).unwrap();
+    assert_eq!(
+        harness.moved(&at(before).certificate, &at(after).certificate),
+        [("other_income".to_string(), "affiliates".to_string())]
+    );
+    let refusal = harness.certify(&selection, Some(between)).unwrap_err();
+    assert!(
+        refusal
+            .fix
+            .contains(&format!("--as-known-at {}", between.0)),
+        "{refusal}"
     );
 }
 

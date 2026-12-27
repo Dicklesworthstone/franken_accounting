@@ -25,13 +25,14 @@ use fa_model::{
 };
 use fa_policy::{Approval, Capability, Intent, Op, Party, Profile, Reach};
 use fa_statements::custom::{
-    CustomStatementDefinition, StatementLintReport, lint_custom_statement_definition,
+    AccountRoleMap, CustomStatementDefinition, StatementLintReport,
+    lint_custom_statement_definition_with_roles,
 };
 use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteBatch, WriteTxnError};
 use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId, context::PurposeContexts};
 
-use crate::statements::StatementChart;
+use crate::statements::{StatementChart, roles_read_by};
 use crate::{AsyncBook, BookError, Outcome};
 
 pub const STATEMENT_DEFINITION_PLAN_FORMAT: &[u8] = b"fa:statement-definition-plan:v1";
@@ -232,6 +233,18 @@ fn definition_valid(definition: &CustomStatementDefinition) -> Result<(), Refusa
             "a custom layout cannot replace a reserved built-in or preset definition name",
         ));
     }
+    // A mistyped role would leave its accounts on a catch-all line unnoticed.
+    let roles = definition.named_roles();
+    if !roles.is_empty() {
+        let registry = fa_registry::account_roles::AccountRoles::embedded()
+            .map_err(|error| invalid(error.to_string()))?;
+        if let Some(unknown) = roles.iter().find(|role| registry.get(role).is_none()) {
+            return Err(invalid(format!(
+                "the layout names `{unknown}`, which is not a registered account role; the roles are {}",
+                registry.listing()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -294,20 +307,15 @@ pub(crate) fn accounts_and_basis<V: Vfs + Clone>(
     ))
 }
 
-/// A company layout's certificate records the chart but not the roles its
-/// accounts held, so a layout that places accounts by role could not be
-/// verified from the certificate and is refused.
+/// Lint a layout against the chart at one recorded sequence and the roles its
+/// accounts hold there. Roles are journaled schema controls, so the sequence
+/// fixes them for a certificate and for its offline verifier alike.
 fn lint(
     definition: &CustomStatementDefinition,
     accounts: &StatementChart,
+    roles: &AccountRoleMap,
 ) -> Result<StatementLintReport, Refusal> {
-    if definition.places_by_role() {
-        return Err(invalid(format!(
-            "`{}` places accounts by role (AccountRoles), and a statement certificate does not record roles, so nobody could verify the statement offline; select accounts with AccountTypes, AccountCodes, AccountCodePrefixes or TypedAccountCodes",
-            definition.name
-        )));
-    }
-    lint_custom_statement_definition(definition, &accounts.placed_by(definition))
+    lint_custom_statement_definition_with_roles(definition, &accounts.placed_by(definition), roles)
         .map_err(|error| invalid(error.to_string()))
 }
 
@@ -315,19 +323,13 @@ fn require_clean(report: &StatementLintReport) -> Result<(), Refusal> {
     if report.is_clean() {
         return Ok(());
     }
-    Err(invalid(format!(
-        "definition does not partition the chart: unmapped={:?}; multiply_mapped={:?}; unknown={:?}; summary={:?}; outside_coverage={:?}; wrong_type={:?}",
-        report.unmapped_leaves,
-        report.multiply_mapped_leaves,
-        report.unknown_referenced_codes,
-        report.summary_referenced_codes,
-        report.outside_coverage_codes,
-        report
-            .mismatched_type_codes
-            .iter()
-            .map(|mismatch| mismatch.code.as_str())
-            .collect::<Vec<_>>()
-    )))
+    Err(Refusal::new(
+        fa_journal::refusal::code::STRUCTURE,
+        fa_journal::exit::USAGE,
+        crate::statements::misfit(report),
+        "plan §12.1 (approved statement definitions partition the selected chart)",
+        "change the layout's mappings, or give a posting account the role its line selects by with `fa chart role <account> <role>`; `fa statement lint --file <layout.toml>` lists every account and its line",
+    ))
 }
 
 fn definition_at<V: Vfs + Clone>(
@@ -641,7 +643,8 @@ pub fn validate_active_at<V: Vfs + Clone>(
             corrupt("activation's reviewed chart digest differs from its original chart").into(),
         );
     }
-    let lint = match lint(definition, &accounts) {
+    let roles = roles_read_by(db, book, definition, before)?;
+    let lint = match lint(definition, &accounts, &roles) {
         Ok(lint) => lint,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -792,7 +795,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Ok(Err(refusal));
             }
             let (accounts, _) = accounts_and_basis(db, &cx.query(), book, at)?;
-            Ok(lint(definition, &accounts))
+            let roles = roles_read_by(db, book, definition, at)?;
+            Ok(lint(definition, &accounts, &roles))
         })
     }
 
@@ -849,11 +853,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "activation requires an idempotency key of 1..={MAX_IDEMPOTENCY_KEY_BYTES} bytes"
             ))));
         }
-        let (accounts, chart_digest) = self.query(cx, |db, book| {
+        let (accounts, roles, chart_digest) = self.query(cx, |db, book| {
             let at = db.frontier().map_err(KernelError::from)?;
-            accounts_and_basis(db, &cx.query(), book, at)
+            let (accounts, digest) = accounts_and_basis(db, &cx.query(), book, at)?;
+            let roles = roles_read_by(db, book, &definition, at)?;
+            Ok((accounts, roles, digest))
         })?;
-        let report = match lint(&definition, &accounts) {
+        let report = match lint(&definition, &accounts, &roles) {
             Ok(report) => report,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1012,7 +1018,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "the accounting schema changed after this definition was reviewed",
             )));
         }
-        let report = match lint(&plan.definition, &accounts) {
+        let roles = roles_read_by(&self.db, &self.context, &plan.definition, basis)?;
+        let report = match lint(&plan.definition, &accounts, &roles) {
             Ok(report) => report,
             Err(refusal) => {
                 txn.abort();

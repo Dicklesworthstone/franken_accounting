@@ -219,17 +219,24 @@ impl AccountSetExpr {
         }
     }
 
-    /// Whether this expression or any sub-expression depends on the roles
-    /// accounts hold.
-    fn names_role(&self) -> bool {
+    /// Collect every role this expression names, to take its accounts or to
+    /// leave them to another line.
+    fn collect_named_roles<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
         match self {
-            Self::AccountRoles(_) => true,
-            Self::Union(children) => children.iter().any(Self::names_role),
-            Self::Difference { include, exclude } => include.names_role() || exclude.names_role(),
+            Self::AccountRoles(roles) => out.extend(roles.iter().map(String::as_str)),
+            Self::Union(children) => {
+                for child in children {
+                    child.collect_named_roles(out);
+                }
+            }
+            Self::Difference { include, exclude } => {
+                include.collect_named_roles(out);
+                exclude.collect_named_roles(out);
+            }
             Self::AccountTypes(_)
             | Self::AccountCodes(_)
             | Self::AccountCodePrefixes(_)
-            | Self::TypedAccountCodes(_) => false,
+            | Self::TypedAccountCodes(_) => {}
         }
     }
 
@@ -573,10 +580,20 @@ impl CustomStatementDefinition {
     /// chart alone does not determine the statement's lines.
     #[must_use]
     pub fn places_by_role(&self) -> bool {
-        self.lines.iter().any(|line| match &line.source {
-            CustomLineSource::AccountSet { expr, .. } => expr.names_role(),
-            CustomLineSource::Formula { .. } => false,
-        })
+        !self.named_roles().is_empty()
+    }
+
+    /// Every account role that a line names, whether to take the accounts
+    /// holding it or to leave them to another line.
+    #[must_use]
+    pub fn named_roles(&self) -> BTreeSet<&str> {
+        let mut roles = BTreeSet::new();
+        for line in &self.lines {
+            if let CustomLineSource::AccountSet { expr, .. } = &line.source {
+                expr.collect_named_roles(&mut roles);
+            }
+        }
+        roles
     }
 
     /// Every account code that a line names, whether to take the account or
@@ -1369,14 +1386,28 @@ pub fn evaluate_custom_with_roles(
     }
     if !lint.missing_required_roles.is_empty() {
         return Err(StatementError::Definition(format!(
-            "custom definition `{}` requires unassigned account roles {:?}; assign them with `fa chart role <account> <role>`",
-            definition.name, lint.missing_required_roles
+            "`{}` places accounts by role and no account of the chart has one (it uses {}); give posting accounts their roles with `fa chart role <account> <role>`",
+            definition.name,
+            lint.missing_required_roles.join(", ")
         )));
     }
     if !lint.misrouted_catch_all_absorptions.is_empty() {
+        let accounts: Vec<String> = lint
+            .misrouted_catch_all_absorptions
+            .iter()
+            .flat_map(|account| {
+                account.conflicting_line_roles.iter().map(|(line, role)| {
+                    format!(
+                        "`{}` stands on `{}` although its role {role} belongs on `{line}`",
+                        account.account_code, account.line_code
+                    )
+                })
+            })
+            .collect();
         return Err(StatementError::Definition(format!(
-            "custom definition `{}` catch-all line absorbed accounts with roles belonging to other lines: {:?}",
-            definition.name, lint.misrouted_catch_all_absorptions
+            "`{}` hides accounts on a catch-all line: {}; correct the layout, or take the role from a posting account with `fa chart role <account> <role> --remove`",
+            definition.name,
+            accounts.join("; ")
         )));
     }
 

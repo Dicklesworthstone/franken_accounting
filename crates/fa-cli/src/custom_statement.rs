@@ -81,12 +81,18 @@ fn file_definition(
 
 fn template(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const EXAMPLE: &str =
-        "fa statement template --definition balance-sheet|income-statement [--out layout.toml]";
+        "fa statement template --definition us_gaap_small_company_balance_sheet --out layout.toml";
     options(args, &["--definition", "--out"], &[], EXAMPLE)?;
-    let name = args.require("--definition", "balance-sheet or income-statement")?;
-    let builtin = fa::StatementDefinition::embedded(name)
-        .map_err(|error| usage(error.to_string(), EXAMPLE))?;
-    let definition = CustomStatementDefinition::from_builtin(&builtin);
+    let name = args.require("--definition", "the definition to start from")?;
+    let definition = fa::statements::definition_template(name).ok_or_else(|| {
+        usage(
+            format!(
+                "no statement definition is named `{name}`; a layout can start from {}",
+                fa::statements::LINTABLE_DEFINITIONS.join(", ")
+            ),
+            EXAMPLE,
+        )
+    })?;
     let source = definition
         .to_toml()
         .map_err(|error| usage(error.to_string(), EXAMPLE))?;

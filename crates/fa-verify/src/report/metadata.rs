@@ -936,50 +936,19 @@ pub(crate) fn declared_chart<'a>(
     known_at: u64,
 ) -> Result<BTreeMap<u128, DeclaredAccount>, ReportError> {
     let mut schema = Schema::default();
-    let mut role_controls = Vec::new();
     for (envelope, proposal) in records {
         if envelope.kind != crate::envelope::KIND_ENTRY || envelope.commit_seq > known_at {
             continue;
         }
-        let info = entry_info(proposal, envelope)?;
-        if let Some((kind, body)) = info.schema {
+        if let Some((kind, body)) = entry_info(proposal, envelope)?.schema {
             schema.apply(kind, body, book, envelope.commit_seq)?;
-            if kind == 16 {
-                const FORMAT: &[u8] = b"fa:account-role:v1";
-                let mut r = Reader::new(body);
-                if r.fixed::<{ FORMAT.len() }>("account_role.format")?
-                    .as_slice()
-                    != FORMAT
-                {
-                    return Err(failed(
-                        "account_metadata",
-                        "unsupported account-role control",
-                    ));
-                }
-                let account = r.u128("account_role.account")?;
-                let role = text(&mut r, 64, "account_role.name")?.to_string();
-                let assigned = r.present("account_role.assigned")?;
-                r.finish("account-role control")?;
-                role_controls.push((envelope.commit_seq, info.identity, account, role, assigned));
-            }
         }
     }
-    role_controls.sort();
-    let mut roles: BTreeMap<u128, BTreeSet<String>> = BTreeMap::new();
-    for (_, _, account, role, assigned) in role_controls {
-        if !schema.accounts.contains_key(&account) {
-            return Err(failed(
-                "account_metadata",
-                "account role names an absent account",
-            ));
-        }
-        let active = roles.entry(account).or_default();
-        if assigned {
-            active.insert(role);
-        } else {
-            active.remove(&role);
-        }
-    }
+    let mut roles: BTreeMap<u128, Vec<String>> = schema
+        .held_roles()?
+        .into_iter()
+        .map(|(id, held)| (id, held.into_iter().map(str::to_string).collect()))
+        .collect();
     Ok(schema
         .accounts
         .into_iter()
@@ -991,7 +960,7 @@ pub(crate) fn declared_chart<'a>(
                     name: a.name,
                     account_type: a.account_type,
                     normal_balance: a.normal_balance,
-                    roles: roles.remove(&vid).unwrap_or_default().into_iter().collect(),
+                    roles: roles.remove(&vid).unwrap_or_default(),
                 },
             )
         })
@@ -1062,6 +1031,9 @@ pub(super) struct Schema {
     periods: BTreeMap<String, Period>,
     native_control_accounts: BTreeSet<u128>,
     native_subledger_codes: BTreeSet<String>,
+    /// The latest control for each account and role: its sequence, and whether
+    /// it assigned the role or removed it.
+    roles: BTreeMap<u128, BTreeMap<String, (u64, bool)>>,
 }
 
 fn account(r: &mut Reader<'_>, recorded_at: u64) -> Result<(Account, Option<String>), ReportError> {
@@ -1646,13 +1618,48 @@ impl Schema {
                 // change retires its prior version like a lifecycle control.
                 account.created_at = recorded_at;
             }
-            // Existing REA controls, role/closing/FX declarations,
-            // dimension values (17), requirements (18) and closes (19),
-            // Canon rule versions (20), deposit profiles (23), rule runs
-            // without an entry (34) and the bank self-confirmation setting
-            // (35) change neither the immutable account labels nor period
-            // boundaries.
-            5..=12 | 14 | 16..=20 | 23 | 34 | 35 => return Ok(()),
+            // A role is assigned to an account or removed from it. A chart
+            // import journals the roles beside the accounts, in any order, so
+            // `held_roles` checks that the account exists.
+            16 => {
+                const FORMAT: &[u8] = b"fa:account-role:v1";
+                if r.fixed::<{ FORMAT.len() }>("account_role.format")?
+                    .as_slice()
+                    != FORMAT
+                {
+                    return Err(failed(
+                        "account_metadata",
+                        "unsupported account-role control",
+                    ));
+                }
+                let account = r.u128("account_role.account")?;
+                let role = text(&mut r, 64, "account_role.name")?;
+                let assigned = r.present("account_role.assigned")?;
+                if role.is_empty() {
+                    return Err(failed("account_metadata", "an account role has no name"));
+                }
+                let latest = self
+                    .roles
+                    .entry(account)
+                    .or_default()
+                    .entry(role.to_string())
+                    .or_insert((recorded_at, assigned));
+                if recorded_at == latest.0 && assigned != latest.1 {
+                    return Err(failed(
+                        "account_metadata",
+                        "one publication both assigns and removes an account role",
+                    ));
+                }
+                if recorded_at > latest.0 {
+                    *latest = (recorded_at, assigned);
+                }
+            }
+            // Existing REA controls, closing/FX declarations, dimension values
+            // (17), requirements (18) and closes (19), Canon rule versions
+            // (20), deposit profiles (23), rule runs without an entry (34) and
+            // the bank self-confirmation setting (35) change neither the
+            // immutable account labels nor period boundaries.
+            5..=12 | 14 | 17..=20 | 23 | 34 | 35 => return Ok(()),
             _ => {
                 return Err(failed(
                     "schema_history",
@@ -1662,6 +1669,26 @@ impl Schema {
         }
         r.finish("schema body")?;
         Ok(())
+    }
+
+    /// The roles each account holds once every control of the prefix is
+    /// applied. Every role ever assigned names an account of this book.
+    pub(super) fn held_roles(&self) -> Result<BTreeMap<u128, BTreeSet<&str>>, ReportError> {
+        let mut held: BTreeMap<u128, BTreeSet<&str>> = BTreeMap::new();
+        for (account, roles) in &self.roles {
+            if !self.accounts.contains_key(account) {
+                return Err(failed(
+                    "account_metadata",
+                    "account role names an absent account",
+                ));
+            }
+            for (role, (_, assigned)) in roles {
+                if *assigned {
+                    held.entry(*account).or_default().insert(role.as_str());
+                }
+            }
+        }
+        Ok(held)
     }
 
     /// A computation's historical period, before any later control can
@@ -2157,6 +2184,67 @@ mod account_hierarchy_tests {
         let mut trailing = valid;
         trailing.push(0);
         assert!(schema.apply(33, &trailing, &book, 7).is_err());
+    }
+
+    #[test]
+    fn role_controls_fold_to_the_roles_held_and_refuse_every_other_body() {
+        let book = [24; 16];
+        let id = crate::ads::account_vid(&book, "4000");
+        let control = |role: &[u8], assigned: u8| {
+            let mut w = Writer::default();
+            w.fixed(b"fa:account-role:v1")
+                .u128(id)
+                .bytes(role)
+                .u8(assigned);
+            w.buf
+        };
+        let mut schema = Schema::default();
+        // A chart import may list a role before the account it names.
+        schema.apply(16, &control(b"rent", 1), &book, 3).unwrap();
+        assert!(schema.held_roles().is_err());
+        let mut chart = Writer::default();
+        chart.count(1).fixed(&declaration("4000", None, true).buf);
+        schema.apply(1, &chart.buf, &book, 3).unwrap();
+        assert_eq!(
+            schema.held_roles().unwrap(),
+            BTreeMap::from([(id, BTreeSet::from(["rent"]))])
+        );
+        schema
+            .apply(16, &control(b"interest", 1), &book, 4)
+            .unwrap();
+        schema.apply(16, &control(b"rent", 0), &book, 5).unwrap();
+        assert_eq!(
+            schema.held_roles().unwrap(),
+            BTreeMap::from([(id, BTreeSet::from(["interest"]))])
+        );
+        schema
+            .apply(16, &control(b"interest", 0), &book, 6)
+            .unwrap();
+        assert!(schema.held_roles().unwrap().is_empty());
+
+        // One sequence cannot both assign and remove, and nothing but the
+        // exact frame is a role control.
+        assert!(schema.apply(16, &control(b"rent", 1), &book, 5).is_err());
+        let valid = control(b"rent", 1);
+        for end in 0..valid.len() {
+            assert!(
+                schema.apply(16, &valid[..end], &book, 7).is_err(),
+                "truncation {end}"
+            );
+        }
+        let mut unknown = valid.clone();
+        unknown[0] ^= 1;
+        let mut trailing = valid;
+        trailing.push(0);
+        for body in [
+            unknown,
+            trailing,
+            control(b"", 1),
+            control(b"rent", 2),
+            control(&[b'r'; 65], 1),
+        ] {
+            assert!(schema.apply(16, &body, &book, 7).is_err());
+        }
     }
 
     #[test]

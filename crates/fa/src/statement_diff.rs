@@ -12,7 +12,7 @@ use fa_journal::{Refusal, exit};
 use fa_model::{Id128, Writer, domain_digest};
 use fa_money::UnitId;
 use fa_statements::custom::{
-    CUSTOM_STATEMENT_DEF_FORMAT, CustomStatementDefinition, map_custom_accounts,
+    CUSTOM_STATEMENT_DEF_FORMAT, CustomLineSource, CustomStatementDefinition, map_custom_accounts,
 };
 use fa_statements::{AccountMapping, Statement, StatementDefinition};
 use fgdb_types::CommitSeq;
@@ -138,6 +138,38 @@ fn bounded_source(statement: &Statement) -> Result<Vec<u8>, Refusal> {
     Ok(encoded)
 }
 
+/// Check what a layout that places accounts by role decides on its own: each
+/// covered account once, in order, on a line that takes accounts. Which line
+/// follows from the roles held at the source's sequence. The rows do not carry
+/// them; the source's certificate is replayed with them.
+fn check_role_mappings(
+    definition: &CustomStatementDefinition,
+    mappings: &[AccountMapping],
+) -> Result<(), Refusal> {
+    let lines: BTreeSet<&str> = definition
+        .lines
+        .iter()
+        .filter(|line| matches!(line.source, CustomLineSource::AccountSet { .. }))
+        .map(|line| line.code.as_str())
+        .collect();
+    let covered = definition.kind.covered_types();
+    let mut ids = BTreeSet::new();
+    if mappings
+        .windows(2)
+        .any(|pair| pair[0].account.code >= pair[1].account.code)
+        || mappings.iter().any(|mapping| {
+            !lines.contains(mapping.line_code.as_str())
+                || !covered.contains(&mapping.account.account_type)
+                || !ids.insert(mapping.account.id)
+        })
+    {
+        return Err(invalid(
+            "statement source mappings disagree with its definition or canonical order",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate shape against the definition, including the complete ordered
 /// line/unit product and the mapping metadata. Source completeness still needs
 /// the historical chart/journal; it cannot be inferred from these rows alone.
@@ -255,6 +287,12 @@ fn validate_source(statement: &Statement) -> Result<Vec<u32>, Refusal> {
                 ));
             }
         }
+    }
+    if let Definition::Custom(value) = &definition
+        && value.places_by_role()
+    {
+        check_role_mappings(value, &statement.mappings)?;
+        return Ok(units);
     }
     // An account that became a summary is on the statement for the entries it
     // kept, so it needs its one line like the posting accounts.

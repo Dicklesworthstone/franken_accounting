@@ -428,15 +428,142 @@ fn malformed_account_lists_and_sets_by_role_are_refused_while_decoding() {
     ] {
         assert!(definition::decode(&typed(entries)).is_err(), "{entries:?}");
     }
-    let by_role = with_other_set(|w| {
-        w.u8(6).count(1).bytes(b"other_income");
-    });
-    let refused = definition::decode(&by_role).unwrap_err();
-    assert_eq!(refused.predicate, "custom_statement_definition");
+    let long = "r".repeat(65);
+    for roles in [
+        &[][..],
+        &["rent", "interest"][..],
+        &["rent", "rent"][..],
+        &[""][..],
+        &["Rent"][..],
+        &["rent income"][..],
+        &[long.as_str()][..],
+    ] {
+        assert!(
+            definition::decode(&with_other_set(|w| by_role(w, roles))).is_err(),
+            "{roles:?}"
+        );
+    }
+}
+
+/// The set of accounts holding any of `roles`.
+fn by_role(w: &mut Writer, roles: &[&str]) {
+    w.u8(6).count(roles.len());
+    for role in roles {
+        w.bytes(role.as_bytes());
+    }
+}
+
+/// The journaled control that assigns `role` to an account or removes it.
+fn role_control(code: &str, role: &str, assigned: bool) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.fixed(b"fa:account-role:v1")
+        .u128(crate::ads::account_vid(&[0; 16], code))
+        .bytes(role.as_bytes())
+        .u8(u8::from(assigned));
+    w.buf
+}
+
+/// `schema()` after role controls at the given sequences.
+fn schema_with_roles(controls: &[(u64, &str, &str, bool)]) -> metadata::Schema {
+    let mut schema = schema();
+    for (seq, code, role, assigned) in controls {
+        schema
+            .apply(16, &role_control(code, role, *assigned), &[0; 16], *seq)
+            .unwrap();
+    }
+    schema
+}
+
+fn lines_of(definition: &[u8], schema: &metadata::Schema) -> Result<Vec<String>, ReportError> {
+    let definition = definition::decode(definition)?;
+    Ok(definition::mappings(&definition, schema)?
+        .into_iter()
+        .map(|mapping| format!("{} {}", mapping.code, mapping.line_code))
+        .collect())
+}
+
+#[test]
+fn a_layout_by_role_places_accounts_by_the_roles_they_hold() {
+    let layout = with_other_set(|w| by_role(w, &["interest", "rent"]));
+    let placed = ["A first", "B other", "C other"].map(String::from);
+    let assigned = [(3, "B", "rent", true), (3, "C", "interest", true)];
+    assert_eq!(
+        lines_of(&layout, &schema_with_roles(&assigned)).unwrap(),
+        placed
+    );
+    // The latest control decides, in whatever order the prefix lists them,
+    // and an unrelated role moves nothing.
+    assert_eq!(
+        lines_of(
+            &layout,
+            &schema_with_roles(&[
+                (6, "C", "interest", true),
+                (5, "C", "interest", false),
+                (3, "B", "rent", true),
+                (4, "A", "sales", true),
+            ])
+        )
+        .unwrap(),
+        placed
+    );
+
+    let mut removed = assigned.to_vec();
+    removed.push((4, "C", "interest", false));
+    let refused = lines_of(&layout, &schema_with_roles(&removed)).unwrap_err();
+    assert_eq!(refused.predicate, "statement_partition");
     assert!(
-        refused.to_string().contains("places accounts by role"),
+        refused.to_string().contains("C has no mapping"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_layout_by_role_needs_roles_and_never_hides_an_account_on_a_catch_all_line() {
+    // `first` takes rent except account C; `other` takes the rest.
+    let rent_except_c = |w: &mut Writer| {
+        w.u8(5);
+        by_role(w, &["rent"]);
+        w.u8(2).count(1).bytes(b"C");
+    };
+    let mut w = Writer::default();
+    w.fixed(definition::FORMAT)
+        .bytes(b"company-income")
+        .bytes(b"Company income")
+        .u32(7)
+        .u8(1)
+        .count(2)
+        .bytes(b"first")
+        .bytes(b"Rent")
+        .u8(0);
+    rent_except_c(&mut w);
+    w.u8(1).bytes(b"other").bytes(b"Other revenue").u8(0).u8(5);
+    w.u8(1).count(1).u8(4);
+    rent_except_c(&mut w);
+    w.u8(1).count(0);
+    let layout = w.buf;
+
+    assert_eq!(
+        lines_of(&layout, &schema_with_roles(&[(3, "A", "rent", true)])).unwrap(),
+        ["A first", "B other", "C other"].map(String::from)
+    );
+    for (controls, why) in [
+        (&[][..], "no account of this chart holds a role"),
+        (
+            &[(3, "A", "rent", true), (4, "A", "rent", false)][..],
+            "no account of this chart holds a role",
+        ),
+        (
+            &[(3, "A", "rent", true), (4, "C", "rent", true)][..],
+            "C stands on line other although its role belongs on line first",
+        ),
+        (
+            &[(3, "missing", "rent", true)][..],
+            "account role names an absent account",
+        ),
+    ] {
+        let refused = lines_of(&layout, &schema_with_roles(controls)).unwrap_err();
+        assert!(refused.to_string().contains(why), "{controls:?}: {refused}");
+    }
 }
 
 #[test]

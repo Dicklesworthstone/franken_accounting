@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_journal::account_role::AccountRoleSpec;
 use fa_journal::chart::AccountEffectivity;
 use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::refusal::{Refusal, exit};
@@ -24,6 +25,10 @@ use fa_model::{ControlPayload, Entry, EntryClass, EntryOrigin, Id128, Reader, Wr
 use fa_notary::journal::Journal;
 use fa_registers::open_items::{OpenItemsReport, carries_open_items, open_items_report};
 use fa_registers::{BalanceExplanation, TrialBalance};
+use fa_statements::custom::{
+    AccountRoleMap, CustomStatementDefinition, lint_custom_statement_definition_with_roles,
+    map_custom_accounts_with_roles,
+};
 use fa_time::DateDay;
 use fgdb::{Database, NativeResultCertificate};
 use fgdb_crypto::{Digest, Hasher};
@@ -3359,9 +3364,11 @@ pub(crate) fn status<V: Vfs + Clone>(
 /// The historical output remains untouched for replay and exact comparison.
 /// An account imported or opened later is relevant even when it is a covered
 /// leaf without legs: the statement's mandatory partition records those zero
-/// accounts too. So is a later entry on an account that became a summary
-/// before the certificate and had no amount in it. `rewritten` are the
-/// accounts that a later control gave another row.
+/// accounts too, and refuses at the head if one has no line of its own. So is a
+/// later entry on an account that became a summary before the certificate and
+/// had no amount in it. For a layout that places accounts by role, so are the
+/// later role controls that `separating_role_controls` names. `rewritten` are
+/// the accounts that a later control gave another row.
 #[allow(clippy::too_many_arguments)]
 fn statement_chart_additions<V: Vfs + Clone>(
     db: &Database<V>,
@@ -3412,6 +3419,15 @@ fn statement_chart_additions<V: Vfs + Clone>(
         ),
         _ => return Ok(Ok((None, BTreeSet::new()))),
     };
+    // What a rerun at the head would read.
+    let roles = match partition {
+        StatementPartition::ByCode(definition) => {
+            crate::statements::roles_read_by(db, book, definition, journal.through_seq)?
+        }
+        StatementPartition::ByType(_) => AccountRoleMap::new(),
+    };
+    let mut role_controls: Vec<(VId, AccountRoleSpec)> = Vec::new();
+    let mut opened: Vec<fa_statements::Account> = Vec::new();
     let mut additions = Vec::new();
     let mut chart_entries = BTreeSet::new();
     let mut anchor_history_checked = false;
@@ -3477,6 +3493,14 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 continue;
             }
             Some(ControlPayload::SchemaChange {
+                kind: fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE,
+                canonical_bytes,
+            }) => {
+                fa_journal::chart::read_at(db, book, journal.through_seq)?;
+                role_controls.push((leaf.vid, AccountRoleSpec::decode(canonical_bytes)?));
+                continue;
+            }
+            Some(ControlPayload::SchemaChange {
                 kind:
                     12
                     | 14..=22
@@ -3488,13 +3512,13 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 ..
             }) => {
                 // Closing and FX routes, native subledger designations,
-                // account roles, dimension values, requirements, closes and
-                // constraints, Canon rule versions and their runs without an
-                // entry, account limits, lot policies, asset schedules and
-                // the bank self-confirmation setting change no account
-                // membership. Validate the complete canonical
-                // chart history before treating one as an unrelated control; a
-                // malformed control is not skippable.
+                // dimension values, requirements, closes and constraints,
+                // Canon rule versions and their runs without an entry, account
+                // limits, lot policies, asset schedules and the bank
+                // self-confirmation setting change no account membership.
+                // Validate the complete canonical chart history before
+                // treating one as an unrelated control; a malformed control is
+                // not skippable.
                 fa_journal::chart::read_at(db, book, journal.through_seq)?;
                 continue;
             }
@@ -3572,14 +3596,26 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 is_leaf: account.is_leaf,
             });
         }
-        let mappings = match partition.map(&accounts) {
+        let mappings = match partition.map(&accounts, &roles) {
             Ok(mappings) => mappings,
+            // One of the accounts has no line of its own, so a rerun at the
+            // head is refused because of this control. The certificate stays
+            // what it was: replayable, and superseded.
+            Err(fa_statements::StatementError::Partition { .. }) => {
+                chart_entries.insert(leaf.vid);
+                accounts
+                    .iter()
+                    .filter_map(|account| partition.map(std::slice::from_ref(account), &roles).ok())
+                    .flatten()
+                    .collect()
+            }
             Err(error) => {
                 return Ok(Err(invalid(format!(
                     "the later chart does not satisfy the statement partition: {error}"
                 ))));
             }
         };
+        opened.extend(accounts);
         if !mappings.is_empty() {
             chart_entries.insert(leaf.vid);
         }
@@ -3590,6 +3626,23 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 )));
             }
             additions.push(mapping);
+        }
+    }
+    if let StatementPartition::ByCode(definition) = partition
+        && definition.places_by_role()
+        && !role_controls.is_empty()
+    {
+        let held = crate::statements::roles_read_by(db, book, definition, certificate.known_at)?;
+        match separating_role_controls(
+            cx,
+            definition,
+            &statement.mappings,
+            &opened,
+            held,
+            &role_controls,
+        )? {
+            Ok(controls) => chart_entries.extend(controls),
+            Err(refusal) => return Ok(Err(refusal)),
         }
     }
     // An account that was a summary by then is on the certified statement only
@@ -3619,13 +3672,14 @@ fn statement_chart_additions<V: Vfs + Clone>(
         let account = AccountRow::decode(&row)?;
         // A layout without a line for it refuses the statement at the head,
         // which the caller evaluates and reports.
-        let Ok(mappings) = partition.map(&[fa_statements::Account {
+        let kept = fa_statements::Account {
             id: account.vid.0,
             code: account.code,
             name: account.name,
             account_type: account.account_type,
             is_leaf: true,
-        }]) else {
+        };
+        let Ok(mappings) = partition.map(&[kept], &roles) else {
             continue;
         };
         additions.extend(mappings.into_iter().map(|mut mapping| {
@@ -3663,8 +3717,126 @@ fn statement_chart_additions<V: Vfs + Clone>(
     Ok(Ok((Some(augmented), chart_entries)))
 }
 
+/// The later role controls that separate a certified layout by role from a
+/// rerun at the head: those that moved an account which stands elsewhere now,
+/// or where no statement can print it, and the removal that left the whole
+/// chart without a role. A change that was taken back, or of a role the layout
+/// does not read, separates nothing. `held` are the roles at the certificate's
+/// sequence, and an account `opened` since starts where it stands without one.
+fn separating_role_controls(
+    cx: &QueryCx,
+    definition: &CustomStatementDefinition,
+    certified: &[fa_statements::AccountMapping],
+    opened: &[fa_statements::Account],
+    mut held: AccountRoleMap,
+    controls: &[(VId, AccountRoleSpec)],
+) -> Outcome<BTreeSet<VId>> {
+    /// The lines that take the account, and whether the one it stands on is a
+    /// catch-all although another line selects its role.
+    #[derive(PartialEq, Eq)]
+    struct Place {
+        lines: Vec<String>,
+        hidden: bool,
+    }
+    struct Moves {
+        account: fa_statements::Account,
+        /// Where the account stood at the certificate's sequence, then after
+        /// each of `controls`. No place stands here twice.
+        places: Vec<Place>,
+        controls: Vec<VId>,
+    }
+    let place = |account: &fa_statements::Account, held: &AccountRoleMap| {
+        let lint = lint_custom_statement_definition_with_roles(
+            definition,
+            std::slice::from_ref(account),
+            held,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let hidden = !lint.misrouted_catch_all_absorptions.is_empty();
+        let several = lint
+            .multiply_mapped_leaves
+            .into_iter()
+            .flat_map(|(_, lines)| lines);
+        let lines = lint
+            .mappings
+            .into_iter()
+            .map(|(_, line)| line)
+            .chain(several)
+            .collect();
+        Ok::<_, Refusal>(Place { lines, hidden })
+    };
+
+    let named: BTreeSet<u128> = controls.iter().map(|(_, spec)| spec.account.0).collect();
+    let mut accounts: BTreeMap<u128, Moves> = BTreeMap::new();
+    for account in certified
+        .iter()
+        .map(|mapping| &mapping.account)
+        .chain(opened)
+        .filter(|account| named.contains(&account.id))
+    {
+        cx.checkpoint().map_err(BookError::Context)?;
+        // A summary with an amount needs its line like a posting account.
+        let account = fa_statements::Account {
+            is_leaf: true,
+            ..account.clone()
+        };
+        let before = match place(&account, &held) {
+            Ok(place) => place,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        accounts.insert(
+            account.id,
+            Moves {
+                account,
+                places: vec![before],
+                controls: Vec::new(),
+            },
+        );
+    }
+
+    let mut last_removal = None;
+    for (control, spec) in controls {
+        cx.checkpoint().map_err(BookError::Context)?;
+        let had_roles = !held.is_empty();
+        let roles = held.entry(spec.account.0).or_default();
+        if spec.assigned {
+            roles.insert(spec.role.clone());
+        } else {
+            roles.remove(&spec.role);
+        }
+        if roles.is_empty() {
+            held.remove(&spec.account.0);
+        }
+        if had_roles && held.is_empty() {
+            last_removal = Some(*control);
+        }
+        if let Some(moves) = accounts.get_mut(&spec.account.0) {
+            let now = match place(&moves.account, &held) {
+                Ok(place) => place,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            // Back at an earlier place, the controls since then are taken back.
+            if let Some(back) = moves.places.iter().position(|earlier| *earlier == now) {
+                moves.places.truncate(back + 1);
+                moves.controls.truncate(back);
+            } else {
+                moves.places.push(now);
+                moves.controls.push(*control);
+            }
+        }
+    }
+
+    let mut separating = BTreeSet::new();
+    if held.is_empty() && !certified.is_empty() {
+        separating.extend(last_removal);
+    }
+    separating.extend(accounts.into_values().flat_map(|moves| moves.controls));
+    Ok(Ok(separating))
+}
+
 /// How a statement-shaped report assigns covered leaves to lines: a
-/// registered definition by account type, a regulatory schedule by code.
+/// registered definition by account type, a regulatory schedule or a company
+/// layout by code or by the roles accounts hold.
 #[derive(Clone, Copy)]
 enum StatementPartition<'a> {
     ByType(&'a fa_statements::StatementDefinition),
@@ -3675,12 +3847,11 @@ impl StatementPartition<'_> {
     fn map(
         self,
         accounts: &[fa_statements::Account],
+        roles: &AccountRoleMap,
     ) -> Result<Vec<fa_statements::AccountMapping>, fa_statements::StatementError> {
         match self {
             Self::ByType(definition) => fa_statements::map_accounts(definition, accounts),
-            Self::ByCode(definition) => {
-                fa_statements::custom::map_custom_accounts(definition, accounts)
-            }
+            Self::ByCode(definition) => map_custom_accounts_with_roles(definition, accounts, roles),
         }
     }
 }

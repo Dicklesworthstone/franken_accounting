@@ -565,12 +565,26 @@ fn company_activation_refuses_single_approval_and_an_unmapped_chart() {
 #[test]
 fn company_statement_template_and_explicit_rounding_options_are_reachable() {
     let fixture = Fixture::new();
-    let result = ok(
+    for name in fa::statements::LINTABLE_DEFINITIONS {
+        let result = ok(
+            &fixture.book,
+            &["statement", "template", "--definition", name],
+        );
+        let template = event(&result, "statement_definition_template");
+        assert_eq!(text(template, "definition"), *name);
+        let definition = fa::CustomStatementDefinition::from_toml(text(template, "source"));
+        assert_eq!(definition.unwrap().name, *name);
+    }
+    let (exit, errors, _) = run(
         &fixture.book,
-        &["statement", "template", "--definition", "balance-sheet"],
+        &["statement", "template", "--definition", "balance"],
     );
-    let source = text(event(&result, "statement_definition_template"), "source");
-    assert!(fa::CustomStatementDefinition::from_toml(source).is_ok());
+    assert_eq!(exit, 2, "{errors:?}");
+    let message = text(data(&errors[0]), "message");
+    assert!(
+        message.contains("us_gaap_small_company_balance_sheet"),
+        "the refusal lists what a layout can start from: {message}"
+    );
     let (exit, errors, _) = run(
         &fixture.book,
         &[
@@ -597,6 +611,213 @@ fn company_statement_template_and_explicit_rounding_options_are_reachable() {
         ],
     );
     assert_eq!(exit, 2, "{errors:?}");
+}
+
+/// A company takes the shipped small-company balance sheet, which places
+/// accounts by the roles they hold, as a layout of its own. A role assigned
+/// late moves the account on the next statement; the statement certified
+/// before it still replays and still verifies without the book.
+#[test]
+fn a_company_layout_by_role_is_certified_and_verifies_offline_after_a_role_changes() {
+    let fixture = Fixture::new();
+    let file = |name: &str| fixture.dir.join(name).to_str().unwrap().to_string();
+    let template = ok(
+        &fixture.book,
+        &[
+            "statement",
+            "template",
+            "--definition",
+            "us_gaap_small_company_balance_sheet",
+        ],
+    );
+    let source = text(event(&template, "statement_definition_template"), "source").replacen(
+        "name = \"us_gaap_small_company_balance_sheet\"",
+        "name = \"company-balance\"",
+        1,
+    );
+    let source_path = file("company-balance.toml");
+    std::fs::write(&source_path, source).unwrap();
+    let lint = || {
+        let events = ok(
+            &fixture.book,
+            &["statement", "lint", "--file", &source_path],
+        );
+        event(&events, "statement_lint").clone()
+    };
+
+    // The chart assigns no role yet.
+    assert_eq!(lint().get("clean"), Some(&Json::Bool(false)));
+    let (exit, refused, _) = run(
+        &fixture.book,
+        &[
+            "statement",
+            "define",
+            "--file",
+            &source_path,
+            "--from",
+            "2026-01-01",
+            "--key",
+            "by-role-early",
+        ],
+    );
+    assert_eq!(exit, 2, "{refused:?}");
+    let refusal = data(&refused[0]);
+    assert!(
+        text(refusal, "message").contains("no account of this chart has a role"),
+        "{refusal:?}"
+    );
+    assert!(
+        text(refusal, "fix").contains("fa chart role"),
+        "{refusal:?}"
+    );
+
+    // The yen account is forgotten: the lint shows it among other assets.
+    let assign = |account: &str, role: &str| {
+        let events = ok(&fixture.book, &["chart", "role", account, role]);
+        let role = event(&events, "account_role_recorded").get("role").unwrap();
+        text(role, "control_entry").to_string()
+    };
+    assign("1000", "cash");
+    assign("3000", "contributed_capital");
+    let linted = lint();
+    assert_eq!(linted.get("clean"), Some(&Json::Bool(true)), "{linted:?}");
+    let absorbed: Vec<(&str, &str)> = array(&linted, "absorbed")
+        .iter()
+        .map(|row| (text(row, "account"), text(row, "line")))
+        .collect();
+    assert_eq!(absorbed, [("1100", "other_assets")]);
+
+    let (plan, a, b) = approved_review(
+        &fixture,
+        Path::new(&source_path),
+        "2026-01-01",
+        "company-balance",
+    );
+    activate(&fixture, &plan, &a, &b);
+    let certify = || {
+        ok(
+            &fixture.book,
+            &[
+                "statement",
+                "custom",
+                "--definition",
+                "company-balance",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+            ],
+        )
+    };
+    let shows = |statement: &Json, rows: &[(&str, &str, &str)]| {
+        for (code, unit, amount) in rows {
+            assert_eq!(
+                line(statement, code, unit),
+                &[Json::Str((*amount).into())],
+                "{code}"
+            );
+        }
+    };
+    let first = certify();
+    let original = event(&first, "statement");
+    shows(
+        original,
+        &[
+            ("cash", "USD", "355.00 USD"),
+            ("common_stock", "USD", "200.00 USD"),
+            ("retained_earnings", "USD", "155.00 USD"),
+            ("total_assets", "USD", "355.00 USD"),
+            ("cash", "JPY", "0 JPY"),
+            ("other_assets", "JPY", "89 JPY"),
+            ("total_assets", "JPY", "89 JPY"),
+        ],
+    );
+    let oid = text(event(&first, "report_certificate"), "oid");
+    let status = |oid: &str| {
+        let events = ok(&fixture.book, &["certificate", "status", oid]);
+        let status = data(&events[0]);
+        let later: Vec<String> = array(status, "later_entries")
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_string())
+            .collect();
+        (text(status, "status").to_string(), later)
+    };
+    assert_eq!(status(oid), ("Current".to_string(), Vec::new()));
+
+    let control = assign("1100", "cash");
+    assert_eq!(status(oid), ("SupersededBy".to_string(), vec![control]));
+    let certificate = format!("C:{oid}");
+    let replayed = ok(&fixture.book, &["replay", &certificate]);
+    assert_eq!(event(&replayed, "statement"), original);
+    let second = certify();
+    shows(
+        event(&second, "statement"),
+        &[
+            ("cash", "USD", "355.00 USD"),
+            ("cash", "JPY", "89 JPY"),
+            ("other_assets", "JPY", "0 JPY"),
+            ("total_assets", "JPY", "89 JPY"),
+        ],
+    );
+    let later = text(event(&second, "report_certificate"), "oid");
+    let compared = ok(
+        &fixture.book,
+        &[
+            "statement",
+            "diff",
+            "--before-certificate",
+            &certificate,
+            "--after-certificate",
+            &format!("C:{later}"),
+            "--certify",
+        ],
+    );
+    let difference = text(event(&compared, "report_certificate"), "oid");
+
+    // The recipient has the book's later role change in the bundle's journal,
+    // and still reads each statement by the roles held when it was made.
+    ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
+    for (name, oid) in [("first", oid), ("second", later), ("diff", difference)] {
+        let bundle = file(&format!("{name}.fab"));
+        let receipt = file(&format!("{name}.receipt"));
+        let produced = ok(
+            &fixture.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &format!("C:{oid}"),
+                "--out",
+                &bundle,
+                "--receipt-out",
+                &receipt,
+            ],
+        );
+        let produced = event(&produced, "bundle_produced");
+        let mut argv = [
+            "report",
+            &bundle,
+            "--key",
+            text(produced, "checkpoint_public_key"),
+            "--receipt",
+            &receipt,
+            "--json",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        if let Some((_, expected)) = text(produced, "verify").split_once("--expect ") {
+            argv.push("--expect".to_string());
+            argv.extend(expected.split_whitespace().map(str::to_string));
+        }
+        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+        assert_eq!(
+            offline.exit, 0,
+            "{name}: {}{}",
+            offline.stdout, offline.stderr
+        );
+    }
 }
 
 #[test]

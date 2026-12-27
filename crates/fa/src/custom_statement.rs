@@ -4,12 +4,13 @@
 
 use asupersync::fs::Vfs;
 use fa_journal::genesis::BookContext;
+use fa_journal::refusal::Refusal;
 use fa_model::{DecodeError, EncodeError, Reader, Writer};
-use fa_statements::Statement;
 use fa_statements::custom::{
     CustomStatementDefinition, PresentationRoundingSpec, PresentedStatement,
-    apply_presentation_rounding, evaluate_custom, verify_presented_footing,
+    apply_presentation_rounding, evaluate_custom_with_roles, verify_presented_footing,
 };
+use fa_statements::{Statement, StatementError};
 use fgdb::Database;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, QueryCx, VId};
@@ -314,6 +315,23 @@ impl CustomStatementReport {
     }
 }
 
+/// Why an approved layout gives no statement at `at`. An account opened or a
+/// role changed since the approval can leave an account without a line of its
+/// own; the fix then names what shows that account and what repairs it.
+fn not_evaluated(error: &StatementError, at: CommitSeq) -> Refusal {
+    let mut refusal = crate::statements::invalid(error.to_string());
+    if matches!(
+        error,
+        StatementError::Partition { .. } | StatementError::Definition(_)
+    ) {
+        refusal.fix = format!(
+            "`fa statement lint --file <layout.toml> --as-known-at {}` lists every account and its line; give a posting account another role with `fa chart role <account> <role>`, or take one away by adding `--remove`; or approve a layout that fits with `fa statement define --file <layout.toml> --from <date> --key <key>`",
+            at.0
+        );
+    }
+    refusal
+}
+
 pub(crate) fn report_at<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
@@ -371,11 +389,12 @@ pub(crate) fn report_at<V: Vfs + Clone>(
             "the selected activation does not have the declared original commit",
         )));
     }
+    let roles = crate::statements::roles_read_by(db, book, &selection.definition, at)?;
     let statement = match source.evaluate(&selection.definition.named_codes(), |input| {
-        evaluate_custom(&selection.definition, input)
+        evaluate_custom_with_roles(&selection.definition, input, &roles)
     }) {
         Ok(statement) => statement,
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(error) => return Ok(Err(not_evaluated(&error, at))),
     };
     let presented = match &selection.presentation {
         None => None,

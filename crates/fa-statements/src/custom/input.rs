@@ -622,7 +622,7 @@ mod tests {
         PRESENTATION_ROUNDING_SPEC_FORMAT, PresentationRoundingSpec, evaluate_custom,
         lint_custom_statement_definition,
     };
-    use crate::{Account, AccountBalance, ColumnInput, StatementDefinition, StatementInput};
+    use crate::{Account, AccountBalance, ColumnInput, StatementInput};
     use fa_model::Id128;
     use fa_money::rounding::RoundingLaw;
     use fa_time::DateDay;
@@ -794,11 +794,7 @@ subtract = ["other", "selected"]
             CustomStatementDefinition::us_gaap_small_company_balance_sheet(),
             CustomStatementDefinition::us_gaap_small_company_income_statement(),
         ];
-        for name in ["balance-sheet", "income-statement"] {
-            definitions.push(CustomStatementDefinition::from_builtin(
-                &StatementDefinition::embedded(name).unwrap(),
-            ));
-        }
+        definitions.extend(CustomStatementDefinition::shipped_current_definitions().unwrap());
         for definition in definitions {
             let text = definition.to_toml().unwrap();
             let loaded = CustomStatementDefinition::from_toml(&text).unwrap();

@@ -232,6 +232,16 @@ fn named_custom(name: &str) -> Option<CustomStatementDefinition> {
     })
 }
 
+/// A definition [`LINTABLE_DEFINITIONS`] names, as the layout a company edits
+/// under a name of its own (`fa statement template`).
+#[must_use]
+pub fn definition_template(name: &str) -> Option<CustomStatementDefinition> {
+    named_custom(name).or_else(|| {
+        let builtin = StatementDefinition::embedded(name).ok()?;
+        Some(CustomStatementDefinition::from_builtin(&builtin))
+    })
+}
+
 /// The roles each account holds, as a by-role definition reads them.
 pub(crate) fn role_map(roles: &crate::account_role::AccountRoles) -> AccountRoleMap {
     let mut held = AccountRoleMap::new();
@@ -241,6 +251,20 @@ pub(crate) fn role_map(roles: &crate::account_role::AccountRoles) -> AccountRole
             .insert(control.spec.role.clone());
     }
     held
+}
+
+/// The roles `definition` reads at the recorded sequence `at`: those of every
+/// account when it places accounts by role, and none otherwise.
+pub(crate) fn roles_read_by<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    definition: &CustomStatementDefinition,
+    at: CommitSeq,
+) -> Result<AccountRoleMap, fa_journal::KernelError> {
+    if !definition.places_by_role() {
+        return Ok(AccountRoleMap::new());
+    }
+    Ok(role_map(&fa_journal::account_roles_at(db, book, at)?))
 }
 
 /// The chart as a statement reads it. An account that became a summary (`fa
@@ -349,8 +373,8 @@ pub(crate) fn lint(
 }
 
 /// Why a definition does not fit a chart, from its lint: the accounts and
-/// roles in the way, and the commands that show and repair them.
-fn does_not_fit(report: &StatementLintReport) -> Refusal {
+/// roles in the way.
+pub(crate) fn misfit(report: &StatementLintReport) -> String {
     const NAMED: usize = 8;
     fn listed<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
         let mut text = items
@@ -417,11 +441,21 @@ fn does_not_fit(report: &StatementLintReport) -> Refusal {
             listed(&report.mismatched_type_codes, |m| format!("`{}`", m.code))
         ));
     }
+    format!(
+        "`{}` does not fit this chart: {}",
+        report.definition_name,
+        why.join("; ")
+    )
+}
+
+/// The refusal of a named definition that does not fit, with the commands
+/// that show and repair the accounts in the way.
+fn does_not_fit(report: &StatementLintReport) -> Refusal {
     let name = &report.definition_name;
     Refusal::new(
         STATEMENT_INVALID,
         exit::REFUSAL,
-        format!("`{name}` does not fit this chart: {}", why.join("; ")),
+        misfit(report),
         "plan §12.1 / FA-INV-04 mapping-partition (every account on exactly one line, its own)",
         format!(
             "fa statement lint --definition {name} lists every account and its line; fa chart role <account> <role> gives an account the role its line selects by, or name another definition"
@@ -838,9 +872,11 @@ pub(crate) fn regulatory_at<V: Vfs + Clone>(
         Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    Ok(source.evaluate(&definition.named_codes(), |input| {
-        selection.schedule.evaluate(input)
-    }))
+    Ok(source
+        .evaluate(&definition.named_codes(), |input| {
+            selection.schedule.evaluate(input)
+        })
+        .map_err(|error| invalid(error.to_string())))
 }
 
 fn report_at_basis<V: Vfs + Clone>(
@@ -861,9 +897,11 @@ fn report_at_basis<V: Vfs + Clone>(
         Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    Ok(source.evaluate(&BTreeSet::new(), |input| {
-        fa_statements::evaluate(&selection.definition, input)
-    }))
+    Ok(source
+        .evaluate(&BTreeSet::new(), |input| {
+            fa_statements::evaluate(&selection.definition, input)
+        })
+        .map_err(|error| invalid(error.to_string())))
 }
 
 /// What a statement is evaluated from: the chart and the folded columns.
@@ -886,7 +924,7 @@ impl StatementSource {
         mut self,
         named: &BTreeSet<&str>,
         evaluate: impl FnOnce(&StatementInput) -> Result<Statement, StatementError>,
-    ) -> Result<Statement, Refusal> {
+    ) -> Result<Statement, StatementError> {
         let promoted = &self.chart.promoted;
         let mut with_amount = BTreeSet::new();
         for column in &mut self.columns {
@@ -904,7 +942,7 @@ impl StatementSource {
             units: self.units,
             columns: self.columns,
         };
-        let mut statement = evaluate(&input).map_err(|error| invalid(error.to_string()))?;
+        let mut statement = evaluate(&input)?;
         for mapping in &mut statement.mappings {
             if promoted.contains(&mapping.account.id) {
                 mapping.account.is_leaf = false;
