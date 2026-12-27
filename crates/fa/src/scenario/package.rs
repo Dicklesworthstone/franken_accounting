@@ -316,7 +316,6 @@ impl Book {
                 ),
             )));
         };
-
         let through = view.intents.len();
         if through > MAX_SCENARIO_PACKAGE_PLANS {
             return Ok(Err(refused(
@@ -398,6 +397,32 @@ impl Book {
                     "keep cited and assumption documents within the 4096-document package bound",
                 )));
             }
+        }
+        // The package leaves the journal out, so its recipient could neither
+        // read that closed periods were opened nor check what they were. The
+        // full bundle takes the same entries, so only a scenario that passed
+        // the checks above is sent there.
+        if view.body.period_rule.opens_periods() {
+            let name = fa_journal::refusal::command_word(&spec.scenario);
+            let selected: String = periods
+                .iter()
+                .map(|period| {
+                    format!(
+                        " --period {}",
+                        fa_journal::refusal::command_word(period.as_str())
+                    )
+                })
+                .collect();
+            let activity = if spec.activity { " --activity" } else { "" };
+            return Ok(Err(refused(
+                format!(
+                    "scenario `{}` was forked to treat closed periods as open, and a package without the journal cannot show its recipient which periods had been closed",
+                    spec.scenario
+                ),
+                format!(
+                    "deliver the full bundle, which states the rule and proves the recorded period states: `fa scenario diff {name}{selected}{activity} --certificate-out diff.cert --request-out diff.question`, then `fa checkpoint create --grant witness`, then `fa bundle produce --certificate diff.cert`; it contains the whole journal up to its checkpoint, so settle first whether this recipient may read that"
+                ),
+            )));
         }
         for oid in &spec.withhold_documents {
             if !document_oids.contains(oid) {

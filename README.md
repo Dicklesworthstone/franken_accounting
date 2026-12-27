@@ -3755,8 +3755,8 @@ fa bank match --import <manifest_oid> --draft close-03 --grant privileged --book
 fa --token reviewer.token bank history --import <manifest_oid> --as-known-at <seq> --book acme.fabook --json
 fa --token reviewer.token bank reconciliation --import <manifest_oid> --as-known-at <seq> --book acme.fabook --json
 
-# But for the breach: fork a scenario at the current trunk, run the receipts the contract would have produced in it (never on trunk), and diff it against trunk per account (available today; the scenario is a scratch replay of the trunk prefix plus its intents; reads take --branch scenario:<name>). --certify retains the diff as a certificate: trunk certified natively at the fork, the scenario bound to exactly the intents it held, so fa replay reproduces the damages schedule byte for byte later, and fa certificate status names the intents run since.
-fa scenario fork but-for-breach --from 2025-07-01 --evidence <contract_oid> --book acme.fabook --json
+# But for the breach: fork a scenario at the current trunk, run the receipts the contract would have produced in it (never on trunk), and diff it against trunk per account (available today; the scenario is a scratch replay of the trunk prefix plus its intents; reads take --branch scenario:<name>). By then July is closed: --periods open-for-scenario lets this scenario post into closed months, changes nothing on trunk, and every report of it says which months the books had closed. --certify retains the diff as a certificate: trunk certified natively at the fork, the scenario bound to exactly the intents it held, so fa replay reproduces the damages schedule byte for byte later, and fa certificate status names the intents run since.
+fa scenario fork but-for-breach --from 2025-07-01 --periods open-for-scenario --evidence <contract_oid> --book acme.fabook --json
 fa scenario run but-for-breach --intent but-for-receipts.json --book acme.fabook --json
 fa scenario diff but-for-breach --period FY2025-P12 --certify --book acme.fabook --json
 fa replay C:<oid> --book acme.fabook --json

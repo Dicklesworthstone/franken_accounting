@@ -112,6 +112,7 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         ("intents", n(report.expectation.intents)),
         ("intents_digest", h(&report.expectation.intents_digest)),
         ("from", day(report.expectation.from)),
+        ("period_rule", s(report.expectation.period_rule())),
         ("activity", Json::Bool(report.expectation.activity)),
         (
             "periods",
@@ -144,6 +145,22 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         ),
         ("economic_truth", s("not_judged")),
     ];
+    if let Some(notice) = report.period_rule_notice() {
+        summary.push(("period_rule_notice", s(notice)));
+        // The method carries ordinary entries only: extra income of a year
+        // the ledger had closed is still income here, not equity.
+        summary.push(("scenario_year_end_close", s("not_included")));
+        summary.push((
+            "recorded_period_states",
+            Json::List(
+                report
+                    .recorded_period_states
+                    .iter()
+                    .map(|(code, state)| Json::Obj(vec![("period", s(code)), ("state", s(*state))]))
+                    .collect(),
+            ),
+        ));
+    }
     if let Some(digest) = report.dimension_history_digest {
         summary.push(("dimension_history_digest", h(&digest)));
         summary.push((
@@ -362,6 +379,7 @@ fn run_package(
         ("withheld_count", n(report.withheld_count as u64)),
         ("changed_rows", n(report.rows.len() as u64)),
         ("signed_receipt", Json::Bool(report.receipt.is_some())),
+        ("period_rule", s(report.period_rule)),
         (
             "trunk_baseline_attestation",
             s(report.trunk_baseline_attestation),

@@ -114,45 +114,41 @@ fn malformed(error: DecodeError) -> Refusal {
 pub(crate) fn output_bytes(diff: &ScenarioDiff) -> Result<Vec<u8>, Refusal> {
     let opens = diff.period_rule.opens_periods();
     let mut w = Writer::new();
-    w.str(if opens {
-        OUTPUT_FORMAT_PERIOD_RULE
-    } else {
-        OUTPUT_FORMAT
-    })
-    .str(&diff.name)
-    .u128(diff.scenario.0)
-    .fixed(&diff.body_digest)
-    .fixed(&diff.intents_digest)
-    .u64(diff.intents as u64)
-    .u64(diff.fork_at.0)
-    .opt(diff.from.as_ref(), |w, d| {
-        w.i32(d.0);
-    })
-    .list(&diff.assumptions, |w, oid| {
-        w.fixed(&oid.0);
-    })
-    .list(&diff.periods, |w, period| {
-        w.str(period);
-    })
-    .bool(diff.activity)
-    .fixed(&diff.seq_map_digest)
-    .u64(diff.scenario_known_at.0)
-    .list(&diff.rows, |w, row| {
-        w.u128(row.account.0)
-            .str(&row.code)
-            .str(&row.name)
-            .u32(row.unit_id)
-            .i128(row.trunk_debits)
-            .i128(row.trunk_credits)
-            .i128(row.scenario_debits)
-            .i128(row.scenario_credits)
-            .i128(row.delta)
-            .i128(row.trunk_debits_pending)
-            .i128(row.trunk_credits_pending)
-            .i128(row.scenario_debits_pending)
-            .i128(row.scenario_credits_pending)
-            .i128(row.pending_delta);
-    });
+    w.str(diff.output_format())
+        .str(&diff.name)
+        .u128(diff.scenario.0)
+        .fixed(&diff.body_digest)
+        .fixed(&diff.intents_digest)
+        .u64(diff.intents as u64)
+        .u64(diff.fork_at.0)
+        .opt(diff.from.as_ref(), |w, d| {
+            w.i32(d.0);
+        })
+        .list(&diff.assumptions, |w, oid| {
+            w.fixed(&oid.0);
+        })
+        .list(&diff.periods, |w, period| {
+            w.str(period);
+        })
+        .bool(diff.activity)
+        .fixed(&diff.seq_map_digest)
+        .u64(diff.scenario_known_at.0)
+        .list(&diff.rows, |w, row| {
+            w.u128(row.account.0)
+                .str(&row.code)
+                .str(&row.name)
+                .u32(row.unit_id)
+                .i128(row.trunk_debits)
+                .i128(row.trunk_credits)
+                .i128(row.scenario_debits)
+                .i128(row.scenario_credits)
+                .i128(row.delta)
+                .i128(row.trunk_debits_pending)
+                .i128(row.trunk_credits_pending)
+                .i128(row.scenario_debits_pending)
+                .i128(row.scenario_credits_pending)
+                .i128(row.pending_delta);
+        });
     if opens {
         w.u8(diff.period_rule.tag())
             .list(&diff.recorded_period_states, |w, (code, state)| {

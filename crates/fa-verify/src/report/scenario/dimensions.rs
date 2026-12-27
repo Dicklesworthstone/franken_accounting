@@ -808,6 +808,7 @@ mod tests {
             assumptions: Vec::new(),
             intents: 1,
             intents_digest: [0; 32],
+            periods_opened: false,
         }
     }
 

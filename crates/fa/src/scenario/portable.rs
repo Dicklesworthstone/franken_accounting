@@ -54,8 +54,17 @@ pub fn scenario_math_request_for_method(
             "scenario request must name a supported method and canonical, bounded periods and assumptions",
         ));
     }
+    // A scenario that opens closed periods asks a different question, so its
+    // recipient reads the rule in the question itself. Every other question
+    // keeps its v1 bytes.
+    let opens = diff.period_rule.opens_periods();
+    let format: &[u8] = if opens {
+        b"fa:scenario-math-request:v2"
+    } else {
+        b"fa:scenario-math-request:v1"
+    };
     let mut w = fa_model::Writer::new();
-    w.bytes(b"fa:scenario-math-request:v1")
+    w.bytes(format)
         .str(method)
         .fixed(&book_id.0)
         .str(&diff.name)
@@ -72,6 +81,9 @@ pub fn scenario_math_request_for_method(
         })
         .u64(diff.intents as u64)
         .fixed(&diff.intents_digest);
+    if opens {
+        w.u8(diff.period_rule.tag());
+    }
     w.finish().map_err(|error| refused(error.to_string()))
 }
 
@@ -82,6 +94,20 @@ pub(crate) fn refused(message: impl Into<String>) -> Refusal {
         message,
         "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
         "use a v2 scenario certificate with native Original PostEntry assumptions (dimensionless for v1, or registered/party dimensions at the fork for native-original-additive-dimensioned:v1); retain complete evidence and a checkpoint covering its Open and selected Plans; use native replay for other scenarios",
+    )
+}
+
+/// A year-end close derived inside a scenario is computed from every income
+/// and expense account, which an additive recomputation does not check.
+fn closes_a_year(scenario: &str) -> Refusal {
+    Refusal::new(
+        fa_notary::code::SCOPE_UNSUPPORTED,
+        exit::REFUSAL,
+        format!(
+            "scenario `{scenario}` closes a year again, and a bundle for an outsider can carry only its ordinary entries"
+        ),
+        "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
+        "bundle a certificate made before that close, together with the question written beside it: use the two files you kept, or fork a second scenario with the same entries and no close and write both with `fa scenario diff <name> --period <code> --certificate-out <file> --request-out <file>`; tell the recipient that its extra income is not yet moved to equity",
     )
 }
 
@@ -186,6 +212,11 @@ impl Book {
     /// the complete canonical fork dimension definitions and prefix/plan
     /// associations. A checkpoint must cover the Open and selected Plans, even
     /// for an empty diff. Returns None only for an unavailable checkpoint.
+    ///
+    /// A scenario forked with `--periods open-for-scenario` keeps its method:
+    /// the rule stands in the journaled scenario body, in the certified output
+    /// and in the recipient's question, and the verifier replays the recorded
+    /// period states from the same signed journal (`fa-r8zg.39`).
     pub fn produce_scenario_math_bundle(
         &mut self,
         principal: VId,
@@ -234,6 +265,9 @@ impl Book {
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in view.intents.iter().take(through) {
             let p = planned.intent.proposal();
+            if p.class == EntryClass::CLOSING && view.body.period_rule.opens_periods() {
+                return Ok(Err(closes_a_year(source.name())));
+            }
             if p.class == EntryClass::ORIGINAL && p.base_totals.is_some() {
                 return Ok(Err(assumes_foreign_money(source)));
             }

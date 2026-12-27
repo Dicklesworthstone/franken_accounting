@@ -292,8 +292,10 @@ options:
   --expect-request H  scenario: optional 64-hex pin over the canonical --package-request digest.
   --scenario-request Q  scenario: independently retained canonical scenario question.
                  Fixes book, scenario, fork, exact Plan prefix, start date, periods, activity,
-                 assumptions and method (native-original-additive:v1 or
-                 native-original-additive-dimensioned:v1). Requires a trusted --key plus
+                 assumptions, method (native-original-additive:v1 or
+                 native-original-additive-dimensioned:v1) and period rule: whether closed
+                 periods were treated as open, which the answer then states with each period's
+                 recorded state. Requires a trusted --key plus
                  either a signed outer --receipt or independent --expect certificate pin.
                  Dimensioned bundles additionally prove every authenticated fork dimension
                  definition, prefix association and assumed Plan coordinate; hypothetical

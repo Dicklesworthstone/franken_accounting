@@ -167,6 +167,17 @@ pub struct ScenarioDiff {
 }
 
 impl ScenarioDiff {
+    /// The format of this diff's canonical output, as its first field and
+    /// `report_certificate.output_format` name it.
+    #[must_use]
+    pub const fn output_format(&self) -> &'static str {
+        if self.period_rule.opens_periods() {
+            certificate::OUTPUT_FORMAT_PERIOD_RULE
+        } else {
+            certificate::OUTPUT_FORMAT
+        }
+    }
+
     /// Required notice when this diff's scenario treated closed periods as open (`fa-r8zg.39`).
     #[must_use]
     pub fn period_rule_notice(&self) -> Option<String> {

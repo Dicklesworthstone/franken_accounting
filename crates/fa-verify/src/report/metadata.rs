@@ -987,6 +987,7 @@ pub(super) struct BalanceLimit {
 #[derive(Clone, Debug)]
 struct Period {
     fiscal_year: i32,
+    ordinal: u16,
     start: i32,
     end: i32,
     kind: u8,
@@ -1271,7 +1272,7 @@ impl Schema {
                 for _ in 0..n {
                     let code = text(&mut r, 128, "period.code")?.to_string();
                     let fy = r.i32("period.fiscal_year")?;
-                    r.u16("period.ordinal")?;
+                    let ordinal = r.u16("period.ordinal")?;
                     let kind = r.u8("period.kind")?;
                     let start = r.i32("period.start")?;
                     let end = r.i32("period.end")?;
@@ -1287,6 +1288,7 @@ impl Schema {
                                 code,
                                 Period {
                                     fiscal_year: fy,
+                                    ordinal,
                                     start,
                                     end,
                                     kind,
@@ -1697,6 +1699,22 @@ impl Schema {
         self.periods
             .get(code)
             .map(|p| (p.start, p.end, p.kind, p.state))
+    }
+
+    /// Every declared period with a day on or after `from`, in the order the
+    /// ledger lists its calendar, with the state it was declared in. A
+    /// period's `end` is the day after its last.
+    pub(super) fn periods_from(&self, from: i32) -> Vec<(&str, u8)> {
+        let mut periods: Vec<_> = self
+            .periods
+            .iter()
+            .filter(|(_, period)| period.end > from)
+            .collect();
+        periods.sort_by_key(|&(code, period)| (period.fiscal_year, period.ordinal, code));
+        periods
+            .into_iter()
+            .map(|(code, period)| (code.as_str(), period.state))
+            .collect()
     }
 
     pub(super) fn period_fiscal_year(&self, code: &str) -> Option<i32> {
@@ -2307,6 +2325,7 @@ mod indirect_period_tests {
                         name.to_owned(),
                         Period {
                             fiscal_year: 2026,
+                            ordinal: 0,
                             start,
                             end,
                             kind,

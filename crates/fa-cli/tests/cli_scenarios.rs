@@ -26,6 +26,11 @@ fn a_but_for_entry_posts_into_a_closed_month_on_the_scenario_only() {
 }
 
 #[test]
+fn a_but_for_entry_in_a_closed_month_is_checked_without_the_book() {
+    scenario_open_periods::run_closed_month_scenario_is_checked_without_the_book();
+}
+
+#[test]
 fn a_case_cannot_be_rehearsed_from_a_scenario_with_opened_periods() {
     scenario_open_periods::run_case_cannot_be_rehearsed_from_scenario_with_opened_periods();
 }

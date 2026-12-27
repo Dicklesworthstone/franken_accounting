@@ -24,7 +24,13 @@ use crate::envelope::MAX_RECORD_BYTES;
 use crate::proof::{Checkpoint, verify_prefix};
 
 pub const SCENARIO_MATH_BUNDLE_FORMAT: &[u8] = b"fa:scenario-math-bundle:v1";
+/// The question about a scenario that keeps the recorded period states.
 pub const SCENARIO_MATH_REQUEST_FORMAT: &[u8] = b"fa:scenario-math-request:v1";
+/// The question about a scenario forked with `--periods open-for-scenario`:
+/// every field of v1, then the period rule. A v1 question never means one.
+pub const SCENARIO_MATH_REQUEST_FORMAT_PERIOD_RULE: &[u8] = b"fa:scenario-math-request:v2";
+/// The rule's tag in the scenario body, the question and the diff output.
+const OPEN_FOR_SCENARIO: u8 = 2;
 pub const SCENARIO_DIMENSION_HISTORY_FORMAT: &[u8] = b"fa:scenario-dimension-history:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_METHOD: &str = "native-original-additive:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD: &str =
@@ -48,9 +54,28 @@ pub struct ScenarioExpectation {
     /// The exact ordered Plan prefix selected when the question was retained.
     pub intents: u64,
     pub intents_digest: [u8; 32],
+    /// The scenario treats periods with a day on or after `from` as open,
+    /// whatever state the ledger recorded for them at the fork.
+    pub periods_opened: bool,
 }
 
 impl ScenarioExpectation {
+    /// The rule's name, as `fa scenario fork --periods` takes it.
+    #[must_use]
+    pub const fn period_rule(&self) -> &'static str {
+        if self.periods_opened {
+            "open-for-scenario"
+        } else {
+            "as-recorded"
+        }
+    }
+
+    /// Whether the scenario may post into a period that was soft-closed,
+    /// closed or locked at the fork. `end` is the day after its last.
+    fn opens_period(&self, end: i32) -> bool {
+        self.periods_opened && self.from.is_some_and(|from| end > from)
+    }
+
     fn validate(&self) -> Result<(), ReportError> {
         let supported_method = self.method == NATIVE_ORIGINAL_ADDITIVE_METHOD
             || self.method == NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
@@ -71,18 +96,28 @@ impl ScenarioExpectation {
                 "unsupported method or noncanonical scenario question",
             ));
         }
+        if self.periods_opened && (self.from.is_none() || self.assumptions.is_empty()) {
+            return Err(failed(
+                "scenario_request",
+                "a question about opened periods needs a start date and a document stating the assumption",
+            ));
+        }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ReportError> {
         self.validate()?;
         let mut w = Writer::default();
-        w.bytes(SCENARIO_MATH_REQUEST_FORMAT)
-            .bytes(self.method.as_bytes())
-            .fixed(&self.book_id)
-            .bytes(self.name.as_bytes())
-            .u64(self.fork_at)
-            .u8(u8::from(self.from.is_some()));
+        w.bytes(if self.periods_opened {
+            SCENARIO_MATH_REQUEST_FORMAT_PERIOD_RULE
+        } else {
+            SCENARIO_MATH_REQUEST_FORMAT
+        })
+        .bytes(self.method.as_bytes())
+        .fixed(&self.book_id)
+        .bytes(self.name.as_bytes())
+        .u64(self.fork_at)
+        .u8(u8::from(self.from.is_some()));
         if let Some(day) = self.from {
             w.i32(day);
         }
@@ -95,6 +130,9 @@ impl ScenarioExpectation {
             w.fixed(oid);
         }
         w.u64(self.intents).fixed(&self.intents_digest);
+        if self.periods_opened {
+            w.u8(OPEN_FOR_SCENARIO);
+        }
         Ok(w.buf)
     }
 
@@ -106,7 +144,9 @@ impl ScenarioExpectation {
             ));
         }
         let mut r = Reader::new(bytes);
-        if r.bytes(64, "request.format")? != SCENARIO_MATH_REQUEST_FORMAT {
+        let format = r.bytes(64, "request.format")?;
+        let periods_opened = format == SCENARIO_MATH_REQUEST_FORMAT_PERIOD_RULE;
+        if !periods_opened && format != SCENARIO_MATH_REQUEST_FORMAT {
             return Err(failed(
                 "scenario_request",
                 "unknown scenario question format",
@@ -134,6 +174,12 @@ impl ScenarioExpectation {
         }
         let intents = r.u64("request.intents")?;
         let intents_digest = r.fixed("request.intents_digest")?;
+        if periods_opened && r.u8("request.period_rule")? != OPEN_FOR_SCENARIO {
+            return Err(failed(
+                "scenario_request",
+                "unknown period rule in the scenario question",
+            ));
+        }
         r.finish("scenario question")?;
         let value = Self {
             method,
@@ -146,6 +192,7 @@ impl ScenarioExpectation {
             assumptions,
             intents,
             intents_digest,
+            periods_opened,
         };
         value.validate()?;
         Ok(value)
@@ -179,7 +226,12 @@ pub struct VerifiedScenarioMath {
     pub certificate_digest: [u8; 32],
     pub checkpoint: SignedCheckpoint,
     pub rows: Vec<ScenarioMathRow>,
-    /// Independently reconstructed original fa:scenario-diff:v1 output bytes.
+    /// For a scenario that opens periods: every period with a day on or after
+    /// its start date, in calendar order, and the state the signed journal
+    /// recorded for it at the fork. Empty when the recorded states were kept.
+    pub recorded_period_states: Vec<(String, &'static str)>,
+    /// Independently reconstructed original output bytes: fa:scenario-diff:v1,
+    /// or v2 (which adds the rule and the recorded states) for opened periods.
     pub output: Vec<u8>,
     pub checked_records: usize,
     pub checked_intents: usize,
@@ -201,6 +253,41 @@ pub struct VerifiedScenarioMath {
     /// Canonical/digest/coordinate consistency is checked; native marker
     /// membership and nonjournal accounting-commit completeness are unjudged.
     pub native_marker_membership: &'static str,
+}
+
+impl VerifiedScenarioMath {
+    /// What a reader of these rows must know when the scenario posted as if
+    /// closed periods were open. The ledger prints the same sentence.
+    #[must_use]
+    pub fn period_rule_notice(&self) -> Option<String> {
+        let from = self
+            .expectation
+            .from
+            .filter(|_| self.expectation.periods_opened)?;
+        let states: Vec<String> = self
+            .recorded_period_states
+            .iter()
+            .map(|(code, state)| format!("{code}={state}"))
+            .collect();
+        let day = crate::bundle::civil(from);
+        let mut notice = format!("Periods from {day} are treated as open in this scenario");
+        if !states.is_empty() {
+            notice.push_str(&format!(" (recorded states: {})", states.join(", ")));
+        }
+        Some(notice)
+    }
+}
+
+/// A period state as the ledger names it.
+fn state_name(state: u8) -> Result<&'static str, ReportError> {
+    Ok(match state {
+        0 => "Future",
+        1 => "Open",
+        2 => "SoftClosed",
+        3 => "Closed",
+        4 => "Locked",
+        _ => return Err(failed("scenario_period", "unknown period state")),
+    })
 }
 
 struct ScenarioCertificate<'a> {
@@ -499,6 +586,15 @@ pub fn verify_scenario_math_expected(
     {
         fork_states.insert(change.period, change.to);
     }
+    // Opened periods stay open only inside the scenario. What the ledger had
+    // recorded for them is replayed here, never taken from the producer.
+    let mut recorded_period_states = Vec::new();
+    if let Some(from) = expected.from.filter(|_| expected.periods_opened) {
+        for (code, born) in historical.schema.periods_from(from) {
+            let state = fork_states.get(code).copied().unwrap_or(born);
+            recorded_period_states.push((code.to_string(), state_name(state)?));
+        }
+    }
     let mut planner_declarations = Vec::with_capacity(cert.intents.len());
     let assumed = history::plans(
         &cert,
@@ -531,11 +627,12 @@ pub fn verify_scenario_math_expected(
         &historical.schema,
         &historical.infos,
         &assumed,
+        &recorded_period_states,
     )?;
     if output != cert.output {
         return Err(failed(
             "scenario_recomputation",
-            "assumed additive effects, gross differences or canonical output differ from independent replay",
+            "assumed additive effects, gross differences, stated period states or canonical output differ from independent replay",
         ));
     }
     let (
@@ -560,6 +657,7 @@ pub fn verify_scenario_math_expected(
         certificate_digest: cert.digest,
         checkpoint: baseline.checkpoint,
         rows,
+        recorded_period_states,
         output,
         checked_records: records.len(),
         checked_intents: assumed.len(),
@@ -589,6 +687,7 @@ fn recompute(
     schema: &super::metadata::Schema,
     historical: &BTreeMap<usize, super::metadata::EntryInfo<'_>>,
     assumed: &[history::AssumedEntry<'_>],
+    recorded_period_states: &[(String, &'static str)],
 ) -> Result<(Vec<ScenarioMathRow>, Vec<u8>), ReportError> {
     let selection = if expected.activity {
         Selection::Activity(expected.periods.clone())
@@ -684,7 +783,12 @@ fn recompute(
     }
     rows.sort_by(|a, b| (&a.code, a.unit, a.account).cmp(&(&b.code, b.unit, b.account)));
     let mut w = Writer::default();
-    w.bytes(b"fa:scenario-diff:v1")
+    let format: &[u8] = if expected.periods_opened {
+        b"fa:scenario-diff:v2"
+    } else {
+        b"fa:scenario-diff:v1"
+    };
+    w.bytes(format)
         .bytes(expected.name.as_bytes())
         .u128(cert.scenario)
         .fixed(&cert.body_digest)
@@ -723,12 +827,84 @@ fn recompute(
             .i128(row.scenario_credits_pending)
             .i128(row.pending_delta);
     }
+    if expected.periods_opened {
+        w.u8(OPEN_FOR_SCENARIO).count(recorded_period_states.len());
+        for (code, state) in recorded_period_states {
+            w.bytes(code.as_bytes()).bytes(state.as_bytes());
+        }
+    }
     Ok((rows, w.buf))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_about_opened_periods_has_its_own_format_and_states_its_premise() {
+        let kept = ScenarioExpectation {
+            method: NATIVE_ORIGINAL_ADDITIVE_METHOD.into(),
+            book_id: [7; 16],
+            name: "but-for".into(),
+            fork_at: 12,
+            from: Some(10),
+            periods: vec!["P1".into()],
+            activity: false,
+            assumptions: vec![[3; 32]],
+            intents: 1,
+            intents_digest: [5; 32],
+            periods_opened: false,
+        };
+        let opened = ScenarioExpectation {
+            periods_opened: true,
+            ..kept.clone()
+        };
+        let plain = kept.encode().unwrap();
+        let marked = opened.encode().unwrap();
+        for (question, bytes, format, rule) in [
+            (&kept, &plain, SCENARIO_MATH_REQUEST_FORMAT, "as-recorded"),
+            (
+                &opened,
+                &marked,
+                SCENARIO_MATH_REQUEST_FORMAT_PERIOD_RULE,
+                "open-for-scenario",
+            ),
+        ] {
+            assert!(bytes.windows(format.len()).any(|part| part == format));
+            assert_eq!(&ScenarioExpectation::decode(bytes).unwrap(), question);
+            assert_eq!(question.period_rule(), rule);
+            for end in 0..bytes.len() {
+                assert!(
+                    ScenarioExpectation::decode(&bytes[..end]).is_err(),
+                    "{rule} {end}"
+                );
+            }
+            let mut longer = bytes.clone();
+            longer.push(OPEN_FOR_SCENARIO);
+            assert!(ScenarioExpectation::decode(&longer).is_err(), "{rule}");
+        }
+        let mut unknown = marked;
+        *unknown.last_mut().unwrap() = 1;
+        assert_eq!(
+            ScenarioExpectation::decode(&unknown).unwrap_err().predicate,
+            "scenario_request"
+        );
+        // A period that ended the day before the start date stays as it was.
+        assert_eq!(
+            (opened.opens_period(10), opened.opens_period(11)),
+            (false, true)
+        );
+        assert!(!kept.opens_period(11));
+        let mut undated = opened.clone();
+        undated.from = None;
+        assert_eq!(undated.encode().unwrap_err().predicate, "scenario_request");
+        let mut unsupported = opened;
+        unsupported.assumptions.clear();
+        assert_eq!(
+            unsupported.encode().unwrap_err().predicate,
+            "scenario_request"
+        );
+    }
 
     fn grouped_certificate(records: &[u128]) -> Vec<u8> {
         let mut w = Writer::default();

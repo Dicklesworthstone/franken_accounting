@@ -30,7 +30,13 @@ pub(super) struct Effect<'a> {
     pub book: [u8; 16],
     pub day: i32,
     pub period: &'a str,
+    /// 0 for an ordinary period of the calendar; special periods and those
+    /// before the book opened have their own numbers.
+    pub period_kind: u8,
     pub period_state: u8,
+    /// The scenario's period rule covers this period: soft-closed, closed or
+    /// locked at the fork, it takes entries as an open one does.
+    pub period_opened: bool,
     pub legs: &'a [Leg],
     pub leg_dimensions: &'a [Vec<(u32, u128)>],
     pub schema: &'a Schema,
@@ -280,9 +286,18 @@ pub(super) fn check(
         return Err(refuse("planner capability omits the post operation"));
     }
 
-    let fork_period_state = match effect.period_state {
-        1 => "Open",
-        2 if can_post_softclosed => "SoftClosed",
+    // No period rule changes what a kind of period admits: an adjustment or
+    // closing period, or one before the book opened, takes no Original.
+    if effect.period_kind != 0 {
+        return Err(failed(
+            "scenario_period",
+            "only an ordinary period of the calendar takes Original entries",
+        ));
+    }
+    match effect.period_state {
+        1 => {}
+        2..=4 if effect.period_opened => {}
+        2 if can_post_softclosed => {}
         2 => {
             return Err(failed(
                 "scenario_period",
@@ -295,7 +310,8 @@ pub(super) fn check(
                 "fork period refuses Original entries",
             ));
         }
-    };
+    }
+    let fork_period_state = super::state_name(effect.period_state)?;
 
     let count = r.count(256, 20, "capability.ceilings")?;
     let mut ceilings = BTreeMap::new();
@@ -398,7 +414,9 @@ mod tests {
             book: [17; 16],
             day: 100,
             period: "FY2026-P01",
+            period_kind: 0,
             period_state: 1,
+            period_opened: false,
             legs: &legs,
             leg_dimensions: &leg_dimensions,
             schema: &Schema::default(),
@@ -442,22 +460,53 @@ mod tests {
     #[test]
     fn original_period_admission_uses_the_fork_state_and_the_planners_operations() {
         let schema = Schema::default();
-        for state in [0, 1, 2, 3, 4] {
-            let effect = Effect {
-                period_state: state,
-                period: "FY2026-P01",
-                day: 0,
-                book: [1; 16],
-                legs: &[],
-                leg_dimensions: &[],
-                schema: &schema,
-            };
-            for (ops, softclosed) in [(&[1][..], false), (&[1, 2][..], true)] {
-                let result = check(&capability(7, ops, &[], false), 7, 8, 10, &effect);
-                match (state, softclosed) {
-                    (1, _) => assert_eq!(result.unwrap().fork_period_state, "Open"),
-                    (2, true) => assert_eq!(result.unwrap().fork_period_state, "SoftClosed"),
-                    _ => assert_eq!(result.unwrap_err().predicate, "scenario_period"),
+        for (state, name) in [
+            (0, "Future"),
+            (1, "Open"),
+            (2, "SoftClosed"),
+            (3, "Closed"),
+            (4, "Locked"),
+        ] {
+            for period_opened in [false, true] {
+                let effect = |period_kind| Effect {
+                    period_kind,
+                    period_state: state,
+                    period_opened,
+                    period: "FY2026-P01",
+                    day: 0,
+                    book: [1; 16],
+                    legs: &[],
+                    leg_dimensions: &[],
+                    schema: &schema,
+                };
+                for (ops, softclosed) in [(&[1][..], false), (&[1, 2][..], true)] {
+                    let planner = capability(7, ops, &[], false);
+                    // Adjustment, opening, closing and historical periods take
+                    // no Original in any state, opened or not.
+                    for kind in 1..=4 {
+                        let error = check(&planner, 7, 8, 10, &effect(kind)).unwrap_err();
+                        assert_eq!(error.predicate, "scenario_period", "{name} {kind}");
+                    }
+                    let result = check(&planner, 7, 8, 10, &effect(0));
+                    let admitted = match state {
+                        // The rule opens what was closed, never what has not
+                        // been opened yet.
+                        0 => false,
+                        1 => true,
+                        2 => softclosed || period_opened,
+                        _ => period_opened,
+                    };
+                    // An opened period is still named as the ledger recorded it.
+                    match result {
+                        Ok(verified) => {
+                            assert!(admitted, "{name} {period_opened} {softclosed}");
+                            assert_eq!(verified.fork_period_state, name);
+                        }
+                        Err(error) => {
+                            assert!(!admitted, "{name} {period_opened} {softclosed}");
+                            assert_eq!(error.predicate, "scenario_period");
+                        }
+                    }
                 }
             }
         }
@@ -512,7 +561,9 @@ mod tests {
             book,
             day: 31,
             period: "January",
+            period_kind: 0,
             period_state: 1,
+            period_opened: false,
             legs: &legs,
             leg_dimensions: &leg_dims,
             schema: &schema,

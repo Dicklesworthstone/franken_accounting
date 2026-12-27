@@ -593,6 +593,9 @@ pub struct VerifiedScenarioPackage {
     pub withheld_count: usize,
     pub rows: Vec<ScenarioPackageRow>,
     pub output: Vec<u8>,
+    /// The package leaves the journal and the scenario's body out, so it
+    /// cannot show whether the scenario treated closed periods as open.
+    pub period_rule: &'static str,
     pub trunk_baseline_attestation: &'static str,
     pub historical_admission: &'static str,
     pub native_marker_membership: &'static str,
@@ -1552,6 +1555,7 @@ pub fn verify_scenario_package_expected(
         withheld_count: manifest.withheld_fields.len(),
         rows,
         output: recomputed,
+        period_rule: "not_judged",
         trunk_baseline_attestation: "producer_committed_subset_not_full_prefix_refold",
         historical_admission: "not_judged",
         native_marker_membership: "not_judged",

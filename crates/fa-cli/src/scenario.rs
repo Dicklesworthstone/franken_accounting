@@ -216,6 +216,24 @@ fn scenario_json(view: &fa_journal::ScenarioView) -> Json {
     ])
 }
 
+/// One scenario as a listing prints it. Someone who picks a branch to read
+/// learns here that it treats closed periods as open.
+fn scenario_line(view: &fa_journal::ScenarioView) -> String {
+    let opened = match view.body.from {
+        Some(from) if view.body.period_rule.opens_periods() => {
+            format!(", closed periods from {} treated as open", from.render())
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{} {} fork_at={} {} intent(s){opened}",
+        view.body.name,
+        view.state.name(),
+        view.body.fork_at.0,
+        view.intents.len()
+    )
+}
+
 /// `--at HEAD|<seq>`: the trunk sequence to fork at (`None`: the head).
 fn fork_at(args: &Args) -> Result<Option<CommitSeq>, Fail> {
     if args.flag_all("--at").len() > 1 {
@@ -478,15 +496,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         scenarios
             .iter()
-            .map(|v| {
-                format!(
-                    "{} {} fork_at={} {} intent(s)",
-                    v.body.name,
-                    v.state.name(),
-                    v.body.fork_at.0,
-                    v.intents.len()
-                )
-            })
+            .map(scenario_line)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -528,15 +538,11 @@ pub(crate) fn branch_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 d.intents.len()
             )
         })
-        .chain(scenarios.iter().map(|v| {
-            format!(
-                "scenario {} {} fork_at={} {} intent(s)",
-                v.body.name,
-                v.state.name(),
-                v.body.fork_at.0,
-                v.intents.len()
-            )
-        }))
+        .chain(
+            scenarios
+                .iter()
+                .map(|v| format!("scenario {}", scenario_line(v))),
+        )
         .collect();
     if human.is_empty() {
         human.push("no drafts or scenarios in this book (trunk only)".to_string());
@@ -730,7 +736,7 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &ctx.out,
         args,
         &artifact,
-        fa::SCENARIO_DIFF_OUTPUT_FORMAT,
+        certified.report.output_format(),
         &bytes,
         &retained,
     );

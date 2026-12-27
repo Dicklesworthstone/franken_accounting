@@ -316,8 +316,15 @@ pub(super) fn plans<'a>(
                     ));
                 }
                 let mut r = Reader::new(body);
-                if r.u16("scenario_body.version")? != 1
-                    || r.fixed::<16>("scenario_body.book")? != expected.book_id
+                // Body version 2 is version 1 and the period rule after it.
+                let version = r.u16("scenario_body.version")?;
+                if !matches!(version, 1 | 2) {
+                    return Err(failed(
+                        "scenario_records",
+                        "unsupported scenario body version",
+                    ));
+                }
+                if r.fixed::<16>("scenario_body.book")? != expected.book_id
                     || text(&mut r, 128, "scenario_body.name")? != expected.name
                 {
                     return Err(failed(
@@ -332,7 +339,27 @@ pub(super) fn plans<'a>(
                 } else {
                     None
                 };
+                let periods_opened = version == 2;
+                if periods_opened
+                    && (r.u8("scenario_body.period_rule")? != super::OPEN_FOR_SCENARIO
+                        || from.is_none())
+                {
+                    return Err(failed(
+                        "scenario_records",
+                        "scenario Open names an unknown period rule, or opens periods without a start date",
+                    ));
+                }
                 r.finish("scenario body")?;
+                if periods_opened != expected.periods_opened {
+                    return Err(failed(
+                        "scenario_request",
+                        if periods_opened {
+                            "the scenario treats closed periods from its start date as open, and the recipient question does not say so"
+                        } else {
+                            "the recipient question is about a scenario that opens closed periods, and this one keeps their recorded states"
+                        },
+                    ));
+                }
                 if fork_at != expected.fork_at
                     || from != expected.from
                     || record.refs != expected.assumptions
@@ -407,6 +434,9 @@ pub(super) fn plans<'a>(
                             "a scenario batch repeats a member's intent key",
                         ));
                     }
+                    let (_, period_end, period_kind, born) = fork_schema
+                        .period_state(&assumption.period)
+                        .ok_or_else(|| failed("scenario_period", "missing fork period"))?;
                     declarations.push(super::planner::check(
                         member.capability,
                         owner,
@@ -416,13 +446,12 @@ pub(super) fn plans<'a>(
                             book: expected.book_id,
                             day: assumption.day,
                             period: &assumption.period,
+                            period_kind,
                             period_state: fork_states
                                 .get(&assumption.period)
                                 .copied()
-                                .or_else(|| {
-                                    fork_schema.period_state(&assumption.period).map(|p| p.3)
-                                })
-                                .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
+                                .unwrap_or(born),
+                            period_opened: expected.opens_period(period_end),
                             legs: &assumption.legs,
                             leg_dimensions: &assumption.leg_dimensions,
                             schema: fork_schema,

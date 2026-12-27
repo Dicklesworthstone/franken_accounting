@@ -5,6 +5,7 @@ use super::*;
 use crate::foreign_money::ValuedAtPar;
 use crate::signed_approval::ApproveWithKey;
 use crate::{BookKeys, Entropy, ProducedBundle, scenario_math_request};
+use fa_journal::scenario::ScenarioPeriodRule;
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, ScenarioFork, UnitPolicy};
 use fa_model::{EntryClass, EntryOrigin, EntryPayload, LegPayload, Oid, account_vid};
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
@@ -186,15 +187,20 @@ impl Fixture {
     }
 
     fn open(&mut self) {
+        self.open_as(NAME, ScenarioPeriodRule::AsRecorded);
+    }
+
+    fn open_as(&mut self, name: &str, rule: ScenarioPeriodRule) {
         self.book
-            .open_scenario(
+            .open_scenario_with_rule(
                 cap(&["post"]),
-                NAME,
+                name,
                 ScenarioFork {
                     at: None,
                     from: Some(day(1, 10)),
                     assumptions: vec![self.assumption.oid()],
                 },
+                rule,
                 day(1, 10),
                 "Explicit additive assumptions",
             )
@@ -224,11 +230,15 @@ impl Fixture {
     }
 
     fn certify(&mut self, activity: bool) -> CertifiedScenarioDiff {
+        self.certify_named(NAME, activity)
+    }
+
+    fn certify_named(&mut self, name: &str, activity: bool) -> CertifiedScenarioDiff {
         self.book
             .certify_scenario_diff(
                 PRINCIPAL,
                 &cap(&["read", "produce"]),
-                NAME,
+                name,
                 &[JAN.to_string()],
                 activity,
             )
@@ -1030,6 +1040,177 @@ fn resealed_scenario_cannot_change_order_omit_a_plan_or_forge_output_and_documen
         .unwrap_err()
         .predicate,
         "scenario_request"
+    );
+}
+
+/// A but-for sale in a month the ledger had closed (`fa-r8zg.39`). The rule
+/// and the recorded states stand under the signature. The verifier replays
+/// both, and refuses a question or a certificate that is silent about them.
+#[test]
+fn the_declared_period_rule_is_signed_and_checked_offline() {
+    let mut f = Fixture::new();
+    for (period, to, key) in [
+        (JAN, PeriodTransition::Close, b"close-jan".as_slice()),
+        (
+            "FY2026-P02",
+            PeriodTransition::SoftClose,
+            b"soft-close-feb".as_slice(),
+        ),
+    ] {
+        f.book
+            .transition_period(period, to, PRINCIPAL, 1, key, &cap(&["close"]))
+            .unwrap()
+            .unwrap();
+    }
+    f.open_as(NAME, ScenarioPeriodRule::OpenForScenario);
+    f.plan("performed", day(1, 20), "1000", "4000", f.usd, 250);
+    // Two entries of one intent, in the soft-closed month.
+    let members = [
+        f.proposal("continued", day(2, 3), "1000", "4000", f.usd, 40),
+        f.proposal("its-cost", day(2, 3), "6000", "1000", f.usd, 15),
+    ]
+    .into_iter()
+    .map(|proposal| fa_intents::PostIntent::new(proposal, Vec::new()).unwrap())
+    .collect();
+    f.book
+        .run_batch_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostBatch::new(b"february".to_vec(), members).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    // The rule opens what was closed, never a month nobody has opened yet.
+    let early = f.proposal("too-early", day(3, 3), "1000", "4000", f.usd, 5);
+    let refused = f
+        .book
+        .run_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostIntent::new(early, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "FA-REF-010", "{refused:?}");
+
+    let certified = f.certify(false);
+    let expected = question(&certified.report);
+    assert_eq!(expected.period_rule(), "open-for-scenario");
+    let notice = certified.report.period_rule_notice().unwrap();
+    let movement = f.certify(true);
+    // A second scenario of the same book keeps the recorded states.
+    f.open_as("kept", ScenarioPeriodRule::AsRecorded);
+    let kept = f.certify_named("kept", false);
+    let asked_kept = question(&kept.report);
+    assert_eq!(asked_kept.period_rule(), "as-recorded");
+    // What the ledger does with its periods after the fork is not reported.
+    f.book
+        .transition_period(
+            "FY2026-P02",
+            PeriodTransition::Close,
+            PRINCIPAL,
+            1,
+            b"close-feb",
+            &cap(&["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let produced = f.produce(&certified.certificate);
+    let produced_movement = f.produce(&movement.certificate);
+    let produced_kept = f.produce(&kept.certificate);
+    let key = f.book.checkpoint_public_key();
+    drop(f);
+
+    let verified = verify(&produced, key, &expected, certified.certificate.digest());
+    assert_eq!(verified.output, output_bytes(&certified.report).unwrap());
+    assert_eq!(verified.period_rule_notice().unwrap(), notice);
+    assert!(
+        notice.starts_with("Periods from 2026-01-10 are treated as open in this scenario"),
+        "{notice}"
+    );
+    assert_eq!(
+        verified.recorded_period_states[..3],
+        [
+            (JAN.to_string(), "Closed"),
+            ("FY2026-P02".to_string(), "SoftClosed"),
+            ("FY2026-P03".to_string(), "Future"),
+        ]
+    );
+    let planned_into: Vec<_> = verified
+        .planner_declarations
+        .iter()
+        .map(|declaration| declaration.fork_period_state)
+        .collect();
+    assert_eq!(planned_into, ["Closed", "SoftClosed", "SoftClosed"]);
+    let moved = verify(
+        &produced_movement,
+        key,
+        &question(&movement.report),
+        movement.certificate.digest(),
+    );
+    assert_eq!(
+        moved.recorded_period_states,
+        verified.recorded_period_states
+    );
+    for report in [&verified, &moved] {
+        let changed: Vec<_> = report
+            .rows
+            .iter()
+            .map(|row| (row.code.as_str(), row.delta))
+            .collect();
+        assert_eq!(changed, [("1000", 250), ("4000", -250)]);
+    }
+    let plain = verify(&produced_kept, key, &asked_kept, kept.certificate.digest());
+    assert_eq!(plain.period_rule_notice(), None);
+    assert!(plain.recorded_period_states.is_empty());
+
+    // The recipient's question must name the rule the scenario was run under.
+    let refuse = |bundle: &ProducedBundle, asked: &ScenarioExpectation, pin: &[u8; 32]| {
+        verify_scenario_math_expected(
+            &bundle.bundle.bytes,
+            &[key],
+            None,
+            Some(&bundle.receipt),
+            asked,
+            Some(pin),
+        )
+        .unwrap_err()
+    };
+    let mut silent = expected.clone();
+    silent.periods_opened = false;
+    let error = refuse(&produced, &silent, certified.certificate.digest());
+    assert_eq!(error.predicate, "scenario_request");
+    assert!(error.detail.contains("does not say so"), "{error}");
+    let mut opened = asked_kept;
+    opened.periods_opened = true;
+    let error = refuse(&produced_kept, &opened, kept.certificate.digest());
+    assert_eq!(error.predicate, "scenario_request");
+    assert!(
+        error.detail.contains("keeps their recorded states"),
+        "{error}"
+    );
+
+    // Nor can a new seal change a recorded state or drop the rule.
+    let forge = |output: Vec<u8>| {
+        let mut forged = parts(&produced.bundle.bytes);
+        let pin = forged.reseal(|certificate| certificate.output = output);
+        verify_scenario_math_expected(&forged.bundle(), &[key], None, None, &expected, Some(&pin))
+            .unwrap_err()
+            .predicate
+    };
+    let mut relabelled = verified.output.clone();
+    let at = relabelled
+        .windows(6)
+        .position(|bytes| bytes == b"Closed")
+        .unwrap();
+    relabelled[at..at + 6].copy_from_slice(b"Locked");
+    assert_eq!(forge(relabelled), "scenario_recomputation");
+    let mut dropped = certified.report.clone();
+    dropped.period_rule = ScenarioPeriodRule::AsRecorded;
+    dropped.recorded_period_states.clear();
+    assert_eq!(
+        forge(output_bytes(&dropped).unwrap()),
+        "scenario_recomputation"
     );
 }
 
