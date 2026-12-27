@@ -28,10 +28,10 @@ schema_version = 1
 # transitive foundations. The closure check compares the entire set with
 # franken-stack.lock, the workspace manifest and Cargo's resolved sources.
 [revisions]
-asupersync = "78b64636e99fea4ea2d868096576021dd3b8e519"
-frankengraphdb = "1f854205dae212914a8a41ef53053b8b4d8e201a"
+asupersync = "df38967b85ea4fc85987340254de8745431efe3f"
+frankengraphdb = "7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7"
 franken_networkx = "9d710b1c33e99412c94de7fa4de2f7ce4954110f"
-fastmcp-rust = "1fd4b6c4f874ae05b8d34ecb5a334fe22d28dad6"
+fastmcp-rust = "486efea3d89f39201d4ae42b155ee5a6b52a40b7"
 frankensympy = "9fd3a317ab1ca9225559e130a4ef7bd907fbe3be"
 franken_markdown = "7d0472b240372922384b9e19765f5c785d78ae3a"
 franken_markdown-icc = "7d0472b240372922384b9e19765f5c785d78ae3a"
@@ -398,7 +398,7 @@ tracking = "fa-v74"
 
 [[capability]]
 row = "R-MCP"
-capability = "fastmcp-rust `=0.12.0` at upstream Git revision `1fd4b6c4` (`fastmcp-core`, `-protocol`, `-transport`, `-server`, `-client`, `-derive`, `-console`), `[patch.crates-io] asupersync` to the workspace revision"
+capability = "fastmcp-rust `=0.12.0` at upstream Git revision `486efea3` (`fastmcp-core`, `-protocol`, `-transport`, `-server`, `-client`, `-derive`, `-console`), `[patch.crates-io] asupersync` to the workspace revision"
 status = "Linked by `fa-mcp` (fa-xex): dual-era stdio server, tools and resources over the verb registry; one `asupersync` package id in the graph"
 posture = "the `fa-mcp` posture only: transitive `serde`/`serde_json` (every `fastmcp-*`), `chrono` (`fastmcp-server`), `time` (`fastmcp-console` → `rich_rust`; asupersync `tls` → `x509-parser`/`asn1-rs`), `ring` (`fastmcp-protocol` jose; `rustls`), `cap-std`/`cap-fs-ext` (`fastmcp-server`), `num-rational`/`num-bigint` (`rich_rust`, `der-parser`) are confined by `deny.toml` wrapper rows; `fad serve --mcp stdio` launches `fa-mcp` bound to the daemon's book"
 switch_over = "in-process MCP hosting inside `fad` (eliminating child-process hop) and parity comparison of generated input schemas, not names only"

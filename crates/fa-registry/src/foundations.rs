@@ -781,10 +781,10 @@ mod tests {
         assert_eq!(stack.taken_on, "2026-10-10");
         assert_eq!(stack.foundations.len(), 8);
         let summary = stack.foundations_summary();
-        assert!(summary.contains("asupersync@78b64636"), "{summary}");
-        assert!(summary.contains("frankengraphdb@1f854205"), "{summary}");
+        assert!(summary.contains("asupersync@df38967b"), "{summary}");
+        assert!(summary.contains("frankengraphdb@7979fa5f"), "{summary}");
         assert!(summary.contains("franken_networkx@9d710b1c"), "{summary}");
-        assert!(summary.contains("fastmcp-rust@1fd4b6c4"), "{summary}");
+        assert!(summary.contains("fastmcp-rust@486efea3"), "{summary}");
         assert!(summary.contains("frankensympy@9fd3a317"), "{summary}");
         for (name, version) in [
             ("franken_markdown", "0.4.0"),
@@ -827,7 +827,7 @@ mod tests {
 
         // Planted negatives: missing rev/checksum or duplicate foundation fails parse.
         let missing_pin = STACK_LOCK.replacen(
-            "rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"\n",
+            "rev = \"df38967b85ea4fc85987340254de8745431efe3f\"\n",
             "",
             1,
         );
@@ -848,13 +848,13 @@ mod tests {
 
         // Empty or non-string rev/checksum must be rejected instead of silently dropped.
         let empty_rev = STACK_LOCK.replacen(
-            "rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"",
+            "rev = \"df38967b85ea4fc85987340254de8745431efe3f\"",
             "rev = \"   \"\nchecksum = \"abc\"",
             1,
         );
         assert!(FoundationStack::parse(&empty_rev).is_err());
         let non_str_rev = STACK_LOCK.replacen(
-            "rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"",
+            "rev = \"df38967b85ea4fc85987340254de8745431efe3f\"",
             "rev = 42\nchecksum = \"abc\"",
             1,
         );

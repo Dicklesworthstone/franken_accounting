@@ -1167,7 +1167,7 @@ enum ConnStep {
 /// Frame I/O, deadlines and dispatch all use the serving `Cx`; no connection
 /// spawns independent work. Dropping this slot releases its stream and token.
 /// Do not allocate an empty child region here: at the pinned asupersync
-/// revision 78b64636, closed child regions leave stale governor envelopes and
+/// revision df38967b, closed child regions leave stale governor envelopes and
 /// exhaust the 1,000-region admission limit over a daemon's lifetime. The
 /// actual serving region remains structured, and simultaneous sockets remain
 /// bounded by `MAX_DAEMON_CONNECTIONS`, with unchanged authority and deadlines.

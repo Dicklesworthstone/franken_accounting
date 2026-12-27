@@ -226,7 +226,7 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             p10 = neg10 / "docs/reports/palimpsest-ledger.md"
             p10.write_text(
                 p10.read_text(encoding="utf-8").replace(
-                    "frankengraphdb@1f854205dae212914a8a41ef53053b8b4d8e201a",
+                    "frankengraphdb@7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7",
                     "frankengraphdb@b323bd1700000000000000000000000000000000",
                 ),
                 encoding="utf-8",

@@ -371,16 +371,20 @@ fn published_foundations() -> [&'static str; 3] {
     [original, fastmcp, RETAINED_FOUNDATIONS]
 }
 
-// The immutable lock of cb423209, in force from 2026-11-23 until the
-// asupersync 0.7 upgrade (fa-r8zg.4). Builds on it issued five inventories and
-// no others: the catalog with and without jet.weekend_holiday, cash-flow v6,
-// intercompany v2, and portable JET v1. Every older profile kept the original
-// foundation, so `published_foundations` does not include this one.
+// The immutable lock of cb423209, in force from 2026-11-23 until the security
+// backports of the three pinned foundations (fa-r8zg.4). Six inventories
+// issued on it stay readable: the catalog with payroll.ghost v3 and
+// graph.ponzi_motif v2, the catalog before those two with and without
+// jet.weekend_holiday, cash-flow v6, intercompany v2, and portable JET v1.
+// A first wording of graph.ponzi_motif v2 (5b933794 to 4ab29fb0) was never
+// published and is not kept. Every older profile kept the original foundation,
+// so `published_foundations` does not include this one.
 const RETAINED_RELATION_INDEX_FOUNDATION: &str =
     include_str!("procedure_certificate/foundations-1f854205.lock");
 
 /// Whether `registry` binds `procedures` to the 1f854205 foundation. Callers
-/// ask only for the five inventories issued on it.
+/// ask for the six inventories issued on it, and for payroll.ghost v3 beside
+/// graph.ponzi_motif v1, which no build shipped.
 fn issued_on_relation_index(registry: &[u8; 32], procedures: &[u8]) -> Result<bool, Refusal> {
     static LEAF: std::sync::OnceLock<Result<[u8; 32], Refusal>> = std::sync::OnceLock::new();
     let foundation = LEAF

@@ -840,10 +840,10 @@ mod tests {
 
         let text = cli::version_text("fa");
         assert!(text.starts_with("fa "), "{text}");
-        assert!(text.contains("asupersync@78b64636"), "{text}");
-        assert!(text.contains("frankengraphdb@1f854205"), "{text}");
+        assert!(text.contains("asupersync@df38967b"), "{text}");
+        assert!(text.contains("frankengraphdb@7979fa5f"), "{text}");
         assert!(text.contains("franken_networkx@9d710b1c"), "{text}");
-        assert!(text.contains("fastmcp-rust@1fd4b6c4"), "{text}");
+        assert!(text.contains("fastmcp-rust@486efea3"), "{text}");
         assert!(text.contains("frankensympy@9fd3a317"), "{text}");
         assert!(text.contains("franken_markdown@7d0472b2"), "{text}");
         assert!(text.contains("registries: schema_v=1, epochs=15"), "{text}");
@@ -861,7 +861,7 @@ mod tests {
             .expect("FastMCP foundation");
         assert_eq!(
             fastmcp.get("rev").and_then(Json::as_str),
-            Some("1fd4b6c4f874ae05b8d34ecb5a334fe22d28dad6")
+            Some("486efea3d89f39201d4ae42b155ee5a6b52a40b7")
         );
         assert_eq!(
             fastmcp.get("version").and_then(Json::as_str),

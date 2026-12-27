@@ -1018,10 +1018,10 @@ mod tests {
         sources[3].1 = sources[3]
             .1
             .replace("taken_on = \"2026-10-10\"", "taken_on = \"2026-09-01\"")
-            // Record the previous substrate revision in the historical epoch.
+            // Record an earlier substrate revision in the historical epoch.
             // Every native input is still replayed by the linked database.
             .replace(
-                "1f854205dae212914a8a41ef53053b8b4d8e201a",
+                "7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7",
                 "b323bd17ceaf81e97ce89e43d8d9f6d5151695cf",
             );
         assert!(

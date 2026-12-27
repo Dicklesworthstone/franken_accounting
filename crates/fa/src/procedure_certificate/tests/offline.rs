@@ -1339,9 +1339,14 @@ fn intermediate_foundations_admit_only_the_legacy_profiles_their_producers_issue
 
 #[test]
 fn certificates_issued_on_the_relation_index_foundation_outlive_its_upgrade() {
-    // Printed by the build at dccfe82c while 1f854205 was the current pin. Its
-    // procedure registry still held payroll.ghost v2 and graph.ponzi_motif v1.
+    // Printed by builds while 1f854205 was the current pin: the first one at
+    // 3dd08e06, the others at dccfe82c, whose procedure registry still held
+    // payroll.ghost v2 and graph.ponzi_motif v1.
     let issued = [
+        (
+            current_procedure_document().unwrap(),
+            "bfeec2e8f13cdd22416ad2249983d35d6e82b000ef0eaf429847abbc386d0325",
+        ),
         (
             pre_payroll_ghost_registry_document()
                 .unwrap()
@@ -1382,9 +1387,10 @@ fn certificates_issued_on_the_relation_index_foundation_outlive_its_upgrade() {
             canonical_registry_document(&registry).unwrap().as_ref(),
             Some(document)
         );
-        assert_eq!(declares_intercompany_v3(&registry).unwrap(), index <= 2);
-        assert_eq!(declares_kiting(&registry).unwrap(), index <= 3);
-        let portable_v1 = index == 4;
+        assert_ne!(registry, registry_digest().unwrap(), "inventory {index}");
+        assert_eq!(declares_intercompany_v3(&registry).unwrap(), index <= 3);
+        assert_eq!(declares_kiting(&registry).unwrap(), index <= 4);
+        let portable_v1 = index == 5;
         for (certified, admitted) in [(&v2, !portable_v1), (&v1, portable_v1)] {
             let mut retained = certified.certificate.clone();
             retained.registry = registry;

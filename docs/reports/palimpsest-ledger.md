@@ -4,7 +4,7 @@
 - **Plan-Ref:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md` §16.10 (report 1 of 4)
 - **Owning-Bead:** `fa-rdid` (Gate `G4-04`)
 - **Publication-Status:** `PRE-RELEASE RESEARCH DRAFT` — narrower research draft bound to the exact repository source and artifact cuts below; not authorized for public submission or 1.0 release publication.
-- **Foundation-Cut:** `frankengraphdb@1f854205dae212914a8a41ef53053b8b4d8e201a`, `asupersync@78b64636e99fea4ea2d868096576021dd3b8e519`, `franken_networkx@9d710b1c33e99412c94de7fa4de2f7ce4954110f`, `fastmcp-rust@1fd4b6c4f874ae05b8d34ecb5a334fe22d28dad6`, `frankensympy@9fd3a317ab1ca9225559e130a4ef7bd907fbe3be`, `franken_markdown@7d0472b240372922384b9e19765f5c785d78ae3a` (`registries/foundation_dependencies.toml`).
+- **Foundation-Cut:** `frankengraphdb@7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7`, `asupersync@df38967b85ea4fc85987340254de8745431efe3f`, `franken_networkx@9d710b1c33e99412c94de7fa4de2f7ce4954110f`, `fastmcp-rust@486efea3d89f39201d4ae42b155ee5a6b52a40b7`, `frankensympy@9fd3a317ab1ca9225559e130a4ef7bd907fbe3be`, `franken_markdown@7d0472b240372922384b9e19765f5c785d78ae3a` (`registries/foundation_dependencies.toml`).
 
 ---
 

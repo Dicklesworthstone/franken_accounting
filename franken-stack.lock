@@ -16,7 +16,7 @@ package_patterns = ["asupersync", "asupersync-*", "franken-decision", "franken-e
 production_postures = ["fa", "fa-cli", "fad", "fa-mcp"]
 production_features = []
 source = "git+https://github.com/Dicklesworthstone/asupersync"
-rev = "78b64636e99fea4ea2d868096576021dd3b8e519"
+rev = "df38967b85ea4fc85987340254de8745431efe3f"
 version = "0.5.0"
 features = "default-features = false"
 role = "runtime: Cx, regions, lab runtime, RaptorQ, macaroons"
@@ -28,7 +28,7 @@ package_patterns = ["fgdb", "fgdb-*"]
 production_postures = ["fa", "fa-cli", "fad", "fa-mcp"]
 production_features = []
 source = "git+https://github.com/Dicklesworthstone/frankengraphdb"
-rev = "1f854205dae212914a8a41ef53053b8b4d8e201a"
+rev = "7979fa5f07b8fb5be8ca2be579e0fb5076ff40e7"
 version = "0.0.1 (unpublished, publish = false)"
 crates = ["fgdb", "fgdb-types", "fgdb-delta-types", "fgdb-gql", "fgdb-crypto", "fgdb-bigint", "fgdb-sim"]
 role = "substrate: Chronicle commit stream, bounded WriteTxn with point-read witnesses, native GQL, certified reads"
@@ -52,7 +52,7 @@ package_patterns = ["fastmcp-*"]
 production_postures = ["fa-mcp"]
 production_features = []
 source = "git+https://github.com/Dicklesworthstone/fastmcp_rust"
-rev = "1fd4b6c4f874ae05b8d34ecb5a334fe22d28dad6"
+rev = "486efea3d89f39201d4ae42b155ee5a6b52a40b7"
 version = "=0.12.0"
 crates = ["fastmcp-rust", "fastmcp-core", "fastmcp-protocol", "fastmcp-transport", "fastmcp-server", "fastmcp-client", "fastmcp-derive", "fastmcp-console"]
 role = "MCP framework; linked by fa-mcp (fa-xex) only, together with [patch.crates-io] asupersync to the rev above so the graph holds one asupersync package id"

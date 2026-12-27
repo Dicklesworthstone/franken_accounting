@@ -1356,6 +1356,110 @@ fn bench_manifest_substrate_rev_matches_stack_lock() {
     bench_manifest_substrate_and_incumbent_pin_controls();
 }
 
+/// The shortest dependency path from the one locked `from` to each locked
+/// version of `to`, as `name version` steps. Cargo writes a dependency as
+/// `"name"`, or as `"name version"` once the lock holds several versions.
+fn lock_paths(lock: &str, from: &str, to: &str) -> Vec<Vec<String>> {
+    let packages: Vec<(&str, &str, Vec<&str>)> = lock
+        .split("[[package]]")
+        .skip(1)
+        .map(|block| {
+            let field = |key: &str| {
+                block.lines().find_map(|line| {
+                    line.strip_prefix(key)?
+                        .strip_prefix(" = \"")?
+                        .strip_suffix('"')
+                })
+            };
+            (
+                field("name").expect("a locked package has a name"),
+                field("version").expect("a locked package has a version"),
+                block
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(" \"")?.strip_suffix("\","))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut paths: Vec<Vec<usize>> = (0..packages.len())
+        .filter(|&index| packages[index].0 == from)
+        .map(|index| vec![index])
+        .collect();
+    assert_eq!(paths.len(), 1, "one locked {from}");
+    let mut seen = BTreeSet::from([paths[0][0]]);
+    let mut next = 0;
+    while next < paths.len() {
+        let path = paths[next].clone();
+        next += 1;
+        for need in &packages[path[path.len() - 1]].2 {
+            let mut words = need.split(' ');
+            let (name, version) = (words.next(), words.next());
+            for (index, package) in packages.iter().enumerate() {
+                if name == Some(package.0)
+                    && version.is_none_or(|version| version == package.1)
+                    && seen.insert(index)
+                {
+                    paths.push([path.as_slice(), &[index]].concat());
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|path| packages[path[path.len() - 1]].0 == to)
+        .map(|path| {
+            path.into_iter()
+                .map(|index| format!("{} {}", packages[index].0, packages[index].1))
+                .collect()
+        })
+        .collect()
+}
+
+/// RUSTSEC-2026-0620: `curve25519-dalek` 1.1.0 to 5.0.0 gets some scalar
+/// multiplications wrong on AVX-512. The pinned asupersync reaches the crate
+/// through `nkeys` (bead `fa-dalek-audit-bs17`).
+#[test]
+fn rustsec_2026_0620_pinned_foundation_closure_is_unaffected() {
+    let affected = |lock: &str| -> Vec<String> {
+        lock_paths(lock, "asupersync", "curve25519-dalek")
+            .into_iter()
+            .filter(|path| {
+                let number: Vec<u64> = path[path.len() - 1]
+                    .trim_start_matches("curve25519-dalek ")
+                    .split('.')
+                    .map(|part| part.parse().expect("a released version"))
+                    .collect();
+                (vec![1, 1, 0]..vec![5, 1, 0]).contains(&number)
+            })
+            .map(|path| path.join(" > "))
+            .collect()
+    };
+    let lock = fs::read_to_string(default_workspace_root().join("Cargo.lock"))
+        .expect("read the workspace Cargo.lock");
+    assert_eq!(affected(&lock), Vec::<String>::new());
+
+    // The same path with an affected release must be reported.
+    let paths = lock_paths(&lock, "asupersync", "curve25519-dalek");
+    assert_eq!(
+        paths.len(),
+        1,
+        "asupersync reaches one curve25519-dalek: {paths:?}"
+    );
+    let current = paths[0][paths[0].len() - 1].trim_start_matches("curve25519-dalek ");
+    let entry = |version: &str| format!("name = \"curve25519-dalek\"\nversion = \"{version}\"\n");
+    for old in ["4.1.3", "5.0.0"] {
+        let planted = lock.replacen(&entry(current), &entry(old), 1);
+        let found = affected(&planted);
+        assert_eq!(found.len(), 1, "{old}: {found:?}");
+        assert!(
+            found[0].starts_with("asupersync ")
+                && found[0].contains(" > nkeys ")
+                && found[0].ends_with(&format!(" > curve25519-dalek {old}")),
+            "{found:?}"
+        );
+    }
+}
+
 #[test]
 fn autotests_false_refuses_orphaned_integration_tests() {
     let root = default_workspace_root();
