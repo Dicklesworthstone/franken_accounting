@@ -4281,6 +4281,120 @@ fn a_promoted_account_takes_only_the_legs_its_earlier_entries_dictate() {
     assert!(!verified.needs_reclose);
 }
 
+/// fa-lgtf (plan §4.3): an expense account opened with its end declared
+/// takes no leg dated from that day on, an exact reversal included. The
+/// year-end close still takes its balance, and a map made then may name it.
+#[test]
+fn an_account_past_its_end_takes_only_its_own_year_end_close() {
+    let (mut h, equity) = year_end_close_fixture();
+    let ctx = h.ctx();
+    let opened = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let end = h.day().succ().unwrap();
+    let booth = AccountSpec {
+        code: "6970".into(),
+        name: "Trade fair booth".into(),
+        account_type: fa_model::AccountType::EXPENSE.0,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(h.usd),
+        parent_code: None,
+        limit: None,
+    };
+    let description = h.statement("Used until the fair is over", 94);
+    let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let booth = h
+        .runtime
+        .block_on(fa_journal::open_account(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &booth,
+            opened,
+            Some(end),
+            PRINCIPAL,
+            opened,
+            b"open-booth",
+            description,
+            &schema,
+        ))
+        .unwrap()
+        .unwrap()
+        .account_vid;
+    let paid = |h: &Harness, cents: i128| {
+        vec![
+            LegPayload::simple(Side::Debit, booth, Amount::new(h.usd, cents)),
+            LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, cents)),
+        ]
+    };
+    let fair = h
+        .post(h.request(
+            h.proposal(paid(&h, 12_800), b"fair", EntryClass::ORIGINAL),
+            &["post"],
+        ))
+        .expect("the account is open on the day before its end");
+
+    let head = h.db.frontier().unwrap();
+    for mut proposal in [
+        h.proposal(paid(&h, 10), b"late-fair", EntryClass::ORIGINAL),
+        h.proposal(paid(&h, 10), b"accrued-fair", EntryClass::ADJUSTING),
+        h.pending(paid(&h, 10), b"held-fair"),
+        h.reversal_of_entry(fair.entry_ref(), b"undo-fair"),
+    ] {
+        let class = proposal.class;
+        proposal.effective_date = end;
+        let refusal = h.post(h.request(proposal, &["post"])).unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.exit),
+            (code::NOT_A_LEAF, exit::REFUSAL),
+            "{class:?}: {refusal}"
+        );
+    }
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    // The map in force does not name it. The refusal prints the map that does.
+    let capability = Capability::embedded(PRINCIPAL, &["read", "post", "close"]).unwrap();
+    let refusal = fa_journal::closing::prepare_year_end_close(
+        &h.db,
+        &h.ctx(),
+        &h.book,
+        &capability,
+        &fa_journal::closing::YearEndCloseRequest {
+            fiscal_year: 2026,
+            closing_period: "FY2026-CLOSE".into(),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(refusal.fix.contains(" --route 6970:3000"), "{refusal}");
+    let routes = [(h.rent, equity), (h.revenue, equity), (booth, equity)].into();
+    year_end_close_routes(&mut h, routes, b"routes-with-booth");
+
+    let close = |h: &mut Harness, key: &[u8]| {
+        let prepared = year_end_close_prepare(h);
+        let proposal = year_end_close_proposal(h, &prepared, key);
+        h.post(h.request(proposal, &["read", "post", "close"]))
+            .expect("the year closes")
+            .recorded_at()
+    };
+    let at = close(&mut h, b"close-year");
+    assert_eq!(year_end_close_net(&h, booth, at), 0);
+    assert_eq!(year_end_close_net(&h, equity, at), 12_800);
+
+    // A bill found later belongs to a day on which the account was open.
+    h.post(h.request(
+        h.proposal(paid(&h, 200), b"found-later", EntryClass::ORIGINAL),
+        &["post"],
+    ))
+    .expect("a day before the end still takes an entry");
+    assert!(year_end_close_verify(&h, None).needs_reclose);
+    let at = close(&mut h, b"reclose-year");
+    assert_eq!(year_end_close_net(&h, booth, at), 0);
+    assert_eq!(year_end_close_net(&h, equity, at), 13_000);
+    let verified = year_end_close_verify(&h, None);
+    assert!(verified.is_green());
+    assert!(!verified.needs_reclose);
+}
+
 /// fa-s7x: the planted negatives. A refused intent never enters the draft;
 /// only the owner plans into it; the owner never promotes it; an unknown
 /// draft is FA-REF-157; a period closed after planning refuses the

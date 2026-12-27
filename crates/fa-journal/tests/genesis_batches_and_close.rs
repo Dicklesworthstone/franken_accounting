@@ -1919,7 +1919,7 @@ fn year_end_close_retired_zero_accounts_keep_source_and_lifecycle_dependencies()
 }
 
 #[test]
-fn year_end_close_refuses_nonzero_retired_accounts_with_or_without_a_route() {
+fn year_end_close_empties_a_retired_account_that_a_late_entry_refilled() {
     let (mut h, equity) = year_end_close_fixture();
     let expense = h
         .post(h.request(
@@ -1939,7 +1939,8 @@ fn year_end_close_refuses_nonzero_retired_accounts_with_or_without_a_route() {
     let reviewed = year_end_close_proposal(&h, &zero, b"inactive-zero-review");
 
     // The late-recorded expense is still effective inside [opened, closed),
-    // so the native posting law admits it. A December Closing leg is outside.
+    // so the native posting law admits it. The December Closing leg lies
+    // outside, and is the one leg that still reaches the account (fa-lgtf).
     h.post(h.request(
         h.proposal(
             h.rent_legs(1),
@@ -1954,45 +1955,53 @@ fn year_end_close_refuses_nonzero_retired_accounts_with_or_without_a_route() {
         closing_period: "FY2026-CLOSE".into(),
     };
     let capability = Capability::embedded(PRINCIPAL, &["read", "post", "close"]).unwrap();
-    for omit_route in [false, true] {
-        if omit_route {
-            let routes = [(h.revenue, equity)].into();
-            year_end_close_routes(&mut h, routes, b"omit-nonzero-inactive-route");
-        }
-        let head = h.db.frontier().unwrap();
-        let refusal = fa_journal::closing::prepare_year_end_close(
-            &h.db,
-            &h.ctx(),
-            &h.book,
-            &capability,
-            &request,
-        )
-        .unwrap()
+    // The account was empty in the review, and needed no route then. Now it
+    // needs one, and the refusal names it.
+    let routes = [(h.revenue, equity)].into();
+    year_end_close_routes(&mut h, routes, b"omit-nonzero-inactive-route");
+    let head = h.db.frontier().unwrap();
+    let refusal = fa_journal::closing::prepare_year_end_close(
+        &h.db,
+        &h.ctx(),
+        &h.book,
+        &capability,
+        &request,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-102", exit::REFUSAL));
+    assert!(
+        refusal
+            .message
+            .contains("no reviewed closing destination: 6000"),
+        "{refusal}"
+    );
+    assert!(refusal.fix.contains(" --route 6000:3000"), "{refusal}");
+    assert_eq!(year_end_close_net(&h, h.rent, head), 1);
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let routes = [(h.rent, equity), (h.revenue, equity)].into();
+    year_end_close_routes(&mut h, routes, b"route-the-retired-account");
+    let head = h.db.frontier().unwrap();
+    let stale = h
+        .post_plan(h.request(reviewed, &["read", "post", "close"]))
         .unwrap_err();
-        assert_eq!((refusal.code, refusal.exit), ("FA-REF-102", exit::REFUSAL));
-        assert!(
-            refusal
-                .message
-                .contains("nonzero fiscal-year balance at carrying value")
-                && refusal
-                    .message
-                    .contains("not a posting leaf effective at fiscal-year end"),
-            "{refusal}"
-        );
-        assert!(refusal.message.contains("6000"));
-        assert!(
-            refusal
-                .fix
-                .starts_with("account 6000 takes no postings from 2026-06-01 on."),
-            "{refusal}"
-        );
-        assert!(
-            h.post_plan(h.request(reviewed.clone(), &["read", "post", "close"]))
-                .is_err()
-        );
-        assert_eq!(year_end_close_net(&h, h.rent, head), 1);
-        assert_eq!(h.db.frontier().unwrap(), head);
-    }
+    assert_eq!((stale.code, stale.exit), ("FA-REF-034", exit::CONFLICT));
+    assert_eq!(h.db.frontier().unwrap(), head);
+    let prepared = year_end_close_prepare(&h);
+    let closed = h
+        .post(h.request(
+            year_end_close_proposal(&h, &prepared, b"refilled-account-close"),
+            &["read", "post", "close"],
+        ))
+        .expect("the year closes")
+        .recorded_at();
+    assert_eq!(year_end_close_net(&h, h.rent, closed), 0);
+    assert_eq!(year_end_close_net(&h, h.revenue, closed), 0);
+    assert_eq!(year_end_close_net(&h, equity, closed), -999);
+    let verified = year_end_close_verify(&h, None);
+    assert!(verified.is_green());
+    assert!(!verified.needs_reclose);
 }
 
 /// fa-xvba (plan §8.2 `Reclassifies`): a Reclassification moves a positive

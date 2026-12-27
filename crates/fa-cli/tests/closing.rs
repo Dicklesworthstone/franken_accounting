@@ -273,6 +273,52 @@ impl Fixture {
             ],
         )
     }
+
+    /// Bundle a certificate and check it without the book, with the arguments
+    /// the bundle command prints. The caller has made the checkpoint.
+    fn verifies_offline(&self, certificate: &str) {
+        let file = |kind: &str| {
+            let path = self.dir.join(format!("{certificate}.{kind}"));
+            path.display().to_string()
+        };
+        let (bundle, receipt) = (file("fab"), file("receipt"));
+        let produced = ok(
+            &self.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &format!("C:{certificate}"),
+                "--out",
+                &bundle,
+                "--receipt-out",
+                &receipt,
+            ],
+        );
+        let (_, expected) = text(&produced, "verify")
+            .split_once("--expect ")
+            .expect("the printed command pins the certificate");
+        let argv: Vec<String> = [
+            "report",
+            &bundle,
+            "--key",
+            text(&produced, "checkpoint_public_key"),
+            "--receipt",
+            &receipt,
+            "--json",
+            "--expect",
+        ]
+        .into_iter()
+        .chain(expected.split_whitespace())
+        .map(str::to_string)
+        .collect();
+        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+        assert_eq!(
+            offline.exit, 0,
+            "report {certificate}: {}{}",
+            offline.stdout, offline.stderr
+        );
+    }
 }
 
 fn leg_nets(event: &Json) -> BTreeMap<String, i128> {
@@ -1260,45 +1306,8 @@ fn a_year_closes_after_an_expense_account_became_a_summary() {
         certify(&["statement", "balance-sheet", "--functional"]).1.0,
     ];
     ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
-    for (index, oid) in reports.iter().enumerate() {
-        let file = |name: &str| f.dir.join(format!("{index}.{name}")).display().to_string();
-        let (bundle, receipt) = (file("fab"), file("receipt"));
-        let produced = ok(
-            &f.book,
-            &[
-                "bundle",
-                "produce",
-                "--certificate",
-                &format!("C:{oid}"),
-                "--out",
-                &bundle,
-                "--receipt-out",
-                &receipt,
-            ],
-        );
-        let (_, expected) = text(&produced, "verify")
-            .split_once("--expect ")
-            .expect("the printed command pins the certificate");
-        let argv: Vec<String> = [
-            "report",
-            &bundle,
-            "--key",
-            text(&produced, "checkpoint_public_key"),
-            "--receipt",
-            &receipt,
-            "--json",
-            "--expect",
-        ]
-        .into_iter()
-        .chain(expected.split_whitespace())
-        .map(str::to_string)
-        .collect();
-        let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
-        assert_eq!(
-            offline.exit, 0,
-            "report {index}: {}{}",
-            offline.stdout, offline.stderr
-        );
+    for oid in &reports {
+        f.verifies_offline(oid);
     }
 
     // The rent was a mistake after all: its entry can still be reversed, and
@@ -1409,39 +1418,106 @@ fn a_year_closes_while_its_accounts_have_balance_limits() {
         .iter()
         .find(|event| text(event, "event") == "report_certificate")
         .expect("the certificate");
-    let file = |name: &str| f.dir.join(name).display().to_string();
-    let (bundle, receipt) = (file("limited.fab"), file("limited.receipt"));
     ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
-    let produced = ok(
+    f.verifies_offline(text(certificate, "oid"));
+}
+
+/// An expense account opened with its end declared, for a fair in December.
+/// Its year closes with the map the refusal prints, the income statement keeps
+/// the amount, and a recipient without the book reaches it too.
+#[test]
+fn a_year_closes_after_an_expense_account_reached_its_declared_end() {
+    let f = Fixture::new(true);
+    let booth = write(
+        &f.dir,
+        "booth.json",
+        r#"{"code":"6970","name":"Fair booth","type":"Expense","unit":"USD"}"#,
+    );
+    ok(
         &f.book,
         &[
-            "bundle",
-            "produce",
-            "--certificate",
-            &format!("C:{}", text(certificate, "oid")),
-            "--out",
-            &bundle,
-            "--receipt-out",
-            &receipt,
+            "chart",
+            "open",
+            &booth,
+            "--opened",
+            "2026-01-01",
+            "--closed",
+            "2026-12-31",
         ],
     );
-    let (_, expected) = text(&produced, "verify")
-        .split_once("--expect ")
-        .expect("the printed command pins the certificate");
-    let argv = [
-        "report",
-        &bundle,
+    f.post("sale", "1000", "4000", "500.00");
+    f.post("booth", "6970", "1000", "128.00");
+    let late = write(
+        &f.dir,
+        "late.json",
+        r#"{"effective_date":"2026-12-31","description":"A day too late","idempotency_key":"late","legs":[{"side":"debit","account":"6970","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"1.00 USD"}]}"#,
+    );
+    let (exit, refused) = run(
+        &f.book,
+        &["post", "--intent", &late, "--evidence", &f.evidence],
+    );
+    assert_eq!(exit, 3, "{}", refused.render());
+    assert!(text(&refused, "message").contains("outside its effective interval"));
+
+    let year_end = [
+        "close",
+        "year-end",
+        "--fiscal-year",
+        "2026",
+        "--period",
+        "FY2026-CLOSE",
         "--key",
-        text(&produced, "checkpoint_public_key"),
-        "--receipt",
-        &receipt,
-        "--expect",
-        expected,
-        "--json",
-    ]
-    .map(str::to_string);
-    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
-    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
+        "close-2026",
+        "--evidence",
+        &f.evidence,
+        "--review-only",
+    ];
+    let (exit, refused) = run(&f.book, &year_end);
+    assert_eq!(exit, 3, "{}", refused.render());
+    let words = get(get(get(&refused, "refusal"), "fix"), "argv");
+    let words = words.as_arr().expect("a command").iter();
+    let map: Vec<_> = words.map(|word| word.as_str().expect("a word")).collect();
+    assert!(map.contains(&"6970:3000"), "{map:?}");
+    ok(&f.book, &map);
+
+    let (_, reviewed) = f.review("close-2026");
+    assert_eq!(
+        leg_nets(&reviewed),
+        BTreeMap::from([
+            ("3000".into(), -37_200),
+            ("4000".into(), 50_000),
+            ("6970".into(), -12_800),
+        ])
+    );
+    f.close_now("close-2026");
+    ok(&f.book, &["verify", "close", "FY2026"]);
+
+    let certify = |statement: &[&str]| {
+        let args = [statement, &["--for", "FY2026-P12", "--certify"]].concat();
+        let (code, events) = equity_certificate::many(&f.book, &args);
+        assert_eq!(code, 0, "{args:?}: {events:?}");
+        let certificate = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .expect("the certificate");
+        (events[0].clone(), text(certificate, "oid").to_string())
+    };
+    let (income, _) = certify(&["statement", "income-statement"]);
+    assert!(
+        income.render().contains("128.00 USD"),
+        "{}",
+        income.render()
+    );
+    let lines = get(&income, "lines").as_arr().expect("lines").iter();
+    let earned: Vec<_> = lines
+        .filter(|line| text(line, "code") == "net_income")
+        .map(|line| get(line, "amounts").render())
+        .collect();
+    assert_eq!(earned, [r#"["372.00 USD"]"#]);
+    // The functional report replays the closing entry against its routes.
+    let (_, functional) = certify(&["statement", "balance-sheet", "--functional"]);
+    ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    f.verifies_offline(&functional);
 }
 
 /// A loss would take retained earnings below their covenant. The close says so

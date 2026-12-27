@@ -305,6 +305,21 @@ fn effective(schema: &metadata::Schema, account: u128, day: i32) -> Result<bool,
     Ok(opened.is_none_or(|start| start <= day) && closed.is_none_or(|end| day < end))
 }
 
+/// Whether a year-end close of `day` reaches the account: an income or expense
+/// account past its end still gives up the balance of the entries it keeps.
+fn closes(
+    schema: &metadata::Schema,
+    account: u128,
+    nominal: bool,
+    day: i32,
+) -> Result<bool, ReportError> {
+    let opened = schema
+        .account_effectivity
+        .get(&account)
+        .and_then(|dates| dates[0]);
+    Ok(effective(schema, account, day)? || nominal && opened.is_none_or(|start| start <= day))
+}
+
 fn account(
     schema: &metadata::Schema,
     id: u128,
@@ -323,7 +338,7 @@ fn account(
     if (nominal && !matches!(row.account_type, 4 | 5))
         || (!nominal && row.account_type != 3)
         || unit.is_some_and(|unit| row.unit_policy >= 0 && row.unit_policy != i64::from(unit))
-        || posting && (!takes_legs || !effective(schema, id, day)?)
+        || posting && (!takes_legs || !closes(schema, id, nominal, day)?)
     {
         return Err(invalid(
             "closing requires effective nominal-to-equity routes accepting each source currency",
@@ -546,7 +561,7 @@ impl History<'_> {
                             if !takes_legs
                                 || nominal && !matches!(row.account_type, 4 | 5)
                                 || !nominal && row.account_type != 3
-                                || !effective(&schema, id, map.date)?
+                                || !closes(&schema, id, nominal, map.date)?
                             {
                                 return Err(invalid(
                                     "closing-map declaration requires effective nominal/equity posting leaves",
@@ -791,10 +806,11 @@ impl History<'_> {
         let mut bound_unrouted = BTreeSet::new();
         for ((id, unit, entity, fund), cell) in cells {
             let row = &schema.accounts[&id];
-            let open = effective(&schema, id, end)?;
-            let inactive = !row.is_leaf || !open;
-            // An account that became a summary closes the balance it kept.
-            let closable = open && (row.is_leaf || schema.promoted_accounts.contains(&id));
+            let inactive = !row.is_leaf || !effective(&schema, id, end)?;
+            // An account that became a summary, or whose end has passed, closes
+            // the balance it kept.
+            let closable = closes(&schema, id, true, end)?
+                && (row.is_leaf || schema.promoted_accounts.contains(&id));
             if !closable && !cell.total.zero() {
                 return Err(invalid(
                     "inactive nominal account retains a nonzero native/functional balance",

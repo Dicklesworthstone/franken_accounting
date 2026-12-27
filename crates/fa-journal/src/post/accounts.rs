@@ -374,7 +374,14 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             .because(Why::Law("FA-INV-01.leaf-only".to_string()))
             .or_field_change(format!("legs[{i}].account"), leaves)));
         }
-        if !effectivity.is_effective_at(effective_date) {
+        // Past its end an account takes one more leg: the year-end Closing of
+        // its own income or expense.
+        let open = if class == EntryClass::CLOSING {
+            effectivity.closes_at(fa_model::AccountType(account.account_type), effective_date)
+        } else {
+            effectivity.is_effective_at(effective_date)
+        };
+        if !open {
             return Ok(Err(Refusal::new(
                 code::NOT_A_LEAF,
                 exit::REFUSAL,

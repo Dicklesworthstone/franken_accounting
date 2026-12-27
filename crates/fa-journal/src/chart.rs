@@ -93,6 +93,15 @@ impl AccountEffectivity {
             && self.closed.is_none_or(|closed| day < closed)
     }
 
+    /// Whether the year-end close dated `day` reaches the account. An income or
+    /// expense account past its end still gives up the balance of the entries it
+    /// keeps (plan §4.3); every other leg needs [`Self::is_effective_at`].
+    #[must_use]
+    pub fn closes_at(&self, account_type: AccountType, day: DateDay) -> bool {
+        self.is_effective_at(day)
+            || (account_type.is_flow() && self.opened.is_none_or(|opened| day >= opened))
+    }
+
     pub fn encode_payload(&self) -> Result<Option<Vec<u8>>, EncodeError> {
         if self.is_empty() {
             return Ok(None);

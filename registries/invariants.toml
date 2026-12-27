@@ -252,13 +252,13 @@ waiver = "forbidden"
 invariant = "FA-INV-01"
 id = "account-effective"
 status = "live"
-statement = "Every leg posts to an account FA-INV-01.leaf-only admits, and the account's effectivity interval covers the entry's effective date."
+statement = "Every leg posts to an account FA-INV-01.leaf-only admits, and the account's effectivity interval covers the entry's effective date. Past its end an account takes one more leg: the year-end Closing of its own income or expense."
 evidence_class = "invariant"
 checker_strength = "differential"
 first_gate = "G2"
 owner = "fa-up7"
 checkers = ["fa-journal::tests/genesis.rs::account_lifecycle_open_close_promote_and_historical_chart_replay_match_oracle"]
-negatives = ["fa-journal::tests/genesis.rs::posting_outside_account_effective_interval_or_invalid_close_and_promote_is_refused"]
+negatives = ["fa-journal::tests/genesis.rs::posting_outside_account_effective_interval_or_invalid_close_and_promote_is_refused", "fa-journal::tests/genesis.rs::an_account_past_its_end_takes_only_its_own_year_end_close"]
 depends = ["FA-INV-01.leaf-only"]
 waiver = "forbidden"
 

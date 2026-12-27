@@ -5945,16 +5945,135 @@ mod tests {
             sides,
             [("6000", false, Some(900)), ("3000", true, Some(900))]
         );
-        // A promoted account that is no longer open at year-end, one that was
-        // always a summary, and a promoted destination do not close.
+        // It gives them up although it ended before the year did. An account that
+        // was always a summary, and a promoted destination, do not close.
         let mut ended = input.clone();
         ended.accounts.get_mut("6000").unwrap().active_at_year_end = false;
-        assert!(closing::compute_year_end_close(&ended).is_err());
+        assert_eq!(
+            closing::compute_year_end_close(&ended).unwrap().legs,
+            result.legs
+        );
         let mut summary = input.clone();
         summary.accounts.get_mut("6000").unwrap().promoted = false;
         assert!(closing::compute_year_end_close(&summary).is_err());
         let equity = input.accounts.get_mut("3000").unwrap();
         (equity.is_leaf, equity.promoted) = (false, true);
+        assert!(closing::compute_year_end_close(&input).is_err());
+    }
+
+    /// An expense account past its declared end (plan §4.3) admits no leg of
+    /// any class that is dated then. The year still closes what it holds, once.
+    #[test]
+    fn an_account_past_its_end_closes_but_takes_no_new_leg() {
+        let day = |day| DateDay::from_ymd(2026, 3, day).unwrap();
+        let account = |code: &str| Account {
+            code: code.into(),
+            is_leaf: true,
+            unit: Some(1),
+        };
+        let mut o = Oracle::new(FiscalCalendar::monthly("cal", 1, 1).unwrap());
+        o.add_account(account("1000"));
+        o.open_account(account("6970"), None, day(1), Some(day(16)))
+            .unwrap();
+        o.create_periods(2026);
+        o.transition("FY2026-P03", PeriodTransition::Open).unwrap();
+        let mut post = |class: &str, date: DateDay| {
+            o.post(&Intent {
+                class: class.into(),
+                date,
+                discriminator: None,
+                legs: [(Side::Debit, "6970"), (Side::Credit, "1000")]
+                    .into_iter()
+                    .map(|(side, account)| Leg {
+                        side,
+                        account: account.into(),
+                        unit: 1,
+                        entity: None,
+                        mantissa: 128,
+                    })
+                    .collect(),
+                key: format!("{class}-{date}").into_bytes(),
+                ops: vec!["post".into()],
+                approvals: 0,
+                reverses: None,
+                supersession_reason: 0,
+                resolves: None,
+                settles: Vec::new(),
+            })
+        };
+        assert!(matches!(post("Original", day(15)), Verdict::Posted { .. }));
+        for class in ["Original", "Pending", "Adjusting"] {
+            let refused = Verdict::Refused {
+                code: code::NOT_A_LEAF,
+            };
+            assert_eq!(post(class, day(16)), refused, "{class}");
+        }
+
+        let closing_account = |is_flow: bool, active_at_year_end: bool| {
+            let code = if is_flow { "6970" } else { "3000" };
+            let row = closing::OracleClosingAccount {
+                code: code.into(),
+                is_flow,
+                is_equity: !is_flow,
+                is_leaf: true,
+                promoted: false,
+                active_at_year_end,
+            };
+            (code.to_string(), row)
+        };
+        let leg = |is_debit: bool| closing::OracleClosingLeg {
+            account: "6970".into(),
+            unit: "USD".into(),
+            is_currency: true,
+            is_debit,
+            native: Int::from_u128(128),
+            base: None,
+            entity: None,
+            fund: None,
+            party: None,
+            analytic_dimensions: Vec::new(),
+            other_dimensions: Vec::new(),
+        };
+        let mut input = closing::OracleClosingInput {
+            version: None,
+            base_unit: "USD".into(),
+            entities: Vec::new(),
+            routes: BTreeMap::from([("6970".into(), "3000".into())]),
+            has_foreign_route: false,
+            accounts: BTreeMap::from([closing_account(false, true), closing_account(true, false)]),
+            legs: vec![leg(true)],
+        };
+        let closed = closing::compute_year_end_close(&input).unwrap();
+        let sides: Vec<_> = closed
+            .legs
+            .iter()
+            .map(|l| (l.account.as_str(), l.is_debit, l.native.to_i128()))
+            .collect();
+        assert_eq!(
+            sides,
+            [("6970", false, Some(128)), ("3000", true, Some(128))]
+        );
+        // Once the close is in the year, the account holds nothing: it needs
+        // neither another leg nor a route.
+        input.legs.push(leg(false));
+        input.routes.clear();
+        assert!(
+            closing::compute_year_end_close(&input)
+                .unwrap()
+                .legs
+                .is_empty()
+        );
+        // An Equity account past its end receives nothing. That matters only
+        // to an account with something to give.
+        input.routes.insert("6970".into(), "3000".into());
+        input.accounts.extend([closing_account(false, false)]);
+        assert!(
+            closing::compute_year_end_close(&input)
+                .unwrap()
+                .legs
+                .is_empty()
+        );
+        input.legs.pop();
         assert!(closing::compute_year_end_close(&input).is_err());
     }
 

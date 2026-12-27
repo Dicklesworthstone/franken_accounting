@@ -126,8 +126,9 @@ impl ClosingRoutesSpec {
             let to = accounts.get(target).ok_or_else(|| {
                 format!("closing target {:032x} is not a declared account", target.0)
             })?;
-            // An account that became a summary keeps its entries, and a map
-            // recorded afterwards still has to say where their balance goes.
+            // An account that became a summary, or whose end has passed, keeps
+            // its entries, and a map recorded afterwards still has to say where
+            // their balance goes.
             let promoted = effectivity
                 .get(source)
                 .is_some_and(|dates| dates.promoted_on.is_some());
@@ -153,7 +154,7 @@ impl ClosingRoutesSpec {
                     .get(&account.vid)
                     .copied()
                     .unwrap_or_default()
-                    .is_effective_at(self.effective_from)
+                    .closes_at(AccountType(account.account_type), self.effective_from)
                 {
                     return Err(format!(
                         "account {} is not effective on closing-map start {}",

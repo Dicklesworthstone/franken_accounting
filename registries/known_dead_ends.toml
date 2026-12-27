@@ -180,12 +180,3 @@ shape = "euro_revalued"
 owner_bead = "fa-pen1"
 expires_on = "2027-01-31"
 reproduction_summary = "EUR invoice, fa fx revalue, fa reverse <invoice> -> refused until its valuation is zero, which takes an invented closing rate"
-
-[[known_dead_end]]
-id = "ended_expense_account_blocks_year_close"
-task = "close_year"
-accepted_state = "Income or expense account opened with an end date inside the year, holding an amount"
-shape = "account_opened_with_an_end"
-owner_bead = "fa-lgtf"
-expires_on = "2027-01-31"
-reproduction_summary = "fa chart open --closed 2025-02-01, post to the account in January, fa close year-end -> refused, and the month to correct is closed"

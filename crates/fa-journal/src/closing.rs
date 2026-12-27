@@ -315,8 +315,8 @@ fn unsupported(message: impl core::fmt::Display) -> Refusal {
 
 /// A refusal whose way out is a new closing map. A map version replaces the one
 /// before it as a whole, so the command spells out all of it: the routes in
-/// force whose accounts still work on the year's last day, and every account
-/// in `wanted`. A destination nobody has decided yet is proposed only where one
+/// force whose accounts the close still reaches, and every account in
+/// `wanted`. A destination nobody has decided yet is proposed only where one
 /// Equity account stands out, and the text says so.
 fn map_refusal<V: Vfs + Clone>(
     db: &Database<V>,
@@ -331,11 +331,12 @@ fn map_refusal<V: Vfs + Clone>(
     let at = chart.known_at();
     let usable = |account: VId| {
         chart.accounts().get(&account).filter(|row| {
-            (row.is_leaf || (AccountType(row.account_type).is_flow() && chart.is_promoted(account)))
+            let kind = AccountType(row.account_type);
+            (row.is_leaf || (kind.is_flow() && chart.is_promoted(account)))
                 && chart
                     .account_effectivity(account)
                     .unwrap_or_default()
-                    .is_effective_at(end)
+                    .closes_at(kind, end)
         })
     };
     let mut map: BTreeMap<&str, (UnitPolicy, Option<&str>)> = BTreeMap::new();
@@ -850,8 +851,9 @@ fn route_account<'a>(
         .get(&account)
         .ok_or_else(|| unsupported("a closing route names an unknown account"))?;
     let kind = AccountType(row.account_type);
-    // An income or expense account that became a summary still gives up the
-    // balance of the entries it keeps. Nothing new goes to an Equity one.
+    // An income or expense account that became a summary, or whose end has
+    // passed, still gives up the balance of the entries it keeps. Nothing new
+    // goes to an Equity one.
     let posting = row.is_leaf || (nominal && chart.is_promoted(account));
     if (require_posting && !posting)
         || (nominal && !kind.is_flow())
@@ -872,7 +874,7 @@ fn route_account<'a>(
         && !chart
             .account_effectivity(account)
             .unwrap_or_default()
-            .is_effective_at(day)
+            .closes_at(kind, day)
     {
         return Err(unsupported(
             "a closing route account is not effective at the fiscal-year-end date",
@@ -1704,24 +1706,18 @@ fn observe<V: Vfs + Clone>(
     };
     for (&(account, unit, entity, fund), cell) in &balances {
         let row = &chart.accounts()[&account];
-        // An account that became a summary closes the balance it kept.
-        let closable = effective_at_end(account) && (row.is_leaf || chart.is_promoted(account));
+        // An account that became a summary, or whose end has passed, closes the
+        // balance it kept.
+        let closable = chart
+            .account_effectivity(account)
+            .unwrap_or_default()
+            .closes_at(AccountType(row.account_type), end)
+            && (row.is_leaf || chart.is_promoted(account));
         if !closable && !cell.total.is_zero() {
-            let mut refusal = unsupported(format!(
-                "nominal account {} has a nonzero fiscal-year balance at carrying value but is not a posting leaf effective at fiscal-year end",
+            return Ok(Err(unsupported(format!(
+                "nominal account {} has a nonzero fiscal-year balance at carrying value but was never a posting leaf by fiscal-year end",
                 row.code,
-            ));
-            if let Some(closed) = chart
-                .account_effectivity(account)
-                .unwrap_or_default()
-                .closed
-            {
-                refusal.fix = format!(
-                    "account {} takes no postings from {closed} on. Move its balance to an open account with an entry dated before that day (`fa post --intent <file>`), then prepare the close again",
-                    row.code
-                );
-            }
-            return Ok(Err(refusal));
+            ))));
         }
         let closes_to = match routes.routes.get(&account) {
             Some(destination) => *destination,

@@ -302,11 +302,12 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
     for ((account_code, unit, entity, fund), cell) in cells {
         let row = &input.accounts[&account_code];
         let inactive = !row.is_leaf || !row.active_at_year_end;
-        // A promoted account closes the balance of the entries it kept.
-        let closable = row.active_at_year_end && (row.is_leaf || row.promoted);
+        // The entries were posted while the account was an open leaf. It gives
+        // up their balance even if it became a summary or ended since.
+        let closable = row.is_leaf || row.promoted;
         if !closable && !cell.total.is_zero() {
             return Err(format!(
-                "inactive nominal account `{account_code}` retains a nonzero balance"
+                "nominal account `{account_code}` was never a posting leaf but has a nonzero balance"
             ));
         }
         let Some(destination) = input.routes.get(&account_code) else {
@@ -317,6 +318,11 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
                 "nominal account `{account_code}` has activity but no closing route"
             ));
         };
+        // An account that holds nothing gives its destination no leg, so an
+        // ended destination does not matter to it.
+        if cell.total.is_zero() {
+            continue;
+        }
         let dest_row = input
             .accounts
             .get(destination)
@@ -325,9 +331,6 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
             return Err(format!(
                 "closing destination `{destination}` is not an effective Equity posting leaf"
             ));
-        }
-        if cell.total.is_zero() {
-            continue;
         }
         let balances: Vec<OracleBalance> = if valued {
             cell.buckets.into_values().collect()
