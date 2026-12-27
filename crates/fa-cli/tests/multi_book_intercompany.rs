@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fa_cli::json::{self, Json};
 use fa_cli::verbs::registry;
 
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn temporary() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -432,6 +436,86 @@ impl Fixture {
             ],
         );
         assert_eq!(text(&closed, "class"), "Closing");
+    }
+
+    /// Plan `command`, have `approvers` approve it, and commit the plan.
+    fn approved(&self, book: &Path, command: &[&str], terms: &[&str], approvers: &[&str]) -> Json {
+        let name = book.file_name().unwrap().to_str().unwrap();
+        let plan = self.dir.join(format!("{name}-{}.plan", command.join("-")));
+        let plan = plan.to_str().unwrap();
+        let planned = self.ok(book, &[command, terms, &["--plan-out", plan]].concat());
+        let digest = text(&planned, "proposal_digest");
+        let approvals: Vec<Json> = approvers
+            .iter()
+            .map(|who| {
+                let key = signing_key(book, who);
+                self.ok(
+                    book,
+                    &[
+                        "approve",
+                        "--proposal",
+                        digest,
+                        "--as",
+                        who,
+                        "--sign-key",
+                        &key,
+                    ],
+                )
+            })
+            .collect();
+        let mut commit = [command, &["--plan", plan]].concat();
+        for approval in &approvals {
+            commit.extend(["--approval", text(approval, "approval_vid")]);
+        }
+        self.ok(book, &commit)
+    }
+
+    /// 300.00 that the old system already showed on 1 January 2026.
+    fn migrate_opening(&self, source: &NativeBook, debit: &str, credit: &str) -> Entry {
+        let entity = source.entity;
+        let paper = self.file(
+            &format!("{entity}-old-system.csv"),
+            &format!("{debit},300.00,\n{credit},,300.00\n"),
+        );
+        let old = self.ok(
+            &source.path,
+            &[
+                "document",
+                "add",
+                &paper,
+                "--kind",
+                "Spreadsheet",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let old = text(&old, "oid");
+        let run = self.file(
+            &format!("{entity}-run.json"),
+            &format!(
+                r#"{{"run_key":"go-live","source_system":"ledger","mode":"OpeningOnly","trial_balance":"{old}","opening_date":"2026-01-01","lines":[{{"account":"{debit}","unit":"USD","debit":"300.00"}},{{"account":"{credit}","unit":"USD","credit":"300.00"}}]}}"#
+            ),
+        );
+        let chunk = self.file(
+            &format!("{entity}-chunk.json"),
+            &format!(
+                r#"{{"effective_date":"2026-01-01","effective_period":"FY2026-OPEN","idempotency_key":"opening","evidence":["{old}"],"description":"Opening balances","legs":[{{"side":"debit","account":"{debit}","amount":"300.00 USD","entity":"{entity}"}},{{"side":"credit","account":"{credit}","amount":"300.00 USD","entity":"{entity}"}}]}}"#
+            ),
+        );
+        let book = &source.path;
+        self.ok(book, &["migrate", "open", "--intent", &run]);
+        self.ok(book, &["period", "open", "FY2026-OPEN"]);
+        self.ok(book, &["period", "soft-close", "FY2026-OPEN"]);
+        let scheduled = ["--reason", "Scheduled"];
+        let close = ["period", "close", "FY2026-OPEN", "--yes"];
+        self.ok(book, &[&close[..], &scheduled].concat());
+        let lock = ["period", "lock", "FY2026-OPEN"];
+        self.approved(book, &lock, &scheduled, &["controller"]);
+        let both = ["controller", "auditor"];
+        let stage = ["migrate", "stage", "go-live"];
+        let staged = self.approved(book, &stage, &["--intent", &chunk], &both);
+        self.approved(book, &["migrate", "finalize", "go-live"], &[], &both);
+        Entry::posted(&staged)
     }
 
     fn loan(&self) -> Pair {
@@ -917,6 +1001,230 @@ fn native_intercompany_cli_replays_reversals_without_hiding_zero_net_role_histor
     let reversal_roots = f.manifest("FY2026-P04", april_heads, &[selected_reversal, service]);
     f.refused("reversal-is-not-root.json", "FY2026-P04", &reversal_roots);
     assert_eq!(f.heads(), april_heads);
+}
+
+/// The subsidiary pays its loan back. The refusal names the leg of the payment
+/// that no pair covers, and that pair is all the report still needs.
+#[test]
+fn native_intercompany_cli_names_the_posting_that_no_pair_covers() {
+    let f = Fixture::new(10_000);
+    let loan = f.loan();
+    let repayment = Pair {
+        key: "loan-repaid".into(),
+        parent: f.post(
+            &f.parent,
+            "parent-repaid",
+            "2026-04-10",
+            &[("debit", "P100", "200.00"), ("credit", "P120", "200.00")],
+        ),
+        subsidiary: f.post(
+            &f.subsidiary,
+            "subsidiary-repaid",
+            "2026-04-10",
+            &[("debit", "S210", "200.00"), ("credit", "S100", "200.00")],
+        ),
+        parent_leg: 1,
+        subsidiary_leg: 0,
+    };
+    let heads = f.heads();
+    let unnamed = f.manifest("FY2026-P04", heads, std::slice::from_ref(&loan));
+    let (exit, output) = f.consolidate("payment-not-named.json", "FY2026-P04", &unnamed);
+    assert_eq!(exit, 3, "{output}");
+    let missing = format!(
+        r#""entry":"{}","entry_digest":"{}","leg":1}}"#,
+        repayment.parent.vid, repayment.parent.digest
+    );
+    let said = data(&output);
+    assert!(text(&said, "fix").contains(&missing), "{output}");
+    // The member's own chart asks for pairs, so another mapping would not do.
+    let role = "`fa chart role <account> intercompany --remove`";
+    assert!(text(&said, "fix").contains(role), "{output}");
+
+    let named = f.manifest("FY2026-P04", heads, &[loan, repayment]);
+    assert_group(
+        &f.report("payment-named.json", "FY2026-P04", &named),
+        "1060.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+    );
+
+    // Nothing inside the group: the investment is mapped to the wrong account.
+    let mut mistaken = named;
+    let accounts =
+        r#"{"P100":"1000","P120":"1200","P150":"1200","P300":"3000","P310":"3100","P400":"4000"}"#;
+    set(
+        member(&mut mistaken, 0),
+        "accounts",
+        json::parse(accounts).unwrap(),
+    );
+    let (exit, output) = f.consolidate("wrong-mapping.json", "FY2026-P04", &mistaken);
+    assert_eq!(exit, 3, "{output}");
+    let said = data(&output);
+    assert!(text(&said, "message").contains("member P: "), "{output}");
+    assert!(text(&said, "fix").contains("map account P150"), "{output}");
+}
+
+/// A loan inside the group that came in with both members' opening balances. No
+/// pair can name it, and the refusal says the way out: an entry in each book
+/// moves it to a new account, the two new legs are the pair, and the old account
+/// stops being an intercompany one, in the member's chart and in the mapping.
+/// Neither of the last two is enough alone.
+#[test]
+fn native_intercompany_cli_pairs_a_migrated_balance_that_moved_to_a_new_account() {
+    let mut f = Fixture::new(10_000);
+    let old_payables = f.file(
+        "old-payables.json",
+        r#"{"code":"2900","name":"Other liabilities","type":"Liability","unit":"USD"}"#,
+    );
+    f.ok(
+        &f.group,
+        &["chart", "open", &old_payables, "--opened", "2026-01-01"],
+    );
+    f.group_at = f.head(&f.group);
+    let refused = |name: &str, input: &Json, message: &str, fixes: &[&str]| {
+        let (exit, output) = f.consolidate(name, "FY2026-P04", input);
+        assert_eq!(exit, 3, "{output}");
+        let said = data(&output);
+        assert!(text(&said, "message").contains(message), "{output}");
+        for needle in fixes {
+            assert!(text(&said, "fix").contains(needle), "{needle}: {output}");
+        }
+    };
+    let opening = Pair {
+        key: "opening-loan".into(),
+        parent: f.migrate_opening(&f.parent, "P120", "P300"),
+        subsidiary: f.migrate_opening(&f.subsidiary, "S100", "S210"),
+        parent_leg: 0,
+        subsidiary_leg: 1,
+    };
+    let remove = "`fa chart role <account> intercompany --remove`";
+    let way_out = [
+        "move the balance by an ordinary entry, dated no later than the last day of this period",
+        "to a new account with the role intercompany",
+        remove,
+    ];
+    let migrated = "came in with the opening balances, and no pair can name it";
+    let unnamed = f.manifest("FY2026-P04", f.heads(), &[]);
+    refused("not-named.json", &unnamed, migrated, &way_out);
+    let named = f.manifest("FY2026-P04", f.heads(), &[opening]);
+    refused("named.json", &named, migrated, &way_out);
+
+    let mut moved = Vec::new();
+    for (book, account, kind, legs) in [
+        (
+            &f.parent,
+            "P121",
+            "Asset",
+            [("debit", "P121", "300.00"), ("credit", "P120", "300.00")],
+        ),
+        (
+            &f.subsidiary,
+            "S211",
+            "Liability",
+            [("debit", "S210", "300.00"), ("credit", "S211", "300.00")],
+        ),
+    ] {
+        let path = f.file(
+            &format!("{account}.json"),
+            &format!(
+                r#"{{"code":"{account}","name":"By agreement","type":"{kind}","unit":"USD","roles":["intercompany"]}}"#
+            ),
+        );
+        f.ok(
+            &book.path,
+            &["chart", "open", &path, "--opened", "2026-04-01"],
+        );
+        moved.push(f.post(book, &format!("move-to-{account}"), "2026-04-02", &legs));
+    }
+    let subsidiary = moved.pop().unwrap();
+    let agreed = Pair {
+        key: "loan-by-agreement".into(),
+        parent: moved.pop().unwrap(),
+        subsidiary,
+        parent_leg: 0,
+        subsidiary_leg: 1,
+    };
+    let manifest = |old_receivable: &str, old_payable: &str| {
+        let mut input = f.manifest("FY2026-P04", f.heads(), std::slice::from_ref(&agreed));
+        for (index, accounts) in [
+            format!(
+                r#"{{"P100":"1000","P120":"{old_receivable}","P121":"1200","P150":"1500","P300":"3000","P310":"3100","P400":"4000"}}"#
+            ),
+            format!(
+                r#"{{"S100":"1000","S210":"{old_payable}","S211":"2100","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}}"#
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set(
+                member(&mut input, index),
+                "accounts",
+                json::parse(&accounts).unwrap(),
+            );
+        }
+        input
+    };
+    let only_mapped = manifest("1000", "2900");
+    refused("only-mapped.json", &only_mapped, migrated, &[remove]);
+    for (book, account) in [(&f.parent, "P120"), (&f.subsidiary, "S210")] {
+        f.ok(
+            &book.path,
+            &["chart", "role", account, "intercompany", "--remove"],
+        );
+    }
+    let only_the_role = manifest("1200", "2100");
+    let map = ["map account P120 to a group account without an intercompany role"];
+    refused("only-the-role.json", &only_the_role, migrated, &map);
+    assert_group(
+        &f.report("moved.json", "FY2026-P04", &manifest("1000", "2900")),
+        "1360.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+    );
+}
+
+#[test]
+fn native_intercompany_cli_names_the_member_whose_retained_earnings_are_unmarked() {
+    let f = Fixture::new(10_000);
+    let service = f.service("120.00", "120.00", "2026-03-15");
+    f.prepare_closing(&f.parent, &["P400:P310"]);
+    f.prepare_closing(&f.subsidiary, &["S400:S310", "S500:S310"]);
+    f.close_source(&f.parent, "close-parent-income");
+    let role = ["chart", "role", "P310", "retained_earnings"];
+    f.ok(&f.parent.path, &[&role[..], &["--remove"]].concat());
+    let unmarked = f.manifest("FY2026-P12", f.heads(), std::slice::from_ref(&service));
+    let (exit, output) = f.consolidate("unmarked.json", "FY2026-P12", &unmarked);
+    assert_eq!(exit, 3, "{output}");
+    let said = data(&output);
+    let message = text(&said, "message");
+    assert!(message.starts_with("member P: "), "{output}");
+    let command = "`fa chart role <account> retained_earnings`";
+    assert!(text(&said, "fix").contains(command), "{output}");
+
+    // Two marked accounts are one too many, and the refusal says how to take
+    // the role from one of them.
+    f.ok(&f.parent.path, &role);
+    let other = ["chart", "role", "P300", "retained_earnings"];
+    f.ok(&f.parent.path, &other);
+    let twice = f.manifest("FY2026-P12", f.heads(), std::slice::from_ref(&service));
+    let (exit, output) = f.consolidate("marked-twice.json", "FY2026-P12", &twice);
+    assert_eq!(exit, 3, "{output}");
+    let said = data(&output);
+    assert!(text(&said, "message").starts_with("member P: "), "{output}");
+    let command = "`fa chart role <account> retained_earnings --remove`";
+    assert!(text(&said, "fix").contains(command), "{output}");
+
+    f.ok(&f.parent.path, &[&other[..], &["--remove"]].concat());
+    let marked = f.manifest("FY2026-P12", f.heads(), std::slice::from_ref(&service));
+    let report = f.report("marked.json", "FY2026-P12", &marked);
+    let parent = endpoint(pair(&report, &service.key, "revenue_expense"), "P");
+    let closed = parent.get("closing").unwrap();
+    assert_eq!(text(closed, "retained_earnings_account"), "P310");
 }
 
 #[test]

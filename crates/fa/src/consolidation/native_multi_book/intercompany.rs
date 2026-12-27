@@ -16,8 +16,8 @@ use fa_journal::genesis::BookContext;
 use fa_journal::{FxRateDocument, KernelError, Refusal};
 use fa_model::entry::{FX_REVALUATION_EXTENSION, FX_SETTLEMENT_VALUATION_EXTENSION};
 use fa_model::{
-    Entry, EntryClass, EntryRef, FxRevaluationBasis, FxSettlementValuationBasis, Id128, Oid,
-    Settlement, Writer, YearEndCloseBasis, domain_digest,
+    AccountType, Entry, EntryClass, EntryRef, FxRevaluationBasis, FxSettlementValuationBasis,
+    Id128, Oid, Settlement, Writer, YearEndCloseBasis, domain_digest,
 };
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::Capability;
@@ -165,11 +165,70 @@ struct PreparedValuation {
 
 #[derive(Clone, Debug)]
 struct UncoveredLeg {
+    /// The original posting: no pair can name a reversal.
     entry: EntryRef,
     ordinal: u16,
+    /// The item that this leg revalues or releases. No pair can name the
+    /// valuation itself.
+    values: Option<(EntryRef, u16)>,
     account_code: String,
+    /// The role that makes an account of this type an intercompany one.
+    role: &'static str,
+    /// It came in with the opening balances, which no pair can name.
+    migrated: bool,
     /// Why the leg could not be given to a selected pair, when known.
     cause: Option<UncoveredCause>,
+}
+
+/// Why every leg on an account needs a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairsRequiredBy {
+    /// The member's own chart gives the account an intercompany role.
+    MemberRole,
+    /// The member maps the account to an intercompany account of the group.
+    GroupMapping,
+}
+
+impl UncoveredLeg {
+    fn of(row: &Observation, item: Option<&Observation>, cause: Option<UncoveredCause>) -> Self {
+        Self {
+            entry: row.root,
+            ordinal: row.ordinal,
+            values: item.map(|item| (item.entry, item.ordinal)),
+            account_code: row.account_code.clone(),
+            role: if AccountType(row.account_type).is_flow() {
+                "intercompany_activity"
+            } else {
+                "intercompany"
+            },
+            migrated: item.unwrap_or(row).migration,
+            cause,
+        }
+    }
+
+    /// How the account stops needing pairs. Its own role is asked first, so
+    /// another mapping alone does not help an account that has one. The command
+    /// keeps its placeholder: it belongs to the member's book, not to the
+    /// group's, and is never the one next step.
+    fn release(&self, required: PairsRequiredBy) -> String {
+        let (code, role) = (&self.account_code, self.role);
+        let mapped = format!("map account {code} to a group account without an intercompany role");
+        match required {
+            PairsRequiredBy::GroupMapping => mapped,
+            PairsRequiredBy::MemberRole => format!(
+                "take the role {role} from account {code} (in this member's book, `fa chart role <account> {role} --remove`), select a known_at of the member after that, and {mapped}"
+            ),
+        }
+    }
+
+    /// A migrated balance can only be paired after an entry has moved it.
+    fn migrated_fix(&self, required: PairsRequiredBy) -> String {
+        format!(
+            "in the books of both companies, move the balance by an ordinary entry, dated no later than the last day of this period, to a new account with the role {}, and name the two legs on the new accounts as a pair. Then free the old account in both books; here, {}",
+            self.role,
+            self.release(required),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,8 +589,8 @@ pub(super) fn income_closings<V: Vfs + Clone>(
     let retained = match super::single_role(roles, "retained_earnings") {
         Ok(Some(account)) => account,
         Ok(None) => {
-            return Ok(Err(refused(
-                "Closing attribution requires one retained_earnings source account",
+            return Ok(Err(super::no_retained_earnings(
+                "this book has closed a year, and no account of it holds the retained_earnings role, so income inside the group cannot be followed into equity",
             )));
         }
         Err(refusal) => return Ok(Err(refusal)),
@@ -933,9 +992,23 @@ pub(super) fn prepare(
                 "the selected intercompany root is effective after the report period",
             )));
         }
-        if root.root_class == EntryClass::CLOSING || root.migration {
+        if root.migration {
+            let required = if required_accounts.contains(&root.account_id) {
+                PairsRequiredBy::MemberRole
+            } else {
+                PairsRequiredBy::GroupMapping
+            };
+            return Ok(Err(super::super::refusal(
+                format!(
+                    "the selected intercompany leg on account {} came in with the opening balances, and no pair can name it",
+                    root.account_code
+                ),
+                UncoveredLeg::of(root, None, None).migrated_fix(required),
+            )));
+        }
+        if root.root_class == EntryClass::CLOSING {
             return Ok(Err(refused(
-                "intercompany roots require native economic postings, not Closing or Migration aggregates",
+                "intercompany roots require native economic postings, not Closing aggregates",
             )));
         }
         if !root.native_positive {
@@ -1181,12 +1254,11 @@ pub(super) fn prepare(
         if row.effective_date > through || !row.native_positive {
             continue;
         }
-        let example = UncoveredLeg {
-            entry: row.entry,
-            ordinal: row.ordinal,
-            account_code: row.account_code.clone(),
-            cause: valuations.causes.get(&row.root).cloned(),
-        };
+        let item = valuations
+            .owner
+            .get(&(row.root, row.ordinal))
+            .and_then(|(entry, ordinal)| by_leg.get(&(entry.vid, *ordinal)).copied());
+        let example = UncoveredLeg::of(row, item, valuations.causes.get(&row.root).cloned());
         if row.root_class == EntryClass::CLOSING {
             if !closings.roots.contains(&row.root) {
                 prepared.closing.entry(row.account_id).or_insert(example);
@@ -1207,7 +1279,7 @@ pub(super) fn prepare(
             ))));
         }
     }
-    if let Err(error) = prepared.require_coverage(required_accounts) {
+    if let Err(error) = prepared.require_coverage(required_accounts, PairsRequiredBy::MemberRole) {
         return Ok(Err(error));
     }
     prepared.period_end_rates = prepared
@@ -1278,7 +1350,11 @@ impl PreparedIntercompany {
 
     /// Applied both to historical native roles and group-mapped roles. This
     /// checks identities, so offsetting or rounded-to-zero native activity counts.
-    pub(super) fn require_coverage(&self, accounts: &BTreeSet<u128>) -> Result<(), Refusal> {
+    pub(super) fn require_coverage(
+        &self,
+        accounts: &BTreeSet<u128>,
+        required: PairsRequiredBy,
+    ) -> Result<(), Refusal> {
         for account in accounts {
             if let Some(leg) = self.closing.get(account) {
                 return Err(refused(format!(
@@ -1286,31 +1362,62 @@ impl PreparedIntercompany {
                     leg.entry.vid.0, leg.ordinal
                 )));
             }
-            if let Some(leg) = self.uncovered.get(account) {
-                let at = format!(
-                    "intercompany-role account {} ({account:032x}) has an unselected gross native posting at {:032x}/{}",
-                    leg.account_code, leg.entry.vid.0, leg.ordinal
-                );
-                return Err(match &leg.cause {
-                    Some(UncoveredCause::AggregateRevaluation {
-                        period,
-                        source_code,
-                    }) => super::super::refusal(
-                        format!(
-                            "{at}: an FX revaluation of account {source_code} for {period} without per-item allocation, so no group balance owns it"
-                        ),
-                        format!(
-                            "reverse that revaluation and revalue per item: fa fx revalue --period {period} --account {source_code} --rate <closing rate document> --allocate-open-items --yes"
-                        ),
-                    ),
-                    Some(UncoveredCause::UnmatchedValuation) => refused(format!(
-                        "{at}: its FX valuation legs do not match the items their basis names"
-                    )),
-                    None => refused(at),
-                });
-            }
         }
-        Ok(())
+        // An item before its valuation: a pair that names the item covers both.
+        let uncovered = accounts
+            .iter()
+            .filter_map(|account| Some((account, self.uncovered.get(account)?)))
+            .min_by_key(|(_, leg)| leg.values.is_some());
+        let Some((account, leg)) = uncovered else {
+            return Ok(());
+        };
+        let mut at = format!(
+            "intercompany-role account {} ({account:032x}) has an unselected gross native posting at {:032x}/{}",
+            leg.account_code, leg.entry.vid.0, leg.ordinal
+        );
+        if let Some((item, ordinal)) = leg.values {
+            at.push_str(&format!(
+                ", which values the item {:032x}/{ordinal}",
+                item.vid.0
+            ));
+        }
+        Err(match &leg.cause {
+            Some(UncoveredCause::AggregateRevaluation {
+                period,
+                source_code,
+            }) => super::super::refusal(
+                format!(
+                    "{at}: an FX revaluation of account {source_code} for {period} without per-item allocation, so no group balance owns it"
+                ),
+                format!(
+                    "reverse that revaluation and revalue per item: fa fx revalue --period {period} --account {source_code} --rate <closing rate document> --allocate-open-items --yes"
+                ),
+            ),
+            Some(UncoveredCause::UnmatchedValuation) => refused(format!(
+                "{at}: its FX valuation legs do not match the items their basis names"
+            )),
+            None if leg.migrated => super::super::refusal(
+                format!("{at}: it came in with the opening balances, and no pair can name it"),
+                leg.migrated_fix(required),
+            ),
+            None => {
+                let (entry, ordinal) = leg.values.unwrap_or((leg.entry, leg.ordinal));
+                let named = if leg.values.is_some() {
+                    "that item"
+                } else {
+                    "this leg"
+                };
+                super::super::refusal(
+                    format!("{at}: this member's `intercompany` list does not name it"),
+                    format!(
+                        "if the other side is a company of the group, name {named} and the leg that answers it in the `intercompany` list of both members. Here it is {{\"pair_key\":\"<name>\",\"entry\":\"{:032x}\",\"entry_digest\":\"{}\",\"leg\":{ordinal}}} with the counterparty_* fields of the other leg; a payment inside the group is a pair of its own. If the other side is an outsider, {}. All fields: `fa consolidate --help`",
+                        entry.vid.0,
+                        hex(&entry.entry_digest),
+                        leg.release(required),
+                    ),
+                )
+            }
+        })
     }
 }
 

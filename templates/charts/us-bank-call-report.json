@@ -37,7 +37,7 @@
     {"code": "3100", "name": "Perpetual preferred stock and related surplus (RC 23)", "type": "Equity", "unit": "base", "parent": "3"},
     {"code": "3200", "name": "Common stock (RC 24)", "type": "Equity", "unit": "base", "parent": "3"},
     {"code": "3300", "name": "Surplus (RC 25)", "type": "Equity", "unit": "base", "parent": "3"},
-    {"code": "3400", "name": "Retained earnings (RC 26.a)", "type": "Equity", "unit": "base", "parent": "3"},
+    {"code": "3400", "name": "Retained earnings (RC 26.a)", "type": "Equity", "unit": "base", "parent": "3", "roles": ["retained_earnings"]},
     {"code": "3500", "name": "Accumulated other comprehensive income (RC 26.b)", "type": "Equity", "normal_balance": "credit", "normal_balance_reason": "AOCI is a standard credit-normal equity component, not a contra account", "unit": "base", "parent": "3"},
     {"code": "3600", "name": "Other equity capital components (RC 26.c)", "type": "Equity", "unit": "base", "parent": "3"},
     {"code": "3700", "name": "Noncontrolling interests in consolidated subsidiaries (RC 27.b)", "type": "Equity", "unit": "base", "parent": "3"},

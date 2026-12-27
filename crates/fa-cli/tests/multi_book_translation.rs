@@ -3123,6 +3123,49 @@ fn a_revaluation_without_item_allocation_is_refused_with_the_command_to_redo_it(
     }
 }
 
+/// No pair can name a revaluation, so the refusal asks for the invoice that it
+/// values, also where only the valuation account is mapped to a group account
+/// that needs pairs.
+#[test]
+fn a_missing_pair_is_asked_for_by_the_invoice_and_not_by_its_revaluation() {
+    let mut sale = GroupSale::new();
+    sale.revalue("march-close", "3", "4", true);
+    let invoice = format!(
+        r#""entry":"{}","entry_digest":"{}","leg":0}}"#,
+        text(&sale.sale, "vid"),
+        text(&sale.sale, "entry_digest")
+    );
+    let only_the_valuation = r#"{"P100":"1000","P150":"1500","P170":"1000","P171":"1700","P300":"3000","P390":"3900","P400":"4000","P470":"4700","P480":"4800","P490":"4700"}"#;
+    for (name, mapping, account) in [
+        ("both-accounts.json", sale.accounts[0], "P170"),
+        ("valuation-only.json", only_the_valuation, "P171"),
+    ] {
+        sale.accounts[0] = mapping;
+        let (march, _) = sale.input();
+        let mut members = sale.members(&march, None);
+        let Json::Arr(rows_of) = &mut members else {
+            panic!("members")
+        };
+        for member in rows_of {
+            let goods = rows(member, "intercompany")[1..].to_vec();
+            set(member, "intercompany", Json::Arr(goods));
+        }
+        let input = Json::Obj(vec![("members".into(), members)]);
+        let (exit, output) = sale.f.consolidate(name, &march, &input);
+        assert_eq!(exit, 3, "{output}");
+        let said = data(&output);
+        let message = text(&said, "message");
+        assert!(
+            message.contains(&format!("account {account} ")),
+            "{name}: {output}"
+        );
+        assert!(
+            text(&said, "fix").contains(&invoice),
+            "{name}: {invoice}: {output}"
+        );
+    }
+}
+
 #[test]
 fn a_dollar_invoice_to_the_subsidiary_is_eliminated_to_the_cent_at_the_reciprocal_rate() {
     use fa_verify::multi_book::verify_translated_multi_book_cocycle;

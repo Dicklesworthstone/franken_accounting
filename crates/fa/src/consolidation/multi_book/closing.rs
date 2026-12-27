@@ -158,12 +158,9 @@ pub(super) fn prepare<'a>(
             );
         }
         for pair in &member.intercompany {
-            consume(
-                &mut consumed,
-                member.entity_id,
-                pair.account_id,
-                pair.stock_net,
-            )?;
+            for (account, net) in pair.stock_parts()? {
+                consume(&mut consumed, member.entity_id, account, net)?;
+            }
         }
     }
     let mut records = 0usize;

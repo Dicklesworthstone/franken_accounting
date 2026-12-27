@@ -2359,6 +2359,79 @@ fn closing_attribution_precedes_reporting_adjustments_and_preserves_minority_all
     );
 }
 
+/// The parent lent CAD 1,000 at 0.70 and revalued it to 0.75, on a separate
+/// valuation account. That it also closed an earlier year changes no figure:
+/// the gain is stock of the valuation account, not of the loan's own.
+#[test]
+fn an_earlier_closed_year_leaves_a_revalued_group_loan_alone() {
+    let (units, mut input, plan) = fixture();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    let parent = &mut input.members[0];
+    parent.accounts.push(account(9, "LoanValuation", 1));
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 9,
+        group_account_id: 1300,
+    });
+    parent.stock[0].debits = 9250;
+    let loan = [row(7, usd, 700, 0), row(9, usd, 50, 0)];
+    parent.stock.extend(loan.clone());
+    parent.income.extend(loan);
+    parent.intercompany.push(MemberIntercompanyContribution {
+        pair_key: "loan".into(),
+        kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+        account_id: 7,
+        counterparty_entity: id(2),
+        stock_net: 750,
+        income_net: 750,
+        valuation: Some(IntercompanyValuationPart {
+            account_id: 9,
+            stock_net: 50,
+            income_net: 50,
+        }),
+    });
+    let subsidiary = &mut input.members[1];
+    subsidiary.stock[0].debits = 15000;
+    subsidiary.stock.push(row(7, cad, 0, 1000));
+    subsidiary.income.push(row(7, cad, 0, 1000));
+    subsidiary
+        .intercompany
+        .push(MemberIntercompanyContribution {
+            pair_key: "loan".into(),
+            kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+            account_id: 7,
+            counterparty_entity: id(1),
+            stock_net: -1000,
+            income_net: -1000,
+            valuation: None,
+        });
+
+    let never_closed = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(
+        value(&never_closed.group.run.balance_sheet, "assets"),
+        20500
+    );
+    let earlier_year = MemberIncomeClosing {
+        entity_id: id(1),
+        source_digest: input.members[0].snapshot.source_digest,
+        current_income_was_closed: false,
+        pairs: vec![],
+    };
+    let closed = run_with_closings(&units, &input, &[plan], &[earlier_year]).unwrap();
+    assert_eq!(
+        closed.group.run.balance_sheet,
+        never_closed.group.run.balance_sheet
+    );
+    assert_eq!(
+        closed.group.run.income_statement,
+        never_closed.group.run.income_statement
+    );
+    assert_eq!(
+        closed.group.run.eliminations,
+        never_closed.group.run.eliminations
+    );
+}
+
 #[test]
 fn at_par_closing_keeps_the_unclosed_peer_on_its_nominal_account() {
     let (_, mut input, _) = income_pair_fixture();

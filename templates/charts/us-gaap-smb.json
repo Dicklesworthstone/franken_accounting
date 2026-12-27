@@ -32,7 +32,7 @@
     {"code": "3", "name": "Equity", "type": "Equity", "leaf": false, "unit": "any"},
     {"code": "3000", "name": "Owner's capital or common stock", "type": "Equity", "unit": "base", "parent": "3", "roles": ["contributed_capital"]},
     {"code": "3100", "name": "Additional paid-in capital", "type": "Equity", "unit": "base", "parent": "3", "roles": ["contributed_capital"]},
-    {"code": "3200", "name": "Retained earnings", "type": "Equity", "unit": "base", "parent": "3"},
+    {"code": "3200", "name": "Retained earnings", "type": "Equity", "unit": "base", "parent": "3", "roles": ["retained_earnings"]},
     {"code": "3300", "name": "Owner's draws or dividends", "type": "Equity", "normal_balance": "debit", "unit": "base", "parent": "3"},
 
     {"code": "4", "name": "Revenue", "type": "Revenue", "leaf": false, "unit": "any"},

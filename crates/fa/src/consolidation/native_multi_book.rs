@@ -345,6 +345,14 @@ fn refused(message: impl Into<String>) -> Refusal {
     )
 }
 
+/// A member's book in which not exactly one account is its retained earnings.
+fn no_retained_earnings(message: &str) -> Refusal {
+    super::refusal(
+        message,
+        "in that member's book, `fa chart role <account> retained_earnings` marks the equity account its years are closed into, and with --remove takes the role from an account; then select a known_at of the member after that",
+    )
+}
+
 fn encoding(error: fa_model::EncodeError) -> BookError {
     KernelError::Model(error.into()).into()
 }
@@ -637,9 +645,12 @@ fn single_role(
     match (accounts.next(), accounts.next()) {
         (None, None) => Ok(None),
         (Some(account), None) => Ok(Some(account.0)),
-        _ => Err(refused(format!(
-            "native multi-book consolidation requires at most one {name} account"
-        ))),
+        _ => Err(super::refusal(
+            format!("native multi-book consolidation requires at most one {name} account"),
+            format!(
+                "in the book that has several, `fa chart role <account> {name} --remove` takes the role from an account, and `fa chart roles` shows which accounts hold it; then select a known_at of that book after that"
+            ),
+        )),
     }
 }
 
@@ -826,10 +837,16 @@ fn group_at<V: Vfs + Clone>(
             })
             .map(|(source, _)| *source)
             .collect();
-        if let Err(refusal) = source.intercompany.require_coverage(&required_accounts) {
-            return Ok(Err(refused(format!(
-                "mapped member activity reaches a group intercompany-role account without complete native attribution: {refusal}",
-            ))));
+        if let Err(mut refusal) = source.intercompany.require_coverage(
+            &required_accounts,
+            intercompany::PairsRequiredBy::GroupMapping,
+        ) {
+            // The fix stays: it names the leg or the revaluation to repair.
+            refusal.message = format!(
+                "member {}: mapped activity reaches a group intercompany-role account without complete native attribution: {}",
+                member.entity_code, refusal.message
+            );
+            return Ok(Err(refusal));
         }
         members.push(BookMemberInput {
             entity_id,

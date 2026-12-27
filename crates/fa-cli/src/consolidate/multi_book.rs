@@ -1089,6 +1089,10 @@ fn run_period(
                     {
                         Fail::Environment("cannot open the configured consolidation member".into())
                     }
+                    (MemberLocation::Host(_), Fail::Refusal(mut refusal)) => {
+                        refusal.message = format!("member {}: {}", spec.entity, refusal.message);
+                        Fail::Refusal(refusal)
+                    }
                     (_, error) => error,
                 },
             )?,

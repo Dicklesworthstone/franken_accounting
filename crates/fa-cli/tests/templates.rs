@@ -138,6 +138,19 @@ fn templates_list_without_a_book_and_import_into_any_base_unit() {
             "ifrs-sme" => assert!(holds("2500", "cash") && holds("5100", "payable")),
             _ => assert!(holds("1600", "fixed_asset") && !holds("1420", "receivable")),
         }
+        // The account a year is closed into: the closing map, a restatement of an
+        // earlier year and a group's statements all find it by its role.
+        let retained: Vec<_> = roles
+            .iter()
+            .filter(|row| row.get("role").and_then(Json::as_str) == Some("retained_earnings"))
+            .map(|row| row.get("account").and_then(Json::as_str))
+            .collect();
+        let expected = match *template {
+            "us-gaap-smb" => "3200",
+            "ifrs-sme" => "3300",
+            _ => "3400",
+        };
+        assert_eq!(retained, [Some(expected)], "{template}");
         let listed = templates
             .iter()
             .find(|t| t.get("name").and_then(Json::as_str) == Some(*template))

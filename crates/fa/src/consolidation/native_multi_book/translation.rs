@@ -322,7 +322,7 @@ fn native_basis<V: Vfs + Clone>(
     let retained = match (retained_accounts.next(), retained_accounts.next()) {
         (Some(only), None) => only,
         _ => {
-            return Ok(Err(invalid(
+            return Ok(Err(super::no_retained_earnings(
                 "native translation requires exactly one retained_earnings account in the member chart",
             )));
         }

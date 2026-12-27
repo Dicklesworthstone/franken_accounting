@@ -22,7 +22,7 @@
     {"code": "3", "name": "Equity", "type": "Equity", "leaf": false, "unit": "any"},
     {"code": "3100", "name": "Share capital", "type": "Equity", "unit": "base", "parent": "3", "roles": ["contributed_capital"]},
     {"code": "3200", "name": "Share premium", "type": "Equity", "unit": "base", "parent": "3", "roles": ["contributed_capital"]},
-    {"code": "3300", "name": "Retained earnings", "type": "Equity", "unit": "base", "parent": "3"},
+    {"code": "3300", "name": "Retained earnings", "type": "Equity", "unit": "base", "parent": "3", "roles": ["retained_earnings"]},
     {"code": "3400", "name": "Other reserves", "type": "Equity", "unit": "base", "parent": "3"},
 
     {"code": "4", "name": "Non-current liabilities", "type": "Liability", "leaf": false, "unit": "any"},
