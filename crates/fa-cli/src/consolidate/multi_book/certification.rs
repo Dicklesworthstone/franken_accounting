@@ -131,12 +131,9 @@ impl<'a> Request<'a> {
                 certificate.approver.0,
                 certificate.approved_at.0
             ));
-        } else if matches!(self, Self::Plan) {
-            view.human.push(format!(
-                "  approve this statement set with fa approve --proposal {} --sign-key <key file> --as <approver>",
-                hex(&result.proposal_digest.0)
-            ));
-        } else {
+        } else if !matches!(self, Self::Plan) {
+            // A plan's approval and certificate commands follow the report
+            // (fa-y8ou, `multi_book::next_steps`).
             return Err(review::mismatch("missing approval for group certificate"));
         }
         view.group_certificate = output(&result, document, matches!(self, Self::Verify(_)));

@@ -945,6 +945,19 @@ impl Out {
         self.emit_event(name, fields, human, &[], certificate);
     }
 
+    /// As `event_with_certificate`, naming also the commands that come
+    /// next (`next_actions`).
+    pub(crate) fn event_with_certificate_and_actions(
+        &self,
+        name: &str,
+        fields: Vec<(&str, Json)>,
+        human: &str,
+        certificate: Option<&str>,
+        actions: &[(String, String)],
+    ) {
+        self.emit_event(name, fields, human, actions, certificate);
+    }
+
     fn emit_event(
         &self,
         name: &str,

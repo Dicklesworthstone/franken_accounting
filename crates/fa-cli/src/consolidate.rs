@@ -447,6 +447,9 @@ struct ConsolidationView {
     periods: Json,
     month_runs: Json,
     comparative: Json,
+    // fa-y8ou: the commands that take a group report on to its certificate,
+    // the next first, as `next_actions` and below the human text.
+    next: Vec<(String, String)>,
 }
 
 impl ConsolidationView {
@@ -509,11 +512,17 @@ impl ConsolidationView {
                 review.map_or(Json::Null, |(_, verified)| Json::Bool(verified)),
             ),
         ]);
-        out.event_with_certificate(
+        self.human.extend(
+            self.next
+                .iter()
+                .map(|(command, why)| format!("`{command}`: {why}")),
+        );
+        out.event_with_certificate_and_actions(
             "consolidation_run",
             self.fields,
             &self.human.join("\n"),
             certificate,
+            &self.next,
         );
     }
 }
@@ -1219,6 +1228,7 @@ fn consolidation_view(
         periods,
         month_runs: Json::Null,
         comparative: Json::Null,
+        next: Vec::new(),
     })
 }
 

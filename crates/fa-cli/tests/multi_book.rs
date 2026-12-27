@@ -75,6 +75,57 @@ fn member(value: &mut Json, index: usize) -> &mut Json {
     &mut members[index]
 }
 
+/// The `(command, why)` pairs an answer names in `next_actions`.
+fn next_actions(output: &str) -> Vec<(String, String)> {
+    let event = json::parse(output.lines().last().expect("robot event")).unwrap();
+    rows(&event, "next_actions")
+        .iter()
+        .map(|action| {
+            (
+                text(action, "command").to_string(),
+                text(action, "why").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The words a POSIX shell makes of `command`: single quotes keep spaces,
+/// and `'\''` puts a quote inside them.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if !quoted => {
+                word.extend(chars.next());
+                started = true;
+            }
+            ' ' if !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    assert!(!quoted, "unterminated quote in {command}");
+    if started {
+        words.push(word);
+    }
+    words
+}
+
 struct Fixture {
     dir: PathBuf,
     group: PathBuf,
@@ -1345,6 +1396,260 @@ fn group_certificate_requires_the_reviewed_workpaper_and_a_distinct_approval() {
     assert_eq!(f.head(&f.parent), f.parent_at);
     assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
     assert_eq!(f.head(&f.sibling), f.sibling_at);
+}
+
+/// fa-y8ou: every answer on the way to a group certificate names the next
+/// command with what it knows filled in, and running exactly those commands,
+/// with only the signers, their keys, the member locations and new file
+/// names filled in, ends in a certificate that checks.
+#[test]
+fn a_group_certificate_is_reached_by_following_the_printed_commands() {
+    let f = Fixture::with_sibling();
+    let mut manifest = f.manifest();
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut manifest, "ownership", ownership);
+    let input = f.file("members.json", &manifest.render());
+    // The words of a named command with its blanks filled, as `run` takes
+    // them (it adds --book, --json and --via itself).
+    let argv = |command: &str, fill: &[(&str, &str)]| -> Vec<String> {
+        let mut words = shell_words(command);
+        assert_eq!(words.first().map(String::as_str), Some("fa"), "{command}");
+        assert_eq!(
+            words.last().map(String::as_str),
+            Some("--json"),
+            "{command}"
+        );
+        words.remove(0);
+        words.pop();
+        for word in &mut words {
+            if let Some((_, value)) = fill.iter().find(|(blank, _)| *blank == word.as_str()) {
+                *word = (*value).to_string();
+            }
+        }
+        assert!(
+            !words.iter().any(|word| word.starts_with('<')),
+            "a blank is left in {command}"
+        );
+        words
+    };
+    let follow = |command: &str, fill: &[(&str, &str)]| {
+        let words = argv(command, fill);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        f.run(&f.group, &words)
+    };
+
+    // 1. The preview names the retention, pinned to the group's sequence
+    // before the Workpaper.
+    let before = f.head(&f.group);
+    let (exit, output) = f.review_command(&input, &["--eliminations", "preview"]);
+    assert_eq!(exit, 0, "{output}");
+    let steps = next_actions(&output);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(
+        steps[0].0.contains(&format!("--as-known-at {before} "))
+            && steps[0].0.contains("--eliminations retain"),
+        "{steps:?}"
+    );
+
+    // 2. Retention names the review of its Workpaper and then its replay.
+    let (exit, output) = follow(&steps[0].0, &[]);
+    assert_eq!(exit, 0, "{output}");
+    assert!(f.head(&f.group) > before);
+    let retained = data(&output);
+    let document = text(retained.get("elimination_journal").unwrap(), "document").to_string();
+    let steps = next_actions(&output);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(
+        steps[0].0.starts_with(&format!(
+            "fa document attest review {document} --as <reviewer> --sign-key <key-file>"
+        )),
+        "{steps:?}"
+    );
+    assert!(steps[0].1.contains("FA-REF-206"), "{steps:?}");
+    assert!(
+        steps[1].0.contains(&format!("--as-known-at {before} "))
+            && steps[1].0.contains(&format!(
+                "--eliminations D:{document} --review-out <review-file>"
+            )),
+        "{steps:?}"
+    );
+
+    // 3. A reviewer with a registered key signs the review.
+    let reviewer_key = signing_key(&f.group, "reviewer");
+    let (exit, output) = follow(
+        &steps[0].0,
+        &[("<reviewer>", "reviewer"), ("<key-file>", &reviewer_key)],
+    );
+    assert_eq!(exit, 0, "{output}");
+
+    // 4. The reviewed Workpaper and the saved review name the plan, and which
+    // member books its locations must name.
+    let (exit, output) = follow(&steps[1].0, &[("<review-file>", "group.review")]);
+    assert_eq!(exit, 0, "{output}");
+    let review = data(&output);
+    let digest = text(&review, "review_digest").to_string();
+    let steps = next_actions(&output);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(
+        steps[0].0.contains(&format!(
+            "--input <locations.json> --review group.review --digest {digest} --certify --dry-run"
+        )),
+        "{steps:?}"
+    );
+    for source in rows(&review, "member_sources") {
+        assert!(steps[0].1.contains(text(source, "book_id")), "{steps:?}");
+    }
+    let locations = f.file("locations.json", &f.locations(&review).render());
+
+    // 5. The plan names the approval and the certificate, in robot and in
+    // human output.
+    let reviewed_at = f.head(&f.group);
+    let plan_command = steps[0].0.clone();
+    let (exit, output) = follow(&plan_command, &[("<locations.json>", &locations)]);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(f.head(&f.group), reviewed_at);
+    let proposal = text(
+        data(&output).get("group_certificate").unwrap(),
+        "proposal_digest",
+    )
+    .to_string();
+    let steps = next_actions(&output);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(
+        steps[0].0.starts_with(&format!(
+            "fa approve --proposal {proposal} --as <approver> --sign-key <key-file>"
+        )),
+        "{steps:?}"
+    );
+    assert!(
+        steps[1]
+            .0
+            .contains("--certify --approval <approval_vid> --certificate-out <certificate-file>"),
+        "{steps:?}"
+    );
+    let human = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&f.dir)
+        .arg("--book")
+        .arg(&f.group)
+        .args(argv(&plan_command, &[("<locations.json>", &locations)]))
+        .args(["--via", "direct"])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_KEYS")
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    for (command, why) in &steps {
+        assert!(human.contains(&format!("`{command}`: {why}")), "{human}");
+    }
+
+    // 6. The controller approves.
+    let controller_key = signing_key(&f.group, "controller");
+    let (exit, output) = follow(
+        &steps[0].0,
+        &[
+            ("<approver>", "controller"),
+            ("<key-file>", &controller_key),
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    let approval = text(&data(&output), "approval_vid").to_string();
+
+    // 7. The certificate names its check.
+    let (exit, output) = follow(
+        &steps[1].0,
+        &[
+            ("<approval_vid>", &approval),
+            ("<locations.json>", &locations),
+            ("<certificate-file>", "group.cert"),
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    assert!(f.dir.join("group.cert").exists());
+    let steps = next_actions(&output);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(steps[0].0.contains("--certificate group.cert"), "{steps:?}");
+
+    // 8. The check passes and names nothing more.
+    let (exit, output) = follow(&steps[0].0, &[]);
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    assert_eq!(
+        verified.get("group_certificate").unwrap().get("verified"),
+        Some(&Json::Bool(true))
+    );
+    assert!(next_actions(&output).is_empty(), "{output}");
+}
+
+/// fa-5fbh: a group run takes a stated grant, as the other certifying reads
+/// do. It runs under that grant, gives the same answer as without it, and the
+/// command it names next carries the grant and runs. An op name that does not
+/// exist is refused at usage, naming the nearest op, and nothing is written.
+#[test]
+fn a_group_run_under_a_stated_grant_is_admitted_or_refused_by_that_grant() {
+    let f = Fixture::with_sibling();
+    let mut manifest = f.manifest();
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut manifest, "ownership", ownership);
+    let input = f.file("members.json", &manifest.render());
+    let before = f.head(&f.group);
+
+    let (exit, plain) = f.review_command(&input, &["--eliminations", "preview"]);
+    assert_eq!(exit, 0, "{plain}");
+    let (exit, granted) = f.review_command(
+        &input,
+        &[
+            "--eliminations",
+            "preview",
+            "--as",
+            "operator",
+            "--grant",
+            "produce",
+        ],
+    );
+    assert_eq!(exit, 0, "{granted}");
+    for digest in ["run_digest", "input_digest"] {
+        assert_eq!(
+            text(&data(&granted), digest),
+            text(&data(&plain), digest),
+            "{digest}"
+        );
+    }
+    let unstated = next_actions(&plain);
+    let stated = next_actions(&granted);
+    assert_eq!((unstated.len(), stated.len()), (1, 1), "{stated:?}");
+    assert!(!unstated[0].0.contains("--grant"), "{unstated:?}");
+    assert!(
+        stated[0]
+            .0
+            .ends_with(" --eliminations retain --as operator --grant produce --json"),
+        "{stated:?}"
+    );
+    assert_eq!(f.head(&f.group), before);
+
+    // The named command is run as printed, without --json, which `run` adds.
+    let mut words = shell_words(&stated[0].0);
+    assert_eq!(words.remove(0), "fa");
+    assert_eq!(words.pop().as_deref(), Some("--json"));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (exit, output) = f.run(&f.group, &words);
+    assert_eq!(exit, 0, "{output}");
+    assert!(f.head(&f.group) > before, "the Workpaper is stored");
+
+    let at = f.head(&f.group);
+    let (exit, refused) =
+        f.review_command(&input, &["--eliminations", "preview", "--grant", "produc"]);
+    assert_eq!(exit, 2, "{refused}");
+    assert!(
+        refused.contains("`produc` is not a capability op; did you mean `produce`?"),
+        "{refused}"
+    );
+    assert_eq!(f.head(&f.group), at);
 }
 
 #[test]

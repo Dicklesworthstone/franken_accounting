@@ -1772,6 +1772,19 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &mut view,
         )?;
     }
+    let proposal = view
+        .group_certificate
+        .get("proposal_digest")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    view.next = next_steps(
+        args,
+        period,
+        &report,
+        journal.as_ref(),
+        status.as_ref(),
+        proposal.as_deref(),
+    );
     view.emit(
         &ctx.out,
         &book,
@@ -1782,4 +1795,202 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map(|(digest, verified)| (digest.as_str(), *verified)),
     );
     Ok(())
+}
+
+/// Where the member books are: only the person running the commands knows.
+const LOCATIONS: &str = "<locations.json>";
+const CERTIFICATE_FILE: &str = "<certificate-file>";
+
+/// The commands that take a group report on to its certificate, the next
+/// first (fa-y8ou). What this run knows is filled in: the period, the group
+/// sequence, the manifest, the Workpaper, the review file and its digest, the
+/// proposal, the approval and the certificate file. Only who signs, with
+/// which key, where the member books are and the names of new files are left
+/// blank. Like every `next_actions` command they omit `--book`.
+fn next_steps(
+    args: &Args,
+    period: &str,
+    report: &NativeMultiBookConsolidation,
+    journal: Option<&JournalView>,
+    review: Option<&(String, bool)>,
+    proposal: Option<&str>,
+) -> Vec<(String, String)> {
+    let word = |value: &str| {
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:+@".contains(&byte))
+        {
+            value.to_string()
+        } else {
+            crate::cli::quoted_argument(value)
+        }
+    };
+    // Who runs the command and what they were granted, as given.
+    let mut author = args
+        .flag("--as")
+        .map_or_else(String::new, |who| format!(" --as {}", word(who)));
+    for grant in args.flag_all("--grant") {
+        author.push_str(&format!(" --grant {}", word(grant)));
+    }
+    let functional = if args.switch("--functional") {
+        " --functional"
+    } else {
+        ""
+    };
+    let period = word(period);
+    let input = args.flag("--input").map(word).unwrap_or_default();
+    // A given instant is repeated, since a member may inherit it. Otherwise
+    // the sequence this run read: HEAD moves once the Workpaper is stored.
+    let cutoff = match args
+        .flag("--as-known-at")
+        .or_else(|| args.flag("--known-at"))
+    {
+        Some(given) if given != "HEAD" => word(given),
+        _ => report.group.known_at.0.to_string(),
+    };
+    let run = |rest: &str| {
+        format!(
+            "fa consolidate --period {period} --as-known-at {cutoff} --input {input}{functional}{rest}{author} --json"
+        )
+    };
+    let replay = |locations: &str, file: &str, digest: &str, rest: &str| {
+        format!(
+            "fa consolidate --period {period} --input {locations}{functional} --review {file} --digest {digest}{rest}{author} --json"
+        )
+    };
+    let document = journal
+        .and_then(|view| {
+            view.receipt
+                .as_ref()
+                .map(|receipt| receipt.oid)
+                .or_else(|| view.review.as_ref().map(|(oid, _)| *oid))
+        })
+        .map(|oid| crate::cli::hex(&oid.0));
+    let reviewed = journal.is_some_and(|view| view.review.is_some());
+
+    // A saved review replayed: certify it, or check the certificate.
+    if let (Some(file), Some(digest)) = (args.flag("--review"), args.flag("--digest")) {
+        let (file, digest) = (word(file), word(digest));
+        let check = |path: &str| {
+            (
+                replay(&input, &file, &digest, &format!(" --certificate {path}")),
+                "check every byte of the group certificate against the member books and the approval policy in force".to_string(),
+            )
+        };
+        if args.flag("--certificate").is_some() {
+            return Vec::new();
+        }
+        if let Some(approval) = args.flag("--approval") {
+            return match args.flag("--certificate-out") {
+                Some(path) => vec![check(&word(path))],
+                None => vec![
+                    (
+                        replay(
+                            &input,
+                            &file,
+                            &digest,
+                            &format!(
+                                " --certify --approval {} --certificate-out {CERTIFICATE_FILE}",
+                                word(approval)
+                            ),
+                        ),
+                        "save the group certificate in a new file; the same approval gives the same bytes".to_string(),
+                    ),
+                    check(CERTIFICATE_FILE),
+                ],
+            };
+        }
+        if let Some(proposal) = proposal {
+            return vec![
+                (
+                    format!(
+                        "fa approve --proposal {proposal} --as <approver> --sign-key <key-file> --json"
+                    ),
+                    "a Human who did not store the Workpaper approves this statement set; the approval_vid it prints goes into the next command".to_string(),
+                ),
+                (
+                    replay(
+                        &input,
+                        &file,
+                        &digest,
+                        &format!(
+                            " --certify --approval <approval_vid> --certificate-out {CERTIFICATE_FILE}"
+                        ),
+                    ),
+                    "produce the group certificate from that approval".to_string(),
+                ),
+            ];
+        }
+        if reviewed && review.is_some_and(|(_, verified)| *verified) {
+            return vec![(
+                replay(&input, &file, &digest, " --certify --dry-run"),
+                "plan the group certificate; the plan names the proposal_digest to approve"
+                    .to_string(),
+            )];
+        }
+        return Vec::new();
+    }
+
+    let members = report
+        .members
+        .iter()
+        .map(|member| member.snapshot.book_id.to_hex())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let locations = format!(
+        "{LOCATIONS} is a JSON object that maps the book ID of every member in the review, of this period and of its history, to the member's directory, such as {{\"<book_id>\": \"<directory>\"}}; this period's members are {members}"
+    );
+
+    // A review just saved: replay it, from the member books' directories.
+    if let (Some(file), Some((digest, _))) = (args.flag("--review-out"), review) {
+        let (file, digest) = (word(file), word(digest.as_str()));
+        return vec![if reviewed {
+            (
+                replay(LOCATIONS, &file, &digest, " --certify --dry-run"),
+                format!(
+                    "plan the group certificate from the saved review; keep its review_digest apart from the file. {locations}"
+                ),
+            )
+        } else {
+            (
+                replay(LOCATIONS, &file, &digest, ""),
+                format!(
+                    "replay the saved review against the member books; a group certificate also needs a Workpaper that another person reviewed (--eliminations retain, then fa document attest review). {locations}"
+                ),
+            )
+        }];
+    }
+
+    // From an elimination preview to a reviewed Workpaper and its review.
+    let save_review = |document: &str| {
+        run(&format!(
+            " --eliminations D:{document} --review-out <review-file>"
+        ))
+    };
+    match (args.flag("--eliminations"), document) {
+        (Some("preview"), _) => vec![(
+            run(" --eliminations retain"),
+            "store these eliminations as a Workpaper in the group book (read and post); every later step repeats this --as-known-at, the group's sequence before the Workpaper".to_string(),
+        )],
+        (Some("retain"), Some(document)) => vec![
+            (
+                format!(
+                    "fa document attest review {document} --as <reviewer> --sign-key <key-file> --json"
+                ),
+                "a Human who did not store the Workpaper reviews it; a reviewer with no registered signing key leaves out --sign-key (FA-REF-206)".to_string(),
+            ),
+            (
+                save_review(&document),
+                "after that review: check the Workpaper against this run and save the review in a new file; keep its review_digest apart from the file".to_string(),
+            ),
+        ],
+        (Some(_), Some(document)) if reviewed => vec![(
+            save_review(&document),
+            "save the review that certification replays, in a new file; keep its review_digest apart from the file".to_string(),
+        )],
+        _ => Vec::new(),
+    }
 }
