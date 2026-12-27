@@ -2450,7 +2450,13 @@ the artifact; the caller supplies current authority again at commit.
 A plan requires the same accounting state. A new posting, period transition,
 policy change or approval requires a fresh plan; metadata-only commits
 (retained report certificates, register and accumulator checkpoints) do not
-invalidate it. A mismatched plan refuses with
+invalidate it. Neither does a clock record, which fad's timed work makes
+every second, unless the posting reads the clock: a timed hold's deadline,
+the due check of a resolution that posts a hold, and a capability's daily
+spending limit all do, so a newer record invalidates such a plan. A batch
+plan, and a plan whose amounts depend on an aggregate (such as closing,
+revaluation, elimination and prior-period adjustments), needs its exact
+basis: any publication invalidates it. A mismatched plan refuses with
 `FA-REF-034` (exit 6), and current authorization is checked before protected
 book observations. Commit repeats the posting checks and compares the actual
 staged effects before publishing. An exact retry of a successfully committed

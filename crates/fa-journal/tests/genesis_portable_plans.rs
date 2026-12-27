@@ -550,6 +550,124 @@ fn portable_post_plan_invalidation_and_exact_retry_have_distinct_basis_rules() {
     assert_eq!(h.db.frontier().unwrap(), before);
 }
 
+/// fa-ubrl: a clock observation between a plan and its commit changes nothing
+/// a plan without a timed hold reviewed, so it does not invalidate the plan.
+/// fad's timed loop journals one every second, so otherwise no saved plan
+/// could be committed through a timed daemon. A timed hold's plan is still
+/// invalidated: its deadline counts from the latest tick before it, and the
+/// plan showed the deadline from the tick it was planned on. Planted: an
+/// outcome claim that belongs to no observation still invalidates a plan.
+#[test]
+fn a_clock_observation_invalidates_only_a_plan_that_reads_the_clock() {
+    let mut h = harness();
+    let capability = Capability::embedded(PRINCIPAL, &["post"]).unwrap();
+    h.tick(1_000, b"ubrl-anchor", 170);
+
+    let proposal = h.proposal(h.rent_legs(500), b"ubrl-plain", EntryClass::ORIGINAL);
+    let plan = h.post_plan(h.request(proposal, &["post"])).unwrap();
+    h.tick(2_000, b"ubrl-after-plan-1", 171);
+    h.tick(3_000, b"ubrl-after-plan-2", 172);
+    let posted = h.publish_plan(plan.clone(), &capability).unwrap();
+    assert!(matches!(posted, Posted::Committed { .. }));
+    assert_eq!(
+        posted.recorded_at().0,
+        plan.certificate().snapshot_seq.0 + 3
+    );
+    // An exact retry after a later observation returns the recorded outcome.
+    h.tick(4_000, b"ubrl-after-commit", 173);
+    let before = h.db.frontier().unwrap();
+    let retry = h.publish_plan(plan, &capability).unwrap();
+    assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
+    assert_eq!(retry.entry_ref(), posted.entry_ref());
+    assert_eq!(h.db.frontier().unwrap(), before);
+
+    let mut timed = h.pending(h.rent_legs(700), b"ubrl-timed");
+    timed.pending.as_mut().unwrap().timeout_ns = Some(60_000);
+    let timed_plan = h.post_plan(h.request(timed, &["post"])).unwrap();
+    h.tick(5_000, b"ubrl-after-timed-plan", 174);
+    let before = h.db.frontier().unwrap();
+    let refusal = h.publish_plan(timed_plan, &capability).unwrap_err();
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-034", exit::CONFLICT));
+    // Refused by the basis check, not by the effects comparison: a moved
+    // anchor changes neither the entry nor its staged effects.
+    assert!(
+        refusal
+            .message
+            .contains("no longer the current committed prefix"),
+        "{refusal}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+
+    // A Posts resolution counts as reading the clock (its admission depends
+    // on the hold not being due), even for a hold with no timeout.
+    let hold = h
+        .post(h.request(h.pending(h.rent_legs(300), b"ubrl-hold"), &["post"]))
+        .unwrap()
+        .entry_ref();
+    let posts = h.resolution_posts(hold, h.rent_legs(300), vec![0, 1], b"ubrl-posts");
+    let posts_plan = h.post_plan(h.request(posts, &["post"])).unwrap();
+    h.tick(6_000, b"ubrl-after-posts-plan", 175);
+    let before = h.db.frontier().unwrap();
+    let refusal = h.publish_plan(posts_plan, &capability).unwrap_err();
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-034", exit::CONFLICT));
+    assert_eq!(h.db.frontier().unwrap(), before);
+
+    let proposal = h.proposal(h.rent_legs(900), b"ubrl-planted", EntryClass::ORIGINAL);
+    let planted_plan = h.post_plan(h.request(proposal, &["post"])).unwrap();
+    let mut claim = fgdb::WriteBatch::new(relation::IN_BOOK);
+    claim.create_vertex(
+        VId(0xDEAD_BEEF_CAFE_0002),
+        vec![fa_model::symbols::label::INTENT_OUTCOME],
+        vec![(
+            property::FA_DIGEST,
+            CanonicalScalar::bytes(vec![0xCD; 32]).unwrap(),
+        )],
+    );
+    h.write_raw(claim);
+    let before = h.db.frontier().unwrap();
+    let refusal = h.publish_plan(planted_plan, &capability).unwrap_err();
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-034", exit::CONFLICT));
+    assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+/// fa-ubrl: a Replace plan tolerates a clock observation as a single plan
+/// does, and so does its exact retry after another one.
+#[test]
+fn a_replacement_plan_commits_after_a_clock_observation() {
+    let mut h = harness();
+    h.tick(1_000, b"ubrl-pair-anchor", 176);
+    let original = h
+        .post(h.request(
+            h.proposal(
+                h.rent_legs(100),
+                b"ubrl-pair-original",
+                EntryClass::ORIGINAL,
+            ),
+            &["post"],
+        ))
+        .unwrap()
+        .entry_ref();
+    let (reversal, replacement) = h.planned_rent_correction(original);
+    let capability = reversal.capability.clone();
+    let plan = h.replacement_plan(reversal, replacement).unwrap();
+    let snapshot = plan.reversal().certificate().snapshot_seq;
+    h.tick(2_000, b"ubrl-pair-after-plan", 177);
+    let (first, second) = h
+        .publish_replacement_plan(plan.clone(), &capability)
+        .unwrap();
+    assert!(matches!(first, Posted::Committed { .. }));
+    assert_eq!(first.recorded_at(), second.recorded_at());
+    assert_eq!(first.recorded_at().0, snapshot.0 + 2);
+
+    h.tick(3_000, b"ubrl-pair-after-commit", 178);
+    let before = h.db.frontier().unwrap();
+    let (again, again_second) = h.publish_replacement_plan(plan, &capability).unwrap();
+    assert!(matches!(again, Posted::AlreadyRecorded { .. }));
+    assert_eq!(again.entry_ref(), first.entry_ref());
+    assert_eq!(again_second.entry_ref(), second.entry_ref());
+    assert_eq!(h.db.frontier().unwrap(), before);
+}
+
 #[test]
 fn portable_post_plan_cannot_claim_a_direct_post_or_changed_retaining_evidence() {
     let mut h = harness();

@@ -16,7 +16,9 @@
 use asupersync::fs::Vfs;
 use fa_intents::{PlanCertificate, PostIntent, PostPlan, ReplacementPlan};
 use fa_model::symbols::{label, property, relation};
-use fa_model::{EntryClass, Id128, domain_digest, entry_vid};
+use fa_model::{
+    ControlPayload, Disposition, EntryClass, EntryPayload, Id128, Pending, domain_digest, entry_vid,
+};
 use fa_policy::Capability;
 use fgdb::{Database, WriteBatch, WriteTxnError};
 use fgdb_types::VId;
@@ -321,6 +323,170 @@ const METADATA_LABELS: [fgdb_delta_types::LabelId; 7] = [
     label::ACCESS_EVENT,
 ];
 
+/// Whether admitting a plan's proposal reads the book's clock (fa-ubrl).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockBasis {
+    /// The proposal does not make posting read the clock. A clock
+    /// observation between the plan and its commit is then tolerated. One
+    /// other reader remains: a capability's daily spending limit judges the
+    /// day by the latest tick and its usage receipt cites that tick, so the
+    /// receipt is part of the staged effects and the commit's comparison of
+    /// them refuses such a plan after a newer observation.
+    Unread,
+    /// A timed hold's deadline counts from the latest tick before its
+    /// committed position, and a Posts resolution is admissible only while
+    /// its hold is not due (post.rs step 7e). Neither shows in the entry's
+    /// bytes or staged effects, so only an unmoved clock keeps true the
+    /// deadline and the admission the plan showed.
+    Read,
+}
+
+/// Conservative: a Posts resolution counts as reading the clock even when
+/// its hold has no timeout, which would need the hold read to rule out.
+fn clock_basis(proposal: &EntryPayload) -> ClockBasis {
+    match &proposal.pending {
+        Some(Pending {
+            timeout_ns: Some(_),
+            ..
+        })
+        | Some(Pending {
+            disposition: Some(Disposition::Posts { .. }),
+            ..
+        }) => ClockBasis::Read,
+        _ => ClockBasis::Unread,
+    }
+}
+
+fn pair_clock_basis(plan: &ReplacementPlan) -> ClockBasis {
+    if clock_basis(plan.reversal().intent().proposal()) == ClockBasis::Read
+        || clock_basis(plan.replacement().intent().proposal()) == ClockBasis::Read
+    {
+        ClockBasis::Read
+    } else {
+        ClockBasis::Unread
+    }
+}
+
+/// The clock observations one batch publishes (fa-ubrl). Each is a
+/// `TimeControl` entry carrying a `TimeTick` payload, created with its outcome
+/// claim and the book root's `LATEST_TICK` mirror (`sweep::record_tick`).
+/// fad's timed loop journals one every `tick_ns`, one second by default, so a
+/// plan that any observation invalidated could not be committed through a
+/// timed daemon at all. An observation changes no amount, period, policy,
+/// capability, approval, evidence or chart witness. Capability expiry counts
+/// in commit sequences, which every commit advances alike.
+///
+/// Only what this batch creates counts: an entry and its claim born here, and
+/// a root mirror whose new value names one of these entries at its own
+/// instant. An entry that does not decode is not an observation, so its batch
+/// keeps the plan invalid rather than raising an error.
+#[derive(Default)]
+struct ClockObservations {
+    /// Each observation's entry and the instant its `TimeTick` records.
+    entries: std::collections::BTreeMap<VId, u64>,
+    claims: std::collections::BTreeSet<VId>,
+}
+
+impl ClockObservations {
+    fn in_batch<V: Vfs + Clone>(
+        db: &Database<V>,
+        batch: &fgdb_delta_types::LogicalDeltaBatch,
+        planned_cvid: VId,
+    ) -> Result<Self, KernelError> {
+        use fgdb_delta_types::DeltaRow;
+        let seq = batch.commit_seq();
+        let mut found = Self::default();
+        let mut created_claims = std::collections::BTreeSet::new();
+        for entry in batch.coordinate_entries() {
+            for row in &entry.rows {
+                let DeltaRow::CreateVertex {
+                    vid,
+                    labels,
+                    valid_time,
+                    ..
+                } = row
+                else {
+                    continue;
+                };
+                if valid_time.is_some() || *vid == planned_cvid {
+                    continue;
+                }
+                if labels.as_slice() == [label::INTENT_OUTCOME] {
+                    created_claims.insert(*vid);
+                    continue;
+                }
+                if labels.as_slice() != [label::ENTRY] {
+                    continue;
+                }
+                let Some(stored) = db.vertex_at(*vid, seq)? else {
+                    continue;
+                };
+                if !crate::entry_storage::has_class_mirror(&stored, EntryClass::TIME_CONTROL) {
+                    continue;
+                }
+                let Ok(tick) = crate::sweep::decode_entry(&stored).map(|entry| entry.proposal)
+                else {
+                    continue;
+                };
+                let observed = match &tick.control {
+                    Some(ControlPayload::TimeTick {
+                        observed_utc_ns, ..
+                    }) => *observed_utc_ns,
+                    _ => continue,
+                };
+                if tick.class == EntryClass::TIME_CONTROL && tick.legs.is_empty() {
+                    found.entries.insert(*vid, observed);
+                    found
+                        .claims
+                        .insert(crate::outcome::entry_outcome_vid(&tick));
+                }
+            }
+        }
+        found.claims.retain(|claim| created_claims.contains(claim));
+        Ok(found)
+    }
+
+    /// The row belongs to one of these observations: its entry or claim, or
+    /// the root mirror moved to one of them.
+    fn covers(&self, row: &fgdb_delta_types::DeltaRow) -> bool {
+        use fgdb_delta_types::{DeltaRow, ElementId};
+        match row {
+            DeltaRow::CreateVertex {
+                vid,
+                labels,
+                valid_time,
+                ..
+            } => {
+                valid_time.is_none()
+                    && ((self.entries.contains_key(vid) && labels.as_slice() == [label::ENTRY])
+                        || (self.claims.contains(vid)
+                            && labels.as_slice() == [label::INTENT_OUTCOME]))
+            }
+            DeltaRow::Property {
+                elem: ElementId::Vertex(vid),
+                property,
+                after,
+                ..
+            } => {
+                if *vid == crate::rows::book_root() {
+                    *property == property::LATEST_TICK
+                        && matches!(
+                            crate::sweep::Tick::from_scalar(after.as_ref()),
+                            Ok(Some(tick)) if self.entries.get(&tick.entry) == Some(&tick.observed_utc_ns)
+                        )
+                } else {
+                    self.entries.contains_key(vid) || self.claims.contains(vid)
+                }
+            }
+            DeltaRow::LabelMembership { vid, label: l, .. } => {
+                (self.entries.contains_key(vid) && *l == label::ENTRY)
+                    || (self.claims.contains(vid) && *l == label::INTENT_OUTCOME)
+            }
+            _ => false,
+        }
+    }
+}
+
 fn is_metadata_vertex_at<V: Vfs + Clone>(
     db: &Database<V>,
     vid: VId,
@@ -340,12 +506,20 @@ fn is_metadata_only_batch<V: Vfs + Clone>(
     db: &Database<V>,
     batch: &fgdb_delta_types::LogicalDeltaBatch,
     planned_cvid: VId,
+    clock: ClockBasis,
 ) -> Result<bool, KernelError> {
     use fgdb_delta_types::{DeltaRow, ElementId};
     let seq = batch.commit_seq();
     let before_seq = fgdb_types::CommitSeq(seq.0.saturating_sub(1));
+    let observations = match clock {
+        ClockBasis::Unread => ClockObservations::in_batch(db, batch, planned_cvid)?,
+        ClockBasis::Read => ClockObservations::default(),
+    };
     for entry in batch.coordinate_entries() {
         for row in &entry.rows {
+            if observations.covers(row) {
+                continue;
+            }
             let is_meta = match row {
                 DeltaRow::CreateVertex {
                     vid,
@@ -410,13 +584,15 @@ fn is_metadata_only_batch<V: Vfs + Clone>(
 
 /// True iff `to >= from` and every commit in `(from, to]` is pure non-accounting
 /// metadata (retained report certificates, register checkpoints, notary
-/// accumulator checkpoints) that does not touch `planned_cvid` (fa-1nx).
+/// accumulator checkpoints) that does not touch `planned_cvid` (fa-1nx), or,
+/// for a plan whose admission reads no clock, a clock observation (fa-ubrl).
 async fn accounting_unchanged_between<V: Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     from: fgdb_types::CommitSeq,
     to: fgdb_types::CommitSeq,
     planned_cvid: VId,
+    clock: ClockBasis,
 ) -> Result<bool, KernelError> {
     if to < from {
         return Ok(false);
@@ -432,7 +608,7 @@ async fn accounting_unchanged_between<V: Vfs + Clone>(
         if seq > to {
             break;
         }
-        if !is_metadata_only_batch(db, batch, planned_cvid)? {
+        if !is_metadata_only_batch(db, batch, planned_cvid, clock)? {
             return Ok(false);
         }
     }
@@ -495,6 +671,7 @@ async fn recorded_plan<V: Vfs + Clone>(
             plan.certificate().snapshot_seq,
             fgdb_types::CommitSeq(before_entry),
             cvid,
+            clock_basis(plan.intent().proposal()),
         )
         .await?
     {
@@ -656,7 +833,16 @@ pub async fn commit_plan<V: Vfs + Clone>(
     {
         return Ok(Err(refusal));
     }
-    if !accounting_unchanged_between(db, ctx, certificate.snapshot_seq, head, cvid).await? {
+    if !accounting_unchanged_between(
+        db,
+        ctx,
+        certificate.snapshot_seq,
+        head,
+        cvid,
+        clock_basis(plan.intent().proposal()),
+    )
+    .await?
+    {
         return Ok(Err(invalidated(format!(
             "the plan's basis {} is no longer the current committed prefix",
             certificate.snapshot_seq.0,
@@ -1083,6 +1269,7 @@ async fn recorded_replacement<V: Vfs + Clone>(
             plan.reversal().certificate().snapshot_seq,
             before,
             cvid,
+            pair_clock_basis(plan),
         )
         .await?
     {
@@ -1258,7 +1445,16 @@ pub async fn commit_replacement_plan<V: Vfs + Clone>(
     {
         return Ok(Err(refusal));
     }
-    if !accounting_unchanged_between(db, ctx, certificate.snapshot_seq, head, cvid).await? {
+    if !accounting_unchanged_between(
+        db,
+        ctx,
+        certificate.snapshot_seq,
+        head,
+        cvid,
+        pair_clock_basis(&plan),
+    )
+    .await?
+    {
         return Ok(Err(invalidated(
             "the correction's accounting basis changed; rehearse the complete pair again",
         )));
@@ -1817,5 +2013,63 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
+    }
+
+    /// fa-ubrl: a batch's clock observations cover only the rows they
+    /// created, and the root mirror only when it names one of them at its own
+    /// instant. Planted: every near miss below stays uncovered, so its batch
+    /// keeps a plan invalid.
+    #[test]
+    fn clock_observations_cover_only_their_own_rows() {
+        use fgdb_delta_types::{DeltaRow, ElementId};
+        let tick = VId(0x7111);
+        let claim = VId(0x7112);
+        let root = ElementId::Vertex(crate::rows::book_root());
+        let observations = ClockObservations {
+            entries: std::collections::BTreeMap::from([(tick, 5_000)]),
+            claims: std::collections::BTreeSet::from([claim]),
+        };
+        let mirror = |observed: u64, entry: VId| {
+            let mut bytes = observed.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&entry.0.to_le_bytes());
+            DeltaRow::Property {
+                elem: root,
+                property: property::LATEST_TICK,
+                before: None,
+                after: Some(scalar_bytes("latest_tick", bytes).unwrap()),
+            }
+        };
+        let create = |vid: VId, labels: Vec<fgdb_delta_types::LabelId>| DeltaRow::CreateVertex {
+            vid,
+            birth_ordinal: 1,
+            labels,
+            props: Vec::new(),
+            valid_time: None,
+        };
+        let set = |elem: ElementId, key| DeltaRow::Property {
+            elem,
+            property: key,
+            before: None,
+            after: Some(fgdb_types::CanonicalScalar::Int(1)),
+        };
+
+        assert!(observations.covers(&create(tick, vec![label::ENTRY])));
+        assert!(observations.covers(&create(claim, vec![label::INTENT_OUTCOME])));
+        assert!(observations.covers(&mirror(5_000, tick)));
+        assert!(observations.covers(&set(ElementId::Vertex(tick), property::FA_PAYLOAD)));
+
+        assert!(!observations.covers(&mirror(5_001, tick)));
+        assert!(!observations.covers(&mirror(5_000, VId(0x7113))));
+        assert!(!observations.covers(&DeltaRow::Property {
+            elem: root,
+            property: property::LATEST_TICK,
+            before: None,
+            after: None,
+        }));
+        assert!(!observations.covers(&set(root, property::ACCUMULATOR_HEAD)));
+        assert!(!observations.covers(&create(VId(0x7114), vec![label::INTENT_OUTCOME])));
+        assert!(!observations.covers(&create(tick, vec![label::ENTRY, label::CERTIFICATE])));
+        assert!(!observations.covers(&set(ElementId::Vertex(VId(0x7115)), property::FA_PAYLOAD)));
+        assert!(!ClockObservations::default().covers(&mirror(5_000, tick)));
     }
 }

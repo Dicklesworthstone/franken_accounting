@@ -940,6 +940,184 @@ fn a_timed_hold_through_a_daemon_whose_loop_stopped_counts_from_a_fresh_reading(
     );
 }
 
+/// fa-ubrl: a saved plan made through a fad with timed work commits after the
+/// daemon records its next clock observation. A clock record changes no
+/// balance, period or policy the plan was judged against, and the daemon
+/// records one every `tick_ns` (one second as registered), so a plan that
+/// such a record invalidated could not be committed through the daemon or
+/// MCP. Control: the same route with no record in between.
+#[test]
+fn a_saved_plan_through_a_timed_daemon_commits_after_the_next_clock_record() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa::{BookKeys, Entropy};
+    use fa_journal::{AccountSpec, BookSpec, Document, UnitPolicy};
+    use fa_model::Id128;
+    use fa_money::UnitRegistry;
+    use fa_time::{DateDay, FiscalCalendar};
+
+    let now_ns = || {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        u64::try_from(since.as_nanos()).unwrap()
+    };
+    let book_id = Id128([188; 16]);
+    let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(188),
+        BookSpec {
+            book_id,
+            name: "Plans under a timed daemon".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("timed-plans", 1, 1).unwrap(),
+            time_zone_policy: Some(fa_journal::TimeZonePolicy::Utc),
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(188),
+    )
+    .unwrap();
+    let principal = VId(1);
+    let chart = [("1000", "Cash", 1), ("6000", "Rent", 5)].map(|(code, name, kind)| AccountSpec {
+        code: code.into(),
+        name: name.into(),
+        account_type: kind,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: None,
+    });
+    book.install_chart(
+        &chart,
+        principal,
+        DateDay::from_ymd(2026, 3, 15).unwrap(),
+        b"chart",
+        &Capability::embedded(principal, &["schema_change"]).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let added = book
+        .add_document(&Document {
+            book_id,
+            kind: 1,
+            mime: "text/plain".into(),
+            grade: 3,
+            retrieved_by: principal,
+            bytes: b"Lease supporting the planned rent".to_vec(),
+        })
+        .unwrap()
+        .unwrap();
+    let evidence: String = added.oid.0.iter().map(|b| format!("{b:02x}")).collect();
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
+    runtime
+        .block_on(book.record_tick(&cx, now_ns(), true, &witness))
+        .unwrap()
+        .unwrap();
+    let work = timed::TimedWork::bootstrap(
+        &cx,
+        &book,
+        timed::Policy {
+            tick_ns: 3_600_000_000_000,
+            sweep_batch: 1,
+            clock_drift_ns: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    let mut server = Server {
+        book: &mut book,
+        dir: PathBuf::from(BOOK),
+        socket: PathBuf::from(BOOK).join("fad.sock"),
+        files_root: None,
+        member_access: None,
+        requests: 0,
+        timed: Some(work),
+        daemon_uid: None,
+        timings: Vec::new(),
+    };
+    let request = |argv: &[&str], stdin: Option<String>| Request {
+        op: Op::Run,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        cwd: None,
+        stdin: stdin.map(String::into_bytes),
+        token: None,
+        work_witness: false,
+        files: None,
+    };
+    for argv in [
+        vec!["period", "create", "--fiscal-year", "2026", "--json"],
+        vec!["period", "open", "FY2026-P03", "--json"],
+    ] {
+        let (response, _) = runtime.block_on(server.handle(&cx, request(&argv, None)));
+        assert_eq!(response.exit, 0, "{}{}", response.stdout, response.stderr);
+    }
+    let plan = |key: &str| {
+        let intent = format!(
+            r#"{{"class":"Original","effective_date":"2026-03-15","idempotency_key":"{key}","legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"10.00 USD"}}]}}"#
+        );
+        let argv = [
+            "post",
+            "--intent",
+            "-",
+            "--evidence",
+            evidence.as_str(),
+            "--dry-run",
+            "--json",
+        ];
+        request(&argv, Some(intent))
+    };
+    let plan_bytes = |response: &Response| {
+        assert_eq!(response.exit, 0, "{}{}", response.stdout, response.stderr);
+        let line = fa_cli::json::parse(response.stdout.lines().last().unwrap()).unwrap();
+        let Some(Json::Str(bytes)) = line.get("data").unwrap().get("bytes") else {
+            panic!("{}", response.stdout);
+        };
+        bytes.clone()
+    };
+    let commit = |bytes: String| request(&["commit", "--plan", "-", "--json"], Some(bytes));
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let latest_tick = |book: &Book| book.latest_tick(&reader).unwrap().unwrap().unwrap();
+
+    // Control: planned and committed with no clock record between them.
+    let (planned, _) = runtime.block_on(server.handle(&cx, plan("control")));
+    let bytes = plan_bytes(&planned);
+    let at = book_head(server.book);
+    let (committed, _) = runtime.block_on(server.handle(&cx, commit(bytes)));
+    assert_eq!(
+        committed.exit, 0,
+        "{}{}",
+        committed.stdout, committed.stderr
+    );
+    assert!(book_head(server.book) > at);
+
+    // The daemon records its next observation between the plan and the commit.
+    let (planned, _) = runtime.block_on(server.handle(&cx, plan("ticked")));
+    let bytes = plan_bytes(&planned);
+    let last = latest_tick(server.book);
+    let at = clock::timer(&cx).unwrap().now().as_nanos();
+    let sample = clock::Observation {
+        utc_ns: now_ns(),
+        before_ns: at,
+        after_ns: at,
+    };
+    let work = server.timed.as_mut().unwrap();
+    runtime
+        .block_on(work.run_observation(&cx, &mut *server.book, Ok(sample)))
+        .unwrap();
+    assert_ne!(latest_tick(server.book).entry, last.entry);
+    let at = book_head(server.book);
+    let (committed, _) = runtime.block_on(server.handle(&cx, commit(bytes)));
+    assert_eq!(
+        committed.exit, 0,
+        "{}{}",
+        committed.stdout, committed.stderr
+    );
+    assert!(book_head(server.book) > at);
+}
+
 /// Real dispatcher and memory book, with a long timer so the commit hook
 /// itself must make maintenance ready. No virtual handler stands in for it.
 #[test]
