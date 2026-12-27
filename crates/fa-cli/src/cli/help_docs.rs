@@ -45,6 +45,7 @@ pub(super) fn here(args: &Args, cwd: Option<&Path>, reg: &Registry) -> Here {
                 stdin: None,
                 token: None,
                 work_witness: false,
+                files: None,
             };
             match crate::client::call(&dir.join(&reg.daemon.socket), &status, &reg.daemon) {
                 Ok(_) => "serving",

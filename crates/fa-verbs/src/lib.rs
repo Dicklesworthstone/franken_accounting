@@ -1708,6 +1708,15 @@ impl Registry {
                     ty: Type::Scalar(Scalar::Bool),
                 });
             }
+            // A token session's named --files root (fa-smz9), like
+            // `work_witness` sent only when there is one.
+            if name == "fad_request" && rest.iter().any(|(k, _)| k == "files") {
+                frame_fields.push(Field {
+                    name: "files".into(),
+                    type_text: "string".into(),
+                    ty: Type::Scalar(Scalar::String),
+                });
+            }
             self.check_fields(&frame_fields, &rest, name)
                 .map_err(|e| format!("{e}\n  in: {line}"))?;
             return Ok(&event.name);

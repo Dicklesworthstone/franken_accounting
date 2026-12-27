@@ -749,6 +749,7 @@ fn request(op: Op, json: bool) -> Request {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     }
 }
 

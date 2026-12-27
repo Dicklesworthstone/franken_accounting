@@ -251,7 +251,7 @@ fn fa_with_token(
     // `fa` in (relative paths only, fa-yha's containment rule): the session
     // reads and writes no file the same OS user could not already reach.
     let authority = match LaunchAuthority::from_operator_token(dir.clone(), keys, &token)
-        .and_then(|authority| authority.with_files(std::env::current_dir().ok()))
+        .and_then(|authority| authority.with_working_files(std::env::current_dir().ok()))
         .map(|authority| authority.with_token_file(token_file))
     {
         Ok(authority) => authority,
@@ -283,7 +283,7 @@ fn fa_with_token(
                 &bound_parsed,
                 &dir,
                 None,
-                authority.token(),
+                Some(&authority),
                 &files,
                 capture,
             );
@@ -362,9 +362,17 @@ pub fn fa_with_authority(
     if discovery(&parsed, reg) {
         return cli::run_with_authority(argv, Books::Dir, files, authority, capture);
     }
-    if let Some(token) = authority.token()
+    if authority.token().is_some()
         && let Some(holder) = Lease::holder(authority.book(), &reg.daemon.lease)
     {
+        // fad resolves this session's paths in the --files root it was
+        // launched with, which must lie inside fad's own --files-root
+        // (fa-smz9); one launched without --files names no host file there.
+        if let Some(refused) =
+            cli::refuse_unrooted_host_paths(argv, &parsed, reg, authority, capture)
+        {
+            return refused;
+        }
         let held = LeaseError::Held {
             path: authority.book().join(&reg.daemon.lease),
             holder,
@@ -378,7 +386,7 @@ pub fn fa_with_authority(
             &parsed,
             authority.book(),
             Some(held),
-            Some(token),
+            Some(authority),
             &daemon_files,
             capture,
         );
@@ -413,15 +421,21 @@ fn discovery(parsed: &args::Args, reg: &verbs::Registry) -> bool {
         )
 }
 
+/// Forward a request to the book's fad. `session` is a token-bound session's
+/// authority: the daemon binds the request to its token, and resolves its
+/// paths in the `--files` root it was launched with, if it names one
+/// (fa-smz9).
 fn through_daemon(
     argv: &[String],
     parsed: &args::Args,
     dir: &std::path::Path,
     held: Option<LeaseError>,
-    token: Option<&CapabilityToken>,
+    session: Option<&LaunchAuthority>,
     files: &Files,
     capture: bool,
 ) -> (u8, Captured) {
+    let token = session.and_then(LaunchAuthority::token);
+    let launch_files = session.and_then(LaunchAuthority::named_files);
     let Ok(reg) = verbs::registry() else {
         return cli::run(argv, Books::Dir, files.clone(), capture);
     };
@@ -442,9 +456,14 @@ fn through_daemon(
     let send = |parsed: &args::Args| -> Result<crate::wire::Response, cli::Fail> {
         let routed = match &encoded_token {
             None => routing::request(parsed, dir, files, &reg.daemon),
-            Some(token) => {
-                routing::request_as(parsed, dir, files, &reg.daemon, Some(token.clone()))
-            }
+            Some(token) => routing::request_as(
+                parsed,
+                dir,
+                files,
+                &reg.daemon,
+                Some(token.clone()),
+                launch_files,
+            ),
         };
         let request = routed.map_err(|error| match error {
             routing::Error::Usage(message) => cli::usage(

@@ -32,6 +32,7 @@ fn request(op: Op, n: usize) -> Request {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     }
 }
 
@@ -221,6 +222,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         stdin: None,
         token: Some(bytes),
         work_witness: false,
+        files: None,
     };
     let checkpoint = |token: &fa_cli::authority::CapabilityToken| {
         request(
@@ -259,7 +261,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert_eq!(book_head(server.book), before);
     for token in [&agent, &preparer] {
         let bytes = token.canonical_bytes().unwrap();
-        assert!(!server.session(&bytes).unwrap().can_confirm());
+        assert!(!server.session(&bytes, None).unwrap().can_confirm());
         for argv in [
             vec!["checkpoint", "create", "--yes", "--json"],
             vec!["period", "close", "FY2026-P03", "--yes", "--json"],
@@ -296,7 +298,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     }
     assert!(
         server
-            .session(&witness.canonical_bytes().unwrap())
+            .session(&witness.canonical_bytes().unwrap(), None)
             .unwrap()
             .can_confirm()
     );
@@ -447,6 +449,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     for argv in [
         vec!["period", "create", "--fiscal-year", "2026", "--json"],
@@ -715,6 +718,7 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
                 stdin: None,
                 token: None,
                 work_witness: false,
+                files: None,
             },
         ));
         assert_eq!(
@@ -828,6 +832,7 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     let before = book_head(server.book);
     let (read, _) = runtime.block_on(server.handle(&cx, run(&["book", "info", "--json"])));
@@ -1370,6 +1375,7 @@ fn slow_client_sending_a_frame_every_29s_does_not_starve_other_clients_and_unaut
                 stdin: Some(OWNER_TOKEN.to_vec()),
                 token: None,
                 work_witness: false,
+                files: None,
             };
             client_stop.write_all(&frame(&auth_stop)).await.unwrap();
             let reply_stop = read_frame(&cx, &mut client_stop, MAX)
@@ -1606,6 +1612,7 @@ fn connection_session_token_is_bound_for_lifetime_and_refuses_mid_connection_swi
             stdin: None,
             token: token.map(<[u8]>::to_vec),
             work_witness: false,
+            files: None,
         }
     }
 
@@ -1798,6 +1805,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
         stdin: Some(expected.to_vec()),
         token: None,
         work_witness: false,
+        files: None,
     });
     let listener = Arc::new(OneShotStopListener {
         stream: std::sync::Mutex::new(Some(StalledWriteStream {
@@ -1930,6 +1938,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
                 stdin: Some(expected.to_vec()),
                 token: None,
                 work_witness: false,
+                files: None,
             }),
             read_pos: 0,
         })),

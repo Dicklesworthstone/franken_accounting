@@ -96,6 +96,11 @@ pub struct LaunchAuthority {
     book: PathBuf,
     keys: Option<PathBuf>,
     files: Option<PathBuf>,
+    /// Whether `files` was named at launch (`fa-mcp --files`) rather than
+    /// taken from the working directory `fa --token` runs in (fa-smz9). Only
+    /// a named root travels to the book's fad, which then resolves the
+    /// session's paths in it instead of its own `--files-root`.
+    files_named: bool,
     principal: String,
     profile: LaunchProfile,
     posture: SessionPosture,
@@ -155,6 +160,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_named: false,
             principal,
             profile,
             posture: SessionPosture::Mcp,
@@ -206,6 +212,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_named: false,
             principal: token.principal().to_string(),
             profile,
             posture: SessionPosture::Mcp,
@@ -254,6 +261,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_named: false,
             principal: token.principal().to_string(),
             profile: LaunchProfile::Preparer,
             posture: SessionPosture::HumanOperator,
@@ -338,7 +346,25 @@ impl LaunchAuthority {
                 Some(root)
             }
         };
+        self.files_named = self.files.is_some();
         Ok(self)
+    }
+
+    /// [`Self::with_files`] for the working directory `fa --token` runs in.
+    /// Through a fad, such a session's paths still resolve in the daemon's
+    /// own `--files-root`, as they always have (fa-smz9).
+    pub fn with_working_files(self, cwd: Option<PathBuf>) -> Result<Self, String> {
+        let mut authority = self.with_files(cwd)?;
+        authority.files_named = false;
+        Ok(authority)
+    }
+
+    /// The `--files` root named at launch, which a request forwarded to the
+    /// book's fad carries so that fad resolves its paths there (fa-smz9).
+    /// `None` for a session without one, or rooted at its working directory.
+    #[must_use]
+    pub fn named_files(&self) -> Option<&Path> {
+        self.files.as_deref().filter(|_| self.files_named)
     }
 
     /// The book directory and an explicit key file, as given and
@@ -1160,6 +1186,36 @@ mod tests {
                 assert!(!lies_within(&base.join("BOOKS").join("MYCO2"), &book));
             }
         }
+    }
+
+    /// fa-smz9: a root named at launch (`fa-mcp --files`) travels to fad, which
+    /// resolves the session's paths there; the working directory `fa --token`
+    /// runs in roots the session too, but does not travel.
+    #[test]
+    fn only_a_root_named_at_launch_travels_to_fad() {
+        let base = std::env::temp_dir().join(format!(
+            "fa-authority-named-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let book = base.join("books").join("myco");
+        std::fs::create_dir_all(&book).expect("create book");
+        let session = || {
+            LaunchAuthority::new(book.clone(), None, "agent-7", LaunchProfile::Agent, &[]).unwrap()
+        };
+        let named = session().with_files(Some(base.clone())).unwrap();
+        assert!(named.named_files().is_some());
+        assert_eq!(named.named_files(), named.files());
+        let working = session().with_working_files(Some(base.clone())).unwrap();
+        assert!(working.files().is_some());
+        assert_eq!(working.named_files(), None);
+        assert_eq!(session().with_files(None).unwrap().named_files(), None);
+        // Renaming a working-directory root makes it named again.
+        let renamed = working.with_files(Some(base.clone())).unwrap();
+        assert!(renamed.named_files().is_some());
     }
 
     /// The registry's own layout (`--book ./books/myco --files .`) puts the

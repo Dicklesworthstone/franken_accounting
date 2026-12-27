@@ -272,6 +272,7 @@ fn short_lived_connections_do_not_exhaust_the_serving_runtime() {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     // start() inherits stderr, so per-connection diagnostics cannot fill an
     // undrained pipe and turn the regression into a logging deadlock.
@@ -403,6 +404,7 @@ fn fiscal_year_launch_maintains_future_created_periods_and_posted_amounts_over_t
             stdin: Some(br#"{"effective_date":"2027-01-05","idempotency_key":"fiscal-cohort-rent","legs":[{"side":"debit","account":"6000","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"1.00 USD"}]}"#.to_vec()),
             token: None,
             work_witness: false,
+            files: None,
         }, &reg.daemon).unwrap();
         assert_eq!(posted.exit, 0, "{}{}", posted.stdout, posted.stderr);
         assert_eq!(checked(&posted.stdout), vec!["posted"]);
@@ -790,6 +792,7 @@ fn stdin_and_relative_paths_travel_with_the_request() {
             stdin: stdin.map(|s| s.as_bytes().to_vec()),
             token: None,
             work_witness: false,
+            files: None,
         };
         assert_eq!(
             reg.check_line(&request.to_json(reg.daemon.protocol).render()),
@@ -996,6 +999,7 @@ fn every_daemon_event_is_emitted_and_fad_refuses_what_it_does_not_know() {
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     let response =
         client::call(&book.join(&reg.daemon.socket), &request, &reg.daemon).expect("fad answers");
@@ -1199,6 +1203,7 @@ fn concurrent_slow_client_does_not_starve_other_clients_and_unauthorized_stop_is
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     let frame_a = encode(
         req_a.to_json(reg.daemon.protocol).render().as_bytes(),
@@ -1278,6 +1283,7 @@ fn concurrent_slow_client_does_not_starve_other_clients_and_unauthorized_stop_is
             stdin: None,
             token: None,
             work_witness: false,
+            files: None,
         },
         &reg.daemon,
     )
@@ -1586,6 +1592,7 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     let wire_bytes = fa_cli::wire::encode(
         hostile_req.to_json(reg.daemon.protocol).render().as_bytes(),
@@ -1655,6 +1662,7 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
         stdin: None,
         token: None,
         work_witness: false,
+        files: None,
     };
     let mut sub_client =
         std::os::unix::net::UnixStream::connect(&sock_path).expect("connect raw socket");
@@ -1863,6 +1871,166 @@ fn issued_examiner_checks_the_requested_part370_package_over_fad() {
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("incomplete/Part370_Certificate.toml"), "{out}");
     assert!(out.contains("Part 370 package file"), "{out}");
+}
+
+/// A session launched without `--files` names no host file through fad: fad
+/// rebuilds a token session with its own `--files-root`, so the session's
+/// client refuses the path before the request leaves. A retained `C:<oid>` is
+/// no path and still reaches fad. A session launched with a root is judged by
+/// fad, which opens the file under that root, never under its own
+/// (fa-smz9): a root inside fad's `--files-root` resolves every path in it,
+/// and one outside is refused.
+#[test]
+fn a_session_without_files_names_no_host_file_under_fads_root() {
+    use fa_cli::authority::{CapabilityToken, LaunchAuthority};
+    use fa_cli::json::{self, Json};
+    let dir = tmp("unrooted-session");
+    let (book, oid) = book(&dir);
+    let b = book.display().to_string();
+    let certify = || {
+        let out = ok(&[
+            "statement",
+            "income-statement",
+            "--for",
+            "FY2026-P03",
+            "--certify",
+            "--book",
+            &b,
+            "--json",
+        ]);
+        let last = json::parse(out.lines().last().unwrap_or_default()).expect("robot line");
+        let certificate = last
+            .get("data")
+            .and_then(|data| data.get("oid"))
+            .and_then(Json::as_str)
+            .expect("certificate oid");
+        format!("C:{certificate}")
+    };
+    let before = certify();
+    let more_rent = write(
+        &dir,
+        "more-rent.json",
+        r#"{"effective_date":"2026-03-20","idempotency_key":"more-rent","legs":[{"side":"debit","account":"6000","amount":"4.00 USD"},{"side":"credit","account":"1000","amount":"4.00 USD"}]}"#,
+    );
+    ok(&[
+        "post",
+        "--intent",
+        &more_rent,
+        "--evidence",
+        &oid,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let after = certify();
+    let token_file = dir.join("agent.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "agent-a",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--out",
+        &token_file,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let token = CapabilityToken::decode(&std::fs::read(&token_file).expect("token file"))
+        .expect("issued token");
+    // A file under fad's --files-root (the scratch directory) that a session
+    // launched without --files has no right to name.
+    write(&dir, "board.cert", "not this session's to read");
+    // fa-smz9: each of these exists on one side only, so the answer shows
+    // where fad resolved the path of a session rooted below its own root.
+    let below = dir.join("session-root");
+    std::fs::create_dir(&below).expect("session root");
+    write(&dir, "only-in-fad-root.cert", "not a certificate");
+    write(&below, "only-in-session-root.cert", "not a certificate");
+    let outside = tmp("outside-root");
+    let unrooted =
+        LaunchAuthority::from_token(book.clone(), None, &token).expect("MCP launch authority");
+    let rooted = unrooted
+        .clone()
+        .with_files(Some(dir.clone()))
+        .expect("MCP launch authority with --files");
+    let rooted_below = unrooted
+        .clone()
+        .with_files(Some(below.clone()))
+        .expect("a --files root inside fad's");
+    let rooted_outside = unrooted
+        .clone()
+        .with_files(Some(outside.clone()))
+        .expect("a --files root outside fad's");
+    let diff = |authority: &LaunchAuthority, before: &str, after: &str| {
+        let argv: Vec<String> = [
+            "statement",
+            "diff",
+            "--before-certificate",
+            before,
+            "--after-certificate",
+            after,
+            "--json",
+        ]
+        .iter()
+        .map(|word| (*word).to_string())
+        .collect();
+        let (exit, out) =
+            fa_cli::entry::fa_with_authority(&argv, fa_cli::cli::Files::default(), authority, true);
+        checked(&out.stdout);
+        (exit, out.stdout)
+    };
+    let daemon = start(&book);
+    // Always stop the owned process, including after an assertion failure.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (before, after, argument) in [
+            ("board.cert", after.as_str(), "--before-certificate"),
+            (before.as_str(), "board.cert", "--after-certificate"),
+        ] {
+            let (exit, out) = diff(&unrooted, before, after);
+            assert_eq!(exit, 2, "{out}");
+            assert!(
+                out.contains(&format!(
+                    "{argument} cannot name a host filesystem path in a launch-bound request"
+                )),
+                "{out}"
+            );
+        }
+        // Retained certificates are not paths: the request reaches fad.
+        let (exit, out) = diff(&unrooted, &before, &after);
+        assert_eq!(exit, 0, "{out}");
+        // fad judges a rooted session's path and opens it under its root.
+        let (exit, out) = diff(&rooted, "board.cert", &after);
+        assert_ne!(exit, 0, "{out}");
+        assert!(!out.contains("cannot name a host filesystem path"), "{out}");
+        // fa-smz9: a session rooted below fad's root names its paths in its
+        // own root, and fad resolves them there, not under its own root.
+        let (exit, out) = diff(&rooted_below, "only-in-fad-root.cert", &after);
+        assert_eq!(exit, 2, "{out}");
+        assert!(out.contains("does not exist under"), "{out}");
+        let (exit, out) = diff(&rooted_below, "only-in-session-root.cert", &after);
+        assert_ne!(exit, 0, "{out}");
+        assert!(!out.contains("does not exist under"), "{out}");
+        // A root outside fad's cannot be resolved where the session checked
+        // it, so fad refuses the request rather than read another file.
+        let (exit, out) = diff(&rooted_outside, "board.cert", &after);
+        assert_eq!(exit, 2, "{out}");
+        assert!(out.contains("outside this daemon's --files-root"), "{out}");
+    }));
+    let stopped = fad(&["stop", "--book", &b, "--json"]);
+    let finished = daemon.finish();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+    assert_eq!(stopped.0, 0, "{}{}", stopped.1, stopped.2);
+    assert_eq!(finished.0, 0, "{}", finished.1);
 }
 
 /// fa-r3q: `fa --token <file>` sessions through a running fad. Two holders
@@ -2295,6 +2463,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             stdin: None,
             token: Some(tok_a_bytes),
             work_witness: false,
+            files: None,
         };
         let req2 = Request {
             op: Op::Run,
@@ -2308,6 +2477,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             stdin: None,
             token: None,
             work_witness: false,
+            files: None,
         };
         let req3 = Request {
             op: Op::Run,
@@ -2321,6 +2491,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             stdin: None,
             token: Some(tok_b_bytes),
             work_witness: false,
+            files: None,
         };
         let mut stream = UnixStream::connect(&socket).expect("connect to fad");
         for req in [&req1, &req2, &req3] {
@@ -3996,6 +4167,7 @@ fn fad_emits_bounded_counted_work_witness_over_the_real_socket() {
                 stdin: stdin.map(|s| s.as_bytes().to_vec()),
                 token: None,
                 work_witness,
+                files: None,
             };
             assert_eq!(
                 reg.check_line(&req.to_json(reg.daemon.protocol).render()),

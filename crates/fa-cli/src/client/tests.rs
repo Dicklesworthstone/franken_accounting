@@ -48,6 +48,7 @@ fn request() -> Request {
         stdin: Some(b"{\"idempotency_key\":\"original-key\"}".to_vec()),
         token: None,
         work_witness: false,
+        files: None,
     }
 }
 

@@ -139,19 +139,24 @@ pub(super) fn request(
     files: &Files,
     daemon: &Daemon,
 ) -> Result<Request, Error> {
-    request_as(parsed, dir, files, daemon, None)
+    request_as(parsed, dir, files, daemon, None, None)
 }
 
 /// [`request`] for a session presenting `token` (fa-r3q): the bound argv,
-/// and the token on the frame.
+/// and the token on the frame. `launch_files` is the `--files` root the
+/// session was launched with, in which fad resolves its paths (fa-smz9).
 pub(super) fn request_as(
     parsed: &Args,
     dir: &Path,
     files: &Files,
     daemon: &Daemon,
     token: Option<Vec<u8>>,
+    launch_files: Option<&Path>,
 ) -> Result<Request, Error> {
     let (book, cwd) = paths(dir, files)?;
+    let launch_files = launch_files
+        .map(|root| wire_path(root, "session --files root"))
+        .transpose()?;
     let argv = if token.is_some() {
         bound_args(parsed)
     } else {
@@ -164,6 +169,7 @@ pub(super) fn request_as(
         stdin: None,
         token,
         work_witness: crate::cli::env_work_witness(),
+        files: launch_files,
     };
     let forward = wants_stdin(parsed)
         && match &files.stdin {

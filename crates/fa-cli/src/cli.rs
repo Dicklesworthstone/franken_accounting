@@ -75,8 +75,8 @@ mod bound_admission;
 use bound_admission::{
     OPERATOR_PLAN_GUIDANCE, admit_bound_command, admit_bound_files, admit_daemon_files,
     bound_scope_refusal, check_flags, close_task_plan_only, closing_draft_only, commit_grants,
-    draft_preview_only, gate_from_argv, granted, host_path_arguments, operator_command,
-    period_plan_only, post_plan_only, refuse_chosen_program,
+    confine_to_launch_files, draft_preview_only, gate_from_argv, granted, host_path_arguments,
+    operator_command, period_plan_only, post_plan_only, refuse_chosen_program,
 };
 pub use bound_admission::{bound_command_admissible, bound_command_ops};
 pub(crate) use bound_admission::{
@@ -1734,6 +1734,38 @@ pub fn usage_error(
     capture: bool,
 ) -> (u8, Captured) {
     host_failure(argv, usage(message, fix), capture)
+}
+
+/// A launch-bound request about to be forwarded to fad, refused here when it
+/// names a host path and its session was launched without `--files`. fad
+/// rebuilds a token session with its own `--files-root` as the session's
+/// root, so the path would otherwise be read or written under that root by a
+/// session launched to name no host file. A session launched with a root
+/// keeps fad's rule: its relative paths resolve under fad's `--files-root`.
+#[must_use]
+pub fn refuse_unrooted_host_paths(
+    argv: &[String],
+    parsed: &Args,
+    reg: &Registry,
+    authority: &LaunchAuthority,
+    capture: bool,
+) -> Option<(u8, Captured)> {
+    if authority.files().is_some() {
+        return None;
+    }
+    // Name the command as dispatch will. A command line that does not expand,
+    // or names no verb, is refused by fad's dispatcher before any file opens.
+    let mut expanded = parsed.clone();
+    expand_command(&mut expanded, reg).ok()?;
+    let verb = reg.verb(expanded.positional.first()?)?;
+    if let Some(default) = &verb.default_subcommand
+        && expanded.positional.len() == 1
+        && !expanded.switch("--help")
+    {
+        expanded.positional.push(default.clone());
+    }
+    let fail = confine_to_launch_files(authority, &verb.name, &expanded).err()?;
+    Some(host_failure_with_authority(argv, fail, authority, capture))
 }
 
 /// An environment error (exit 4) raised by a host before any command runs.

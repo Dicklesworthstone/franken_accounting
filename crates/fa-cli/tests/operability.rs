@@ -443,6 +443,7 @@ fn serve_resident_book<R>(book_dir: &Path, files_root: &Path, body: impl FnOnce(
             stdin: None,
             token: None,
             work_witness: false,
+            files: None,
         };
         let _ = fa_cli::client::call(&socket_for_stop, &stop_req, &cfg_for_stop);
         server.join().expect("join resident server thread");

@@ -177,6 +177,7 @@ fn admission_errors_refuse_before_dispatch_access_receipts_and_command_ticks() {
                         stdin: None,
                         token: Some(token.canonical_bytes().unwrap()),
                         work_witness: false,
+                        files: None,
                     },
                 ));
                 assert_eq!(response.exit, 5, "{damage}, timed={timed}, {args:?}");

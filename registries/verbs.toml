@@ -1887,7 +1887,7 @@ fields = ["manifest_oid:hex", "known_at:seq", "reconciled_through:date?", "recon
 
 [[event]]
 name = "fad_request"
-doc = "A frame from a client to fad. op `run` executes `argv` (an `fa` command line, without --via) exactly as `fa` would, with relative paths resolved against `cwd` and `-` reading `stdin` (hex); op `status` and op `stop` take an empty argv. `token` (hex, optional) is a holder's issued capability token (fa-r3q): fad binds the request to the token's principal and journaled capability, refuses identity and authority flags in argv, and the kernel admits it only against its journaled issuance; without it the request runs in the embedded-owner posture of the same-uid peer."
+doc = "A frame from a client to fad. op `run` executes `argv` (an `fa` command line, without --via) exactly as `fa` would, with relative paths resolved against `cwd` and `-` reading `stdin` (hex); op `status` and op `stop` take an empty argv. `token` (hex, optional) is a holder's issued capability token (fa-r3q): fad binds the request to the token's principal and journaled capability, refuses identity and authority flags in argv, and the kernel admits it only against its journaled issuance; without it the request runs in the embedded-owner posture of the same-uid peer. `files` (string, optional; bead fa-smz9) is the --files root a token session was launched with (fa-mcp --files): fad resolves the session's host paths in it, never in its own --files-root, and refuses (exit 2) a root that is not absolute or lies outside its own. A request without a token ignores it, and fa --token sends none, so its paths resolve in fad's root."
 fields = ["v:int", "op:string", "argv:[string]", "cwd:string?", "stdin:hex?", "token:hex?"]
 
 [[event]]

@@ -1503,6 +1503,7 @@ pub fn seeds_for_target(target_name: &str) -> Vec<Vec<u8>> {
                     stdin: Some(b"{}".to_vec()),
                     token: Some(vec![0xfa; 8]),
                     work_witness: false,
+                    files: None,
                 }
                 .to_json(protocol)
                 .render()

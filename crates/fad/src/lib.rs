@@ -984,7 +984,17 @@ impl Server<'_> {
         let Some(bytes) = request.token.as_deref() else {
             return Ok(None);
         };
-        let authority = self.session(bytes).map_err(|message| {
+        let files = self
+            .session_files(request.files.as_deref())
+            .map_err(|message| {
+                cli::usage_error(
+                    &request.argv,
+                    message,
+                    "launch the session with --files at or inside this daemon's --files-root, or without --files",
+                    true,
+                )
+            })?;
+        let authority = self.session(bytes, files).map_err(|message| {
             cli::usage_error(
                 &request.argv,
                 format!("fad refused the session token: {message}"),
@@ -1016,20 +1026,57 @@ impl Server<'_> {
     /// preparer tokens retain the bounded host ceiling and cannot confirm.
     /// The kernel judges journaled issuance, scope, expiry and revocation at
     /// admission. Hosted MCP launch still uses the stricter constructor.
-    fn session(&self, bytes: &[u8]) -> Result<fa_cli::authority::LaunchAuthority, String> {
+    fn session(
+        &self,
+        bytes: &[u8],
+        files: Option<PathBuf>,
+    ) -> Result<fa_cli::authority::LaunchAuthority, String> {
         let token = fa_cli::authority::CapabilityToken::decode(bytes).map_err(|e| e.to_string())?;
-        // Host paths stay within the daemon's --files-root, as for every
-        // other request it serves (relative paths only).
+        // Host paths stay within `files` (see `session_files`), relative
+        // paths only, as for every other request the daemon serves.
         let authority = fa_cli::authority::LaunchAuthority::from_operator_token(
             self.dir.clone(),
             None,
             &token,
         )?
-        .with_files(self.files_root.clone())?;
+        .with_files(files)?;
         Ok(match &self.member_access {
             Some(access) => access.bind(authority),
             None => authority,
         })
+    }
+
+    /// The root a token session's host paths resolve in (fa-smz9). A session
+    /// launched with `--files A` names its paths relative to A and was
+    /// checked against A, so they resolve in A, never in this daemon's root
+    /// B, where the same relative path names another file. A is admitted
+    /// only when it is absolute and lies at or inside B. A session launched
+    /// without a root, or `fa --token` from its working directory, resolves
+    /// in B as before; a daemon serving no `--files-root` serves no host
+    /// files to either.
+    fn session_files(&self, launched: Option<&str>) -> Result<Option<PathBuf>, String> {
+        let (Some(served), Some(launched)) = (&self.files_root, launched) else {
+            return Ok(self.files_root.clone());
+        };
+        let path = Path::new(launched);
+        if !path.is_absolute() {
+            return Err(format!(
+                "the session's --files root `{launched}` is not an absolute path"
+            ));
+        }
+        let canonical = |path: &Path| {
+            std::fs::canonicalize(path)
+                .map_err(|e| format!("the --files root `{}` cannot be read: {e}", path.display()))
+        };
+        let (served, launched_root) = (canonical(served)?, canonical(path)?);
+        if !launched_root.starts_with(&served) {
+            return Err(format!(
+                "the session's --files root `{}` is outside this daemon's --files-root `{}`, so its paths cannot be resolved where it checked them",
+                launched_root.display(),
+                served.display()
+            ));
+        }
+        Ok(Some(launched_root))
     }
 
     /// The served book at its head, for the envelope of the daemon's own

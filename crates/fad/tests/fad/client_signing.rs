@@ -309,6 +309,7 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
                 stdin: None,
                 token: Some(token.clone()),
                 work_witness: false,
+                files: None,
             },
             &reg.daemon,
         )
@@ -574,6 +575,7 @@ fn client_retires_key_while_fad_keeps_the_writer_lease() {
                 stdin: None,
                 token: Some(token),
                 work_witness: false,
+                files: None,
             },
             &reg.daemon,
         )

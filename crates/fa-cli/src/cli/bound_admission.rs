@@ -963,6 +963,18 @@ pub(super) fn admit_bound_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Resu
     let Some(authority) = &ctx.authority else {
         return Ok(());
     };
+    confine_to_launch_files(authority, &verb.name, args)
+}
+
+/// Every host path `args` names, judged against the session's own launch
+/// `--files` root: a session launched without one names no host path. The
+/// bound dispatcher asks it, and so does a session about to forward a request
+/// to fad (`super::refuse_unrooted_host_paths`).
+pub(super) fn confine_to_launch_files(
+    authority: &LaunchAuthority,
+    verb: &str,
+    args: &Args,
+) -> Result<(), Fail> {
     let check_path = |argument: &str, value: &str, allow_missing_leaf: bool, fix: &str| {
         if authority.files().is_none() {
             return Err(usage(
@@ -982,7 +994,7 @@ pub(super) fn admit_bound_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Resu
                 )
             })
     };
-    for (argument, value, kind) in host_path_arguments(&verb.name, args) {
+    for (argument, value, kind) in host_path_arguments(verb, args) {
         let fix = match kind {
             HostPath::Output => {
                 "use --dry-run for inline plan bytes, --review-only for inline review bytes, or --certify for a retained certificate; MCP accepts no output paths (fa-yha)"

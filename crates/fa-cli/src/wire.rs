@@ -257,6 +257,11 @@ pub struct Request {
     /// counted-work witness under the robot envelope's `work` field. Omitted
     /// from wire frames when false so legacy frames stay byte-identical.
     pub work_witness: bool,
+    /// The `--files` root a token session was launched with (bead
+    /// `fa-smz9`), absolute. The daemon resolves the session's host paths
+    /// in it, and admits it only inside its own `--files-root`. Omitted from
+    /// wire frames when absent so other frames stay byte-identical.
+    pub files: Option<String>,
 }
 
 /// A `fad_response` frame.
@@ -350,6 +355,9 @@ impl Request {
         if self.work_witness {
             fields.push(("work_witness", Json::Bool(true)));
         }
+        if let Some(root) = &self.files {
+            fields.push(("files", s(root)));
+        }
         obj(fields)
     }
 
@@ -395,6 +403,16 @@ impl Request {
                 ));
             }
         };
+        // Absent or null: the session names no launch root of its own.
+        let files = match v.get("files") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(root)) => Some(root.clone()),
+            Some(_) => {
+                return Err(FrameError::Malformed(
+                    "`files` must be a string or null".into(),
+                ));
+            }
+        };
         Ok(Self {
             op,
             argv,
@@ -402,6 +420,7 @@ impl Request {
             stdin,
             token,
             work_witness,
+            files,
         })
     }
 }
@@ -575,6 +594,7 @@ mod tests {
             stdin: None,
             token: Some(vec![0xfa, 0x00, 0x7e]),
             work_witness: false,
+            files: None,
         };
         let wire = req.to_json(1).render();
         assert!(wire.contains("\"token\":\"fa007e\""), "{wire}");
@@ -588,6 +608,7 @@ mod tests {
             stdin: None,
             token: None,
             work_witness: true,
+            files: None,
         };
         let witnessed_wire = witnessed.to_json(1).render();
         assert!(
@@ -612,6 +633,45 @@ mod tests {
         }
     }
 
+    /// fa-smz9: a session's launch root rides the frame only when it has
+    /// one, so every other frame is unchanged; it must be a string.
+    #[test]
+    fn a_session_launch_root_rides_the_frame_only_when_named() {
+        let rooted = Request {
+            op: Op::Run,
+            argv: vec!["tb".into()],
+            cwd: Some("/srv/books/agent".into()),
+            stdin: None,
+            token: Some(vec![0xfa]),
+            work_witness: false,
+            files: Some("/srv/books/agent".into()),
+        };
+        let wire = rooted.to_json(1).render();
+        assert!(wire.contains("\"files\":\"/srv/books/agent\""), "{wire}");
+        // The registry's frame contract admits the field (fa-verbs).
+        let reg = crate::verbs::registry().expect("verbs.toml");
+        assert_eq!(reg.check_line(&wire), Ok("fad_request"));
+        assert_eq!(
+            Request::from_json(&canonical(wire.as_bytes()).expect("canonical"), 1),
+            Ok(rooted.clone())
+        );
+        let unrooted = Request {
+            files: None,
+            ..rooted
+        };
+        let wire = unrooted.to_json(1).render();
+        assert!(!wire.contains("\"files\""), "{wire}");
+        assert_eq!(
+            Request::from_json(&canonical(wire.as_bytes()).expect("canonical"), 1),
+            Ok(unrooted)
+        );
+        let null = br#"{"argv":[],"cwd":null,"event":"fad_request","files":null,"op":"run","stdin":null,"v":1}"#;
+        let back = Request::from_json(&canonical(null).expect("canonical"), 1).unwrap();
+        assert_eq!(back.files, None);
+        let bad = br#"{"argv":[],"cwd":null,"event":"fad_request","files":7,"op":"run","stdin":null,"v":1}"#;
+        assert!(Request::from_json(&canonical(bad).expect("canonical"), 1).is_err());
+    }
+
     #[test]
     fn requests_and_responses_round_trip_and_refuse_strangers() {
         let req = Request {
@@ -621,6 +681,7 @@ mod tests {
             stdin: Some(vec![0, 1, 0xfe]),
             token: None,
             work_witness: false,
+            files: None,
         };
         let wire = req.to_json(1).render();
         let back = Request::from_json(&canonical(wire.as_bytes()).expect("canonical"), 1);
@@ -641,6 +702,7 @@ mod tests {
             stdin: None,
             token: None,
             work_witness: false,
+            files: None,
         }
         .to_json(2);
         assert!(Request::from_json(&other_protocol, 1).is_err());
