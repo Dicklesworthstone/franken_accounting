@@ -111,6 +111,8 @@ pub(crate) fn supports(selection: &ReportSelection) -> bool {
             | ReportSelection::FunctionalConsolidation { .. }
             | ReportSelection::DeclaredConsolidation { .. }
             | ReportSelection::DeclaredFunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidationRange(_)
+            | ReportSelection::DeclaredFunctionalConsolidationRange(_)
     )
 }
 
@@ -1228,7 +1230,24 @@ mod tests {
         let declared_functional = ReportSelection::DeclaredFunctionalConsolidation {
             period: "FY2026-P01".into(),
         };
-        for selection in [&native, &functional, &declared, &declared_functional] {
+        let range = crate::consolidation::ConsolidationRangeSelection {
+            current: crate::consolidation::ConsolidationSpan {
+                label: "FY2026-Q1".into(),
+                periods: vec!["FY2026-P01".into(), "FY2026-P02".into()],
+            },
+            comparative: None,
+        };
+        let declared_range = ReportSelection::DeclaredConsolidationRange(Box::new(range.clone()));
+        let declared_functional_range =
+            ReportSelection::DeclaredFunctionalConsolidationRange(Box::new(range));
+        for selection in [
+            &native,
+            &functional,
+            &declared,
+            &declared_functional,
+            &declared_range,
+            &declared_functional_range,
+        ] {
             let epoch = Epoch::for_selection(book, selection).unwrap();
             assert!(supports(selection));
             assert_eq!(epoch.closure, registry_digest(selection).unwrap());
@@ -1395,6 +1414,15 @@ mod tests {
             ReportSelection::DeclaredFunctionalConsolidation {
                 period: "FY2026-P01".into(),
             },
+            ReportSelection::DeclaredConsolidationRange(Box::new(
+                crate::consolidation::ConsolidationRangeSelection {
+                    current: crate::consolidation::ConsolidationSpan {
+                        label: "FY2026".into(),
+                        periods: vec!["FY2026-P01".into()],
+                    },
+                    comparative: None,
+                },
+            )),
         ] {
             let current = Epoch::for_selection(book, &selection).unwrap();
             let mut sources = current.sources.clone();

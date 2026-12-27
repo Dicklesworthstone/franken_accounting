@@ -188,8 +188,9 @@ mod statement;
 pub(crate) use statement::{
     EXCLUDED_QUANTITY_UNITS, StatementPresentation, emit_certified_statement_diff,
     emit_certified_statement_trace, excluded_quantities_json, excluded_quantities_note,
-    max_publications, render_functional_statement, render_statement, render_statement_diff,
-    render_statement_lint, render_statement_trace, statement_cmd, statement_presentation,
+    expand_statement_selector, max_publications, render_functional_statement, render_statement,
+    render_statement_diff, render_statement_lint, render_statement_trace,
+    resolve_statement_selector, statement_cmd, statement_presentation,
     statement_presentation_basis,
 };
 mod verify;

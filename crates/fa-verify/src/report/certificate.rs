@@ -21,6 +21,13 @@ pub(super) const DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] =
 pub(super) const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] =
     b"fa:report-certificate:v15";
 pub(super) const DOWNGRADED_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v16";
+/// A declared group report over a range and its comparative (fa-zynl).
+pub(super) const DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT: &[u8; 25] =
+    b"fa:report-certificate:v17";
+pub(super) const DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT: &[u8; 25] =
+    b"fa:report-certificate:v18";
+/// The most periods one range column folds, as the producer bounds it.
+const MAX_RANGE_PERIODS: usize = 240;
 pub(super) const DIMENSION_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v8";
 pub(super) const DIMENSION_OUTPUT_FORMAT: &[u8] = b"fa:dimension-trial-balance:v1";
 pub(super) const FUNCTIONAL_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v10";
@@ -41,8 +48,45 @@ pub(super) enum Selection {
     RegulatorySchedule(Box<regulatory::Selection>),
     Consolidation(String),
     DeclaredConsolidation(String),
+    /// v17/v18: declared pairs over a range and, if asked for, a
+    /// comparative range (fa-zynl).
+    ConsolidationRange(Box<ConsolidationRange>),
     OpenItems(Option<u128>),
-    ExplainBalance { account: u128, period: String },
+    ExplainBalance {
+        account: u128,
+        period: String,
+    },
+}
+
+/// One column of a range: its label and the periods its income folds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ConsolidationSpan {
+    pub(super) label: String,
+    pub(super) periods: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ConsolidationRange {
+    pub(super) current: ConsolidationSpan,
+    pub(super) comparative: Option<ConsolidationSpan>,
+}
+
+impl ConsolidationRange {
+    pub(super) fn spans(&self) -> impl Iterator<Item = &ConsolidationSpan> {
+        std::iter::once(&self.current).chain(&self.comparative)
+    }
+}
+
+fn consolidation_span(r: &mut Reader<'_>) -> Result<ConsolidationSpan, ReportError> {
+    let label = text(r, 128, "certificate.range_label")?.to_string();
+    let periods = strings(r, "certificate.range_periods")?;
+    if label.is_empty() || periods.is_empty() || periods.len() > MAX_RANGE_PERIODS {
+        return Err(failed(
+            "report_selector",
+            "a consolidation range needs its label and one to 240 periods",
+        ));
+    }
+    Ok(ConsolidationSpan { label, periods })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +209,9 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
         let custom_statement = bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT)
             || bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT);
         let declared_consolidation = bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT)
-            || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT);
+            || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT)
+            || bytes.starts_with(DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT)
+            || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT);
         let raw = if functional_trial_balance || custom_statement || declared_consolidation {
             r.fixed::<25>("certificate.format")?.to_vec()
         } else {
@@ -185,11 +231,15 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
         format.as_slice() == FUNCTIONAL_CERTIFICATE_FORMAT || functional_dimension;
     let custom_statement = format.as_slice() == CUSTOM_STATEMENT_CERTIFICATE_FORMAT
         || format.as_slice() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT;
+    let consolidation_range = format.as_slice() == DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT;
     let declared_consolidation = format.as_slice() == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
-        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+        || consolidation_range;
     let functional_statement = format.as_slice() == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT;
     let functional_consolidation = format.as_slice() == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
-        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT;
     let functional_custom_statement =
         format.as_slice() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT;
     let consolidation = format.as_slice() == CONSOLIDATION_CERTIFICATE_FORMAT
@@ -216,7 +266,7 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
     {
         return Err(failed(
             "supported_report",
-            "expected a native v1/v2 trial balance, v3 OpenItems/ExplainBalance, v4 statement, v5 functional statement, v6/v7 or v14/v15 consolidation, v8 dimension trial balance, v9 regulatory schedule, v10 functional trial balance, v11/v12 custom statement, or v13 functional dimension trial balance",
+            "expected a native v1/v2 trial balance, v3 OpenItems/ExplainBalance, v4 statement, v5 functional statement, v6/v7, v14/v15 or v17/v18 consolidation, v8 dimension trial balance, v9 regulatory schedule, v10 functional trial balance, v11/v12 custom statement, or v13 functional dimension trial balance",
         ));
     }
     for (field, expected) in [
@@ -274,6 +324,22 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
             &mut r,
             functional_custom_statement,
         )?))
+    } else if consolidation_range {
+        if selector != if functional_consolidation { 15 } else { 14 } {
+            return Err(failed(
+                "supported_report",
+                "a consolidation range requires the native/functional selector bound to its method version",
+            ));
+        }
+        let current = consolidation_span(&mut r)?;
+        let comparative = r
+            .present("certificate.range_comparative")?
+            .then(|| consolidation_span(&mut r))
+            .transpose()?;
+        Selection::ConsolidationRange(Box::new(ConsolidationRange {
+            current,
+            comparative,
+        }))
     } else if consolidation {
         let expected_selector = match (declared_consolidation, functional_consolidation) {
             (false, false) => 4,
@@ -345,6 +411,8 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
             "fa:functional-consolidation:v1"
         }
         Selection::Consolidation(_) | Selection::DeclaredConsolidation(_) => "fa:consolidation:v1",
+        Selection::ConsolidationRange(_) if functional => "fa:functional-consolidation:v2",
+        Selection::ConsolidationRange(_) => "fa:consolidation:v2",
         Selection::ExplainBalance { .. } => "fa:balance-explanation:v1",
         Selection::OpenItems(_) => "fa:open-items:v1",
         Selection::Statement(_) if functional => "fa:functional-statement:v1",

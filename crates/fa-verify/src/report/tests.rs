@@ -285,6 +285,7 @@ fn bundle_with_input_values(
         | Selection::RegulatorySchedule(_)
         | Selection::Consolidation(_)
         | Selection::DeclaredConsolidation(_)
+        | Selection::ConsolidationRange(_)
         | Selection::OpenItems(_)
         | Selection::ExplainBalance { .. } => {
             panic!("use the report-family fixture")
@@ -328,6 +329,7 @@ fn bundle_with_input_values(
         | Selection::RegulatorySchedule(_)
         | Selection::Consolidation(_)
         | Selection::DeclaredConsolidation(_)
+        | Selection::ConsolidationRange(_)
         | Selection::OpenItems(_)
         | Selection::ExplainBalance { .. } => {
             panic!("use the report-family fixture")

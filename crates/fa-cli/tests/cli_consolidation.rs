@@ -1466,3 +1466,578 @@ fn one_companys_trial_balance_is_selected_balances_and_verifies_offline() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// fa-zynl: one shared book of a parent P and the subsidiary S it owns two
+/// thirds of (6667 bps) from 2025-01-01, over the fiscal years 2025 and 2026.
+/// S's share capital is 300.00, of which P's investment is the controlling
+/// 200.01 and outside holders' 99.99 is the NCI. S sells 1.00 for cash in each
+/// of the first three months of both years, and in February 2026 P charges S
+/// a 3.00 fee that both record. Nothing is closed.
+fn group_years(dir: &Path, owned_from: &str, formed: &str, sales: &[&str]) -> PathBuf {
+    let book = dir.join(format!("group-{owned_from}"));
+    ok_data(
+        dir,
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Year Group",
+            "--base-unit",
+            "USD",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Subsidiary",
+        ],
+    );
+    let chart = write_file(
+        dir,
+        "years-chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+{"code":"1300","name":"Due from affiliates","type":"Asset","unit":"USD","roles":["intercompany"]},
+{"code":"1500","name":"Investment in subsidiary","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]},
+{"code":"2300","name":"Due to affiliates","type":"Liability","unit":"USD","roles":["intercompany"]},
+{"code":"3000","name":"Share capital","type":"Equity","unit":"USD","roles":["contributed_capital"]},
+{"code":"3200","name":"Noncontrolling interest","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},
+{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+{"code":"4300","name":"Intercompany fees","type":"Revenue","unit":"USD","roles":["intercompany_activity"]},
+{"code":"5300","name":"Intercompany fee expense","type":"Expense","unit":"USD","roles":["intercompany_activity"]},
+{"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}]}"#,
+    );
+    ok_data(dir, &book, &["chart", "import", &chart]);
+    let mut opened = BTreeSet::new();
+    for date in std::iter::once(&formed).chain(sales) {
+        let (year, month) = (&date[..4], &date[5..7]);
+        if opened.insert((year.to_string(), month.to_string())) {
+            if opened.iter().filter(|(y, _)| y == year).count() == 1 {
+                ok_data(dir, &book, &["period", "create", "--fiscal-year", year]);
+            }
+            ok_data(
+                dir,
+                &book,
+                &["period", "open", &format!("FY{year}-P{month}")],
+            );
+        }
+    }
+    let evidence = write_file(dir, "years-support.txt", "Group formation, sales and fees");
+    let evidence = ok_data(
+        dir,
+        &book,
+        &[
+            "document",
+            "add",
+            &evidence,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(&evidence, "oid").to_string();
+    let post = |key: &str, date: &str, legs: &[(&str, &str, &str, &str)]| {
+        let legs: Vec<String> = legs
+            .iter()
+            .map(|(side, account, amount, entity)| {
+                format!(
+                    r#"{{"side":"{side}","account":"{account}","amount":"{amount} USD","entity":"{entity}"}}"#
+                )
+            })
+            .collect();
+        let intent = write_file(
+            dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{}]}}"#,
+                legs.join(",")
+            ),
+        );
+        ok_data(
+            dir,
+            &book,
+            &["post", "--intent", &intent, "--evidence", &evidence],
+        );
+    };
+    post(
+        "formed",
+        formed,
+        &[
+            ("debit", "1000", "1000.00", "P"),
+            ("credit", "3000", "1000.00", "P"),
+            ("debit", "1500", "200.01", "P"),
+            ("credit", "1000", "200.01", "P"),
+            ("debit", "1000", "300.00", "S"),
+            ("credit", "3000", "300.00", "S"),
+        ],
+    );
+    for date in sales {
+        post(
+            &format!("sale-{date}"),
+            date,
+            &[
+                ("debit", "1000", "1.00", "S"),
+                ("credit", "4000", "1.00", "S"),
+            ],
+        );
+    }
+    if sales.contains(&"2026-02-15") {
+        post(
+            "fee-2026-02",
+            "2026-02-20",
+            &[
+                ("debit", "1300", "3.00", "P"),
+                ("credit", "4300", "3.00", "P"),
+                ("debit", "5300", "3.00", "S"),
+                ("credit", "2300", "3.00", "S"),
+            ],
+        );
+    }
+    ok_data(
+        dir,
+        &book,
+        &[
+            "party",
+            "relate",
+            "P",
+            "S",
+            "--kind",
+            "owns",
+            "--basis",
+            "equity_voting",
+            "--valid-from",
+            owned_from,
+            "--pct",
+            "6667/10000",
+        ],
+    );
+    book
+}
+
+const YEAR_SALES: [&str; 6] = [
+    "2025-01-15",
+    "2025-02-15",
+    "2025-03-15",
+    "2026-01-15",
+    "2026-02-15",
+    "2026-03-15",
+];
+
+/// A whole-cent amount such as `-1.33 USD`, in cents.
+fn cents(amount: &str) -> i128 {
+    let number = amount.strip_suffix(" USD").expect("a USD amount");
+    let (negative, digits) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number),
+    };
+    let (whole, fraction) = digits.split_once('.').expect("two decimals");
+    assert_eq!(fraction.len(), 2, "{amount}");
+    let value = whole.parse::<i128>().unwrap() * 100 + fraction.parse::<i128>().unwrap();
+    if negative { -value } else { value }
+}
+
+/// The first amount of a statement line of one consolidation column.
+fn line(column: &Json, statement: &str, code: &str) -> String {
+    rows(column.get(statement).expect(statement), "lines")
+        .iter()
+        .find(|line| text(line, "code") == code)
+        .and_then(|line| rows(line, "amounts").first())
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("{statement} line {code}"))
+        .to_string()
+}
+
+/// The minority's share of one column's income: debits less credits of its
+/// income eliminations on the NCI income account, in cents.
+fn nci_income(column: &Json) -> i128 {
+    rows(column, "income_eliminations")
+        .iter()
+        .flat_map(|entry| rows(entry, "legs"))
+        .filter(|leg| text(leg, "code") == "5900")
+        .map(|leg| cents(text(leg, "debits")) - cents(text(leg, "credits")))
+        .sum()
+}
+
+fn nci_equity(column: &Json) -> i128 {
+    cents(text(
+        &rows(column, "equity")[0],
+        "non_controlling_interest_equity",
+    ))
+}
+
+fn periods(column: &Json) -> Vec<String> {
+    rows(column, "periods")
+        .iter()
+        .map(|period| period.as_str().expect("period code").to_string())
+        .collect()
+}
+
+#[test]
+fn a_group_in_one_book_reports_its_year_beside_the_year_before() {
+    let dir = temporary_dir();
+    let book = group_years(&dir, "2025-01-01", "2025-01-05", &YEAR_SALES);
+
+    // --period is one month; a year given to it names --for.
+    let (code, stdout, _) = run_fa(&dir, &book, &["consolidate", "--period", "FY2026"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("fa consolidate --for FY2026"), "{stdout}");
+
+    let year = ok_data(
+        &dir,
+        &book,
+        &["consolidate", "--for", "FY2026", "--compare", "FY2025"],
+    );
+    let before = year.get("comparative").expect("comparative column");
+    // A fiscal year is its twelve months and its adjustment period, as
+    // `fa statement --for` reads it; the balance sheet is its last day's.
+    for (column, label, through) in [
+        (&year, "FY2026", "2026-12-31"),
+        (before, "FY2025", "2025-12-31"),
+    ] {
+        assert_eq!(text(column, "period"), label);
+        assert_eq!(text(column, "effective_through"), through);
+        let mut expected: Vec<String> = (1..=12)
+            .map(|month| format!("{label}-P{month:02}"))
+            .chain([format!("{label}-A1")])
+            .collect();
+        expected.sort();
+        assert_eq!(periods(column), expected);
+    }
+
+    // The year's income: S's 3.00 of sales; P's 3.00 fee and S's 3.00
+    // expense eliminate; S's earnings for the year are nil, so the NCI's
+    // share is nil and all 3.00 is the parent's.
+    assert_eq!(line(&year, "income_statement", "revenue"), "3.00 USD");
+    assert_eq!(line(&year, "income_statement", "expense"), "0.00 USD");
+    assert_eq!(line(&year, "income_statement", "net_income"), "3.00 USD");
+    let fee: Vec<(String, String, String)> = rows(&year, "income_eliminations")
+        .iter()
+        .flat_map(|entry| rows(entry, "legs"))
+        .map(|leg| {
+            (
+                text(leg, "code").to_string(),
+                text(leg, "debits").to_string(),
+                text(leg, "credits").to_string(),
+            )
+        })
+        .filter(|(code, _, _)| code != "5900")
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        fee,
+        vec![
+            ("4300".into(), "3.00 USD".into(), "0.00 USD".into()),
+            ("5300".into(), "0.00 USD".into(), "3.00 USD".into()),
+        ],
+        "{year:?}"
+    );
+    // The year before: 3.00 of sales, a third of which (0.9999, rounded
+    // once for the year to 1.00) is the NCI's.
+    assert_eq!(line(before, "income_statement", "revenue"), "3.00 USD");
+    assert_eq!(line(before, "income_statement", "expense"), "1.00 USD");
+    assert_eq!(line(before, "income_statement", "net_income"), "2.00 USD");
+    assert_eq!((nci_income(&year), nci_income(before)), (0, 100));
+
+    // Rounded month by month the shares differ by a cent: 0.33 three times
+    // in 2025, and 0.33 - 0.67 + 0.33 in 2026. The year's statement takes
+    // the year's share, and the balance sheet's NCI moves by exactly it.
+    let months = |year: u16| -> i128 {
+        (1..=3)
+            .map(|month| {
+                nci_income(&ok_data(
+                    &dir,
+                    &book,
+                    &["consolidate", "--period", &format!("FY{year}-P{month:02}")],
+                ))
+            })
+            .sum()
+    };
+    assert_eq!((months(2025), months(2026)), (99, -1));
+    assert_eq!(nci_equity(before), 9_999 + nci_income(before));
+    assert_eq!(nci_equity(&year) - nci_equity(before), nci_income(&year));
+
+    // The year's balance sheet, its eliminations and its equity are the
+    // last month's: cash 799.99 + 306.00, the fee balances eliminated.
+    let december = ok_data(&dir, &book, &["consolidate", "--period", "FY2026-P12"]);
+    for key in ["eliminations", "equity"] {
+        assert_eq!(year.get(key), december.get(key), "{key}");
+    }
+    assert_eq!(
+        year.get("balance_sheet").and_then(|s| s.get("lines")),
+        december.get("balance_sheet").and_then(|s| s.get("lines"))
+    );
+    assert_eq!(line(&year, "balance_sheet", "assets"), "1105.99 USD");
+    assert_eq!(line(&year, "balance_sheet", "liabilities"), "0.00 USD");
+    assert_eq!(line(before, "balance_sheet", "assets"), "1102.99 USD");
+    assert_eq!(
+        text(&rows(&year, "equity")[0], "non_controlling_interest_equity"),
+        "100.99 USD"
+    );
+
+    // The comparative column is the earlier year's own report.
+    let alone = ok_data(&dir, &book, &["consolidate", "--for", "FY2025"]);
+    for key in [
+        "period",
+        "periods",
+        "effective_through",
+        "run_digest",
+        "eliminations",
+        "income_eliminations",
+        "equity",
+        "balance_sheet",
+        "income_statement",
+    ] {
+        assert_eq!(before.get(key), alone.get(key), "{key}");
+    }
+    assert_eq!(alone.get("comparative"), Some(&Json::Null));
+    // A quarter is its three months.
+    let quarter = ok_data(&dir, &book, &["consolidate", "--for", "FY2026-Q1"]);
+    assert_eq!(
+        periods(&quarter),
+        ["FY2026-P01", "FY2026-P02", "FY2026-P03"]
+    );
+    assert_eq!(line(&quarter, "income_statement", "revenue"), "3.00 USD");
+    assert_eq!(text(&quarter, "effective_through"), "2026-03-31");
+    // --for of one month is that month's report.
+    assert_eq!(
+        ok_data(&dir, &book, &["consolidate", "--for", "FY2026-P02"]),
+        ok_data(&dir, &book, &["consolidate", "--period", "FY2026-P02"])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A range is consolidated under one ownership: a stake that starts inside
+/// it would put the months before the acquisition in the group's income.
+#[test]
+fn a_stake_that_starts_inside_a_range_is_refused_and_names_its_day() {
+    let dir = temporary_dir();
+    let book = group_years(&dir, "2026-04-01", "2026-04-02", &["2026-05-15"]);
+    let (code, stdout, _) = run_fa(&dir, &book, &["consolidate", "--for", "FY2026"]);
+    assert_eq!(code, 3, "{stdout}");
+    for expected in [
+        "FA-REF-194",
+        "P's stake in S changes on 2026-04-01 inside FY2026",
+        "fa consolidate --for <first>..<last>",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+    // The quarter it starts on, and each month, consolidate.
+    let quarter = ok_data(&dir, &book, &["consolidate", "--for", "FY2026-Q2"]);
+    assert_eq!(line(&quarter, "income_statement", "revenue"), "1.00 USD");
+    assert_eq!(nci_income(&quarter), 33);
+    ok_data(&dir, &book, &["consolidate", "--period", "FY2026-P06"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A certified group year and the year before it: one certificate whose
+/// report replays byte for byte and which the independent verifier
+/// recomputes, both columns, from an exported bundle.
+#[test]
+fn a_certified_group_year_replays_and_verifies_offline() {
+    let dir = temporary_dir();
+    let book = group_years(&dir, "2025-01-01", "2025-01-05", &YEAR_SALES);
+    let known_at = head_seq(&dir, &book).to_string();
+    for functional in [false, true] {
+        let name = if functional { "functional" } else { "native" };
+        let file = dir.join(format!("{name}-year.cert"));
+        let mut args = vec![
+            "consolidate",
+            "--for",
+            "FY2026",
+            "--compare",
+            "FY2025",
+            "--as-known-at",
+            &known_at,
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ];
+        if functional {
+            args.push("--functional");
+        }
+        let (code, stdout, stderr) = run_fa(&dir, &book, &args);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "the run and its certificate: {stdout}");
+        let run = json::parse(lines[0]).unwrap();
+        let certificate = json::parse(lines[1]).unwrap();
+        assert_eq!(text(&run, "event"), "consolidation_run");
+        assert_eq!(text(&certificate, "event"), "report_certificate");
+        let year = run.get("data").unwrap();
+        let before = year.get("comparative").unwrap();
+        let certificate = certificate.get("data").unwrap();
+        assert_eq!(
+            text(certificate, "output_format"),
+            if functional {
+                "fa:functional-consolidation:v2"
+            } else {
+                "fa:consolidation:v2"
+            }
+        );
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.starts_with(if functional {
+            b"fa:report-certificate:v18"
+        } else {
+            b"fa:report-certificate:v17"
+        }));
+        // The same figures as the uncertified report.
+        assert_eq!(line(year, "income_statement", "net_income"), "3.00 USD");
+        assert_eq!(line(before, "income_statement", "net_income"), "2.00 USD");
+        assert_eq!(nci_income(before), 100);
+
+        let retained = format!("C:{}", text(certificate, "oid"));
+        for source in [retained.as_str(), file.to_str().unwrap()] {
+            let (code, replayed, stderr) = run_fa(&dir, &book, &["replay", source]);
+            assert_eq!(code, 0, "{replayed}{stderr}");
+            assert_eq!(
+                replayed,
+                format!("{}\n", lines[0]),
+                "{source} replays the run"
+            );
+        }
+
+        let verified = verify_exported(&dir, &book, &format!("{name}-year"), &retained, &bytes);
+        for (column, json) in [
+            (verified.consolidation.as_ref(), year),
+            (verified.comparative_consolidation.as_ref(), before),
+        ] {
+            let column = column.expect("each column is recomputed");
+            assert_eq!(column.period, text(json, "period"));
+            assert_eq!(
+                fa_verify::blake3::hex(&column.run_digest),
+                text(json, "run_digest")
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A range certificate whose two columns are single months: each keeps the
+/// month report's ownership rule, the last day's, so a stake bought in the
+/// middle of the month is no refusal. The independent verifier must apply
+/// the same rule to both columns, not the range's.
+#[test]
+fn a_month_compared_with_a_month_keeps_the_months_ownership_offline() {
+    let dir = temporary_dir();
+    let book = group_years(&dir, "2026-02-15", "2026-02-16", &["2026-03-10"]);
+    let known_at = head_seq(&dir, &book).to_string();
+    let file = dir.join("months.cert");
+    let args = [
+        "consolidate",
+        "--for",
+        "FY2026-P03",
+        "--compare",
+        "FY2026-P02",
+        "--as-known-at",
+        &known_at,
+        "--certificate-out",
+        file.to_str().unwrap(),
+    ];
+    let (code, stdout, stderr) = run_fa(&dir, &book, &args);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "the run and its certificate: {stdout}");
+    let run = json::parse(lines[0]).unwrap();
+    let month = run.get("data").unwrap();
+    let before = month.get("comparative").unwrap();
+    for (column, label) in [(month, "FY2026-P03"), (before, "FY2026-P02")] {
+        assert_eq!(periods(column), [label]);
+    }
+    let certificate = json::parse(lines[1]).unwrap();
+    let retained = format!("C:{}", text(certificate.get("data").unwrap(), "oid"));
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(bytes.starts_with(b"fa:report-certificate:v17"));
+    let verified = verify_exported(&dir, &book, "months", &retained, &bytes);
+    for (column, json) in [
+        (verified.consolidation.as_ref(), month),
+        (verified.comparative_consolidation.as_ref(), before),
+    ] {
+        let column = column.expect("each column is recomputed");
+        assert_eq!(column.period, text(json, "period"));
+        assert_eq!(
+            fa_verify::blake3::hex(&column.run_digest),
+            text(json, "run_digest")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Export a retained report certificate at a signed checkpoint, then verify
+/// the bundle offline, with the library (whose report is returned) and with
+/// the real `fa-verify` binary.
+fn verify_exported(
+    dir: &Path,
+    book: &Path,
+    name: &str,
+    retained: &str,
+    certificate: &[u8],
+) -> fa_verify::report::VerifiedReport {
+    let checkpoint = ok_data(dir, book, &["checkpoint", "create", "--grant", "witness"]);
+    let state = text(&checkpoint, "oid").to_string();
+    let signed = ok_data(
+        dir,
+        book,
+        &["proof", "signed-checkpoint", "--state", &state],
+    );
+    let key = text(&signed, "checkpoint_public_key").to_string();
+    let bundle = dir.join(format!("{name}.fab"));
+    let receipt = dir.join(format!("{name}.receipt"));
+    ok_data(
+        dir,
+        book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            retained,
+            "--state",
+            &state,
+            "--out",
+            bundle.to_str().unwrap(),
+            "--receipt-out",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    let digest = fa::ReportCertificate::decode(certificate).unwrap().digest;
+    let expect = fa_verify::blake3::hex(&digest);
+    let verified = fa_verify::report::verify_report_expected(
+        &std::fs::read(&bundle).unwrap(),
+        &[hex32(&key)],
+        None,
+        Some(&std::fs::read(&receipt).unwrap()),
+        Some(&digest),
+    )
+    .unwrap();
+    let verify = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .current_dir(dir)
+        .args([
+            "report",
+            bundle.to_str().unwrap(),
+            "--key",
+            &key,
+            "--receipt",
+            receipt.to_str().unwrap(),
+            "--expect",
+            &expect,
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify report");
+    let out = String::from_utf8_lossy(&verify.stdout);
+    assert_eq!(verify.status.code(), Some(0), "{out}");
+    assert!(out.contains("\"verdict\":\"verified\""), "{out}");
+    verified
+}
+
+fn hex32(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "{hex}");
+    let mut out = [0; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16).unwrap();
+    }
+    out
+}

@@ -472,6 +472,7 @@ fn sources(
             | Selection::Statement(_)
             | Selection::Consolidation(_)
             | Selection::DeclaredConsolidation(_)
+            | Selection::ConsolidationRange(_)
     );
     if cert.branch != [0; 16] || (cert.time_selection.is_some() && !instant_supported) {
         return Err(failed(

@@ -427,6 +427,9 @@ pub struct VerifiedReport {
     /// Complete group statements, eliminations and noncontrolling interests,
     /// reconstructed from authenticated historical ownership and account roles.
     pub consolidation: Option<VerifiedConsolidation>,
+    /// The comparative range of a range certificate (fa-zynl), replayed the
+    /// same way at the same prefix.
+    pub comparative_consolidation: Option<VerifiedConsolidation>,
     /// Whether report units are recipient parameters or come from a
     /// certificate-bound registry authenticated by a receipt or independent pin.
     pub unit_universe_source: &'static str,
@@ -498,6 +501,7 @@ impl ReplayCtx<'_> {
             functional_trial_balance: None,
             functional_statement: None,
             consolidation: None,
+            comparative_consolidation: None,
             unit_universe_source: "authenticated-registry",
             output,
             checked_records: self.records.len(),
@@ -1213,12 +1217,14 @@ fn verify_report_with_subledger_inputs(
         .unwrap_or(cert.digest);
     let is_consolidation = matches!(
         cert.selection,
-        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_)
+        Selection::Consolidation(_)
+            | Selection::DeclaredConsolidation(_)
+            | Selection::ConsolidationRange(_)
     );
     if (cert.functional || is_consolidation) != (major == 3) {
         return Err(failed(
             "supported_report",
-            "functional v5/v10/v12/v13 and consolidation v6/v7/v14/v15 certificates require version-3 bundles; v1/v2 report semantics are unchanged",
+            "functional v5/v10/v12/v13 and consolidation v6/v7/v14/v15/v17/v18 certificates require version-3 bundles; v1/v2 report semantics are unchanged",
         ));
     }
     let is_statement = matches!(cert.selection, Selection::Statement(_));
@@ -1569,7 +1575,9 @@ fn verify_report_with_subledger_inputs(
     };
     if matches!(
         ctx.cert.selection,
-        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_)
+        Selection::Consolidation(_)
+            | Selection::DeclaredConsolidation(_)
+            | Selection::ConsolidationRange(_)
     ) {
         return dispatch_statements::replay_consolidation(ctx, &statement_inputs);
     }

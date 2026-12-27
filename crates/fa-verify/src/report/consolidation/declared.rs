@@ -133,7 +133,7 @@ pub(super) fn fold(
     spec: &functional::BookParameters,
     members: &BTreeMap<String, Entity>,
     schema: &metadata::Schema,
-    period: &str,
+    periods: &[String],
     through: i32,
     functional_amounts: Option<&BTreeMap<usize, Vec<Option<i128>>>>,
     envelopes: &[LeafEnvelope],
@@ -257,7 +257,7 @@ pub(super) fn fold(
                 "native declared intercompany pairs require the book's base unit; use functional consolidation",
             ));
         }
-        let in_period = schema.entry_period(&infos[&index], day)? == period;
+        let in_period = periods.contains(&schema.entry_period(&infos[&index], day)?);
         for pair in pairs {
             let left = &source[pair.left];
             let right = &source[pair.right];

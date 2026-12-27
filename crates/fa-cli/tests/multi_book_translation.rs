@@ -3627,3 +3627,306 @@ fn a_settled_group_invoice_leaves_nothing_behind_in_later_months() {
     // reprice exported and checked the sources as well.
     f.reprice("settled-april.json", &april, &report);
 }
+
+/// `fa consolidate --for <range> [--compare <range>]` over `input` at the
+/// current period's group sequence (fa-zynl).
+fn consolidate_for(
+    f: &Fixture,
+    name: &str,
+    range: &str,
+    compare: Option<&str>,
+    current: &Snapshot,
+    input: &Json,
+) -> (i32, String) {
+    let path = f.file(name, &input.render());
+    let at = current.group_at.to_string();
+    let mut args = vec!["consolidate", "--for", range];
+    if let Some(compare) = compare {
+        args.extend(["--compare", compare]);
+    }
+    args.extend(["--as-known-at", &at, "--input", &path]);
+    f.run(&f.group, &args)
+}
+
+/// Each income statement line's one amount in cents, by code.
+fn income_lines(report: &Json) -> Vec<(String, i128)> {
+    rows(report.get("income_statement").unwrap(), "lines")
+        .iter()
+        .map(|line| {
+            let [amount] = rows(line, "amounts") else {
+                panic!("one column: {}", line.render())
+            };
+            (
+                text(line, "code").to_string(),
+                cents(amount.as_str().unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn net_income(report: &Json) -> i128 {
+    income_lines(report)
+        .into_iter()
+        .find(|(code, _)| code == "net_income")
+        .unwrap()
+        .1
+}
+
+/// The minority's share of the income: debits less credits of the income
+/// eliminations on the NCI income account, in cents.
+fn nci_income(report: &Json) -> i128 {
+    rows(report, "income_eliminations")
+        .iter()
+        .flat_map(|entry| rows(entry, "legs"))
+        .filter(|leg| text(leg, "code") == "5900")
+        .map(|leg| cents(text(leg, "debits")) - cents(text(leg, "credits")))
+        .sum()
+}
+
+#[test]
+fn a_range_of_member_books_is_the_sum_of_its_translated_months() {
+    let f = Fixture::new();
+    let april = f.april();
+    let history = std::slice::from_ref(&f.march);
+    let march = f.report("march.json", &f.march, &[]);
+    let month = f.report("april.json", &april, history);
+    assert_april(&month);
+    let before = f.heads();
+    let (exit, output) = consolidate_for(
+        &f,
+        "range.json",
+        "FY2026-P03..FY2026-P04",
+        None,
+        &april,
+        &manifest(&april, history),
+    );
+    assert_eq!(exit, 0, "{output}");
+    let range = data(&output);
+
+    // The balance sheet, equity, sources and translations are April's run.
+    for field in [
+        "known_at",
+        "effective_through",
+        "run_digest",
+        "input_digest",
+        "members",
+        "eliminations",
+        "equity",
+        "balance_sheet",
+        "member_sources",
+        "member_translations",
+        "intercompany_pairs",
+        "ownership_bindings",
+        "rounding_law",
+        "functional",
+        "multi_book",
+        "base_unit",
+        "valuation_basis",
+        "group_adjustments",
+        "translation_run_digest",
+        "translation_source_input_digest",
+        "translation_plan_digest",
+    ] {
+        assert!(range.get(field).is_some(), "{field}");
+        assert_eq!(range.get(field), month.get(field), "{field}");
+    }
+    assert_eq!(text(&range, "period"), "FY2026-P03..FY2026-P04");
+    assert_eq!(
+        rows(&range, "periods"),
+        [
+            Json::Str("FY2026-P03".into()),
+            Json::Str("FY2026-P04".into())
+        ]
+    );
+    assert_eq!(month.get("month_runs"), Some(&Json::Null));
+    // Each month is its own run: March replayed from history is the run of
+    // March read alone.
+    let runs = rows(&range, "month_runs");
+    assert_eq!(runs.len(), 2);
+    for (run, report) in runs.iter().zip([&march, &month]) {
+        assert_eq!(text(run, "period"), text(report, "period"));
+        for field in ["known_at", "run_digest", "input_digest"] {
+            assert_eq!(run.get(field), report.get(field), "{field}");
+        }
+    }
+
+    // The income statement is the months' sum, each translated at its own
+    // average rate and never again at one average: the subsidiary's CAD
+    // 2,000 of March at .72 and CAD 600 of April at .78 are USD 1,440.00 and
+    // 468.00, of which the parent keeps 80%.
+    let (march_lines, april_lines) = (income_lines(&march), income_lines(&month));
+    assert_eq!(march_lines.len(), april_lines.len());
+    let sum: Vec<(String, i128)> = march_lines
+        .iter()
+        .zip(&april_lines)
+        .map(|((code, march), (other, april))| {
+            assert_eq!(code, other);
+            (code.clone(), march + april)
+        })
+        .collect();
+    assert_eq!(income_lines(&range), sum);
+    assert_eq!(
+        (net_income(&march), net_income(&month), net_income(&range)),
+        (115_200, 37_440, 152_640)
+    );
+    // The minority's share is the sum of the months' rounded shares, and
+    // the roll-forward holds to the cent: April's NCI equity is its share of
+    // the subsidiary's capital at its .70 historical rate (1,400.00), of the
+    // range's earnings and of the cumulative CTA (1,172.00).
+    assert_eq!(
+        (nci_income(&march), nci_income(&month), nci_income(&range)),
+        (28_800, 9_360, 38_160)
+    );
+    let nci_equity = cents(text(
+        &rows(&range, "equity")[0],
+        "non_controlling_interest_equity",
+    ));
+    assert_eq!(nci_equity, 140_000 + nci_income(&range) + 117_200 / 5);
+
+    // April beside March: each column is its own months' sum.
+    let (exit, output) = consolidate_for(
+        &f,
+        "beside.json",
+        "FY2026-P04",
+        Some("FY2026-P03"),
+        &april,
+        &manifest(&april, history),
+    );
+    assert_eq!(exit, 0, "{output}");
+    let beside = data(&output);
+    assert_eq!(text(&beside, "run_digest"), text(&month, "run_digest"));
+    assert_eq!(income_lines(&beside), april_lines);
+    let earlier = beside.get("comparative").unwrap();
+    assert_eq!(text(earlier, "period"), "FY2026-P03");
+    for field in [
+        "effective_through",
+        "run_digest",
+        "eliminations",
+        "equity",
+        "balance_sheet",
+    ] {
+        assert_eq!(earlier.get(field), march.get(field), "{field}");
+    }
+    assert_eq!(income_lines(earlier), march_lines);
+    assert_eq!(rows(earlier, "month_runs").len(), 1);
+    assert_eq!(f.heads(), before, "a range of member books is a read");
+}
+
+#[test]
+fn a_range_with_a_missing_month_names_it() {
+    let f = Fixture::new();
+    let april = f.april();
+    let history = std::slice::from_ref(&f.march);
+    let before = f.heads();
+    let refused = |name: &str, range: &str, compare: Option<&str>, prior: &[Snapshot]| {
+        let (exit, output) =
+            consolidate_for(&f, name, range, compare, &april, &manifest(&april, prior));
+        assert_eq!(exit, 2, "{output}");
+        output
+    };
+    // April's manifest without March in its history.
+    let output = refused("no-march.json", "FY2026-P03..FY2026-P04", None, &[]);
+    assert!(
+        output.contains(
+            "--for FY2026-P03..FY2026-P04 needs FY2026-P03, and the manifest's history has no FY2026-P03"
+        ),
+        "{output}"
+    );
+    // A comparative month comes from history too.
+    let output = refused("no-earlier.json", "FY2026-P04", Some("FY2026-P03"), &[]);
+    assert!(
+        output.contains(
+            "--compare FY2026-P03 needs FY2026-P03, and the manifest's history has no FY2026-P03"
+        ),
+        "{output}"
+    );
+    // The range's last month is the manifest's own period, never history.
+    let output = refused(
+        "april-twice.json",
+        "FY2026-P03..FY2026-P04",
+        None,
+        &[f.march.clone(), april.clone()],
+    );
+    assert!(
+        output.contains("history must not contain the requested current group period FY2026-P04"),
+        "{output}"
+    );
+    let output = refused(
+        "overlap.json",
+        "FY2026-P03..FY2026-P04",
+        Some("FY2026-P04"),
+        history,
+    );
+    assert!(
+        output.contains(
+            "--compare FY2026-P04 and --for FY2026-P03..FY2026-P04 both include FY2026-P04"
+        ),
+        "{output}"
+    );
+    // A fiscal year includes its adjustment period, which no member-book run
+    // selects: the refusal names the year's months.
+    let output = refused("year.json", "FY2026", None, history);
+    assert!(
+        output.contains("FY2026 includes the adjustment period FY2026-A1"),
+        "{output}"
+    );
+    assert!(
+        output.contains("fa consolidate --for FY2026-P01..FY2026-P12 --input members.json"),
+        "{output}"
+    );
+    // Across a year end, the fix is one range per fiscal year, not the
+    // refused range again.
+    let output = refused("cross-year.json", "FY2026-P11..FY2027-P02", None, history);
+    assert!(
+        output.contains("FY2026-P11..FY2027-P02 includes the adjustment period FY2026-A1"),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "fa consolidate --for FY2026-P11..FY2026-P12 --input members.json --book <group-dir> --json, then fa consolidate --for FY2027-P01..FY2027-P02 --input members.json"
+        ),
+        "{output}"
+    );
+    assert!(
+        !output.contains("--for FY2026-P11..FY2027-P02 --input"),
+        "{output}"
+    );
+    // --period is one month: a range given to it names --for.
+    let path = f.file("period.json", &manifest(&april, history).render());
+    let (exit, output) = f.run(
+        &f.group,
+        &["consolidate", "--period", "FY2026-Q2", "--input", &path],
+    );
+    assert_eq!(exit, 2, "{output}");
+    assert!(
+        output.contains("fa consolidate --for FY2026-Q2 --input members.json"),
+        "{output}"
+    );
+    // A range is read-only: a journal, review, export or certificate is
+    // each one month's.
+    for extra in [
+        &["--eliminations", "preview"][..],
+        &["--review-out", "range.review"],
+        &["--output", "range.bin"],
+        &["--certify"],
+    ] {
+        let mut args = vec![
+            "consolidate",
+            "--for",
+            "FY2026-P03..FY2026-P04",
+            "--input",
+            &path,
+        ];
+        args.extend(extra);
+        let (exit, output) = f.run(&f.group, &args);
+        assert_eq!(exit, 2, "{extra:?}: {output}");
+        assert!(
+            output.contains(&format!(
+                "{} takes one month of member books, and --for names a range",
+                extra[0]
+            )),
+            "{extra:?}: {output}"
+        );
+    }
+    assert_eq!(f.heads(), before, "refusals write nothing");
+}

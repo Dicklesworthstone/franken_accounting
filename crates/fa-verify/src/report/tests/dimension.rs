@@ -221,6 +221,7 @@ fn dimension_bundle_with_registries(
         | Selection::RegulatorySchedule(_)
         | Selection::Consolidation(_)
         | Selection::DeclaredConsolidation(_)
+        | Selection::ConsolidationRange(_)
         | Selection::OpenItems(_)
         | Selection::ExplainBalance { .. } => {
             panic!("dimension selection must be a trial balance")

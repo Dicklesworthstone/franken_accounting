@@ -1001,6 +1001,37 @@ impl Book {
         )))
     }
 
+    /// Consolidate over a fiscal year, a quarter or a range of periods and,
+    /// if asked for, its comparative range (fa-zynl), native or in the
+    /// shared functional currency, under the authority one period needs.
+    pub fn consolidation_range(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        selection: &crate::consolidation::ConsolidationRangeSelection,
+        functional: bool,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::ConsolidationRange> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_range(
+            &purposes, principal, capability, selection, functional, known_at,
+        )))
+    }
+
+    /// Certify a functional range consolidation at a retained clock instant.
+    pub fn certify_functional_consolidation_range_at_instant(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        selection: &crate::consolidation::ConsolidationRangeSelection,
+        requested_utc_ns: u64,
+    ) -> Outcome<crate::CertifiedReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_functional_consolidation_range_at_instant(
+            &purposes, principal, capability, selection, requested_utc_ns,
+        )))
+    }
+
     /// Certify a functional consolidation at a retained clock instant,
     /// including the TimeEvidence used to select its journal prefix.
     pub fn certify_functional_consolidation_at_instant(

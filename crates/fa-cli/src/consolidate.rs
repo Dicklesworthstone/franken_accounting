@@ -25,7 +25,7 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
+const EXAMPLE: &str = "fa consolidate --period FY2026-P03 | --for FY2026|FY2026-Q1|<first>..<last> [--compare <earlier>] [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
 fn multi_book_request(args: &Args) -> bool {
     ["--input", "--review-out", "--review", "--digest"]
@@ -81,10 +81,38 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             EXAMPLE,
         ));
     }
-    if args.flag_all("--period").len() != 1 {
+    let for_raw = args.flag("--for").map(str::trim);
+    if args.flag_all("--for").len() > 1 || args.flag_all("--compare").len() > 1 {
+        return Err(usage("--for and --compare each name one range", EXAMPLE));
+    }
+    if for_raw.is_some_and(str::is_empty)
+        || args
+            .flag("--compare")
+            .is_some_and(|raw| raw.trim().is_empty())
+    {
+        return Err(usage("--for and --compare need a value", EXAMPLE));
+    }
+    match (args.flag_all("--period").len(), for_raw) {
+        (1, None) | (0, Some(_)) => {}
+        _ => {
+            return Err(usage(
+                "name one --period <month> or one --for <fiscal year|quarter|range>",
+                EXAMPLE,
+            ));
+        }
+    }
+    if args.flag("--compare").is_some() && for_raw.is_none() {
         return Err(usage(
-            "--period names the one period to consolidate",
-            EXAMPLE,
+            "--compare goes with --for",
+            "fa consolidate --for FY2026 --compare FY2025 --book <dir> --json",
+        ));
+    }
+    if let Some(raw) = args.flag("--period")
+        && names_a_range(raw)
+    {
+        return Err(usage(
+            format!("--period names one month, and {raw} is a fiscal year, quarter or range"),
+            format!("fa consolidate --for {raw} [--compare <earlier>] --book <dir> --json"),
         ));
     }
     if args.flag_all("--certificate-out").len() > 1 {
@@ -106,6 +134,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         },
     )?;
     let mut requested = None;
+    let mut range = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
@@ -119,6 +148,24 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             )?;
         }
         let scope = book.read_scope(who, &capability)??;
+        // A fiscal year, quarter or range resolves through the book's
+        // calendar as `fa statement --for` does (fa-zynl).
+        if let Some(raw) = for_raw {
+            let spec = scope.spec()??;
+            let span = |raw: &str| -> Result<fa::ConsolidationSpan, Fail> {
+                let raw = raw.trim();
+                // The periods in code order: the selection's canonical form.
+                let (periods, _) = crate::cli::expand_statement_selector(&spec.calendar, raw)?;
+                Ok(fa::ConsolidationSpan {
+                    label: raw.to_string(),
+                    periods,
+                })
+            };
+            range = Some(fa::ConsolidationRangeSelection {
+                current: span(raw)?,
+                comparative: args.flag("--compare").map(span).transpose()?,
+            });
+        }
         let resolved = known_at_read_flag(args, book, out, &capability)?;
         let (seq, _) = resolved;
         if !certify {
@@ -132,6 +179,29 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         .ok_or_else(|| Fail::Internal("consolidation known-at selector is missing".into()))?;
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
+    }
+    // One month asked for with --for keeps the month's report.
+    let (period, range) = match range {
+        Some(range) if range.comparative.is_none() && range.current.is_month() => {
+            (range.current.label, None)
+        }
+        range => (period, range),
+    };
+    if let Some(range) = range {
+        // `book` still borrows `ctx.books`: pass the fields the range needs.
+        return consolidate_range(
+            who,
+            &ctx.out,
+            &ctx.files,
+            args,
+            &mut book,
+            &capability,
+            &range,
+            functional,
+            certify,
+            known_at,
+            requested_utc_ns,
+        );
     }
     // Sequence certification prepares its own sources under Read and Produce.
     // Native reads and instant certificates still need their resolved prefix.
@@ -215,6 +285,116 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     Ok(())
 }
 
+/// Whether `raw` names more than one period, as `--for` takes it: a fiscal
+/// year (`FY2026`), a quarter (`FY2026-Q1`) or a range (`<first>..<last>`).
+fn names_a_range(raw: &str) -> bool {
+    raw.contains("..")
+        || raw
+            .strip_prefix("FY")
+            .is_some_and(|rest| !rest.contains('-') || rest.contains("-Q"))
+}
+
+/// `fa consolidate --for <range> [--compare <range>]` on one book (fa-zynl):
+/// each column its own run at one prefix, certified as one report.
+#[allow(clippy::too_many_arguments)]
+fn consolidate_range(
+    who: fgdb_types::VId,
+    out: &Out,
+    files: &crate::cli::Files,
+    args: &Args,
+    book: &mut Book,
+    capability: &fa_policy::Capability,
+    range: &fa::ConsolidationRangeSelection,
+    functional: bool,
+    certify: bool,
+    known_at: Option<fgdb_types::CommitSeq>,
+    requested_utc_ns: Option<u64>,
+) -> Result<(), Fail> {
+    if !functional && (!certify || requested_utc_ns.is_some()) {
+        book.prepare_report_history(who, capability, known_at)??;
+    }
+    let (report, certificate) = if certify {
+        let selection = if functional {
+            fa::ReportSelection::DeclaredFunctionalConsolidationRange(Box::new(range.clone()))
+        } else {
+            fa::ReportSelection::DeclaredConsolidationRange(Box::new(range.clone()))
+        };
+        let certified = match (functional, requested_utc_ns) {
+            (true, Some(instant)) => book.certify_functional_consolidation_range_at_instant(
+                who, capability, range, instant,
+            )??,
+            (true, None) => {
+                book.certify_report_with_history(who, capability, selection, known_at)??
+            }
+            (false, instant) => {
+                book.read_scope(who, capability)??
+                    .admit_report(&selection, known_at)??;
+                match instant {
+                    Some(instant) => {
+                        book.certify_report_at_instant(capability, selection, instant)??
+                    }
+                    None => {
+                        book.certify_report_with_history(who, capability, selection, known_at)??
+                    }
+                }
+            }
+        };
+        out.time_selection(certified.certificate.time_selection.as_ref());
+        let fa::ReportOutput::ConsolidationRange(report) = certified.report else {
+            return Err(Fail::Internal(
+                "range consolidation certification returned another report kind".into(),
+            ));
+        };
+        (*report, Some(certified.certificate))
+    } else {
+        (
+            book.consolidation_range(who, capability, range, functional, known_at)??,
+            None,
+        )
+    };
+    let retained = certificate
+        .as_ref()
+        .map(|certificate| {
+            crate::notary::retain_report_certificate(book, files, args, certificate, capability)
+        })
+        .transpose()?;
+    let digest = certificate
+        .as_ref()
+        .map(|certificate| hex(&certificate.digest));
+    render_consolidation_range(out, book, &report, digest.as_deref())?;
+    if let (Some(certificate), Some((bytes, retained))) = (certificate.as_ref(), retained) {
+        crate::notary::emit_report_certificate(out, args, certificate, &bytes, &retained);
+    }
+    Ok(())
+}
+
+/// A group report over a range (fa-zynl): the current column as the month's
+/// event, with the periods it folds and, when asked for, the comparative
+/// column's own run beside it.
+pub(crate) fn render_consolidation_range(
+    out: &Out,
+    book: &Book,
+    report: &fa::ConsolidationRange,
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let mut view = consolidation_view(
+        book,
+        &report.current.group,
+        report.base_unit,
+        None,
+        None,
+        None,
+    )?;
+    if let Some(comparative) = &report.comparative {
+        view.compare_with(
+            &comparative.group.period,
+            consolidation_view(book, &comparative.group, report.base_unit, None, None, None)?,
+        );
+    }
+    view.emit(out, book, report.known_at(), certificate, None);
+    Ok(())
+}
+
 /// The `consolidation_run` event of one consolidation, with its certificate's
 /// digest when it is certified; `fa replay` renders a replayed run here too.
 pub(crate) fn render_consolidation(
@@ -261,9 +441,41 @@ struct ConsolidationView {
     // regenerated journal digests independently.
     reporting_journal: Json,
     group_certificate: Json,
+    // fa-zynl: the income statement's periods, a range of member books' own
+    // month runs and, for a range report, its comparative column; none is
+    // part of a v1 review's bytes.
+    periods: Json,
+    month_runs: Json,
+    comparative: Json,
 }
 
 impl ConsolidationView {
+    /// Put `column`, the report of `period`, beside this one as its
+    /// comparative column: its own run, its periods and, for member books,
+    /// its months' runs.
+    fn compare_with(&mut self, period: &str, column: ConsolidationView) {
+        const COLUMN: [&str; 8] = [
+            "period",
+            "effective_through",
+            "run_digest",
+            "eliminations",
+            "income_eliminations",
+            "equity",
+            "balance_sheet",
+            "income_statement",
+        ];
+        let mut fields: Vec<_> = column
+            .fields
+            .into_iter()
+            .filter(|(key, _)| COLUMN.contains(key))
+            .collect();
+        fields.insert(1, ("periods", column.periods));
+        fields.push(("month_runs", column.month_runs));
+        self.human.push(format!("compared with {period}:"));
+        self.human.extend(column.human);
+        self.comparative = obj(fields);
+    }
+
     fn emit(
         mut self,
         out: &Out,
@@ -285,6 +497,9 @@ impl ConsolidationView {
         self.fields.extend([
             ("reporting_journal", self.reporting_journal),
             ("group_certificate", self.group_certificate),
+            ("periods", self.periods),
+            ("month_runs", self.month_runs),
+            ("comparative", self.comparative),
             (
                 "review_digest",
                 review.map_or(Json::Null, |(digest, _)| s(digest)),
@@ -320,6 +535,232 @@ fn native_view(
         Some(member_times),
         journal,
     )
+}
+
+/// A range of member books (fa-zynl): the run of the range's last month (its
+/// balance sheet, equity, sources and translations), with the income
+/// statement and its eliminations summed over the months. Each month's own
+/// run translated it at that month's rates and the range never translates
+/// again, so the minority's share is the sum of the months' rounded shares.
+fn native_range_view(
+    book: &Book,
+    report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+    member_times: &std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>,
+    label: &str,
+    months: &[multi_book::MonthRun],
+) -> Result<ConsolidationView, Fail> {
+    let mut group = report.group.clone();
+    group.period = label.to_string();
+    group.run.income_statement = sum_statements(label, months)?;
+    group.run.income_eliminations = sum_eliminations(months)?;
+    let mut view = consolidation_view(
+        book,
+        &group,
+        Some(report.base_unit),
+        Some(report),
+        Some(member_times),
+        None,
+    )?;
+    let mut runs = Vec::with_capacity(months.len());
+    for month in months {
+        view.human.push(format!(
+            "  month {}: run {} (input {}) at sequence {}",
+            month.period,
+            hex(&month.run_digest.0),
+            hex(&month.input_digest.0),
+            month.known_at.0,
+        ));
+        runs.push(obj(vec![
+            ("period", s(&month.period)),
+            ("known_at", Json::Int(i128::from(month.known_at.0))),
+            ("run_digest", s(hex(&month.run_digest.0))),
+            ("input_digest", s(hex(&month.input_digest.0))),
+        ]));
+    }
+    view.month_runs = Json::Arr(runs);
+    Ok(view)
+}
+
+/// `fa consolidate --for <months> [--compare <months>] --input` (fa-zynl):
+/// each column is the sum of its months, read beside the other.
+fn render_member_range(
+    out: &Out,
+    book: &Book,
+    current: multi_book::RangeColumn<'_>,
+    comparative: Option<multi_book::RangeColumn<'_>>,
+) -> Result<(), Fail> {
+    let at = current.report.group.known_at;
+    let mut view = native_range_view(
+        book,
+        current.report,
+        current.member_times,
+        current.label,
+        current.months,
+    )?;
+    if let Some(column) = comparative {
+        view.compare_with(
+            column.label,
+            native_range_view(
+                book,
+                column.report,
+                column.member_times,
+                column.label,
+                column.months,
+            )?,
+        );
+    }
+    view.emit(out, book, at, None, None);
+    Ok(())
+}
+
+fn range_overflow() -> Fail {
+    Fail::Internal("a range of member books overflows an exact amount".into())
+}
+
+/// The months' income statements as one column over their days: each line
+/// is the sum of its months, under the one definition all of them used.
+fn sum_statements(label: &str, months: &[multi_book::MonthRun]) -> Result<fa::Statement, Fail> {
+    let (Some(first), Some(last)) = (months.first(), months.last()) else {
+        return Err(Fail::Internal(
+            "a range of member books has no month".into(),
+        ));
+    };
+    let mut sum = last.income_statement.clone();
+    let mut periods = Vec::new();
+    // The quantity units the range leaves out: each unit any month leaves
+    // out, with its legs over the months. A month that cannot say what it
+    // left out leaves the range unable to say.
+    let mut left_out = Some(std::collections::BTreeMap::<String, u64>::new());
+    for month in months {
+        let statement = &month.income_statement;
+        if statement.definition_digest != sum.definition_digest {
+            return Err(usage(
+                format!(
+                    "the group's income statement definition of {} is not the one of {}, so {label} has no single income statement",
+                    month.period, last.period
+                ),
+                "consolidate each month with --period <month>",
+            ));
+        }
+        left_out = match (left_out, &statement.excluded_quantity_units) {
+            (Some(mut units), Some(month_units)) => {
+                for unit in month_units {
+                    let legs = units.entry(unit.unit.clone()).or_insert(0);
+                    *legs = legs.checked_add(unit.legs).ok_or_else(range_overflow)?;
+                }
+                Some(units)
+            }
+            _ => None,
+        };
+        let [column] = statement.columns.as_slice() else {
+            return Err(Fail::Internal(format!(
+                "the income statement of {} has {} columns",
+                month.period,
+                statement.columns.len()
+            )));
+        };
+        periods.extend(column.periods.iter().cloned());
+        // Every line of every month is in the sum: none may be left out.
+        if let Some(line) = statement.lines.iter().find(|line| {
+            !sum.lines
+                .iter()
+                .any(|kept| kept.code == line.code && kept.unit_id == line.unit_id)
+        }) {
+            return Err(Fail::Internal(format!(
+                "income statement line {} of {} is not a line of {}",
+                line.code, month.period, last.period
+            )));
+        }
+    }
+    let effective_from = first
+        .income_statement
+        .columns
+        .first()
+        .and_then(|column| column.effective_from);
+    let [column] = sum.columns.as_mut_slice() else {
+        return Err(Fail::Internal(
+            "the last month's income statement has no single column".into(),
+        ));
+    };
+    column.label = label.to_string();
+    column.periods = periods;
+    column.effective_from = effective_from;
+    sum.excluded_quantity_units = left_out.map(|units| {
+        units
+            .into_iter()
+            .map(|(unit, legs)| fa::ExcludedQuantityUnit {
+                column: label.to_string(),
+                unit,
+                legs,
+            })
+            .collect()
+    });
+    for line in &mut sum.lines {
+        let mut total: i128 = 0;
+        for month in months {
+            let amount = month
+                .income_statement
+                .lines
+                .iter()
+                .find(|other| other.code == line.code && other.unit_id == line.unit_id)
+                .map_or(Ok(0), |other| match other.amounts.as_slice() {
+                    [amount] => Ok(*amount),
+                    _ => Err(Fail::Internal(format!(
+                        "income statement line {} of {} has no single amount",
+                        other.code, month.period
+                    ))),
+                })?;
+            total = total.checked_add(amount).ok_or_else(range_overflow)?;
+        }
+        line.amounts = vec![total];
+    }
+    Ok(sum)
+}
+
+/// The months' income eliminations, entry by entry (code, unit and
+/// description, which names the stake) and leg by leg, in the order they
+/// first occur.
+fn sum_eliminations(
+    months: &[multi_book::MonthRun],
+) -> Result<Vec<fa::consolidation::EliminationEntry>, Fail> {
+    let mut sum: Vec<fa::consolidation::EliminationEntry> = Vec::new();
+    for entry in months.iter().flat_map(|month| &month.income_eliminations) {
+        let index = if let Some(index) = sum.iter().position(|kept| {
+            kept.code == entry.code
+                && kept.unit_id == entry.unit_id
+                && kept.description == entry.description
+        }) {
+            index
+        } else {
+            sum.push(fa::consolidation::EliminationEntry {
+                code: entry.code.clone(),
+                description: entry.description.clone(),
+                unit_id: entry.unit_id,
+                legs: Vec::new(),
+            });
+            sum.len() - 1
+        };
+        let legs = &mut sum[index].legs;
+        for leg in &entry.legs {
+            if let Some(kept) = legs.iter_mut().find(|kept| {
+                kept.entity_id == leg.entity_id
+                    && kept.account_id == leg.account_id
+                    && kept.unit_id == leg.unit_id
+            }) {
+                kept.debits = kept
+                    .debits
+                    .checked_add(leg.debits)
+                    .ok_or_else(range_overflow)?;
+                kept.credits = kept
+                    .credits
+                    .checked_add(leg.credits)
+                    .ok_or_else(range_overflow)?;
+            } else {
+                legs.push(leg.clone());
+            }
+        }
+    }
+    Ok(sum)
 }
 
 fn consolidation_view(
@@ -578,6 +1019,17 @@ fn consolidation_view(
         ("balance_sheet", balance_sheet),
         ("income_statement", income_statement),
     ];
+    // The periods the income statement folds: the month alone, or a range's
+    // (fa-zynl). Emitted after a native review captures `fields`.
+    let periods = Json::Arr(
+        group
+            .run
+            .income_statement
+            .columns
+            .first()
+            .map(|column| column.periods.iter().map(s).collect())
+            .unwrap_or_default(),
+    );
     // The event declares all three fields (nullable), so native mode carries
     // them too, as its statements do: no shared unit, native amounts.
     match functional_unit {
@@ -764,6 +1216,9 @@ fn consolidation_view(
         human,
         reporting_journal,
         group_certificate: Json::Null,
+        periods,
+        month_runs: Json::Null,
+        comparative: Json::Null,
     })
 }
 

@@ -1467,6 +1467,9 @@ impl ToolSpec {
                  "not": {"required":["import"]}}
             ]);
         }
+        if self.wire_name() == "fa_close_consolidate" {
+            schema["oneOf"] = json!([{"required": ["period"]}, {"required": ["for"]}]);
+        }
         if self.verb == "bank" && self.flags.iter().any(|flag| flag == "--layout") {
             schema["if"] = json!({"required":["layout"]});
             schema["then"] =
@@ -2232,6 +2235,16 @@ impl ToolSpec {
                     fix: format!("`{spelled}`: …{alt}"),
                 });
             }
+        }
+        // A group report names one month or one range (fa-zynl).
+        if wire == "fa_close_consolidate" && !supplied("period") && !supplied("for") {
+            return Err(ArgError {
+                message: format!(
+                    "{wire}: `period` (one month) or `for` (a fiscal year, quarter or range) is required"
+                ),
+                fix: "`period`: \"FY2026-P03\", or `for`: \"FY2026\" with `compare`: \"FY2025\""
+                    .into(),
+            });
         }
         if let Some(s) = &self.stdin
             && self.required.iter().any(|r| r == &s.property)

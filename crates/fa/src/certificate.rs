@@ -107,6 +107,15 @@ pub const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8] =
 /// `FA-INV-05.by-reference-downgrade`). Full-grade certificates keep their
 /// exact original v1..=v15 bytes.
 pub const DOWNGRADED_CERTIFICATE_FORMAT: &[u8] = b"fa:report-certificate:v16";
+/// A declared group report over a fiscal year, a quarter or a range of
+/// periods and, if asked for, its comparative range (fa-zynl). A month keeps
+/// its v14 certificate and `fa:consolidation:v1` output.
+pub const DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT: &[u8] = b"fa:report-certificate:v17";
+pub const CONSOLIDATION_RANGE_OUTPUT_FORMAT: &str = "fa:consolidation:v2";
+/// The same over verified retained base amounts; a month keeps v15.
+pub const DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT: &[u8] =
+    b"fa:report-certificate:v18";
+pub const FUNCTIONAL_CONSOLIDATION_RANGE_OUTPUT_FORMAT: &str = "fa:functional-consolidation:v2";
 pub const MAX_EXTERNAL_EVIDENCE_DEPENDENCIES: usize = 65_536;
 pub const REPLAY_SCOPE: &str = "fa-fold-over-prefix";
 pub const AUTHORITY: &str = "embedded-owner";
@@ -267,6 +276,11 @@ pub enum ReportSelection {
     DeclaredFunctionalConsolidation {
         period: String,
     },
+    /// A declared group report over a fiscal year, a quarter or a range of
+    /// periods and, if asked for, its comparative range (fa-zynl).
+    DeclaredConsolidationRange(Box<crate::consolidation::ConsolidationRangeSelection>),
+    /// The same in the shared functional unit.
+    DeclaredFunctionalConsolidationRange(Box<crate::consolidation::ConsolidationRangeSelection>),
     /// `selection` over only the legs tagged with `dimension`'s `value` or
     /// a value under it (`fa tb --dimension`); the other legs of a tagged
     /// entry are left out, so it need not balance.
@@ -363,6 +377,8 @@ impl ReportSelection {
             | Self::DeclaredFunctionalConsolidation { period } => {
                 !period.is_empty() && period.len() <= 128
             }
+            Self::DeclaredConsolidationRange(range)
+            | Self::DeclaredFunctionalConsolidationRange(range) => range.is_canonical(),
             Self::DimensionTrialBalance {
                 selection,
                 dimension,
@@ -458,6 +474,7 @@ impl ReportSelection {
             Self::FunctionalStatement(_)
             | Self::FunctionalConsolidation { .. }
             | Self::DeclaredFunctionalConsolidation { .. }
+            | Self::DeclaredFunctionalConsolidationRange(_)
             | Self::FunctionalTrialBalance(_)
             | Self::FunctionalDimensionTrialBalance { .. } => true,
             Self::CustomStatement(selection) => selection.functional,
@@ -479,6 +496,10 @@ impl ReportSelection {
             }
             Self::FunctionalConsolidation { .. } | Self::DeclaredFunctionalConsolidation { .. } => {
                 FUNCTIONAL_CONSOLIDATION_OUTPUT_FORMAT
+            }
+            Self::DeclaredConsolidationRange(_) => CONSOLIDATION_RANGE_OUTPUT_FORMAT,
+            Self::DeclaredFunctionalConsolidationRange(_) => {
+                FUNCTIONAL_CONSOLIDATION_RANGE_OUTPUT_FORMAT
             }
             Self::DimensionTrialBalance { .. } => DIMENSION_TRIAL_BALANCE_OUTPUT_FORMAT,
             Self::FunctionalDimensionTrialBalance { .. } => {
@@ -544,6 +565,14 @@ impl ReportSelection {
             Self::DeclaredFunctionalConsolidation { period } => {
                 w.u8(13).str(period);
             }
+            Self::DeclaredConsolidationRange(range) => {
+                w.u8(14);
+                range.write(w);
+            }
+            Self::DeclaredFunctionalConsolidationRange(range) => {
+                w.u8(15);
+                range.write(w);
+            }
             Self::DimensionTrialBalance {
                 selection,
                 dimension,
@@ -606,6 +635,12 @@ impl ReportSelection {
                     .str(128, "declared functional consolidation period")?
                     .to_string(),
             }),
+            14 if version == 17 => Ok(Self::DeclaredConsolidationRange(Box::new(
+                crate::consolidation::ConsolidationRangeSelection::read(r)?,
+            ))),
+            15 if version == 18 => Ok(Self::DeclaredFunctionalConsolidationRange(Box::new(
+                crate::consolidation::ConsolidationRangeSelection::read(r)?,
+            ))),
             6 if version == 8 => Ok(Self::DimensionTrialBalance {
                 selection: TrialBalanceSelection::read(r)?,
                 dimension: r
@@ -696,6 +731,14 @@ impl ReportSelection {
                 crate::consolidation::declared_functional_consolidation_at(db, book, period, at)?
                     .map(|run| ReportOutput::FunctionalConsolidation(Box::new(run))),
             ),
+            Self::DeclaredConsolidationRange(range) => Ok(
+                crate::consolidation::declared_consolidation_range_at(db, book, range, at, false)?
+                    .map(|run| ReportOutput::ConsolidationRange(Box::new(run))),
+            ),
+            Self::DeclaredFunctionalConsolidationRange(range) => Ok(
+                crate::consolidation::declared_consolidation_range_at(db, book, range, at, true)?
+                    .map(|run| ReportOutput::ConsolidationRange(Box::new(run))),
+            ),
             Self::DimensionTrialBalance {
                 selection,
                 dimension,
@@ -736,6 +779,8 @@ pub enum ReportOutput {
     FunctionalStatement(Box<fa_statements::Statement>),
     Consolidation(Box<crate::consolidation::Consolidation>),
     FunctionalConsolidation(Box<crate::consolidation::FunctionalConsolidation>),
+    /// A group report over a range and its comparative (fa-zynl).
+    ConsolidationRange(Box<crate::consolidation::ConsolidationRange>),
     DimensionTrialBalance(Box<crate::dimension::DimensionTrialBalance>),
     FunctionalDimensionTrialBalance(Box<crate::dimension::FunctionalDimensionTrialBalance>),
     /// The statement a regulatory schedule evaluates to.
@@ -758,6 +803,7 @@ impl ReportOutput {
             | Self::RegulatorySchedule(report) => CommitSeq(report.known_at),
             Self::Consolidation(report) => report.known_at,
             Self::FunctionalConsolidation(report) => report.group.known_at,
+            Self::ConsolidationRange(report) => report.known_at(),
             Self::CustomStatement(report) => CommitSeq(report.statement.known_at),
         }
     }
@@ -782,6 +828,7 @@ impl ReportOutput {
             }
             Self::Consolidation(report) => report.set_known_at(known_at),
             Self::FunctionalConsolidation(report) => report.set_known_at(known_at),
+            Self::ConsolidationRange(report) => report.set_known_at(known_at),
             Self::CustomStatement(report) => report.set_known_at(known_at),
         }
     }
@@ -803,6 +850,7 @@ impl ReportOutput {
             }
             Self::Consolidation(report) => report.canonical_bytes(),
             Self::FunctionalConsolidation(report) => report.canonical_bytes(),
+            Self::ConsolidationRange(report) => report.canonical_bytes(),
             Self::DimensionTrialBalance(report) => report.canonical_bytes(),
             Self::FunctionalDimensionTrialBalance(report) => report.canonical_bytes(),
             // Domain-separated, so a schedule's bytes never read as a
@@ -1140,6 +1188,8 @@ fn report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static
             | ReportSelection::FunctionalConsolidation { .. }
             | ReportSelection::DeclaredConsolidation { .. }
             | ReportSelection::DeclaredFunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidationRange(_)
+            | ReportSelection::DeclaredFunctionalConsolidationRange(_)
     ) {
         sources.push((
             "account_roles",
@@ -1392,6 +1442,8 @@ fn offline_registry_profile(certificate: &ReportCertificate) -> bool {
                 | ReportSelection::FunctionalConsolidation { .. }
                 | ReportSelection::DeclaredConsolidation { .. }
                 | ReportSelection::DeclaredFunctionalConsolidation { .. }
+                | ReportSelection::DeclaredConsolidationRange(_)
+                | ReportSelection::DeclaredFunctionalConsolidationRange(_)
                 | ReportSelection::FunctionalTrialBalance(_)
                 | ReportSelection::FunctionalDimensionTrialBalance { .. }
                 | ReportSelection::FunctionalStatement(_)
@@ -2019,6 +2071,10 @@ fn parse_inner_version(tag: &[u8]) -> Option<u8> {
         Some(14)
     } else if tag == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
         Some(15)
+    } else if tag == DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT {
+        Some(17)
+    } else if tag == DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT {
+        Some(18)
     } else {
         None
     }
@@ -2045,6 +2101,12 @@ impl ReportCertificate {
             }
             ReportSelection::DeclaredFunctionalConsolidation { .. } => {
                 DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+            }
+            ReportSelection::DeclaredConsolidationRange(_) => {
+                DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT
+            }
+            ReportSelection::DeclaredFunctionalConsolidationRange(_) => {
+                DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT
             }
             ReportSelection::DimensionTrialBalance { .. } => {
                 DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
@@ -2115,6 +2177,8 @@ impl ReportCertificate {
             || inner == FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
             || inner == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
             || inner == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+            || inner == DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT
+            || inner == DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT
         {
             w.opt(self.time_selection.as_ref(), write_time_selection);
         } else if let Some(time) = &self.time_selection {
@@ -2150,6 +2214,17 @@ impl ReportCertificate {
                     return Err(r.invalid("downgraded inner certificate format"));
                 };
                 (true, inner_version)
+            } else if bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT)
+            {
+                r.fixed::<{ DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                (false, 18)
+            } else if bytes.starts_with(DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT) {
+                r.fixed::<{ DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                (false, 17)
             } else if bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT) {
                 r.fixed::<{ DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
@@ -2868,6 +2943,8 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
                 | ReportSelection::FunctionalConsolidation { .. }
                 | ReportSelection::DeclaredConsolidation { .. }
                 | ReportSelection::DeclaredFunctionalConsolidation { .. }
+                | ReportSelection::DeclaredConsolidationRange(_)
+                | ReportSelection::DeclaredFunctionalConsolidationRange(_)
                 | ReportSelection::DimensionTrialBalance { .. }
                 | ReportSelection::RegulatorySchedule(_)
                 | ReportSelection::CustomStatement(_)
@@ -4184,6 +4261,18 @@ fn printed_account_metadata(report: &ReportOutput) -> BTreeMap<VId, AccountMetad
             &report.group.run.balance_sheet,
             &report.group.run.income_statement,
         ]),
+        ReportOutput::ConsolidationRange(report) => {
+            let statements: Vec<_> = report
+                .columns()
+                .flat_map(|column| {
+                    [
+                        &column.group.run.balance_sheet,
+                        &column.group.run.income_statement,
+                    ]
+                })
+                .collect();
+            statement_account_metadata(statements)
+        }
     }
 }
 
@@ -4289,6 +4378,52 @@ impl AccountMetadata {
     }
 }
 
+/// [`consolidation_control_selected`] for one column of a range, where an
+/// ownership edge counts if it is active on any day of the column.
+fn consolidation_range_control_selected(
+    group: &crate::consolidation::Consolidation,
+    functional: bool,
+    control: Option<&ControlPayload>,
+) -> Result<bool, BookError> {
+    if let Some(ControlPayload::SchemaChange {
+        kind: fa_model::rea::SCHEMA_CHANGE_RECORD_RELATIONSHIP,
+        canonical_bytes,
+    }) = control
+    {
+        let relationship =
+            fa_model::RelationshipSpec::decode(canonical_bytes).map_err(|error| {
+                fa_journal::KernelError::Corrupt(format!(
+                    "consolidation ownership control: {error}"
+                ))
+            })?;
+        let from = group
+            .run
+            .income_statement
+            .columns
+            .first()
+            .map_or(group.effective_through, |column| {
+                column.effective_from.unwrap_or(group.effective_through)
+            });
+        return Ok(
+            matches!(relationship.kind, fa_model::RelationshipKind::Owns { .. })
+                && relationship.valid_from <= group.effective_through
+                && relationship.valid_to.is_none_or(|to| to > from)
+                && group
+                    .entity_codes
+                    .contains_key(&Id128(relationship.from.0.to_be_bytes()))
+                && group
+                    .entity_codes
+                    .contains_key(&Id128(relationship.to.0.to_be_bytes())),
+        );
+    }
+    consolidation_control_selected(
+        group.effective_through,
+        &group.entity_codes,
+        functional,
+        control,
+    )
+}
+
 /// A consolidation reads ownership only between its members on the selected
 /// period's last day, and only the roles used by Concordat. Recording a future
 /// stake, a third party relationship or another workflow's role does not
@@ -4378,6 +4513,24 @@ pub(crate) fn selected(
                 true,
                 entry.proposal.control.as_ref(),
             ),
+            // A range also reads every stake active on any of its days: one
+            // that starts or ends inside a column refuses the report.
+            (
+                ReportSelection::DeclaredConsolidationRange(_)
+                | ReportSelection::DeclaredFunctionalConsolidationRange(_),
+                ReportOutput::ConsolidationRange(report),
+            ) => {
+                for column in report.columns() {
+                    if consolidation_range_control_selected(
+                        &column.group,
+                        report.base_unit.is_some(),
+                        entry.proposal.control.as_ref(),
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             // A value created under the reported one: its rerun folds it.
             (
                 ReportSelection::DimensionTrialBalance { .. },
@@ -4425,6 +4578,14 @@ pub(crate) fn selected(
         ) => {
             return Ok(entry.proposal.class != EntryClass::PENDING
                 && entry.proposal.effective_date <= report.group.effective_through);
+        }
+        (
+            ReportSelection::DeclaredConsolidationRange(_)
+            | ReportSelection::DeclaredFunctionalConsolidationRange(_),
+            ReportOutput::ConsolidationRange(report),
+        ) => {
+            return Ok(entry.proposal.class != EntryClass::PENDING
+                && entry.proposal.effective_date <= report.effective_through());
         }
         (ReportSelection::OpenItems { account }, ReportOutput::OpenItems(_)) => {
             return open_item_selected(entry, entries, *account);
@@ -5450,7 +5611,7 @@ mod tests {
                 selection
             );
             reader.finish().unwrap();
-            for other in (1..=15).filter(|other| *other != version) {
+            for other in (1..=18).filter(|other| *other != version) {
                 assert!(ReportSelection::read(&mut Reader::new(&bytes), other).is_err());
             }
             // Native inputs and registry laws are the same; the certificate
@@ -5472,6 +5633,105 @@ mod tests {
             );
             assert_eq!(certificate.body_bytes().unwrap().last(), Some(&0));
         }
+    }
+
+    #[test]
+    fn a_consolidation_range_binds_its_columns_and_reads_only_under_its_own_versions() {
+        let span = |label: &str, periods: &[&str]| crate::consolidation::ConsolidationSpan {
+            label: label.into(),
+            periods: periods.iter().map(|period| (*period).to_string()).collect(),
+        };
+        let range = crate::consolidation::ConsolidationRangeSelection {
+            current: span("FY2026", &["FY2026-P01", "FY2026-P02", "FY2026-P03"]),
+            comparative: Some(span("FY2025", &["FY2025-P01", "FY2025-P02"])),
+        };
+        for (selection, month, version, tag, format, output) in [
+            (
+                ReportSelection::DeclaredConsolidationRange(Box::new(range.clone())),
+                ReportSelection::DeclaredConsolidation {
+                    period: "FY2026-P03".into(),
+                },
+                17,
+                14,
+                DECLARED_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT,
+                CONSOLIDATION_RANGE_OUTPUT_FORMAT,
+            ),
+            (
+                ReportSelection::DeclaredFunctionalConsolidationRange(Box::new(range.clone())),
+                ReportSelection::DeclaredFunctionalConsolidation {
+                    period: "FY2026-P03".into(),
+                },
+                18,
+                15,
+                DECLARED_FUNCTIONAL_CONSOLIDATION_RANGE_CERTIFICATE_FORMAT,
+                FUNCTIONAL_CONSOLIDATION_RANGE_OUTPUT_FORMAT,
+            ),
+        ] {
+            assert!(selection.is_canonical());
+            let mut writer = Writer::new();
+            selection.write(&mut writer).unwrap();
+            let bytes = writer.finish().unwrap();
+            assert_eq!(bytes[0], tag);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                ReportSelection::read(&mut reader, version).unwrap(),
+                selection
+            );
+            reader.finish().unwrap();
+            for other in (1..=18).filter(|other| *other != version) {
+                assert!(ReportSelection::read(&mut Reader::new(&bytes), other).is_err());
+            }
+            // A range reads the same registries as one month; only its
+            // output and certificate formats are its own.
+            assert_eq!(
+                registry_digest(&selection).unwrap(),
+                registry_digest(&month).unwrap()
+            );
+            assert_eq!(selection.output_format(), output);
+            assert_ne!(selection.output_format(), month.output_format());
+            let certificate = wire_fixture(selection, None);
+            assert_eq!(certificate.format(), format);
+            assert_eq!(certificate.body_bytes().unwrap().last(), Some(&0));
+        }
+        // Each column's periods are distinct and sorted, and bounded.
+        let refused = [
+            span("FY2026", &[]),
+            span("", &["FY2026-P01"]),
+            span("FY2026", &["FY2026-P02", "FY2026-P01"]),
+            span("FY2026", &["FY2026-P01", "FY2026-P01"]),
+            span("FY2026", &[""]),
+        ];
+        for bad in refused {
+            for comparative in [false, true] {
+                let selection = if comparative {
+                    crate::consolidation::ConsolidationRangeSelection {
+                        current: range.current.clone(),
+                        comparative: Some(bad.clone()),
+                    }
+                } else {
+                    crate::consolidation::ConsolidationRangeSelection {
+                        current: bad.clone(),
+                        comparative: None,
+                    }
+                };
+                assert!(
+                    !ReportSelection::DeclaredConsolidationRange(Box::new(selection))
+                        .is_canonical(),
+                    "{bad:?}"
+                );
+            }
+        }
+        let many: Vec<String> = (0..=crate::consolidation::MAX_RANGE_PERIODS)
+            .map(|index| format!("P{index:04}"))
+            .collect();
+        let too_long = crate::consolidation::ConsolidationRangeSelection {
+            current: crate::consolidation::ConsolidationSpan {
+                label: "FY2026".into(),
+                periods: many,
+            },
+            comparative: None,
+        };
+        assert!(!ReportSelection::DeclaredConsolidationRange(Box::new(too_long)).is_canonical());
     }
 
     #[test]

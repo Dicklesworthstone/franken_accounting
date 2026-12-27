@@ -138,6 +138,178 @@ impl FunctionalConsolidation {
     }
 }
 
+/// The periods one column of a group report folds (fa-zynl): a fiscal year,
+/// a quarter or an explicit range, named as it was asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationSpan {
+    /// The selector as it was asked for (`FY2025`, `FY2025-Q1`): the column's
+    /// name, and the run's `period`.
+    pub label: String,
+    /// The periods its income statement folds, sorted and without repeats.
+    pub periods: Vec<String>,
+}
+
+impl ConsolidationSpan {
+    /// One period alone, as `--period` asks for it.
+    #[must_use]
+    pub fn month(period: &str) -> Self {
+        Self {
+            label: period.to_string(),
+            periods: vec![period.to_string()],
+        }
+    }
+
+    /// Whether this is one period under its own code, which keeps the
+    /// month's report and certificate.
+    #[must_use]
+    pub fn is_month(&self) -> bool {
+        matches!(self.periods.as_slice(), [only] if *only == self.label)
+    }
+}
+
+/// The question of a group report over a range: its range and, if asked
+/// for, the range it is compared with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationRangeSelection {
+    pub current: ConsolidationSpan,
+    pub comparative: Option<ConsolidationSpan>,
+}
+
+impl ConsolidationRangeSelection {
+    fn spans(&self) -> impl Iterator<Item = &ConsolidationSpan> {
+        std::iter::once(&self.current).chain(&self.comparative)
+    }
+
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.spans().all(|span| {
+            !span.label.is_empty()
+                && span.label.len() <= 128
+                && !span.periods.is_empty()
+                && span.periods.len() <= MAX_RANGE_PERIODS
+                && span
+                    .periods
+                    .iter()
+                    .all(|period| !period.is_empty() && period.len() <= 128)
+                && span.periods.windows(2).all(|pair| pair[0] < pair[1])
+        })
+    }
+
+    pub(crate) fn write(&self, w: &mut Writer) {
+        let span = |w: &mut Writer, column: &ConsolidationSpan| {
+            w.str(&column.label).list(&column.periods, |w, period| {
+                w.str(period);
+            });
+        };
+        span(w, &self.current);
+        w.opt(self.comparative.as_ref(), span);
+    }
+
+    pub(crate) fn read(r: &mut fa_model::Reader<'_>) -> Result<Self, fa_model::DecodeError> {
+        fn span(r: &mut fa_model::Reader<'_>) -> Result<ConsolidationSpan, fa_model::DecodeError> {
+            let label = r.str(128, "consolidation range label")?.to_string();
+            let periods = r.list(MAX_RANGE_PERIODS, "consolidation range periods", |r| {
+                Ok(r.str(128, "consolidation range period")?.to_string())
+            })?;
+            Ok(ConsolidationSpan { label, periods })
+        }
+        let current = span(r)?;
+        let comparative = r.opt("consolidation comparative range", span)?;
+        let selection = Self {
+            current,
+            comparative,
+        };
+        if !selection.is_canonical() {
+            return Err(r.invalid("canonical consolidation range"));
+        }
+        Ok(selection)
+    }
+}
+
+/// The most periods one range column folds: ten years of thirteen periods
+/// and their adjustments.
+pub const MAX_RANGE_PERIODS: usize = 240;
+
+/// One column of a group report over a range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupColumn {
+    /// The periods its income statement folds; `group.period` is the label.
+    pub periods: Vec<String>,
+    pub group: Consolidation,
+}
+
+/// A group report over a range of periods and, if asked for, the range it
+/// is compared with (fa-zynl). Each column is its own run: revenue,
+/// expenses, their eliminations and the minority's share are taken over
+/// the column's days, the balance sheet is the stock on its last day, and
+/// the ownership is the one of that day, which must hold for the whole
+/// range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationRange {
+    /// The shared functional unit of a functional report; `None` in native
+    /// units.
+    pub base_unit: Option<UnitId>,
+    pub current: GroupColumn,
+    pub comparative: Option<GroupColumn>,
+}
+
+impl ConsolidationRange {
+    pub fn columns(&self) -> impl Iterator<Item = &GroupColumn> {
+        std::iter::once(&self.current).chain(&self.comparative)
+    }
+
+    #[must_use]
+    pub fn known_at(&self) -> CommitSeq {
+        self.current.group.known_at
+    }
+
+    /// The last day either column reads.
+    #[must_use]
+    pub fn effective_through(&self) -> DateDay {
+        self.columns()
+            .map(|column| column.group.effective_through)
+            .max()
+            .unwrap_or(self.current.group.effective_through)
+    }
+
+    /// The certified output (`fa:consolidation:v2`, or
+    /// `fa:functional-consolidation:v2` with the functional unit): each
+    /// column's periods and its run in the month's `fa:consolidation:v1`
+    /// encoding, under the range's label. A month keeps its v1 output.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, fa_model::EncodeError> {
+        let mut columns = Vec::new();
+        for column in self.columns() {
+            columns.push((&column.periods, column.group.canonical_bytes()?));
+        }
+        let mut w = Writer::new();
+        match self.base_unit {
+            Some(unit) => {
+                w.fixed(
+                    crate::certificate::FUNCTIONAL_CONSOLIDATION_RANGE_OUTPUT_FORMAT.as_bytes(),
+                )
+                .u32(unit.0)
+                .str("retained-base-amounts");
+            }
+            None => {
+                w.fixed(crate::certificate::CONSOLIDATION_RANGE_OUTPUT_FORMAT.as_bytes());
+            }
+        }
+        w.list(&columns, |w, (periods, run)| {
+            w.list(periods, |w, period| {
+                w.str(period);
+            })
+            .bytes(run);
+        });
+        w.finish()
+    }
+
+    pub(crate) fn set_known_at(&mut self, known_at: CommitSeq) {
+        self.current.group.set_known_at(known_at);
+        if let Some(comparative) = &mut self.comparative {
+            comparative.group.set_known_at(known_at);
+        }
+    }
+}
+
 fn refusal(why: impl Into<String>, fix: impl Into<String>) -> Refusal {
     Refusal::new(CONSOLIDATION_REFUSED, exit::REFUSAL, why, CITE, fix)
 }
@@ -256,7 +428,15 @@ pub(crate) fn consolidate_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
 ) -> Outcome<Consolidation> {
-    Ok(consolidate_at_basis(db, book, period, at, false, false)?.map(|(_, group)| group))
+    Ok(consolidate_at_basis(
+        db,
+        book,
+        &ConsolidationSpan::month(period),
+        at,
+        false,
+        false,
+    )?
+    .map(|(_, group)| group))
 }
 
 pub(crate) fn consolidate_functional_at<V: Vfs + Clone>(
@@ -265,8 +445,10 @@ pub(crate) fn consolidate_functional_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
 ) -> Outcome<FunctionalConsolidation> {
-    Ok(consolidate_at_basis(db, book, period, at, true, false)?
-        .map(|(base_unit, group)| FunctionalConsolidation { base_unit, group }))
+    Ok(
+        consolidate_at_basis(db, book, &ConsolidationSpan::month(period), at, true, false)?
+            .map(|(base_unit, group)| FunctionalConsolidation { base_unit, group }),
+    )
 }
 
 pub(crate) fn declared_consolidation_at<V: Vfs + Clone>(
@@ -275,7 +457,10 @@ pub(crate) fn declared_consolidation_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
 ) -> Outcome<Consolidation> {
-    Ok(consolidate_at_basis(db, book, period, at, false, true)?.map(|(_, group)| group))
+    Ok(
+        consolidate_at_basis(db, book, &ConsolidationSpan::month(period), at, false, true)?
+            .map(|(_, group)| group),
+    )
 }
 
 pub(crate) fn declared_functional_consolidation_at<V: Vfs + Clone>(
@@ -284,8 +469,44 @@ pub(crate) fn declared_functional_consolidation_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
 ) -> Outcome<FunctionalConsolidation> {
-    Ok(consolidate_at_basis(db, book, period, at, true, true)?
-        .map(|(base_unit, group)| FunctionalConsolidation { base_unit, group }))
+    Ok(
+        consolidate_at_basis(db, book, &ConsolidationSpan::month(period), at, true, true)?
+            .map(|(base_unit, group)| FunctionalConsolidation { base_unit, group }),
+    )
+}
+
+/// A declared group report over a range and its comparative (fa-zynl),
+/// each column its own run at the same prefix.
+pub(crate) fn declared_consolidation_range_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    selection: &ConsolidationRangeSelection,
+    at: CommitSeq,
+    functional: bool,
+) -> Outcome<ConsolidationRange> {
+    let mut columns = Vec::new();
+    let mut base_unit = None;
+    for span in selection.spans() {
+        match consolidate_at_basis(db, book, span, at, functional, true)? {
+            Ok((unit, group)) => {
+                base_unit = Some(unit);
+                columns.push(GroupColumn {
+                    periods: span.periods.clone(),
+                    group,
+                });
+            }
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+    let mut columns = columns.into_iter();
+    let current = columns
+        .next()
+        .ok_or_else(|| KernelError::Corrupt("a consolidation range has no column".into()))?;
+    Ok(Ok(ConsolidationRange {
+        base_unit: base_unit.filter(|_| functional),
+        current,
+        comparative: columns.next(),
+    }))
 }
 
 fn invalid_pair_history(message: impl Into<String>) -> BookError {
@@ -386,7 +607,7 @@ fn declared_pair_inputs<V: Vfs + Clone>(
     book: &BookContext,
     spec: &BookSpec,
     chart: &[Account],
-    period: &str,
+    periods: &[String],
     through: DateDay,
     at: CommitSeq,
     functional: bool,
@@ -665,7 +886,8 @@ fn declared_pair_inputs<V: Vfs + Clone>(
             };
             accumulate_pair(&mut stock, &contribution)?;
             if kind == IntercompanyPairKind::ReciprocalRevenueExpense
-                && fa_registers::entry_period(book, entry).map_err(BookError::from)? == period
+                && periods
+                    .contains(&fa_registers::entry_period(book, entry).map_err(BookError::from)?)
             {
                 accumulate_pair(&mut income, &contribution)?;
             }
@@ -680,7 +902,7 @@ fn declared_pair_inputs<V: Vfs + Clone>(
 fn consolidate_at_basis<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
-    period: &str,
+    span: &ConsolidationSpan,
     at: CommitSeq,
     functional: bool,
     declared: bool,
@@ -701,21 +923,33 @@ fn consolidate_at_basis<V: Vfs + Clone>(
             "consolidate a book created with one --entity per group member (fa book create --entity CODE:Name ...); consolidation across books is not available yet (fa-76hy)",
         )));
     }
-    let Some(period_row) = db
-        .vertex_at(period_vid(&book.calendar.id, period), at)
-        .map_err(KernelError::from)?
-        .filter(|row| row.labels.contains(&label::PERIOD))
-    else {
-        return Ok(Err(fa_journal::Refusal::unknown_period(period, at)));
+    // A month folds its own days; a range, the first to the last day of its
+    // periods.
+    let period = span.label.as_str();
+    let periods = span.periods.as_slice();
+    let mut first = None;
+    let mut last = None;
+    for code in periods {
+        let Some(row) = db
+            .vertex_at(period_vid(&book.calendar.id, code), at)
+            .map_err(KernelError::from)?
+            .filter(|row| row.labels.contains(&label::PERIOD))
+        else {
+            return Ok(Err(fa_journal::Refusal::unknown_period(code, at)));
+        };
+        let row = PeriodRow::decode(&row)?;
+        let end = DateDay(
+            row.end
+                .0
+                .checked_sub(1)
+                .ok_or_else(|| KernelError::Corrupt("period end underflow".into()))?,
+        );
+        first = Some(first.map_or(row.start, |day: DateDay| day.min(row.start)));
+        last = Some(last.map_or(end, |day: DateDay| day.max(end)));
+    }
+    let (Some(effective_from), Some(through)) = (first, last) else {
+        return Err(KernelError::Corrupt("a consolidation column has no period".into()).into());
     };
-    let period_row = PeriodRow::decode(&period_row)?;
-    let through = DateDay(
-        period_row
-            .end
-            .0
-            .checked_sub(1)
-            .ok_or_else(|| KernelError::Corrupt("period end underflow".into()))?,
-    );
 
     // The chart at the prefix.
     let mut chart = Vec::new();
@@ -754,6 +988,32 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         let RelationshipKind::Owns { pct } = edge.spec.kind else {
             continue;
         };
+        // A range is reported under the ownership of its last day, which
+        // must then hold on each of its days: a stake that starts or ends
+        // inside it would put another owner's share in the range's income.
+        if !span.is_month()
+            && codes.contains_key(&edge.spec.from)
+            && codes.contains_key(&edge.spec.to)
+            && let Some(day) = [Some(edge.spec.valid_from), edge.spec.valid_to]
+                .into_iter()
+                .flatten()
+                .find(|day| *day > effective_from && *day <= through)
+        {
+            return Ok(Err(refusal(
+                format!(
+                    "{}'s stake in {} changes on {} inside {period} ({} to {}); a range is consolidated under one ownership",
+                    codes[&edge.spec.from],
+                    codes[&edge.spec.to],
+                    day.render(),
+                    effective_from.render(),
+                    through.render()
+                ),
+                format!(
+                    "consolidate the periods before and after {} separately (fa consolidate --for <first>..<last>), or each month (fa consolidate --period <code>)",
+                    day.render()
+                ),
+            )));
+        }
         if !edge.spec.is_active_on(through) {
             continue;
         }
@@ -956,12 +1216,11 @@ fn consolidate_at_basis<V: Vfs + Clone>(
     let income_definition = fa_statements::StatementDefinition::embedded("income-statement")
         .map_err(|e| KernelError::Corrupt(format!("embedded income statement: {e}")))?;
     let excluded = income_definition.excluded_classes();
-    let periods = [period.to_string()];
-    let activity = if functional {
+    let activity = if functional && let [only] = periods {
         let activity = fa_registers::fold_period_functional_excluding_classes(
             db,
             book,
-            period,
+            only,
             Some(at),
             excluded,
         )
@@ -988,8 +1247,69 @@ fn consolidate_at_basis<V: Vfs + Clone>(
                 })
                 .collect(),
         }
+    } else if functional {
+        // A range: each period's verified functional activity, summed by
+        // member, account and unit.
+        let codes: Vec<&str> = periods.iter().map(String::as_str).collect();
+        let folds = fa_registers::fold_periods_functional_excluding_classes(
+            db,
+            book,
+            &codes,
+            Some(at),
+            excluded,
+        )
+        .map_err(BookError::from)?;
+        let overflow = || BookError::from(fa_registers::RegisterError::Overflow);
+        let mut known_at = None;
+        let mut sums: BTreeMap<(Option<String>, VId, u32), (i128, i128)> = BTreeMap::new();
+        for fold in folds {
+            if fold.base_unit != spec.base_unit {
+                return Err(KernelError::Corrupt(
+                    "functional group activity differs from the historical book's base unit".into(),
+                )
+                .into());
+            }
+            if known_at
+                .replace(fold.known_at)
+                .is_some_and(|seen| seen != fold.known_at)
+            {
+                return Err(KernelError::Corrupt(
+                    "functional group periods were read at different prefixes".into(),
+                )
+                .into());
+            }
+            for (unit, legs) in fold.excluded_quantity_units {
+                let total = left_out[1].entry(unit).or_default();
+                *total = total.checked_add(legs).ok_or_else(overflow)?;
+            }
+            for cell in fold.cells {
+                let slot = sums
+                    .entry((cell.key.entity, cell.key.account, cell.key.unit_id))
+                    .or_default();
+                slot.0 = slot.0.checked_add(cell.debits).ok_or_else(overflow)?;
+                slot.1 = slot.1.checked_add(cell.credits).ok_or_else(overflow)?;
+            }
+        }
+        fa_registers::entity::EntityActivity {
+            known_at: known_at.ok_or_else(|| {
+                KernelError::Corrupt("a functional group range has no period".into())
+            })?,
+            periods: periods.to_vec(),
+            cells: sums
+                .into_iter()
+                .map(|((entity, account, unit_id), (debits, credits))| {
+                    fa_registers::entity::EntityBalance {
+                        entity,
+                        account,
+                        unit_id,
+                        debits,
+                        credits,
+                    }
+                })
+                .collect(),
+        }
     } else {
-        fa_registers::period_activity_by_entity(db, book, &periods, Some(at), excluded)
+        fa_registers::period_activity_by_entity(db, book, periods, Some(at), excluded)
             .map_err(BookError::from)?
     };
     let mut activity_of: BTreeMap<String, Vec<AccountBalance>> = spec
@@ -1030,7 +1350,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
     }
     if !functional {
         let whole =
-            fa_registers::period_activity_excluding_classes(db, book, &periods, Some(at), excluded)
+            fa_registers::period_activity_excluding_classes(db, book, periods, Some(at), excluded)
                 .map_err(BookError::from)?;
         let plain: BTreeMap<(u128, u32), (i128, i128)> = whole
             .rows
@@ -1156,7 +1476,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         });
     }
     let declared_inputs = if declared {
-        match declared_pair_inputs(db, book, &spec, &chart, period, through, at, functional)? {
+        match declared_pair_inputs(db, book, &spec, &chart, periods, through, at, functional)? {
             Ok(inputs) => Some(inputs),
             Err(refusal) => return Ok(Err(refusal)),
         }
@@ -1190,7 +1510,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         ownership,
         income: IncomeInput {
             periods: activity.periods,
-            effective_from: period_row.start,
+            effective_from,
             members: spec
                 .entities
                 .iter()
@@ -1398,6 +1718,81 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             crate::ReportSelection::DeclaredFunctionalConsolidation {
                 period: period.to_string(),
             },
+            requested_utc_ns,
+        )?;
+        if let Err(refusal) = self.admit_functional_report(cx, principal, capability, None, true)? {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
+    /// A declared group report over a range and its comparative (fa-zynl),
+    /// under the authority one period needs: whole-book Read in native
+    /// units; in the functional unit also the verified valuation sources,
+    /// with Read checked again before the report is returned.
+    pub async fn consolidation_range(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        selection: &ConsolidationRangeSelection,
+        functional: bool,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<ConsolidationRange> {
+        if !functional {
+            return self.query(cx, |db, book| {
+                let at = match crate::subledger::admitted_at(db, book, capability, known_at)? {
+                    Ok(at) => at,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                declared_consolidation_range_at(db, book, selection, at, false)
+            });
+        }
+        let at = match self
+            .prepare_functional_report(cx, principal, capability, known_at, false)
+            .await?
+        {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let result = self.query(cx, |db, book| {
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
+            if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
+                return Ok(Err(refusal));
+            }
+            declared_consolidation_range_at(db, book, selection, at, true)
+        })?;
+        if let Err(refusal) =
+            self.admit_functional_report(cx, principal, capability, Some(at), false)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
+    /// Certify a functional group report over a range at a retained clock
+    /// instant, as [`Self::certify_functional_consolidation_at_instant`]
+    /// does for one period.
+    pub async fn certify_functional_consolidation_range_at_instant(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        selection: &ConsolidationRangeSelection,
+        requested_utc_ns: u64,
+    ) -> Outcome<crate::CertifiedReport> {
+        if let Err(refusal) = self
+            .prepare_functional_report(cx, principal, capability, None, true)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let result = self.certify_report_at_instant(
+            cx,
+            crate::ReportSelection::DeclaredFunctionalConsolidationRange(Box::new(
+                selection.clone(),
+            )),
             requested_utc_ns,
         )?;
         if let Err(refusal) = self.admit_functional_report(cx, principal, capability, None, true)? {

@@ -31,7 +31,7 @@ use crate::lease::{Lease, LeaseError};
 mod certification;
 mod review;
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 | --for FY2026-P01..FY2026-P12 [--compare FY2025-P01..FY2025-P12] --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; a range (--for) reads the sum of its months, each the run of its history period or of the current period, and takes none of the review, journal, export or certificate options; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -298,12 +298,59 @@ pub(super) fn admit_request(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
 fn options(args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 1
         || args.flag_all("--input").len() != 1
-        || args.flag_all("--period").len() != 1
+        || args.flag_all("--period").len() + args.flag_all("--for").len() != 1
     {
         return Err(usage(
-            "multi-book consolidation requires one --input and one --period",
+            "multi-book consolidation requires one --input and one --period (a month) or --for (a range of months)",
             HELP,
         ));
+    }
+    if let Some(raw) = args.flag("--period")
+        && super::names_a_range(raw)
+    {
+        return Err(usage(
+            format!("--period names one month, and {raw} is a fiscal year, quarter or range"),
+            format!("fa consolidate --for {raw} --input members.json --book <group-dir> --json"),
+        ));
+    }
+    if args.flag("--compare").is_some() && args.flag("--for").is_none() {
+        return Err(usage("--compare goes with --for", HELP));
+    }
+    // fa-zynl: a range reads the sum of its months; reviews, journals,
+    // exports and certificates are each one month's.
+    if args.flag("--for").is_some() {
+        let flag = [
+            "--output",
+            "--review-out",
+            "--review",
+            "--digest",
+            "--eliminations",
+            "--certificate",
+            "--certificate-out",
+            "--approval",
+            "--expect-run",
+            "--expect-input",
+        ]
+        .into_iter()
+        .find(|flag| args.flag(flag).is_some())
+        .or_else(|| {
+            [
+                "--certify",
+                "--dry-run",
+                "--include-plan",
+                "--include-sources",
+            ]
+            .into_iter()
+            .find(|switch| args.switch(switch))
+        });
+        if let Some(flag) = flag {
+            return Err(usage(
+                format!("{flag} takes one month of member books, and --for names a range"),
+                format!(
+                    "fa consolidate --period <month> --input members.json {flag} ... --book <group-dir>; a range (--for) is read without it"
+                ),
+            ));
+        }
     }
     if args.switch("--include-sources") && args.flag("--output").is_none() {
         return Err(usage(
@@ -346,6 +393,8 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--certificate-out",
             "--approval",
             "--period",
+            "--for",
+            "--compare",
             "--as-known-at",
             "--known-at",
             "--branch",
@@ -1048,6 +1097,172 @@ fn source(
     })
 }
 
+/// The months of `--for` or `--compare` (fa-zynl), in date order. Member
+/// books are consolidated one month (normal period) at a time.
+struct MonthRange {
+    label: String,
+    months: Vec<String>,
+}
+
+impl MonthRange {
+    fn resolve(calendar: &fa_time::FiscalCalendar, raw: &str) -> Result<Self, Fail> {
+        let raw = raw.trim();
+        let resolved = crate::cli::resolve_statement_selector(calendar, raw)?;
+        if let Some(special) = resolved.adjustment_periods.first() {
+            // The months of each fiscal year, first and last. A range across
+            // a year end takes in that year's adjustment periods, so the fix
+            // is one range per fiscal year, never the refused range again.
+            let mut years: Vec<(&str, &String, &String)> = Vec::new();
+            for code in resolved
+                .periods
+                .iter()
+                .filter(|code| !resolved.adjustment_periods.contains(code))
+            {
+                let year = code.split_once('-').map_or(code.as_str(), |(year, _)| year);
+                match years.last_mut() {
+                    Some((last_year, _, last)) if *last_year == year => *last = code,
+                    _ => years.push((year, code, code)),
+                }
+            }
+            let fix = if years.is_empty() {
+                "fa consolidate --period <month> --input members.json --book <group-dir> --json"
+                    .to_string()
+            } else {
+                years
+                    .iter()
+                    .map(|(_, first, last)| {
+                        let selector = if first == last {
+                            (*first).clone()
+                        } else {
+                            format!("{first}..{last}")
+                        };
+                        format!(
+                            "fa consolidate --for {selector} --input members.json --book <group-dir> --json"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", then ")
+            };
+            return Err(usage(
+                format!(
+                    "member books are consolidated month by month, and {raw} includes the adjustment period {special}, which no member-book run selects"
+                ),
+                fix,
+            ));
+        }
+        Ok(Self {
+            label: raw.to_string(),
+            months: resolved.periods,
+        })
+    }
+}
+
+/// `--for` and the `--compare` beside it.
+struct RangeRequest {
+    current: MonthRange,
+    comparative: Option<MonthRange>,
+}
+
+impl RangeRequest {
+    fn resolve(args: &Args, calendar: &fa_time::FiscalCalendar) -> Result<Option<Self>, Fail> {
+        let Some(raw) = args.flag("--for") else {
+            return Ok(None);
+        };
+        let current = MonthRange::resolve(calendar, raw)?;
+        let comparative = args
+            .flag("--compare")
+            .map(|raw| MonthRange::resolve(calendar, raw))
+            .transpose()?;
+        if let Some(comparative) = &comparative
+            && let Some(both) = comparative
+                .months
+                .iter()
+                .find(|month| current.months.contains(month))
+        {
+            return Err(usage(
+                format!(
+                    "--compare {} and --for {} both include {both}",
+                    comparative.label, current.label
+                ),
+                "compare an earlier range: fa consolidate --for FY2026-P01..FY2026-P12 --compare FY2025-P01..FY2025-P12 --input members.json --book <group-dir> --json",
+            ));
+        }
+        Ok(Some(Self {
+            current,
+            comparative,
+        }))
+    }
+
+    /// The range's last month: the manifest's current period.
+    fn last(&self) -> &str {
+        self.current.months.last().map_or("", String::as_str)
+    }
+
+    /// One month without a comparative is that month's own run.
+    fn is_month(&self) -> bool {
+        self.comparative.is_none() && self.current.months.len() == 1
+    }
+
+    /// Every month of the range before its last, and every comparative
+    /// month, is a period of the manifest's history: name the first it lacks.
+    fn check(&self, history: &[HistoricalPeriod]) -> Result<(), Fail> {
+        let prior: BTreeSet<&str> = history.iter().map(|prior| prior.period.as_str()).collect();
+        let earlier = &self.current.months[..self.current.months.len().saturating_sub(1)];
+        let columns = std::iter::once(("--for", &self.current, earlier)).chain(
+            self.comparative
+                .iter()
+                .map(|range| ("--compare", range, range.months.as_slice())),
+        );
+        for (flag, range, months) in columns {
+            if let Some(missing) = months.iter().find(|month| !prior.contains(month.as_str())) {
+                return Err(usage(
+                    format!(
+                        "{flag} {} needs {missing}, and the manifest's history has no {missing}",
+                        range.label
+                    ),
+                    format!(
+                        "add {{\"period\":\"{missing}\",\"known_at\":<group seq>,\"members\":[...]}} to history in date order, or choose a range whose months it has"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One month of a range of member books (fa-zynl): its own run, and what
+/// the range sums.
+pub(super) struct MonthRun {
+    pub(super) period: String,
+    pub(super) known_at: CommitSeq,
+    pub(super) run_digest: Oid,
+    pub(super) input_digest: Oid,
+    pub(super) income_statement: fa::Statement,
+    pub(super) income_eliminations: Vec<fa::consolidation::EliminationEntry>,
+}
+
+impl MonthRun {
+    fn of(report: &NativeMultiBookConsolidation) -> Self {
+        Self {
+            period: report.group.period.clone(),
+            known_at: report.group.known_at,
+            run_digest: report.run_digest,
+            input_digest: report.input_digest,
+            income_statement: report.group.run.income_statement.clone(),
+            income_eliminations: report.group.run.income_eliminations.clone(),
+        }
+    }
+}
+
+/// One column of a range of member books: the run of its last month and
+/// the months it sums.
+pub(super) struct RangeColumn<'a> {
+    pub(super) label: &'a str,
+    pub(super) report: &'a NativeMultiBookConsolidation,
+    pub(super) member_times: &'a BTreeMap<Id128, fa::InstantSelection>,
+    pub(super) months: &'a [MonthRun],
+}
+
 fn run_period(
     book: &mut Book,
     period: &str,
@@ -1128,7 +1343,6 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args)?;
     let expected = ExpectedRun::parse(args)?;
     let input = args.require("--input", "members.json or -")?;
-    let period = args.require("--period", "one group period")?;
     let output = args.flag("--output");
     let mut action = args
         .flag("--eliminations")
@@ -1194,6 +1408,16 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Ok(())
     })?;
     let group_id = book.context().book_id;
+    // fa-zynl: a range of months resolves through the group's calendar; its
+    // last month is the manifest's current period.
+    let requested = RangeRequest::resolve(args, &book.context().calendar)?;
+    let period = match (&requested, args.flag("--period")) {
+        (Some(range), _) => range.last().to_string(),
+        (None, Some(period)) => period.to_string(),
+        (None, None) => return Err(usage("name one --period or --for", HELP)),
+    };
+    let period = period.as_str();
+    let range = requested.filter(|range| !range.is_month());
     let mut review = mode.open(&ctx.files, group_id)?;
     let (input, known_at, group_time) =
         if let Some(bytes) = review.as_ref().and_then(review::Review::original) {
@@ -1228,9 +1452,14 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     ctx.out.time_selection(group_time.as_ref());
     if input.history.iter().any(|prior| prior.period == period) {
         return Err(usage(
-            "history must not contain the requested current group period",
-            HELP,
+            format!("history must not contain the requested current group period {period}"),
+            format!(
+                "remove {period} from history: the manifest's own members and selection are its run, and a range's last month is that period"
+            ),
         ));
+    }
+    if let Some(range) = &range {
+        range.check(&input.history)?;
     }
     let historical_frontiers = input
         .history
@@ -1316,6 +1545,10 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let reporting_unit = book.base_unit();
     let mut heads = BTreeMap::new();
     let mut previous = None;
+    // fa-zynl: the months of a range, each its own run, as they replay.
+    let mut current_months = Vec::new();
+    let mut comparative_months = Vec::new();
+    let mut comparative_last = None;
     for ((prior, directories), (frontier, time)) in input
         .history
         .iter()
@@ -1345,6 +1578,19 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if let Some(review) = &mut review {
             let view = super::native_view(&book, &report, &times, None)?;
             review.capture(&report, &prior.members, time.as_ref(), &view)?;
+        }
+        if let Some(range) = &range {
+            if range.current.months.contains(&prior.period) {
+                current_months.push(MonthRun::of(&report));
+            }
+            if let Some(comparative) = &range.comparative
+                && comparative.months.contains(&prior.period)
+            {
+                comparative_months.push(MonthRun::of(&report));
+                if comparative.months.last() == Some(&prior.period) {
+                    comparative_last = Some((report.clone(), times));
+                }
+            }
         }
         previous = Some(report);
     }
@@ -1400,6 +1646,34 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // file output. An attempted bound read still has its access receipts.
     if let Some(expected) = expected {
         expected.check(&report)?;
+    }
+    if let Some(range) = &range {
+        current_months.push(MonthRun::of(&report));
+        let comparative = match (&range.comparative, &comparative_last) {
+            (Some(comparative), Some((report, member_times))) => Some(RangeColumn {
+                label: &comparative.label,
+                report,
+                member_times,
+                months: &comparative_months,
+            }),
+            (Some(_), None) => {
+                return Err(Fail::Internal(
+                    "the comparative range's last month was not replayed".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        return super::render_member_range(
+            &ctx.out,
+            &book,
+            RangeColumn {
+                label: &range.current.label,
+                report: &report,
+                member_times: &member_times,
+                months: &current_months,
+            },
+            comparative,
+        );
     }
     let journal = action
         .map(|action| {

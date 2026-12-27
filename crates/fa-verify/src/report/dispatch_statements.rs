@@ -24,10 +24,16 @@ pub(super) fn replay_consolidation(
     mut ctx: ReplayCtx<'_>,
     inputs: &StatementDispatchInputs<'_>,
 ) -> Result<VerifiedReport, ReportError> {
-    let period = match &ctx.cert.selection {
+    // A month is one column under its own code; a range (fa-zynl) is its
+    // current column and, if asked for, its comparative one.
+    let spans: Vec<(String, Vec<String>)> = match &ctx.cert.selection {
         Selection::Consolidation(period) | Selection::DeclaredConsolidation(period) => {
-            period.clone()
+            vec![(period.clone(), vec![period.clone()])]
         }
+        Selection::ConsolidationRange(range) => range
+            .spans()
+            .map(|span| (span.label.clone(), span.periods.clone()))
+            .collect(),
         _ => {
             return Err(failed(
                 "supported_report",
@@ -59,38 +65,73 @@ pub(super) fn replay_consolidation(
     } else {
         None
     };
-    let (report, output) = consolidation::replay(
-        &ctx.cert,
-        &period,
-        &ctx.units,
-        &definitions.role_types,
-        book,
-        amounts.as_ref(),
-        &ctx.historical.schema,
-        &ctx.envelopes,
-        &ctx.records,
-        &ctx.legs,
-        &ctx.historical.infos,
-        &ctx.historical.visible_migrations,
-    )?;
+    let range = matches!(ctx.cert.selection, Selection::ConsolidationRange(_));
+    let columns: Vec<consolidation::Column<'_>> = spans
+        .iter()
+        .map(|(label, periods)| consolidation::Column {
+            label,
+            periods,
+            range,
+        })
+        .collect();
+    let (mut reports, output) = if range {
+        consolidation::replay_range(
+            &ctx.cert,
+            &columns,
+            &ctx.units,
+            &definitions.role_types,
+            book,
+            amounts.as_ref(),
+            &ctx.historical.schema,
+            &ctx.envelopes,
+            &ctx.records,
+            &ctx.legs,
+            &ctx.historical.infos,
+            &ctx.historical.visible_migrations,
+        )?
+    } else {
+        let column = columns
+            .first()
+            .copied()
+            .ok_or_else(|| failed("supported_report", "consolidation has no column"))?;
+        let (report, output) = consolidation::replay(
+            &ctx.cert,
+            column,
+            &ctx.units,
+            &definitions.role_types,
+            book,
+            amounts.as_ref(),
+            &ctx.historical.schema,
+            &ctx.envelopes,
+            &ctx.records,
+            &ctx.legs,
+            &ctx.historical.infos,
+            &ctx.historical.visible_migrations,
+        )?;
+        (vec![report], output)
+    };
     if output != ctx.cert.output {
         return Err(failed(
             "report_recomputation",
             "consolidated balances, ownership, eliminations, noncontrolling interests or exact statement bytes differ from independent replay",
         ));
     }
-    let (_, through) = ctx
-        .historical
-        .schema
-        .bounds(std::slice::from_ref(&period))?;
+    let (label, periods) = spans
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed("supported_report", "consolidation has no column"))?;
+    let (_, through) = ctx.historical.schema.bounds(&periods)?;
     let cert_digest = ctx.cert.digest;
     let output_digest = ctx.cert.output_digest;
     let time_selection = ctx.cert.time_selection.take();
     let mut verified = ctx.into_report(cert_digest, output_digest, output);
     verified.time_selection = time_selection;
     verified.effective_through = Some(through);
-    verified.periods = vec![period];
-    verified.consolidation = Some(report);
+    // A month lists its code; a range, the periods its current column folds.
+    verified.periods = if range { periods } else { vec![label] };
+    let comparative = (reports.len() > 1).then(|| reports.remove(1));
+    verified.consolidation = reports.into_iter().next();
+    verified.comparative_consolidation = comparative;
     Ok(verified)
 }
 

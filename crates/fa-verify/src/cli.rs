@@ -2297,8 +2297,15 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                                 } else if let Some(aging) = &report.due_date_aging {
                                     aging.items.len() + aging.unscheduled.len()
                                 } else if let Some(group) = &report.consolidation {
-                                    group.balance_sheet.lines.len()
-                                        + group.income_statement.lines.len()
+                                    report
+                                        .comparative_consolidation
+                                        .iter()
+                                        .chain([group])
+                                        .map(|group| {
+                                            group.balance_sheet.lines.len()
+                                                + group.income_statement.lines.len()
+                                        })
+                                        .sum::<usize>()
                                 } else if let Some(custom) = &report.custom_statement {
                                     custom.statement.lines.len()
                                 } else if let Some(regulatory) = &report.regulatory_schedule {
@@ -2458,7 +2465,11 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                             report.unit_universe_source,
                         ));
                     }
-                    if let Some(group) = &report.consolidation {
+                    for group in report
+                        .consolidation
+                        .iter()
+                        .chain(&report.comparative_consolidation)
+                    {
                         checks.extend(consolidation_checks(group));
                         checks.extend(statement_checks(
                             &group.balance_sheet,

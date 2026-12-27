@@ -83,14 +83,14 @@ description = "Regulatory schedules, XBRL report inputs, and FDIC Part 370 book 
 id = "consolidate_native"
 category = "consolidation"
 owner_crate = "fa-concordat"
-entry_points = ["consolidation", "consolidation_source", "consolidation_source_selected", "verify_elimination_journal"]
+entry_points = ["consolidation", "consolidation_range", "consolidation_source", "consolidation_source_selected", "verify_elimination_journal"]
 description = "Native multi-entity and multi-book consolidation with intercompany eliminations and NCI."
 
 [[reader]]
 id = "consolidate_functional"
 category = "consolidation"
 owner_crate = "fa-concordat"
-entry_points = ["functional_consolidation", "certify_functional_consolidation", "certify_functional_consolidation_at_instant", "certify_member_books", "consolidation_source_with_translation"]
+entry_points = ["functional_consolidation", "certify_functional_consolidation", "certify_functional_consolidation_at_instant", "certify_functional_consolidation_range_at_instant", "certify_member_books", "consolidation_source_with_translation"]
 description = "Functional-currency consolidation and ASC 830 / IAS 21 translated consolidation sources."
 
 [[reader]]

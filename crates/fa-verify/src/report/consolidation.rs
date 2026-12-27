@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const OUTPUT_FORMAT: &[u8] = b"fa:consolidation:v1";
 pub(super) const FUNCTIONAL_OUTPUT_FORMAT: &[u8] = b"fa:functional-consolidation:v1";
+/// A range and its comparative (fa-zynl); a month keeps v1.
+pub(super) const RANGE_OUTPUT_FORMAT: &[u8] = b"fa:consolidation:v2";
+pub(super) const FUNCTIONAL_RANGE_OUTPUT_FORMAT: &[u8] = b"fa:functional-consolidation:v2";
 const RUN_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 const PARAMETERS_SOURCE: &str =
     "certificate-bound-report-parameters; genesis-registration-not-proved";
@@ -226,9 +229,11 @@ struct History {
     allocations: BTreeMap<(Entity, Entity, u32), AcquisitionAllocation>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn controls(
     book: &[u8; 16],
     members: &BTreeMap<String, Entity>,
+    range_from: Option<i32>,
     through: i32,
     role_types: &BTreeMap<String, Vec<u8>>,
     schema: &metadata::Schema,
@@ -308,6 +313,20 @@ fn controls(
             let Some((numerator, denominator)) = fraction else {
                 continue;
             };
+            // A range is consolidated under the ownership of its last day,
+            // which must hold on each of its days (fa-zynl).
+            if let Some(first) = range_from
+                && codes.contains_key(&from)
+                && codes.contains_key(&to)
+                && [Some(start), end]
+                    .into_iter()
+                    .flatten()
+                    .any(|day| day > first && day <= through)
+            {
+                return Err(invalid(
+                    "a group stake starts or ends inside the consolidated range",
+                ));
+            }
             if start > through || end.is_some_and(|end| through >= end) {
                 continue;
             }
@@ -556,10 +575,106 @@ fn add_balance(
     Ok(())
 }
 
+/// The periods one replayed group column folds, under its label. A month
+/// is its own code alone; a range column (fa-zynl) also needs one ownership
+/// on each of its days, and returns its run in the month's native encoding
+/// for [`replay_range`] to frame.
+#[derive(Clone, Copy)]
+pub(super) struct Column<'a> {
+    pub(super) label: &'a str,
+    pub(super) periods: &'a [String],
+    pub(super) range: bool,
+}
+
+impl Column<'_> {
+    /// One period under its own code. As the producer's
+    /// `ConsolidationSpan::is_month`, such a column of a range certificate
+    /// keeps the month's ownership rule: the last day's, with no check of
+    /// the days before it.
+    fn is_month(&self) -> bool {
+        matches!(self.periods, [only] if only == self.label)
+    }
+}
+
+/// Replay each column of a range certificate and frame them as
+/// `fa:consolidation:v2` (or `fa:functional-consolidation:v2`): each
+/// column's periods, then its native run.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replay_range(
+    cert: &Certificate<'_>,
+    columns: &[Column<'_>],
+    units: &[u32],
+    role_types: &BTreeMap<String, Vec<u8>>,
+    book_bytes: &[u8],
+    valuation: Option<&functional::ConsolidationAmounts>,
+    schema: &metadata::Schema,
+    envelopes: &[LeafEnvelope],
+    records: &[(usize, &[u8])],
+    legs: &[Vec<Leg>],
+    infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
+    visible_migrations: &BTreeSet<u64>,
+) -> Result<(Vec<VerifiedConsolidation>, Vec<u8>), ReportError> {
+    let mut reports = Vec::new();
+    let mut runs = Vec::new();
+    for column in columns {
+        if !column.range {
+            return Err(invalid("a range certificate replays range columns"));
+        }
+        let (report, run) = replay(
+            cert,
+            *column,
+            units,
+            role_types,
+            book_bytes,
+            valuation,
+            schema,
+            envelopes,
+            records,
+            legs,
+            infos,
+            visible_migrations,
+        )?;
+        reports.push(report);
+        runs.push(run);
+    }
+    let mut output = Writer::default();
+    match reports.first().and_then(|report| report.base_unit) {
+        Some(base) if cert.functional => {
+            output
+                .fixed(FUNCTIONAL_RANGE_OUTPUT_FORMAT)
+                .u32(base)
+                .bytes(b"retained-base-amounts");
+        }
+        None if !cert.functional => {
+            output.fixed(RANGE_OUTPUT_FORMAT);
+        }
+        _ => {
+            return Err(invalid(
+                "a range's valuation basis differs from its certificate",
+            ));
+        }
+    }
+    output.count(columns.len());
+    for (column, run) in columns.iter().zip(&runs) {
+        output.count(column.periods.len());
+        for period in column.periods {
+            output.bytes(period.as_bytes());
+        }
+        output.bytes(run);
+    }
+    if output.buf.len() > super::MAX_REPORT_BUNDLE_BYTES {
+        return Err(failed(
+            "bounded_input",
+            "consolidated output exceeds 64 MiB",
+        ));
+    }
+    Ok((reports, output.buf))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay(
     cert: &Certificate<'_>,
-    period: &str,
+    column: Column<'_>,
     units: &[u32],
     role_types: &BTreeMap<String, Vec<u8>>,
     book_bytes: &[u8],
@@ -608,7 +723,8 @@ pub(super) fn replay(
     {
         return Err(invalid("entity names and dimension identities disagree"));
     }
-    let (from, through) = schema.bounds(&[period.to_string()])?;
+    let period = column.label;
+    let (from, through) = schema.bounds(column.periods)?;
     let selected_units = if cert.functional {
         vec![spec.base]
     } else {
@@ -638,14 +754,24 @@ pub(super) fn replay(
         }
     }
     let history = controls(
-        &cert.book, &members, through, role_types, schema, envelopes, infos,
+        &cert.book,
+        &members,
+        (column.range && !column.is_month()).then_some(from),
+        through,
+        role_types,
+        schema,
+        envelopes,
+        infos,
     )?;
-    let declared = if matches!(cert.selection, super::Selection::DeclaredConsolidation(_)) {
+    let declared = if matches!(
+        cert.selection,
+        super::Selection::DeclaredConsolidation(_) | super::Selection::ConsolidationRange(_)
+    ) {
         declared::fold(
             &spec,
             &members,
             schema,
-            period,
+            column.periods,
             through,
             functional_amounts,
             envelopes,
@@ -698,7 +824,7 @@ pub(super) fn replay(
                     .ok_or_else(|| invalid("independently checked functional source is absent"))
             })
             .transpose()?;
-        let in_period = schema.entry_period(info, day)? == period;
+        let in_period = column.periods.contains(&schema.entry_period(info, day)?);
         let original = if in_period {
             statement::origin(index, envelopes, infos, &identities, &mut lineage)?
         } else {
@@ -830,6 +956,7 @@ pub(super) fn replay(
         statements::Fold::Stock,
         at,
         period,
+        column.periods,
         from,
         through,
         &selected_units,
@@ -840,6 +967,7 @@ pub(super) fn replay(
         statements::Fold::Activity,
         at,
         period,
+        column.periods,
         from,
         through,
         &selected_units,
@@ -926,7 +1054,8 @@ pub(super) fn replay(
         }
     }
     output.bytes(b"HalfEven").bytes(&run);
-    if cert.functional {
+    // A range column keeps the native run; replay_range frames the columns.
+    if cert.functional && !column.range {
         let mut wrapper = Writer::default();
         wrapper
             .fixed(FUNCTIONAL_OUTPUT_FORMAT)
@@ -1176,6 +1305,7 @@ impl GroupInputs<'_> {
                 fold,
                 at,
                 period,
+                &[period.to_string()],
                 coordinate.from,
                 coordinate.through,
                 &units,

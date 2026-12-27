@@ -884,6 +884,8 @@ impl ReadScope<'_> {
             | ReportSelection::FunctionalConsolidation { .. }
             | ReportSelection::DeclaredConsolidation { .. }
             | ReportSelection::DeclaredFunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidationRange(_)
+            | ReportSelection::DeclaredFunctionalConsolidationRange(_)
             | ReportSelection::DimensionTrialBalance { .. } => self.authority.whole_book(seq),
         };
         Ok(admitted.map(|()| seq))

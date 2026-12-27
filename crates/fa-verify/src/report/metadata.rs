@@ -1789,6 +1789,7 @@ impl Schema {
             | Selection::RegulatorySchedule(_)
             | Selection::Consolidation(_)
             | Selection::DeclaredConsolidation(_)
+            | Selection::ConsolidationRange(_)
             | Selection::OpenItems(_)
             | Selection::ExplainBalance { .. } => Err(failed(
                 "report_selector",

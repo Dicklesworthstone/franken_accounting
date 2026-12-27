@@ -242,7 +242,10 @@ struct RollForwardHeader {
 }
 
 fn non_downgraded_report_format(bytes: &[u8]) -> Option<&'static [u8]> {
-    const TAGS: [&[u8]; 15] = [
+    // Longest first: v1 is a prefix of every two-digit version.
+    const TAGS: [&[u8]; 17] = [
+        b"fa:report-certificate:v18",
+        b"fa:report-certificate:v17",
         b"fa:report-certificate:v15",
         b"fa:report-certificate:v14",
         b"fa:report-certificate:v13",

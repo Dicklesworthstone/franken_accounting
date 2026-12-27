@@ -617,6 +617,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 | crate::ReportSelection::FunctionalConsolidation { .. }
                 | crate::ReportSelection::DeclaredConsolidation { .. }
                 | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
+                | crate::ReportSelection::DeclaredConsolidationRange(_)
+                | crate::ReportSelection::DeclaredFunctionalConsolidationRange(_)
         );
         if certificate.book_id != self.context.book_id
             || !matches!(
@@ -629,6 +631,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReportSelection::FunctionalConsolidation { .. }
                     | crate::ReportSelection::DeclaredConsolidation { .. }
                     | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
+                    | crate::ReportSelection::DeclaredConsolidationRange(_)
+                    | crate::ReportSelection::DeclaredFunctionalConsolidationRange(_)
                     | crate::ReportSelection::DimensionTrialBalance { .. }
                     | crate::ReportSelection::Statement(_)
                     | crate::ReportSelection::CustomStatement(_)
@@ -1043,6 +1047,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 | crate::ReportSelection::FunctionalConsolidation { .. }
                 | crate::ReportSelection::DeclaredConsolidation { .. }
                 | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
+                | crate::ReportSelection::DeclaredConsolidationRange(_)
+                | crate::ReportSelection::DeclaredFunctionalConsolidationRange(_)
         );
         let registries = if requires_registry_closure
             || matches!(

@@ -379,6 +379,7 @@ pub(super) fn build(
     fold: Fold<'_>,
     at: (&[u8; 16], &[u8; 16], u64),
     period: &str,
+    periods: &[String],
     from: i32,
     through: i32,
     units: &[u32],
@@ -521,7 +522,13 @@ pub(super) fn build(
         units: units.to_vec(),
         columns: vec![statement::StatementColumn {
             label: period.into(),
-            periods: vec![period.into()],
+            // The balance sheet is named by its column; the income
+            // statement lists the periods it folds (a range's, fa-zynl).
+            periods: if activity {
+                periods.to_vec()
+            } else {
+                vec![period.into()]
+            },
             effective_from: activity.then_some(from),
             effective_through: through,
         }],

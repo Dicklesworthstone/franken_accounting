@@ -764,7 +764,35 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
     );
     assert!(consolidation.stdin.is_none());
     assert!(consolidate.invocation(&mcp, reg, &json!({})).is_err());
+    // fa-zynl: a fiscal year in place of the month, beside the year before.
+    let year = consolidate
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"for": "FY2026", "compare": "FY2025", "certify": true}),
+        )
+        .unwrap();
+    assert_eq!(year.argv[0], "consolidate");
+    assert!(year.argv.windows(2).any(|pair| pair == ["--for", "FY2026"]));
+    assert!(
+        year.argv
+            .windows(2)
+            .any(|pair| pair == ["--compare", "FY2025"])
+    );
+    assert!(year.argv.iter().any(|arg| arg == "--certify"));
+    assert!(!year.argv.iter().any(|arg| arg == "--period"));
+    let refused = consolidate
+        .invocation(&mcp, reg, &json!({"compare": "FY2025"}))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("`period` (one month) or `for`"),
+        "{refused:?}"
+    );
     let schema = consolidate.input_schema(&mcp, reg);
+    assert_eq!(
+        schema["oneOf"],
+        json!([{"required": ["period"]}, {"required": ["for"]}])
+    );
     assert_eq!(schema["properties"]["manifest"]["type"], json!("object"));
     assert!(schema["properties"].get("input_file").is_none());
     let inline = consolidate

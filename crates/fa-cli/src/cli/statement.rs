@@ -25,7 +25,7 @@ use super::{
     statement_render_fail, unit_format_specs, units_at_known_at, usage, write_rendering,
 };
 
-fn resolve_statement_selector(
+pub(crate) fn resolve_statement_selector(
     calendar: &fa_time::FiscalCalendar,
     raw: &str,
 ) -> Result<fa_time::ResolvedPeriodSelector, Fail> {
@@ -56,7 +56,7 @@ fn resolve_statement_selector(
 /// Resolve a `--for` or `--compare` selector against `calendar`. For a plain
 /// unknown single period code, fall back to `[raw]` so scope-caveat admission
 /// still runs before unknown-period lookup preserves Doctrine 8 ordering.
-pub(super) fn expand_statement_selector(
+pub(crate) fn expand_statement_selector(
     calendar: &fa_time::FiscalCalendar,
     raw: &str,
 ) -> Result<(Vec<String>, Option<String>), Fail> {

@@ -58,7 +58,9 @@ pub(super) fn profile(
     let read = || -> Result<Option<Profile>, fa_model::DecodeError> {
         let mut reader = Reader::new(certificate);
         let declared = certificate.starts_with(b"fa:report-certificate:v14")
-            || certificate.starts_with(b"fa:report-certificate:v15");
+            || certificate.starts_with(b"fa:report-certificate:v15")
+            || certificate.starts_with(b"fa:report-certificate:v17")
+            || certificate.starts_with(b"fa:report-certificate:v18");
         let format = if declared {
             reader.fixed::<25>("consolidation format")?.to_vec()
         } else {
@@ -69,6 +71,8 @@ pub(super) fn profile(
             b"fa:report-certificate:v7" => (true, "fa:functional-consolidation:v1", 5),
             b"fa:report-certificate:v14" => (false, "fa:consolidation:v1", 12),
             b"fa:report-certificate:v15" => (true, "fa:functional-consolidation:v1", 13),
+            b"fa:report-certificate:v17" => (false, "fa:consolidation:v2", 14),
+            b"fa:report-certificate:v18" => (true, "fa:functional-consolidation:v2", 15),
             _ => return Ok(None),
         };
         if reader.str(64, "scope")? != "fa-fold-over-prefix" {
@@ -84,6 +88,20 @@ pub(super) fn profile(
             || reader.str(128, "consolidation period")?.is_empty()
         {
             return Ok(None);
+        }
+        // A range (v17/v18, fa-zynl) lists its periods after its label, then
+        // an optional comparative label and periods.
+        if selector >= 14 {
+            let periods = |reader: &mut Reader<'_>| {
+                reader.list(240, "consolidation range periods", |reader| {
+                    reader.str(128, "consolidation range period").map(|_| ())
+                })
+            };
+            periods(&mut reader)?;
+            reader.opt("consolidation comparative range", |reader| {
+                reader.str(128, "consolidation comparative label")?;
+                periods(reader).map(|_| ())
+            })?;
         }
         // The optional time selection follows the framed native inputs and report output.
         // Walk their lengths without copying them; the facade already replayed the certificate.
@@ -117,7 +135,8 @@ pub(super) fn profile(
 }
 
 /// Package a replayed one-book consolidation with its exact historical inputs.
-/// Native v6/v14 carries six registries and no Rate documents. Functional v7/v15 adds
+/// Native v6/v14 (and the v17 range, fa-zynl) carries six registries and no
+/// Rate documents. Functional v7/v15 (and the v18 range) adds
 /// the FX registry and every authenticated Rate document its retained values
 /// consume. Both use major 3's BookSpec/rate closure; no new certificate format,
 /// rewritten output or inferred group membership is introduced.
@@ -134,7 +153,7 @@ pub fn assemble(
 ) -> Outcome<Bundle> {
     let Some(profile) = profile(certificate, journal, known_at) else {
         return Ok(Err(refused(
-            "portable consolidation requires this book's trunk v6/v14 native or v7/v15 functional certificate",
+            "portable consolidation requires this book's trunk v6/v14/v17 native or v7/v15/v18 functional certificate",
         )));
     };
     if let Some(frontier) = profile.instant_frontier {
@@ -170,7 +189,7 @@ pub fn assemble(
             .any(|(_, bytes)| bytes.len() > 1024 * 1024)
     {
         return Ok(Err(refused(
-            "portable consolidation requires its exact account-role and rounding registry closure: six bounded documents for native v6/v14, seven including FX laws for functional v7/v15",
+            "portable consolidation requires its exact account-role and rounding registry closure: six bounded documents for native v6/v14/v17, seven including FX laws for functional v7/v15/v18",
         )));
     }
     if book_spec.len() > MAX_FUNCTIONAL_BOOK_BYTES || !book_spec.starts_with(&2u16.to_le_bytes()) {

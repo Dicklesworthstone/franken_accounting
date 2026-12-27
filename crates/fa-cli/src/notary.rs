@@ -1715,6 +1715,16 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some(&digest),
             )?,
             (
+                ReportOutput::ConsolidationRange(report),
+                ReportSelection::DeclaredConsolidationRange(_)
+                | ReportSelection::DeclaredFunctionalConsolidationRange(_),
+            ) => crate::consolidate::render_consolidation_range(
+                &ctx.out,
+                &book,
+                report,
+                Some(&digest),
+            )?,
+            (
                 ReportOutput::DimensionTrialBalance(report),
                 ReportSelection::DimensionTrialBalance { selection, .. },
             ) => crate::cli::render_tagged_trial_balance(
@@ -2148,6 +2158,10 @@ pub(crate) fn certificate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         | ReportSelection::DeclaredConsolidation { period }
         | ReportSelection::DeclaredFunctionalConsolidation { period } => {
             ctx.out.effective(format!("period:{period}"));
+        }
+        ReportSelection::DeclaredConsolidationRange(range)
+        | ReportSelection::DeclaredFunctionalConsolidationRange(range) => {
+            ctx.out.effective(periods_selector(&range.current.periods));
         }
     }
     let digest = hex(artifact.digest());

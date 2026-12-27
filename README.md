@@ -97,6 +97,8 @@ fa verify entities --book ./books/acme --period FY2026-P03 --json
 fa consolidate --period FY2026-P03 --book ./books/acme --json
 # Certify it: fa replay C:<oid> re-executes the run byte for byte, and fa certificate status names what supersedes it.
 fa consolidate --period FY2026-P03 --certify --book ./books/acme --json
+# The group's year beside the year before (FY2026-Q1 or FY2026-P01..FY2026-P06 work too): each column its own run, the minority's share rounded once for it.
+fa consolidate --for FY2026 --compare FY2025 --book ./books/acme --json
 # Find entries by their description or leg memos, documents by their (extracted) text, and recorded findings by their narrative: one index rebuilt from the journal per query.
 fa search "office rent" --book ./books/acme --json
 # What changed since sequence 40: March balances then and now, and every entry recorded since, whatever date it carries.
@@ -4316,6 +4318,23 @@ chronological `history` array replays prior group periods to derive opening
 carries. Each historical manifest can select its own `ownership` bindings
 against its pinned group prefix. No manifest accepts asserted rates, opening
 balances or ownership percentages.
+
+A range of months reads the sum of their runs. Every month of the range but
+the last comes from `history`; the last is the manifest's own period:
+
+```bash
+fa consolidate --for FY2026-P01..FY2026-P12 --compare FY2025-P01..FY2025-P12 \
+  --input members.json --as-known-at <group-sequence> --book ./books/group --json
+```
+
+Each month is translated at its own rates, never again at one average. The
+income statement and its eliminations are the months' sums, so the minority's
+share is the sum of the monthly rounded shares; the balance sheet, equity and
+member details are the last month's, and `month_runs` names each month's run.
+A comparative's months come from `history` too. A fiscal year includes its
+adjustment period, which no member-book run selects, so name its months. A
+range is read-only: export, review, retention and certification each take one
+month.
 
 To keep the exact translated computation, add `--output translated.bin` to
 the host `fa consolidate --input` command. Export requires read and produce
