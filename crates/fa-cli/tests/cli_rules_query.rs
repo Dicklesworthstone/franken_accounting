@@ -430,8 +430,9 @@ fn a_rule_version_is_journaled_by_its_content_and_evaluates_from_the_journal() -
 /// to it from a date, writing nothing; two independent Human approvers
 /// approve its proposal; the commit journals the PolicyControl and the
 /// name's binding, which `fa rule list` reports. The planner's own approval,
-/// one approval alone, an activation at or before the name's last one and
-/// the version already in force are refused.
+/// one approval alone and the version already in force are refused. Another
+/// version from the same date or an earlier one is planned, and its plan names
+/// the activation it takes back (fa-w0nf).
 #[test]
 fn a_rule_version_is_activated_from_a_date_under_dual_control() -> std::io::Result<()> {
     let (book, _ev, dir) = envelope_book("canon-activate")?;
@@ -548,23 +549,34 @@ fn a_rule_version_is_activated_from_a_date_under_dual_control() -> std::io::Resu
         ("fee", "2026-04-01", v1.as_str())
     );
 
-    // Activations move forward: the same version again, and another
-    // version at or before the last date, are refused at planning.
-    for (digest, from) in [
-        (v1.as_str(), "2026-05-01"),
-        (v2.as_str(), "2026-04-01"),
-        (v2.as_str(), "2026-03-01"),
-    ] {
-        let (code, out) = plan_for(digest, from);
+    // The same version again, while it is in force, changes nothing.
+    for from in ["2026-04-01", "2026-05-01"] {
+        let (code, out) = plan_for(v1.as_str(), from);
         assert_eq!(
             (code, field(&out, "refusal_id")),
             (3, Some("FA-REF-196")),
-            "{digest} from {from}: {out}"
+            "from {from}: {out}"
+        );
+        assert!(
+            out.contains("already in force at this version from 2026-04-01"),
+            "from {from}: {out}"
         );
     }
-    // A later version from a later date plans.
-    let (code, out) = plan_for(v2.as_str(), "2026-05-01");
-    assert_eq!(code, 0, "{out}");
+    // Another version plans from any date. At or before the first one's date it
+    // takes that activation back; after it, the activation is only cut short.
+    for (from, displaces) in [("2026-03-01", 1), ("2026-04-01", 1), ("2026-05-01", 0)] {
+        let (code, out) = plan_for(v2.as_str(), from);
+        assert_eq!(code, 0, "from {from}: {out}");
+        let planned = doc(&out);
+        let displaced = arr(&planned, "displaces");
+        assert_eq!(displaced.len(), displaces, "from {from}: {out}");
+        for binding in displaced {
+            assert_eq!(
+                (text(binding, "effective_from"), text(binding, "ir_digest")),
+                ("2026-04-01", v1.as_str())
+            );
+        }
+    }
     // An unknown version is a usage error.
     let (code, out) = plan_for("0".repeat(64).as_str(), "2026-06-01");
     assert_eq!(code, 2, "{out}");
@@ -767,7 +779,8 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
         assert_eq!(code, 2, "{argv:?}\n{out}\n{err}");
         assert!(out.contains(needle), "{needle}: {out}");
     }
-    // A withdrawal takes effect after the activation it ends.
+    // A withdrawal cannot take back an activation that has derived an entry:
+    // it names the entry and the first date it can take effect from.
     refused(
         &[
             "rule",
@@ -781,7 +794,7 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
             "--json",
         ],
         (3, "FA-REF-196"),
-        &["strictly after"],
+        &[posted.as_str(), "can take effect from is 2026-03-02"],
     );
     assert_eq!(head(), before, "planning and refusals write nothing");
 
@@ -1018,6 +1031,11 @@ fn activated_rule_from(book: &Path, dir: &Path, name: &str, source: &str, from: 
 /// Plan `rule <argv>`, an activation or a withdrawal, and commit it under two
 /// approvals. The plan that was committed.
 fn approved_rule_change(book: &Path, dir: &Path, name: &str, argv: &[&str]) -> Json {
+    committed_rule_change(book, dir, name, argv).0
+}
+
+/// As [`approved_rule_change`]: the plan, and what its commit answered.
+fn committed_rule_change(book: &Path, dir: &Path, name: &str, argv: &[&str]) -> (Json, Json) {
     let ok = |args: &[&str]| -> String {
         let (code, out, err) = fa(Some(book), args);
         assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
@@ -1044,7 +1062,7 @@ fn approved_rule_change(book: &Path, dir: &Path, name: &str, argv: &[&str]) -> J
         )
     };
     let (a, b) = (approve("controller-a"), approve("controller-b"));
-    ok(&[
+    let committed = doc(&ok(&[
         "rule",
         argv[0],
         "--plan",
@@ -1054,8 +1072,8 @@ fn approved_rule_change(book: &Path, dir: &Path, name: &str, argv: &[&str]) -> J
         "--approval",
         &b,
         "--json",
-    ]);
-    planned
+    ]));
+    (planned, committed)
 }
 
 /// The warnings of a robot line.
@@ -1106,6 +1124,495 @@ fn sale_rule(version: u32, credit: &str) -> String {
     format!(
         "rule sale v{version} for event Sale {{\n  let net = event.resource(\"net\", \"USD\")\n  debit \"1000\" net\n  credit \"{credit}\" net\n}}"
     )
+}
+
+/// One binding of a plan's `displaces` or of `rule list`: its date, whether it
+/// is a withdrawal, and the version or the reason it names.
+fn binding_row(binding: &Json) -> (String, bool, String) {
+    let withdrawn = binding.get("withdrawn") == Some(&Json::Bool(true));
+    let says = if withdrawn { "reason" } else { "ir_digest" };
+    assert_eq!(text(binding, "rule"), "sale");
+    (
+        text(binding, "effective_from").to_string(),
+        withdrawn,
+        text(binding, says).to_string(),
+    )
+}
+
+/// fa-w0nf: a rule change dated 2062 by mistake is corrected by one dated
+/// 2026. The plan its approvers read lists what it takes back, the journal
+/// says so too, and the same change made again later is a change of its own.
+#[test]
+fn a_rule_plan_lists_the_bindings_it_displaces() -> std::io::Result<()> {
+    let (book, dir, v1) = sale_rule_book("rule-displaces", "4000")?;
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    let displaced = |plan: &Json| -> Vec<(String, bool, String)> {
+        arr(plan, "displaces").iter().map(binding_row).collect()
+    };
+    let row =
+        |from: &str, withdrawn: bool, says: &str| (from.to_string(), withdrawn, says.to_string());
+    let source = write(&dir, "sale-v2.rule", &sale_rule(2, "4100"));
+    let v2 = text_of(&ok(&["rule", "propose", &source, "--json"]), "ir_digest");
+    let planned = approved_rule_change(
+        &book,
+        &dir,
+        "mistyped",
+        &["activate", &v2, "--from", "2062-04-01"],
+    );
+    assert!(displaced(&planned).is_empty(), "{}", planned.render());
+
+    let corrected = ["activate", v2.as_str(), "--from", "2026-04-01"];
+    let mut line = vec!["rule"];
+    line.extend(corrected);
+    line.push("--dry-run");
+    let human = ok(&line);
+    for needle in [
+        "It takes back these recorded changes of the rule",
+        "  sale in force from 2062-04-01 at version",
+    ] {
+        assert!(human.contains(needle), "{needle}: {human}");
+    }
+    let (planned, committed) = committed_rule_change(&book, &dir, "corrected", &corrected);
+    assert_eq!(displaced(&planned), [row("2062-04-01", false, &v2)]);
+    let control = ok(&["entry", "show", text(&committed, "control_entry"), "--json"]);
+    assert!(
+        control.contains("takes back 1 recorded change(s) from 2062-04-01 on"),
+        "{control}"
+    );
+
+    // Paused, resumed on the same day, and paused again: the third change says
+    // what the first said, and it is not the first one's record.
+    let pause = [
+        "withdraw",
+        "sale",
+        "--from",
+        "2026-04-10",
+        "--reason",
+        "paused",
+    ];
+    let (planned, first) = committed_rule_change(&book, &dir, "pause", &pause);
+    assert!(displaced(&planned).is_empty(), "{}", planned.render());
+    let planned = approved_rule_change(
+        &book,
+        &dir,
+        "resume",
+        &["activate", &v2, "--from", "2026-04-10"],
+    );
+    assert_eq!(displaced(&planned), [row("2026-04-10", true, "paused")]);
+    let (planned, again) = committed_rule_change(&book, &dir, "pause-again", &pause);
+    assert_eq!(displaced(&planned), [row("2026-04-10", false, &v2)]);
+    assert_eq!(again.get("already_recorded"), Some(&Json::Bool(false)));
+    assert_ne!(text(&again, "control_entry"), text(&first, "control_entry"));
+
+    let listed = doc(&ok(&["rule", "list", "--json"]));
+    let bindings: Vec<_> = arr(&listed, "bindings").iter().map(binding_row).collect();
+    assert_eq!(
+        bindings,
+        [
+            row("2026-03-01", false, &v1),
+            row("2026-04-01", false, &v2),
+            row("2026-04-10", true, "paused"),
+        ]
+    );
+    let verified = doc(&ok(&["verify", "rules", "--json"]));
+    assert_eq!(
+        (int(&verified, "rules"), int(&verified, "changes")),
+        (Some(1), Some(6))
+    );
+    Ok(())
+}
+
+/// fa-w0nf: once its entry is reversed a version can be taken back. The entry
+/// does not come back afterwards; the refusal names the command that derives
+/// the event under the version in force now, and that command works.
+#[test]
+fn an_entry_of_a_rule_version_taken_back_does_not_come_back() -> std::io::Result<()> {
+    let (book, dir, _) = sale_rule_book("rule-revival", "4000")?;
+    let (code, derived) = derive_as(&book, "ann", &[]);
+    assert_eq!(code, 0, "{}", derived.render());
+    let entry = text(&arr(derived.get("data").unwrap(), "derived")[0], "vid").to_string();
+    let reverse = |target: &str| {
+        fa(
+            Some(&book),
+            &[
+                "reverse",
+                target,
+                "--reason",
+                "WrongAccount",
+                "--as",
+                "ann",
+                "--json",
+            ],
+        )
+    };
+    let (code, out, err) = reverse(&entry);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let reversal = text_of(&out, "vid");
+    let v2 = activated_rule(&book, &dir, "sale-v2", &sale_rule(2, "4100"));
+
+    let (code, out, err) = reverse(&reversal);
+    assert_eq!(
+        (code, field(&out, "refusal_id")),
+        (3, Some("FA-REF-196")),
+        "{out}\n{err}"
+    );
+    let refusal = doc(&out).get("refusal").cloned().unwrap();
+    let command = text(refusal.get("fix").unwrap(), "command").to_string();
+    assert!(
+        command.contains(&v2) && command.ends_with(&format!("--after-reversal {reversal}")),
+        "{command}"
+    );
+    let mut args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    args.extend(["--as", "ann", "--json"]);
+    let (code, out, err) = fa(Some(&book), &args);
+    assert_eq!(code, 0, "{command}\n{out}\n{err}");
+    let again = text_of(&out, "vid");
+    let shown = fa(Some(&book), &["entry", "show", &again, "--json"]);
+    assert!(shown.1.contains("40.00 USD"), "{}\n{}", shown.1, shown.2);
+
+    // A version that declares an input needs its value, so the command says
+    // where it goes.
+    let (code, out, err) = reverse(&again);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let reversal = text_of(&out, "vid");
+    let v3 = activated_rule(
+        &book,
+        &dir,
+        "sale-v3",
+        r#"rule sale v3 for event Sale {
+  inputs { booked: date }
+  let net = event.resource("net", "USD")
+  debit "1000" net
+  credit "4000" net
+  effective booked
+}"#,
+    );
+    let (code, out, err) = reverse(&reversal);
+    assert_eq!(code, 3, "{out}\n{err}");
+    let refusal = doc(&out).get("refusal").cloned().unwrap();
+    let fix = text(refusal.get("fix").unwrap(), "text");
+    assert!(
+        fix.contains(&format!("fa rule derive --rule {v3} --event "))
+            && fix.contains(&format!(
+                "--after-reversal {reversal} --input booked=<value>`"
+            )),
+        "{fix}"
+    );
+    let (code, out, err) = fa(Some(&book), &["verify", "book", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    Ok(())
+}
+
+/// fa-w0nf: the clock's reversal of an accrual says nothing against it. The
+/// activation the accrual was derived under stays on the timeline; it can be
+/// cut short.
+#[test]
+fn an_accrual_whose_reversal_is_posted_still_holds_its_activation() -> std::io::Result<()> {
+    let dir = tmp("rule-accrual-swept")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| fa(Some(&book), args);
+    let ok = |args: &[&str]| -> Json {
+        let (code, out, err) = run(args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        doc(&out)
+    };
+    ok(&[
+        "book",
+        "create",
+        "--name",
+        "Accrual Co",
+        "--time-zone",
+        "UTC",
+        "--opening-date",
+        "2026-01-01",
+        "--json",
+    ]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    ok(&["period", "open", "FY2026-P04", "--json"]);
+    let ev = source_doc(&dir, &book);
+    ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-RENT",
+        "--kind",
+        "accrual",
+        "--occurred-on",
+        "2026-03-31",
+        "--evidence",
+        &ev,
+        "--resource",
+        "rent:100.00 USD",
+        "--json",
+    ]);
+    let accrue = activated_rule(
+        &book,
+        &dir,
+        "accrue-rent",
+        r#"rule accrue_rent v1 for event Accrual produces Adjusting {
+  inputs { back: date }
+  let rent = event.resource("rent", "USD")
+  debit "6000" rent
+  credit "1000" rent
+  reverses back
+}"#,
+    );
+    let posted = ok(&[
+        "rule",
+        "derive",
+        "--rule",
+        &accrue,
+        "--event",
+        "EV-RENT",
+        "--input",
+        "back=2026-04-01",
+        "--json",
+    ]);
+    let swept = ok(&["sweep", "now", "--json"]);
+    assert_eq!(
+        int(&swept, "reversals_minted"),
+        Some(1),
+        "{}",
+        swept.render()
+    );
+
+    let withdraw = |from: &str| {
+        run(&[
+            "rule",
+            "withdraw",
+            "accrue_rent",
+            "--from",
+            from,
+            "--reason",
+            "the lease ended",
+            "--dry-run",
+            "--json",
+        ])
+    };
+    let (code, out, err) = withdraw("2026-03-01");
+    assert_eq!(
+        (code, field(&out, "refusal_id")),
+        (3, Some("FA-REF-196")),
+        "{out}\n{err}"
+    );
+    // An entry has one reversal, and the clock has made it. So the refusal does
+    // not send anybody to reverse the accrual.
+    for needle in [
+        text(&posted, "vid"),
+        "the first date this change can take effect from is 2026-03-02",
+        "its scheduled reversal is posted",
+    ] {
+        assert!(out.contains(needle), "{needle}: {out}");
+    }
+    assert!(!out.contains("reverse it first"), "{out}");
+    let withdrawal = [
+        "withdraw",
+        "accrue_rent",
+        "--from",
+        "2026-03-02",
+        "--reason",
+        "the lease ended",
+    ];
+    approved_rule_change(&book, &dir, "lease-ended", &withdrawal);
+
+    // The accrual's own version is out of force on its date now. The scheduled
+    // reversal can be undone all the same: the activation is still listed.
+    let accrual = ok(&["explain", "entry", text(&posted, "vid"), "--json"]);
+    let reversal = text(&arr(&accrual, "superseded_by")[0], "entry").to_string();
+    let undone = ok(&[
+        "reverse",
+        &reversal,
+        "--reason",
+        "Other",
+        "--description",
+        "the bill has still not come",
+        "--json",
+    ]);
+    assert_eq!(text(&undone, "target"), reversal);
+    Ok(())
+}
+
+/// fa-w0nf: a unit gets a new version once no rule posts the old one from then
+/// on. A change that takes the withdrawal back cannot reach past that day.
+#[test]
+fn a_rule_is_not_activated_past_the_version_of_its_unit() -> std::io::Result<()> {
+    let (book, _, dir) = envelope_book("rule-unit-version")?;
+    let run = |args: &[&str]| fa(Some(&book), args);
+    let ok = |args: &[&str]| {
+        let (code, out, err) = run(args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+    };
+    ok(&[
+        "unit",
+        "add",
+        "XAU",
+        "--scale",
+        "2",
+        "--kind",
+        "commodity",
+        "--json",
+    ]);
+    for (code, kind) in [("1300", "Asset"), ("4300", "Revenue")] {
+        let opened = write(
+            &dir,
+            &format!("{code}.json"),
+            &format!(r#"{{"code":"{code}","name":"Gold {kind}","type":"{kind}","unit":"XAU"}}"#),
+        );
+        ok(&["chart", "open", &opened, "--opened", "2026-01-01", "--json"]);
+    }
+    let gold = activated_rule(
+        &book,
+        &dir,
+        "gold-sale",
+        r#"rule gold_sale v1 for event Sale {
+  let metal = event.resource("metal", "XAU")
+  debit "1300" metal
+  credit "4300" metal
+}"#,
+    );
+    approved_rule_change(
+        &book,
+        &dir,
+        "gold-ends",
+        &[
+            "withdraw",
+            "gold_sale",
+            "--from",
+            "2026-04-01",
+            "--reason",
+            "the unit gets more digits",
+        ],
+    );
+    ok(&[
+        "unit",
+        "version",
+        "XAU",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--json",
+    ]);
+
+    let resume = ["activate", gold.as_str(), "--from", "2026-03-15"];
+    let mut line = vec!["rule"];
+    line.extend(resume);
+    line.extend(["--dry-run", "--json"]);
+    let (code, out, err) = run(&line);
+    assert_eq!(
+        (code, field(&out, "refusal_id")),
+        (3, Some("FA-REF-196")),
+        "{out}\n{err}"
+    );
+    for needle in ["was superseded on 2026-04-01", "--until"] {
+        assert!(out.contains(needle), "{needle}: {out}");
+    }
+    let mut to_the_end = resume.to_vec();
+    to_the_end.extend(["--until", "2026-03-31"]);
+    approved_rule_change(&book, &dir, "gold-to-the-end", &to_the_end);
+    Ok(())
+}
+
+/// fa-w0nf: which version is in force is a stored projection. Someone with the
+/// store and its keys who moves an activation by one day is found by `fa verify
+/// rules`, and so by `fa verify book`, from the recorded activations alone.
+#[test]
+fn verify_book_reports_a_rule_timeline_that_differs_from_its_controls() -> std::io::Result<()> {
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::types::Budget;
+    use fa_model::symbols::{property, relation};
+    use fgdb::{Database, DatabaseKeys, WriteBatch};
+    use fgdb_types::CanonicalScalar;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    let (book, _, digest) = sale_rule_book("rule-timeline-forged", "4000")?;
+    let rules = |book: &Path| -> (String, String) {
+        let (_, out, err) = fa(Some(book), &["verify", "book", "--json"]);
+        let line = out
+            .lines()
+            .find(|line| line.contains("\"event\":\"book_verification\""))
+            .unwrap_or_else(|| panic!("no verdict: {out}\n{err}"));
+        let verdict = robot_line(line).get("data").cloned().unwrap();
+        let rules = arr(&verdict, "targets")
+            .iter()
+            .find(|target| text(target, "target") == "rules")
+            .unwrap_or_else(|| panic!("rules were not verified: {out}"));
+        (
+            text(rules, "verdict").to_string(),
+            text(rules, "detail").to_string(),
+        )
+    };
+    assert_eq!(rules(&book).0, "pass");
+
+    let key_file = std::fs::read_to_string(book.join("book.keys"))?;
+    let keys: Vec<[u8; 32]> = key_file
+        .lines()
+        .map(|line| {
+            std::array::from_fn(|at| u8::from_str_radix(&line[2 * at..2 * at + 2], 16).unwrap())
+        })
+        .collect();
+    let [k_oid, namespace, dek] = keys[..] else {
+        panic!("a key file holds three keys");
+    };
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root);
+    let mut db = runtime
+        .block_on(Database::open(
+            &cx.commit(),
+            &book.join("store"),
+            DatabaseKeys::new(k_oid, DatabaseSecurityNamespaceId(namespace), dek),
+        ))
+        .unwrap();
+    let name = db
+        .vertices()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.labels.contains(&fa_model::symbols::label::RULE_NAME))
+        .expect("the activated rule's name");
+    let mut timeline = fa_journal::rows::bytes(&name, property::FA_PAYLOAD, "timeline").unwrap();
+    // The one binding ends the row: its first day, then the version.
+    let day = timeline.len() - 36;
+    assert_eq!(fa_journal::evidence::hex(&timeline[day + 4..]), digest);
+    timeline[day] -= 1;
+    let mut forged = WriteBatch::new(relation::IN_BOOK);
+    forged.set_vertex_property(
+        name.vid,
+        property::FA_PAYLOAD,
+        Some(CanonicalScalar::bytes(timeline).unwrap()),
+    );
+    runtime.block_on(db.write(&cx.commit(), forged)).unwrap();
+    drop(db);
+
+    let listed = doc(&fa(Some(&book), &["rule", "list", "--json"]).1);
+    assert_eq!(
+        text(&arr(&listed, "bindings")[0], "effective_from"),
+        "2026-02-28",
+        "the forged timeline is what the book answers with"
+    );
+    let (code, out, err) = fa(Some(&book), &["verify", "rules", "--json"]);
+    assert_eq!(code, 8, "{out}\n{err}");
+    let said = ["rule sale: at record", "2026-02-28", "2026-03-01"];
+    for needle in said {
+        assert!(out.contains(needle), "{needle}: {out}");
+    }
+    let (verdict, detail) = rules(&book);
+    assert_eq!(verdict, "fail");
+    assert!(detail.contains(said[0]), "{detail}");
+    assert_eq!(fa(Some(&book), &["verify", "book", "--json"]).0, 8);
+    Ok(())
 }
 
 /// `fa rule derive … --as who`: the exit code and the whole result line.
@@ -1277,11 +1784,13 @@ fn a_reversed_derivation_can_be_done_again_once_by_a_corrected_rule() -> std::io
     Ok(())
 }
 
-/// fa-r8zg.37: an account opened with a last day can end while a rule still
-/// posts to it. Deriving after that day is refused in the reader's terms, the
-/// rule and the account code, and nothing is written.
+/// fa-w0nf: a rule cannot be in force on a day one of its accounts is closed.
+/// Activating it without an end is refused in the reader's terms, with the
+/// account and its closing day; with the last day before that it is activated.
+/// An event after that day is refused as one of a rule that has ended, and
+/// nothing is written.
 #[test]
-fn a_deriving_refusal_names_the_rule_and_its_account() -> std::io::Result<()> {
+fn a_rule_ends_before_the_account_it_posts_to_closes() -> std::io::Result<()> {
     let (book, ev, dir) = envelope_book("canon-account-named")?;
     let run = |args: &[&str]| fa(Some(&book), args);
     let ok = |args: &[&str]| -> String {
@@ -1304,16 +1813,40 @@ fn a_deriving_refusal_names_the_rule_and_its_account() -> std::io::Result<()> {
         "2026-03-20",
         "--json",
     ]);
-    let digest = activated_rule(
-        &book,
+    let source = write(
         &dir,
-        "grant",
+        "grant.rule",
         r#"rule grant v1 for event Sale {
   let net = event.resource("net", "USD")
   debit "1000" net
   credit "4100" net
 }"#,
     );
+    let digest = text_of(&ok(&["rule", "propose", &source, "--json"]), "ir_digest");
+    let mut activation = vec!["activate", digest.as_str(), "--from", "2026-03-01"];
+    for until in [None, Some("2026-03-20")] {
+        let mut line = vec!["rule"];
+        line.extend(&activation);
+        if let Some(until) = until {
+            line.extend(["--until", until]);
+        }
+        line.extend(["--dry-run", "--json"]);
+        let (code, out, err) = run(&line);
+        assert_eq!(
+            (code, field(&out, "refusal_id")),
+            (3, Some("FA-REF-196")),
+            "{until:?}: {out}\n{err}"
+        );
+        for needle in [
+            "account `4100` (Grant income) is closed from 2026-03-20",
+            "--until",
+        ] {
+            assert!(out.contains(needle), "{until:?}, {needle}: {out}");
+        }
+        assert!(!out.contains("`1000`"), "only the account at fault: {out}");
+    }
+    activation.extend(["--until", "2026-03-19"]);
+    approved_rule_change(&book, &dir, "grant", &activation);
     for (code, day) in [("GRANT-1", "2026-03-12"), ("GRANT-2", "2026-03-25")] {
         ok(&[
             "event",
@@ -1349,13 +1882,9 @@ fn a_deriving_refusal_names_the_rule_and_its_account() -> std::io::Result<()> {
             (3, Some("FA-REF-196")),
             "{out}\n{err}"
         );
-        for needle in [
-            "rule grant v1 cannot post event GRANT-2 on 2026-03-25",
-            "account `4100` (Grant income) is not open on 2026-03-25",
-        ] {
+        for needle in ["grant", "ended on 2026-03-19", "2026-03-25"] {
             assert!(out.contains(needle), "{needle}: {out}");
         }
-        assert!(!out.contains("`1000`"), "only the account at fault: {out}");
     }
     assert_eq!(head(), before);
     Ok(())

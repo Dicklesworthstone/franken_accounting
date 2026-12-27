@@ -331,6 +331,7 @@ fn end_dated_activations_and_withdrawals_are_admitted_for_their_cited_version_on
         reason: "rate retired".into(),
         idempotency_key: b"cited-version-shape".to_vec(),
         description: open.description.clone(),
+        displaces: fa_journal::rule::RuleBindings::default(),
     };
     let stage = |entry: &fa_model::Entry| {
         let evid = fa_model::entry_vid(

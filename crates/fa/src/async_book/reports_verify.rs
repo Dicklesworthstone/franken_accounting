@@ -193,6 +193,22 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Rebuild every rule's timeline from its activations and withdrawals
+    /// recorded up to the head and compare it with the stored one (`fa verify
+    /// rules`; bead fa-w0nf). The head it was judged at comes first.
+    pub fn verify_rule_timelines(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<(CommitSeq, crate::rule::RuleTimelineVerification), BookError> {
+        let at = self.head(cx)?;
+        self.query(cx, |db, book| {
+            Ok((
+                at,
+                fa_journal::rule::verify_rule_timelines(db, cx, book, at)?,
+            ))
+        })
+    }
+
     /// [`fa_journal::outcome::document_claim::place_start`] at the head.
     pub(crate) fn document_place_start(
         &self,

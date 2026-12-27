@@ -1300,8 +1300,8 @@ fn automatic_rule_batch_refuses_omitted_or_reordered_active_rules_without_writes
 #[test]
 fn automatic_rule_batch_rolls_back_an_earlier_member_when_the_later_rule_refuses() {
     let mut h = harness();
-    // The later rule's account is open when the rule takes effect and has
-    // ended by the day of the event.
+    // The later rule's account may not go into credit, which only the event's
+    // amount shows: nothing about the rule itself is refused.
     let day = |month, day| DateDay::from_ymd(2026, month, day).unwrap();
     let ctx = h.ctx();
     let description = h.seal("open 6200", 0x62);
@@ -1318,10 +1318,14 @@ fn automatic_rule_batch_rolls_back_an_earlier_member_when_the_later_rule_refuses
                 is_leaf: true,
                 unit_policy: UnitPolicy::Single(h.usd),
                 parent_code: None,
-                limit: None,
+                limit: Some(BalanceLimit {
+                    lower: Some(0),
+                    upper: None,
+                    scope: LimitScope::Lifetime,
+                }),
             },
             day(1, 1),
-            Some(day(3, 10)),
+            None,
             PREPARER,
             day(1, 1),
             b"open-6200",
@@ -1331,7 +1335,7 @@ fn automatic_rule_batch_rolls_back_an_earlier_member_when_the_later_rule_refuses
         .unwrap()
         .unwrap();
     let alpha = automatic_rule(&mut h, "alpha_sale", "6000");
-    let omega = automatic_rule(&mut h, "omega_ended_account", "6200");
+    let omega = automatic_rule(&mut h, "omega_limited_account", "6200");
     let event = event(&mut h, "LATE-FAILURE", 4_000);
     let batch = automatic_batch(&h, &[&alpha, &omega], &event, b"atomic-late-failure");
     let capability = automatic_capability();
@@ -1347,6 +1351,7 @@ fn automatic_rule_batch_rolls_back_an_earlier_member_when_the_later_rule_refuses
     )
     .unwrap()
     .unwrap_err();
+    assert_eq!(refusal.code, code::AVAILABILITY_LOWER, "{refusal:?}");
     assert!(
         refusal.message.starts_with("batch member 1:"),
         "{refusal:?}"

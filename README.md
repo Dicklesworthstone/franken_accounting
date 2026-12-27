@@ -3803,6 +3803,8 @@ fa rule propose sale_with_tax.rule --book acme.fabook --json
 fa rule eval --rule <ir_digest> --event EV-1001 --input as_of=2026-03-31 --book acme.fabook --json
 fa rule activate <ir_digest> --from 2026-04-01 --dry-run --book acme.fabook --json   # then two approvers: fa approve --proposal <digest> --sign-key <key file>
 fa rule activate --plan <plan-bytes-file> --approval <vid> --approval <vid> --book acme.fabook --json
+# A date typed wrong is corrected by planning the activation again: the plan lists the later-dated changes it takes back (`displaces`), and an activation that has already derived a standing entry can be cut short but is never erased.
+fa verify rules --book acme.fabook --json   # rebuilds every rule's timeline from its recorded activations and withdrawals
 fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --book acme.fabook --json
 # In a book created with several legal entities, fa event record --entity <code> says which one the event happened to; the derived entry posts for it, so one rule serves them all.
 # Or rehearse one derivation, review its exact native plan, then commit it:

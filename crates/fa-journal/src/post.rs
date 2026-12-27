@@ -3522,6 +3522,22 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 break;
             }
         }
+        // 7d. Canon (plan §10.3): undoing the reversal of a rule-derived entry
+        //     makes it stand again, so the activation it was derived under must
+        //     still be on its name's timeline.
+        if !undo_applications
+            && let Some(refusal) = crate::rule::revival_refusal(
+                &txn,
+                db,
+                book,
+                &anc_entry.proposal,
+                anc_recorded_at,
+                target.vid,
+            )?
+        {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
         // Retain the original, source-bound application and its exact sign.
         // Native mirror checks below still precede the functional carrying
         // preflight, including the original allocated release's route proof.

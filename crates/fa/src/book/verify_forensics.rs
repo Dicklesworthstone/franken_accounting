@@ -167,6 +167,23 @@ impl Book {
         ))
     }
 
+    /// Rebuild every rule's timeline from its recorded activations and
+    /// withdrawals and compare it with the stored one (`fa verify rules`; bead
+    /// fa-w0nf), at the head it returns first. A difference is a finding,
+    /// never a repair.
+    pub fn verify_rule_timelines(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<(CommitSeq, crate::rule::RuleTimelineVerification)> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_rule_timelines(&scope.purposes))?,
+        ))
+    }
+
     /// Refold every limited account's `LimitCell` from the journal and
     /// compare it with the stored cell (`fa verify availability`, plan
     /// §5.4–5.5, Doctrine 8). Drift is a finding, never a repair.

@@ -2822,6 +2822,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
             "schedules",
             "assets",
             "accumulator",
+            "rules",
             "documents",
             "open-items",
             "availability",
@@ -2844,6 +2845,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     for event in [
         "projections_verified",
         "assets_verified",
+        "rules_verified",
         "documents_verified",
         "registers_verified",
         "functional_registers_verified",

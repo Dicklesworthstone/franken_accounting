@@ -47,10 +47,22 @@ pub use fa_canon::{
 pub use fa_journal::refusal::code::CANON_RULE;
 pub use fa_journal::rule::{
     RULE_ACTIVATION_PLAN_DOMAIN, RULE_WITHDRAWAL_PLAN_DOMAIN, RuleActivated, RuleActivationPlan,
-    RuleBatchInputs, RuleBinding, RuleBindings, RuleDerivation, RuleNameRow, RuleVersionRecorded,
-    RuleVersionRow, RuleVersionSpec, RuleWithdrawalPlan, RuleWithdrawn, derived_legs,
-    evaluation_refusal, rule_derived_proposal, rule_refusal,
+    RuleBatchInputs, RuleBinding, RuleBindings, RuleDerivation, RuleNameRow,
+    RuleTimelineVerification, RuleVersionRecorded, RuleVersionRow, RuleVersionSpec,
+    RuleWithdrawalPlan, RuleWithdrawn, derived_legs, evaluation_refusal, rule_derived_proposal,
+    rule_refusal,
 };
+
+/// What the journal's record of a rule change says of the changes it takes
+/// back; `None` when it takes back none.
+fn takes_back(displaces: &RuleBindings) -> Option<String> {
+    let first = displaces.0.first()?;
+    Some(format!(
+        "takes back {} recorded change(s) from {} on",
+        displaces.0.len(),
+        first.effective_from.render()
+    ))
+}
 
 /// Compile `source` against this book's registered units.
 pub fn compile_rule(context: &BookContext, source: &str) -> Result<CompiledRule, Refusal> {
@@ -277,15 +289,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         effective_from: DateDay,
         key: &[u8],
     ) -> Outcome<RuleActivationPlan> {
-        let description = self.seal_text(
-            cx,
-            &format!(
-                "activate rule version {} from {}",
-                fa_journal::evidence::hex(ir_digest),
-                effective_from.render()
-            ),
-        )?;
-        self.query(cx, |db, book| {
+        let text = format!(
+            "activate rule version {} from {}",
+            fa_journal::evidence::hex(ir_digest),
+            effective_from.render()
+        );
+        let description = self.seal_text(cx, &text)?;
+        let mut planned = self.query(cx, |db, book| {
             Ok(fa_journal::rule::plan_rule_activation(
                 db,
                 book,
@@ -295,6 +305,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 key,
                 description,
             )?)
+        })?;
+        if let Ok(plan) = &mut planned
+            && let Some(more) = takes_back(&plan.displaces)
+        {
+            plan.description = self.seal_text(cx, &format!("{text}; {more}"))?;
+        }
+        Ok(planned)
+    }
+
+    /// The record that last changed the timeline of the rule `name`, read
+    /// under the authority that plans the next change; `None` before its first
+    /// activation. No two changes of a name follow the same record.
+    pub fn rule_changed_at(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+    ) -> Outcome<Option<CommitSeq>> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) = fa_journal::rule::admit_rule_activation(db, book, capability)? {
+                return Ok(Err(refusal));
+            }
+            let head = db.frontier().map_err(fa_journal::KernelError::from)?;
+            Ok(Ok(
+                fa_journal::rule::rule_name_at(db, book, name, head)?.map(|(_, changed)| changed)
+            ))
         })
     }
 
@@ -331,16 +367,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         effective_until: DateDay,
         key: &[u8],
     ) -> Outcome<RuleActivationPlan> {
-        let description = self.seal_text(
-            cx,
-            &format!(
-                "activate rule version {} from {} through {}",
-                fa_journal::evidence::hex(ir_digest),
-                effective_from.render(),
-                effective_until.render()
-            ),
-        )?;
-        self.query(cx, |db, book| {
+        let text = format!(
+            "activate rule version {} from {} through {}",
+            fa_journal::evidence::hex(ir_digest),
+            effective_from.render(),
+            effective_until.render()
+        );
+        let description = self.seal_text(cx, &text)?;
+        let mut planned = self.query(cx, |db, book| {
             Ok(fa_journal::rule::plan_rule_activation_until(
                 db,
                 book,
@@ -351,7 +385,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 key,
                 description,
             )?)
-        })
+        })?;
+        if let Ok(plan) = &mut planned
+            && let Some(more) = takes_back(&plan.displaces)
+        {
+            plan.description = self.seal_text(cx, &format!("{text}; {more}"))?;
+        }
+        Ok(planned)
     }
 
     /// Plan taking `rule_name` out of force from `effective_from` for the
@@ -368,11 +408,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<RuleWithdrawalPlan> {
         // The control binds the reason by digest; the journal holds its words
         // here. The name stays out: with a long one the text would not fit.
-        let description = self.seal_text(
-            cx,
-            &format!("rule withdrawn from {}: {reason}", effective_from.render()),
-        )?;
-        self.query(cx, |db, book| {
+        let text = format!("rule withdrawn from {}: {reason}", effective_from.render());
+        let description = self.seal_text(cx, &text)?;
+        let mut planned = self.query(cx, |db, book| {
             Ok(fa_journal::rule::plan_rule_withdrawal(
                 db,
                 book,
@@ -383,7 +421,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 key,
                 description,
             )?)
-        })
+        })?;
+        if let Ok(plan) = &mut planned
+            && let Some(more) = takes_back(&plan.displaces)
+        {
+            plan.description = self.seal_text(cx, &format!("{text}; {more}"))?;
+        }
+        Ok(planned)
     }
 
     /// Commit a planned withdrawal under `capability` and the cited

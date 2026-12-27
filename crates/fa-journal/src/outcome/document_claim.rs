@@ -284,7 +284,7 @@ fn decode_claim_scalar(
 /// The kernel's own reversal of an accrual when its period is over. It ends
 /// the accrual's effect; it does not say the document was entered wrongly, so
 /// it empties no place, and undoing it fills none.
-fn is_scheduled_reversal(proposal: &EntryPayload) -> bool {
+pub(crate) fn is_scheduled_reversal(proposal: &EntryPayload) -> bool {
     proposal.supersession.iter().any(|link| {
         link.kind == SupersessionKind::Reverses
             && link.reason_code == fa_registry::reason_codes::SCHEDULED_ACCRUAL_REVERSAL

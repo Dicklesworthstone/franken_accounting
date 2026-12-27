@@ -685,6 +685,18 @@ impl Book {
         ))
     }
 
+    /// The record that last changed the timeline of the rule `name`, read
+    /// under the authority that plans the next change.
+    pub fn rule_changed_at(
+        &self,
+        capability: &fa_journal::Capability,
+        name: &str,
+    ) -> Outcome<Option<CommitSeq>> {
+        with_store!(&self.store, core => core.rule_changed_at(
+            &self.purposes(), capability, name,
+        ))
+    }
+
     /// The rule version addressed by `ir_digest` at `known_at`, if any.
     pub fn rule_version(
         &self,

@@ -798,22 +798,29 @@ pub fn is_cash_flow_policy_activation(entry: &Entry) -> bool {
 /// Other lifecycle transitions must not acquire its legacy retry exception.
 #[must_use]
 pub fn is_rule_activation(entry: &Entry) -> bool {
-    rule_version_transition(entry) == Some((0, crate::rule::ACTIVATED))
+    matches!(
+        rule_version_transition(entry),
+        Some((_, 0, crate::rule::ACTIVATED))
+    )
 }
 
 /// The dedicated rule writer takes exactly one immutable rule version out of
 /// force (bead fa-r8zg.37).
 #[must_use]
 pub fn is_rule_withdrawal(entry: &Entry) -> bool {
-    rule_version_transition(entry) == Some((crate::rule::ACTIVATED, crate::rule::WITHDRAWN))
+    matches!(
+        rule_version_transition(entry),
+        Some((_, crate::rule::ACTIVATED, crate::rule::WITHDRAWN))
+    )
 }
 
-/// The `(from, to)` states of a registered rule-version control, or `None`
-/// for any other entry. An open-ended activation's body digest is the version
-/// itself. An end-dated activation and a withdrawal bind more than the version
-/// in that digest, so each cites the version as its single proof; in every
-/// form the transition's object is that version's vertex in this book.
-fn rule_version_transition(entry: &Entry) -> Option<(u8, u8)> {
+/// The version a registered rule-version control moves and its `(from, to)`
+/// states, or `None` for any other entry. The body digest of an open-ended
+/// activation that displaces nothing is the version itself. Every other form
+/// binds more than the version in that digest, so it cites the version as its
+/// single proof; in every form the transition's object is that version's
+/// vertex in this book.
+pub(crate) fn rule_version_transition(entry: &Entry) -> Option<([u8; 32], u8, u8)> {
     use crate::rule::{ACTIVATED, WITHDRAWN};
     let proposal = &entry.proposal;
     let fa_model::EntryOrigin::Control {
@@ -846,7 +853,7 @@ fn rule_version_transition(entry: &Entry) -> Option<(u8, u8)> {
     (proposal.class == EntryClass::POLICY_CONTROL
         && entry.plan_certificate.is_none()
         && *object_ref == fa_model::rule_version_vid(proposal.book_id, version))
-    .then_some((*from, *to))
+    .then_some((*version, *from, *to))
 }
 
 fn normal_key_control(entry: &Entry, vid: VId) -> bool {

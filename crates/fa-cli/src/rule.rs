@@ -347,13 +347,13 @@ fn version_json(version: &RuleVersionRow) -> Json {
     ])
 }
 
-fn binding_json(name: &RuleNameRow) -> Vec<Json> {
-    name.bindings
+fn bindings_json(rule: &str, bindings: &RuleBindings) -> Vec<Json> {
+    bindings
         .0
         .iter()
         .map(|binding| {
             obj(vec![
-                ("rule", s(&name.name)),
+                ("rule", s(rule)),
                 ("effective_from", s(binding.effective_from.render())),
                 ("effective_until", day_json(binding.effective_until)),
                 (
@@ -374,13 +374,15 @@ fn binding_json(name: &RuleNameRow) -> Vec<Json> {
         .collect()
 }
 
-/// One line per activation or withdrawal of a rule name, in date order.
-fn binding_lines(name: &RuleNameRow) -> impl Iterator<Item = String> + '_ {
-    name.bindings.0.iter().map(|binding| {
+/// One line per activation or withdrawal of `rule`, in date order.
+fn binding_lines<'a>(
+    rule: &'a str,
+    bindings: &'a RuleBindings,
+) -> impl Iterator<Item = String> + 'a {
+    bindings.0.iter().map(move |binding| {
         if binding.withdrawn {
             format!(
-                "{} withdrawn from {}: {}",
-                name.name,
+                "{rule} withdrawn from {}: {}",
                 binding.effective_from.render(),
                 binding
                     .withdrawal_reason
@@ -389,13 +391,54 @@ fn binding_lines(name: &RuleNameRow) -> impl Iterator<Item = String> + '_ {
             )
         } else {
             format!(
-                "{} in force from {} at version {}",
-                name.name,
+                "{rule} in force from {} at version {}",
                 force_dates(binding.effective_from, binding.effective_until),
                 hex(&binding.ir_digest)
             )
         }
     })
+}
+
+/// The lines of a plan that takes back recorded changes of `rule`, for a
+/// person to read before they approve it; empty when it takes back none.
+fn takes_back(rule: &str, displaces: &RuleBindings) -> String {
+    if displaces.0.is_empty() {
+        return String::new();
+    }
+    let lines: String = binding_lines(rule, displaces)
+        .map(|line| format!("  {line}\n"))
+        .collect();
+    format!(
+        "It takes back these recorded changes of the rule, and its approvals cover that:\n{lines}"
+    )
+}
+
+/// The key of a planned rule change: `--key`, or the digest of what the
+/// change says and of the record that last changed the rule. So planning it
+/// again plans the same entry, and the same change after another one is a new
+/// entry.
+fn change_key(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    args: &Args,
+    rule: &str,
+    domain: &[u8],
+    says: &[&[u8]],
+) -> Result<String, Fail> {
+    if let Some(key) = args.flag("--key") {
+        return Ok(key.to_string());
+    }
+    let changed = book
+        .rule_changed_at(capability, rule)??
+        .map(|record| record.0.to_le_bytes());
+    let mut says = says.to_vec();
+    says.push(
+        changed
+            .as_ref()
+            .map(|record| record.as_slice())
+            .unwrap_or_default(),
+    );
+    Ok(hex(&fa_model::domain_digest(domain, &says)))
 }
 
 fn day_json(day: Option<DateDay>) -> Json {
@@ -469,33 +512,33 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .flag("--until")
         .map(|day| day_arg("--until", day))
         .transpose()?;
-    // The default key is the version and its dates (as a 64-hex digest, within
-    // the key bound), so planning the same activation again plans the same
-    // entry. An open-ended activation keeps the key it always had.
-    let key = args.flag("--key").map_or_else(
-        || {
-            let (from, until) = (from.0.to_le_bytes(), until.map(|day| day.0.to_le_bytes()));
-            hex(&match &until {
-                None => fa_model::domain_digest(b"fa-cli:rule-activate-key:v1", &[&digest, &from]),
-                Some(until) => fa_model::domain_digest(
-                    b"fa-cli:rule-activate-until-key:v1",
-                    &[&digest, &from, until],
-                ),
-            })
-        },
-        str::to_string,
-    );
     let capability = ctx.capability(args, &["rule_change"])?;
     let book = ctx
         .books
         .open_admitted(args, |book| admit_rule_change(&capability, book))?;
+    let rule = book.rule_to_activate(&capability, &digest)??;
+    let last_day = until.map(|day| day.0.to_le_bytes());
+    let key = change_key(
+        &book,
+        &capability,
+        args,
+        rule.name(),
+        b"fa-cli:rule-activate-key:v2",
+        &[
+            &digest,
+            &from.0.to_le_bytes(),
+            last_day
+                .as_ref()
+                .map(|day| day.as_slice())
+                .unwrap_or_default(),
+        ],
+    )?;
     let plan = match until {
         None => book.plan_rule_activation(&capability, &digest, from, key.as_bytes())??,
         Some(until) => {
             book.plan_rule_activation_until(&capability, &digest, from, until, key.as_bytes())??
         }
     };
-    let rule = book.rule_to_activate(&capability, &digest)??;
     let units = &book.context().units;
     let proposal = plan
         .proposal_digest(book.context())
@@ -512,6 +555,7 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             plan.rule_name
         ));
     }
+    let taken = takes_back(&plan.rule_name, &plan.displaces);
     ctx.out.at_book(&book)?;
     ctx.out.event(
         "rule_activation_plan",
@@ -520,6 +564,10 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("ir_digest", s(hex(&plan.ir_digest))),
             ("effective_from", s(plan.effective_from.render())),
             ("effective_until", day_json(plan.effective_until)),
+            (
+                "displaces",
+                Json::Arr(bindings_json(&plan.rule_name, &plan.displaces)),
+            ),
             ("authority", s(authority_posture(&rule))),
             ("authority_grants", authority_grants(&rule, units)),
             ("principal", s(format!("{:032x}", plan.principal_ref.0))),
@@ -528,11 +576,12 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("scope", s("rule-activation-proposal")),
         ],
         &format!(
-            "planned activating rule {} at version {} from {}; nothing was written. {} Two approvers who are not the planner approve proposal {} (`fa approve --proposal {} --sign-key <key file>`); commit with `fa rule activate --plan <file|-> --approval <vid> --approval <vid>`.\nCanonical rule activation plan bytes (hex):\n{encoded}",
+            "planned activating rule {} at version {} from {}; nothing was written. {}{}{taken}Two approvers who are not the planner approve proposal {} (`fa approve --proposal {} --sign-key <key file>`); commit with `fa rule activate --plan <file|-> --approval <vid> --approval <vid>`.\nCanonical rule activation plan bytes (hex):\n{encoded}",
             plan.rule_name,
             hex(&plan.ir_digest),
             force_dates(plan.effective_from, plan.effective_until),
             authority_sentence(&rule, units),
+            if taken.is_empty() { " " } else { "\n" },
             hex(&proposal),
             hex(&proposal)
         ),
@@ -682,14 +731,12 @@ struct WithdrawalGap {
 
 /// The last date a rule name is in force, when its timeline has an end.
 fn last_date(bindings: &RuleBindings) -> Option<DateDay> {
-    match bindings.0.as_slice() {
-        [.., ended, last] if last.withdrawn => {
-            let eve = last.effective_from.pred().ok()?;
-            Some(ended.effective_until.map_or(eve, |until| until.min(eve)))
-        }
-        [.., last] => last.effective_until,
-        [] => None,
-    }
+    let last = bindings.0.iter().rposition(|binding| !binding.withdrawn)?;
+    let (ended, after) = bindings.0.get(last..)?.split_first()?;
+    let eve = after
+        .first()
+        .and_then(|withdrawal| withdrawal.effective_from.pred().ok());
+    ended.effective_until.into_iter().chain(eve).min()
 }
 
 fn withdrawal_gap(
@@ -707,36 +754,40 @@ fn withdrawal_gap(
     let kind = *kinds
         .get(&plan.ir_digest)
         .ok_or_else(|| Fail::Internal("the withdrawn rule version is not in this book".into()))?;
-    let others_on = |day: DateDay| {
+    let reads = |name: &RuleNameRow, kind: fa_model::EventKind, day: DateDay| {
+        name.bindings
+            .in_force(day)
+            .is_some_and(|digest| kinds.get(&digest) == Some(&kind))
+    };
+    let others_on = |kind: fa_model::EventKind, day: DateDay| {
         names
             .iter()
-            .filter(|name| name.name != plan.rule_name)
-            .filter(|name| {
-                name.bindings
-                    .in_force(day)
-                    .is_some_and(|digest| kinds.get(&digest) == Some(&kind))
-            })
+            .filter(|name| name.name != plan.rule_name && reads(name, kind, day))
             .map(|name| (name.name.clone(), last_date(&name.bindings)))
             .collect::<Vec<_>>()
     };
+    // The version in force on an event's own date decides whether the rule
+    // covers it: a later one, taken back as well, may read another kind.
     let withdrawn = names.iter().find(|name| name.name == plan.rule_name);
-    let mut events: Vec<(String, DateDay)> = rea
+    let losing: Vec<_> = rea
         .events
         .values()
         .map(|event| &event.spec)
-        .filter(|event| event.kind == kind && event.occurred_on >= plan.effective_from)
         .filter(|event| {
-            withdrawn.is_some_and(|name| name.bindings.in_force(event.occurred_on).is_some())
+            event.occurred_on >= plan.effective_from
+                && withdrawn.is_some_and(|name| reads(name, event.kind, event.occurred_on))
         })
+        .collect();
+    let mut events: Vec<(String, DateDay)> = losing
+        .iter()
+        .filter(|event| others_on(event.kind, event.occurred_on).is_empty())
         .map(|event| (event.code.clone(), event.occurred_on))
         .collect();
-    let losing = events.len();
-    events.retain(|(_, day)| others_on(*day).is_empty());
     events.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(WithdrawalGap {
         kind,
-        covered_by: others_on(plan.effective_from),
-        losing,
+        covered_by: others_on(kind, plan.effective_from),
+        losing: losing.len(),
         events,
     })
 }
@@ -802,22 +853,20 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let from = day_arg("--from", from)?;
     let reason = args.require("--reason", "why the rule leaves force")?;
-    // As for an activation: the same withdrawal planned again is one entry.
-    let key = args.flag("--key").map_or_else(
-        || {
-            hex(&fa_model::domain_digest(
-                b"fa-cli:rule-withdraw-key:v1",
-                &[name.as_bytes(), &from.0.to_le_bytes(), reason.as_bytes()],
-            ))
-        },
-        str::to_string,
-    );
     // The plan reports the events it leaves without a rule, so planning
     // reads the book's events as well as its rules.
     let capability = ctx.capability(args, &["rule_change", "read"])?;
     let book = ctx
         .books
         .open_admitted(args, |book| admit_rule_change(&capability, book))?;
+    let key = change_key(
+        &book,
+        &capability,
+        args,
+        name,
+        b"fa-cli:rule-withdraw-key:v2",
+        &[name.as_bytes(), &from.0.to_le_bytes(), reason.as_bytes()],
+    )?;
     let plan = book.plan_rule_withdrawal(&capability, name, from, reason, key.as_bytes())??;
     let gap = withdrawal_gap(&book, &capability, &plan)?;
     let proposal = plan
@@ -829,6 +878,7 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     save_plan(&ctx.files, args, &bytes, "rule withdrawal plan")?;
     let encoded = hex(&bytes);
     let effect = withdrawal_effect(&plan.rule_name, &gap);
+    let taken = takes_back(&plan.rule_name, &plan.displaces);
     ctx.out.at_book(&book)?;
     ctx.out.event(
         "rule_withdrawal_plan",
@@ -838,6 +888,10 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("event_kind", s(gap.kind.name())),
             ("effective_from", s(plan.effective_from.render())),
             ("reason", s(&plan.reason)),
+            (
+                "displaces",
+                Json::Arr(bindings_json(&plan.rule_name, &plan.displaces)),
+            ),
             (
                 "covered_by",
                 strings(gap.covered_by.iter().map(|(name, _)| name)),
@@ -866,7 +920,7 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("scope", s("rule-withdrawal-proposal")),
         ],
         &format!(
-            "planned withdrawing rule {} (version {}) from {}: {}; nothing was written.\n{effect}\nTwo approvers who are not the planner approve proposal {} (`fa approve --proposal {} --sign-key <key file>`); commit with `{COMMIT_WITHDRAWAL}`.\nCanonical rule withdrawal plan bytes (hex):\n{encoded}",
+            "planned withdrawing rule {} (version {}) from {}: {}; nothing was written.\n{effect}\n{taken}Two approvers who are not the planner approve proposal {} (`fa approve --proposal {} --sign-key <key file>`); commit with `{COMMIT_WITHDRAWAL}`.\nCanonical rule withdrawal plan bytes (hex):\n{encoded}",
             plan.rule_name,
             hex(&plan.ir_digest),
             plan.effective_from.render(),
@@ -1534,7 +1588,12 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             (
                 "bindings",
-                Json::Arr(names.iter().flat_map(binding_json).collect()),
+                Json::Arr(
+                    names
+                        .iter()
+                        .flat_map(|name| bindings_json(&name.name, &name.bindings))
+                        .collect(),
+                ),
             ),
         ],
         &if human.is_empty() {
@@ -1542,7 +1601,11 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             human
                 .into_iter()
-                .chain(names.iter().flat_map(binding_lines))
+                .chain(
+                    names
+                        .iter()
+                        .flat_map(|name| binding_lines(&name.name, &name.bindings)),
+                )
                 .collect::<Vec<_>>()
                 .join("\n")
         },

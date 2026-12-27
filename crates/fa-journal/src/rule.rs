@@ -683,19 +683,32 @@ pub(crate) fn validate_control(canonical_bytes: &[u8]) -> Result<(), KernelError
 /// The plan file of a rule activation: `"fa:rule-activate" ‖ u16 version ‖
 /// [32] ir_digest ‖ str name ‖ u128 principal ‖ i32 effective_from ‖ bytes
 /// key ‖ erasable description` (v1), or with an optional inclusive
-/// `effective_until` end date appended (v2, bead fa-r8zg.37).
+/// `effective_until` end date appended (v2, bead fa-r8zg.37), or with an
+/// optional end date and the encoded bindings the activation displaces
+/// appended (v3, bead fa-w0nf).
 pub const RULE_ACTIVATION_PLAN_DOMAIN: &[u8; 16] = b"fa:rule-activate";
+/// The plan file of a rule withdrawal; its v2 appends the encoded bindings
+/// the withdrawal displaces (bead fa-w0nf).
 pub const RULE_WITHDRAWAL_PLAN_DOMAIN: &[u8; 16] = b"fa:rule-withdraw";
 const ACTIVATION_PLAN_VERSION: u16 = 1;
 const ACTIVATION_PLAN_VERSION_V2: u16 = 2;
+const ACTIVATION_PLAN_VERSION_V3: u16 = 3;
 const WITHDRAWAL_PLAN_VERSION: u16 = 1;
+const WITHDRAWAL_PLAN_VERSION_V2: u16 = 2;
 const ACTIVATION_KEY_DOMAIN: &[u8] = b"fa:rule-activation-key:v1";
 const ACTIVATION_RANGE_DIGEST_DOMAIN: &[u8] = b"fa:rule-activation-range:v2";
+const ACTIVATION_DISPLACING_DOMAIN: &[u8] = b"fa:rule-activation-displacing:v1";
 const WITHDRAWAL_KEY_DOMAIN: &[u8] = b"fa:rule-withdrawal-key:v1";
 const WITHDRAWAL_BODY_DOMAIN: &[u8] = b"fa:rule-withdrawal-body:v1";
+const WITHDRAWAL_DISPLACING_DOMAIN: &[u8] = b"fa:rule-withdrawal-displacing:v1";
+const BINDING_DIGEST_DOMAIN: &[u8] = b"fa:rule-binding-digest:v1";
+const BINDINGS_DIGEST_DOMAIN: &[u8] = b"fa:rule-bindings-digest:v1";
 const BINDINGS_FORMAT: &[u8] = b"fa:rule-bindings:v1";
 const BINDINGS_FORMAT_V2: &[u8] = b"fa:rule-bindings:v2";
 const MAX_BINDINGS: usize = 4096;
+/// A plan carries at most the timeline a name can have, which is one stored
+/// row, and the engine stores no row above 16 KiB.
+const MAX_DISPLACED_BYTES: usize = 16 * 1024;
 /// The `LifecycleTransition` state an activation journals on its version.
 pub(crate) const ACTIVATED: u8 = 1;
 /// The `LifecycleTransition` state a withdrawal journals on the version it
@@ -720,26 +733,52 @@ pub struct RuleBinding {
 /// that binding is neither a withdrawal nor expired past its inclusive
 /// `effective_until`. Before the first binding there is none. The `RuleName`
 /// vertex carries them, a projection of the name's activation and withdrawal
-/// controls in recorded order.
+/// controls in recorded order: a change displaces every binding that would
+/// begin on or after its own date (bead fa-w0nf), so on any date the change
+/// recorded last among those effective by then decides.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleBindings(pub Vec<RuleBinding>);
 
 impl RuleBindings {
+    /// The bindings that begin before `day`, and those a change from `day`
+    /// displaces.
+    fn split_at_day(&self, day: DateDay) -> (&[RuleBinding], &[RuleBinding]) {
+        self.0.split_at(
+            self.0
+                .partition_point(|binding| binding.effective_from < day),
+        )
+    }
+
+    /// The bindings a change from `day` displaces: every one that would begin
+    /// on or after it.
+    #[must_use]
+    pub fn displaced_from(&self, day: DateDay) -> &[RuleBinding] {
+        self.split_at_day(day).1
+    }
+
+    /// The timeline once `change` is recorded.
+    fn changed_by(&self, change: RuleBinding) -> Self {
+        let mut bindings = self.split_at_day(change.effective_from).0.to_vec();
+        bindings.push(change);
+        Self(bindings)
+    }
+
     /// The version in force on `day`, if any.
     #[must_use]
     pub fn in_force(&self, day: DateDay) -> Option<[u8; 32]> {
-        let binding = self
-            .0
+        self.activation_covering(day)
+            .map(|binding| binding.ir_digest)
+    }
+
+    /// The activation that puts a version in force on `day`, if any.
+    fn activation_covering(&self, day: DateDay) -> Option<&RuleBinding> {
+        self.0
             .iter()
             .rev()
-            .find(|binding| binding.effective_from <= day)?;
-        if binding.withdrawn {
-            return None;
-        }
-        if binding.effective_until.is_some_and(|until| day > until) {
-            return None;
-        }
-        Some(binding.ir_digest)
+            .find(|binding| binding.effective_from <= day)
+            .filter(|binding| {
+                !binding.withdrawn && binding.effective_until.is_none_or(|until| day <= until)
+            })
     }
 
     /// Why an activated name has no version in force on `day`: the version
@@ -748,25 +787,34 @@ impl RuleBindings {
     /// `day`, or none was activated by then.
     #[must_use]
     pub fn lapsed(&self, day: DateDay) -> Option<([u8; 32], String)> {
-        let at = self
-            .0
-            .iter()
-            .rposition(|binding| binding.effective_from <= day)?;
-        let (earlier, binding) = (self.0.get(..at)?, self.0.get(at)?);
-        if binding.withdrawn {
-            let left = earlier.iter().rev().find(|binding| !binding.withdrawn)?;
-            let reason = binding
-                .withdrawal_reason
-                .as_deref()
-                .unwrap_or("unspecified");
-            let from = binding.effective_from.render();
-            return Some((
-                left.ir_digest,
-                format!("withdrawn from {from} (reason: {reason})"),
-            ));
+        let started = self.0.get(
+            ..self
+                .0
+                .partition_point(|binding| binding.effective_from <= day),
+        )?;
+        let at = started.iter().rposition(|binding| !binding.withdrawn)?;
+        let left = started.get(at)?;
+        // Only the first withdrawal after it took it out of force; another one
+        // found the name out of force already, and so did one after its end.
+        let withdrawal = started.get(at.saturating_add(1));
+        if let Some(until) = left.effective_until
+            && day > until
+            && withdrawal.is_none_or(|withdrawal| withdrawal.effective_from > until)
+        {
+            return Some((left.ir_digest, format!("ended on {}", until.render())));
         }
-        let until = binding.effective_until.filter(|until| day > *until)?;
-        Some((binding.ir_digest, format!("ended on {}", until.render())))
+        let withdrawal = withdrawal?;
+        let reason = withdrawal
+            .withdrawal_reason
+            .as_deref()
+            .unwrap_or("unspecified");
+        Some((
+            left.ir_digest,
+            format!(
+                "withdrawn from {} (reason: {reason})",
+                withdrawal.effective_from.render()
+            ),
+        ))
     }
 
     /// Every non-withdrawn activation binding that remains in force on at
@@ -928,6 +976,188 @@ pub fn rule_names_at<V: Vfs + Clone>(
     }
     names.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(names)
+}
+
+/// The rule name `name` at `at` and the record that last changed it; `None`
+/// before its first activation.
+pub fn rule_name_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    at: CommitSeq,
+) -> Result<Option<(RuleNameRow, CommitSeq)>, KernelError> {
+    let Some(row) = db.vertex_at(rule_name_vid(book.book_id, name), at)? else {
+        return Ok(None);
+    };
+    let found = RuleNameRow::decode(&row)?
+        .filter(|found| found.name == name)
+        .ok_or_else(|| corrupt("a rule name address holds another vertex"))?;
+    Ok(Some((found, row.created_at)))
+}
+
+/// What [`verify_rule_timelines`] rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTimelineVerification {
+    pub names: usize,
+    pub changes: usize,
+}
+
+/// Rebuild every rule name's timeline from the activations and withdrawals
+/// recorded up to `at`, and prove each stored timeline equals the rebuilt one,
+/// at `at` and at the record of every change (FA-INV-04). A change's control
+/// binds what it says and what it displaces by digest, so a stored timeline
+/// that says anything else differs. Nothing but a change writes a timeline:
+/// one written at any other record is found even when a later write put the
+/// right one back.
+pub fn verify_rule_timelines<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+) -> Result<RuleTimelineVerification, KernelError> {
+    let mut stored: BTreeMap<String, (RuleBindings, CommitSeq)> = BTreeMap::new();
+    let mut controls = Vec::new();
+    for row in crate::op_witness::vertices_at(db, at)? {
+        if let Some(name) = RuleNameRow::decode(&row)? {
+            if name.vid != rule_name_vid(book.book_id, &name.name) {
+                return Err(corrupt("a rule name is stored at another name's address"));
+            }
+            stored.insert(name.name, (name.bindings, row.created_at));
+        } else if crate::entry_storage::has_class_mirror(&row, EntryClass::POLICY_CONTROL)
+            && let Some((entry, recorded)) = crate::post::read_entry_at(db, row.vid, at)?
+            && let EntryOrigin::Control {
+                control_kind: ControlKind::RULE_ACTIVATION,
+                spec_body_digest,
+            } = entry.proposal.origin
+        {
+            controls.push((recorded, row.vid, entry, spec_body_digest));
+        }
+    }
+    controls.sort_by_key(|(recorded, vid, ..)| (*recorded, *vid));
+
+    let mut names: BTreeMap<[u8; 32], String> = BTreeMap::new();
+    let mut rebuilt: BTreeMap<String, (RuleBindings, Option<CommitSeq>)> = BTreeMap::new();
+    for (recorded, vid, entry, body) in &controls {
+        cx.query()
+            .checkpoint()
+            .map_err(WriteTxnError::Interrupted)?;
+        let (version, _, to) = crate::outcome::rule_version_transition(entry)
+            .ok_or_else(|| corrupt(format!("rule change {:032x} changes no rule", vid.0)))?;
+        let name = match names.get(&version) {
+            Some(name) => name.clone(),
+            None => {
+                let name = rule_version_at(db, book, &version, *recorded)?
+                    .ok_or_else(|| corrupt("a rule change names a version the book does not hold"))?
+                    .rule
+                    .name()
+                    .to_string();
+                names.insert(version, name.clone());
+                name
+            }
+        };
+        let stored_at = |at: CommitSeq| -> Result<(RuleBindings, Option<CommitSeq>), KernelError> {
+            Ok(rule_name_at(db, book, &name, at)?
+                .map(|(row, written)| (row.bindings, Some(written)))
+                .unwrap_or_default())
+        };
+        let (timeline, last_change) = rebuilt.entry(name.clone()).or_default();
+        let (_, before) = stored_at(CommitSeq(recorded.0.saturating_sub(1)))?;
+        if before != *last_change {
+            return Err(unrecorded_write(&name, before));
+        }
+        *last_change = Some(*recorded);
+        let (written, _) = stored_at(*recorded)?;
+        let day = entry.proposal.effective_date;
+        // The control names its day, its version and which of the two changes
+        // it is. A withdrawal's reason and an activation's end date stand only
+        // in the binding it wrote, and its body digest vouches for them.
+        let change = written.0.last().filter(|change| {
+            change.effective_from == day
+                && change.withdrawn == (to == WITHDRAWN)
+                && (change.withdrawn || change.ir_digest == version)
+                && change_digest(&name, &version, change, timeline.displaced_from(day)) == *body
+        });
+        let Some(change) = change else {
+            return Err(corrupt(format!(
+                "rule {name}: record {} changed its timeline from {}, and the timeline stored with it does not say what that change says",
+                recorded.0,
+                day.render()
+            )));
+        };
+        *timeline = timeline.changed_by(change.clone());
+        if *timeline != written {
+            return Err(timeline_difference(&name, *recorded, &written, timeline));
+        }
+    }
+    for name in stored.keys().chain(rebuilt.keys()) {
+        let none = RuleBindings::default();
+        let (says, written) = stored
+            .get(name)
+            .map_or((&none, None), |(bindings, written)| {
+                (bindings, Some(*written))
+            });
+        let (gives, last_change) = rebuilt
+            .get(name)
+            .map_or((&none, None), |(bindings, last)| (bindings, *last));
+        if says != gives {
+            return Err(timeline_difference(name, at, says, gives));
+        }
+        if written != last_change {
+            return Err(unrecorded_write(name, written));
+        }
+    }
+    Ok(RuleTimelineVerification {
+        names: rebuilt.len(),
+        changes: controls.len(),
+    })
+}
+
+/// A timeline of `name` that no recorded change wrote: last written at
+/// `written`, or gone.
+fn unrecorded_write(name: &str, written: Option<CommitSeq>) -> KernelError {
+    corrupt(match written {
+        Some(at) => format!(
+            "rule {name}: its timeline was written at record {}, and no activation or withdrawal of the rule was recorded there",
+            at.0
+        ),
+        None => format!("rule {name}: its timeline is gone, and its recorded changes are not"),
+    })
+}
+
+/// The first point where the timeline stored for `name` at `at` differs from
+/// the one its recorded changes give.
+fn timeline_difference(
+    name: &str,
+    at: CommitSeq,
+    stored: &RuleBindings,
+    rebuilt: &RuleBindings,
+) -> KernelError {
+    let first = stored
+        .0
+        .iter()
+        .zip(&rebuilt.0)
+        .take_while(|(says, gives)| says == gives)
+        .count();
+    let describe = |bindings: &RuleBindings| match bindings.0.get(first) {
+        None => "nothing more".to_string(),
+        Some(binding) if binding.withdrawn => {
+            format!("withdrawn from {}", binding.effective_from.render())
+        }
+        Some(binding) => format!(
+            "version {} from {}{}",
+            crate::evidence::hex(&binding.ir_digest),
+            binding.effective_from.render(),
+            binding
+                .effective_until
+                .map_or_else(String::new, |until| format!(" through {}", until.render()))
+        ),
+    };
+    corrupt(format!(
+        "rule {name}: at record {} its stored timeline differs from its recorded activations and withdrawals; after {first} equal change(s) it says {}, and they give {}",
+        at.0,
+        describe(stored),
+        describe(rebuilt)
+    ))
 }
 
 /// The complete rule population selected for one automatic event derivation.
@@ -1472,9 +1702,80 @@ fn automatic_versions_for_event_at<V: Vfs + Clone>(
     Ok(Ok((versions, without_entry, lapsed)))
 }
 
+/// Identifies `bindings`: every one with all it says, in order.
+fn bindings_digest(bindings: &[RuleBinding]) -> [u8; 32] {
+    let each: Vec<[u8; 32]> = bindings
+        .iter()
+        .map(|binding| {
+            let until = binding.effective_until.map(|day| day.0.to_le_bytes());
+            domain_digest(
+                BINDING_DIGEST_DOMAIN,
+                &[
+                    &binding.effective_from.0.to_le_bytes(),
+                    until.as_ref().map_or(&[][..], |day| day.as_slice()),
+                    &binding.ir_digest,
+                    &[u8::from(binding.withdrawn)],
+                    binding
+                        .withdrawal_reason
+                        .as_deref()
+                        .unwrap_or_default()
+                        .as_bytes(),
+                ],
+            )
+        })
+        .collect();
+    let parts: Vec<&[u8]> = each.iter().map(|digest| digest.as_slice()).collect();
+    domain_digest(BINDINGS_DIGEST_DOMAIN, &parts)
+}
+
+/// The body digest of the control that records `change` for the rule `name`,
+/// taking back `displaced`: what approvals bind of a change beyond the
+/// control's own fields. `version` is the one it activates or takes out of
+/// force. An open-ended activation that displaces nothing is its version.
+fn change_digest(
+    name: &str,
+    version: &[u8; 32],
+    change: &RuleBinding,
+    displaced: &[RuleBinding],
+) -> [u8; 32] {
+    let from = change.effective_from.0.to_le_bytes();
+    let until = change.effective_until.map(|day| day.0.to_le_bytes());
+    let until = until.as_ref().map(|day| day.as_slice());
+    let taken_back = bindings_digest(displaced);
+    if change.withdrawn {
+        let reason = change
+            .withdrawal_reason
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes();
+        return if displaced.is_empty() {
+            domain_digest(
+                WITHDRAWAL_BODY_DOMAIN,
+                &[name.as_bytes(), version, &from, reason],
+            )
+        } else {
+            domain_digest(
+                WITHDRAWAL_DISPLACING_DOMAIN,
+                &[name.as_bytes(), version, &from, reason, &taken_back],
+            )
+        };
+    }
+    match until {
+        None if displaced.is_empty() => *version,
+        Some(until) if displaced.is_empty() => {
+            domain_digest(ACTIVATION_RANGE_DIGEST_DOMAIN, &[version, &from, until])
+        }
+        until => domain_digest(
+            ACTIVATION_DISPLACING_DOMAIN,
+            &[version, &from, until.unwrap_or_default(), &taken_back],
+        ),
+    }
+}
+
 /// A planned activation: what [`activate_rule_version`] rebuilds its
 /// proposal from, with the description sealed once. Approvers bind
-/// [`RuleActivationPlan::proposal_digest`].
+/// [`RuleActivationPlan::proposal_digest`], and with it the bindings the
+/// activation takes back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleActivationPlan {
     pub ir_digest: [u8; 32],
@@ -1484,28 +1785,39 @@ pub struct RuleActivationPlan {
     pub effective_until: Option<DateDay>,
     pub idempotency_key: Vec<u8>,
     pub description: Erasable<String>,
+    /// The name's bindings from `effective_from` on, which this activation
+    /// takes back (bead fa-w0nf).
+    pub displaces: RuleBindings,
 }
 
 impl RuleActivationPlan {
+    /// What the activation adds to the name's timeline.
+    fn binding(&self) -> RuleBinding {
+        RuleBinding {
+            effective_from: self.effective_from,
+            effective_until: self.effective_until,
+            ir_digest: self.ir_digest,
+            withdrawn: false,
+            withdrawal_reason: None,
+        }
+    }
+
     /// The `PolicyControl` proposal this plan commits: a `LifecycleTransition`
-    /// on the version's vertex, effective from the activation date. When an
-    /// inclusive `effective_until` end date is set, the proposal's origin body
-    /// digest binds `(ir_digest, effective_from, effective_until)` so approvals
-    /// cover the full date range, and the version is cited as its proof.
+    /// on the version's vertex, effective from the activation date. With an
+    /// inclusive `effective_until` end date, or bindings it displaces, the
+    /// proposal's origin body digest binds those too, so approvals cover them,
+    /// and the version is cited as its proof.
     pub fn proposal(&self, book: &BookContext) -> EntryPayload {
-        let (spec_body_digest, proof_refs) = match self.effective_until {
-            None => (self.ir_digest, Vec::new()),
-            Some(until) => (
-                domain_digest(
-                    ACTIVATION_RANGE_DIGEST_DOMAIN,
-                    &[
-                        &self.ir_digest,
-                        &self.effective_from.0.to_le_bytes(),
-                        &until.0.to_le_bytes(),
-                    ],
-                ),
-                vec![TypedRef::Object(Oid(self.ir_digest))],
-            ),
+        let spec_body_digest = change_digest(
+            &self.rule_name,
+            &self.ir_digest,
+            &self.binding(),
+            &self.displaces.0,
+        );
+        let proof_refs = if spec_body_digest == self.ir_digest {
+            Vec::new()
+        } else {
+            vec![TypedRef::Object(Oid(self.ir_digest))]
         };
         EntryPayload {
             schema_minor: fa_model::entry::EXTENSIONS_MINOR,
@@ -1550,7 +1862,10 @@ impl RuleActivationPlan {
 
     pub fn encode(&self) -> Result<Vec<u8>, KernelError> {
         let mut w = Writer::new();
-        let version = if self.effective_until.is_some() {
+        let displaces = !self.displaces.0.is_empty();
+        let version = if displaces {
+            ACTIVATION_PLAN_VERSION_V3
+        } else if self.effective_until.is_some() {
             ACTIVATION_PLAN_VERSION_V2
         } else {
             ACTIVATION_PLAN_VERSION
@@ -1563,7 +1878,12 @@ impl RuleActivationPlan {
             .i32(self.effective_from.0)
             .bytes(&self.idempotency_key);
         self.description.encode(&mut w);
-        if let Some(until) = self.effective_until {
+        if displaces {
+            w.opt(self.effective_until.as_ref(), |w, until| {
+                w.i32(until.0);
+            })
+            .bytes(&self.displaces.encode()?);
+        } else if let Some(until) = self.effective_until {
             w.i32(until.0);
         }
         Ok(w.finish()?)
@@ -1579,7 +1899,13 @@ impl RuleActivationPlan {
             return Err(corrupt("not a rule activation plan"));
         }
         let version = r.u16("rule activation plan version").map_err(bad)?;
-        if version != ACTIVATION_PLAN_VERSION && version != ACTIVATION_PLAN_VERSION_V2 {
+        if ![
+            ACTIVATION_PLAN_VERSION,
+            ACTIVATION_PLAN_VERSION_V2,
+            ACTIVATION_PLAN_VERSION_V3,
+        ]
+        .contains(&version)
+        {
             return Err(corrupt("unknown rule activation plan version"));
         }
         let ir_digest = r.fixed("rule activation version").map_err(bad)?;
@@ -1594,12 +1920,22 @@ impl RuleActivationPlan {
             .map_err(bad)?
             .to_vec();
         let description = Erasable::decode(&mut r, MAX_DESCRIPTION_BYTES).map_err(bad)?;
-        let effective_until = if version == ACTIVATION_PLAN_VERSION_V2 {
-            Some(DateDay(
-                r.i32("rule activation effective_until").map_err(bad)?,
-            ))
-        } else {
-            None
+        let (effective_until, displaces) = match version {
+            ACTIVATION_PLAN_VERSION_V3 => {
+                let until = r
+                    .opt("rule activation effective_until", |r| {
+                        Ok(DateDay(r.i32("rule activation effective_until")?))
+                    })
+                    .map_err(bad)?;
+                (until, displaced_bindings(&mut r, effective_from)?)
+            }
+            ACTIVATION_PLAN_VERSION_V2 => (
+                Some(DateDay(
+                    r.i32("rule activation effective_until").map_err(bad)?,
+                )),
+                RuleBindings::default(),
+            ),
+            _ => (None, RuleBindings::default()),
         };
         r.finish().map_err(bad)?;
         Ok(Self {
@@ -1610,42 +1946,74 @@ impl RuleActivationPlan {
             effective_until,
             idempotency_key,
             description,
+            displaces,
         })
     }
+}
+
+/// The bindings a plan's change from `from` displaces, as its last field: at
+/// least one, since a plan that displaces none has the format without them,
+/// and none before the change.
+fn displaced_bindings(r: &mut Reader<'_>, from: DateDay) -> Result<RuleBindings, KernelError> {
+    let displaces = RuleBindings::decode(
+        r.bytes(MAX_DISPLACED_BYTES, "displaced rule bindings")
+            .map_err(|error| corrupt(error.to_string()))?,
+    )?;
+    if displaces.0.is_empty() || displaces.displaced_from(from).len() != displaces.0.len() {
+        return Err(corrupt(
+            "a rule plan names bindings its change does not displace",
+        ));
+    }
+    Ok(displaces)
 }
 
 /// A planned rule withdrawal (bead fa-r8zg.37): takes `rule_name` out of force
 /// from `effective_from` under the same two-approver `PolicyControl` gate as
 /// activation. Already-posted entries retain their immutable rule provenance.
-/// Approvals bind `ir_digest`, the version the withdrawal takes out of force;
-/// a name that moved to another version since is planned again.
+/// Approvals bind `ir_digest`, the version the withdrawal takes out of force,
+/// and the bindings it takes back; a name whose timeline moved since is
+/// planned again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleWithdrawalPlan {
     pub rule_name: String,
+    /// The version in force on `effective_from`; when none is, the first one
+    /// that would have come into force later.
     pub ir_digest: [u8; 32],
     pub principal_ref: VId,
     pub effective_from: DateDay,
     pub reason: String,
     pub idempotency_key: Vec<u8>,
     pub description: Erasable<String>,
+    /// The name's bindings from `effective_from` on, which this withdrawal
+    /// takes back (bead fa-w0nf).
+    pub displaces: RuleBindings,
 }
 
 impl RuleWithdrawalPlan {
+    /// What the withdrawal adds to the name's timeline.
+    fn binding(&self) -> RuleBinding {
+        RuleBinding {
+            effective_from: self.effective_from,
+            effective_until: None,
+            ir_digest: [0; 32],
+            withdrawn: true,
+            withdrawal_reason: Some(self.reason.clone()),
+        }
+    }
+
     fn body_digest(&self) -> [u8; 32] {
-        domain_digest(
-            WITHDRAWAL_BODY_DOMAIN,
-            &[
-                self.rule_name.as_bytes(),
-                &self.ir_digest,
-                &self.effective_from.0.to_le_bytes(),
-                self.reason.as_bytes(),
-            ],
+        change_digest(
+            &self.rule_name,
+            &self.ir_digest,
+            &self.binding(),
+            &self.displaces.0,
         )
     }
 
     /// The `PolicyControl` proposal this plan commits: the cited version's
     /// `ACTIVATED -> WITHDRAWN` transition, effective from the withdrawal
-    /// date, whose body digest binds the name, version, date and reason.
+    /// date, whose body digest binds the name, version, date, reason and
+    /// displaced bindings.
     pub fn proposal(&self, book: &BookContext) -> EntryPayload {
         EntryPayload {
             schema_minor: fa_model::entry::EXTENSIONS_MINOR,
@@ -1689,8 +2057,13 @@ impl RuleWithdrawalPlan {
 
     pub fn encode(&self) -> Result<Vec<u8>, KernelError> {
         let mut w = Writer::new();
+        let displaces = !self.displaces.0.is_empty();
         w.fixed(RULE_WITHDRAWAL_PLAN_DOMAIN)
-            .u16(WITHDRAWAL_PLAN_VERSION)
+            .u16(if displaces {
+                WITHDRAWAL_PLAN_VERSION_V2
+            } else {
+                WITHDRAWAL_PLAN_VERSION
+            })
             .str(&self.rule_name)
             .fixed(&self.ir_digest)
             .u128(self.principal_ref.0)
@@ -1698,6 +2071,9 @@ impl RuleWithdrawalPlan {
             .str(&self.reason)
             .bytes(&self.idempotency_key);
         self.description.encode(&mut w);
+        if displaces {
+            w.bytes(&self.displaces.encode()?);
+        }
         Ok(w.finish()?)
     }
 
@@ -1708,10 +2084,11 @@ impl RuleWithdrawalPlan {
         if domain != *RULE_WITHDRAWAL_PLAN_DOMAIN {
             return Err(corrupt("not a rule withdrawal plan"));
         }
-        if r.u16("rule withdrawal plan version").map_err(bad)? != WITHDRAWAL_PLAN_VERSION {
+        let version = r.u16("rule withdrawal plan version").map_err(bad)?;
+        if ![WITHDRAWAL_PLAN_VERSION, WITHDRAWAL_PLAN_VERSION_V2].contains(&version) {
             return Err(corrupt("unknown rule withdrawal plan version"));
         }
-        let plan = Self {
+        let mut plan = Self {
             rule_name: r
                 .str(MAX_TEXT_BYTES, "rule withdrawal name")
                 .map_err(bad)?
@@ -1728,7 +2105,11 @@ impl RuleWithdrawalPlan {
                 .map_err(bad)?
                 .to_vec(),
             description: Erasable::decode(&mut r, MAX_DESCRIPTION_BYTES).map_err(bad)?,
+            displaces: RuleBindings::default(),
         };
+        if version == WITHDRAWAL_PLAN_VERSION_V2 {
+            plan.displaces = displaced_bindings(&mut r, plan.effective_from)?;
+        }
         r.finish().map_err(bad)?;
         Ok(plan)
     }
@@ -1757,21 +2138,24 @@ pub struct RuleActivated {
     pub already_recorded: bool,
 }
 
+const CHANGE_CITE: &str = "plan §10.3 (a rule is activated and withdrawn from a date by a PolicyControl entry; a change takes back the later-dated changes recorded before it, except an activation that already produced something)";
+
 fn activation_refusal(message: String) -> Refusal {
     Refusal::new(
         code::CANON_RULE,
         exit::REFUSAL,
         message,
-        "plan §10.3 (a rule version is activated from a date by a PolicyControl entry; a name's activations move forward in time)",
-        "fa rule list shows each name's versions in force; activate a later date, or another version",
+        CHANGE_CITE,
+        "fa rule list shows each name's activations and withdrawals; plan the change for another date or another version",
     )
 }
 
 /// Whether activating `ir_digest` for a name with `bindings` from `from`
-/// (optionally through `until`, inclusive) is lawful: activations and
-/// withdrawals move forward in time, `until >= from`, and a version already
-/// in force on `from` is not activated again (whereas a previously withdrawn
-/// or expired version may be activated again from a later date).
+/// (optionally through `until`, inclusive) changes anything: `until >= from`,
+/// and a version already in force on `from` is not activated again unless
+/// that takes back a later change (whereas a previously withdrawn or expired
+/// version may be activated again). [`displacement_refusal`] judges what it
+/// takes back.
 fn binding_refusal(
     bindings: &RuleBindings,
     name: &str,
@@ -1788,34 +2172,33 @@ fn binding_refusal(
             from.render()
         )));
     }
-    let last = bindings.0.last()?;
-    if from <= last.effective_from {
-        return Some(activation_refusal(format!(
-            "rule {name} was last {} from {}; a later activation takes effect after it, not on {}",
-            if last.withdrawn {
-                "withdrawn"
-            } else {
-                "activated"
-            },
-            last.effective_from.render(),
-            from.render()
-        )));
-    }
-    if !last.withdrawn
-        && last.ir_digest == *ir_digest
-        && last.effective_until.is_none_or(|end| from <= end)
-    {
-        return Some(activation_refusal(format!(
-            "rule {name} is already in force at this version from {}",
-            last.effective_from.render()
-        )));
-    }
-    None
+    let standing = match bindings.split_at_day(from) {
+        ([.., last], [])
+            if !last.withdrawn
+                && last.ir_digest == *ir_digest
+                && last.effective_until.is_none_or(|end| from <= end) =>
+        {
+            last
+        }
+        (_, [same])
+            if !same.withdrawn
+                && same.ir_digest == *ir_digest
+                && (same.effective_from, same.effective_until) == (from, until) =>
+        {
+            same
+        }
+        _ => return None,
+    };
+    Some(activation_refusal(format!(
+        "rule {name} is already in force at this version from {}",
+        standing.effective_from.render()
+    )))
 }
 
 /// The version a withdrawal of `name` from `from` takes out of force, or why
-/// there is none: withdrawals move forward in time, so the version in force
-/// on `from` is always the last one the name was bound to.
+/// there is none: the one in force on `from`, and when none is, the first one
+/// that would have come into force later. [`displacement_refusal`] judges
+/// what it takes back.
 fn withdrawable(
     bindings: &RuleBindings,
     name: &str,
@@ -1827,34 +2210,336 @@ fn withdrawable(
             "rule {name}: withdrawal requires a non-empty reason (at most {MAX_WITHDRAWAL_REASON_BYTES} bytes)"
         )));
     }
-    let Some(last) = bindings.0.last() else {
+    if bindings.0.is_empty() {
         return Err(activation_refusal(format!(
             "rule {name} has never been activated; nothing to withdraw"
         )));
-    };
-    if last.withdrawn {
-        return Err(activation_refusal(format!(
-            "rule {name} is already withdrawn from {}",
-            last.effective_from.render()
-        )));
     }
-    if from <= last.effective_from {
-        return Err(activation_refusal(format!(
-            "rule {name} was activated from {}; a withdrawal takes effect strictly after that date, not on {}",
-            last.effective_from.render(),
+    if let Some(version) = bindings.in_force(from) {
+        return Ok(version);
+    }
+    let later = bindings.displaced_from(from);
+    if let Some(next) = later.iter().find(|binding| !binding.withdrawn) {
+        return Ok(next.ir_digest);
+    }
+    Err(activation_refusal(match bindings.lapsed(from) {
+        Some((_, how)) => {
+            format!(
+                "rule {name} is already out of force on {}: {how}",
+                from.render()
+            )
+        }
+        None => format!(
+            "rule {name} has no version in force on or after {}; nothing to withdraw",
             from.render()
-        )));
-    }
-    if let Some(end) = last.effective_until
-        && from > end
+        ),
+    }))
+}
+
+/// The timelines `name` has had up to `at`, newest first, each with the record
+/// that wrote it.
+fn timelines_to<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    at: CommitSeq,
+) -> Result<Vec<(RuleBindings, CommitSeq)>, KernelError> {
+    let mut found = Vec::new();
+    let mut before = Some(at);
+    while let Some(at) = before
+        && let Some((row, written)) = rule_name_at(db, book, name, at)?
     {
-        return Err(activation_refusal(format!(
-            "rule {name} already ends on {}; withdrawing from {} has no effect",
-            end.render(),
-            from.render()
-        )));
+        found.push((row.bindings, written));
+        before = written.0.checked_sub(1).map(CommitSeq);
     }
-    Ok(last.ir_digest)
+    Ok(found)
+}
+
+/// The activations of `version` that covered `day` at some time since the
+/// record `since`, among a name's `timelines` (newest first). What the version
+/// did for that day, recorded at `since`, has its place on the timeline while
+/// one of them is there. It may have been cut short, but the timeline goes on
+/// saying when the version began.
+fn activations_since<'a>(
+    timelines: &'a [(RuleBindings, CommitSeq)],
+    version: &[u8; 32],
+    day: DateDay,
+    since: CommitSeq,
+) -> Vec<&'a RuleBinding> {
+    let mut covering = Vec::new();
+    for (timeline, written) in timelines {
+        covering.extend(
+            timeline
+                .activation_covering(day)
+                .filter(|activation| activation.ir_digest == *version),
+        );
+        if *written <= since {
+            break;
+        }
+    }
+    covering
+}
+
+/// What a displaced version already did for one event.
+struct Derived {
+    /// The start of the first displaced activation it has its place under.
+    under: DateDay,
+    /// The date the version had to be in force on.
+    day: DateDay,
+    version: [u8; 32],
+    event: String,
+    /// `None` for a run on record that produced no entry.
+    entry: Option<VId>,
+}
+
+/// Whether the kernel's own reversal has ended the accrual at `vid` as of `at`.
+fn swept_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    vid: VId,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    use crate::outcome::document_claim::is_scheduled_reversal;
+    let reversal = crate::post::read_entry_at(db, crate::rows::reversal_vid(vid), at)?;
+    Ok(reversal.is_some_and(|(entry, _)| is_scheduled_reversal(&entry.proposal)))
+}
+
+/// Whether the entry at `vid`, which a rule derived, is still on the books as
+/// of `at`: it stands, or only the kernel's own reversal of an accrual ended
+/// its effect. That reversal says nothing against the accrual.
+fn derivation_stands<V: Vfs + Clone>(
+    db: &Database<V>,
+    vid: VId,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    Ok(swept_at(db, vid, at)? || crate::outcome::document_claim::stands_at(db, vid, at)?)
+}
+
+/// The last reversal in the row that begins with `vid` as of `at`: its own, the
+/// one of that, and so on; `vid` itself while nothing reverses it. An entry has
+/// one reversal, so whoever takes `vid` back has to reverse this one.
+fn last_reversal_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    vid: VId,
+    at: CommitSeq,
+) -> Result<VId, KernelError> {
+    let mut last = vid;
+    loop {
+        let next = crate::rows::reversal_vid(last);
+        if !db
+            .vertex_at(next, at)?
+            .is_some_and(|row| row.labels.contains(&label::ENTRY))
+        {
+            return Ok(last);
+        }
+        last = next;
+    }
+}
+
+/// Why `change` cannot take back what it displaces on the timeline `bindings`
+/// of `name` (bead fa-w0nf): an activation it would erase has already derived
+/// an entry that still stands, or has run without one. Such an activation can
+/// be cut short, as any later change does, but the timeline goes on saying
+/// when it began. A reversed entry counts no more. An entry never counts
+/// against an activation that did not cover its date while it was recorded
+/// (`activations_since`), nor while another one that did stays, nor when the
+/// change itself keeps its version in force on its date.
+///
+/// Reads the book only when a displaced binding put a version in force. The
+/// caller holds the book from this reading to its commit, so nothing is
+/// derived in between.
+fn displacement_refusal<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    bindings: &RuleBindings,
+    change: &RuleBinding,
+    at: CommitSeq,
+) -> Result<Option<Refusal>, KernelError> {
+    let from = change.effective_from;
+    let displaced = bindings.displaced_from(from);
+    let versions: BTreeSet<[u8; 32]> = displaced
+        .iter()
+        .filter(|binding| !binding.withdrawn)
+        .map(|binding| binding.ir_digest)
+        .collect();
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    let timelines = timelines_to(db, book, name, at)?;
+    let after = bindings.changed_by(change.clone());
+    let erased = |version: &[u8; 32], day: DateDay, recorded: CommitSeq| {
+        if after.in_force(day) == Some(*version) {
+            return None;
+        }
+        let covering = activations_since(&timelines, version, day, recorded);
+        if covering.iter().any(|kept| after.0.contains(kept)) {
+            return None;
+        }
+        covering
+            .into_iter()
+            .filter(|activation| displaced.contains(activation))
+            .map(|activation| activation.effective_from)
+            .min()
+    };
+    let event_at = |vid: VId| -> Result<fa_model::EventSpec, KernelError> {
+        let row = db
+            .vertex_at(vid, at)?
+            .filter(|row| row.labels.contains(&label::EVENT))
+            .ok_or_else(|| corrupt("a derivation cites an event the book does not hold"))?;
+        let payload = bytes(&row, property::FA_PAYLOAD, "event._fa_payload")?;
+        fa_model::EventSpec::decode(&payload).map_err(|e| corrupt(format!("event payload: {e}")))
+    };
+    let mut found = Vec::new();
+    for version in &versions {
+        let vid = rule_version_vid(book.book_id, version);
+        for entry_vid in db.in_neighbours_at(vid, relation::GENERATED_BY, at)? {
+            let Some((entry, recorded)) = crate::post::read_entry_at(db, entry_vid, at)? else {
+                continue;
+            };
+            let proposal = &entry.proposal;
+            let EntryOrigin::Rule { event_ref, .. } = proposal.origin else {
+                continue;
+            };
+            let Some(under) = erased(version, proposal.effective_date, recorded) else {
+                continue;
+            };
+            if proposal.branch_id != Id128::TRUNK || !derivation_stands(db, entry_vid, at)? {
+                continue;
+            }
+            found.push(Derived {
+                under,
+                day: proposal.effective_date,
+                version: *version,
+                event: event_at(event_ref)?.code,
+                entry: Some(entry_vid),
+            });
+        }
+    }
+    for vid in db.in_neighbours_at(book_root(), relation::IN_BOOK, at)? {
+        let Some(row) = db
+            .vertex_at(vid, at)?
+            .filter(|row| row.labels.contains(&label::RULE_NO_ENTRY))
+        else {
+            continue;
+        };
+        let run = RuleNoEntryRow::decode(&row, book)?.spec;
+        if !versions.contains(&run.ir_digest) {
+            continue;
+        }
+        let version = rule_version_at(db, book, &run.ir_digest, at)?
+            .ok_or_else(|| corrupt("a recorded run names a version the book does not hold"))?;
+        let event = event_at(run.event)?;
+        let day = fa_canon::decode_inputs(&version.rule, &run.inputs)
+            .and_then(|inputs| fa_canon::evaluate(&version.rule, &event, &inputs))
+            .map_err(|error| corrupt(format!("a recorded run without an entry: {error}")))?
+            .effective;
+        if let Some(under) = erased(&run.ir_digest, day, row.created_at) {
+            found.push(Derived {
+                under,
+                day,
+                version: run.ir_digest,
+                event: event.code,
+                entry: None,
+            });
+        }
+    }
+    // The latest of these activations decides the first lawful date, so the
+    // refusal names the first thing done under that one.
+    let others = found.len().saturating_sub(1);
+    let Some(named) = found.into_iter().min_by(|a, b| {
+        b.under
+            .cmp(&a.under)
+            .then_with(|| (a.day, &a.event, a.entry).cmp(&(b.day, &b.event, b.entry)))
+    }) else {
+        return Ok(None);
+    };
+    let lawful = named
+        .under
+        .succ()
+        .map_err(|error| corrupt(format!("the day after a rule's activation: {error:?}")))?;
+    // From that day on the change may have nothing left to do: the version may
+    // have ended by then, or be the one the change activates.
+    let useful = if change.withdrawn {
+        let reason = change.withdrawal_reason.as_deref().unwrap_or_default();
+        withdrawable(bindings, name, lawful, reason).is_ok()
+    } else {
+        let until = change.effective_until;
+        binding_refusal(bindings, name, lawful, until, &change.ir_digest).is_none()
+    };
+    let (first, or_later) = if useful {
+        let lawful = lawful.render();
+        (
+            format!("; the first date this change can take effect from is {lawful}"),
+            format!("plan the change from {lawful} or a later date; "),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let did = match named.entry {
+        Some(entry) => format!("derived entry {:032x}", entry.0),
+        None => "run without an entry".into(),
+    };
+    let more = match others {
+        0 => String::new(),
+        others => format!(" (and {others} more)"),
+    };
+    Ok(Some(Refusal::new(
+        code::CANON_RULE,
+        exit::REFUSAL,
+        format!(
+            "rule {name}: a change from {} would take back version {}, activated from {}, which has already {did} for event {} on {}{more}{first}",
+            from.render(),
+            crate::evidence::hex(&named.version),
+            named.under.render(),
+            named.event,
+            named.day.render(),
+        ),
+        CHANGE_CITE,
+        match named.entry {
+            // The kernel has given the accrual its one reversal already.
+            Some(entry) if swept_at(db, entry, at)? => format!(
+                "{or_later}`fa entry show {:032x}` shows the entry; its scheduled reversal is posted and does not free the activation",
+                entry.0
+            ),
+            Some(entry) => {
+                let last = last_reversal_at(db, entry, at)?;
+                let reverse_first = if last == entry {
+                    "if it is wrong, reverse it first".into()
+                } else {
+                    format!(
+                        "its reversal was undone by entry {:032x}; if the first entry is wrong, reverse that one first",
+                        last.0
+                    )
+                };
+                format!(
+                    "{or_later}`fa entry show {:032x}` shows the entry, and {reverse_first} and plan the change again",
+                    entry.0
+                )
+            }
+            None => {
+                format!("{or_later}`fa rule list` shows the rule's activations and withdrawals")
+            }
+        },
+    )))
+}
+
+fn displaces_otherwise(name: &str, from: DateDay) -> String {
+    format!(
+        "rule {name}: what this change would take back from {} on is not what its plan and approvals name",
+        from.render()
+    )
+}
+
+/// The refusal for a plan whose approvers saw another timeline than the one
+/// the name has now.
+fn timeline_moved(message: String) -> Refusal {
+    Refusal::new(
+        code::CANON_RULE,
+        exit::REFUSAL,
+        message,
+        CHANGE_CITE,
+        "the rule has changed since this plan was made: plan the same change again, read what it takes back now, and have the new plan approved",
+    )
 }
 
 fn account_admits_unit(book: &BookContext, account: &AccountRow, unit: UnitId) -> bool {
@@ -1874,14 +2559,16 @@ fn unit_label(book: &BookContext, id: UnitId) -> String {
         .map_or_else(|| format!("unit#{}", id.0), |u| u.code.clone())
 }
 
-/// Why the account `code` cannot take a leg in each of `units` on `day`: it
-/// is missing, a summary account, not open, or does not accept a unit.
+/// Why the account `code` cannot take a leg in each of `units` on every day
+/// from `day` through `last` (`None`: without end): it is missing, a summary
+/// account, not open all that time, or does not accept a unit.
 fn account_problems(
     read_vertex: &mut impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
     book: &BookContext,
     code: &str,
     units: &BTreeSet<UnitId>,
     day: DateDay,
+    last: Option<DateDay>,
 ) -> Result<Vec<String>, KernelError> {
     let row = read_vertex(account_vid(book.book_id, code))?
         .filter(|row| row.labels.contains(&label::ACCOUNT));
@@ -1909,6 +2596,14 @@ fn account_problems(
             open.closed
                 .map_or_else(|| "no date".to_string(), DateDay::render),
         ));
+    } else if let Some(closed) = open.closed
+        && last.is_none_or(|last| last >= closed)
+    {
+        problems.push(format!(
+            "account `{code}` ({}) is closed from {}, and the rule would stay in force after that",
+            account.name,
+            closed.render(),
+        ));
     }
     for &unit in units {
         if !account_admits_unit(book, &account, unit) {
@@ -1926,20 +2621,28 @@ fn account_problems(
     Ok(problems)
 }
 
-/// Verify every static dependency of `rule` against the book at
-/// `effective_from`, collecting ALL problems at once (bead fa-r8zg.37):
-/// accounts (existence, posting leaf, open on `effective_from`, unit policy),
-/// units (registered in `book.units`), dimensions (registered kind, existing
-/// value, valid on `effective_from`), and rounding laws (registered).
+/// Verify every static dependency of `rule` against the book for an
+/// activation `from` a day through `until` (`None`: without end), collecting
+/// ALL problems at once (bead fa-r8zg.37): accounts (existence, posting leaf,
+/// open all that time, unit policy), units (registered in `book.units`, and
+/// the version in use all that time), dimensions (registered kind, existing
+/// value, valid on `from`), and rounding laws (registered).
+///
+/// An account closes, and a unit gets a new version, only when no live rule
+/// names it from then on (plan §10.3). An activation that reaches past such a
+/// date would undo that check, so it asks the same question the other way
+/// round (bead fa-w0nf).
 ///
 /// When called inside a `WriteTxn` with `|vid| txn.vertex(db, vid)`, every
-/// referenced account and dimension-value vertex becomes a point-read witness
-/// so a concurrent `close_account` triggers a First-Committer-Wins conflict.
+/// referenced account, unit and dimension-value vertex becomes a point-read
+/// witness so a concurrent `close_account` triggers a First-Committer-Wins
+/// conflict.
 fn validate_rule_dependencies(
     mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
     book: &BookContext,
     rule: &CompiledRule,
     effective_from: DateDay,
+    until: Option<DateDay>,
 ) -> Result<Option<Refusal>, KernelError> {
     let deps = rule.dependencies();
     let mut problems: Vec<String> = Vec::new();
@@ -1950,6 +2653,28 @@ fn validate_rule_dependencies(
             problems.push(format!(
                 "unit `{unit_spelling}` is not registered in this book"
             ));
+        }
+    }
+
+    let mut posted = BTreeSet::new();
+    for (index, leg) in rule.legs().iter().enumerate() {
+        if !posted.insert(leg.unit) {
+            continue;
+        }
+        // One date decides each end: the first day for a version not in use
+        // yet, the last for one that a newer version replaces.
+        for day in [effective_from, until.unwrap_or(DateDay(i32::MAX))] {
+            let refusal = crate::unit_evolution::check_unit_cutover_with(
+                book,
+                leg.unit,
+                index,
+                day,
+                &mut read_vertex,
+            )?;
+            if let Some(refusal) = refusal {
+                problems.push(refusal.message);
+                break;
+            }
         }
     }
 
@@ -1970,7 +2695,7 @@ fn validate_rule_dependencies(
         }
     }
 
-    // 2. Accounts: exist, posting leaf, open on effective_from, accept each unit.
+    // 2. Accounts: exist, posting leaf, open while in force, accept each unit.
     let no_units = BTreeSet::new();
     for code_str in &deps.accounts {
         problems.extend(account_problems(
@@ -1979,6 +2704,7 @@ fn validate_rule_dependencies(
             code_str,
             account_units.get(code_str.as_str()).unwrap_or(&no_units),
             effective_from,
+            until,
         )?);
     }
 
@@ -2047,7 +2773,7 @@ fn validate_rule_dependencies(
             problems.join("; ")
         ),
         "plan §10.3 (every account, unit, dimension and law a rule names must exist and be admissible before activation)",
-        "create or open the missing accounts/dimensions/units (fa chart open, fa dimension add) or propose a revised rule version",
+        "create or open the missing accounts/dimensions/units (fa chart open, fa dimension add), end the activation before an account closes or a unit changes (--until), or propose a revised rule version",
     )))
 }
 
@@ -2136,23 +2862,12 @@ pub fn plan_rule_activation_until<V: Vfs + Clone>(
         return Ok(Err(unknown_version(ir_digest)));
     };
     let name = version.rule.name().to_string();
-    let bindings = match db.vertex(rule_name_vid(book.book_id, &name))? {
-        Some(row) => RuleNameRow::decode(&row)?
-            .map(|r| r.bindings)
-            .unwrap_or_default(),
-        None => RuleBindings::default(),
-    };
+    let bindings = rule_name_at(db, book, &name, head)?
+        .map(|(row, _)| row.bindings)
+        .unwrap_or_default();
     if let Some(refusal) =
         binding_refusal(&bindings, &name, effective_from, effective_until, ir_digest)
     {
-        return Ok(Err(refusal));
-    }
-    if let Some(refusal) = validate_rule_dependencies(
-        |vid| db.vertex(vid).map_err(Into::into),
-        book,
-        &version.rule,
-        effective_from,
-    )? {
         return Ok(Err(refusal));
     }
     let plan = RuleActivationPlan {
@@ -2163,7 +2878,22 @@ pub fn plan_rule_activation_until<V: Vfs + Clone>(
         effective_until,
         idempotency_key: idempotency_key.to_vec(),
         description,
+        displaces: RuleBindings(bindings.displaced_from(effective_from).to_vec()),
     };
+    if let Some(refusal) =
+        displacement_refusal(db, book, &plan.rule_name, &bindings, &plan.binding(), head)?
+    {
+        return Ok(Err(refusal));
+    }
+    if let Some(refusal) = validate_rule_dependencies(
+        |vid| db.vertex(vid).map_err(Into::into),
+        book,
+        &version.rule,
+        effective_from,
+        effective_until,
+    )? {
+        return Ok(Err(refusal));
+    }
     if plan.proposal(book).validate().is_err() {
         return Ok(Err(activation_refusal(
             "the planned activation is not a valid PolicyControl entry".into(),
@@ -2193,12 +2923,10 @@ pub fn plan_rule_withdrawal<V: Vfs + Clone>(
             "an idempotency key is at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
         ))));
     }
-    let bindings = match db.vertex(rule_name_vid(book.book_id, rule_name))? {
-        Some(row) => RuleNameRow::decode(&row)?
-            .map(|r| r.bindings)
-            .unwrap_or_default(),
-        None => RuleBindings::default(),
-    };
+    let head = db.frontier()?;
+    let bindings = rule_name_at(db, book, rule_name, head)?
+        .map(|(row, _)| row.bindings)
+        .unwrap_or_default();
     let ir_digest = match withdrawable(&bindings, rule_name, effective_from, reason) {
         Ok(version) => version,
         Err(refusal) => return Ok(Err(refusal)),
@@ -2211,7 +2939,13 @@ pub fn plan_rule_withdrawal<V: Vfs + Clone>(
         reason: reason.to_string(),
         idempotency_key: idempotency_key.to_vec(),
         description,
+        displaces: RuleBindings(bindings.displaced_from(effective_from).to_vec()),
     };
+    if let Some(refusal) =
+        displacement_refusal(db, book, rule_name, &bindings, &plan.binding(), head)?
+    {
+        return Ok(Err(refusal));
+    }
     if plan.proposal(book).validate().is_err() {
         return Ok(Err(activation_refusal(
             "the planned withdrawal is not a valid PolicyControl entry".into(),
@@ -2239,10 +2973,10 @@ pub fn unknown_version(ir_digest: &[u8; 32]) -> Refusal {
 /// the `PolicyControl` record and the rule name's bindings, compare-and-set
 /// from the value this transaction witnessed. The plan's principal must be
 /// the capability's holder; the version must be this book's and still the
-/// plan's rule; the activation must still move the name forward; and the
-/// approvals must satisfy the `rule-activate` SoD rule over exactly the
-/// plan's proposal. The same plan committed again returns the recorded
-/// activation.
+/// plan's rule; the bindings the activation displaces must be exactly the
+/// plan's, and none of them used since; and the approvals must satisfy the
+/// `rule-activate` SoD rule over exactly the plan's proposal. The same plan
+/// committed again returns the recorded activation.
 pub async fn activate_rule_version<V: Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -2273,13 +3007,7 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
         &principal.0.to_le_bytes(),
         &proposal.idempotency_key,
     );
-    let binding = RuleBinding {
-        effective_from: plan.effective_from,
-        effective_until: plan.effective_until,
-        ir_digest: plan.ir_digest,
-        withdrawn: false,
-        withdrawal_reason: None,
-    };
+    let binding = plan.binding();
     let mut txn = db.begin(&ctx.txn())?;
     if let Err(r) = crate::policy::capability_witness(&txn, db, book, capability)? {
         txn.abort();
@@ -2366,7 +3094,7 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
     let name_vid = rule_name_vid(book.book_id, &plan.rule_name);
     let name_row = txn.vertex(db, name_vid)?;
     let witnessed = txn.vertex_scalar(db, name_vid, property::FA_PAYLOAD)?;
-    let mut bindings = match &name_row {
+    let bindings = match &name_row {
         Some(row) => {
             RuleNameRow::decode(row)?
                 .ok_or_else(|| corrupt("a rule name address holds another vertex"))?
@@ -2384,11 +3112,25 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
         txn.abort();
         return Ok(Err(refusal));
     }
+    if bindings.displaced_from(plan.effective_from) != plan.displaces.0 {
+        txn.abort();
+        return Ok(Err(timeline_moved(displaces_otherwise(
+            &plan.rule_name,
+            plan.effective_from,
+        ))));
+    }
+    if let Some(refusal) =
+        displacement_refusal(db, book, &plan.rule_name, &bindings, &binding, txn.basis())?
+    {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     if let Some(refusal) = validate_rule_dependencies(
         |vid| txn.vertex(db, vid).map_err(Into::into),
         book,
         &version.rule,
         plan.effective_from,
+        plan.effective_until,
     )? {
         txn.abort();
         return Ok(Err(refusal));
@@ -2411,7 +3153,7 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
     }
     let cited = approvals.len();
     let entry = proposal.seal(approvals, None)?;
-    bindings.0.push(binding.clone());
+    let bindings = bindings.changed_by(binding.clone());
     let encoded = scalar_bytes("rule_name._fa_payload", bindings.encode()?)?;
     let mut in_book = WriteBatch::new(relation::IN_BOOK);
     in_book.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
@@ -2493,7 +3235,9 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
 /// Commit a planned withdrawal under `capability` and two approvals (bead
 /// fa-r8zg.37): journals the `PolicyControl` withdrawal record and CAS-updates
 /// the `RuleName` vertex's bindings timeline so dates on or after
-/// `plan.effective_from` have no version in force until a later activation.
+/// `plan.effective_from` have no version in force until an activation recorded
+/// after it. The bindings it displaces must be exactly the plan's, and none of
+/// them used since.
 pub async fn withdraw_rule_name<V: Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -2524,13 +3268,7 @@ pub async fn withdraw_rule_name<V: Vfs + Clone>(
         &principal.0.to_le_bytes(),
         &proposal.idempotency_key,
     );
-    let binding = RuleBinding {
-        effective_from: plan.effective_from,
-        effective_until: None,
-        ir_digest: [0; 32],
-        withdrawn: true,
-        withdrawal_reason: Some(plan.reason.clone()),
-    };
+    let binding = plan.binding();
     let mut txn = db.begin(&ctx.txn())?;
     if let Err(r) = crate::policy::capability_witness(&txn, db, book, capability)? {
         txn.abort();
@@ -2596,7 +3334,7 @@ pub async fn withdraw_rule_name<V: Vfs + Clone>(
         ))));
     };
     let witnessed = txn.vertex_scalar(db, name_vid, property::FA_PAYLOAD)?;
-    let mut bindings = RuleNameRow::decode(&name_row)?
+    let bindings = RuleNameRow::decode(&name_row)?
         .ok_or_else(|| corrupt("a rule name address holds another vertex"))?
         .bindings;
     match withdrawable(
@@ -2608,11 +3346,11 @@ pub async fn withdraw_rule_name<V: Vfs + Clone>(
         Ok(version) if version == plan.ir_digest => {}
         Ok(version) => {
             txn.abort();
-            return Ok(Err(activation_refusal(format!(
-                "rule {} is in force at version {} on {}, but this plan and its approvals withdraw version {}; plan the withdrawal again",
+            return Ok(Err(timeline_moved(format!(
+                "a withdrawal of rule {} from {} now takes version {} out of force, but this plan and its approvals withdraw version {}",
                 plan.rule_name,
-                crate::evidence::hex(&version),
                 plan.effective_from.render(),
+                crate::evidence::hex(&version),
                 crate::evidence::hex(&plan.ir_digest),
             ))));
         }
@@ -2620,6 +3358,19 @@ pub async fn withdraw_rule_name<V: Vfs + Clone>(
             txn.abort();
             return Ok(Err(refusal));
         }
+    }
+    if bindings.displaced_from(plan.effective_from) != plan.displaces.0 {
+        txn.abort();
+        return Ok(Err(timeline_moved(displaces_otherwise(
+            &plan.rule_name,
+            plan.effective_from,
+        ))));
+    }
+    if let Some(refusal) =
+        displacement_refusal(db, book, &plan.rule_name, &bindings, &binding, txn.basis())?
+    {
+        txn.abort();
+        return Ok(Err(refusal));
     }
     let key = fa_policy::sod::control_key("PolicyControl", None, "ActivateRule");
     let preparer = Party::for_capability(principal, capability);
@@ -2639,7 +3390,7 @@ pub async fn withdraw_rule_name<V: Vfs + Clone>(
     }
     let cited = approvals.len();
     let entry = proposal.seal(approvals, None)?;
-    bindings.0.push(binding.clone());
+    let bindings = bindings.changed_by(binding.clone());
     let encoded = scalar_bytes("rule_name._fa_payload", bindings.encode()?)?;
     let mut in_book = WriteBatch::new(relation::IN_BOOK);
     in_book.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
@@ -3336,6 +4087,86 @@ fn reproduces_no_entry<V: Vfs + Clone>(
     Ok(has_no_entry(&event.code, rule, live.first().copied()))
 }
 
+/// Why `derived`, recorded at `recorded`, cannot stand again by reversing
+/// `reversal`, which holds it reversed: a rule derived it, and its activation
+/// has been taken back since (bead fa-w0nf). A change may take an activation
+/// back once its entries are reversed; an entry that came back afterwards would
+/// have no place on its name's timeline. An activation that was only cut short
+/// is still there, as for an entry that was never reversed.
+pub(crate) fn revival_refusal<V: Vfs + Clone>(
+    txn: &fgdb::WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    derived: &EntryPayload,
+    recorded: CommitSeq,
+    reversal: VId,
+) -> Result<Option<Refusal>, KernelError> {
+    let EntryOrigin::Rule {
+        rule_version_oid,
+        event_ref,
+        ..
+    } = &derived.origin
+    else {
+        return Ok(None);
+    };
+    let (version, bindings) = match witnessed_version(txn, db, book, &rule_version_oid.0)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
+    let day = derived.effective_date;
+    let Err(refusal) = require_in_force(&version.rule, &bindings, day) else {
+        return Ok(None);
+    };
+    let timelines = timelines_to(db, book, version.rule.name(), txn.basis())?;
+    if activations_since(&timelines, &rule_version_oid.0, day, recorded)
+        .iter()
+        .any(|activation| bindings.0.contains(activation))
+    {
+        return Ok(None);
+    }
+    let event = match witnessed_event(txn, db, *event_ref)? {
+        Ok(event) => event,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
+    let in_force = match bindings.in_force(day) {
+        Some(digest) => match witnessed_version(txn, db, book, &digest)? {
+            Ok((now, _)) => Some((digest, now)),
+            Err(refusal) => return Ok(Some(refusal)),
+        },
+        None => None,
+    };
+    let fix = match in_force {
+        // A later version of the name may read another kind of event.
+        Some((digest, now)) if now.rule.event() == event.kind => {
+            let mut command = format!(
+                "fa rule derive --rule {} --event {:032x} --after-reversal {:032x}",
+                crate::evidence::hex(&digest),
+                event_ref.0,
+                reversal.0
+            );
+            for input in now.rule.inputs() {
+                command.push_str(&format!(" --input {}=<value>", input.name));
+            }
+            format!(
+                "leave the entry reversed; `{command}` derives the event again under the version in force on {}",
+                day.render()
+            )
+        }
+        _ => format!(
+            "leave the entry reversed; `fa rule list` shows the rule's activations and withdrawals, and none puts a version for {} events in force on {}. The event can be derived again once one does",
+            event.kind.name(),
+            day.render()
+        ),
+    };
+    Ok(Some(derivation_refusal(
+        format!(
+            "this reversal would make the entry for event {} stand again, and the activation it was derived under has been taken back since: {}",
+            event.code, refusal.message
+        ),
+        &fix,
+    )))
+}
+
 /// FA-INV-05 `rule-reproduction`, judged inside the posting transaction:
 /// the entry is admitted only when its rule version is this book's and in
 /// force (by its name's witnessed bindings) on the entry's effective date,
@@ -3413,6 +4244,7 @@ pub(crate) fn verify_rule_origin<V: Vfs + Clone>(
             code,
             units,
             derivation.effective,
+            Some(derivation.effective),
         )?);
     }
     if !problems.is_empty() {

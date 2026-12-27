@@ -160,12 +160,13 @@ fn verify_usage_at(
 /// The targets `fa verify book` runs, cheapest first (plan §15.3 Proofs;
 /// fa-waow). Fiscal-year closing and external export verification require
 /// their own selected year or artifact.
-const BOOK_VERIFY_TARGETS: [&str; 16] = [
+const BOOK_VERIFY_TARGETS: [&str; 17] = [
     "projections",
     "periods",
     "schedules",
     "assets",
     "accumulator",
+    "rules",
     "documents",
     "open-items",
     "availability",
@@ -862,6 +863,50 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     fix: None,
                 })
             }
+        }
+        Some("rules") => {
+            let capability = ctx.capability(args, &["read", "verify"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &capability,
+                    &[fa_policy::Op::Verify],
+                    "verifying the rules' timelines",
+                )
+            })?;
+            let (known_at, v) = match book.verify_rule_timelines(&capability) {
+                Ok(result) => result?,
+                Err(BookError::Kernel(fa_journal::KernelError::Corrupt(problem))) => {
+                    return Err(Fail::Verification {
+                        message: format!(
+                            "the record of which rule versions are in force differs from the journal: {problem}"
+                        ),
+                        detail: obj(vec![("problem", s(&problem))]),
+                        cite: Some(
+                            "FA-INV-04 (a rule's timeline rebuilds from its recorded activations and withdrawals; bead fa-w0nf)"
+                                .into(),
+                        ),
+                        fix: Some(
+                            "keep this finding (fa verify rules --json) and the book as it is, and derive nothing with the rule it names; the recorded activations and withdrawals are the record"
+                                .into(),
+                        ),
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            };
+            out.event(
+                "rules_verified",
+                vec![
+                    ("known_at", Json::Int(i128::from(known_at.0))),
+                    ("rules", Json::Int(v.names as i128)),
+                    ("changes", Json::Int(v.changes as i128)),
+                ],
+                &format!(
+                    "rule timelines verified: {} rule(s) rebuild from {} recorded activations and withdrawals",
+                    v.names, v.changes
+                ),
+            );
+            Ok(())
         }
         Some("documents") => {
             let capability = ctx.capability(args, &["read", "verify"])?;
