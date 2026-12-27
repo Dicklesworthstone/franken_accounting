@@ -2443,6 +2443,68 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .0,
         0
     );
+    // Recorded audit samples (fa-r8zg.54): a draw journaled before its items
+    // are shown, then evaluated from its record.
+    let secret = write(
+        &dir,
+        "auditor.secret",
+        "4f1c9a27d80e6b35c2a7194e0d5bf86a31e7c0d92b4a58f6e1c3d7092a6b4e18\n",
+    );
+    let (code, recorded) = run(
+        true,
+        &[
+            "engagement",
+            "draw",
+            "events-engagement",
+            "--account",
+            "6000",
+            "--method",
+            "mus",
+            "--seed",
+            "7",
+            "--secret",
+            &secret,
+            "--interval",
+            "5.00 USD",
+            "--confidence",
+            "95",
+        ],
+    );
+    assert_eq!(code, 0, "{recorded}");
+    let selected: Vec<String> = arr(&doc(&recorded), "selected")
+        .iter()
+        .map(|row| {
+            format!(
+                r#"{{"item_id":"{}","audited":"{}"}}"#,
+                text(row, "item_id"),
+                text(row, "book_value")
+            )
+        })
+        .collect();
+    assert!(!selected.is_empty(), "{recorded}");
+    let recorded_audit = write(
+        &dir,
+        "recorded_audited.json",
+        &format!(r#"{{"items":[{}]}}"#, selected.join(",")),
+    );
+    let (code, evaluated) = run(
+        true,
+        &[
+            "sample",
+            "evaluate",
+            "--engagement",
+            "events-engagement",
+            "--draw",
+            "1",
+            "--seed",
+            "7",
+            "--secret",
+            &secret,
+            "--audited",
+            &recorded_audit,
+        ],
+    );
+    assert_eq!(code, 0, "{evaluated}");
     assert_eq!(run(true, &["engagement", "list"]).0, 0);
     assert_eq!(run(true, &["engagement", "show", "events-engagement"]).0, 0);
     assert_eq!(run(true, &["engagement", "sud", "events-engagement"]).0, 0);

@@ -48,6 +48,16 @@ fn run(dir: &Path, args: &[&str]) -> (i32, Json) {
         .expect("run fa");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // An auditor's secret never reaches output, whatever the command or its
+    // outcome (fa-r8zg.54).
+    for secret in [SECRET, OTHER_SECRET] {
+        let secret = secret.trim();
+        assert!(
+            !stdout.to_ascii_lowercase().contains(secret)
+                && !stderr.to_ascii_lowercase().contains(secret),
+            "{args:?} printed a secret: {stdout}\n{stderr}"
+        );
+    }
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "{args:?}: {stdout}\n{stderr}");
     let checked = fa_cli::verbs::registry()
@@ -2257,4 +2267,753 @@ fn findings_filed_under_one_key_stay_two_identities_in_a_verified_bundle() {
     let receipt = std::fs::read(f.dir.join("findings.receipt")).expect("the receipt");
     let verified = fa_verify::report::verify_report(&bundle, &[key], None, Some(&receipt));
     assert!(verified.is_ok(), "{:?}", verified.err());
+}
+
+// ---------------------------------------------------------------------------
+// Recorded audit samples (bead fa-r8zg.54): `fa engagement draw` journals a
+// draw before any of its items is shown, `fa sample evaluate --draw` counts
+// every draw of the account, and the book alone never gives the items.
+
+/// 32 random bytes as 64 hex digits: what an auditor keeps outside the book.
+const SECRET: &str = "4f1c9a27d80e6b35c2a7194e0d5bf86a31e7c0d92b4a58f6e1c3d7092a6b4e18\n";
+/// Another auditor's secret.
+const OTHER_SECRET: &str = "b2e05d7c91a3f6480ec2d97b15a4f06e83c1b9d27e4a05f6c3d8b1e29a70f45c\n";
+
+/// Six March receipts into Cash (1000), 2,700.00 USD in all: the population
+/// of Cash's open items on its normal side.
+fn receipts(f: &Fixture) {
+    for (key, amount) in [
+        ("rcpt-1", "100.00"),
+        ("rcpt-2", "250.00"),
+        ("rcpt-3", "50.00"),
+        ("rcpt-4", "700.00"),
+        ("rcpt-5", "1200.00"),
+        ("rcpt-6", "400.00"),
+    ] {
+        f.post(key, "2026-03-10", "1000", "4000", amount);
+    }
+    f.write("auditor.secret", SECRET);
+    f.write("other.secret", OTHER_SECRET);
+}
+
+/// `fa engagement draw <engagement> --account 1000 --method mus`, interval
+/// 300.00 USD at 95%, with `extra` flags.
+fn mus_draw<'a>(engagement: &'a str, seed: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "engagement",
+        "draw",
+        engagement,
+        "--account",
+        "1000",
+        "--method",
+        "mus",
+        "--seed",
+        seed,
+        "--secret",
+        "auditor.secret",
+        "--interval",
+        "300.00 USD",
+        "--confidence",
+        "95",
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
+/// A sequential draw of Cash at 95%, tolerable 500.00 USD, first 8 items.
+fn sequential_draw<'a>(secret: &'a str, seed: &'a str) -> Vec<&'a str> {
+    vec![
+        "engagement",
+        "draw",
+        "FY26-audit",
+        "--account",
+        "1000",
+        "--method",
+        "sequential",
+        "--seed",
+        seed,
+        "--secret",
+        secret,
+        "--tolerable",
+        "500.00 USD",
+        "--confidence",
+        "95",
+        "--count",
+        "8",
+    ]
+}
+
+/// Every selected MUS item audited at its book value.
+fn clean_mus_audit(selected: &[Json]) -> String {
+    let rows: Vec<String> = selected
+        .iter()
+        .map(|item| {
+            format!(
+                r#"{{"item_id":"{}","audited":"{}"}}"#,
+                text(item, "item_id"),
+                text(item, "book_value")
+            )
+        })
+        .collect();
+    format!(r#"{{"items":[{}]}}"#, rows.join(","))
+}
+
+/// Sequential rows `{draw, item_id, audited}` for `items`, numbered from 1,
+/// each audited at its book value.
+fn clean_sequential_audit(items: &[Json]) -> String {
+    let rows: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            format!(
+                r#"{{"draw":{},"item_id":"{}","audited":"{}"}}"#,
+                i + 1,
+                text(item, "item_id"),
+                text(item, "book_value")
+            )
+        })
+        .collect();
+    format!(r#"{{"items":[{}]}}"#, rows.join(","))
+}
+
+fn evaluate_draw<'a>(engagement: &'a str, draw: &'a str, secret: &'a str) -> Vec<&'a str> {
+    vec![
+        "sample",
+        "evaluate",
+        "--engagement",
+        engagement,
+        "--draw",
+        draw,
+        "--seed",
+        "7",
+        "--secret",
+        secret,
+        "--audited",
+        "audited.json",
+    ]
+}
+
+#[test]
+fn every_draw_is_recorded_before_its_items_are_shown_and_evaluation_counts_them() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+
+    // `fa sample` stays read-only and says that nothing counts its draw.
+    let before = f.head();
+    let unrecorded = f.ok(&[
+        "sample",
+        "mus",
+        "--account",
+        "1000",
+        "--seed",
+        "7",
+        "--interval",
+        "300.00 USD",
+    ]);
+    assert_eq!(data(&unrecorded).get("recorded"), Some(&Json::Bool(false)));
+    assert_eq!(
+        f.head(),
+        before + f.access_events_since(before),
+        "fa sample journals nothing"
+    );
+
+    // The draw: the population is read, the record journaled, and only then
+    // are the items shown, from a seed that depends on the record's own
+    // sequence.
+    let drawn = f.ok(&mus_draw("FY26-audit", "7", &[]));
+    assert_eq!(text(&drawn, "event"), "engagement_sample_drawn");
+    let d = data(&drawn);
+    let record = d.get("draw").expect("the draw record");
+    assert_eq!(int(record, "number"), 1);
+    assert_eq!(text(record, "method"), "mus");
+    assert_eq!(text(record, "interval"), "300.00 USD");
+    assert_eq!(int(record, "confidence_percent"), 95);
+    assert_eq!(int(record, "max_tainting"), 1);
+    assert!(int(record, "population_seq") < int(record, "recorded_at"));
+    assert_eq!(int(d, "population_count"), 6);
+    assert_eq!(text(d, "population_total"), "2700.00 USD");
+    assert_ne!(
+        int(d, "effective_seed"),
+        7,
+        "the stated seed is not the seed used"
+    );
+    let selected = rows(d, "selected").to_vec();
+    // 700, 1,200 and 400 are at or above the interval: examined in full.
+    let top: Vec<&str> = selected
+        .iter()
+        .filter(|item| text(item, "basis") == "top_stratum")
+        .map(|item| text(item, "book_value"))
+        .collect();
+    assert_eq!(top.len(), 3, "{selected:?}");
+    let sampled: Vec<&Json> = selected
+        .iter()
+        .filter(|item| text(item, "basis") == "systematic")
+        .collect();
+    assert!(
+        !sampled.is_empty(),
+        "400.00 USD below the interval gets a hit"
+    );
+
+    // An exact retry is the same draw: the same items, nothing journaled.
+    let head = f.head();
+    let again = f.ok(&mus_draw("FY26-audit", "7", &[]));
+    assert_eq!(
+        data(&again).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(data(&again).get("draw"), Some(record));
+    assert_eq!(rows(data(&again), "selected"), selected.as_slice());
+    assert_eq!(f.head(), head + f.access_events_since(head));
+
+    // The engagement lists the draw exactly as it was recorded.
+    let shown = f.ok(&["engagement", "show", "FY26-audit"]);
+    assert_eq!(rows(data(&shown), "draws"), std::slice::from_ref(record));
+
+    // Evaluated from its record: every input shown, one draw counted.
+    f.write("audited.json", &clean_mus_audit(&selected));
+    let evaluated = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    assert_eq!(text(&evaluated, "event"), "recorded_sample_evaluated");
+    let e = data(&evaluated);
+    assert_eq!(int(e, "effective_seed"), int(d, "effective_seed"));
+    assert_eq!(text(e, "chain_commitment"), text(d, "chain_commitment"));
+    let stringer = e.get("stringer").expect("a Stringer evaluation");
+    assert_eq!(int(stringer, "misstatement_count"), 0);
+    assert_eq!(
+        text(e, "upper_misstatement_limit"),
+        text(stringer, "basic_precision")
+    );
+    assert_eq!(e.get("sequential"), Some(&Json::Null));
+    assert_eq!(rows(e, "draws_of_account").len(), 1);
+    assert_eq!(text(e, "risk_bound_year"), "5.00%");
+    assert_eq!(text(e, "risk_bound_all"), "5.00%");
+    assert_eq!(rows(e, "assumptions").len(), 3);
+    // Nothing was recorded since the draw: the head holds the same population.
+    let at_head = e.get("population_at_head").expect("population_at_head");
+    assert_eq!(int(at_head, "count"), 6);
+    assert_eq!(at_head.get("changed_since_draw"), Some(&Json::Bool(false)));
+
+    // A second draw is never blocked, and every evaluation counts it.
+    let second = f.ok(&mus_draw("FY26-audit", "8", &[]));
+    assert_eq!(int(data(&second).get("draw").unwrap(), "number"), 2);
+    let counted = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    let c = data(&counted);
+    let numbers: Vec<i128> = rows(c, "draws_of_account")
+        .iter()
+        .map(|row| int(row, "number"))
+        .collect();
+    assert_eq!(numbers, [1, 2]);
+    assert_eq!(text(c, "risk_bound_all"), "10.00%");
+    assert!(int(c, "counted_at") >= int(data(&second).get("draw").unwrap(), "recorded_at"));
+
+    // A sampled item wrong by more than the stated largest error disproves
+    // the limit: refused, and the fix is a new draw, never a larger maximum
+    // for this one.
+    let wrong = &sampled[0];
+    let rows_with_error: Vec<String> = selected
+        .iter()
+        .map(|item| {
+            let audited = if text(item, "item_id") == text(wrong, "item_id") {
+                "-500.00 USD"
+            } else {
+                text(item, "book_value")
+            };
+            format!(
+                r#"{{"item_id":"{}","audited":"{audited}"}}"#,
+                text(item, "item_id")
+            )
+        })
+        .collect();
+    f.write(
+        "audited.json",
+        &format!(r#"{{"items":[{}]}}"#, rows_with_error.join(",")),
+    );
+    let (status, refused) = f.run(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    assert_eq!(status, 8, "{}", refused.render());
+    assert!(
+        text(data(&refused), "fix").contains("--max-tainting"),
+        "{}",
+        refused.render()
+    );
+}
+
+/// The mantissa of a rendered two-decimal amount, `"200.00 USD"` -> 20000.
+fn cents(amount: &str) -> i128 {
+    let figure = amount.split(' ').next().expect("an amount");
+    figure
+        .replace('.', "")
+        .parse()
+        .expect("a two-decimal amount")
+}
+
+/// A planned MUS draw (tolerable and expected, no interval) divides its
+/// interval by the stated largest error per unit of book value, records what
+/// it was planned from, and a clean audit of the larger sample passes.
+#[test]
+fn a_planned_draw_divides_its_interval_by_the_stated_largest_error() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    let planned = |seed: &'static str, max_tainting: &'static str| {
+        f.ok(&[
+            "engagement",
+            "draw",
+            "FY26-audit",
+            "--account",
+            "1000",
+            "--method",
+            "mus",
+            "--seed",
+            seed,
+            "--secret",
+            "auditor.secret",
+            "--tolerable",
+            "600.00 USD",
+            "--expected",
+            "0.00 USD",
+            "--confidence",
+            "95",
+            "--max-tainting",
+            max_tainting,
+        ])
+    };
+    let one = planned("7", "1");
+    let three = planned("8", "3");
+    let (first, third) = (
+        data(&one).get("draw").expect("draw"),
+        data(&three).get("draw").expect("draw"),
+    );
+    for (record, stated) in [(first, 1), (third, 3)] {
+        assert_eq!(int(record, "max_tainting"), stated);
+        assert_eq!(text(record, "tolerable"), "600.00 USD");
+        assert_eq!(text(record, "expected"), "0.00 USD");
+    }
+    // floor(x / 3r) * 3 <= floor(x / r) <= floor(x / 3r) * 3 + 2.
+    let (wide, narrow) = (
+        cents(text(first, "interval")),
+        cents(text(third, "interval")),
+    );
+    assert!(
+        narrow * 3 <= wide && wide <= narrow * 3 + 2,
+        "{wide} and {narrow}"
+    );
+    let selected = rows(data(&three), "selected").to_vec();
+    assert!(selected.len() >= rows(data(&one), "selected").len());
+
+    f.write("audited.json", &clean_mus_audit(&selected));
+    let evaluated = f.ok(&[
+        "sample",
+        "evaluate",
+        "--engagement",
+        "FY26-audit",
+        "--draw",
+        "2",
+        "--seed",
+        "8",
+        "--secret",
+        "auditor.secret",
+        "--audited",
+        "audited.json",
+    ]);
+    assert_eq!(text(&evaluated, "event"), "recorded_sample_evaluated");
+    let stringer = data(&evaluated)
+        .get("stringer")
+        .expect("a Stringer evaluation");
+    assert_eq!(int(stringer, "misstatement_count"), 0);
+
+    // Outside 1..=1000 is a usage error, and nothing is drawn.
+    for outside in ["0", "1001"] {
+        let (status, refused) = f.run(&[
+            "engagement",
+            "draw",
+            "FY26-audit",
+            "--account",
+            "1000",
+            "--method",
+            "mus",
+            "--seed",
+            "9",
+            "--secret",
+            "auditor.secret",
+            "--tolerable",
+            "600.00 USD",
+            "--expected",
+            "0.00 USD",
+            "--confidence",
+            "95",
+            "--max-tainting",
+            outside,
+        ]);
+        assert_eq!(status, 2, "{outside}: {}", refused.render());
+        assert!(
+            text(data(&refused), "message").contains("--max-tainting"),
+            "{}",
+            refused.render()
+        );
+    }
+    assert_eq!(
+        rows(data(&f.ok(&["engagement", "show", "FY26-audit"])), "draws").len(),
+        2
+    );
+}
+
+#[test]
+fn a_changed_day_or_engagement_does_not_restart_the_count_of_draws() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    f.ok(&[
+        "engagement",
+        "open",
+        "FY26-review",
+        "--kind",
+        "review",
+        "--period",
+        "FY2026-P03",
+        "--overall",
+        "500.00 USD",
+        "--performance",
+        "375.00 USD",
+        "--clearly-trivial",
+        "25.00 USD",
+    ]);
+    let first = f.ok(&mus_draw("FY26-audit", "7", &[]));
+    // The same account, as of another day, in another engagement: a new
+    // population digest and draw 1 of its engagement, but not of the account.
+    let moved = f.ok(&mus_draw("FY26-review", "7", &["--as-of", "2026-03-30"]));
+    let first_record = data(&first).get("draw").unwrap();
+    let moved_record = data(&moved).get("draw").unwrap();
+    assert_eq!(int(moved_record, "number"), 1);
+    assert_eq!(text(moved_record, "as_of"), "2026-03-30");
+    assert_ne!(
+        text(moved_record, "population_digest"),
+        text(first_record, "population_digest"),
+        "the digest holds the as-of day, so it cannot be what draws are counted by"
+    );
+    // A draw of another account is not a draw of Cash.
+    f.ok(&[
+        "engagement",
+        "draw",
+        "FY26-audit",
+        "--account",
+        "4000",
+        "--method",
+        "mus",
+        "--seed",
+        "7",
+        "--secret",
+        "auditor.secret",
+        "--interval",
+        "300.00 USD",
+        "--confidence",
+        "90",
+    ]);
+
+    f.write(
+        "audited.json",
+        &clean_mus_audit(rows(data(&moved), "selected")),
+    );
+    let evaluated = f.ok(&evaluate_draw("FY26-review", "1", "auditor.secret"));
+    let e = data(&evaluated);
+    let counted: Vec<(String, i128)> = rows(e, "draws_of_account")
+        .iter()
+        .map(|row| (text(row, "engagement").to_string(), int(row, "number")))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("FY26-audit".to_string(), 1),
+            ("FY26-review".to_string(), 1)
+        ]
+    );
+    assert_eq!(text(e, "risk_bound_year"), "10.00%");
+    assert_eq!(text(e, "risk_bound_all"), "10.00%");
+}
+
+#[test]
+fn a_population_changed_after_the_draw_is_named_and_a_record_date_does_not_move_the_year() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    let drawn = f.ok(&mus_draw("FY26-audit", "7", &[]));
+    let d = data(&drawn);
+    assert_eq!(int(d, "population_count"), 6);
+    let selected = rows(d, "selected").to_vec();
+
+    // A receipt recorded after the draw joins Cash's open items.
+    f.post("rcpt-late", "2026-03-11", "1000", "4000", "90.00");
+    // A second draw of Cash in the same engagement, its record dated in
+    // another year: the drawer's --date does not take it out of FY2026,
+    // where its engagement's periods are.
+    f.ok(&mus_draw("FY26-audit", "8", &["--date", "2027-06-30"]));
+
+    f.write("audited.json", &clean_mus_audit(&selected));
+    let evaluated = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    let e = data(&evaluated);
+    // The evaluation speaks of the population as drawn ...
+    assert_eq!(int(e, "population_count"), 6);
+    assert_eq!(text(e, "population_total"), "2700.00 USD");
+    // ... and says the one at the head is no longer it.
+    let at_head = e.get("population_at_head").expect("population_at_head");
+    assert_eq!(int(at_head, "count"), 7);
+    assert_eq!(text(at_head, "total"), "2790.00 USD");
+    assert_eq!(
+        at_head.get("changed_since_draw"),
+        Some(&Json::Bool(true)),
+        "{}",
+        evaluated.render()
+    );
+    assert_ne!(
+        text(at_head, "digest"),
+        text(d.get("draw").expect("draw record"), "population_digest")
+    );
+    assert_eq!(rows(e, "draws_of_account").len(), 2);
+    assert_eq!(text(e, "risk_bound_year"), "10.00%");
+    assert_eq!(text(e, "risk_bound_all"), "10.00%");
+}
+
+#[test]
+fn the_draw_record_does_not_reveal_the_items_and_a_wrong_secret_is_refused() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    let mine = f.ok(&sequential_draw("auditor.secret", "7"));
+    // The same stated seed with another secret: another commitment, another
+    // seed used, other items. The book holds neither secret.
+    let theirs = f.ok(&sequential_draw("other.secret", "7"));
+    let (m, t) = (data(&mine), data(&theirs));
+    let (mine_record, their_record) = (m.get("draw").unwrap(), t.get("draw").unwrap());
+    assert_eq!(int(their_record, "number"), 2);
+    assert_ne!(
+        text(mine_record, "seed_commitment"),
+        text(their_record, "seed_commitment")
+    );
+    assert_ne!(int(m, "effective_seed"), int(t, "effective_seed"));
+    let ids = |out: &Json| -> Vec<String> {
+        rows(out, "sequence")
+            .iter()
+            .map(|item| text(item, "item_id").to_string())
+            .collect()
+    };
+    assert_eq!(ids(m).len(), 8);
+    assert_ne!(ids(m), ids(t));
+
+    // What the book shows of a draw: its parameters and the commitment,
+    // never the seed, the seed used or an item.
+    let shown = f.ok(&["engagement", "show", "FY26-audit"]);
+    for draw in rows(data(&shown), "draws") {
+        let Json::Obj(fields) = draw else {
+            panic!("a draw is an object: {}", draw.render());
+        };
+        for (key, _) in fields {
+            assert!(
+                !["seed", "effective_seed", "selected", "sequence", "secret"]
+                    .contains(&key.as_str()),
+                "the record shows `{key}`"
+            );
+        }
+    }
+
+    // Evaluation opens the commitment: the other secret, or the right secret
+    // with another seed, is refused before any audited value is read.
+    f.write("audited.json", &clean_sequential_audit(rows(m, "sequence")));
+    let (status, wrong) = f.run(&evaluate_draw("FY26-audit", "1", "other.secret"));
+    assert_eq!(status, 8, "{}", wrong.render());
+    assert!(
+        text(data(&wrong), "message").contains("do not open"),
+        "{}",
+        wrong.render()
+    );
+    let mut other_seed = evaluate_draw("FY26-audit", "1", "auditor.secret");
+    other_seed[7] = "8";
+    let (status, wrong) = f.run(&other_seed);
+    assert_eq!(status, 8, "{}", wrong.render());
+    f.write("short.secret", &SECRET[..63]);
+    let (status, short) = f.run(&evaluate_draw("FY26-audit", "1", "short.secret"));
+    assert_eq!(status, 2, "{}", short.render());
+    assert!(text(data(&short), "fix").contains("openssl rand -hex 32"));
+    // One byte repeated 32 times is no secret: such a draw is refused and
+    // records nothing.
+    for weak in ["0".repeat(64), "F".repeat(64)] {
+        f.write("weak.secret", &weak);
+        let (status, refused) = f.run(&sequential_draw("weak.secret", "7"));
+        assert_eq!(status, 2, "{}", refused.render());
+        assert!(
+            text(data(&refused), "message").contains("repeats one byte"),
+            "{}",
+            refused.render()
+        );
+    }
+    let shown = f.ok(&["engagement", "show", "FY26-audit"]);
+    assert_eq!(rows(data(&shown), "draws").len(), 2);
+    // A draw's flag on another subcommand is refused, not ignored, and the
+    // refusal names the subcommand it belongs to (the registry's check,
+    // c6104bc22, which runs before the command's own).
+    let (status, stray) = f.run(&["engagement", "show", "FY26-audit", "--seed", "7"]);
+    assert_eq!(status, 2, "{}", stray.render());
+    assert!(
+        text(data(&stray), "message").contains(
+            "--seed is not a flag of `fa engagement show`; it belongs to engagement draw"
+        ),
+        "{}",
+        stray.render()
+    );
+    // The right file opens it.
+    let opened = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    assert_eq!(
+        int(data(&opened), "effective_seed"),
+        int(m, "effective_seed")
+    );
+}
+
+/// An understated item is listed apart and raises nothing; an item that
+/// cannot be audited counts as wrong by the stated maximum.
+#[test]
+fn a_sequential_evaluation_lists_an_understatement_and_counts_an_unauditable_item_in_full() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    let drawn = f.ok(&sequential_draw("auditor.secret", "7"));
+    let items = rows(data(&drawn), "sequence").to_vec();
+    let under = text(&items[0], "item_id").to_string();
+    let lost = items
+        .iter()
+        .map(|item| text(item, "item_id"))
+        .find(|id| *id != under)
+        .expect("two different items in eight draws")
+        .to_string();
+    let audit: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let id = text(item, "item_id");
+            let value = if id == lost {
+                r#""unauditable":"the deposit slip is missing""#.to_string()
+            } else if id == under {
+                let more = cents(text(item, "book_value")) + 1_000;
+                format!(r#""audited":"{}.{:02} USD""#, more / 100, more % 100)
+            } else {
+                format!(r#""audited":"{}""#, text(item, "book_value"))
+            };
+            format!(r#"{{"draw":{},"item_id":"{id}",{value}}}"#, i + 1)
+        })
+        .collect();
+    f.write(
+        "audited.json",
+        &format!(r#"{{"items":[{}]}}"#, audit.join(",")),
+    );
+    let evaluated = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
+    let seq = data(&evaluated)
+        .get("sequential")
+        .expect("a sequential evaluation");
+    assert_eq!(seq.get("has_unauditable_items"), Some(&Json::Bool(true)));
+    let understated = rows(seq, "understatements");
+    let times = items
+        .iter()
+        .filter(|item| text(item, "item_id") == under)
+        .count();
+    assert_eq!(understated.len(), times, "{}", seq.render());
+    for row in understated {
+        assert_eq!(text(row, "item_id"), under);
+        assert_eq!(text(row, "understatement"), "10.00 USD");
+    }
+    for step in rows(seq, "steps") {
+        let id = text(step, "item_id");
+        if id == lost {
+            assert_eq!(step.get("unauditable"), Some(&Json::Bool(true)));
+            assert_eq!(text(step, "tainting"), "1/1");
+        } else {
+            assert_eq!(step.get("unauditable"), Some(&Json::Bool(false)));
+            assert!(text(step, "tainting").starts_with("0/"), "{id}");
+        }
+    }
+}
+
+#[test]
+fn a_sequential_evaluation_refuses_a_fixed_interval_draw_and_another_confidence() {
+    let f = Fixture::new();
+    receipts(&f);
+    f.ok(OPEN);
+    let fixed = f.ok(&mus_draw("FY26-audit", "7", &[]));
+    let sequential = f.ok(&sequential_draw("auditor.secret", "7"));
+    let s = data(&sequential);
+    assert_eq!(int(s.get("draw").unwrap(), "number"), 2);
+    assert_eq!(s.get("selected"), Some(&Json::Null));
+    let items = rows(s, "sequence").to_vec();
+    assert_eq!(items.len(), 8);
+
+    // Every shown item audited clean: the betting test's log per item and
+    // the next items to audit.
+    f.write("audited.json", &clean_sequential_audit(&items));
+    let mut args = evaluate_draw("FY26-audit", "2", "auditor.secret");
+    args.extend(["--count", "3"]);
+    let evaluated = f.ok(&args);
+    let e = data(&evaluated);
+    assert_eq!(e.get("stringer"), Some(&Json::Null));
+    let seq = e.get("sequential").expect("a sequential evaluation");
+    assert_eq!(text(seq, "tolerable"), "500.00 USD");
+    assert_eq!(int(seq, "draws_evaluated"), 8);
+    assert_eq!(rows(seq, "capitals_e18").len(), 10);
+    let steps = rows(seq, "steps");
+    assert_eq!(steps.len(), 8);
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(int(step, "draw"), i as i128 + 1);
+        assert_eq!(text(step, "item_id"), text(&items[i], "item_id"));
+        assert_eq!(rows(step, "capitals_e18").len(), 10);
+    }
+    let next = rows(seq, "next_items");
+    assert_eq!(next.len(), 3);
+    assert_eq!(int(&next[0], "draw"), 9);
+    assert_eq!(rows(e, "draws_of_account").len(), 2);
+
+    // Another confidence is refused: the draw is evaluated at its own.
+    let mut other = evaluate_draw("FY26-audit", "2", "auditor.secret");
+    other.extend(["--confidence", "90"]);
+    let (status, refused) = f.run(&other);
+    assert_eq!(status, 2, "{}", refused.render());
+    assert!(
+        text(data(&refused), "message").contains("recorded at 95% confidence"),
+        "{}",
+        refused.render()
+    );
+
+    // The fixed-interval draw's items are not draws of the sequential one:
+    // they are spaced at the interval and not independent. One that is not
+    // the sequential draw 1 goes first, so the rows are another sample's
+    // and never, by chance, this one's in the same order.
+    let mut fixed_items = rows(data(&fixed), "selected").to_vec();
+    let other = fixed_items
+        .iter()
+        .position(|item| text(item, "item_id") != text(&items[0], "item_id"))
+        .expect("an MUS item that is not the sequential draw 1");
+    fixed_items.swap(0, other);
+    f.write("audited.json", &clean_sequential_audit(&fixed_items));
+    let (status, refused) = f.run(&evaluate_draw("FY26-audit", "2", "auditor.secret"));
+    assert_eq!(status, 8, "{}", refused.render());
+    assert!(
+        text(data(&refused), "message").contains("another sample"),
+        "{}",
+        refused.render()
+    );
+
+    // A gap in the draws is refused by name.
+    let gapped: Vec<String> = items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(i, item)| {
+            format!(
+                r#"{{"draw":{},"item_id":"{}","audited":"{}"}}"#,
+                i + 1,
+                text(item, "item_id"),
+                text(item, "book_value")
+            )
+        })
+        .collect();
+    f.write(
+        "audited.json",
+        &format!(r#"{{"items":[{}]}}"#, gapped.join(",")),
+    );
+    let (status, refused) = f.run(&evaluate_draw("FY26-audit", "2", "auditor.secret"));
+    assert_eq!(status, 2, "{}", refused.render());
 }

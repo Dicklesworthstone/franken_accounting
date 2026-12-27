@@ -702,6 +702,51 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Journal a sample drawn in `draw.engagement` before any of its items
+    /// is shown (bead fa-r8zg.54), with the chain commitment at the record's
+    /// sequence, which the sample's seed depends on.
+    pub async fn record_draw(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        draw: fa_journal::SampleDraw,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+    ) -> Outcome<(fa_journal::DrawRecorded, [u8; 32])> {
+        let description = format!(
+            "record a {} sample drawn in engagement {}",
+            draw.method.name(),
+            draw.engagement
+        );
+        let req = self.engagement_request(
+            cx,
+            capability,
+            effective_date,
+            &description,
+            idempotency_key,
+        )?;
+        let recorded =
+            match fa_journal::record_draw(&mut self.db, cx, &self.context, draw, req).await? {
+                Ok(recorded) => recorded,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        Ok(
+            fa_journal::chain_commitment_at(&mut self.db, cx, recorded.recorded_at)
+                .await?
+                .map(|chain| (recorded, chain)),
+        )
+    }
+
+    /// The substrate's chain commitment at `at` (bead fa-r8zg.54): a
+    /// recorded draw's seed depends on the one at its record's sequence.
+    pub async fn chain_commitment_at(
+        &mut self,
+        cx: &PurposeContexts,
+        at: CommitSeq,
+    ) -> Outcome<[u8; 32]> {
+        Ok(fa_journal::chain_commitment_at(&mut self.db, cx, at).await?)
+    }
+
     /// Journal `engagement`'s carry-forward of `prior`'s uncorrected
     /// misstatements (plan §11.12, SAB 108).
     #[allow(clippy::too_many_arguments)]

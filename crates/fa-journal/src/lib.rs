@@ -154,17 +154,18 @@ pub use draft::{
 pub use engagement::{
     AdjustmentDecided, AdjustmentDecision, AdjustmentProposed, AdjustmentState, Carried,
     CarriedForward, CarriedItem, CarryForward, CarryForwardSource, CarryForwardView,
-    CompletionView, DocumentationCompleted, DocumentationCompletion, EngagementKind,
-    EngagementOpened, EngagementProcedureRun, EngagementProfile, EngagementRequest,
-    EngagementState, EngagementView, FindingFiled, FindingInIndex, Materiality,
-    OutOfPeriodCorrection, OutOfPeriodItem, ProcedureRunFiled, ProcedureRunInIndex,
-    ProcedureRunOutcome, ProposalLeg, ProposalView, ProposedAdjustment, RecordedDecision,
-    StatementEffect, Uncorrected, UncorrectedItem, UncorrectedSummary, UntestedReason,
-    WorkpaperConfirmation, WorkpaperFiled, WorkpaperRepresentation, WorkpaperView, carry_forward,
-    carry_forward_qualified, complete_documentation, decide_adjustment, file_finding,
+    CompletionView, DRAW_CONFIDENCES, DocumentationCompleted, DocumentationCompletion, DrawMethod,
+    DrawRecorded, DrawView, EngagementKind, EngagementOpened, EngagementProcedureRun,
+    EngagementProfile, EngagementRequest, EngagementState, EngagementView, FindingFiled,
+    FindingInIndex, MAX_STATED_TAINTING, Materiality, OutOfPeriodCorrection, OutOfPeriodItem,
+    ProcedureRunFiled, ProcedureRunInIndex, ProcedureRunOutcome, ProposalLeg, ProposalView,
+    ProposedAdjustment, RecordedDecision, SampleDraw, StatementEffect, Uncorrected,
+    UncorrectedItem, UncorrectedSummary, UntestedReason, WorkpaperConfirmation, WorkpaperFiled,
+    WorkpaperRepresentation, WorkpaperView, carry_forward, carry_forward_qualified,
+    chain_commitment_at, complete_documentation, decide_adjustment, file_finding,
     file_procedure_run, file_workpaper, list_engagements, open_engagement, prior_period_error,
-    propose_adjustment, read_engagement, read_uncorrected_engagement_chain, superseder_at,
-    uncorrected_misstatements, with_prior_period_error,
+    propose_adjustment, read_engagement, read_uncorrected_engagement_chain, record_draw,
+    superseder_at, uncorrected_misstatements, with_prior_period_error,
 };
 pub use entry_history::{EntryHistoryVerification, verify_entry_history};
 pub use evidence::{

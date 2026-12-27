@@ -1009,6 +1009,27 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
         ),
         row(
             &[
+                "engagement",
+                "draw",
+                "no-such-engagement",
+                "--account",
+                "1200",
+                "--method",
+                "mus",
+                "--seed",
+                "7",
+                "--secret",
+                "no-such-secret",
+                "--interval",
+                "100.00 USD",
+                "--confidence",
+                "95",
+            ],
+            &[Op::Produce, Op::Read],
+            Reaches,
+        ),
+        row(
+            &[
                 "adjustment",
                 "propose",
                 "--engagement",

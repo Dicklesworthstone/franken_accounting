@@ -666,6 +666,39 @@ impl Book {
         }
     }
 
+    /// Journal a sample drawn in `draw.engagement` before any of its items
+    /// is shown (bead fa-r8zg.54), and the chain commitment at the record's
+    /// sequence, which the sample's seed depends on.
+    pub fn record_draw(
+        &mut self,
+        capability: fa_journal::Capability,
+        draw: fa_journal::SampleDraw,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+    ) -> Outcome<(fa_journal::DrawRecorded, [u8; 32])> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_draw(
+            &purposes, capability, draw, effective_date, idempotency_key,
+        )))
+    }
+
+    /// The substrate's chain commitment at `at`, which the seed of the draw
+    /// recorded there depends on (bead fa-r8zg.54). Admits what reading an
+    /// engagement admits.
+    pub fn chain_commitment_at(
+        &mut self,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<[u8; 32]> {
+        let purposes = match self.admit_engagement_read(capability)? {
+            Ok(purposes) => purposes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.chain_commitment_at(&purposes, at),
+        ))
+    }
+
     /// One engagement's profile and recorded lifecycle controls.
     /// Admits whole-book `Read` or current trunk `Produce` (`EngagementControl`).
     pub fn engagement(

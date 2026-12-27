@@ -51,6 +51,9 @@ const STRATIFIED_EXAMPLE: &str = "fa sample stratified --account <code> --seed <
 /// band order.
 const MAX_BANDS: usize = 98;
 
+mod recorded;
+pub(crate) use recorded::{draw, draws_json};
+
 /// The code of the one account holding `role` at `known_at` (the head when
 /// `None`): none or several is a usage error naming the fix.
 fn role_account(
@@ -104,6 +107,16 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
     };
+    // A recorded draw is evaluated from its record (bead fa-r8zg.54).
+    if method == "evaluate" && args.flag("--draw").is_some() {
+        return recorded::evaluate_draw(ctx, args);
+    }
+    if args.flag("--draw").is_some() || args.flag("--secret").is_some() {
+        return Err(usage(
+            "--draw and --secret evaluate a recorded draw: fa sample evaluate --engagement <id> --draw <n> --seed <u64> --secret <file> --audited <file>",
+            EVALUATE_EXAMPLE,
+        ));
+    }
     if method != "stratified" && args.flag("--band").is_some() {
         return Err(usage(
             "--band declares a stratified sample's strata",
@@ -635,7 +648,7 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     );
     let total = render(population.total_book_value)?;
     let human = format!(
-        "{method} sample of {} from {} open items of {code} ({total}) at known-at {}, seed {seed}; {} excluded on the other side\n{}",
+        "{method} sample of {} from {} open items of {code} ({total}) at known-at {}, seed {seed}; {} excluded on the other side; not recorded, so nothing counts this draw (fa engagement draw records one)\n{}",
         selected.len(),
         population.items.len(),
         known_at.0,
@@ -662,6 +675,7 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("excluded", Json::Arr(excluded_rows)),
         ("sample_digest", s(hex(&digest.0))),
         ("replay_command", s(replay)),
+        ("recorded", Json::Bool(false)),
     ];
     event.extend(fields);
     if stratified.is_empty() {
@@ -1071,6 +1085,31 @@ fn evaluate(
     confidence_bps: u32,
     audited: &str,
 ) -> Result<(), Fail> {
+    let items = audited_items(units, drawn, plan, audited)?;
+    let result = stringer(plan, confidence_bps, 1, &items)?;
+    let (misstatements, understatements) =
+        misstatement_rows(&items, &result, plan, drawn.population.unit, units)?;
+    emit_evaluation(
+        out,
+        units,
+        drawn,
+        plan,
+        confidence_bps,
+        &items,
+        &result,
+        misstatements,
+        understatements,
+    )
+}
+
+/// The auditor's values for exactly the items `plan` selected, each with
+/// the book value the sample holds for it.
+fn audited_items(
+    units: &fa_money::UnitRegistry,
+    drawn: &Evaluated<'_>,
+    plan: &sample::MusSamplePlan,
+    audited: &str,
+) -> Result<Vec<sample::AuditedSampleItem>, Fail> {
     let doc = crate::json::parse(audited)
         .map_err(|e| usage(format!("invalid --audited JSON: {e}"), AUDITED_SHAPE))?;
     let rows = match &doc {
@@ -1160,12 +1199,11 @@ fn evaluate(
             ]),
             cite: None,
             fix: Some(
-                "audit exactly the selected items of the sample drawn with the same --account, --seed, interval (--interval, or --tolerable, --expected and --confidence), --as-of and --as-known-at (fa sample mus)".into(),
+                "audit exactly the selected items of the sample drawn with the same --account, --seed, interval (--interval, or --tolerable, --expected and --confidence), --as-of and --as-known-at (fa sample mus); for a recorded draw, the items fa engagement draw showed, which the same command shows again".into(),
             ),
         });
     }
-    let items = plan
-        .selected
+    plan.selected
         .iter()
         .map(|item| {
             let audited_value = values
@@ -1178,9 +1216,36 @@ fn evaluate(
                 audited_value,
             })
         })
-        .collect::<Result<Vec<_>, Fail>>()?;
-    let result = sample::evaluate_stringer_bound(plan.interval, confidence_bps, &items).map_err(
+        .collect::<Result<Vec<_>, Fail>>()
+}
+
+/// The Stringer bound over `items` at the confidence, for a population
+/// whose largest error per unit of book value is `max_tainting`.
+fn stringer(
+    plan: &sample::MusSamplePlan,
+    confidence_bps: u32,
+    max_tainting: u32,
+    items: &[sample::AuditedSampleItem],
+) -> Result<sample::StringerEvaluation, Fail> {
+    sample::evaluate_stringer_bound_with_max_tainting(
+        plan.interval,
+        confidence_bps,
+        max_tainting,
+        items,
+    )
+    .map_err(
         |error| match error {
+            LanternError::Parameter { name, message, .. } if name == "max_tainting" => {
+                Fail::Verification {
+                    message: format!("sample evaluate: {message}"),
+                    detail: obj(vec![("max_tainting", Json::Int(i128::from(max_tainting)))]),
+                    cite: None,
+                    fix: Some(
+                        "an item is wrong by more than the largest error per unit of book value this evaluation assumes, so its limit does not hold: record a draw that states a larger --max-tainting (fa engagement draw) and evaluate that one; a recorded draw's maximum is never raised once its items are known"
+                            .into(),
+                    ),
+                }
+            }
             LanternError::Parameter { name, message, .. } if name == "misstatements" => usage(
                 format!("sample evaluate: {message}"),
                 format!(
@@ -1190,7 +1255,18 @@ fn evaluate(
             ),
             other => sample_error(other),
         },
-    )?;
+    )
+}
+
+/// The overstated items with their tainting and rank, and the number of
+/// understated ones (counted, never bounded).
+fn misstatement_rows(
+    items: &[sample::AuditedSampleItem],
+    result: &sample::StringerEvaluation,
+    plan: &sample::MusSamplePlan,
+    unit: UnitId,
+    units: &fa_money::UnitRegistry,
+) -> Result<(Vec<Json>, usize), Fail> {
     let render = |amount: Amount| render_amount(amount, units);
     let taintings: BTreeMap<&str, String> = result
         .ranked_taintings
@@ -1205,7 +1281,7 @@ fn evaluate(
         .collect();
     let mut misstatements = Vec::new();
     let mut understatements = 0usize;
-    for item in &items {
+    for item in items {
         let difference = item
             .book_value
             .mantissa
@@ -1222,10 +1298,7 @@ fn evaluate(
             ("item_id", s(id)),
             ("book_value", s(render(item.book_value)?)),
             ("audited_value", s(render(item.audited_value)?)),
-            (
-                "overstatement",
-                s(render(Amount::new(drawn.population.unit, difference))?),
-            ),
+            ("overstatement", s(render(Amount::new(unit, difference))?)),
             (
                 "top_stratum",
                 Json::Bool(item.book_value.mantissa >= plan.interval.mantissa),
@@ -1242,9 +1315,25 @@ fn evaluate(
             ),
         ]));
     }
+    Ok((misstatements, understatements))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_evaluation(
+    out: &Out,
+    units: &fa_money::UnitRegistry,
+    drawn: &Evaluated<'_>,
+    plan: &sample::MusSamplePlan,
+    confidence_bps: u32,
+    items: &[sample::AuditedSampleItem],
+    result: &sample::StringerEvaluation,
+    misstatements: Vec<Json>,
+    understatements: usize,
+) -> Result<(), Fail> {
+    let render = |amount: Amount| render_amount(amount, units);
     let limit = render(result.upper_misstatement_limit)?;
     let human = format!(
-        "Stringer evaluation at {}% of the MUS sample of {} ({} items, interval {}): upper misstatement limit {limit}; basic precision {}, most likely error {}, incremental allowance {}; {} overstated, {understatements} understated",
+        "Stringer evaluation at {}% of the MUS sample of {} ({} items, interval {}): upper misstatement limit {limit}; basic precision {}, most likely error {}, incremental allowance {}; {} overstated, {understatements} understated; this sample was not recorded, so other draws of the account cannot be counted (fa engagement draw records one)",
         confidence_bps / 100,
         drawn.code,
         items.len(),
@@ -1314,6 +1403,7 @@ fn evaluate(
                 s(result.upper_misstatement_limit_exact.to_string()),
             ),
             ("misstatements", Json::Arr(misstatements)),
+            ("recorded", Json::Bool(false)),
         ],
         &human,
     );

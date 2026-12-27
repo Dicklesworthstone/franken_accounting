@@ -33,8 +33,36 @@ const PROPOSE_EXAMPLE: &str = "fa adjustment propose --engagement <id> --intent 
 const SUD_EXAMPLE: &str = "fa engagement sud <id> [--definition us_gaap_small_company_income_statement] [--definition us_gaap_small_company_balance_sheet] --json";
 const DECIDE_EXAMPLE: &str = "fa adjustment book --engagement <id> --proposal <n> --entry E:<vid> --json, or fa adjustment pass --engagement <id> --proposal <n> --reason ClearlyTrivial|BelowPerformanceMateriality|ManagementDeclined|Other --json";
 
+/// The flags only `engagement draw` reads (fa-r8zg.54). The verb's one flag
+/// list admits them for every subcommand, so the others refuse them rather
+/// than ignore them.
+const DRAW_ONLY: &[&str] = &[
+    "--account",
+    "--method",
+    "--seed",
+    "--secret",
+    "--interval",
+    "--tolerable",
+    "--expected",
+    "--confidence",
+    "--max-tainting",
+    "--as-of",
+    "--count",
+];
+
 pub(crate) fn engagement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    match args.positional.get(1).map(String::as_str) {
+    let sub = args.positional.get(1).map(String::as_str);
+    if sub != Some("draw")
+        && let Some(flag) = DRAW_ONLY
+            .iter()
+            .find(|flag| !args.flag_all(flag).is_empty())
+    {
+        return Err(usage(
+            format!("{flag} is used only by fa engagement draw"),
+            "omit it here; fa engagement draw <id> --account <code> --method mus|sequential ... draws a recorded sample",
+        ));
+    }
+    match sub {
         Some("open") => open(ctx, args),
         Some("list") => list(ctx, args),
         Some("show") => show(ctx, args),
@@ -42,8 +70,9 @@ pub(crate) fn engagement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         Some("file") => file(ctx, args),
         Some("complete") => complete(ctx, args),
         Some("carry-forward") => carry_forward(ctx, args),
+        Some("draw") => crate::sample::draw(ctx, args),
         _ => Err(usage(
-            "engagement has the subcommands open, list, show, sud, file, complete and carry-forward",
+            "engagement has the subcommands open, list, show, sud, file, complete, carry-forward and draw",
             OPEN_EXAMPLE,
         )),
     }
@@ -594,18 +623,22 @@ pub(crate) fn adjustment_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     }
 }
 
-fn one_flag<'a>(args: &'a Args, flag: &str, example: &str) -> Result<Option<&'a str>, Fail> {
+pub(crate) fn one_flag<'a>(
+    args: &'a Args,
+    flag: &str,
+    example: &str,
+) -> Result<Option<&'a str>, Fail> {
     if args.flag_all(flag).len() > 1 {
         return Err(usage(format!("{flag} is given once"), example));
     }
     Ok(args.flag(flag))
 }
 
-fn require_one<'a>(args: &'a Args, flag: &str, example: &str) -> Result<&'a str, Fail> {
+pub(crate) fn require_one<'a>(args: &'a Args, flag: &str, example: &str) -> Result<&'a str, Fail> {
     one_flag(args, flag, example)?.ok_or_else(|| usage(format!("{flag} is required"), example))
 }
 
-fn unknown(engagement: &str) -> Fail {
+pub(crate) fn unknown(engagement: &str) -> Fail {
     Refusal::new(
         code::ENGAGEMENT_UNKNOWN,
         exit::REFUSAL,
@@ -626,7 +659,11 @@ fn seq(v: fgdb_types::CommitSeq) -> Json {
 
 /// Writes are the auditor's work product: current authority holding
 /// `produce`, judged before anything else is read (doctrine 8).
-fn admit_writer(book: &fa::Book, cap: &fa::Capability, purpose: &str) -> Result<(), Fail> {
+pub(crate) fn admit_writer(
+    book: &fa::Book,
+    cap: &fa::Capability,
+    purpose: &str,
+) -> Result<(), Fail> {
     book.admit_current(cap)??;
     fa_policy::require(cap, fa_policy::Op::Produce, purpose)
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))
@@ -1183,6 +1220,10 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("carry_forwards", Json::Arr(carry_forwards)),
             ("findings", Json::Arr(findings)),
             ("procedures", Json::Arr(procedures)),
+            (
+                "draws",
+                Json::Arr(crate::sample::draws_json(&view.draws, &units)?),
+            ),
         ],
         &human.join("\n"),
     );

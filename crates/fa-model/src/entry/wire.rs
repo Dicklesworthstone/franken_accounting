@@ -296,6 +296,14 @@ pub const DOCUMENT_CLAIM_EXTENSION: u16 = 48;
 /// retained certificate in an engagement's index, and whether the run had
 /// anything to test (`fa-r8zg.42`).
 pub const ENGAGEMENT_PROCEDURE_RUN_EXTENSION: u16 = 49;
+/// Extension tag 50, `fa:sample-draw:v1` (bead fa-r8zg.54): the audit
+/// sample one `EngagementControl` Draw record journals before any of its
+/// items is shown, its parameters fixed and its seed committed to — `u16
+/// version ‖ str engagement ‖ u128 account ‖ opt i32 as_of ‖ u64 population
+/// sequence ‖ [32] population digest ‖ u8 method ‖ [32] seed commitment ‖
+/// u32 confidence ‖ u32 max tainting ‖ u32 unit ‖ i128 limit ‖ opt (i128
+/// tolerable ‖ i128 expected)`. Neither the stated seed nor the auditor's secret is in it.
+pub const SAMPLE_DRAW_EXTENSION: u16 = 50;
 pub const PRIOR_PERIOD_ADJUSTMENT_SCHEMA_MINOR: u16 = 3;
 
 const FX_CARRYING_TRANSFER_FORMAT: &[u8] = b"fa:fx-carrying-transfer:v1";
@@ -510,6 +518,7 @@ pub const KNOWN_EXTENSION_TAGS: &[u16] = &[
     ASSET_IMPAIRMENT_EXTENSION,
     DOCUMENT_CLAIM_EXTENSION,
     ENGAGEMENT_PROCEDURE_RUN_EXTENSION,
+    SAMPLE_DRAW_EXTENSION,
 ];
 
 // ---------------------------------------------------------------------------

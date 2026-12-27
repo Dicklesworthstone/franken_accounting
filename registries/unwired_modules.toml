@@ -210,6 +210,11 @@ consumer = "crates/fa-lantern/tests/lantern.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-lantern/tests/lantern.rs."
 
 [[verification_item]]
+path = "fa_lantern::sample::evaluate_stringer_bound"
+consumer = "crates/fa-lantern/tests/lantern/amount_boundaries.rs"
+reason = "The Stringer bound at the default maximum tainting (1), kept for the procedure's boundary tests; fa sample evaluate calls evaluate_stringer_bound_with_max_tainting with the draw's declared bound (fa-r8zg.54)."
+
+[[verification_item]]
 path = "fa_money::lot::convert_with_law"
 consumer = "crates/fa-registers/tests/registers_lots_and_translation.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers_lots_and_translation.rs."
@@ -520,86 +525,8 @@ reason = "FRE 902(11) weak-item reason enum awaiting MatterProductionPackage / f
 expires = "2027-01-21"
 
 [[unwired_item]]
-path = "fa_lantern::sample::SequentialDrawItem"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::SequentialEvaluation"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::SequentialObservation"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::SequentialStepLog"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale sampling type; CLI engagement draw/evaluate surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::betting_decision_card"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale decision-card builder; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::betting_rejection_threshold"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale threshold helper; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::betting_step_capitals"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale capital transition; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::betting_weighted_average"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale average capital helper; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
 path = "fa_lantern::sample::collect_understatements"
 owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling understatement collector; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::compute_seed_commitment"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling seed commitment helper; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::derive_effective_seed"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling seed derivation helper; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::evaluate_sequential_sample"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential betting-martingale evaluator; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::sample_sequential_draws"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling draw generator; CLI engagement surface lands under fa-r8zg.54."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_lantern::sample::verify_seed_commitment"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling seed verification helper; CLI engagement surface lands under fa-r8zg.54."
+reason = "Sequential sampling understatement collector; no command calls it: the recorded sequential evaluation lists understatements from its own result (fa-r8zg.54)."
 expires = "2027-01-21"
 

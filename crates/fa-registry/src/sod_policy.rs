@@ -73,6 +73,7 @@ const ENGAGEMENT_TRANSITIONS: &[&str] = &[
     "File",
     "Complete",
     "CarryForward",
+    "Draw",
 ];
 /// A RestatementCase's life cycle (plan §8.3; fa-75j4). Slice 1 registers
 /// the transitions it journals.

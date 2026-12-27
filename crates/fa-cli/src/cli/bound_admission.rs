@@ -401,7 +401,7 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
         }
         ("schedule", Some("asset")) if sub2 == Some("create") => Some(EntryClass::SCHEMA_CONTROL),
         ("scenario", Some("open" | "discard")) => Some(EntryClass::SCENARIO_CONTROL),
-        ("engagement", Some("open" | "file" | "complete" | "carry-forward")) => {
+        ("engagement", Some("open" | "file" | "complete" | "carry-forward" | "draw")) => {
             Some(EntryClass::ENGAGEMENT_CONTROL)
         }
         ("close", Some("start" | "step" | "run")) => Some(EntryClass::CLOSE_CONTROL),
@@ -789,6 +789,7 @@ pub(super) fn host_path_arguments<'a>(
         "--issuer-token",
         "--privilege",
         "--equity-request",
+        "--secret",
     ] {
         for value in args.flag_all(flag) {
             if value != "-" {

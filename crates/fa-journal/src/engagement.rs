@@ -121,6 +121,13 @@ pub use procedure_run::{
     UntestedReason, file_procedure_run,
 };
 
+#[path = "engagement/draw.rs"]
+mod draw;
+pub use draw::{
+    DRAW_CONFIDENCES, DrawMethod, DrawRecorded, DrawView, MAX_STATED_TAINTING, SampleDraw,
+    chain_commitment_at, record_draw,
+};
+
 /// The kind of engagement (Appendix A `Engagement.kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EngagementKind {
@@ -744,6 +751,9 @@ pub struct EngagementView {
     pub findings: Vec<FindingInIndex>,
     /// The procedure runs filed in the engagement's index, in filing order.
     pub procedure_runs: Vec<ProcedureRunInIndex>,
+    /// Every sample drawn in the engagement, numbered from 1 in journal
+    /// order (bead fa-r8zg.54).
+    pub draws: Vec<DrawView>,
 }
 
 /// A Lantern finding filed in an engagement's index (plan §11.12: the
@@ -1131,6 +1141,7 @@ enum Kind {
     File,
     Complete,
     CarryForward,
+    Draw,
 }
 
 impl Kind {
@@ -1143,6 +1154,7 @@ impl Kind {
             Self::File => "File",
             Self::Complete => "Complete",
             Self::CarryForward => "CarryForward",
+            Self::Draw => "Draw",
         }
     }
 
@@ -1155,20 +1167,23 @@ impl Kind {
             Self::File => 4,
             Self::Complete => 5,
             Self::CarryForward => 6,
+            Self::Draw => 7,
         }
     }
 
     /// `(from, to)` on the record's object: the Engagement for Open,
-    /// Propose, File, Complete and CarryForward, the ProposedAdjustment for
-    /// Book and Pass. Propose, File and CarryForward keep the engagement's
-    /// state (`state`), so a record journaled after documentation completion
+    /// Propose, File, Complete, CarryForward and Draw, the ProposedAdjustment
+    /// for Book and Pass. Propose, File, CarryForward and Draw keep the
+    /// engagement's state (`state`), so a record journaled after documentation completion
     /// says so; Complete moves it from Open to DocumentationComplete, once.
     fn states(self, state: EngagementState) -> (u8, u8) {
         let open = EngagementState::Open.tag();
         let proposed = AdjustmentState::Proposed.tag();
         match self {
             Self::Open => (0, open),
-            Self::Propose | Self::File | Self::CarryForward => (state.tag(), state.tag()),
+            Self::Propose | Self::File | Self::CarryForward | Self::Draw => {
+                (state.tag(), state.tag())
+            }
             Self::Complete => (open, EngagementState::DocumentationComplete.tag()),
             Self::Book => (proposed, AdjustmentState::Booked.tag()),
             Self::Pass => (proposed, AdjustmentState::Passed.tag()),
@@ -1299,6 +1314,7 @@ pub(crate) fn is_lifecycle_control(entry: &fa_model::Entry, vid: VId) -> bool {
             [(fa_model::entry::ENGAGEMENT_CARRY_FORWARD_EXTENSION, _)],
             [TypedRef::Vertex(_)],
         )
+        | (1 | 2, _, [(fa_model::entry::SAMPLE_DRAW_EXTENSION, _)], [TypedRef::Vertex(_)])
         | (1 | 2, _, [], [TypedRef::Object(_) | TypedRef::Vertex(_)]) => {
             from == to && *reason_code == 0
         }
@@ -3714,6 +3730,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     let mut procedure_runs = Vec::new();
     // Every record that files a run: a run and its reason can be two.
     let mut procedure_records = Vec::new();
+    let mut draws: Vec<DrawView> = Vec::new();
     let mut documentation: Option<CompletionView> = None;
     for (record, entry, recorded_at, from, to) in records_into(db, vid, seq)? {
         let Some(ControlPayload::LifecycleTransition {
@@ -3785,6 +3802,30 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     added_after_completion: f == complete,
                     confirmation: workpaper_confirmation(db, &profile, document)?,
                     representation: workpaper_representation(db, &profile, document)?,
+                });
+            }
+            (f, t)
+                if f == t
+                    && (f == open || f == complete)
+                    && draw::draw_of(&entry, &profile.engagement, record)?.is_some() =>
+            {
+                let Some(draw) = draw::draw_of(&entry, &profile.engagement, record)? else {
+                    continue;
+                };
+                let number = u32::try_from(draws.len() + 1).map_err(|_| {
+                    KernelError::Corrupt(format!(
+                        "engagement `{}` has too many draws",
+                        profile.engagement
+                    ))
+                })?;
+                draws.push(DrawView {
+                    draw,
+                    number,
+                    record,
+                    recorded_at,
+                    recorded_by: entry.proposal.principal_ref,
+                    recorded_on: entry.proposal.effective_date,
+                    added_after_completion: f == complete,
                 });
             }
             (f, t)
@@ -3908,6 +3949,11 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     .map(|f: &FindingInIndex| (f.filed_at, f.added_after_completion)),
             )
             .chain(procedure_records)
+            .chain(
+                draws
+                    .iter()
+                    .map(|d: &DrawView| (d.recorded_at, d.added_after_completion)),
+            )
             .any(|(at, after)| completed_at.is_some_and(|c| at > c) != after)
         || (completed_at.is_some() && procedure_runs.iter().any(procedure_run::stands_unexplained))
     {
@@ -3946,6 +3992,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         carry_forwards,
         findings,
         procedure_runs,
+        draws,
     })
 }
 
@@ -4924,6 +4971,7 @@ mod tests {
             carry_forwards: Vec::new(),
             findings: Vec::new(),
             procedure_runs: Vec::new(),
+            draws: Vec::new(),
         }
     }
 

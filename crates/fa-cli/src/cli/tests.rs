@@ -887,3 +887,56 @@ fn book_error_surfaces_actionable_fix_hints_and_withholds_them_on_corruption() {
         );
     }
 }
+
+/// fa-r8zg.54: a draw's and an evaluation's `--secret` names a file the
+/// command reads, so a launch-bound session reads it only inside its
+/// `--files` root, and fad only inside its `--files-root`, like `--audited`.
+#[test]
+fn an_auditor_secret_is_a_host_path_both_containment_checks_walk() {
+    let reg = verbs::registry().expect("verbs.toml");
+    for words in [
+        vec![
+            "engagement",
+            "draw",
+            "FY26-audit",
+            "--account",
+            "1000",
+            "--method",
+            "mus",
+            "--seed",
+            "7",
+            "--secret",
+            "auditor.secret",
+            "--interval",
+            "300.00 USD",
+            "--confidence",
+            "95",
+        ],
+        vec![
+            "sample",
+            "evaluate",
+            "--engagement",
+            "FY26-audit",
+            "--draw",
+            "1",
+            "--seed",
+            "7",
+            "--secret",
+            "auditor.secret",
+            "--audited",
+            "audited.json",
+        ],
+    ] {
+        let argv: Vec<String> = words.into_iter().map(str::to_string).collect();
+        let parsed = crate::args::parse(&argv, &reg.value_flags(), &reg.switches()).unwrap();
+        let paths = host_path_arguments(&argv[0], &parsed);
+        assert!(
+            paths.iter().any(|(flag, value, kind)| {
+                *flag == "--secret"
+                    && &**value == "auditor.secret"
+                    && *kind == bound_admission::HostPath::Content
+            }),
+            "{argv:?}: {paths:?}"
+        );
+    }
+}
