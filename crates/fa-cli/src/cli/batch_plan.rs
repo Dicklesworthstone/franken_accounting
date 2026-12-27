@@ -605,7 +605,6 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         .iter()
         .map(|entry| &entry.proposal)
         .collect();
-    super::plan_commit::saved_plan_clock(ctx, args, &proposals)?;
     let timeouts: Vec<_> = proposals
         .iter()
         .copied()
@@ -617,6 +616,9 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         .map(|entry| entry.proposal.class)
         .collect();
     let capability = ctx.capability(args, &["post"])?;
+    // Checks the clock record a timed hold counts from (fa-o9b7).
+    let clock = ctx.capability(args, &["post", "read"])?;
+    let time_recorded = ctx.time_already_recorded();
     let mut book = ctx.books.open_admitted(args, |book| {
         // Match `fa_journal::batch::authorize_plan_batch`: refuse Agents on
         // trunk, missing `post`, wrong-book, and scoped tokens before stamping
@@ -636,6 +638,14 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    super::plan_commit::saved_plan_clock(
+        &mut book,
+        &ctx.out,
+        args,
+        time_recorded,
+        &clock,
+        &proposals,
+    )?;
     let posted = match book.commit_batch_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {

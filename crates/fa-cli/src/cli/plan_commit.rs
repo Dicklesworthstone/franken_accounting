@@ -719,7 +719,7 @@ pub(crate) fn emit_post_plan(
     }
     if let Some(deadline) = deadline.as_str() {
         human.push_str(&format!(
-            "\nHeld until {deadline} if this plan is committed (fa commit --plan, with --no-tick on a host that records no clock): the deadline counts from the book's latest clock record. Posted without --dry-run, the deadline counts from a clock record made for that posting."
+            "\nHeld until {deadline} if this plan is committed (fa commit --plan, with --no-tick on a host that records no clock): the deadline counts from the book's latest clock record when the plan was made, and may already have passed when it is committed. Posted without --dry-run on a host that records no clock, the deadline counts from a clock record made for that posting; through a daemon with timed work, from its latest record."
         ));
     }
     if let Some((ordinal, requested, moved)) = &balancing {
@@ -1130,7 +1130,6 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         CommitPlan::Replacement(plan) => return commit_replacement_cmd(ctx, args, *plan),
         CommitPlan::Batch(plan) => return batch_plan::commit(ctx, args, *plan),
     };
-    saved_plan_clock(ctx, args, &[plan.proposal()])?;
     let plan_digest = hex(&plan.digest().map_err(|e| {
         usage(
             format!("cannot identify plan: {e}"),
@@ -1170,6 +1169,9 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     verify_confirm_plan(args, &certificate_digest, "post plan")?;
     let capability = ctx.capability(args, &["post"])?;
+    // Checks the clock record a timed hold counts from (fa-o9b7).
+    let clock = ctx.capability(args, &["post", "read"])?;
+    let time_recorded = ctx.time_already_recorded();
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_for_post(
             &capability,
@@ -1185,6 +1187,14 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    saved_plan_clock(
+        &mut book,
+        &ctx.out,
+        args,
+        time_recorded,
+        &clock,
+        &[plan.proposal()],
+    )?;
     let posted = match book.commit_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
@@ -1457,24 +1467,40 @@ impl HoldTiming {
 /// fa-o9b7: a saved plan's timed hold counts from the clock record of the
 /// book it was planned on. A fresh record at commit would invalidate the plan
 /// (it witnesses the latest record), so on a host that records no clock the
-/// plan commits only under `--no-tick`, which keeps the deadline it shows.
+/// plan commits only under `--no-tick`, which keeps the deadline it shows; an
+/// exact retry, which writes nothing, needs neither. The record the hold
+/// counts from is then checked like that of any timed hold this command
+/// records no clock for: refused in a clock gap or when it is not
+/// corroborated, and named in a warning where no daemon keeps the clock.
 pub(super) fn saved_plan_clock(
-    ctx: &Ctx<'_>,
+    book: &mut Book,
+    out: &Out,
     args: &Args,
+    time_recorded: bool,
+    clock: &Capability,
     proposals: &[&EntryPayload],
 ) -> Result<(), Fail> {
-    if ctx.time_already_recorded()
-        || args.switch("--no-tick")
-        || proposals
-            .iter()
-            .all(|proposal| timeout_of(proposal).is_none())
-    {
+    let timed: Vec<&EntryPayload> = proposals
+        .iter()
+        .copied()
+        .filter(|proposal| timeout_of(proposal).is_some())
+        .collect();
+    if timed.is_empty() || super::posting::already_posted(book, clock, &timed)? {
         return Ok(());
     }
-    Err(usage(
-        "this plan holds amounts until a deadline that counts from the clock record of the book it was planned on, which may be weeks old; nothing was posted",
-        "commit it with --no-tick to keep the deadline the plan shows, or post the intent with fa reserve or fa post (no --dry-run), which records this host's clock first",
-    ))
+    if !time_recorded && !args.switch("--no-tick") {
+        return Err(usage(
+            "this plan holds amounts until a deadline that counts from the clock record of the book it was planned on, which may be weeks old; nothing was posted",
+            "commit it with --no-tick to keep the deadline the plan shows, or post the intent with fa reserve or fa post (no --dry-run), which records this host's clock first",
+        ));
+    }
+    super::posting::check_unrecorded_holds(
+        book,
+        out,
+        time_recorded,
+        clock,
+        super::posting::ANCHOR_FIX_PLAN,
+    )
 }
 
 pub(crate) fn emit_posted(

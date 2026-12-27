@@ -855,10 +855,18 @@ pub(super) fn post_batch_document(
     // submit_post_batch commits unless this is a rehearsal or a draft.
     if draft.is_none() && !args.switch("--dry-run") && !out.is_bound_agent() {
         let proposals: Vec<_> = batch.members().iter().map(PostIntent::proposal).collect();
-        record_clock_for_holds(&mut book, args, time_recorded, &clock, &proposals, |book| {
-            let _ = book.plan_batch(batch.clone(), &capability)??;
-            Ok(())
-        })?;
+        record_clock_for_holds(
+            &mut book,
+            out,
+            args,
+            time_recorded,
+            &clock,
+            &proposals,
+            |book| {
+                let _ = book.plan_batch(batch.clone(), &capability)??;
+                Ok(())
+            },
+        )?;
     }
     submit_post_batch(
         out, &mut book, &ctx.files, args, batch, capability, &classes, draft,
@@ -2622,26 +2630,48 @@ pub(crate) fn check_similar_entries(
 
 /// What a capability without `witness` or `read` can do instead of
 /// recording this host's clock before a timed hold.
-const NO_CLOCK_FIX: &str = "post the hold through fad serve --bootstrap-system, whose clock record the deadline then counts from; use a capability that also holds witness and read; or pass --no-tick to count the deadline from the book's latest clock record, which may be weeks old";
+const NO_CLOCK_FIX: &str = "post the hold through fad serve --bootstrap-system, which keeps the book's clock; or use a capability that also holds witness and read";
+
+/// How to get past FA-REF-144 for a hold posted directly on a book, with or
+/// without `--no-tick`: a new corroborated reading becomes the anchor.
+const ANCHOR_FIX_DIRECT: &str = "check this host's clock: a reading the kernel does not corroborate against the book's earlier records is kept, but counts for nothing; once the clock is right, run the same command again without --no-tick, which records a new reading";
+
+/// How to get past FA-REF-144 for a hold posted through a daemon with timed
+/// work, which records the clock itself.
+const ANCHOR_FIX_DAEMON: &str = "wait for the daemon's next corroborated clock observation, then retry the same command; if its ticks stay uncorroborated, the host clock was stepped (an NTP correction or a suspend) away from the daemon's startup baseline: restart fad to take a new one";
+
+/// How to get past FA-REF-144 for a hold committed from a saved plan, which
+/// keeps the clock record it was made against.
+pub(super) const ANCHOR_FIX_PLAN: &str = "post the intent itself with fa reserve or fa post instead of the saved plan: without a daemon the command records a new reading first, and through a daemon it counts from the daemon's next corroborated observation";
 
 /// fa-o9b7 (plan §5.4): a timed hold's deadline counts from the book's
-/// latest clock record. A daemon with timed work records its clock for every
-/// command; any other host records it here, just before the hold is posted,
-/// so that the deadline counts from now and not from the last `fa sweep
-/// now`, which may be weeks old. Nothing is recorded for proposals without a
-/// timeout, under `--no-tick` (the deadline then counts from the latest
-/// record, as the result shows), or for an exact retry, which writes
-/// nothing. A capability without `witness` or `read` is refused before
-/// anything is written, and so is a book whose clock is in a gap (fa-r8zg.56,
-/// FA-REF-217). `rehearse` plans the posting first, writing nothing, so a
-/// hold the kernel refuses leaves no clock record either (a book with no
-/// record yet is the exception the new record answers); it can still refuse
+/// latest corroborated clock record. A host without a daemon that keeps the
+/// clock records it here, just before the hold is posted, so that the
+/// deadline counts from now and not from the last `fa sweep now`, which may
+/// be weeks old. A daemon with timed work records its clock every `tick_ns`
+/// (registries/verbs.toml, `[daemon]`) while its timed loop runs, and the
+/// hold counts from its latest record. Under `--no-tick` it counts from the
+/// latest record whatever its age, and the result warns which record that
+/// is. Nothing is recorded for proposals without a timeout or for an exact
+/// retry, which writes nothing.
+///
+/// Whichever record the hold counts from, [`check_unrecorded_holds`] refuses
+/// it before anything more is written in a book whose clock is in a gap
+/// (fa-r8zg.56, FA-REF-217), and when the book's latest record is not
+/// corroborated, because the kernel would then count from an older one
+/// (FA-REF-144). Those checks read the book's clock records, which takes
+/// whole-book `read`: without it the hold is posted unchecked, as before
+/// fa-o9b7, and the result warns so. Recording the clock takes `witness` and
+/// `read`. `rehearse` plans the posting first, writing nothing, so a hold the
+/// kernel refuses leaves no clock record either: a book with no record yet
+/// is the exception the new record answers, and under `--record-refusal` the
+/// refusal is recorded instead, which needs no clock. It can still refuse
 /// after the record only where the later reading changes the verdict (a
-/// timeout that overflows from the new record). A reading that opens a gap
-/// refuses the hold with FA-REF-217; the reading stays recorded, as after
-/// `fa sweep now`.
+/// timeout that overflows from the new record, a reading that opens a gap or
+/// is not corroborated); the reading stays recorded, as after `fa sweep now`.
 fn record_clock_for_holds(
     book: &mut Book,
+    out: &Out,
     args: &Args,
     time_recorded: bool,
     clock: &Capability,
@@ -2653,7 +2683,16 @@ fn record_clock_for_holds(
         .copied()
         .filter(|proposal| timeout_of(proposal).is_some())
         .collect();
-    if timed.is_empty() || time_recorded || args.switch("--no-tick") {
+    if timed.is_empty() || already_posted(book, clock, &timed)? {
+        return Ok(None);
+    }
+    if time_recorded || args.switch("--no-tick") {
+        let fix = if time_recorded {
+            ANCHOR_FIX_DAEMON
+        } else {
+            ANCHOR_FIX_DIRECT
+        };
+        check_unrecorded_holds(book, out, time_recorded, clock, fix)?;
         return Ok(None);
     }
     for op in [fa_policy::Op::Witness, fa_policy::Op::Read] {
@@ -2666,7 +2705,30 @@ fn record_clock_for_holds(
             return Err(Fail::Refusal(refusal));
         }
     }
-    for proposal in &timed {
+    if let Some(gap) = book.clock_gap(clock)?? {
+        return Err(Fail::Refusal(gap.refusal()));
+    }
+    match rehearse(book) {
+        Ok(()) => {}
+        // The record about to be made is the missing anchor.
+        Err(Fail::Refusal(refusal)) if refusal.code == fa_journal::refusal::code::TICK_MISSING => {}
+        // The refusal is recorded instead; it counts from no clock.
+        Err(Fail::Refusal(_)) if args.switch("--record-refusal") => return Ok(None),
+        Err(fail) => return Err(fail),
+    }
+    let ticked = book.record_command_tick(clock)??;
+    hold_anchor(book, clock, ANCHOR_FIX_DIRECT)?.map_err(Fail::Refusal)?;
+    Ok(Some(ticked))
+}
+
+/// An exact retry of a timed hold writes nothing, whatever the clock says.
+/// A batch's members are posted together, so one found is all of them.
+pub(super) fn already_posted(
+    book: &mut Book,
+    clock: &Capability,
+    timed: &[&EntryPayload],
+) -> Result<bool, Fail> {
+    for proposal in timed {
         // A lookup this reader may not make proves nothing either way.
         if let Ok(Some(_)) = book.lookup_posted_entry_at_head(
             clock.holder(),
@@ -2674,22 +2736,89 @@ fn record_clock_for_holds(
             proposal.principal_ref,
             &proposal.idempotency_key,
         )? {
-            return Ok(None);
+            return Ok(true);
         }
     }
-    if let Some(gap) = book.clock_gap(clock)?? {
+    Ok(false)
+}
+
+/// fa-o9b7: a timed hold this command records no clock for (through a
+/// daemon with timed work, under `--no-tick`, or from a saved plan) counts
+/// from the book's latest clock record. Refuse it where that cannot be right
+/// (see [`hold_anchor`]); `fix` is how to get past FA-REF-144 on this path.
+/// When no daemon keeps the clock, warn which record the deadline counts
+/// from: it may be weeks old. A capability that may not read the whole book
+/// cannot see the clock records, and its hold is posted unchecked, with a
+/// warning that says so.
+pub(super) fn check_unrecorded_holds(
+    book: &Book,
+    out: &Out,
+    time_recorded: bool,
+    clock: &Capability,
+    fix: &'static str,
+) -> Result<(), Fail> {
+    match hold_anchor(book, clock, fix)? {
+        Err(_) => out.warn(
+            "the clock record a timed hold in this command counts from was not checked: the check reads the book's clock records, which takes a capability that reads the whole book",
+        ),
+        Ok(Some(anchor)) if !time_recorded => out.warn(format!(
+            "a timed hold this command posts counts from the clock record of {} (entry {:032x}); this command made no newer clock record",
+            fa_time::UtcInstant::from_unix_ns(anchor.observed_utc_ns),
+            anchor.entry.0,
+        )),
+        Ok(_) => {}
+    }
+    Ok(())
+}
+
+/// The clock record a timed hold posted now counts from (plan §5.4): the
+/// latest corroborated one, or the latest in a book with none corroborated.
+/// Refused when the book's clock is in a gap (FA-REF-217), and when its
+/// latest record is not corroborated but an older one is (FA-REF-144, with
+/// `fix`): the hold would then count from that older record, and could be
+/// due the moment it is posted. `Ok(None)` before the book's first record,
+/// which the kernel refuses itself (FA-REF-095). The inner `Err` is the
+/// refusal to read the clock records at all, made before any is read.
+fn hold_anchor(
+    book: &Book,
+    clock: &Capability,
+    fix: &'static str,
+) -> Result<Result<Option<fa_journal::Tick>, Refusal>, Fail> {
+    if !clock.holds(fa_policy::Op::Read) {
+        return Ok(Err(fa_journal::policy::refusal(
+            &fa_policy::Denial::MissingOp {
+                op: fa_policy::Op::Read,
+                what: "checking the clock record a timed hold counts from".into(),
+            },
+        )));
+    }
+    let gap = match book.clock_gap(clock)? {
+        Ok(gap) => gap,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Some(gap) = gap {
         return Err(Fail::Refusal(gap.refusal()));
     }
-    match rehearse(book) {
-        // The record about to be made is the missing anchor.
-        Err(Fail::Refusal(refusal)) if refusal.code == fa_journal::refusal::code::TICK_MISSING => {}
-        rehearsed => rehearsed?,
+    let Some(latest) = book.latest_tick(clock)?? else {
+        return Ok(Ok(None));
+    };
+    let head = book.head(clock)??;
+    let anchor = book.hold_anchor(clock, fgdb_types::CommitSeq(head.0.saturating_add(1)))??;
+    match anchor {
+        Some(anchor) if anchor.entry != latest.entry => Err(Fail::Refusal(Refusal::new(
+            fa_journal::refusal::code::TICK_UNCORROBORATED,
+            exit::REFUSAL,
+            format!(
+                "the book's latest clock record ({}, entry {:032x}) is not corroborated, so a timed hold would count from the older record of {}; nothing was posted",
+                fa_time::UtcInstant::from_unix_ns(latest.observed_utc_ns),
+                latest.entry.0,
+                fa_time::UtcInstant::from_unix_ns(anchor.observed_utc_ns),
+            ),
+            "plan §5.4 (a timed hold counts from the latest corroborated tick), §7.1a",
+            fix,
+        ))),
+        _ => Ok(Ok(Some(latest))),
     }
-    let ticked = book.record_command_tick(clock)??;
-    if let Some(gap) = book.clock_gap(clock)?? {
-        return Err(Fail::Refusal(gap.refusal()));
-    }
-    Ok(Some(ticked))
 }
 
 pub(crate) fn post_document(
@@ -2790,15 +2919,12 @@ pub(crate) fn post_document(
     let timeout = timeout_of(&req.proposal);
     let clock_record = record_clock_for_holds(
         &mut book,
+        out,
         args,
         time_recorded,
         &clock,
         &[&req.proposal],
         |book| {
-            // A recorded refusal is a write of its own.
-            if args.switch("--record-refusal") {
-                return Ok(());
-            }
             let rehearsal = prepare_balancing_request(args, req.clone())?;
             let intent = PostIntent::new(rehearsal.proposal, rehearsal.approvals).map_err(|e| {
                 usage(
@@ -3128,6 +3254,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         record_clock_for_holds(
             &mut book,
+            out,
             args,
             time_recorded,
             &clock,
