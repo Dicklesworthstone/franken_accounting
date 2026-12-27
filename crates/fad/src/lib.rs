@@ -760,7 +760,7 @@ impl Server<'_> {
                 .as_ref()
                 .is_some_and(timed::TimedWork::timing_enabled)
         {
-            return self.execute(request);
+            return self.execute(request, false);
         }
         let authority = match self.admitted_session(&request) {
             Ok(authority) => authority,
@@ -786,7 +786,7 @@ impl Server<'_> {
             authority.as_ref(),
         );
         let failure = match preflight {
-            Ok(false) => return self.execute(request),
+            Ok(false) => return self.execute(request, false),
             Err(failure) => Some(failure),
             Ok(true) => {
                 let result = match self.timed.as_mut() {
@@ -832,10 +832,12 @@ impl Server<'_> {
                 Next::Continue,
             );
         }
-        self.execute(request)
+        self.execute(request, true)
     }
 
-    fn execute(&mut self, request: Request) -> (Response, Next) {
+    /// Run one admitted request. `ticked` says `before_command` journaled a
+    /// fresh tick for this very command.
+    fn execute(&mut self, request: Request, ticked: bool) -> (Response, Next) {
         self.requests = self.requests.saturating_add(1);
         let json = request.argv.iter().any(|a| a == "--json");
         match request.op {
@@ -876,16 +878,9 @@ impl Server<'_> {
                     });
                 let work_witness = request.work_witness || cli::env_work_witness();
                 // `handle` ran `before_command` for every command that needs
-                // fresh time, or did not reach here.
-                let clock = if self
-                    .timed
-                    .as_ref()
-                    .is_some_and(timed::TimedWork::timing_enabled)
-                {
-                    cli::DaemonClock::Recorded
-                } else {
-                    cli::DaemonClock::Off
-                };
+                // fresh time, or did not reach here. Other commands may count
+                // from the latest record only while the loop still records.
+                let clock = timed::TimedWork::command_clock(self.timed.as_ref(), ticked);
                 let (exit, out) = match &bound {
                     None => cli::run_for_daemon_with_witness(
                         &request.argv,

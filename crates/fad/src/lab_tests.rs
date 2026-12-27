@@ -626,6 +626,320 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     }
 }
 
+/// fa-jve5: a timed hold posted through fad counts from the loop's record
+/// (fa-o9b7) only after a cycle has recorded a corroborated tick. Before
+/// the loop's first corroborated tick, after a failed cycle, and once the
+/// loop has stopped, the hold counts from a reading taken for it. A critical
+/// command after the stop still journals one clock record, the daemon's.
+/// Planted: the book's last corroborated tick is 20 days old. A hold counted
+/// from it would post 13 days past its 7-day deadline.
+#[test]
+fn a_timed_hold_through_a_daemon_whose_loop_stopped_counts_from_a_fresh_reading() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::types::CancelKind;
+    use fa::{BookKeys, Entropy, Op as CapabilityOp, Profile};
+    use fa_journal::{AccountSpec, BookSpec, Document, UnitPolicy};
+    use fa_model::{Id128, principal_vid};
+    use fa_money::UnitRegistry;
+    use fa_time::{DateDay, FiscalCalendar};
+
+    const DAY_NS: u64 = 86_400_000_000_000;
+    let now_ns = || {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        u64::try_from(since.as_nanos()).unwrap()
+    };
+    let book_id = Id128([187; 16]);
+    let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(187),
+        BookSpec {
+            book_id,
+            name: "Stopped timed loop".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("stopped-clock", 1, 1).unwrap(),
+            time_zone_policy: Some(fa_journal::TimeZonePolicy::Utc),
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(187),
+    )
+    .unwrap();
+    let principal = VId(1);
+    let chart = [("1000", "Cash", 1), ("6000", "Rent", 5)].map(|(code, name, kind)| AccountSpec {
+        code: code.into(),
+        name: name.into(),
+        account_type: kind,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: None,
+    });
+    book.install_chart(
+        &chart,
+        principal,
+        DateDay::from_ymd(2026, 3, 15).unwrap(),
+        b"chart",
+        &Capability::embedded(principal, &["schema_change"]).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let added = book
+        .add_document(&Document {
+            book_id,
+            kind: 1,
+            mime: "text/plain".into(),
+            grade: 3,
+            retrieved_by: principal,
+            bytes: b"Lease supporting the timed holds".to_vec(),
+        })
+        .unwrap()
+        .unwrap();
+    let evidence: String = added.oid.0.iter().map(|b| format!("{b:02x}")).collect();
+    // A clerk's session may read and post but not record a clock reading.
+    let issuer = Capability::embedded(
+        principal_vid("hold-issuer"),
+        &["issue_capability", "read", "post"],
+    )
+    .unwrap();
+    let clerk = operator_token(
+        "clerk",
+        Capability::new(
+            principal_vid("clerk"),
+            Profile::Human,
+            &[CapabilityOp::Read, CapabilityOp::Post],
+            issuer.holder(),
+        )
+        .unwrap(),
+    );
+    issue_operator_token(&mut book, &issuer, &clerk);
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let recorded = now_ns() - 20 * DAY_NS;
+    let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
+    runtime
+        .block_on(book.record_tick(&cx, recorded, true, &witness))
+        .unwrap()
+        .unwrap();
+    let work = timed::TimedWork::bootstrap(
+        &cx,
+        &book,
+        timed::Policy {
+            tick_ns: 3_600_000_000_000,
+            sweep_batch: 1,
+            clock_drift_ns: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    let mut server = Server {
+        book: &mut book,
+        dir: PathBuf::from(BOOK),
+        socket: PathBuf::from(BOOK).join("fad.sock"),
+        files_root: None,
+        member_access: None,
+        requests: 0,
+        timed: Some(work),
+        daemon_uid: None,
+        timings: Vec::new(),
+    };
+    let request = |argv: &[&str], stdin: Option<String>| Request {
+        op: Op::Run,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        cwd: None,
+        stdin: stdin.map(String::into_bytes),
+        token: None,
+        work_witness: false,
+        files: None,
+    };
+    for argv in [
+        vec!["period", "create", "--fiscal-year", "2026", "--json"],
+        vec!["period", "open", "FY2026-P03", "--json"],
+    ] {
+        let (response, _) = runtime.block_on(server.handle(&cx, request(&argv, None)));
+        assert_eq!(response.exit, 0, "{}{}", response.stdout, response.stderr);
+    }
+    let week = (7 * DAY_NS).to_string();
+    let hold = |key: &str| {
+        let intent = format!(
+            r#"{{"class":"Pending","effective_date":"2026-03-15","idempotency_key":"{key}","legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"10.00 USD"}}]}}"#
+        );
+        let argv = [
+            "reserve",
+            "--intent",
+            "-",
+            "--evidence",
+            evidence.as_str(),
+            "--timeout-ns",
+            week.as_str(),
+            "--json",
+        ];
+        request(&argv, Some(intent))
+    };
+    let data = |response: &Response| {
+        assert_eq!(response.exit, 0, "{}{}", response.stdout, response.stderr);
+        let line = fa_cli::json::parse(response.stdout.lines().last().unwrap()).unwrap();
+        line.get("data").unwrap().clone()
+    };
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let latest_tick = |book: &Book| book.latest_tick(&reader).unwrap().unwrap().unwrap();
+
+    // A hold that records this host's clock first counts from that reading:
+    // it lies within the command, it is the hold's clock_entry, and the
+    // deadline follows it by the timeout.
+    let own_reading = |held: &Json, entry: String, observed: u64, before: u64, after: u64| {
+        assert!((before..=after).contains(&observed), "{held:?}");
+        assert_eq!(held.get("clock_entry"), Some(&Json::Str(entry)), "{held:?}");
+        assert_eq!(
+            held.get("deadline_utc_ns"),
+            Some(&Json::Int(i128::from(observed + 7 * DAY_NS))),
+            "{held:?}"
+        );
+    };
+    let observe = || {
+        let at = clock::timer(&cx).unwrap().now().as_nanos();
+        clock::Observation {
+            utc_ns: now_ns(),
+            before_ns: at,
+            after_ns: at,
+        }
+    };
+
+    // The loop is scheduled but has not run since launch, so the latest
+    // tick is the planted one. A hold does not count from it.
+    assert!(server.deadline().is_some());
+    assert_eq!(latest_tick(server.book).observed_utc_ns, recorded);
+    let before = now_ns();
+    let (first, _) = runtime.block_on(server.handle(&cx, hold("first")));
+    let after = now_ns();
+    let first = data(&first);
+    let reading = latest_tick(server.book);
+    let entry = format!("{:032x}", reading.entry.0);
+    own_reading(&first, entry, reading.observed_utc_ns, before, after);
+
+    // The loop's first tick only sets its judge's baseline and is not
+    // corroborated. A hold counts from the last corroborated tick, so it
+    // still takes a reading of its own.
+    let work = server.timed.as_mut().unwrap();
+    runtime
+        .block_on(work.run_observation(&cx, &mut *server.book, Ok(observe())))
+        .unwrap();
+    let baseline = latest_tick(server.book);
+    assert_ne!(baseline.entry, reading.entry);
+    let before = now_ns();
+    let (second, _) = runtime.block_on(server.handle(&cx, hold("second")));
+    let after = now_ns();
+    let second = data(&second);
+    let reading = latest_tick(server.book);
+    assert_ne!(reading.entry, baseline.entry, "{second:?}");
+    let entry = format!("{:032x}", reading.entry.0);
+    own_reading(&second, entry, reading.observed_utc_ns, before, after);
+
+    // Once a cycle records a corroborated tick, a hold counts from the
+    // loop's record (fa-o9b7) and records no reading of its own.
+    let work = server.timed.as_mut().unwrap();
+    runtime
+        .block_on(work.run_observation(&cx, &mut *server.book, Ok(observe())))
+        .unwrap();
+    let daemon = latest_tick(server.book);
+    assert_ne!(daemon.entry, reading.entry);
+    let (counted, _) = runtime.block_on(server.handle(&cx, hold("counted")));
+    let counted = data(&counted);
+    assert_eq!(counted.get("clock_entry"), Some(&Json::Null), "{counted:?}");
+    assert_eq!(
+        counted.get("deadline_utc_ns"),
+        Some(&Json::Int(i128::from(daemon.observed_utc_ns + 7 * DAY_NS))),
+        "{counted:?}"
+    );
+    assert_eq!(latest_tick(server.book).entry, daemon.entry);
+
+    // A failed cycle leaves the loop scheduled but records nothing, so the
+    // next hold takes a reading of its own again.
+    let work = server.timed.as_mut().unwrap();
+    let failed = runtime.block_on(work.run_observation(
+        &cx,
+        &mut *server.book,
+        Err(clock::ClockError::BeforeUnixEpoch),
+    ));
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(server.deadline().is_some());
+    let before = now_ns();
+    let (third, _) = runtime.block_on(server.handle(&cx, hold("after-failure")));
+    let after = now_ns();
+    let third = data(&third);
+    let reading = latest_tick(server.book);
+    assert_ne!(reading.entry, daemon.entry, "{third:?}");
+    let entry = format!("{:032x}", reading.entry.0);
+    own_reading(&third, entry, reading.observed_utc_ns, before, after);
+    let last = reading;
+
+    // Cancellation stops the loop and records nothing; fad keeps serving.
+    let stop = runtime.request_cx_with_budget(Budget::INFINITE);
+    stop.cancel_with(CancelKind::User, Some("stop timed work"));
+    let at = clock::timer(&cx).unwrap().now().as_nanos();
+    let sample = clock::Observation {
+        utc_ns: now_ns(),
+        before_ns: at,
+        after_ns: at,
+    };
+    let work = server.timed.as_mut().unwrap();
+    let stopped = runtime.block_on(work.run_observation(&stop, &mut *server.book, Ok(sample)));
+    assert!(
+        matches!(
+            stopped,
+            Err(timed::TimedError::Clock(clock::ClockError::Cancelled))
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(server.deadline(), None);
+    assert_eq!(latest_tick(server.book).entry, last.entry);
+
+    // A session that cannot record a reading is refused before anything is
+    // written, and the fix names this daemon's clock: posting through fad is
+    // what it just did.
+    let clerk_hold = Request {
+        token: Some(clerk.canonical_bytes().unwrap()),
+        ..hold("clerk-hold")
+    };
+    let (refused, _) = runtime.block_on(server.handle(&cx, clerk_hold));
+    let text = format!("{}{}", refused.stdout, refused.stderr);
+    assert_eq!(refused.exit, 7, "{text}");
+    assert!(text.contains("FA-REF-011"), "{text}");
+    assert!(text.contains("fad status"), "{text}");
+    assert!(text.contains("--no-tick"), "{text}");
+    assert!(!text.contains("post the hold through fad"), "{text}");
+    assert_eq!(latest_tick(server.book).entry, last.entry);
+
+    // The next hold records this host's clock first and counts from it.
+    let before = now_ns();
+    let (fresh, _) = runtime.block_on(server.handle(&cx, hold("fresh")));
+    let after = now_ns();
+    let fresh = data(&fresh);
+    let reading = latest_tick(server.book);
+    assert_ne!(reading.entry, last.entry, "{fresh:?}");
+    let entry = format!("{:032x}", reading.entry.0);
+    own_reading(&fresh, entry, reading.observed_utc_ns, before, after);
+
+    // A critical command after the stop records one reading, the daemon's,
+    // judged against the baseline the loop's first cycle set.
+    let sweep = request(&["schedule", "sweep", "--json"], None);
+    let (swept, _) = runtime.block_on(server.handle(&cx, sweep));
+    let swept = data(&swept);
+    let daemon = latest_tick(server.book);
+    assert_eq!(
+        swept.get("tick_entry"),
+        Some(&Json::Str(format!("{:032x}", daemon.entry.0))),
+        "{swept:?}"
+    );
+    assert_eq!(
+        swept.get("tick_source"),
+        Some(&Json::Str("daemon_clock".into())),
+        "{swept:?}"
+    );
+}
+
 /// Real dispatcher and memory book, with a long timer so the commit hook
 /// itself must make maintenance ready. No virtual handler stands in for it.
 #[test]

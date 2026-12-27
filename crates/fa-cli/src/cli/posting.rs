@@ -788,6 +788,7 @@ pub(super) fn post_batch_document(
     // Records this host's clock before a timed hold (fa-o9b7).
     let clock = ctx.capability(args, &["post", "read", "witness"])?;
     let time_recorded = ctx.time_already_recorded();
+    let through_daemon = ctx.routed_through_daemon();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
@@ -860,6 +861,7 @@ pub(super) fn post_batch_document(
             out,
             args,
             time_recorded,
+            through_daemon,
             &clock,
             &proposals,
             |book| {
@@ -2644,6 +2646,11 @@ const ANCHOR_FIX_DAEMON: &str = "wait for the daemon's next corroborated clock o
 /// keeps the clock record it was made against.
 pub(super) const ANCHOR_FIX_PLAN: &str = "post the intent itself with fa reserve or fa post instead of the saved plan: without a daemon the command records a new reading first, and through a daemon it counts from the daemon's next corroborated observation";
 
+/// The same, for a hold that came through fad: that daemon recorded no
+/// current clock reading for it (fa-jve5), so posting through fad is no way
+/// out.
+const DAEMON_NO_CLOCK_FIX: &str = "this fad has no current corroborated clock record for the hold: it was started without --bootstrap-system, or its timed loop has stopped, or has not corroborated a reading since it started or last failed (fad status shows last_tick_utc_ns, last_tick_monotonic_ok and timed_work_error); restart fad with --bootstrap-system or retry once its loop corroborates a reading; use a capability that also holds witness and read; or pass --no-tick to count the deadline from the book's latest clock record, which may be weeks old";
+
 /// fa-o9b7 (plan §5.4): a timed hold's deadline counts from the book's
 /// latest corroborated clock record. A host without a daemon that keeps the
 /// clock records it here, just before the hold is posted, so that the
@@ -2669,11 +2676,13 @@ pub(super) const ANCHOR_FIX_PLAN: &str = "post the intent itself with fa reserve
 /// after the record only where the later reading changes the verdict (a
 /// timeout that overflows from the new record, a reading that opens a gap or
 /// is not corroborated); the reading stays recorded, as after `fa sweep now`.
+#[allow(clippy::too_many_arguments)]
 fn record_clock_for_holds(
     book: &mut Book,
     out: &Out,
     args: &Args,
     time_recorded: bool,
+    through_daemon: bool,
     clock: &Capability,
     proposals: &[&EntryPayload],
     rehearse: impl FnOnce(&mut Book) -> Result<(), Fail>,
@@ -2701,7 +2710,12 @@ fn record_clock_for_holds(
                 op,
                 what: "recording this host's clock before a timed hold".into(),
             });
-            refusal.fix = NO_CLOCK_FIX.into();
+            refusal.fix = if through_daemon {
+                DAEMON_NO_CLOCK_FIX
+            } else {
+                NO_CLOCK_FIX
+            }
+            .into();
             return Err(Fail::Refusal(refusal));
         }
     }
@@ -2860,6 +2874,7 @@ pub(crate) fn post_document(
     // Records this host's clock before a timed hold (fa-o9b7).
     let clock = ctx.capability(args, &["post", "read", "witness"])?;
     let time_recorded = ctx.time_already_recorded();
+    let through_daemon = ctx.routed_through_daemon();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
@@ -2922,6 +2937,7 @@ pub(crate) fn post_document(
         out,
         args,
         time_recorded,
+        through_daemon,
         &clock,
         &[&req.proposal],
         |book| {
@@ -3215,6 +3231,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Records this host's clock before a timed hold (fa-o9b7).
     let clock = ctx.capability(args, &["post", "read", "witness"])?;
     let time_recorded = ctx.time_already_recorded();
+    let through_daemon = ctx.routed_through_daemon();
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         let explicit: Vec<_> = intent
@@ -3257,6 +3274,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             out,
             args,
             time_recorded,
+            through_daemon,
             &clock,
             &[intent.proposal()],
             |book| {

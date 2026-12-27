@@ -1639,6 +1639,141 @@ fn cancellation_finishes_the_driver_without_recording_another_tick() {
     );
 }
 
+/// fa-jve5: fad tells a command its clock was recorded only while the timed
+/// loop is still scheduled and its latest observation recorded a tick, or
+/// when it journaled a fresh tick for that very command. Before the first
+/// cycle after launch, after a failed cycle, and once a cancellation or a
+/// timer error stops the loop, the latest record may be stale while fad keeps
+/// serving, so a timed hold posted then must take its own reading instead of
+/// counting from it.
+#[test]
+fn a_command_after_the_timed_loop_stops_is_not_told_the_clock_was_recorded() {
+    use fa_cli::cli::DaemonClock;
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    let result = lab(173, move |root| async move {
+        let mut fixture = fixture(&root, 173).await;
+        for ticked in [false, true] {
+            assert_eq!(TimedWork::command_clock(None, ticked), DaemonClock::Off);
+        }
+        let maintenance =
+            TimedWork::maintenance_only(&root, POLICY, vec!["FY2026-P03".into()]).unwrap();
+        assert_eq!(
+            TimedWork::command_clock(Some(&maintenance), false),
+            DaemonClock::Off,
+            "maintenance alone records no clock"
+        );
+
+        let mut work =
+            TimedWork::bootstrap_for_book(&root, fixture.book.context().book_id, POLICY).unwrap();
+        // Scheduled but not yet run: the latest record, if any, predates
+        // this launch and may be days old.
+        assert!(work.deadline().is_some());
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), false),
+            DaemonClock::Off,
+            "no tick recorded since launch"
+        );
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), true),
+            DaemonClock::Recorded
+        );
+        // The first cycle records a tick, but it only sets the judge's
+        // baseline, so a hold would still count from an older corroborated
+        // tick.
+        work.run_observation(&root, &mut fixture.book, Ok(observation(&root, 100)))
+            .await
+            .unwrap();
+        assert_eq!(work.last_tick_utc_ns, Some(100));
+        assert_eq!(work.last_tick_monotonic_ok, Some(false));
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), false),
+            DaemonClock::Off,
+            "the first tick since launch is uncorroborated"
+        );
+        advance(&root, 4).await;
+        work.run_observation(&root, &mut fixture.book, Ok(observation(&root, 104)))
+            .await
+            .unwrap();
+        assert_eq!(work.last_tick_monotonic_ok, Some(true));
+        assert!(work.deadline().is_some());
+        for ticked in [false, true] {
+            assert_eq!(
+                TimedWork::command_clock(Some(&work), ticked),
+                DaemonClock::Recorded
+            );
+        }
+
+        // A failed cycle keeps the loop scheduled but records nothing, so
+        // the latest record starts to go stale until a cycle records again.
+        assert!(
+            work.run_observation(&root, &mut fixture.book, Err(ClockError::BeforeUnixEpoch))
+                .await
+                .is_err()
+        );
+        assert!(work.deadline().is_some());
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), false),
+            DaemonClock::Off,
+            "a failed cycle recorded no tick"
+        );
+        advance(&root, 3).await;
+        work.run_observation(&root, &mut fixture.book, Ok(observation(&root, 107)))
+            .await
+            .unwrap();
+        assert_eq!(work.last_tick_monotonic_ok, Some(true));
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), false),
+            DaemonClock::Recorded
+        );
+
+        // What a timer error leaves behind (`schedule_next`): no next tick
+        // and the error. Timing is still configured, the loop no longer runs.
+        let mut failed =
+            TimedWork::bootstrap_for_book(&root, fixture.book.context().book_id, POLICY).unwrap();
+        failed.next = None;
+        failed.error = Some("timer unavailable".into());
+        // Its last cycle's tick was fresh when the timer failed, so only the
+        // stopped loop says the record will go stale.
+        failed.fresh_record = true;
+        assert!(failed.timing_enabled());
+        assert_eq!(
+            TimedWork::command_clock(Some(&failed), false),
+            DaemonClock::Off
+        );
+
+        // A cancellation stops the loop the same way.
+        let sample = observation(&root, 110);
+        root.cancel_with(CancelKind::User, Some("stop timed work"));
+        assert!(matches!(
+            work.run_observation(&root, &mut fixture.book, Ok(sample))
+                .await,
+            Err(TimedError::Clock(ClockError::Cancelled))
+        ));
+        assert_eq!(work.deadline(), None);
+        assert!(work.timing_enabled());
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), false),
+            DaemonClock::Off
+        );
+        // A critical command still gets the tick `before_command` journaled
+        // for it, and so records no second one (`fa schedule sweep`).
+        assert_eq!(
+            TimedWork::command_clock(Some(&work), true),
+            DaemonClock::Recorded
+        );
+        done.store(true, Ordering::Release);
+    });
+    assert!(
+        completed.load(Ordering::Acquire),
+        "stopped-loop assertions completed"
+    );
+    assert!(
+        matches!(result, Err(asupersync::runtime::JoinError::Cancelled(_))),
+        "{result:?}"
+    );
+}
+
 struct Fragmented {
     client: VirtualTcpStream,
     frame: Vec<u8>,

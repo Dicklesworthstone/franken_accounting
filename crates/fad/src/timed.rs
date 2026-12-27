@@ -313,6 +313,15 @@ pub struct TimedWork {
     // person ends that (fa schedule confirm-clock); the daemon never does.
     clock_gap: Option<ClockGap>,
     error: Option<String>,
+    // The latest observation, by the loop or for a critical command,
+    // journaled a new corroborated tick (fa-jve5). A hold counts from the
+    // latest corroborated tick (`sweep::tick_before`), so until this holds
+    // that tick may be arbitrarily old, however regularly the loop is still
+    // scheduled. That is so after launch, since the first observation only
+    // sets the judge's baseline, after an observation that failed or was not
+    // corroborated, and for as long as a stepped host clock keeps every tick
+    // uncorroborated.
+    fresh_record: bool,
     // The last attempt to advance the paged sweep index, and why it failed.
     // A failure never stops the cycle (discovery falls back to the exact
     // scan), so it is reported here instead of being dropped.
@@ -363,6 +372,7 @@ impl TimedWork {
             last_tick_monotonic_ok: None,
             clock_gap: None,
             error: None,
+            fresh_record: false,
             sweep_index_current: None,
             sweep_index_error: None,
             sweep_index_rebuilt: false,
@@ -415,6 +425,7 @@ impl TimedWork {
             last_tick_monotonic_ok: None,
             clock_gap: None,
             error: None,
+            fresh_record: false,
             sweep_index_current: None,
             sweep_index_error: None,
             sweep_index_rebuilt: false,
@@ -428,6 +439,36 @@ impl TimedWork {
     #[must_use]
     pub fn timing_enabled(&self) -> bool {
         self.capability.is_some()
+    }
+
+    /// The clock fad hands a command (fa-jve5). `Recorded` tells the command
+    /// that the daemon's record already covers it, so it takes no reading of
+    /// its own. A critical command is covered once `before_command` journaled
+    /// a fresh tick for it (`ticked_for_command`); `fa schedule sweep` would
+    /// otherwise record a second one. Any other command, such as `fa post`
+    /// or `fa reserve` counting a timed hold from the latest record
+    /// (fa-o9b7), is covered only while the loop is still scheduled to record
+    /// the next one and the latest observation recorded a new corroborated
+    /// tick (`fresh_record`). Otherwise the record a hold counts from may be
+    /// stale while fad keeps serving: one left days before this launch, one
+    /// left by a loop stopped by cancellation or a timer error, or one left
+    /// before cycles that keep failing or stay uncorroborated. Such a
+    /// command gets `Off` and records a reading of its own, as on a host
+    /// without a daemon.
+    #[must_use]
+    pub(crate) fn command_clock(
+        work: Option<&Self>,
+        ticked_for_command: bool,
+    ) -> fa_cli::cli::DaemonClock {
+        match work {
+            Some(work)
+                if work.timing_enabled()
+                    && (ticked_for_command || (work.next.is_some() && work.fresh_record)) =>
+            {
+                fa_cli::cli::DaemonClock::Recorded
+            }
+            _ => fa_cli::cli::DaemonClock::Off,
+        }
     }
 
     /// Explicit local-launch selection of derived period maintenance. No
@@ -552,7 +593,10 @@ impl TimedWork {
     ) -> Result<Ticked, TimedError> {
         let result = match sample {
             Ok(sample) => self.record_observation(cx, book, sample).await,
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.fresh_record = false;
+                Err(error.into())
+            }
         };
         let recorded = result
             .as_ref()
@@ -636,6 +680,7 @@ impl TimedWork {
     ) -> Result<Cycle, TimedError> {
         self.expiry_reads = None;
         self.sweep_index_rebuilt = false;
+        self.fresh_record = false;
         self.cycles = self.cycles.saturating_add(1);
         let result = match sample {
             Ok(sample) => self.cycle(cx, book, sample).await,
@@ -727,6 +772,7 @@ impl TimedWork {
         book: &mut B,
         sample: Observation,
     ) -> Result<(Ticked, bool), TimedError> {
+        self.fresh_record = false;
         clock::timer(cx)?;
         let capability = self
             .capability
@@ -749,6 +795,7 @@ impl TimedWork {
         self.clock_gap = ClockGap::between(baseline, Some(ticked.tick));
         self.last_tick_utc_ns = Some(ticked.tick.observed_utc_ns);
         self.last_tick_monotonic_ok = Some(corroborated);
+        self.fresh_record = corroborated && !ticked.already_recorded;
         Ok((ticked, corroborated))
     }
 }
