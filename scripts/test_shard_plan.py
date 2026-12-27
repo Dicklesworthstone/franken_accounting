@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import heapq
 import json
@@ -27,6 +29,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -799,6 +802,13 @@ UNSETTLED_LOG_RE = re.compile(
     r"|Failed to persist acknowledged durable lease terminal state: .*acknowledgement refused)",
     re.M,
 )
+# Cargo's name for a test binary it starts, and what scripts/lib/mark_test_binary.sh
+# prints around that binary's output.
+CARGO_RUNNING_RE = re.compile(r"^\s*Running (?:unittests )?\S+ \((\S+)\)$")
+BINARY_BEGINS_RE = re.compile(r"^==== test binary begins: (.+)$")
+BINARY_ENDS_RE = re.compile(r"^==== test binary ends: (.+) \(exit \d+\)$")
+RUSTDOC_BINARY_RE = re.compile(r"/rustdoctest[^/]*/")
+BINARY_REPORT_RE = re.compile(r"^(?:test result: (?:ok|FAILED)\.|\d+ tests?, \d+ benchmarks?$)")
 LOCAL_PROOF_LISTED_RE = re.compile(r"^\s*(.+): test$", re.M)
 LOCAL_PROOF_EXECUTED_RE = re.compile(
     r"^test (.+?)(?: - should panic)? \.\.\. (?:ok|ignored(?:, [^\n]*)?)$", re.M
@@ -860,9 +870,11 @@ def job_command_fingerprint(
 ) -> str:
     """Hash job label + normalized command + forwarded env vars that can change the result.
 
-    Worker assignment (`RCH_WORKER`) and `reachability --today <DATE>` are recorded on
-    the receipt but excluded from the key so reassigning a dead worker's jobs or crossing
-    midnight within the 72h window never invalidates finished PASS receipts.
+    Worker assignment (`RCH_WORKER`), the time limit (`RCH_TEST_TIMEOUT_SEC`) and
+    `reachability --today <DATE>` are recorded on the receipt but excluded from the key so
+    reassigning a dead worker's jobs, giving a killed job more time or crossing midnight
+    within the 72h window never invalidates finished PASS receipts. A limit can only stop
+    a job, which is KILLED; it never turns a failed test into a passed one.
     """
     norm_cmd = list(command)
     if step == "reachability":
@@ -884,7 +896,7 @@ def job_command_fingerprint(
     norm_env = {
         str(k): str(v)
         for k, v in sorted(rch_env.items())
-        if str(k) != "RCH_WORKER"
+        if str(k) not in ("RCH_WORKER", "RCH_TEST_TIMEOUT_SEC")
     }
     payload = {
         "step": step,
@@ -1035,6 +1047,21 @@ def init_or_load_run_file(
     return state
 
 
+@contextlib.contextmanager
+def store_lock(store_dir: Path) -> Iterator[None]:
+    """Hold `<store_dir>/run.json` for one read and write.
+
+    check.sh's lanes record their jobs there side by side; without the lock, a lane would
+    write back a state it read before another lane's entry."""
+    store_dir.mkdir(parents=True, exist_ok=True)
+    lock = os.open(store_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
 def update_step_cursor(
     store_dir: Path,
     step: str,
@@ -1045,6 +1072,26 @@ def update_step_cursor(
     clear_tried: bool = False,
 ) -> dict[str, Any]:
     """Read or update per-step visit & cursor state inside `<store_dir>/run.json` (or legacy cursor)."""
+    with store_lock(store_dir):
+        return _update_step_cursor(
+            store_dir,
+            step,
+            bump_visit=bump_visit,
+            set_last=set_last,
+            record_tried=record_tried,
+            clear_tried=clear_tried,
+        )
+
+
+def _update_step_cursor(
+    store_dir: Path,
+    step: str,
+    *,
+    bump_visit: bool,
+    set_last: str | None,
+    record_tried: str | None,
+    clear_tried: bool,
+) -> dict[str, Any]:
     run_path = store_dir / "run.json"
     if run_path.is_file():
         run_data = load_run_file(store_dir)
@@ -1074,7 +1121,6 @@ def update_step_cursor(
         return dict(cur)
 
     # Standalone cursor fallback when caller did not initialize run.json (e.g. unit test).
-    store_dir.mkdir(parents=True, exist_ok=True)
     cursor_path = store_dir / f"cursor-{_safe_filename_component(step)}.json"
     cur = {"visit": 0, "last_attempted": None, "tried_in_visit": []}
     if cursor_path.is_file():
@@ -1105,6 +1151,90 @@ def update_step_cursor(
     return cur
 
 
+def order_test_log(text: str) -> tuple[str, list[str], list[str]]:
+    """Put cargo's name for each test binary in front of that binary's output.
+
+    Cargo writes `Running <target> (<executable>)` and `Doc-tests <crate>` to stderr, the
+    test binaries write their results to stdout, and rch carries the two separately, so a
+    name can arrive in the middle of another binary's results. The marks of
+    scripts/lib/mark_test_binary.sh travel with the results. Every reader of a transcript
+    credits a result to the last name before it, so each name moves to its mark; cargo runs
+    a package's doc tests after its test binaries, so their name follows the last mark.
+
+    Returns the ordered text, the names and marks that do not belong together, and the
+    binaries that ended without a result (a test that calls `exit(0)` ends its binary like
+    that, and cargo counts it as passed). Doc tests have no end mark, so without a result
+    nobody can tell a silent run from a lost tail: that counts as not belonging together.
+    Ordering an ordered text changes nothing.
+    """
+    names: list[tuple[str, str]] = []
+    doc_names: list[str] = []
+    body: list[tuple[str, str]] = []
+    for raw in text.splitlines(keepends=True):
+        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).rstrip("\r\n")
+        running = CARGO_RUNNING_RE.match(plain)
+        if running:
+            names.append((running.group(1), raw))
+        elif DOCTEST_BANNER_RE.match(plain):
+            doc_names.append(raw)
+        else:
+            body.append((plain, raw))
+
+    unmatched: list[str] = []
+    silent: list[str] = []
+    ordered: list[str] = []
+    after_last_binary = 0
+    open_binary: str | None = None
+    reported = False
+    doc_marks: list[str] = []
+    for plain, raw in body:
+        begins = BINARY_BEGINS_RE.match(plain)
+        ends = BINARY_ENDS_RE.match(plain)
+        if begins:
+            if open_binary is not None:
+                unmatched.append(f"`{open_binary}` began and has no end")
+            path = begins.group(1)
+            named = next(
+                (n for n in names if path == n[0] or path.endswith("/" + n[0])), None
+            )
+            if named is None:
+                # Cargo names every binary but a doc test's own, which rustdoc starts.
+                if RUSTDOC_BINARY_RE.search(path):
+                    doc_marks.append(path)
+                else:
+                    unmatched.append(f"`{path}` began and was not named")
+                open_binary = None
+            else:
+                names.remove(named)
+                ordered.append(named[1])
+                open_binary, reported = path, False
+        elif ends and open_binary is not None:
+            if ends.group(1) != open_binary:
+                unmatched.append(f"`{ends.group(1)}` ended inside `{open_binary}`")
+            elif not reported:
+                silent.append(open_binary)
+            open_binary = None
+            ordered.append(raw)
+            after_last_binary = len(ordered)
+            continue
+        elif BINARY_REPORT_RE.match(plain):
+            reported = True
+        ordered.append(raw)
+    if open_binary is not None:
+        unmatched.append(f"`{open_binary}` began and has no end")
+    unmatched.extend(f"`{name}` was named and never began" for name, _ in names)
+    if len(doc_names) > 1:
+        unmatched.append(f"{len(doc_names)} crates' doc tests in one job")
+    elif doc_marks and not doc_names:
+        unmatched.extend(f"`{path}` began and was not named" for path in doc_marks)
+    if doc_names and not any(
+        BINARY_REPORT_RE.match(line) for line in ordered[after_last_binary:]
+    ):
+        unmatched.extend(f"`{name.strip()}` was named and has no result" for name in doc_names)
+    ordered[after_last_binary:after_last_binary] = doc_names
+    return "".join(ordered), unmatched, silent
+
+
 def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[str, Any]:
     """Recompute every completion and test count fact directly from raw log bytes."""
     text = log_bytes.decode("utf-8", errors="replace").replace("\r", "")
@@ -1131,7 +1261,10 @@ def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[
             has_failed_summary = True
 
     failed_test_names = FAILED_TEST_LINE_RE.findall(plain)
+    ordered, unmatched_binaries, silent_binaries = order_test_log(plain)
     return {
+        "names_precede_results": ordered == plain and not unmatched_binaries,
+        "silent_binaries": silent_binaries,
         "log_digest": sha256_hex(log_bytes),
         "remote_exits": remote_exits,
         "has_remote_exit_0": bool(REMOTE_EXIT_OK_RE.search(plain)),
@@ -1164,6 +1297,7 @@ def _check_pass_witness(
     step: str,
     job_label: str,
     exit_code: int,
+    command: list[str],
     rch_env: dict[str, str],
 ) -> str | None:
     if facts["unsettled"]:
@@ -1218,6 +1352,12 @@ def _check_pass_witness(
         return "missing 'Remote command finished: exit=0' marker"
     if facts["has_remote_exit_nonzero"] or facts["has_failed_summary"] or facts["has_failed_line"]:
         return "contradictory failed execution in log"
+    if step in ("test", "test-list") and any("mark_test_binary.sh" in word for word in command):
+        # A command from before the marks (2026-12-26) keeps the rules it was recorded under.
+        if not facts["names_precede_results"]:
+            return "test binaries' names and results do not belong together"
+        if facts["silent_binaries"]:
+            return f"test binary without a result: {', '.join(facts['silent_binaries'])}"
     if step in ("check", "clippy"):
         if not facts["has_cargo_finished"]:
             return "missing cargo 'Finished' marker"
@@ -1296,7 +1436,7 @@ def build_job_receipt(
                 )
     if status == "PASS":
         why = _check_pass_witness(
-            facts, step=step, job_label=job_label, exit_code=exit_code, rch_env=env_clean
+            facts, step=step, job_label=job_label, exit_code=exit_code, command=command, rch_env=env_clean
         )
         if why is not None:
             raise ValueError(f"job {job_label}: cannot record PASS receipt ({why})")
@@ -1731,6 +1871,7 @@ def validate_job_receipt(
             step=step,
             job_label=job_label,
             exit_code=int(receipt["exit_code"]),
+            command=receipt["command"],
             rch_env=receipt["rch_env"],
         )
         if why is not None:
@@ -2145,16 +2286,17 @@ def cmd_receipt_run(args: argparse.Namespace) -> int:
                 return 1
             sys.stdout.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
             return 0
-        data = init_or_load_run_file(
-            store_dir,
-            commit=args.commit,
-            tree=args.tree,
-            check_script_blob=args.check_script_blob,
-            toolchain=args.toolchain,
-            target_triple=args.target_triple,
-            fresh=args.fresh,
-            now=now_dt,
-        )
+        with store_lock(store_dir):
+            data = init_or_load_run_file(
+                store_dir,
+                commit=args.commit,
+                tree=args.tree,
+                check_script_blob=args.check_script_blob,
+                toolchain=args.toolchain,
+                target_triple=args.target_triple,
+                fresh=args.fresh,
+                now=now_dt,
+            )
     except ValueError as exc:
         print(f"receipt-run: {exc}", file=sys.stderr)
         return 2
@@ -2208,6 +2350,47 @@ def cmd_receipt_write(args: argparse.Namespace) -> int:
         + "\n"
     )
     return 0
+
+
+def cmd_order_log(args: argparse.Namespace) -> int:
+    """Order one test job's log in place; the log as it arrived stays beside it.
+
+    Exit 0: every binary cargo named began and reported. Exit 3: one ended without a
+    result. Exit 4: names and marks do not belong together. The log's last lines say which.
+    """
+    path = Path(args.log)
+    received = path.read_bytes()
+    text, unmatched, silent = order_test_log(received.decode("utf-8", errors="surrogateescape"))
+    notes = [f"==== test binary not accounted for: {why}\n" for why in unmatched]
+    notes += [f"==== test binary without a result: {name}\n" for name in silent]
+    if notes and text and not text.endswith("\n"):
+        text += "\n"
+    ordered = (text + "".join(notes)).encode("utf-8", errors="surrogateescape")
+    if ordered != received:
+        path.with_name(path.name + ".received").write_bytes(received)
+        tmp = path.with_name(f".tmp-{path.name}-{os.getpid()}")
+        tmp.write_bytes(ordered)
+        os.replace(tmp, path)
+    return 4 if unmatched else 3 if silent else 0
+
+
+def cmd_receipt_killed(args: argparse.Namespace) -> int:
+    """Exit 0 when a job of this label was killed on the commit, 1 when none was.
+
+    The listing of a package goes by `test-list.<package>`: the package's whole test job
+    already has the package's name.
+    """
+    store_root = receipts_store_root(Path(args.store_dir), args.tree)
+    for receipt in load_receipts_from_dir(store_root / "receipts", recursive=True):
+        label = receipt.get("job_label")
+        if receipt.get("step") == "test-list":
+            label = f"test-list.{label}"
+        if label == args.job_label and (receipt.get("status"), receipt.get("tree")) == (
+            "KILLED",
+            args.tree,
+        ):
+            return 0
+    return 1
 
 
 def cmd_receipt_status(args: argparse.Namespace) -> int:
@@ -2481,6 +2664,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rw.add_argument("--repeats-killed", action="append", default=[])
     p_rw.add_argument("--rerun-reason", default="")
 
+    p_ol = sub.add_parser("order-log", help="Put cargo's names in front of their binaries' results")
+    p_ol.add_argument("--log", required=True)
+
+    p_rk = sub.add_parser("receipt-killed", help="Whether a job of this label was killed")
+    p_rk.add_argument("--store-dir", required=True)
+    p_rk.add_argument("--tree", required=True)
+    p_rk.add_argument("--job-label", required=True)
+
     p_rs = sub.add_parser("receipt-status", help="Merge per-job receipts and emit status/queue/log")
     p_rs.add_argument("--store-dir", required=True)
     p_rs.add_argument("--step", required=True)
@@ -2526,6 +2717,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_receipt_run(args)
     if args.cmd == "receipt-write":
         return cmd_receipt_write(args)
+    if args.cmd == "order-log":
+        return cmd_order_log(args)
+    if args.cmd == "receipt-killed":
+        return cmd_receipt_killed(args)
     if args.cmd == "receipt-status":
         return cmd_receipt_status(args)
     if args.cmd == "receipt-cursor":

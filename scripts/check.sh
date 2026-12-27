@@ -19,8 +19,8 @@
 #   fmt, public-ledger-unit (Python suites under scripts/tests and tools, with
 #   per-test JUnit outcomes. Skipped inputs confer no replay or verifier evidence.),
 #   check, clippy (-D warnings),
-#   test-list + test (one rch command per
-#   package or test target, each under the worker cap, fa-0hs4.2), gate-evidence
+#   test-list + test (one rch command per package
+#   or group of test targets, side by side on several workers, fa-0hs4.2), gate-evidence
 #   (completion markers, test-inventory witness, per-crate ratchet, fa-czx)
 #   and its planted negative, invariants (fa-37f) and its planted negative,
 #   robot-schema (fa-12x), fuzz-smoke (fa-tre), bench-smoke (fa-tu58),
@@ -200,6 +200,12 @@ if [ -n "$CHECK_JOB_RECEIPTS_DIR" ] && command -v python3 >/dev/null 2>&1 && [ -
         bash "$frozen_script" "${ORIG_ARGS[@]}"
     fi
   fi
+  if [ -n "$RERUN_KILLED_JOB" ] && ! python3 -B "$ROOT/scripts/test_shard_plan.py" receipt-killed \
+      --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" --job-label "$RERUN_KILLED_JOB"; then
+    printf 'FAIL check.sh: --rerun-killed %s: no job of that name was killed on commit %s (the listing of a package is test-list.<package>)\n' \
+      "$RERUN_KILLED_JOB" "$CHECK_COMMIT_HASH"
+    exit 2
+  fi
 else
   CHECK_COMMIT_HASH="$(git rev-parse --verify HEAD 2>/dev/null || echo unknown)"
   CHECK_TREE_HASH="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || echo unknown)"
@@ -347,11 +353,32 @@ check_summary() {
   fi
 }
 
+# stop_lanes: no lane (run_lanes) starts another job.
+LANE_STOP=""
+LANE_PIDS=()
+stop_lanes() {
+  if [ -n "$LANE_STOP" ]; then printf 'stop\n' >>"$LANE_STOP"; fi
+}
+
+# end_lanes: what INT and TERM do before this script exits. The jobs already
+# submitted run to their end first: a wrapper left behind would leave its
+# completion unsettled, and a lane still at work would write logs that the
+# caller already reads. A second signal ends the script at once; the lanes then
+# finish their jobs without it and start no other (lane_ends).
+end_lanes() {
+  local -a pids=("${LANE_PIDS[@]}")
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  stop_lanes
+  LANE_PIDS=()
+  printf 'check.sh: stopping once the submitted jobs have ended; a second signal does not wait for them\n' >&2
+  wait "${pids[@]}"
+}
+
 gate_init "check.sh" check_summary
 # Preserve the signal status for the EXIT summary instead of the last command's
 # successful status when an unfinished step is interrupted.
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'end_lanes; exit 130' INT
+trap 'end_lanes; exit 143' TERM
 if [ -n "${CHECK_RESUME_FROM:-}" ]; then
   if ! bash "$ROOT/scripts/local_proof_verify.sh" --repository "$ROOT" --for-resume "$CHECK_RESUME_FROM" \
       >"$LOG_DIR/resume-verification.log"; then
@@ -595,11 +622,13 @@ print(json.dumps(out, sort_keys=True))
 # retries offloader refusals up to CHECK_TEST_ATTEMPTS, and keeps a durable
 # per-job receipt so later visits skip already-finished steps.
 CHECK_JOBS="${CHECK_JOBS:-2}"
-# CHECK_TEST_WORKERS="<worker> <worker>...": each package's test jobs and its
-# test listing run on one assigned worker, so no worker has to hold the whole
-# test pool (about 62 GB on 2026-10-29, more than any worker kept free; rch
-# drops slots near 15 GB free). Unset, every rch step uses $RCH_WORKER.
-CHECK_TEST_WORKERS="${CHECK_TEST_WORKERS:-}"
+# CHECK_TEST_WORKERS="<worker> <worker>...": the test jobs and test listings are
+# dealt to these workers, which run side by side, each its own share in order.
+# So no worker has to hold the whole test pool (about 62 GB on 2026-10-29, more
+# than any worker kept free; rch drops slots near 15 GB free). An entry can be
+# a comma list, one lane that rch places on any worker of that list. A repeated
+# entry counts once. Unset, every rch step uses $RCH_WORKER, one after another.
+CHECK_TEST_WORKERS="$(tr -s '[:space:]' '\n' <<<"${CHECK_TEST_WORKERS:-}" | awk 'NF && !seen[$0]++' | paste -sd ' ' -)"
 # CHECK_TEST_CONFIG: cargo `--config` arguments shared by every compiling
 # step, test job and test listing, so their dependency artifacts agree.
 # By default they build without debuginfo. This changes symbols, not debug
@@ -612,6 +641,12 @@ CHECK_TEST_WORKERS="${CHECK_TEST_WORKERS:-}"
 # panic's Location is compiled in; only backtrace frames lose theirs. Set
 # CHECK_TEST_CONFIG="" to use the developer profile throughout unchanged.
 read -r -a CHECK_TEST_CONFIG_ARGS <<<"${CHECK_TEST_CONFIG---config profile.dev.debug=false --config profile.test.debug=false}"
+# The test jobs and listings also start each test binary through a script that
+# marks where its output begins and ends (order_test_log in
+# scripts/test_shard_plan.py). The target is the workers'; binaries built for
+# another one run unmarked, and an unmarked job never passes.
+CHECK_TEST_RUN_ARGS=(--config "target.x86_64-unknown-linux-gnu.runner='scripts/lib/mark_test_binary.sh'"
+  "${CHECK_TEST_CONFIG_ARGS[@]}")
 # RCH emits the required remote exit receipt at INFO. Keep quiet caller
 # filters for other targets and scope the override to the offloader.
 CHECK_RCH_LOG="${RUST_LOG:-info},rch::hook::transfer_orchestration=info"
@@ -788,18 +823,11 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
           fi
           ;;
         test)
-          if [ "$label" = "test-list" ]; then
-            if ! grep -Eq ': test$' "$log"; then
-              step_verdict="UNRUN"
-              unrun_msg="$label — exit 0 with zero listed tests; log: $log"
-            fi
-          else
-            local passed_total
-            passed_total="$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") sum += $(i - 1) } END { print sum + 0 }' "$log")"
-            if ! grep -Eq '^test result: ok\. ' "$log" || [ "${passed_total:-0}" -le 0 ]; then
-              step_verdict="UNRUN"
-              unrun_msg="$label — exit 0 without a positive 'test result: ok. N passed' completion marker (passed=${passed_total:-0}); log: $log"
-            fi
+          local passed_total
+          passed_total="$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") sum += $(i - 1) } END { print sum + 0 }' "$log")"
+          if ! grep -Eq '^test result: ok\. ' "$log" || [ "${passed_total:-0}" -le 0 ]; then
+            step_verdict="UNRUN"
+            unrun_msg="$label — exit 0 without a positive 'test result: ok. N passed' completion marker (passed=${passed_total:-0}); log: $log"
           fi
           ;;
       esac
@@ -868,18 +896,42 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
 }
 
 # ---- the workspace test, one rch command per job (fa-0hs4.2, fa-r8zg.52) ----
-# rch kills any one remote command at its build/test cap (1800 s), and a
-# single `cargo test --workspace` has not finished under it since 10-25. So
-# `test` runs, in sequence, one command per package; one per lib+bins, doc and
-# integration target of the packages in TEST_SPLIT_PACKAGES; and one per test
-# in TEST_ISOLATED, which its target's command skips by exact name. The step
-# log is their concatenation. Nothing is excluded: test-list stays one
-# --workspace listing, so gate-evidence's inventory witness (and
-# local_proof_verify's) fails the step if the split ever drops a test. Each
-# command runs --no-fail-fast, so one red binary never hides another. A
-# command the offloader never ran is retried (CHECK_TEST_ATTEMPTS); an
-# executed failure, a cap kill (exit 137) included, never is. An unsettled
-# completion or source namespace requires recovery of the existing wrapper.
+# A single `cargo test --workspace` outgrows every worker's time and disk, so
+# `test` runs as separate jobs. Until 2026-12-26 there were 215 of them, one
+# after another. In the remote runs of 2026-12-22 to 12-26 a job waited 11 min
+# for a worker, built for 22 min and tested for 1 min (medians): 120 hours for
+# 215 jobs, more than the 72 hours a run's receipts hold. So a job is now as
+# large as one is known to finish:
+#   - one command per package, its unit, integration and doc tests together;
+#   - for a package in TEST_GROUPED, "<package>:<n>", one command per n targets
+#     (lib+bins first, then the integration targets by name) and one for its
+#     doc tests. In the same runs fa finished with 9 targets in one job and
+#     fa-cli with 12. fa-journal, fa-mcp, fa-notary, fa-verify and fad
+#     finished whole;
+#   - one command per test in TEST_ISOLATED, which its target's command skips
+#     by exact name. That skip would reach a test of the same name in another
+#     target, so such a target never shares a command.
+# With CHECK_TEST_WORKERS the workers run side by side, each its own jobs in
+# order; a signal then ends the gate once the submitted jobs have ended, and a
+# second one at once.
+#
+# rch carries cargo's output in two streams, so the name of a test binary
+# (stderr) can arrive in the middle of another binary's results (stdout), while
+# every reader credits a result to the last name before it. Each binary therefore
+# starts through scripts/lib/mark_test_binary.sh, whose marks travel with the
+# results, and order-log puts each name at its mark. The log as it arrived stays
+# beside it as <job>.log.received. A binary that ends without a result fails its
+# job; a name and a mark that do not belong together leave the job UNRUN.
+#
+# The step log is the jobs' concatenation. Nothing is excluded:
+# test-list lists whole packages and knows nothing of this split, so
+# gate-evidence's inventory witness (and local_proof_verify's) fails the step
+# if the split ever drops a test. Each command runs --no-fail-fast, so one red
+# binary never hides another. A command the offloader never ran is retried
+# (CHECK_TEST_ATTEMPTS); an executed failure, a cap kill (exit 137) included,
+# never is. An unsettled completion or source namespace requires recovery of
+# the existing wrapper: no worker then starts another job, and those already
+# running finish and keep their receipts.
 # An isolated test that matches no test fails the step, so the list cannot go stale.
 # Since fa-r8zg.52: each finished job persists an authenticated receipt (order-free
 # CALM join: NONE < PASS < FAIL); a refused job leaves no receipt and the visit
@@ -887,26 +939,22 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
 # (per-worker when CHECK_TEST_WORKERS is set), then resumes on the next visit
 # starting after the last job tried and wrapping around. Completed failures
 # always dominate UNRUN and never expire for their tree.
-TEST_SPLIT_PACKAGES="fa fa-cli fa-journal fa-mcp fa-notary fa-registers fa-verify fad"
-# "<package> <--lib|--test=NAME> <test path>": tests that alone take a large
-# share of the cap. Sweep of 10-27 (vmi1153651): the fa metamorphic binary
-# took 1,598-1,640 s, its last 1,500 s these five tests in parallel; the
-# capsule-ceiling batch test alone ran about 55 min of a 3,553 s fa-journal
-# lib run (gate z190, fa-wo2n's O(m^2) staging), past the 1800 s cap. Alone
-# under a 5400 s budget on vmi1227854 (10-29) it was still running after
-# about 64 min of test time when the budget killed it, so the isolated
-# budget allows 3 h.
+TEST_GROUPED="fa:8 fa-cli:6 fa-registers:12"
+# "<package> <--lib|--test=NAME> <test path>": a test that needs a command of
+# its own. The G1 release check reads the campaign's report from its job. The
+# `cases` target took 11,843 s on a loaded worker (495 s on a free one), so it
+# must not share a command either; `enron` is one of its five whole cases.
 TEST_ISOLATED=(
-  "fa --test=metamorphic draft_promote_equals_trunk_post"
-  "fa --test=metamorphic export_import_identity_on_fixture_books"
-  "fa --test=metamorphic metamorphic_draft_promote_equals_trunk_post"
-  "fa --test=metamorphic metamorphic_export_reread_identity_on_fixture_books"
-  "fa --test=metamorphic retention_cut_preserves_certified_results"
-  "fa-journal --lib batch::tests::batch_exceeding_v1_capsule_ceiling_refuses_with_fa_ref_201_and_split_bound"
   "fa-registers --test=differential multi_seed_campaign_tier1"
+  "fa-cli --test=cases enron"
 )
 CHECK_TEST_ATTEMPTS="${CHECK_TEST_ATTEMPTS:-3}"
-CHECK_ISOLATED_TIMEOUT_SEC="${CHECK_ISOLATED_TIMEOUT_SEC:-10800}"
+# The time limit of each test job and listing, its build included. The slowest
+# job that finished on a loaded worker took 13,897 s, more than the fleet's own
+# limit for a test command (7,200 s). One job was stopped at 14,403 s without a
+# test result; repeated, the same job took 2,624 s. A job stopped by the limit is
+# KILLED, so it runs again only through --rerun-killed.
+CHECK_TEST_TIMEOUT_SEC="${CHECK_TEST_TIMEOUT_SEC:-14400}"
 
 # list_test_jobs: one "<label>\t<cargo test arguments>" line per job.
 # When a frozen commit is active (`CHECK_FROZEN_ACTIVE=1`), reads Cargo.toml
@@ -926,7 +974,8 @@ import subprocess
 import sys
 import tomllib
 
-root, commit, split = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
+root, commit = sys.argv[1], sys.argv[2]
+grouped = {name: int(size) for name, size in (spec.split(":") for spec in sys.argv[3].split())}
 isolated = {}
 for spec in sys.argv[4:]:
     package, selector, test = spec.split()
@@ -983,12 +1032,13 @@ for directory in members:
     manifest_rel = f"{directory}/Cargo.toml" if directory and directory != "." else "Cargo.toml"
     manifest = load(manifest_rel)
     name = manifest["package"]["name"]
-    if name not in split:
+    if name not in grouped:
         print(f"{name}\t-p {name}")
         continue
     has_lib = "lib" in manifest or bool(match_rel(directory, "src/lib.rs"))
     has_bins = bool(manifest.get("bin")) or any(
         bool(match_rel(directory, p)) for p in ("src/main.rs", "src/bin/*.rs", "src/bin/*/main.rs"))
+    shared = []
     targets = []
     if has_lib or has_bins:
         unit = (["--lib"] if has_lib else []) + (["--bins"] if has_bins else [])
@@ -1003,7 +1053,10 @@ for directory in members:
         targets.append((f"test.{test}", f"--test={test}", ["--test", test], ["--test", test]))
     for suffix, selector, args, alone in targets:
         slow = isolated.get((name, selector), [])
-        skips = ["--", "--exact"] + [arg for test in slow for arg in ("--skip", test)] if slow else []
+        if not slow:
+            shared.append(args)
+            continue
+        skips = ["--", "--exact"] + [arg for test in slow for arg in ("--skip", test)]
         print(f"{name}.{suffix}\t" + " ".join(["-p", name, *args, *skips]))
         for test in slow:
             placed.add((name, selector, test))
@@ -1011,76 +1064,337 @@ for directory in members:
             # Retain the fixed cohort witness for the post-proof G1 consumer.
             capture = ["--show-output"] if (name, test) == ("fa-registers", "multi_seed_campaign_tier1") else []
             print(f"{name}.{suffix}.isolated.{label}\t" + " ".join(["-p", name, *alone, "--", "--exact", test, *capture]))
+    size = grouped[name]
+    for number, start in enumerate(range(0, len(shared), size), 1):
+        selected = [arg for args in shared[start:start + size] for arg in args]
+        print(f"{name}.tests.{number:02}\t" + " ".join(["-p", name, *selected]))
     if has_lib:
         print(f"{name}.doc\t-p {name} --doc")
 unplaced = [f"{p} {s} {t}" for (p, s), tests in isolated.items() for t in tests if (p, s, t) not in placed]
 if unplaced:
-    sys.exit("TEST_ISOLATED names no target of a split package: " + "; ".join(unplaced))
-' "$ROOT" "$list_commit" "$TEST_SPLIT_PACKAGES" "${TEST_ISOLATED[@]}"
+    sys.exit("TEST_ISOLATED names no target of a grouped package: " + "; ".join(unplaced))
+' "$ROOT" "$list_commit" "$TEST_GROUPED" "${TEST_ISOLATED[@]}"
 }
 
-# cargo_test_jobs: the `test` step (see above). Job logs go to
-# $LOG_DIR/test-jobs/<label>.log; the step log is $LOG_DIR/test.log.
-# assign_test_workers <jobs.tsv>: one "<package>\t<worker>" line per package
-# in the job list, over $CHECK_TEST_WORKERS. A package weighs its test
-# binaries plus one; heaviest first onto the least-loaded worker, list order
-# breaking ties, so a given job list and worker list always assign alike.
+# assign_test_workers <jobs.tsv>: one "<job>\t<worker>" line per job, dealt to
+# $CHECK_TEST_WORKERS in turn. A job's wait in the fleet's queue outweighs the
+# differences between their builds, so equal numbers of jobs are the balance
+# that counts, and a grouped package's jobs land on different workers. The same
+# job list and worker list always assign alike. With no worker named, each job
+# gets the empty one: the caller's $RCH_WORKER decides.
 assign_test_workers() {
-  local list_commit=""
-  if [ "${CHECK_FROZEN_ACTIVE:-0}" = "1" ] && [[ "${CHECK_COMMIT_HASH:-}" =~ ^[0-9a-f]{40}$ ]]; then
-    list_commit="$CHECK_COMMIT_HASH"
-  fi
-  # shellcheck disable=SC2086  # the worker list splits into arguments.
-  python3 -B -c '
-import fnmatch
-import glob
-import os
-import subprocess
-import sys
-import tomllib
+  local -a workers=()
+  local job _args count=0
+  read -r -a workers <<<"$CHECK_TEST_WORKERS"
+  [ "${#workers[@]}" -gt 0 ] || workers=("")
+  while IFS=$'\t' read -r job _args; do
+    [ -n "$job" ] || continue
+    printf '%s\t%s\n' "$job" "${workers[count % ${#workers[@]}]}"
+    count=$((count + 1))
+  done <"$1"
+}
 
-root, commit, jobs, workers = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
-dirs = {}
-tree_files = None
-if commit:
-    raw = subprocess.check_output(
-        ["git", "-C", root, "ls-tree", "-r", "--name-only", commit],
-        text=True,
-    )
-    tree_files = [line for line in raw.splitlines() if line]
-    root_toml = tomllib.loads(subprocess.check_output(["git", "-C", root, "show", f"{commit}:Cargo.toml"]).decode("utf-8"))
-    members_dirs = sorted({os.path.dirname(f) for f in tree_files if f.endswith("/Cargo.toml") or f == "Cargo.toml"})
-    for pattern in root_toml["workspace"]["members"]:
-        pat = pattern.rstrip("/")
-        for d in sorted(m for m in members_dirs if fnmatch.fnmatchcase(m, pat)):
-            manifest = tomllib.loads(subprocess.check_output(["git", "-C", root, "show", f"{commit}:{d}/Cargo.toml"]).decode("utf-8"))
-            dirs[manifest["package"]["name"]] = d
-else:
-    with open(os.path.join(root, "Cargo.toml"), "rb") as handle:
-        members = tomllib.load(handle)["workspace"]["members"]
-    for pattern in members:
-        for directory in sorted(glob.glob(os.path.join(root, pattern))):
-            with open(os.path.join(directory, "Cargo.toml"), "rb") as handle:
-                dirs[tomllib.load(handle)["package"]["name"]] = directory
-order = []
-with open(jobs) as handle:
-    for line in handle:
-        package = line.split("\t", 1)[0].split(".", 1)[0].strip()
-        if package and package not in order:
-            order.append(package)
-if commit:
-    weight = {
-        p: 1 + sum(1 for f in tree_files if dirs.get(p) and fnmatch.fnmatchcase(f, f"{dirs[p]}/tests/*.rs") and os.path.dirname(f) == f"{dirs[p]}/tests")
-        for p in order
-    }
-else:
-    weight = {p: 1 + len(glob.glob(os.path.join(dirs.get(p, "/nonexistent"), "tests", "*.rs"))) for p in order}
-load = {w: 0 for w in workers}
-for package in sorted(order, key=lambda p: (-weight[p], order.index(p))):
-    worker = min(workers, key=lambda w: (load[w], workers.index(w)))
-    load[worker] += weight[package]
-    print(f"{package}\t{worker}")
-' "$ROOT" "$list_commit" "$1" $CHECK_TEST_WORKERS
+# lane_ends: whether this lane may start no other command: a stop was asked for,
+# or the shell that started the lane is gone. The lane then has another parent;
+# the shell's own process number still answers until somebody collects it.
+lane_ends() {
+  local lane="$BASHPID" parent
+  [ ! -s "$LANE_STOP" ] || return 0
+  parent="$(ps -o ppid= -p "$lane")"
+  [ -n "$parent" ] && [ "$parent" -ne "$LANE_PARENT" ]
+}
+
+# lane_tally <kind> <value>: one line of the lane's result file, written when
+# it happens, so that a lane that dies still names the jobs that failed in it.
+lane_tally() {
+  printf '%s\t%s\n' "$1" "$2" >>"$result"
+}
+
+# take_killed_job <job>: the job that --rerun-killed names. Puts the digests of
+# its open kills (from $status_json) into the caller's rerun_killed_digests, so
+# that a PASS can answer them. For a job in any other state it records the
+# step's failure and returns 1.
+take_killed_job() {
+  local cur_st kd finished dur
+  cur_st="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["jobs"].get(sys.argv[2],{}).get("status",""))' "$status_json" "$1" 2>/dev/null || echo "")"
+  if [ "$cur_st" != "KILLED" ]; then
+    finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    dur=$(($(date +%s) - t0))
+    record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+    if [ "$cur_st" = "FAIL" ]; then
+      gate_fail "$label — cannot --rerun-killed FAIL job $1; only KILLED jobs may be repeated on the same commit"
+    else
+      gate_fail "$label — --rerun-killed job $1 has status ${cur_st:-MISSING}, not KILLED"
+    fi
+    return 1
+  fi
+  while IFS= read -r kd; do
+    [ -n "$kd" ] && rerun_killed_digests+=("$kd")
+  done < <(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["jobs"].get(sys.argv[2],{}).get("killed_digests",[])))' "$status_json" "$1")
+}
+
+# order_job_log <log>: the names cargo gave its test binaries, moved in front of
+# their results. Prints nothing when every named binary ran and reported, else
+# "silent" (one ended without a result: the job failed, whatever cargo's exit)
+# or "unmatched" (the transcript cannot say whose results it holds: no verdict).
+order_job_log() {
+  local rc
+  python3 -B "$(job_receipts_script)" order-log --log "$1"
+  rc=$?
+  case "$rc" in 0) ;; 3) printf 'silent\n' ;; *) printf 'unmatched\n' ;; esac
+}
+
+# run_test_lane <worker|""> <result file>: the queued jobs of one worker (or
+# all of them, when no worker is named) in order. It runs in a subshell of
+# cargo_test_jobs, reads that function's variables, and leaves its transcript
+# in <result file>.log and its tallies in <result file>, "done" on the last line.
+run_test_lane() {
+  local wkey="$1" result="$2"
+  local job args job_log rc attempt consec_refused=0 binaries
+  local recovery_job="" tree_moved_job=""
+  local job_started job_finished job_t0 job_dur snap_before snap_after
+  local -a argv budget
+  local visit_log="$result.log"
+  : >"$visit_log"
+  : >"$result"
+
+  for job in "${run_queue[@]}"; do
+    [ "${test_worker[$job]:-}" = "$wkey" ] || continue
+    ! lane_ends || break
+    args="${job_args_map[$job]}"
+    lane_tally count 1
+    if [ "$use_receipts" -eq 1 ]; then
+      python3 -B "$tsp" receipt-cursor \
+        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" \
+        --step "$label" --set-last "$job" --record-tried "$job" >/dev/null 2>&1 || true
+    fi
+    job_log="$job_dir/$job.log"
+    read -r -a argv <<<"$args"
+    budget=("RCH_TEST_TIMEOUT_SEC=$CHECK_TEST_TIMEOUT_SEC")
+    [ -n "$wkey" ] && budget+=("RCH_WORKER=$wkey")
+
+    job_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    job_t0="$(date +%s)"
+    attempt=0
+    while :; do
+      attempt=$((attempt + 1))
+      [ -z "$frozen_commit" ] && snap_before="$(worktree_snapshot)"
+      env "${budget[@]}" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+        rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_RUN_ARGS[@]}" "${argv[@]}" </dev/null >"$job_log" 2>&1
+      rc=$?
+      if rch_completion_unsettled "$job_log"; then
+        recovery_job="$job"
+        break
+      fi
+      if [ -z "$frozen_commit" ]; then
+        snap_after="$(worktree_snapshot)"
+        if [ "$snap_before" != "$snap_after" ]; then
+          tree_moved_job="$job"
+          break
+        fi
+      fi
+      if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$job_log" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ] && ! lane_ends; then
+        { printf '==== test job %s: cargo test %s (attempt %s not run by the offloader, exit %s; retrying)\n' \
+            "$job" "$args" "$attempt" "$rc"
+          cat "$job_log"; } >>"$visit_log"
+        continue
+      fi
+      break
+    done
+    job_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    job_dur=$(($(date +%s) - job_t0))
+    binaries="$(order_job_log "$job_log")"
+    { printf '==== test job %s: cargo test %s (exit %s)\n' "$job" "$args" "$rc"; cat "$job_log"; } >>"$visit_log"
+
+    local job_worker
+    job_worker="$(extract_worker "$job_log")"
+
+    if [ -n "$recovery_job" ]; then
+      local rec_u="none"
+      if rch_finished_failure "$rc" "$job_log"; then
+        local u_outcome="FAIL"
+        if is_killed_exit_or_log "$rc" "$job_log"; then
+          u_outcome="KILLED"
+          lane_tally killed "$job"
+        else
+          lane_tally failed "$job"
+        fi
+        if [ "$use_receipts" -eq 1 ]; then
+          local -a u_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_RUN_ARGS[@]}" "${argv[@]}")
+          local -a u_env=("CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1" "RCH_TEST_TIMEOUT_SEC=$CHECK_TEST_TIMEOUT_SEC")
+          if [ -n "$wkey" ]; then u_env+=("RCH_WORKER=$wkey"); elif [ -n "${RCH_WORKER:-}" ]; then u_env+=("RCH_WORKER=${RCH_WORKER}"); fi
+          local u_cmd_json u_env_json u_out
+          u_cmd_json="$(json_array_of "${u_cmd[@]}")"
+          u_env_json="$(json_env_of "${u_env[@]}")"
+          if u_out="$(python3 -B "$tsp" receipt-write \
+            --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
+            --status "$u_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
+            --command-json "$u_cmd_json" --rch-env-json "$u_env_json" \
+            --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
+            --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
+            --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
+            --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
+            --run-id "${CHECK_RUN_ID:-}" 2>/dev/null)"; then
+            rec_u="$(printf '%s' "$u_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
+          fi
+        fi
+      else
+        lane_tally unrun "$job"
+      fi
+      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=%s reason=unsettled\n' \
+        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$rec_u" >>"$visit_log"
+      lane_tally recovery "$job"
+      stop_lanes
+      break
+    fi
+
+    if [ -n "$tree_moved_job" ]; then
+      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=none reason=tree_moved\n' \
+        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" >>"$visit_log"
+      lane_tally unrun "$job"
+      lane_tally tree-moved "$job"
+      stop_lanes
+      break
+    fi
+
+    local job_outcome="" no_receipt_reason=""
+    if [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$job_log"; then
+      if [[ "$job" == *.isolated.* ]] && ! grep -Eq '^running 1 test$' "$job_log"; then
+        lane_tally stale "$job"
+        job_outcome="FAIL"
+      elif [ "$binaries" = silent ]; then
+        lane_tally failed "$job"
+        job_outcome="FAIL"
+      elif [ -n "$binaries" ]; then
+        lane_tally unrun "$job"
+        lane_tally refused 1
+        no_receipt_reason="$binaries"
+      else
+        job_outcome="PASS"
+      fi
+    elif [ "$rc" -eq 0 ] || is_rch_offloader_unrun "$rc" "$job_log"; then
+      lane_tally unrun "$job"
+      lane_tally refused 1
+      no_receipt_reason="refused"
+    elif is_killed_exit_or_log "$rc" "$job_log"; then
+      lane_tally killed "$job"
+      job_outcome="KILLED"
+    else
+      lane_tally failed "$job"
+      job_outcome="FAIL"
+    fi
+
+    if [ -n "$job_outcome" ]; then
+      # Any completed execution resets consecutive-refusal tracking.
+      consec_refused=0
+      local rec_digest="none"
+      if [ "$use_receipts" -eq 1 ]; then
+        local -a j_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_RUN_ARGS[@]}" "${argv[@]}")
+        local -a j_env=("CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1" "RCH_TEST_TIMEOUT_SEC=$CHECK_TEST_TIMEOUT_SEC")
+        if [ -n "$wkey" ]; then
+          j_env+=("RCH_WORKER=$wkey")
+        elif [ -n "${RCH_WORKER:-}" ]; then
+          j_env+=("RCH_WORKER=${RCH_WORKER}")
+        fi
+        local j_cmd_json j_env_json rw_out
+        j_cmd_json="$(json_array_of "${j_cmd[@]}")"
+        j_env_json="$(json_env_of "${j_env[@]}")"
+        local -a rk_args=()
+        if [ "$job_outcome" = "PASS" ] && [ -n "${rerun_job:-}" ] && [ "$job" = "$rerun_job" ] && [ "${#rerun_killed_digests[@]}" -gt 0 ]; then
+          local kd
+          for kd in "${rerun_killed_digests[@]}"; do
+            rk_args+=(--repeats-killed "$kd")
+          done
+          rk_args+=(--rerun-reason "${CHECK_RERUN_KILLED_REASON}")
+        fi
+        if rw_out="$(python3 -B "$tsp" receipt-write \
+          --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
+          --status "$job_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
+          --command-json "$j_cmd_json" --rch-env-json "$j_env_json" \
+          --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
+          --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
+          --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
+          --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
+          --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" 2>/dev/null)"; then
+          rec_digest="$(printf '%s' "$rw_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
+        else
+          # Receipt validation rejected a PASS without positive test witness -> treat as UNRUN!
+          if [ "$job_outcome" = "PASS" ]; then
+            lane_tally unrun "$job"
+            lane_tally refused 1
+          fi
+        fi
+      fi
+      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=%s\n' \
+        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$rec_digest" >>"$visit_log"
+    else
+      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=none reason=%s\n' \
+        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$no_receipt_reason" >>"$visit_log"
+      if [ "$use_receipts" -eq 0 ]; then
+        # Without a receipt directory, preserve single-visit fail-fast on the first unrun/refused job.
+        stop_lanes
+        break
+      fi
+      consec_refused=$((consec_refused + 1))
+      if [ "$consec_refused" -ge "$CHECK_CONSECUTIVE_REFUSAL_LIMIT" ]; then
+        # A named worker that keeps refusing ends its own lane only.
+        [ -n "$wkey" ] || lane_tally stopped "$consec_refused"
+        break
+      fi
+    fi
+  done
+  lane_tally "done" ""
+}
+
+# run_lanes <lane function> <result file prefix> <worker>...: one lane per
+# worker, side by side; with no worker, one lane for all. The lanes run in the
+# background, because a shell waiting for a foreground command would not see a
+# signal before the lane's last job had ended. Adds each lane's transcript to
+# $visit_log and its tallies to the caller's variables, in the order of the
+# workers. A lane that ended without its last line counts as not run, and its
+# last command may still be running: the gate stops after this step, as after any
+# other unsettled command.
+run_lanes() {
+  local lane_function="$1" prefix="$2"; shift 2
+  local kind value n=0 complete
+  local -a results=()
+  LANE_STOP="$prefix.stop"
+  LANE_PARENT="$BASHPID"
+  : >"$LANE_STOP"
+  [ "$#" -gt 0 ] || set -- ""
+  for value in "$@"; do
+    results+=("$prefix.$n")
+    "$lane_function" "$value" "$prefix.$n" &
+    LANE_PIDS+=("$!")
+    n=$((n + 1))
+  done
+  wait "${LANE_PIDS[@]}"
+  LANE_PIDS=()
+  for value in "${results[@]}"; do
+    [ -f "$value.log" ] && cat "$value.log" >>"$visit_log"
+    complete=0
+    if [ -f "$value" ]; then
+      while IFS=$'\t' read -r kind value; do
+        case "$kind" in
+          count) count=$((count + value)) ;;
+          refused) refused_total=$((refused_total + value)) ;;
+          failed) failed+=("$value") ;;
+          killed) killed+=("$value") ;;
+          unrun) unrun+=("$value") ;;
+          stale) stale+=("$value") ;;
+          recovery) recovery_job="${recovery_job:+$recovery_job }$value" ;;
+          tree-moved) tree_moved_job="${tree_moved_job:+$tree_moved_job }$value" ;;
+          stopped) stopped_refusals=1 ;;
+          done) complete=1 ;;
+        esac
+      done <"$value"
+    fi
+    if [ "$complete" -eq 0 ]; then
+      unrun+=("a-lane-that-ended-early")
+      recovery_job="${recovery_job:+$recovery_job }a-lane-that-ended-early"
+    fi
+  done
+  LANE_STOP=""
 }
 
 cargo_test_jobs() {
@@ -1160,12 +1474,14 @@ for t in targets:
   fi
 
   : >"$log"
-  local -A test_worker=() job_args_map=() consec_worker=() paused_worker=()
-  local package worker job args
+  local -A test_worker=() job_args_map=()
+  local -a lanes=()
+  local worker job args
   if [ -n "$CHECK_TEST_WORKERS" ]; then
-    while IFS=$'\t' read -r package worker; do
-      test_worker[$package]="$worker"
-      printf '==== test worker %s: %s\n' "$package" "$worker" >>"$log"
+    read -r -a lanes <<<"$CHECK_TEST_WORKERS"
+    while IFS=$'\t' read -r job worker; do
+      test_worker[$job]="$worker"
+      printf '==== test worker %s: %s\n' "$job" "$worker" >>"$log"
     done < <(assign_test_workers "$jobs")
   fi
   local -a all_jobs=()
@@ -1199,7 +1515,7 @@ for t in targets:
     workers_json="$(json_env_of "${worker_pairs[@]}")"
     python3 -B -c '
 import json, sys
-jobs_path, out_path, check_jobs, config_raw, isolated_timeout, source_raw, workers_raw, rch_worker_env, cargo_color = sys.argv[1:10]
+jobs_path, out_path, check_jobs, config_raw, timeout, source_raw, workers_raw, rch_worker_env, cargo_color = sys.argv[1:10]
 config_args = config_raw.split() if config_raw else []
 source_args = source_raw.split() if source_raw else []
 worker_map = json.loads(workers_raw) if workers_raw else {}
@@ -1216,18 +1532,16 @@ with open(jobs_path, encoding="utf-8") as fh:
             "CARGO_TERM_COLOR": cargo_color,
             "RCH_QUEUE_WHEN_BUSY": "1",
             "RCH_REQUIRE_REMOTE": "1",
+            "RCH_TEST_TIMEOUT_SEC": timeout,
         }
-        if ".isolated." in job:
-            env_obj["RCH_TEST_TIMEOUT_SEC"] = isolated_timeout
-        pkg = job.split(".", 1)[0]
-        if pkg in worker_map:
-            env_obj["RCH_WORKER"] = worker_map[pkg]
+        if job in worker_map:
+            env_obj["RCH_WORKER"] = worker_map[job]
         elif rch_worker_env:
             env_obj["RCH_WORKER"] = rch_worker_env
         entries.append({"step": "test", "job_label": job, "command": cmd, "rch_env": env_obj})
 open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n")
-' "$jobs" "$expected_json" "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[*]:-}" \
-      "$CHECK_ISOLATED_TIMEOUT_SEC" "${source_args[*]:-}" "$workers_json" \
+' "$jobs" "$expected_json" "$CHECK_JOBS" "${CHECK_TEST_RUN_ARGS[*]}" \
+      "$CHECK_TEST_TIMEOUT_SEC" "${source_args[*]:-}" "$workers_json" \
       "${RCH_WORKER:-}" "${CARGO_TERM_COLOR:-never}"
     local -a rid_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
@@ -1246,24 +1560,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     local rerun_job="${CHECK_RERUN_KILLED_JOB:-}"
     local -a rerun_killed_digests=()
     if [ -n "$rerun_job" ] && [ -n "${job_args_map[$rerun_job]+x}" ]; then
-      local cur_st
-      cur_st="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["jobs"].get(sys.argv[2],{}).get("status",""))' "$status_json" "$rerun_job" 2>/dev/null || echo "")"
-      if [ "$cur_st" = "FAIL" ]; then
-        finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        dur=$(($(date +%s) - t0))
-        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-        gate_fail "$label — cannot --rerun-killed FAIL job $rerun_job; only KILLED jobs may be repeated on the same commit"
-        return
-      elif [ "$cur_st" != "KILLED" ]; then
-        finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        dur=$(($(date +%s) - t0))
-        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-        gate_fail "$label — --rerun-killed job $rerun_job has status ${cur_st:-MISSING}, not KILLED"
-        return
-      fi
-      while IFS= read -r kd; do
-        [ -n "$kd" ] && rerun_killed_digests+=("$kd")
-      done < <(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["jobs"].get(sys.argv[2],{}).get("killed_digests",[])))' "$status_json" "$rerun_job")
+      take_killed_job "$rerun_job" || return
       run_queue=("$rerun_job")
     else
       while IFS= read -r job; do
@@ -1274,199 +1571,14 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     run_queue=("${all_jobs[@]}")
   fi
 
-  local job_log rc attempt count=0 refused_total=0 consec_global=0
-  local recovery_job="" tree_moved_job="" stopped_refusals=0
-  local job_started job_finished job_t0 job_dur snap_before snap_after
-  local -a argv budget failed=() killed=() unrun=() stale=()
+  local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
+  local -a failed=() killed=() unrun=() stale=()
   local visit_log="$job_dir/visit-transcript.log"
   : >"$visit_log"
-
-  for job in "${run_queue[@]}"; do
-    args="${job_args_map[$job]}"
-    local pkg="${job%%.*}"
-    local wkey="${test_worker[$pkg]:-}"
-    if [ -n "$wkey" ] && [ "${paused_worker[$wkey]:-0}" -eq 1 ]; then
-      continue
-    fi
-    count=$((count + 1))
-    if [ "$use_receipts" -eq 1 ]; then
-      python3 -B "$tsp" receipt-cursor \
-        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" \
-        --step "$label" --set-last "$job" --record-tried "$job" >/dev/null 2>&1 || true
-    fi
-    job_log="$job_dir/$job.log"
-    read -r -a argv <<<"$args"
-    budget=()
-    [[ "$job" == *.isolated.* ]] && budget=("RCH_TEST_TIMEOUT_SEC=$CHECK_ISOLATED_TIMEOUT_SEC")
-    [ -n "$wkey" ] && budget+=("RCH_WORKER=$wkey")
-
-    job_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    job_t0="$(date +%s)"
-    attempt=0
-    while :; do
-      attempt=$((attempt + 1))
-      [ -z "$frozen_commit" ] && snap_before="$(worktree_snapshot)"
-      env "${budget[@]}" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
-        rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_CONFIG_ARGS[@]}" "${argv[@]}" </dev/null >"$job_log" 2>&1
-      rc=$?
-      if rch_completion_unsettled "$job_log"; then
-        recovery_job="$job"
-        break
-      fi
-      if [ -z "$frozen_commit" ]; then
-        snap_after="$(worktree_snapshot)"
-        if [ "$snap_before" != "$snap_after" ]; then
-          tree_moved_job="$job"
-          break
-        fi
-      fi
-      if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$job_log" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ]; then
-        { printf '==== test job %s: cargo test %s (attempt %s not run by the offloader, exit %s; retrying)\n' \
-            "$job" "$args" "$attempt" "$rc"
-          cat "$job_log"; } >>"$visit_log"
-        continue
-      fi
-      break
-    done
-    job_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    job_dur=$(($(date +%s) - job_t0))
-    { printf '==== test job %s: cargo test %s (exit %s)\n' "$job" "$args" "$rc"; cat "$job_log"; } >>"$visit_log"
-
-    local job_worker
-    job_worker="$(extract_worker "$job_log")"
-
-    if [ -n "$recovery_job" ]; then
-      local rec_u="none"
-      if rch_finished_failure "$rc" "$job_log"; then
-        local u_outcome="FAIL"
-        if is_killed_exit_or_log "$rc" "$job_log"; then
-          u_outcome="KILLED"
-          killed+=("$job")
-        else
-          failed+=("$job")
-        fi
-        if [ "$use_receipts" -eq 1 ]; then
-          local -a u_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_CONFIG_ARGS[@]}" "${argv[@]}")
-          local -a u_env=("CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1")
-          [[ "$job" == *.isolated.* ]] && u_env+=("RCH_TEST_TIMEOUT_SEC=$CHECK_ISOLATED_TIMEOUT_SEC")
-          if [ -n "$wkey" ]; then u_env+=("RCH_WORKER=$wkey"); elif [ -n "${RCH_WORKER:-}" ]; then u_env+=("RCH_WORKER=${RCH_WORKER}"); fi
-          local u_cmd_json u_env_json u_out
-          u_cmd_json="$(json_array_of "${u_cmd[@]}")"
-          u_env_json="$(json_env_of "${u_env[@]}")"
-          if u_out="$(python3 -B "$tsp" receipt-write \
-            --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
-            --status "$u_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
-            --command-json "$u_cmd_json" --rch-env-json "$u_env_json" \
-            --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
-            --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
-            --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
-            --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
-            --run-id "${CHECK_RUN_ID:-}" 2>/dev/null)"; then
-            rec_u="$(printf '%s' "$u_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
-          fi
-        fi
-      else
-        unrun+=("$job")
-      fi
-      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=%s reason=unsettled\n' \
-        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$rec_u" >>"$visit_log"
-      break
-    fi
-
-    if [ -n "$tree_moved_job" ]; then
-      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=none reason=tree_moved\n' \
-        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" >>"$visit_log"
-      unrun+=("$job")
-      break
-    fi
-
-    local job_outcome="" no_receipt_reason=""
-    if [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$job_log"; then
-      if [[ "$job" == *.isolated.* ]] && ! grep -Eq '^running 1 test$' "$job_log"; then
-        stale+=("$job")
-        job_outcome="FAIL"
-      else
-        job_outcome="PASS"
-      fi
-    elif [ "$rc" -eq 0 ] || is_rch_offloader_unrun "$rc" "$job_log"; then
-      unrun+=("$job")
-      refused_total=$((refused_total + 1))
-      no_receipt_reason="refused"
-    elif is_killed_exit_or_log "$rc" "$job_log"; then
-      killed+=("$job")
-      job_outcome="KILLED"
-    else
-      failed+=("$job")
-      job_outcome="FAIL"
-    fi
-
-    if [ -n "$job_outcome" ]; then
-      # Any completed execution resets consecutive-refusal tracking.
-      consec_global=0
-      [ -n "$wkey" ] && consec_worker[$wkey]=0
-      local rec_digest="none"
-      if [ "$use_receipts" -eq 1 ]; then
-        local -a j_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_CONFIG_ARGS[@]}" "${argv[@]}")
-        local -a j_env=("CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1")
-        [[ "$job" == *.isolated.* ]] && j_env+=("RCH_TEST_TIMEOUT_SEC=$CHECK_ISOLATED_TIMEOUT_SEC")
-        if [ -n "$wkey" ]; then
-          j_env+=("RCH_WORKER=$wkey")
-        elif [ -n "${RCH_WORKER:-}" ]; then
-          j_env+=("RCH_WORKER=${RCH_WORKER}")
-        fi
-        local j_cmd_json j_env_json rw_out
-        j_cmd_json="$(json_array_of "${j_cmd[@]}")"
-        j_env_json="$(json_env_of "${j_env[@]}")"
-        local -a rk_args=()
-        if [ "$job_outcome" = "PASS" ] && [ -n "${rerun_job:-}" ] && [ "$job" = "$rerun_job" ] && [ "${#rerun_killed_digests[@]}" -gt 0 ]; then
-          local kd
-          for kd in "${rerun_killed_digests[@]}"; do
-            rk_args+=(--repeats-killed "$kd")
-          done
-          rk_args+=(--rerun-reason "${CHECK_RERUN_KILLED_REASON}")
-        fi
-        if rw_out="$(python3 -B "$tsp" receipt-write \
-          --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
-          --status "$job_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
-          --command-json "$j_cmd_json" --rch-env-json "$j_env_json" \
-          --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
-          --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
-          --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
-          --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
-          --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" 2>/dev/null)"; then
-          rec_digest="$(printf '%s' "$rw_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
-        else
-          # Receipt validation rejected a PASS without positive test witness -> treat as UNRUN!
-          if [ "$job_outcome" = "PASS" ]; then
-            unrun+=("$job")
-            refused_total=$((refused_total + 1))
-            no_receipt_reason="unconfirmed_pass_witness"
-          fi
-        fi
-      fi
-      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=%s\n' \
-        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$rec_digest" >>"$visit_log"
-    else
-      printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=none reason=%s\n' \
-        "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" "$no_receipt_reason" >>"$visit_log"
-      if [ "$use_receipts" -eq 0 ]; then
-        # Without a receipt directory, preserve single-visit fail-fast on the first unrun/refused job.
-        break
-      fi
-      if [ -n "$wkey" ]; then
-        consec_worker[$wkey]=$(( ${consec_worker[$wkey]:-0} + 1 ))
-        if [ "${consec_worker[$wkey]}" -ge "$CHECK_CONSECUTIVE_REFUSAL_LIMIT" ]; then
-          paused_worker[$wkey]=1
-        fi
-      else
-        consec_global=$((consec_global + 1))
-        if [ "$consec_global" -ge "$CHECK_CONSECUTIVE_REFUSAL_LIMIT" ]; then
-          stopped_refusals=1
-          break
-        fi
-      fi
-    fi
-  done
+  run_lanes run_test_lane "$job_dir/lane" "${lanes[@]}"
+  if [ "$count" -lt "${#run_queue[@]}" ] && [ "${#unrun[@]}" -eq 0 ] && [ -z "$recovery_job" ]; then
+    unrun+=("jobs-that-no-lane-started")
+  fi
 
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   t1="$(date +%s)"
@@ -1601,10 +1713,119 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
   fi
 }
 
-# test-list under CHECK_TEST_WORKERS: `cargo test -p <package> -- --list` for
-# every package, each on the worker its test jobs used (whose artifacts it
-# reuses), composed into one log. Every listing must complete with the
-# offloader's marker; a listing the offloader never ran is retried and then
+# run_list_lane <worker> <result file>: one worker's package listings in order,
+# as run_test_lane does for the test jobs, for cargo_test_lists.
+run_list_lane() {
+  local worker="$1" result="$2"
+  local package part rc attempt consec_refused=0
+  local recovery_job="" tree_moved_job="" outcome binaries
+  local snap_before snap_after j_st j_fin j_t0 j_dur
+  local -a budget
+  : >"$result.log"
+  : >"$result"
+  for package in "${run_pkgs[@]}"; do
+    [ "${pkg_worker[$package]}" = "$worker" ] || continue
+    ! lane_ends || break
+    lane_tally count 1
+    budget=("RCH_TEST_TIMEOUT_SEC=$CHECK_TEST_TIMEOUT_SEC")
+    [ -n "$worker" ] && budget+=("RCH_WORKER=$worker")
+    if [ "$use_receipts" -eq 1 ]; then
+      python3 -B "$tsp" receipt-cursor \
+        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" \
+        --step "$label" --set-last "$package" --record-tried "$package" >/dev/null 2>&1 || true
+    fi
+    part="$job_dir/list-$package.log"
+    j_st="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    j_t0="$(date +%s)"
+    attempt=0
+    while :; do
+      attempt=$((attempt + 1))
+      [ -z "$frozen_commit" ] && snap_before="$(worktree_snapshot)"
+      env "${budget[@]}" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+        rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_RUN_ARGS[@]}" -p "$package" -- --list </dev/null >"$part" 2>&1
+      rc=$?
+      if rch_completion_unsettled "$part"; then
+        recovery_job="$package"
+        break
+      fi
+      if [ -z "$frozen_commit" ]; then
+        snap_after="$(worktree_snapshot)"
+        if [ "$snap_before" != "$snap_after" ]; then
+          tree_moved_job="$package"
+          break
+        fi
+      fi
+      if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$part" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ] && ! lane_ends; then
+        continue
+      fi
+      break
+    done
+    j_fin="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    j_dur=$(($(date +%s) - j_t0))
+    binaries="$(order_job_log "$part")"
+    { printf '==== test list %s on %s (exit %s)\n' "$package" "${worker:-any worker}" "$rc"; cat "$part"; } >>"$result.log"
+    outcome=""
+    if [ -n "$recovery_job" ]; then
+      if rch_finished_failure "$rc" "$part"; then lane_tally failed "$package"; else lane_tally unrun "$package"; fi
+      lane_tally recovery "$package"
+      stop_lanes
+      break
+    elif [ -n "$tree_moved_job" ]; then
+      lane_tally unrun "$package"
+      lane_tally tree-moved "$package"
+      stop_lanes
+      break
+    elif [ "$rc" -eq 0 ] && [ "$binaries" = silent ] && grep -Fq 'Remote command finished: exit=0' "$part"; then
+      lane_tally failed "$package"
+      outcome="FAIL"
+    elif [ "$rc" -eq 0 ] && [ -z "$binaries" ] && grep -Fq 'Remote command finished: exit=0' "$part"; then
+      outcome="PASS"
+    elif [ "$rc" -eq 0 ] || is_rch_offloader_unrun "$rc" "$part"; then
+      lane_tally unrun "$package"
+      lane_tally refused 1
+      consec_refused=$((consec_refused + 1))
+      [ "$consec_refused" -lt "$CHECK_CONSECUTIVE_REFUSAL_LIMIT" ] || break
+    elif is_killed_exit_or_log "$rc" "$part"; then
+      lane_tally killed "$package"
+      outcome="KILLED"
+    else
+      lane_tally failed "$package"
+      outcome="FAIL"
+    fi
+    [ -z "$outcome" ] || consec_refused=0
+    if [ "$use_receipts" -eq 1 ] && [ -n "$outcome" ]; then
+      local -a l_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_RUN_ARGS[@]}" -p "$package" -- --list)
+      local l_cmd_json l_env_json
+      l_cmd_json="$(json_array_of "${l_cmd[@]}")"
+      [ -n "$worker" ] || [ -z "${RCH_WORKER:-}" ] || budget+=("RCH_WORKER=$RCH_WORKER")
+      l_env_json="$(json_env_of "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1" "${budget[@]}")"
+      local -a rk_args=()
+      if [ "$outcome" = "PASS" ] && [ "$package" = "$rerun_job" ]; then
+        local kd
+        for kd in "${rerun_killed_digests[@]}"; do
+          rk_args+=(--repeats-killed "$kd")
+        done
+        rk_args+=(--rerun-reason "$CHECK_RERUN_KILLED_REASON")
+      fi
+      python3 -B "$tsp" receipt-write \
+        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$package" \
+        --status "$outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
+        --command-json "$l_cmd_json" --rch-env-json "$l_env_json" \
+        --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
+        --target-triple "$CHECK_TARGET_TRIPLE" --started "$j_st" --finished "$j_fin" \
+        --duration-secs "$j_dur" --exit-code "$rc" --log-file "$part" \
+        --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" >/dev/null 2>&1 || true
+    fi
+  done
+  lane_tally "done" ""
+}
+
+# test-list: `cargo test -p <package> -- --list` for every package, whatever
+# groups its test jobs were split into, so that a target the split dropped is
+# still listed. Each runs on the worker of the package's first test job, the
+# one most likely to keep a part of what it needs; the workers run side by
+# side. Every listing must complete with the offloader's marker and every named
+# binary must list; a listing the offloader never ran is retried and then
 # UNRUN, an executed failure is FAIL, and zero listed tests is UNRUN.
 cargo_test_lists() {
   local label="test-list"
@@ -1631,11 +1852,13 @@ cargo_test_lists() {
   if frozen_commit="$(frozen_source_commit)"; then
     source_args=(--base "$frozen_commit" --clean-overlay --no-overlay)
   fi
-  local -A pkg_worker=() consec_worker=() paused_worker=()
-  local -a all_pkgs=()
+  local -A pkg_worker=()
+  local -a all_pkgs=() lanes=()
   local package worker
+  read -r -a lanes <<<"$CHECK_TEST_WORKERS"
   while IFS=$'\t' read -r package worker; do
-    [ -n "$package" ] || continue
+    package="${package%%.*}"
+    [ -z "${pkg_worker[$package]+x}" ] || continue
     all_pkgs+=("$package")
     pkg_worker[$package]="$worker"
   done < <(assign_test_workers "$jobs")
@@ -1649,13 +1872,13 @@ cargo_test_lists() {
     local -a wpairs=()
     local p
     for p in "${all_pkgs[@]}"; do
-      wpairs+=("${p}=${pkg_worker[$p]}")
+      wpairs+=("${p}=${pkg_worker[$p]:-${RCH_WORKER:-}}")
     done
     local wjson
     wjson="$(json_env_of "${wpairs[@]}")"
     python3 -B -c '
 import json, sys
-pkgs, wmap, out_path, check_jobs, config_raw, source_raw, cargo_color = sys.argv[1:8]
+pkgs, wmap, out_path, check_jobs, config_raw, source_raw, cargo_color, timeout = sys.argv[1:9]
 config_args = config_raw.split() if config_raw else []
 source_args = source_raw.split() if source_raw else []
 workers = json.loads(wmap)
@@ -1666,12 +1889,14 @@ for pkg in pkgs.split():
         "CARGO_TERM_COLOR": cargo_color,
         "RCH_QUEUE_WHEN_BUSY": "1",
         "RCH_REQUIRE_REMOTE": "1",
-        "RCH_WORKER": workers[pkg],
+        "RCH_TEST_TIMEOUT_SEC": timeout,
     }
+    if workers[pkg]:
+        env_obj["RCH_WORKER"] = workers[pkg]
     entries.append({"step": "test-list", "job_label": pkg, "command": cmd, "rch_env": env_obj})
 open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n")
-' "${all_pkgs[*]}" "$wjson" "$expected_json" "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[*]:-}" \
-      "${source_args[*]:-}" "${CARGO_TERM_COLOR:-never}"
+' "${all_pkgs[*]}" "$wjson" "$expected_json" "$CHECK_JOBS" "${CHECK_TEST_RUN_ARGS[*]}" \
+      "${source_args[*]:-}" "${CARGO_TERM_COLOR:-never}" "$CHECK_TEST_TIMEOUT_SEC"
     local -a rid_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
     python3 -B "$tsp" receipt-status \
@@ -1683,95 +1908,27 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" --step "$label" \
       --bump-visit --clear-tried \
       | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["visit"])')"
-    while IFS= read -r p; do
-      [ -n "$p" ] && run_pkgs+=("$p")
-    done <"$pending_file"
+    # A package's whole test job already has the package's name.
+    local rerun_job="${CHECK_RERUN_KILLED_JOB:-}"
+    local -a rerun_killed_digests=()
+    if [[ "$rerun_job" == test-list.* ]]; then
+      rerun_job="${rerun_job#test-list.}"
+      take_killed_job "$rerun_job" || return
+      run_pkgs=("$rerun_job")
+    else
+      rerun_job=""
+      while IFS= read -r p; do
+        [ -n "$p" ] && run_pkgs+=("$p")
+      done <"$pending_file"
+    fi
   else
     run_pkgs=("${all_pkgs[@]}")
   fi
 
-  local part rc attempt count=0 refused_total=0 recovery_needed=0 tree_moved=0
-  local snap_before snap_after j_st j_fin j_t0 j_dur
-  local -a failed=() killed=() unrun=()
-  for package in "${run_pkgs[@]}"; do
-    worker="${pkg_worker[$package]}"
-    if [ "${paused_worker[$worker]:-0}" -eq 1 ]; then
-      continue
-    fi
-    count=$((count + 1))
-    if [ "$use_receipts" -eq 1 ]; then
-      python3 -B "$tsp" receipt-cursor \
-        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" \
-        --step "$label" --set-last "$package" --record-tried "$package" >/dev/null 2>&1 || true
-    fi
-    part="$job_dir/list-$package.log"
-    j_st="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    j_t0="$(date +%s)"
-    attempt=0
-    while :; do
-      attempt=$((attempt + 1))
-      [ -z "$frozen_commit" ] && snap_before="$(worktree_snapshot)"
-      RCH_WORKER="$worker" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
-        rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[@]}" -p "$package" -- --list </dev/null >"$part" 2>&1
-      rc=$?
-      if rch_completion_unsettled "$part"; then
-        recovery_needed=1
-        break
-      fi
-      if [ -z "$frozen_commit" ]; then
-        snap_after="$(worktree_snapshot)"
-        if [ "$snap_before" != "$snap_after" ]; then
-          tree_moved=1
-          break
-        fi
-      fi
-      if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$part" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ]; then
-        continue
-      fi
-      break
-    done
-    j_fin="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    j_dur=$(($(date +%s) - j_t0))
-    { printf '==== test list %s on %s (exit %s)\n' "$package" "$worker" "$rc"; cat "$part"; } >>"$log"
-    local outcome=""
-    if [ "$recovery_needed" -eq 1 ]; then
-      if rch_finished_failure "$rc" "$part"; then failed+=("$package"); else unrun+=("$package"); fi
-      break
-    elif [ "$tree_moved" -eq 1 ]; then
-      unrun+=("$package")
-      break
-    elif [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$part"; then
-      outcome="PASS"
-      consec_worker[$worker]=0
-    elif [ "$rc" -eq 0 ] || is_rch_offloader_unrun "$rc" "$part"; then
-      unrun+=("$package")
-      refused_total=$((refused_total + 1))
-      consec_worker[$worker]=$(( ${consec_worker[$worker]:-0} + 1 ))
-      [ "${consec_worker[$worker]}" -ge "$CHECK_CONSECUTIVE_REFUSAL_LIMIT" ] && paused_worker[$worker]=1
-    elif is_killed_exit_or_log "$rc" "$part"; then
-      killed+=("$package")
-      outcome="KILLED"
-      consec_worker[$worker]=0
-    else
-      failed+=("$package")
-      outcome="FAIL"
-      consec_worker[$worker]=0
-    fi
-    if [ "$use_receipts" -eq 1 ] && [ -n "$outcome" ]; then
-      local -a l_cmd=(rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[@]}" -p "$package" -- --list)
-      local l_cmd_json l_env_json
-      l_cmd_json="$(json_array_of "${l_cmd[@]}")"
-      l_env_json="$(json_env_of "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}" "RCH_QUEUE_WHEN_BUSY=1" "RCH_REQUIRE_REMOTE=1" "RCH_WORKER=$worker")"
-      python3 -B "$tsp" receipt-write \
-        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$package" \
-        --status "$outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
-        --command-json "$l_cmd_json" --rch-env-json "$l_env_json" \
-        --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
-        --target-triple "$CHECK_TARGET_TRIPLE" --started "$j_st" --finished "$j_fin" \
-        --duration-secs "$j_dur" --exit-code "$rc" --log-file "$part" \
-        --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
-    fi
-  done
+  local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
+  local -a failed=() killed=() unrun=() stale=()
+  local visit_log="$log"
+  run_lanes run_list_lane "$job_dir/list-lane" "${lanes[@]}"
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   dur=$(($(date +%s) - t0))
   if [ "$use_receipts" -eq 1 ]; then
@@ -1795,7 +1952,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     if [ -n "$m_failed" ] || [ -n "$m_killed" ] || [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ]; then
       record_step_verdict "$label" "FAIL" "$step_st" "$step_fin" "$dur" "$log"
       gate_fail "$label (failed: ${m_failed:-${failed[*]:-none}}; killed: ${m_killed:-${killed[*]:-none}}; $m_prog); log: $log"
-    elif [ "$recovery_needed" -eq 1 ] || [ "$tree_moved" -eq 1 ] || [ -n "$m_missing" ]; then
+    elif [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ -n "$m_missing" ]; then
       record_step_verdict "$label" "UNRUN" "$step_st" "$step_fin" "$dur" "$log"
       gate_unrun "$label — $m_prog; log: $log"
     elif ! grep -Eq ': test$' "$log"; then
@@ -1805,16 +1962,16 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       record_step_verdict "$label" "PASS" "$step_st" "$step_fin" "$dur" "$log"
       gate_pass "$label (${#all_pkgs[@]} package listings; $m_prog)"
     fi
-    if [ "$recovery_needed" -eq 1 ] || [ "$tree_moved" -eq 1 ]; then
+    if [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ]; then
       gate_verdict
       exit $?
     fi
     return
   fi
   local recovery_detail=""
-  if [ "$recovery_needed" -eq 1 ]; then
+  if [ -n "$recovery_job" ]; then
     recovery_detail="; recover the existing RCH wrapper before retrying"
-  elif [ "$tree_moved" -eq 1 ]; then
+  elif [ -n "$tree_moved_job" ]; then
     recovery_detail="; working tree changed during non-overlay listing"
   fi
   if [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ]; then
@@ -1834,7 +1991,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
     gate_pass "$label ($count package listings)"
   fi
-  if [ "$recovery_needed" -eq 1 ] || [ "$tree_moved" -eq 1 ]; then
+  if [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ]; then
     gate_verdict
     exit $?
   fi
@@ -1995,14 +2152,10 @@ fi
 cargo_build "check" check --workspace --all-targets
 cargo_build "clippy" clippy --workspace --all-targets -- -D warnings
 if [ "$QUICK" -eq 0 ]; then
-  # The split test jobs run first: each builds its package's artifacts under
-  # the worker cap, so test-list's one --workspace build mostly reuses them.
+  # The test jobs run first: a listing that lands on a worker which still holds
+  # its package's build repeats none of it.
   cargo_test_jobs
-  if [ -n "$CHECK_TEST_WORKERS" ]; then
-    cargo_test_lists
-  else
-    cargo_build "test-list" test --workspace -- --list
-  fi
+  cargo_test_lists
   # Gate evidence witness & per-crate ratchet (bead fa-czx): listed tests match
   # executed tests, no source test disappears without `Retired-tests:`, and
   # per-crate negative test / assert counts do not decrease without

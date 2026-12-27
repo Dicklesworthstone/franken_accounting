@@ -37,7 +37,12 @@ HISTORY_TESTS = (
     ("fa-registers", "differential", "serial_replay_refuses_a_history_the_reference_would_not_admit"),
 )
 G1_IDS = tuple(f"G1-{n:02}" for n in range(1, 8))
-JOB = re.compile(r"^==== test job ([A-Za-z0-9_.-]+): cargo test (.+) \(exit ([0-9]+)\)$")
+# A visit's own transcript names the cargo command; one joined from receipts names
+# the whole offloaded command and the receipt it was read from.
+JOB = re.compile(
+    r"^==== test job ([A-Za-z0-9_.-]+): (?:rch exec (?:.+ )?-- )?cargo test (.+) "
+    r"\(exit ([0-9]+)(?:, (?:killed )?receipt [0-9a-f]{16})?\)$"
+)
 RUN = re.compile(r"^\s*Running\s+(?:(unittests)\s+)?(\S+)\s+\(([^)]+)\)\s*$")
 TEST = re.compile(
     r"^test (\S+)( - should panic)? \.\.\. (ok|FAILED|ignored(?:, .*?)?)$"

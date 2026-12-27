@@ -1,6 +1,8 @@
 """Unit and planted-negative-control tests for scripts/test_shard_plan.py (fa-r8zg.6)."""
 
+import contextlib
 import datetime
+import io
 import itertools
 import json
 import os
@@ -10,6 +12,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -613,6 +616,7 @@ def _run_test_jobs_visit(
     worker_map: dict[str, str] | None = None,
     rerun_killed_job: str = "",
     rerun_killed_reason: str = "",
+    step: str = "cargo_test_jobs",
 ) -> dict[str, object]:
     work_dir.mkdir(parents=True, exist_ok=True)
     bin_dir = work_dir / "bin"
@@ -640,7 +644,7 @@ def _run_test_jobs_visit(
         f"{jobs_tsv_lines}"
         "}\n"
         f"{worker_override}"
-        "cargo_test_jobs\n"
+        f"{step}\n"
         "gate_verdict\n",
         encoding="utf-8",
     )
@@ -674,7 +678,9 @@ def _run_test_jobs_visit(
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        # Only ends a visit that hangs. The gate's host builds for others too,
+        # and one visit took over 60 s there.
+        timeout=600,
     )
     manifest_path = work_dir / "step-verdicts.jsonl"
     verdict = None
@@ -1133,6 +1139,231 @@ class JobReceiptsTest(unittest.TestCase):
             sub_w2 = (state_w / "submitted.log").read_text(encoding="utf-8").splitlines()
             # Visit 2 starts with untried `a4`, then wraps to `a1`, `a2`, `a3`, never repeating b1/b2!
             self.assertEqual(sub_w2, ["a4:w_dead", "a1:w_dead", "a2:w_dead", "a3:w_dead"])
+
+    def test_lanes_that_record_their_jobs_at_once_lose_none(self) -> None:
+        """Without the lock in update_step_cursor, one lane writes back what another has just added to."""
+        lane = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from scripts import test_shard_plan as tsp\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "for n in range(50):\n"
+            "    job = f'{sys.argv[2]}.{n}'\n"
+            "    tsp.update_step_cursor(Path(sys.argv[1]), 'test', set_last=job, record_tried=job)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="fa-0hs42-lanes-") as td:
+            frozen, plain = Path(td) / "frozen", Path(td) / "plain"
+            tsp.init_or_load_run_file(
+                frozen,
+                commit=self.COMMIT,
+                tree=self.TREE,
+                check_script_blob=self.CHECK_BLOB,
+                toolchain=self.TOOLCHAIN,
+                target_triple=self.TRIPLE,
+            )
+            lanes = [
+                subprocess.Popen(
+                    [sys.executable, "-B", "-c", lane, str(store), name],
+                    cwd=ROOT,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                for store in (frozen, plain)
+                for name in ("w1", "w2", "w3", "w4")
+            ]
+            # Start together: lanes that run one after another lose nothing without the lock either.
+            self.assertEqual([one.stdout.readline() for one in lanes], ["ready\n"] * 8)
+            for one in lanes:
+                one.stdin.write("go\n")
+                one.stdin.flush()
+            for one in lanes:
+                one.communicate(timeout=600)
+            self.assertEqual([one.returncode for one in lanes], [0] * 8)
+            for store in (frozen, plain):
+                tried = tsp.update_step_cursor(store, "test")["tried_in_visit"]
+                self.assertEqual(sorted(tried), sorted(f"w{w}.{n}" for w in range(1, 5) for n in range(50)))
+            # The lock is taken on the folder itself: the proof lists every file in it.
+            self.assertEqual([p.name for p in frozen.iterdir()], ["run.json"])
+
+    def test_a_fresh_run_waits_for_a_lane_that_is_recording(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-0hs42-fresh-") as td:
+            store = Path(td)
+            tsp.init_or_load_run_file(
+                store, commit=self.COMMIT, tree=self.TREE, check_script_blob=self.CHECK_BLOB,
+                toolchain=self.TOOLCHAIN, target_triple=self.TRIPLE,
+            )
+
+            def another_lane_first(_fd: int, _operation: int) -> None:
+                tsp._update_step_cursor(
+                    store, "test", bump_visit=True, set_last=None, record_tried=None, clear_tried=False
+                )
+
+            with mock.patch.object(tsp.fcntl, "flock", another_lane_first), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tsp.main(["receipt-run", "--store-dir", str(store), "--fresh"]), 0)
+            run = json.loads((store / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual((run["steps"]["test"]["visit"], len(run["run_ids"])), (1, 2))
+
+    def test_each_result_is_credited_to_its_own_binary(self) -> None:
+        """Cargo's names (stderr) and the binaries' results (stdout) arrive separately (fa-0hs4.2)."""
+
+        def named(target: str) -> str:
+            return f"     Running tests/{target}.rs (target/debug/deps/{target}-0123456789abcdef)\n"
+
+        def begins(target: str, root: str = "/w/") -> str:
+            return f"\n==== test binary begins: {root}target/debug/deps/{target}-0123456789abcdef\n"
+
+        def ends(target: str, code: int = 0) -> str:
+            return f"\n==== test binary ends: /w/target/debug/deps/{target}-0123456789abcdef (exit {code})\n"
+
+        def ran(passed: int, verdict: str = "ok") -> str:
+            return f"\nrunning {passed} tests\ntest result: {verdict}. {passed} passed; 0 failed; 0 ignored\n"
+
+        a = begins("a") + ran(1) + ends("a")
+        b = begins("b", root="") + ran(2, "FAILED") + ends("b", 101).replace("/w/", "")
+        docs, doc_result = "   Doc-tests fa_x\n", ran(3)
+        ordered = (
+            "Selected worker: w1\n\n" + named("a") + a[1:] + "\n" + named("b") + b[1:] + docs + doc_result
+        )
+        for arrived in (
+            ordered,
+            "Selected worker: w1\n" + a + b + doc_result + named("a") + named("b") + docs,
+            "Selected worker: w1\n" + named("a") + named("b") + docs + a + b + doc_result,
+            "Selected worker: w1\n" + a.replace("running", named("b") + "running") + named("a") + b + docs + doc_result,
+        ):
+            with self.subTest(arrived=arrived):
+                self.assertEqual(tsp.order_test_log(arrived), (ordered, [], []))
+        # A coloured name is still a name, and a log without test binaries stays as it is.
+        colored = named("a").replace("Running", "\x1b[1m\x1b[32mRunning\x1b[0m")
+        self.assertEqual(tsp.order_test_log(a + colored), ("\n" + colored + a[1:], [], []))
+        self.assertEqual(tsp.order_test_log("error[E0432]: x\n"), ("error[E0432]: x\n", [], []))
+
+        # A doc test's own binary is started by rustdoc, which gives it no name.
+        doc_binary = "\n==== test binary begins: /tmp/rustdoctestX/rust_out\n"
+        self.assertEqual(tsp.order_test_log(docs + a + named("a") + doc_binary + ran(1))[1:], ([], []))
+
+        exe = "target/debug/deps/{}-0123456789abcdef"
+        for text, unmatched, silent in (
+            (named("a") + named("b") + a, [f"`{exe.format('b')}` was named and never began"], []),
+            (a, [f"`/w/{exe.format('a')}` began and was not named"], []),
+            (named("a") + begins("a") + ran(1), [f"`/w/{exe.format('a')}` began and has no end"], []),
+            (named("a") + begins("a") + ends("b"), [f"`/w/{exe.format('b')}` ended inside `/w/{exe.format('a')}`"], []),
+            (docs + docs.replace("fa_x", "fa_y") + ran(1), ["2 crates' doc tests in one job"], []),
+            (named("a") + begins("a") + "\nrunning 2 tests\n" + ends("a"), [], [f"/w/{exe.format('a')}"]),
+            (named("a") + a + docs, ["`Doc-tests fa_x` was named and has no result"], []),
+            # The doc tests' name does not cover for a test binary that lost its own.
+            (a + docs + ran(1), [f"`/w/{exe.format('a')}` began and was not named"], []),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tsp.order_test_log(text)[1:], (unmatched, silent))
+
+        with tempfile.TemporaryDirectory(prefix="fa-0hs42-order-") as td:
+            log = Path(td) / "job.log"
+            for arrived, exit_code, note in (
+                (b"\xff\n" + (a + named("a")).encode(), 0, b""),
+                ((named("a") + begins("a") + ends("a")).encode(), 3, b"==== test binary without a result: "),
+                ((named("a") + ran(1)).encode(), 4, b"==== test binary not accounted for: "),
+            ):
+                log.write_bytes(arrived)
+                self.assertEqual(tsp.main(["order-log", "--log", str(log)]), exit_code)
+                self.assertIn(note, log.read_bytes())
+                self.assertEqual((Path(td) / "job.log.received").read_bytes(), arrived)
+
+            # A receipt never records a PASS over a log that a reader would misread.
+            done = "Remote command finished: exit=0 in 9ms\n"
+            for step, text, why in (
+                ("test", tsp.order_test_log(named("a") + a + done)[0], None),
+                ("test", a + named("a") + done, "do not belong together"),
+                ("test", named("a") + ran(1) + done, "do not belong together"),
+                ("test", tsp.order_test_log(named("a") + a + named("b") + begins("b") + ends("b") + done)[0],
+                 "without a result"),
+                ("test-list", a.replace("running 1 tests", "t: test\n1 test, 0 benchmarks") + named("a") + done,
+                 "do not belong together"),
+            ):
+                with self.subTest(step=step, text=text):
+                    facts = tsp.recompute_log_facts(text.encode(), step=step, job_label="a")
+                    marked, plain = (
+                        tsp._check_pass_witness(
+                            facts, step=step, job_label="a", exit_code=0,
+                            command=["cargo", "test", *option, "-p", "a"], rch_env={"RCH_REQUIRE_REMOTE": "1"},
+                        )
+                        for option in (["--config", "target.x.runner='scripts/lib/mark_test_binary.sh'"], [])
+                    )
+                    self.assertTrue(marked is None if why is None else why in str(marked), marked)
+                    # A receipt from before the marks stays what it was.
+                    self.assertIsNone(plain)
+
+    def test_a_killed_listing_is_repeated_by_its_own_name(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-0hs42-listing-") as td:
+            base = Path(td)
+            store = base / "receipts"
+            run = tsp.init_or_load_run_file(
+                store, commit=self.COMMIT, tree=self.TREE, check_script_blob=self.CHECK_BLOB,
+                toolchain=self.TOOLCHAIN, target_triple=self.TRIPLE,
+            )
+            visit = {
+                "job_list": [("alpha", "-p alpha"), ("beta", "-p beta")],
+                "receipts_dir": store,
+                "step": "cargo_test_lists",
+                "extra_env": {
+                    "CHECK_COMMIT_HASH": self.COMMIT,
+                    "CHECK_TREE_HASH": self.TREE,
+                    "CHECK_SCRIPT_BLOB": self.CHECK_BLOB,
+                    "CHECK_TOOLCHAIN": self.TOOLCHAIN,
+                    "CHECK_TARGET_TRIPLE": self.TRIPLE,
+                    "CHECK_RUN_ID": run["active_run_id"],
+                },
+            }
+            killed = (
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{base}/submitted"\n'
+                'case "$*" in *"-p beta "*) echo "Remote command finished: exit=137 in 14400000ms"; exit 137 ;; esac\n'
+                'printf "one: test\\nRemote command finished: exit=0 in 9ms\\n"\n'
+            )
+            passes = killed.replace("exit=137 in 14400000ms", "exit=0 in 9ms").replace("exit 137", "echo two: test; exit 0")
+            first = _run_test_jobs_visit(base / "v1", fake_rch_body=killed, **visit)
+            self.assertIn("FAIL test-list (failed: none; killed: beta;", first["stdout"], first["stderr"])
+            self.assertEqual(len((base / "submitted").read_text().splitlines()), 2)
+            self.assertIn(
+                "FAIL test-list", _run_test_jobs_visit(base / "v2", fake_rch_body=passes, **visit)["stdout"]
+            )
+            wrong = _run_test_jobs_visit(
+                base / "v3", fake_rch_body=passes, **visit,
+                rerun_killed_job="test-list.alpha", rerun_killed_reason="not killed",
+            )
+            self.assertIn("job alpha has status PASS, not KILLED", wrong["stdout"])
+            self.assertEqual(len((base / "submitted").read_text().splitlines()), 2)
+            again = _run_test_jobs_visit(
+                base / "v4", fake_rch_body=passes, **visit,
+                rerun_killed_job="test-list.beta", rerun_killed_reason="the worker was full",
+            )
+            self.assertIn("PASS test-list (2 package listings;", again["stdout"], again["stderr"])
+            self.assertEqual(len((base / "submitted").read_text().splitlines()), 3)
+
+            # check.sh names a label that no killed job has, instead of an ordinary visit.
+            for label in ("beta", "test-list.alpha", "test-list.betta"):
+                with self.subTest(label=label):
+                    refused = subprocess.run(
+                        ["bash", str(ROOT / "scripts" / "check.sh"), "--receipts-dir", str(store),
+                         "--rerun-killed", label, "--reason", "x"],
+                        env={**os.environ, "CHECK_LOG_DIR": str(base / "logs"), "CHECK_REPO_ROOT": str(ROOT),
+                             "CHECK_FROZEN_REEXEC": self.COMMIT},
+                        capture_output=True, text=True, timeout=600,
+                    )
+                    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                    self.assertIn(f"--rerun-killed {label}: no job of that name was killed", refused.stdout)
+            self.assertEqual(
+                tsp.main(["receipt-killed", "--store-dir", str(store), "--tree", self.TREE,
+                          "--job-label", "test-list.beta"]), 0)
+
+    def test_the_time_limit_is_no_part_of_a_receipts_key(self) -> None:
+        command = ["rch", "exec", "--", "cargo", "test", "-p", "fa"]
+        keys = {
+            tsp.job_command_fingerprint("test", "fa", command, {"RCH_REQUIRE_REMOTE": "1", **limit})
+            for limit in ({}, {"RCH_TEST_TIMEOUT_SEC": "7200"}, {"RCH_TEST_TIMEOUT_SEC": "14400"})
+        }
+        self.assertEqual(len(keys), 1)
 
     def test_a_moving_checkout_never_changes_the_commit_that_the_jobs_test(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg52-move-") as td:

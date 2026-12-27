@@ -287,7 +287,22 @@ echo "$attempt" > "$FAKE_STATE/$key"
 printf '%s|%s\n' "${RCH_TEST_TIMEOUT_SEC:-fleet}" "$args" >> "$FAKE_STATE/budgets"
 ran() { printf 'Selected worker: w1 at u@h\nrunning %s test%s\n' "$1" "$([ "$1" = 1 ] || echo s)"; }
 pass() { ran 1; printf 'test %s ... ok\n\ntest result: ok. 1 passed; 0 failed\nRemote command finished: exit=0 in 9ms\n' "$1"; exit 0; }
+# What cargo writes to stderr and scripts/lib/mark_test_binary.sh to stdout.
+named() { printf '     Running tests/%s.rs (target/debug/deps/%s-0123456789abcdef)\n' "$1" "$1" >&2; }
+begins() { printf '\n==== test binary begins: /w/target/debug/deps/%s-0123456789abcdef\n' "$1"; }
+ends() { printf '\n==== test binary ends: /w/target/debug/deps/%s-0123456789abcdef (exit 0)\n' "$1"; }
 case "$FAKE_SCENARIO:$args" in
+  names-late:*-p\ alpha*)
+    begins a1; ran 1; printf 'test a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; ends a1
+    begins a2; ran 2; named a1; named a2
+    printf 'test b ... ok\ntest c ... ok\n\ntest result: ok. 2 passed; 0 failed\n'; ends a2
+    printf 'Remote command finished: exit=0 in 9ms\n'; exit 0 ;;
+  silent-binary:*-p\ alpha*)
+    named a1; begins a1; ran 1; printf 'test a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; ends a1
+    named a2; begins a2; ran 2; ends a2
+    printf 'Remote command finished: exit=0 in 9ms\n'; exit 0 ;;
+  unmarked-binary:*-p\ alpha*)
+    named a1; pass a ;;
   fail-first:*-p\ alpha*|fail-then-lost:*-p\ alpha*|fail-then-unsettled:*-p\ alpha*)
     ran 1; printf 'test a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nRemote command finished: exit=101 in 9ms\n'; exit 101 ;;
   refused-once:*-p\ alpha*)
@@ -335,7 +350,7 @@ EOF
   chmod +x "$step_dir/bin/rch"
   (
     export PATH="$step_dir/bin:$PATH" FAKE_STATE="$step_dir/state" FAKE_SCENARIO="$scenario"
-    export CHECK_LOG_DIR="$step_dir/logs" CHECK_ISOLATED_TIMEOUT_SEC=4321
+    export CHECK_LOG_DIR="$step_dir/logs" CHECK_TEST_TIMEOUT_SEC=4321
     unset RCH_TEST_TIMEOUT_SEC CHECK_TEST_WORKERS
     export CHECK_TEST_ATTEMPTS=3
     export CHECK_STEP_MANIFEST="$step_dir/step-verdicts.jsonl"
@@ -375,7 +390,7 @@ split_test_jobs_compose_one_step() {
   local got expect scenario failures=0
   for scenario in pass fail-first refused-once refused-always cap-kill stale lost-after-pass fail-then-lost \
       unconfirmed lost-ack held-source unsettled-success unsettled-failure fail-then-unsettled \
-      disk-refused-once disk-monitor-lost; do
+      disk-refused-once disk-monitor-lost names-late silent-binary unmarked-binary; do
     got="$(invoke_test_jobs "$scenario" 0)"
     case "$scenario" in
       # Every job ran once and its output is in the one step log.
@@ -400,6 +415,12 @@ split_test_jobs_compose_one_step() {
       unsettled-failure) expect="FAIL 1 1 1 1" ;;
       # A previous confirmed product failure still dominates the unfinished job.
       fail-then-unsettled) expect="FAIL 1 2 2 1" ;;
+      # Cargo's names may arrive after the results they belong to.
+      names-late) expect="PASS 1 3 3 0" ;;
+      # A test that calls `exit(0)` ends its binary early; cargo sees a success.
+      silent-binary) expect="FAIL 1 3 3 1" ;;
+      # A named binary without marks: nobody can say whose results these are.
+      unmarked-binary) expect="UNRUN 1 1 1 2" ;;
     esac
     if [ "$got" != "$expect" ]; then
       gate_fail "split_test_jobs_compose_one_step — scenario $scenario: got '$got', expected '$expect' (status, alpha attempts, job headers, submissions, child exit)"
@@ -408,13 +429,16 @@ split_test_jobs_compose_one_step() {
   done
   # With a receipt directory enabled (fa-r8zg.52), the 4 refusal/unconfirmed scenarios
   # continue past 1-2 refusals and retain finished job receipts.
-  for scenario in refused-always lost-after-pass fail-then-lost unconfirmed; do
+  for scenario in refused-always lost-after-pass fail-then-lost unconfirmed \
+      names-late silent-binary unmarked-binary; do
     got="$(invoke_test_jobs "$scenario" 1)"
     case "$scenario" in
       refused-always) expect="UNRUN 3 3 5 2" ;;
       lost-after-pass) expect="UNRUN 1 3 5 2" ;;
       fail-then-lost) expect="FAIL 1 3 5 1" ;;
-      unconfirmed) expect="UNRUN 1 3 3 2" ;;
+      unconfirmed|unmarked-binary) expect="UNRUN 1 3 3 2" ;;
+      names-late) expect="PASS 1 3 3 0" ;;
+      silent-binary) expect="FAIL 1 3 3 1" ;;
     esac
     if [ "$got" != "$expect" ]; then
       gate_fail "split_test_jobs_compose_one_step (receipts) — scenario $scenario: got '$got', expected '$expect' (status, alpha attempts, job headers, submissions, child exit)"
@@ -436,43 +460,108 @@ split_test_jobs_compose_one_step() {
     gate_fail "split_test_jobs_compose_one_step (receipts) — mixed execution must report one failed step with both the failed target and missing inventory"
     return 1
   fi
-  # Only the isolated command carries its own budget; the others keep the
-  # fleet's cap.
+  # Each name now stands before its own binary's results; the log as it arrived is kept.
+  local late order want='Running a1;begins a1;ok. 1;Running a2;begins a2;ok. 2;'
+  for late in "$base/jobs-names-late-r0" "$base/jobs-names-late-r1"; do
+    order="$(sed -nE -e 's/^ +Running tests\/(a[12])\.rs .*/Running \1/p' \
+      -e 's/^==== test binary begins: .*\/(a[12])-.*/begins \1/p' \
+      -e 's/^test result: (ok\. [0-9]) .*/\1/p' "$late/logs/test-jobs/alpha.log" | tr '\n' ';')"
+    if [ "$order" != "$want" ] || ! grep -q 'Running tests/a2.rs' "$late/logs/test.log" \
+      || [ "$(grep -A 1 'Running tests/a1.rs' "$late/logs/test-jobs/alpha.log.received" | grep -c 'Running tests/a2.rs')" -ne 1 ]; then
+      gate_fail "split_test_jobs_compose_one_step — names-late: the job's log reads '$order' (want '$want'); see $late"
+      return 1
+    fi
+  done
+  if ! grep -q '^==== test binary without a result: .*/a2-' "$base/jobs-silent-binary-r0/logs/test.log" \
+    || ! grep -q '^==== test binary not accounted for: .*/a1-.* never began$' "$base/jobs-unmarked-binary-r0/logs/test.log"; then
+    gate_fail "split_test_jobs_compose_one_step — the step's log does not name the binary that gave no result or no marks"
+    return 1
+  fi
+  # Every job carries the step's own time limit, never the fleet's.
   local budgets
   budgets="$(cut -d' ' -f1 "$base/jobs-pass-r0/state/budgets" | tr '\n' ' ')"
-  if [ "$budgets" != "fleet|exec fleet|exec 4321|exec " ] \
+  if [ "$budgets" != "4321|exec 4321|exec 4321|exec " ] \
     || ! grep -q '^4321|.* -- --exact slow$' "$base/jobs-pass-r0/state/budgets"; then
-    gate_fail "split_test_jobs_compose_one_step — rch test budgets per command: '$budgets' (want fleet, fleet, then 4321 for the isolated job)"
+    gate_fail "split_test_jobs_compose_one_step — rch test budgets per command: '$budgets' (want 4321 for each of the three jobs)"
     return 1
   fi
   [ "$failures" -eq 0 ] || return 1
-  gate_pass "split_test_jobs_compose_one_step (16 scenarios, real exits and submission counts; isolated budget)"
+  gate_pass "split_test_jobs_compose_one_step (19 scenarios, real exits and submission counts; one time limit)"
 }
 
-# 4. The real job list covers every workspace package, and every TEST_ISOLATED
-#    entry names a target of a split package (otherwise list_test_jobs exits 1).
+# 4. The real job list runs every target that Cargo itself would test exactly
+#    once, and every TEST_ISOLATED entry names a target of a grouped package
+#    (otherwise list_test_jobs exits 1). Three planted lists (a target dropped,
+#    a target twice, no doc tests) show that the comparison can fail.
 split_test_job_list_covers_the_workspace() {
-  local list="$base/jobs.tsv" missing
+  local list="$base/jobs.tsv" meta="$base/jobs-metadata.json" verdict
   # shellcheck disable=SC1090,SC2034  # list_test_jobs reads ROOT.
   if ! (ROOT="$SOURCE_ROOT"; . "$harness"; list_test_jobs) >"$list" 2>"$base/jobs.err"; then
     gate_fail "split_test_job_list_covers_the_workspace — list_test_jobs failed: $(head -c 300 "$base/jobs.err")"
     return 1
   fi
-  missing="$(python3 - "$SOURCE_ROOT" "$list" <<'PY'
-import glob, os, sys, tomllib
-root, listed = sys.argv[1], open(sys.argv[2]).read()
-packages = []
-for pattern in tomllib.load(open(os.path.join(root, "Cargo.toml"), "rb"))["workspace"]["members"]:
-    for d in glob.glob(os.path.join(root, pattern)):
-        packages.append(tomllib.load(open(os.path.join(d, "Cargo.toml"), "rb"))["package"]["name"])
-print(" ".join(p for p in packages if f"\t-p {p}\n" not in listed and f"\t-p {p} " not in listed))
-PY
-)"
-  if [ -n "$missing" ] || ! grep -q '\.isolated\.' "$list"; then
-    gate_fail "split_test_job_list_covers_the_workspace — packages without a job: ${missing:-none}; isolated jobs: $(grep -c '\.isolated\.' "$list")"
+  if ! cargo metadata --no-deps --offline --format-version 1 --manifest-path "$SOURCE_ROOT/Cargo.toml" >"$meta" 2>"$base/jobs.err"; then
+    gate_unrun "split_test_job_list_covers_the_workspace — cargo metadata did not list the targets: $(head -c 300 "$base/jobs.err")"
     return 1
   fi
-  gate_pass "split_test_job_list_covers_the_workspace ($(wc -l <"$list" | tr -d ' ') jobs)"
+  verdict="$(python3 -B - "$meta" "$list" <<'PY'
+import collections, json, re, sys
+
+expected = collections.Counter()
+for package in json.load(open(sys.argv[1], encoding="utf-8"))["packages"]:
+    for target in package["targets"]:
+        kind = target["kind"][0]
+        if target["test"]:
+            expected[(package["name"], kind, target["name"] if kind == "test" else "")] = 1
+        if target["doctest"]:
+            expected[(package["name"], "doc", "")] = 1
+
+
+def compare(jobs):
+    """What is wrong with this job list, compared with Cargo's own targets."""
+    wrong, found = [], collections.Counter()
+    for label, args in jobs:
+        words = args.split(" -- ")[0].split()
+        packages = [words[i + 1] for i, word in enumerate(words) if word == "-p"]
+        if len(packages) != 1 or label.split(".")[0] != packages[0] or not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
+            wrong.append(f"{label}: not one package's job")
+            continue
+        package, names = packages[0], {words[i + 1] for i, word in enumerate(words) if word == "--test"}
+        if ".isolated." in label:
+            continue
+        if words == ["-p", package]:  # Cargo itself picks a whole package's targets.
+            found.update(key for key in expected if key[0] == package)
+            continue
+        found.update((package, "test", name) for name in names)
+        found.update((package, flag, "") for flag in ("lib", "bin", "doc") if f"--{flag}" in words or f"--{flag}s" in words)
+    wrong += [f"{'.'.join(key)}: {found[key]} jobs, not {expected[key]}" for key in sorted(expected | found) if found[key] != expected[key]]
+    return wrong
+
+
+jobs = [line.rstrip("\n").split("\t") for line in open(sys.argv[2], encoding="utf-8")]
+wrong = compare(jobs)
+if len(set(label for label, _ in jobs)) != len(jobs):
+    wrong.append("two jobs share a label")
+if not any(".isolated." in label for label, _ in jobs):
+    wrong.append("no isolated job")
+grouped = next(i for i, (_, args) in enumerate(jobs) if args.count("--test ") > 1 and " -- " not in args)
+label, args = jobs[grouped]
+last = args.rsplit(" --test ", 1)[0]
+for name, planted in (
+    ("a dropped target", jobs[:grouped] + [[label, last]] + jobs[grouped + 1:]),
+    ("a target in two jobs", jobs + [[label + ".again", "-p " + args.split()[1] + args[len(last):]]]),
+    ("a package without its doc tests", [job for job in jobs if not job[1].endswith(" --doc")]),
+):
+    if not compare(planted):
+        wrong.append(f"the comparison accepts {name}")
+print("; ".join(wrong) or f"PASS {sum(expected.values())} targets in {len(jobs)} jobs")
+PY
+)"
+  if [[ "$verdict" != PASS\ * ]]; then
+    gate_fail "split_test_job_list_covers_the_workspace — ${verdict:-the comparison did not run}"
+    return 1
+  fi
+  gate_pass "split_test_job_list_covers_the_workspace (${verdict#PASS }; three planted lists refused)"
 }
 
 # 5. The proof summary (fa-0hs4.2): check.sh's exit hook prints exactly what
@@ -733,24 +822,44 @@ EOF
   gate_pass "invariant_gates_wait_for_a_passing_test_step (UNRUN test step: both UNRUN, nothing judged; PASS: both run)"
 }
 
-# CHECK_TEST_WORKERS spreads the test step: each package's jobs and its listing
-# run on one assigned worker (heaviest package first, onto the least-loaded
-# worker), so no worker builds the whole pool; a listing the offloader never
-# runs leaves test-list UNRUN.
-test_jobs_and_listings_follow_their_package_worker() {
-  local scenario dir want_list failures=0
-  for scenario in pass refused-list lost-list held-list failed-held-list; do
+# CHECK_TEST_WORKERS spreads the test step: the jobs are dealt to the workers in
+# turn, each listing runs on the worker of its package's first job, and the
+# workers run side by side (each one's first job here waits until the other
+# worker's has started). A job or listing with an unsettled completion lets no
+# lane start another one; a listing the offloader never runs leaves its step
+# UNRUN; so does a lane that dies, whose last job may still run, so the gate ends
+# there; a job that failed before its lane died is named.
+test_jobs_and_listings_run_side_by_side_on_their_workers() {
+  local scenario dir jobs lists submitted want want_list continued
+  local config='--config profile.dev.debug=false --config profile.test.debug=false'
+  local failures=0
+  for scenario in pass refused-list lost-list held-list failed-held-list lost-job dead-lane failed-dead-lane; do
     dir="$base/spread-$scenario"
-    mkdir -p "$dir/bin" "$dir/state" "$dir/ws/alpha/tests" "$dir/ws/beta/tests" "$dir/ws/gamma" "$dir/logs"
-    printf '[workspace]\nmembers = ["alpha", "beta", "gamma"]\n' > "$dir/ws/Cargo.toml"
-    for p in alpha beta gamma; do printf '[package]\nname = "%s"\n' "$p" > "$dir/ws/$p/Cargo.toml"; done
-    : > "$dir/ws/alpha/tests/a1.rs"; : > "$dir/ws/alpha/tests/a2.rs"; : > "$dir/ws/alpha/tests/a3.rs"
-    : > "$dir/ws/beta/tests/b1.rs"
+    mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
     cat > "$dir/bin/rch" <<'EOF'
 #!/usr/bin/env bash
 args="$*"
 printf '%s|%s\n' "${RCH_WORKER:-default}" "$args" >> "$FAKE_STATE/workers"
 printf 'Selected worker: %s at u@h\n' "${RCH_WORKER:-default}"
+: > "$FAKE_STATE/started-${RCH_WORKER:-default}"
+# Waits for another lane; without one the wait ends, and the job fails.
+until_file() {
+  local n
+  for ((n = 0; n < 600; n++)); do [ "$1" "$2" ] && return; sleep 0.05; done
+  printf 'no other lane made %s\n' "$2"; exit 99
+}
+until_file -e "$FAKE_STATE/started-w1"
+until_file -e "$FAKE_STATE/started-w2"
+case "$FAKE_SCENARIO:$args" in
+  lost-job:*-p\ alpha\ --test\ a1)
+    printf 'RCH_SCOPED_COMPLETION_UNCONFIRMED\n'; exit 1 ;;
+  lost-job:*-p\ alpha\ --lib)
+    until_file -s "$CHECK_LOG_DIR/test-jobs/lane.stop" ;;
+  failed-dead-lane:*-p\ alpha\ --test\ a1)
+    printf 'test a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nRemote command finished: exit=101 in 9ms\n'; exit 101 ;;
+  lost-list:*-p\ alpha\ --\ --list*|held-list:*-p\ alpha\ --\ --list*|failed-held-list:*-p\ alpha\ --\ --list*)
+    until_file -s "$CHECK_LOG_DIR/test-jobs/list-lane.stop" ;;
+esac
 case "$FAKE_SCENARIO:$args" in
   refused-list:*-p\ beta\ --\ --list*)
     printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103 ;;
@@ -771,57 +880,181 @@ EOF
     chmod +x "$dir/bin/rch"
     (
       export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
-      export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl" CHECK_TEST_WORKERS="w1 w2"
+      # The repeated worker must not run its jobs twice.
+      export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl" CHECK_TEST_WORKERS="w1 w2 w1"
       export CHECK_TEST_ATTEMPTS=3
       # shellcheck source=../lib/gate_verdict.sh
       . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
       gate_init "inner"
       # shellcheck disable=SC1090
       . "$harness"
-      # shellcheck disable=SC2034  # read by assign_test_workers.
+      # shellcheck disable=SC2034  # read by worktree_snapshot.
       ROOT="$dir/ws"
       list_test_jobs() {
         printf 'alpha.lib\t-p alpha --lib\nalpha.test.a1\t-p alpha --test a1\nalpha.test.a2\t-p alpha --test a2\n'
         printf 'beta\t-p beta\ngamma\t-p gamma\n'
       }
+      # The lane of this job ends inside its first check of the job's log.
+      dies_at=none
+      [ "$scenario" = dead-lane ] && dies_at=alpha.test.a1
+      [ "$scenario" = failed-dead-lane ] && dies_at=beta
+      { printf 'real_'; declare -f rch_completion_unsettled; } > "$dir/real_unsettled.sh"
+      # shellcheck disable=SC1091
+      . "$dir/real_unsettled.sh"
+      rch_completion_unsettled() {
+        [ "$1" != "$dir/logs/test-jobs/$dies_at.log" ] || exit 1
+        real_rch_completion_unsettled "$1"
+      }
       cargo_test_jobs
       cargo_test_lists
       : > "$dir/continued"
     ) > "$dir/stdout.log" 2>&1
-    # alpha weighs 4 -> w1; beta (2) and gamma (1) -> w2. Every job and every
-    # listing passes the same CHECK_TEST_CONFIG (default: no debuginfo), so
-    # they build one pool.
-    if grep -E '^w2\|.*-p alpha|^w1\|.*-p (beta|gamma)|^default\|' "$dir/state/workers" >/dev/null \
-      || [ "$(grep -c '^w1|.*-p alpha' "$dir/state/workers")" -lt 4 ] \
-      || grep -v -e '--config profile.dev.debug=false --config profile.test.debug=false -p ' "$dir/state/workers" | grep -q . \
-      || ! grep -q '^PASS test (5 jobs' "$dir/stdout.log"; then
-      gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario: $(tr '\n' '|' < "$dir/state/workers") / $(tr '\n' '|' < "$dir/stdout.log")"
-      return 1
-    fi
+    jobs='w1|-p alpha --lib;w1|-p alpha --test a2;w1|-p gamma;w2|-p alpha --test a1;w2|-p beta;'
+    lists='w1|-p alpha -- --list;w1|-p gamma -- --list;w2|-p beta -- --list;'
+    want='PASS test (5 jobs, 5 passed)'
     want_list='PASS test-list (3 package listings)'
-    [ "$scenario" = refused-list ] && want_list='UNRUN test-list — 1 of 3 package listings did not run or complete: beta'
+    continued=yes
     case "$scenario" in
-      pass|refused-list)
-        if ! grep -q '^w2|.*-p gamma -- --list' "$dir/state/workers" || [ ! -e "$dir/continued" ]; then
-          gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario must finish the ordinary listing scope"
-          return 1
-        fi ;;
+      pass) ;;
+      refused-list)
+        lists+='w2|-p beta -- --list;w2|-p beta -- --list;'
+        want_list='UNRUN test-list — 1 of 3 package listings did not run or complete: beta' ;;
+      lost-job)
+        jobs='w1|-p alpha --lib;w2|-p alpha --test a1;' lists='' want_list='' continued=no
+        want='UNRUN test — visit attempted 2 of 5 targets (refused=0, unrun=alpha.test.a1)' ;;
+      dead-lane)
+        jobs='w1|-p alpha --lib;w1|-p alpha --test a2;w1|-p gamma;w2|-p alpha --test a1;'
+        lists='' want_list='' continued=no
+        want='UNRUN test — visit attempted 4 of 5 targets (refused=0, unrun=a-lane-that-ended-early)' ;;
+      failed-dead-lane)
+        lists='' want_list='' continued=no
+        want='FAIL test (1 of 5 jobs failed: alpha.test.a1;' ;;
       *)
-        if [ "$(grep -c '^w2|.*-p beta -- --list' "$dir/state/workers")" -ne 1 ] \
-          || grep -q '^w2|.*-p gamma -- --list' "$dir/state/workers" || [ -e "$dir/continued" ]; then
-          gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario resubmitted or proceeded after an unsettled listing"
-          failures=$((failures + 1))
-        fi
+        lists='w1|-p alpha -- --list;w2|-p beta -- --list;' continued=no
         want_list='UNRUN test-list — 1 of 2 package listings did not run or complete: beta'
         [ "$scenario" = failed-held-list ] && want_list='FAIL test-list (1 of 2 package listings failed: beta)' ;;
     esac
-    if ! grep -Fq "$want_list" "$dir/stdout.log"; then
-      gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario: test-list: $(grep -E '^(PASS|FAIL|UNRUN) test-list' "$dir/stdout.log")"
+    # Every submission passes the same CHECK_TEST_CONFIG (default: no
+    # debuginfo), so they build one pool; without it the pattern does not match.
+    submitted="$(sed "s/|exec -- cargo test .*$config /|/" "$dir/state/workers" | LC_ALL=C sort)"
+    if [ "$(grep -v -e ' --list$' <<<"$submitted" | tr '\n' ';')" != "$jobs" ] \
+      || [ "$(grep -e ' --list$' <<<"$submitted" | tr '\n' ';')" != "$lists" ] \
+      || ! grep -Fq "$want" "$dir/stdout.log" || ! grep -Fq "$want_list" "$dir/stdout.log" \
+      || [ "$([ -e "$dir/continued" ] && echo yes || echo no)" != "$continued" ]; then
+      gate_fail "test_jobs_and_listings_run_side_by_side_on_their_workers — $scenario: submitted $(tr '\n' ';' <<<"$submitted") (want $jobs$lists), next step reached: want $continued; $(grep -E '^(PASS|FAIL|UNRUN) ' "$dir/stdout.log" | tr '\n' ';') (want $want; $want_list)"
       failures=$((failures + 1))
     fi
   done
   [ "$failures" -eq 0 ] || return 1
-  gate_pass "test_jobs_and_listings_follow_their_package_worker (five worker, refusal and recovery cases)"
+  gate_pass "test_jobs_and_listings_run_side_by_side_on_their_workers (eight worker, refusal and recovery cases)"
+}
+
+# INT and TERM end the gate once the submitted jobs have ended, with no job and
+# no retry started after them, whether or not workers are named. After a second
+# signal, or when the gate is gone, the lanes finish their jobs and start no other.
+a_signal_waits_for_the_submitted_jobs() {
+  local dir="$base/lane-signals" rc
+  mkdir -p "$dir"
+  python3 -B - "$SOURCE_ROOT" "$dir" "$harness" <<'PY'
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import time
+
+# A gate started with `&` inherits an ignored SIGINT, which no shell can trap.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+root, directory, harness = map(pathlib.Path, sys.argv[1:])
+source = (root / "scripts/check.sh").read_text()
+start = source.index('gate_init "check.sh" check_summary')
+traps = source[start:source.index("if [", start)]
+assert traps.count("\ntrap ") == 2, traps
+PROBE = f"""set -u
+. "{root}/scripts/lib/gate_verdict.sh"
+. "{harness}"
+{traps}
+list_test_jobs() {{
+  printf 'a\\t-p a\\nb\\t-p b\\nc\\t-p c\\nd\\t-p d\\n'
+}}
+cargo_test_jobs
+: >"$FAKE_STATE/next-step"
+"""
+RCH = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >>"$FAKE_STATE/submitted"
+until [ -e "$FAKE_STATE/release" ]; do sleep 0.1; done
+case "$*" in
+  *"-p b") printf '[RCH] no admissible workers available; refusing local fallback\\n'; exit 103 ;;
+esac
+printf 'test result: ok. 1 passed; 0 failed\\nRemote command finished: exit=0 in 9ms\\n'
+"""
+
+
+def until(what, condition):
+    end = time.monotonic() + 120
+    while not condition():
+        assert time.monotonic() < end, f"{case}: no {what} within 120 s"
+        time.sleep(0.1)
+
+
+for case, workers, lanes, signals, want in (
+    ("term", "w1 w2", 2, [signal.SIGTERM], 143),
+    ("int", "w1 w2", 2, [signal.SIGINT], 130),
+    ("term-without-workers", "", 1, [signal.SIGTERM], 143),
+    ("second-term", "w1 w2", 2, [signal.SIGTERM, signal.SIGTERM], 143),
+    ("killed", "w1 w2", 2, [signal.SIGKILL], -signal.SIGKILL),
+):
+    state = directory / case
+    (state / "bin").mkdir(parents=True)
+    (state / "probe.sh").write_text(PROBE)
+    (state / "bin/rch").write_text(RCH)
+    (state / "bin/rch").chmod(0o755)
+    environment = os.environ | {
+        "PATH": f"{state}/bin:{os.environ['PATH']}", "FAKE_STATE": str(state), "ROOT": str(root),
+        "CHECK_LOG_DIR": str(state), "CHECK_STEP_MANIFEST": str(state / "steps.jsonl"),
+        "CHECK_JOB_RECEIPTS_DIR": "", "CHECK_TEST_WORKERS": workers, "FGDB_LANDING_LEASE": "0",
+    }
+    submitted = lambda: (state / "submitted").read_text().splitlines() if (state / "submitted").exists() else []
+    ended = lambda: sum("done\t" in f.read_text() for f in (state / "test-jobs").glob("lane.[0-9]"))
+    with (state / "stdout").open("w") as out, (state / "stderr").open("w") as err:
+        gate = subprocess.Popen(["bash", str(state / "probe.sh")], env=environment, stdout=out, stderr=err)
+    until("submission from every lane", lambda: len(submitted()) == lanes)
+    for number, name in enumerate(signals, 1):
+        gate.send_signal(name)
+        if number == 1 and name != signal.SIGKILL:
+            until("word that the gate waits", lambda: "submitted jobs" in (state / "stderr").read_text())
+            time.sleep(0.5)
+            assert gate.poll() is None, f"{case}: the gate left its jobs behind"
+    if signals[0] == signal.SIGKILL:
+        # Nobody collects the dead gate before its lanes have ended.
+        stat = ["ps", "-o", "stat=", "-p", str(gate.pid)]
+        until("death of the gate", lambda: "Z" in subprocess.run(stat, capture_output=True, text=True).stdout)
+        (state / "release").touch()
+        until("end of the lanes", lambda: ended() == lanes)
+        rc = gate.wait(timeout=120)
+    elif len(signals) > 1:
+        rc = gate.wait(timeout=120)
+        assert ended() == 0, f"{case}: the gate waited for its jobs"
+        (state / "release").touch()
+        until("end of the lanes", lambda: ended() == lanes)
+    else:
+        (state / "release").touch()
+        rc = gate.wait(timeout=120)
+        assert ended() == lanes, f"{case}: a lane still ran when the gate had ended"
+    assert rc == want, (case, rc, want)
+    assert len(submitted()) == lanes, (case, submitted())
+    assert not (state / "next-step").exists(), f"{case}: the gate went on to its next step"
+    text = (state / "stdout").read_text()
+    assert "ALL GATES GREEN" not in text, (case, text)
+    if signals[0] != signal.SIGKILL:
+        assert text.splitlines().count("QUALITY GATE RED") == 1, (case, text)
+PY
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    gate_fail "a_signal_waits_for_the_submitted_jobs — a lane or the gate did not end as it should; see $dir"
+    return 1
+  fi
+  gate_pass "a_signal_waits_for_the_submitted_jobs (TERM, INT, TERM without named workers, a second TERM, a killed gate)"
 }
 
 # This is an argv-contract test, not evidence that a Rust build ran. Every
@@ -849,7 +1082,9 @@ EOF
       . "$harness"
       cargo_build check check --workspace --all-targets
       cargo_build clippy clippy --workspace --all-targets -- -D warnings
-      cargo_build test-list test --workspace -- --list
+      list_test_jobs() { printf 'fa-canon\t-p fa-canon\n'; }
+      cargo_test_jobs
+      cargo_test_lists
       cargo_build robot-schema test -p fa-cli --test robot_schema
       cargo_build fuzz-smoke run -p fa-fuzz --bin fa-fuzz-smoke
     ) > "$dir/stdout.log" 2>&1
@@ -861,22 +1096,24 @@ EOF
     python3 - "$dir/state/args" "$mode" <<'PY'
 import pathlib, shlex, sys
 commands = [shlex.split(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+marks = ["--config", "target.x86_64-unknown-linux-gnu.runner=scripts/lib/mark_test_binary.sh"]
 expected = [
-    ("check", ["--workspace", "--all-targets"]),
-    ("clippy", ["--workspace", "--all-targets", "--", "-D", "warnings"]),
-    ("test", ["--workspace", "--", "--list"]),
-    ("test", ["-p", "fa-cli", "--test", "robot_schema"]),
-    ("run", ["-p", "fa-fuzz", "--bin", "fa-fuzz-smoke"]),
+    ("check", [], ["--workspace", "--all-targets"]),
+    ("clippy", [], ["--workspace", "--all-targets", "--", "-D", "warnings"]),
+    ("test", ["--no-fail-fast", *marks], ["-p", "fa-canon"]),
+    ("test", marks, ["-p", "fa-canon", "--", "--list"]),
+    ("test", [], ["-p", "fa-cli", "--test", "robot_schema"]),
+    ("run", [], ["-p", "fa-fuzz", "--bin", "fa-fuzz-smoke"]),
 ]
 config = [] if sys.argv[2] == "empty" else [
     "--config", "profile.dev.debug=false", "--config", "profile.test.debug=false"
 ]
 assert len(commands) == len(expected), commands
-for actual, (subcommand, targets) in zip(commands, expected):
+for actual, (subcommand, own, targets) in zip(commands, expected):
     # Preserve the caller's complete target set and compiler warning policy.
     assert actual[:4] == ["exec", "--", "cargo", subcommand], actual
     assert actual[4] == "-j" and actual[5].isdigit(), actual
-    assert actual[6:] == config + targets, (sys.argv[2], actual)
+    assert actual[6:] == own + config + targets, (sys.argv[2], actual)
 PY
     rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -884,7 +1121,7 @@ PY
       return 1
     fi
   done
-  gate_pass "compiling_steps_share_the_test_profile (all five compile paths; default and explicit empty config)"
+  gate_pass "compiling_steps_share_the_test_profile (all six compile paths; default and explicit empty config)"
 }
 
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures() {
@@ -1098,7 +1335,8 @@ check_summary_matches_the_proof_verifier
 ubs_scan_classifies_each_package_scan
 run_gate_protects_the_step_manifest
 invariant_gates_wait_for_a_passing_test_step
-test_jobs_and_listings_follow_their_package_worker
+test_jobs_and_listings_run_side_by_side_on_their_workers
+a_signal_waits_for_the_submitted_jobs
 compiling_steps_share_the_test_profile
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures
 

@@ -455,11 +455,12 @@ for label, args in [
         child = subprocess.Popen(command, stdout=stdout, stderr=stderr,
                                  start_new_session=True, env=native_env)
         try:
-            rc = child.wait(timeout=30)
+            # Ends a hang, not a slow host: at a load of 230 this took 28 and 34 s.
+            rc = child.wait(timeout=600)
         except subprocess.TimeoutExpired:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
-            sys.exit(f'large {label} verification timed out after 30s; see {output} and {errors}')
+            sys.exit(f'large {label} verification timed out after 600s; see {output} and {errors}')
     if rc or 'scope=full' not in output.read_text().splitlines():
         sys.exit(f'large {label} verification did not prove full scope (exit {rc}); see {output} and {errors}')
 
@@ -499,7 +500,7 @@ def refused(label, body):
                               '--note', commit], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              start_new_session=True)
     try:
-        out, err = child.communicate(timeout=30)
+        out, err = child.communicate(timeout=600)
     except subprocess.TimeoutExpired:
         os.killpg(child.pid, signal.SIGKILL)
         child.communicate()

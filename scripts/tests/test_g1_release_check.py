@@ -211,6 +211,22 @@ class G1QualificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(g1.QualificationError, "expected one executed acceptance"):
                     self.qualify(self.fixture.proof(text))
 
+    def test_a_transcript_joined_from_receipts_is_read_like_a_visits_own(self):
+        text, jobs = re.subn(
+            r"(?m)^(==== test job \S+): cargo test (.+) \(exit 0\)$",
+            r"\1: rch exec --base " + "a" * 40 + " --clean-overlay --no-overlay -- cargo test -j 2 "
+            r"--config target.x86_64-unknown-linux-gnu.runner='scripts/lib/mark_test_binary.sh' "
+            r"\2 (exit 0, receipt 0123456789abcdef)",
+            passing_log(),
+        )
+        self.assertEqual(jobs, 4)
+        self.assertEqual(
+            [(s["package"], s["target"], s["tests"]) for s in g1.test_sections(text)],
+            [(s["package"], s["target"], s["tests"]) for s in g1.test_sections(passing_log())],
+        )
+        with self.assertRaisesRegex(g1.QualificationError, "missing successful remote completion"):
+            g1.test_sections(text.replace("(exit 0, receipt", "(exit 137, killed receipt", 1))
+
     def test_package_free_test_inventory_cannot_authorize_g1(self):
         text = "\n".join(line for line in passing_log().splitlines()
                          if not line.startswith("==== test job ")) + "\n"
