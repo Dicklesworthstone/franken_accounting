@@ -119,6 +119,10 @@ pub const FORMAT_MINOR_APPROVALS: u16 = 1;
 pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
 pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
 pub const FORMAT_MINOR_CONNECTOR_PROOFS: u16 = 4;
+/// 1.4 plus, on a stub, the signature a document signer made on a
+/// `ThirdPartySigned` document (`fa:document-signature-record:v1`, bead
+/// `fa-r8zg.22`). Emitted only when a stub carries one.
+pub const FORMAT_MINOR_SIGNER_PROOFS: u16 = 5;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -195,6 +199,9 @@ pub struct DocumentStub {
     /// Format 1.4: canonical `fa:connector-attestation:v1` proof bytes when
     /// this document carries an authenticated `Connector` grade (`fa-r8zg.25`).
     pub connector_proof: Option<Vec<u8>>,
+    /// Format 1.5: canonical `fa:document-signature-record:v1` bytes when this
+    /// document carries a `ThirdPartySigned` grade intake verified (`fa-r8zg.22`).
+    pub signer_proof: Option<Vec<u8>>,
 }
 
 /// `BLAKE3("fa:bundle:v1" ‖ bundle)`.
@@ -271,7 +278,8 @@ impl Manifest<'_> {
     /// The text `fa-verify` regenerates and compares byte for byte.
     /// `approvals` is version 1.1/1.2/1.3/1.4's (records, signed records, key records).
     /// `closures` is version 1.3/1.4's (entries, total members, supplements).
-    /// `connector_proofs` is version 1.4's (stub proof count, witness policy leaf count).
+    /// `connector_proofs` is version 1.4/1.5's and `signer_proofs` 1.5's (stub
+    /// proof count, witness policy leaf count).
     #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
@@ -283,6 +291,7 @@ impl Manifest<'_> {
         approvals: Option<(usize, usize, usize)>,
         closures: Option<(usize, usize, usize)>,
         connector_proofs: Option<(usize, usize)>,
+        signer_proofs: Option<(usize, usize)>,
     ) -> String {
         let (scope, label, meaning) = match self.scope {
             Scope::Prefix => (
@@ -329,7 +338,9 @@ impl Manifest<'_> {
         let disclosure = if minor == FORMAT_MINOR_DISCLOSURE
             || (matches!(
                 minor,
-                FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS
+                FORMAT_MINOR_PROVENANCE
+                    | FORMAT_MINOR_CONNECTOR_PROOFS
+                    | FORMAT_MINOR_SIGNER_PROOFS
             ) && scoped_balances)
         {
             format!(
@@ -355,6 +366,14 @@ impl Manifest<'_> {
                 )
             }
         };
+        let signer_section = match signer_proofs {
+            None => String::new(),
+            Some((stubs_count, policy_count)) => {
+                format!(
+                    "- Document signer proofs: {stubs_count} stubs authenticated against {policy_count} witness policy records (fa:document-signature-record:v1)\n"
+                )
+            }
+        };
         format!(
             "# FrankenAccounting evidence bundle\n\
              \n\
@@ -372,6 +391,7 @@ impl Manifest<'_> {
              {approvals}\
              {provenance}\
              {connector_section}\
+             {signer_section}\
              \n\
              Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
              \n\
@@ -471,6 +491,7 @@ fn stubs(
     inline: bool,
     documents: &BTreeMap<Oid, DocumentRead>,
     connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
+    signer_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
 ) -> Outcome<Vec<DocumentStub>> {
     let cited = citations(payload)?;
     let mut out = Vec::with_capacity(cited.len());
@@ -525,6 +546,7 @@ fn stubs(
             chunk_root: root,
             inline: inline_bytes.map(<[u8]>::to_vec),
             connector_proof: connector_proofs.get(&commit).cloned(),
+            signer_proof: signer_proofs.get(&commit).cloned(),
         });
     }
     Ok(Ok(out))
@@ -877,6 +899,36 @@ pub fn assemble_with_connector_proofs(
     closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
     connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
 ) -> Outcome<Bundle> {
+    assemble_with_provenance_proofs(
+        journal,
+        checkpoint,
+        request,
+        documents,
+        run_bodies,
+        approvals,
+        closures,
+        connector_proofs,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`assemble_with_connector_proofs`], also embedding the signature a document
+/// signer made on each cited `ThirdPartySigned` document
+/// (`fa:document-signature-record:v1`, format 1.5, bead `fa-r8zg.22`), keyed
+/// by document commitment like `connector_proofs`. When no stub matches
+/// `signer_proofs`, formats 1.0–1.4 are emitted byte-for-byte identically.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_with_provenance_proofs(
+    journal: &Journal,
+    checkpoint: &StoredCheckpoint,
+    request: &BundleRequest,
+    documents: &BTreeMap<Oid, DocumentRead>,
+    run_bodies: &dyn crate::migration_balance::MigrationSourceInputs,
+    approvals: &BTreeMap<VId, Vec<u8>>,
+    closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
+    connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
+    signer_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
+) -> Outcome<Bundle> {
     let statement = journal.statement();
     if checkpoint.checkpoint.body.statement != statement {
         return Err(corrupt(
@@ -907,6 +959,7 @@ pub fn assemble_with_connector_proofs(
             request.inline_documents,
             documents,
             connector_proofs,
+            signer_proofs,
         )? {
             Ok(stubs) => stubs,
             Err(refusal) => return Ok(Err(refusal)),
@@ -989,15 +1042,23 @@ pub fn assemble_with_connector_proofs(
         .flat_map(|e| &e.3)
         .filter(|s| s.connector_proof.is_some())
         .count();
-    let wp_leaves = if connector_stub_count > 0 {
+    let signer_stub_count: usize = entries
+        .iter()
+        .flat_map(|e| &e.3)
+        .filter(|s| s.signer_proof.is_some())
+        .count();
+    let wp_leaves = if connector_stub_count > 0 || signer_stub_count > 0 {
         witness_policy_leaves(journal, statement.book_id)?
     } else {
         Vec::new()
     };
     let connector_counts =
         (connector_stub_count > 0).then_some((connector_stub_count, wp_leaves.len()));
+    let signer_counts = (signer_stub_count > 0).then_some((signer_stub_count, wp_leaves.len()));
 
-    let minor = if connector_counts.is_some() {
+    let minor = if signer_counts.is_some() {
+        FORMAT_MINOR_SIGNER_PROOFS
+    } else if connector_counts.is_some() {
         FORMAT_MINOR_CONNECTOR_PROOFS
     } else if closure_counts.is_some() {
         FORMAT_MINOR_PROVENANCE
@@ -1045,6 +1106,11 @@ pub fn assemble_with_connector_proofs(
         approval_counts,
         closure_counts,
         connector_counts,
+        signer_counts,
+    );
+    let proof_format = matches!(
+        minor,
+        FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
     );
 
     let mut w = Writer::with_capacity(
@@ -1076,8 +1142,13 @@ pub fn assemble_with_connector_proofs(
                     .opt(s.inline.as_ref(), |w, bytes| {
                         w.bytes(bytes);
                     });
-                if minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+                if proof_format {
                     w.opt(s.connector_proof.as_ref(), |w, bytes| {
+                        w.bytes(bytes);
+                    });
+                }
+                if minor == FORMAT_MINOR_SIGNER_PROOFS {
+                    w.opt(s.signer_proof.as_ref(), |w, bytes| {
                         w.bytes(bytes);
                     });
                 }
@@ -1112,7 +1183,7 @@ pub fn assemble_with_connector_proofs(
                 .bytes(&leaf.payload);
         });
     }
-    if closure_counts.is_some() || minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+    if closure_counts.is_some() || proof_format {
         w.list(&encoded_closures, |w, (leaf_index, vid, closure)| {
             w.u64(*leaf_index)
                 .u128(vid.0)
@@ -1135,7 +1206,7 @@ pub fn assemble_with_connector_proofs(
                 });
         });
     }
-    if minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+    if proof_format {
         let mut leaves = Vec::with_capacity(wp_leaves.len());
         for (i, path) in &wp_leaves {
             let leaf = journal

@@ -2405,6 +2405,7 @@ impl Cut {
             approvals: None,
             closures: None,
             connector_proofs: None,
+            signer_proofs: None,
         };
         self.md = fa_verify::bundle::manifest_md(manifest, &summary).into_bytes();
         self

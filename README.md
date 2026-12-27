@@ -2917,6 +2917,40 @@ format 1.4),
 `fa-verify bundle` checks each signature offline, under the policy in the
 bundle, as its `connector_provenance` check.
 
+### Documents their issuer signed
+
+A bank that signs its own statements makes them outside evidence as well.
+Enrol its key as a document signer for one kind and one party (`fa checkpoint
+policy-set --witness '<64-hex>:bank|purposes=document_signer|kinds=BankStatement|party=first-national-bank'`,
+planned, approved and committed like any witness policy change), then add the
+statement with the bank's signature over its commitment
+(`fa:document-signature:v1`): `fa document add march.csv --kind
+BankStatement --mime text/csv --signer-key
+<64-hex>@first-national-bank --signature <128-hex>`. The document is graded
+`ThirdPartySigned` and needs no review. A key enrolled only to witness
+checkpoints, or for another kind or party, is refused (`FA-REF-084`), and so
+is a signature that does not verify; nothing is written.
+
+The book keeps the signature it checked. With `fa bundle produce
+--with-signer-proofs` (bundle format 1.5) the bundle carries it for each cited
+document, with the witness policy, and `fa-verify bundle` checks it offline as
+`signer_provenance`: the key must have been a document signer for that kind
+and party under the policy in force at the entry that cites the document.
+Without the switch the bundle warns how many signatures it left out. A
+document graded before the book kept signatures has none to carry: its grade
+is the book's record only.
+
+What the check does not prove yet:
+- **Which grade the book gave.** The bundle carries no grade, so a document
+  whose signature was left out looks like one never signed.
+- **The key's authority at intake.** The book judged the key under the policy
+  in force when the document was added. The bundle can authenticate only the
+  citing entry's sequence. So a key rotated out before the citation fails
+  offline although the book accepted it, and a key enrolled after intake can
+  pass offline for a document the book graded lower.
+- **The signer's party.** It is checked against the policy but is not part of
+  what the bank signed.
+
 ### Litigation productions
 
 A matter's Bates numbering is journaled, so it never restarts and never

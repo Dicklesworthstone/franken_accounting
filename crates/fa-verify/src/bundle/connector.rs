@@ -140,7 +140,7 @@ impl ConnectorStubProof {
     }
 }
 
-fn read_utf8_field(
+pub(super) fn read_utf8_field(
     r: &mut Reader<'_>,
     max_len: usize,
     field: &'static str,
@@ -194,14 +194,14 @@ pub(super) fn read_witness_policy_leaves<'a>(
     Ok(out)
 }
 
-fn verify_policy_leaves(
+pub(super) fn verify_policy_leaves(
     book_id: &[u8; 16],
     signed: &SignedCheckpoint,
     leaves: &[WitnessPolicyLeaf<'_>],
 ) -> Result<Vec<(u64, DecodedWitnessPolicy)>, String> {
     if leaves.is_empty() {
         return Err(
-            "bundle carries connector provenance proofs but includes no authenticated WitnessPolicy (TrustAnchorSet) leaf".into(),
+            "bundle carries connector or document signer proofs but includes no authenticated WitnessPolicy (TrustAnchorSet) leaf".into(),
         );
     }
     let cp = &signed.checkpoint;

@@ -618,31 +618,59 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         } else {
             None
         };
-        // The signed connector attestation of each cited document, so the
-        // recipient can check the `Connector` grade offline. It names parties
-        // and accounts outside the bundle's scope, so a bundle made without
-        // it only counts what it left out.
-        let mut connector_proofs = self.query(cx, |db, book| {
-            let mut proofs = BTreeMap::new();
-            for read in documents.values() {
-                let commit = match read {
-                    fa_journal::redaction::DocumentRead::Full(document) => document.doc_commit(),
-                    fa_journal::redaction::DocumentRead::Redacted(view) => view.doc_commit,
-                };
-                if let Some(attestation) =
-                    fa_journal::evidence::read_connector_attestation(db, book.book_id, &commit)?
-                {
-                    proofs.insert(commit, attestation.canonical_bytes()?);
+        // What intake kept of each cited document's grade: a connector's
+        // signed attestation, or a document signer's signature. With it the
+        // recipient checks the `Connector` or `ThirdPartySigned` grade
+        // offline. Both name parties (a connector's also an account) outside
+        // the bundle's scope, and so does the witness policy they are checked
+        // against, so a bundle made without them only counts what it left out.
+        // A document graded `ThirdPartySigned` before the book kept the
+        // signature has none to carry; it is counted, never passed over.
+        let signed_grade = fa_registry::evidence_policy::EvidencePolicy::embedded()
+            .map_err(|e| KernelError::Corrupt(e.to_string()))?
+            .grade_by_name("ThirdPartySigned")
+            .map(|grade| grade.tag);
+        let (mut connector_proofs, mut signer_proofs, signer_proofs_unretained) =
+            self.query(cx, |db, book| {
+                let mut connectors = BTreeMap::new();
+                let mut signers = BTreeMap::new();
+                let mut unretained = 0usize;
+                for (oid, read) in &documents {
+                    let commit = match read {
+                        fa_journal::redaction::DocumentRead::Full(document) => {
+                            document.doc_commit()
+                        }
+                        fa_journal::redaction::DocumentRead::Redacted(view) => view.doc_commit,
+                    };
+                    if let Some(attestation) =
+                        fa_journal::evidence::read_connector_attestation(db, book.book_id, &commit)?
+                    {
+                        connectors.insert(commit, attestation.canonical_bytes()?);
+                    }
+                    if let Some(signature) =
+                        fa_journal::evidence::read_document_signature(db, book.book_id, &commit)?
+                    {
+                        signers.insert(commit, signature.canonical_bytes()?);
+                    } else if signed_grade.is_some()
+                        && fa_journal::evidence::document_record(db, oid)?
+                            .is_some_and(|record| Some(record.grade) == signed_grade)
+                    {
+                        unretained += 1;
+                    }
                 }
-            }
-            Ok(proofs)
-        })?;
+                Ok((connectors, signers, unretained))
+            })?;
         let connector_proofs_omitted = if extras.connector_proofs {
             0
         } else {
             std::mem::take(&mut connector_proofs).len()
         };
-        let bundle = match fa_notary::bundle::assemble_with_connector_proofs(
+        let signer_proofs_omitted = if extras.signer_proofs {
+            0
+        } else {
+            std::mem::take(&mut signer_proofs).len()
+        };
+        let bundle = match fa_notary::bundle::assemble_with_provenance_proofs(
             &journal,
             &checkpoint,
             request,
@@ -651,6 +679,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &approvals,
             closures.as_ref(),
             &connector_proofs,
+            &signer_proofs,
         )? {
             Ok(bundle) => bundle,
             Err(refusal) => return Ok(Err(refusal)),
@@ -674,6 +703,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             checkpoint,
             documents: cited_order,
             connector_proofs_omitted,
+            signer_proofs_omitted,
+            signer_proofs_unretained,
         })))
     }
 
@@ -771,6 +802,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             checkpoint,
             documents: Vec::new(),
             connector_proofs_omitted: 0,
+            signer_proofs_omitted: 0,
+            signer_proofs_unretained: 0,
         })))
     }
 

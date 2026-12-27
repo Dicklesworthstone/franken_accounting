@@ -931,6 +931,14 @@ pub struct ProducedBundle {
     /// How many of them a connector signed, when the bundle carries no proof
     /// of that because [`BundleExtras::connector_proofs`] was not asked for.
     pub connector_proofs_omitted: usize,
+    /// How many of them a document signer signed (`ThirdPartySigned`), when
+    /// the bundle carries no proof of that because
+    /// [`BundleExtras::signer_proofs`] was not asked for.
+    pub signer_proofs_omitted: usize,
+    /// How many of them are graded `ThirdPartySigned` with no signature the
+    /// book kept (graded before it retained them, fa-r8zg.22). No bundle can
+    /// prove who signed these, whatever extras are asked for.
+    pub signer_proofs_unretained: usize,
 }
 
 /// What an evidence bundle carries only when asked, because its recipient
@@ -946,6 +954,12 @@ pub struct BundleExtras {
     /// names the document's party and account code, and the witness policy
     /// it is checked against names those of every enrolled connector.
     pub connector_proofs: bool,
+    /// The signature a document signer made on each cited `ThirdPartySigned`
+    /// document, as intake verified it (`fa:document-signature-record:v1`,
+    /// format 1.5, bead `fa-r8zg.22`). It names the signer's party, and the
+    /// witness policy it is checked against names every enrolled signer's
+    /// and connector's.
+    pub signer_proofs: bool,
 }
 
 /// A stale plan's intent rehearsed again at the current head

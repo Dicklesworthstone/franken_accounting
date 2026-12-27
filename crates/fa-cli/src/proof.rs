@@ -773,7 +773,7 @@ pub(crate) fn write_new(
     })
 }
 
-const BUNDLE_EXAMPLE: &str = "fa bundle produce [--certificate <C:oid|file|->] [--expect '<request JSON>'] [--state <oid|latest>] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] [--with-closures] [--with-connector-proofs] [--out <new.fab> --receipt-out <new-file>] --json";
+const BUNDLE_EXAMPLE: &str = "fa bundle produce [--certificate <C:oid|file|->] [--expect '<request JSON>'] [--state <oid|latest>] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] [--with-closures] [--with-connector-proofs] [--with-signer-proofs] [--out <new.fab> --receipt-out <new-file>] --json";
 
 /// A bundle's scope arguments, checked before the book is opened: `--state`
 /// (a recorded state's 64-hex oid, or `latest`), and one scope, `--account`
@@ -985,11 +985,12 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             || args.switch("--inline-documents")
             || args.switch("--with-closures")
             || args.switch("--with-connector-proofs")
+            || args.switch("--with-signer-proofs")
             || args.flag("--account").is_some()
             || !args.flag_all("--entry").is_empty())
     {
         return Err(usage(
-            "--totals-only proves one account balance via --balance <account>:<UNIT>:<YYYY-MM-DD> and cannot be combined with --certificate, --account, --entry, --inline-documents, --with-closures or --with-connector-proofs",
+            "--totals-only proves one account balance via --balance <account>:<UNIT>:<YYYY-MM-DD> and cannot be combined with --certificate, --account, --entry, --inline-documents, --with-closures, --with-connector-proofs or --with-signer-proofs",
             "fa bundle produce --totals-only --balance <account>:<UNIT>:<YYYY-MM-DD> [--state <oid|latest>]",
         ));
     }
@@ -1032,10 +1033,11 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .any(|flag| args.flag(flag).is_some())
             || args.switch("--inline-documents")
             || args.switch("--with-closures")
-            || args.switch("--with-connector-proofs"))
+            || args.switch("--with-connector-proofs")
+            || args.switch("--with-signer-proofs"))
     {
         return Err(usage(
-            "--certificate selects the report's complete journal prefix and cannot be combined with another scope, balances, inline documents, --with-closures or --with-connector-proofs",
+            "--certificate selects the report's complete journal prefix and cannot be combined with another scope, balances, inline documents, --with-closures, --with-connector-proofs or --with-signer-proofs",
             "fa bundle produce --certificate C:<report-certificate> [--state <oid|latest>] [--out <new.fab> --receipt-out <new-file>]",
         ));
     }
@@ -1411,6 +1413,7 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let extras = fa::BundleExtras {
             closures: args.switch("--with-closures"),
             connector_proofs: args.switch("--with-connector-proofs"),
+            signer_proofs: args.switch("--with-signer-proofs"),
         };
         book.produce_bundle_with(principal, &capability, state, &request, extras)??
     };
@@ -1561,6 +1564,18 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.out.warn(format!(
             "{} cited document(s) carry a connector's signature that this bundle leaves out, so its recipient cannot check who vouched for them; --with-connector-proofs adds the proofs and discloses the party and account code of every enrolled connector",
             produced.connector_proofs_omitted
+        ));
+    }
+    if produced.signer_proofs_omitted > 0 {
+        ctx.out.warn(format!(
+            "{} cited document(s) carry a document signer's signature that this bundle leaves out, so its recipient cannot check who signed them; --with-signer-proofs adds the signatures and the witness policy they are checked against, which names the party of every enrolled signer and connector",
+            produced.signer_proofs_omitted
+        ));
+    }
+    if produced.signer_proofs_unretained > 0 {
+        ctx.out.warn(format!(
+            "{} cited document(s) are graded ThirdPartySigned but the book kept no signature for them (graded before signatures were retained), so no bundle can prove who signed them; their recipient sees the grade only as the book recorded it",
+            produced.signer_proofs_unretained
         ));
     }
     let inline = |bytes: &[u8]| {

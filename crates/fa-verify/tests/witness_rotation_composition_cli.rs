@@ -270,6 +270,7 @@ fn bundle(anchor: &Artifact, scope: BundleScope, cells: &[BalanceScope]) -> Vec<
         approvals: None,
         closures: None,
         connector_proofs: None,
+        signer_proofs: None,
     };
     let mut out = Wire::default();
     out.bytes(BUNDLE_FORMAT)

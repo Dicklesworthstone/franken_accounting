@@ -392,6 +392,108 @@ pub fn connector_doc_proof_vid(book_id: Id128, doc_commit: &[u8; 32]) -> VId {
     VId(u128::from_le_bytes(lo))
 }
 
+/// Domain of the stored, bundle-portable `ThirdPartySigned` proof
+/// (`fa:document-signature-record:v1`, bead `fa-r8zg.22`).
+pub const DOCUMENT_SIGNATURE_RECORD_DOMAIN: &[u8] = b"fa:document-signature-record:v1";
+
+/// Wire version of [`SignedDocumentSignature`].
+pub const DOCUMENT_SIGNATURE_RECORD_VERSION: u16 = 1;
+
+/// The `ThirdPartySigned` proof intake verified, kept beside the document so
+/// a bundle can carry it and `fa-verify` can check the grade offline, without
+/// the book (`fa:document-signature-record:v1`, bead `fa-r8zg.22`). The
+/// signature is over [`document_signature_message`]; the kind and party are
+/// what the signer's `document_signer` anchor had to allow at intake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedDocumentSignature {
+    pub book_id: Id128,
+    pub document_kind: u8,
+    pub doc_commit: [u8; 32],
+    pub public_key: [u8; 32],
+    pub signer_party: String,
+    pub signature: [u8; 64],
+}
+
+impl SignedDocumentSignature {
+    #[must_use]
+    pub fn key_id(&self) -> [u8; 32] {
+        crate::witness_policy::witness_signer_key_id(&self.public_key)
+    }
+
+    /// The exact message the signer signed.
+    #[must_use]
+    pub fn signature_message(&self) -> Vec<u8> {
+        document_signature_message(self.book_id, &self.doc_commit)
+    }
+
+    /// Canonical wire bytes (`fa:document-signature-record:v1`).
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
+        let mut w = Writer::with_capacity(192);
+        w.u16(DOCUMENT_SIGNATURE_RECORD_VERSION)
+            .fixed(&self.book_id.0)
+            .u8(self.document_kind)
+            .fixed(&self.doc_commit)
+            .fixed(&self.public_key)
+            .str(&self.signer_party)
+            .fixed(&self.signature);
+        w.finish().map_err(|e| KernelError::Model(e.into()))
+    }
+
+    /// Decode canonical `fa:document-signature-record:v1` bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.u16("document_signature.version")? != DOCUMENT_SIGNATURE_RECORD_VERSION {
+            return Err(r.invalid("document_signature.version"));
+        }
+        let book_id = Id128(r.fixed("document_signature.book_id")?);
+        let document_kind = r.u8("document_signature.document_kind")?;
+        let doc_commit = r.fixed("document_signature.doc_commit")?;
+        let public_key = r.fixed("document_signature.public_key")?;
+        let signer_party = r
+            .str(
+                crate::witness_policy::MAX_SIGNER_PARTY_BYTES,
+                "document_signature.signer_party",
+            )?
+            .to_string();
+        let signature = r.fixed("document_signature.signature")?;
+        r.finish()?;
+        Ok(Self {
+            book_id,
+            document_kind,
+            doc_commit,
+            public_key,
+            signer_party,
+            signature,
+        })
+    }
+
+    /// Content-addressed digest of this stored signature.
+    pub fn digest(&self) -> Result<[u8; 32], KernelError> {
+        Ok(domain_digest(
+            DOCUMENT_SIGNATURE_RECORD_DOMAIN,
+            &[&self.canonical_bytes()?],
+        ))
+    }
+}
+
+/// Target-derived slot storing the `ThirdPartySigned` proof of
+/// `(book_id, doc_commit)` for bundle assembly (`fa-r8zg.22`).
+#[must_use]
+pub fn document_signature_vid(book_id: Id128, doc_commit: &[u8; 32]) -> VId {
+    let d = domain_digest(b"fa:vid:document-signature:v1", &[&book_id.0, doc_commit]);
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&d[..16]);
+    VId(u128::from_le_bytes(lo))
+}
+
+/// A provenance proof intake verified and keeps beside the document, so a
+/// bundle can carry it (`fa-r8zg.25` connectors, `fa-r8zg.22` signers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedProof {
+    Connector(SignedConnectorAttestation),
+    DocumentSignature(SignedDocumentSignature),
+}
+
 /// Cryptographic receipt proof elevating an intake to a non-self-sourced
 /// receipt-derived provenance grade (`ThirdPartySigned`, `Connector`, or
 /// `SignedConnector`, plan §9.3, beads `fa-81lu`, `fa-r8zg.25`).
@@ -1086,7 +1188,7 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
     doc_commit: &[u8; 32],
     proof: &DocumentProvenanceProof,
     verifier: &dyn SignatureVerifier,
-) -> Outcome<(u8, Option<IntakeSource>, Option<SignedConnectorAttestation>)> {
+) -> Outcome<(u8, Option<IntakeSource>, Option<RetainedProof>)> {
     let grade_name = proof.grade_name();
     let grade = policy.grade_by_name(grade_name).ok_or_else(|| {
         KernelError::Corrupt(format!("evidence policy has no {grade_name} grade"))
@@ -1138,7 +1240,28 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
                     "obtain a valid RFC 8032 Ed25519 signature over fa:document-signature:v1 for this book and document commitment",
                 )));
             }
-            Ok(Ok((grade.tag, None, None)))
+            // Kept so a bundle can carry it: an outsider checks the grade
+            // offline instead of trusting the book's record of it. An
+            // admitted document signer always names its party (an anchor
+            // without one is refused above), and the record never invents one.
+            let Some(signer_party) = sig.signer_party.clone() else {
+                return Err(KernelError::Corrupt(
+                    "an admitted document signer named no party".into(),
+                ));
+            };
+            let retained = SignedDocumentSignature {
+                book_id: book.book_id,
+                document_kind,
+                doc_commit: *doc_commit,
+                public_key: sig.public_key,
+                signer_party,
+                signature: sig.signature,
+            };
+            Ok(Ok((
+                grade.tag,
+                None,
+                Some(RetainedProof::DocumentSignature(retained)),
+            )))
         }
         DocumentProvenanceProof::Connector(conn) => Ok(Err(Refusal::new(
             code::GRADE_UNVERIFIED,
@@ -1333,9 +1456,79 @@ pub(crate) fn verify_provenance_proof_in_txn<V: asupersync::fs::Vfs + Clone>(
                     "issue a fresh strictly unused sequence number from the connector, or retry the exact original upload verbatim",
                 )));
             }
-            Ok(Ok((grade.tag, Some(source), Some(attestation))))
+            Ok(Ok((
+                grade.tag,
+                Some(source),
+                Some(RetainedProof::Connector(attestation)),
+            )))
         }
     }
+}
+
+/// Stage what intake retained of a document's provenance proof inside the
+/// intake `WriteTxn` (`fa-r8zg.25`, `fa-r8zg.22`).
+pub(crate) fn stage_retained_proof(
+    batch: &mut WriteBatch,
+    book: &BookContext,
+    proof: &RetainedProof,
+) -> Result<(), KernelError> {
+    match proof {
+        RetainedProof::Connector(att) => stage_connector_attestation(batch, book, att),
+        RetainedProof::DocumentSignature(sig) => stage_document_signature(batch, book, sig),
+    }
+}
+
+/// Stage the document-keyed `ThirdPartySigned` proof slot (`fa-r8zg.22`).
+fn stage_document_signature(
+    batch: &mut WriteBatch,
+    book: &BookContext,
+    signature: &SignedDocumentSignature,
+) -> Result<(), KernelError> {
+    let mut props = vec![
+        (
+            property::FA_PAYLOAD,
+            scalar_bytes("_fa_payload", signature.canonical_bytes()?)?,
+        ),
+        (
+            property::FA_DIGEST,
+            scalar_bytes("_fa_digest", signature.digest()?.to_vec())?,
+        ),
+        (
+            property::BOOK_ID,
+            scalar_bytes("book_id", book.book_id.0.to_vec())?,
+        ),
+    ];
+    props.sort_by_key(|(k, _)| k.0);
+    // The connector proof's slot label: a slot no reader enumerates.
+    batch.create_vertex(
+        document_signature_vid(book.book_id, &signature.doc_commit),
+        vec![label::REDACTED_VIEW],
+        props,
+    );
+    Ok(())
+}
+
+/// Read the `ThirdPartySigned` proof kept for `(book_id, doc_commit)` at the
+/// current frontier, if intake verified one (`fa-r8zg.22`). A document graded
+/// before proofs were kept has none: its grade is the book's record only.
+pub fn read_document_signature<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book_id: Id128,
+    doc_commit: &[u8; 32],
+) -> Result<Option<SignedDocumentSignature>, KernelError> {
+    let vid = document_signature_vid(book_id, doc_commit);
+    let Some(row) = db.vertex(vid)? else {
+        return Ok(None);
+    };
+    let raw = crate::rows::bytes(&row, property::FA_PAYLOAD, "document_signature")?;
+    let sig = SignedDocumentSignature::decode(&raw).map_err(|e| KernelError::Model(e.into()))?;
+    if sig.book_id != book_id || &sig.doc_commit != doc_commit {
+        return Err(KernelError::Corrupt(format!(
+            "document signature slot {:032x} does not match book/document commitment",
+            vid.0
+        )));
+    }
+    Ok(Some(sig))
 }
 
 /// Stage the immutable per-connector replay slot and document-keyed signed
@@ -4267,6 +4460,13 @@ fn third_party_signed_requires_trusted_key() {
     );
     assert_eq!(db.frontier().unwrap(), before_unknown);
 
+    // None of the refused attempts kept a signature (fa-r8zg.22).
+    assert!(
+        read_document_signature(&db, book.book_id, &commit)
+            .unwrap()
+            .is_none()
+    );
+
     // 4. Positive: bank statement signed by TRUSTED_PK grades ThirdPartySigned,
     //    even when uploaded under an Agent capability, and is NOT self-sourced.
     let added = runtime
@@ -4292,6 +4492,28 @@ fn third_party_signed_requires_trusted_key() {
     let stored = read_document(&db, &added.oid).unwrap().unwrap().unwrap();
     assert_eq!(stored.grade, third_party_tag);
     assert_eq!(stored.bytes, statement_bytes);
+    // Intake keeps exactly the signature it verified, so a bundle can carry
+    // it and a recipient checks the grade without the book (fa-r8zg.22).
+    let kept = read_document_signature(&db, book.book_id, &commit)
+        .unwrap()
+        .expect("intake keeps the signature it verified");
+    assert_eq!(
+        kept,
+        SignedDocumentSignature {
+            book_id: book.book_id,
+            document_kind: bank_kind,
+            doc_commit: commit,
+            public_key: TRUSTED_PK,
+            signer_party: "bank-alpha".into(),
+            signature: test_sign(&TRUSTED_PK, &msg),
+        }
+    );
+    assert_eq!(kept.signature_message(), msg);
+    let wire = kept.canonical_bytes().unwrap();
+    assert_eq!(SignedDocumentSignature::decode(&wire).unwrap(), kept);
+    let mut other_version = wire;
+    other_version[0] ^= 0x01;
+    assert!(SignedDocumentSignature::decode(&other_version).is_err());
     // Satisfies Original evidence minimum without needing a Human Reviewed attestation.
     let cited = CitedDocument {
         vid: added.vid,

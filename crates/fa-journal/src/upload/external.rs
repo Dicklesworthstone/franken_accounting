@@ -208,8 +208,8 @@ pub async fn upload_verified_external_document<V: Vfs + Clone, B: Vfs + Clone>(
         capability.holder(),
         None,
     )?;
-    if let Some(ref att) = admitted.connector_attestation {
-        crate::evidence::stage_connector_attestation(&mut batch, book, att)?;
+    if let Some(ref proof) = admitted.retained_proof {
+        crate::evidence::stage_retained_proof(&mut batch, book, proof)?;
     }
     let commit = cx.commit();
     commit.checkpoint().map_err(WriteTxnError::Interrupted)?;

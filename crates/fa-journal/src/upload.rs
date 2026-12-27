@@ -24,9 +24,9 @@ use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
 
 use crate::evidence::{
-    Document, DocumentAdded, DocumentProvenanceProof, SignedConnectorAttestation,
-    derivation_sources, doc_commit, document_vid, drift, intake_check, intake_check_admitting,
-    stage_connector_attestation, stage_document, verify_provenance_proof_in_txn, verify_row,
+    Document, DocumentAdded, DocumentProvenanceProof, RetainedProof, derivation_sources,
+    doc_commit, document_vid, drift, intake_check, intake_check_admitting, stage_document,
+    stage_retained_proof, verify_provenance_proof_in_txn, verify_row,
 };
 use crate::genesis::BookContext;
 use crate::policy;
@@ -150,9 +150,10 @@ struct AdmittedUpload {
     /// The sources a derived document's `DERIVED_FROM` lineage names,
     /// read in this transaction.
     derived_from: Vec<Oid>,
-    /// Verified signed connector attestation to stage atomically alongside
-    /// the document and receipt (`fa-r8zg.25`).
-    connector_attestation: Option<SignedConnectorAttestation>,
+    /// The verified provenance proof (a signed connector attestation,
+    /// `fa-r8zg.25`, or a document signer's signature, `fa-r8zg.22`) to
+    /// stage atomically alongside the document and receipt.
+    retained_proof: Option<RetainedProof>,
 }
 
 enum UploadAdmission {
@@ -393,7 +394,7 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
         source,
         summary,
         derived_from,
-        connector_attestation: None,
+        retained_proof: None,
     }))))
 }
 
@@ -500,23 +501,22 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
     }
     let _epoch = policy::epoch_witness(&txn, db)?;
     let commit = doc_commit(tentative.kind, &tentative.bytes);
-    let (verified_grade, proof_source, connector_attestation) =
-        match verify_provenance_proof_in_txn(
-            &txn,
-            db,
-            book,
-            &policy,
-            tentative.kind,
-            &commit,
-            proof,
-            verifier,
-        )? {
-            Ok(ok) => ok,
-            Err(refusal) => {
-                txn.abort();
-                return Ok(Err(refusal));
-            }
-        };
+    let (verified_grade, proof_source, retained_proof) = match verify_provenance_proof_in_txn(
+        &txn,
+        db,
+        book,
+        &policy,
+        tentative.kind,
+        &commit,
+        proof,
+        verifier,
+    )? {
+        Ok(ok) => ok,
+        Err(refusal) => {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
+    };
     let mut document = tentative;
     document.grade = verified_grade;
     let source = proof_source.unwrap_or(IntakeSource::Upload {
@@ -575,7 +575,7 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
         source,
         summary,
         derived_from,
-        connector_attestation,
+        retained_proof,
     }))))
 }
 
@@ -610,8 +610,8 @@ pub async fn upload_verified_document<V: asupersync::fs::Vfs + Clone>(
         capability.holder(),
         None,
     )?;
-    if let Some(ref att) = admitted.connector_attestation {
-        stage_connector_attestation(&mut batch, book, att)?;
+    if let Some(ref proof) = admitted.retained_proof {
+        stage_retained_proof(&mut batch, book, proof)?;
     }
     let prepared = admitted.stage(db, batch)?;
     prepared.commit(db, cx).await

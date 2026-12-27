@@ -5790,6 +5790,153 @@ fn external_connector_statement_is_citable_without_review() -> std::io::Result<(
     Ok(())
 }
 
+/// The signature a bank made on its own statement travels in a bundle only
+/// when asked, and the recipient checks it there without the book: the key
+/// was the bank's document signer when the citing entry was recorded, and
+/// the signature is over this book and this document (fa-r8zg.22).
+#[test]
+fn a_bank_signed_statement_is_checked_offline_in_a_bundle() -> std::io::Result<()> {
+    use fa_notary::sign::ed25519::SigningKey;
+    use fa_verify::bundle::Grade;
+
+    let (dir, book, _token) = book_with_an_enrolled_connector("signer-proof-bundle")?;
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+    let info = ok(&book, &["book", "info", "--json"]);
+    let book_id = field(&info, "book_id").expect("book_id");
+    let book_id = fa_model::Id128(
+        (0..16)
+            .map(|i| u8::from_str_radix(&book_id[2 * i..2 * i + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("16-byte book_id"),
+    );
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+    // The bank signs its statement's commitment with its enrolled key.
+    let bank = SigningKey::from_seed(&[0x63; 32]);
+    let statement = b"date,memo,amount\n2026-03-15,ACH Deposit,2500.00\n";
+    let path = write(&dir, "march.csv", statement);
+    let policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let commit = fa_journal::evidence::doc_commit(kind, statement);
+    let signature = bank.sign(&fa::document_signature_message(book_id, &commit));
+    let signer = format!("{}@first-national-bank", hex(&bank.public_key()));
+    let added = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &signer,
+            "--signature",
+            &hex(&signature),
+            "--json",
+        ],
+    );
+    assert_eq!(field(&added, "grade"), Some("ThirdPartySigned"), "{added}");
+    let listed = ok(&book, &["document", "list", "--json"]);
+    let oid = field(&listed, "oid").expect("the statement's oid");
+    let intent = write(
+        &dir,
+        "rent.json",
+        format!(r#"{{"idempotency_key":"signed-rent",{RENT}}}"#).as_bytes(),
+    );
+    ok(
+        &book,
+        &["post", "--intent", &intent, "--evidence", oid, "--json"],
+    );
+    let checkpoint = ok(
+        &book,
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let public_key = field(&checkpoint, "public_key").expect("public_key");
+    let key: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&public_key[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32-byte key");
+    // A statement is cited through its redacted view (redaction contract
+    // `statement-account-block`), which the owner derives once.
+    ok(&book, &["document", "redact", oid, "--json"]);
+    let produce = |name: &str, extra: &[&str]| -> std::io::Result<(String, Vec<u8>, Vec<u8>)> {
+        let fab = dir.join(format!("{name}.fab"));
+        let receipt = dir.join(format!("{name}.receipt"));
+        let mut args = vec![
+            "bundle",
+            "produce",
+            "--out",
+            fab.to_str().unwrap(),
+            "--receipt-out",
+            receipt.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let produced = ok(&book, &args);
+        Ok((produced, std::fs::read(&fab)?, std::fs::read(&receipt)?))
+    };
+    let carries = |bytes: &[u8]| bytes.windows(64).position(|w| w == &signature[..]);
+
+    // Unasked, the bundle leaves the signature out and says so.
+    let (produced, quiet, quiet_receipt) = produce("quiet", &[])?;
+    assert!(
+        produced.contains("1 cited document(s) carry a document signer's signature"),
+        "{produced}"
+    );
+    assert_eq!(carries(&quiet), None);
+    let report = fa_verify::verify_bundle(&quiet, &[key], Some(&quiet_receipt))
+        .expect("a well-formed bundle");
+    assert!(report.verified(), "{:#?}", report.checks);
+    assert!(
+        report.checks.iter().all(|c| c.check != "signer_provenance"),
+        "{:#?}",
+        report.checks
+    );
+
+    // Asked, it carries the signature (format 1.5) and the recipient checks it.
+    let (produced, signed, receipt) = produce("signed", &["--with-signer-proofs"])?;
+    assert!(produced.contains(r#""warnings":[]"#), "{produced}");
+    let at = carries(&signed).expect("the bundle carries the bank's signature");
+    let report =
+        fa_verify::verify_bundle(&signed, &[key], Some(&receipt)).expect("a well-formed bundle");
+    assert!(report.verified(), "{:#?}", report.checks);
+    assert_eq!(report.summary.format, (1, 5), "{:#?}", report.summary);
+    let proofs: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|c| c.check == "signer_provenance")
+        .collect();
+    assert_eq!(proofs.len(), 1, "{:#?}", report.checks);
+    assert!(matches!(proofs[0].grade, Grade::Pass), "{:?}", proofs[0]);
+
+    // One changed bit of the signature fails that check, and only that one.
+    let mut forged = signed.clone();
+    forged[at] ^= 0x01;
+    let report = fa_verify::verify_bundle(&forged, &[key], None).expect("a well-formed bundle");
+    let failed: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|c| matches!(c.grade, Grade::Fail(_)))
+        .map(|c| c.check)
+        .collect();
+    assert_eq!(failed, ["signer_provenance"], "{:#?}", report.checks);
+    Ok(())
+}
+
 /// A book whose witness policy in force enrols the bank feed's connector key
 /// (seed 0x61…) and the bank's own document-signer key (seed 0x63…), and an
 /// agent token in `dir`: (dir, book, token path).
