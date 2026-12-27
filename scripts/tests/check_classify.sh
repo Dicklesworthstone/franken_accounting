@@ -53,6 +53,7 @@ sed -n '/^hash_file() {/,/^gate_init /{ /^gate_init /!p; }' "$SOURCE_ROOT/script
 sed -n '/^run_step() {/,/^run_gate() {/{ /^run_gate() {/!p; }' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 sed -n '/^run_gate() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 sed -n '/^run_invariant_gates() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
+sed -n '/^run_evidence_gates() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 
 # Helper that runs a single step through check.sh's actual run_step or cargo_build
 # in a subshell and echoes the recorded status from step-verdicts.jsonl.
@@ -822,6 +823,78 @@ EOF
   gate_pass "invariant_gates_wait_for_a_passing_test_step (UNRUN test step: both UNRUN, nothing judged; PASS: both run)"
 }
 
+# Under a frozen run the evidence gates judge a copy of the frozen commit only
+# when it was made whole (fa-46mj). A git archive that writes on after tar has
+# read the end marker, as its trailing padding does on macOS, still gives a
+# whole copy and all three gates run; a failed git archive, or a copy tar
+# cannot write, leaves all three UNRUN and none of them runs.
+evidence_gates_judge_only_a_whole_frozen_copy() {
+  local dir="$base/evidence" real_git commit name out
+  real_git="$(command -v git)"
+  mkdir -p "$dir/repo/scripts/tests" "$dir/repo/registries"
+  cat > "$dir/repo/scripts/gate_evidence_check.sh" <<'EOF'
+#!/usr/bin/env bash
+touch "$GATES_RAN/$(basename "$0")"
+exit 0
+EOF
+  cp "$dir/repo/scripts/gate_evidence_check.sh" "$dir/repo/scripts/invariants_check.sh"
+  cp "$dir/repo/scripts/gate_evidence_check.sh" "$dir/repo/scripts/tests/invariants_negative.sh"
+  printf '# planted\n' > "$dir/repo/registries/invariants.toml"
+  git -C "$dir/repo" init -q
+  git -C "$dir/repo" add -A
+  git -C "$dir/repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false \
+    -c core.hooksPath=/dev/null commit -q -m start
+  commit="$(git -C "$dir/repo" rev-parse HEAD)"
+  for name in late-padding archive-fails tar-fails; do
+    out="$dir/$name"
+    mkdir -p "$out/bin" "$out/logs" "$out/ran"
+    case "$name" in
+      late-padding)
+        printf '#!/usr/bin/env bash\n[ "$3" = archive ] || exec "%s" "$@"\n"%s" "$@" || exit\nhead -c 262144 /dev/zero\n' \
+          "$real_git" "$real_git" > "$out/bin/git" ;;
+      archive-fails)
+        printf '#!/usr/bin/env bash\n[ "$3" = archive ] || exec "%s" "$@"\necho "fatal: planted" >&2\nexit 128\n' \
+          "$real_git" > "$out/bin/git" ;;
+      tar-fails)
+        printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$real_git" > "$out/bin/git"
+        mkdir -p "$out/logs/frozen-commit-tree"
+        chmod a-w "$out/logs/frozen-commit-tree" ;;
+    esac
+    chmod +x "$out/bin/git"
+    (
+      export PATH="$out/bin:$PATH" GATES_RAN="$out/ran"
+      export CHECK_LOG_DIR="$out/logs" CHECK_STEP_MANIFEST="$out/step-verdicts.jsonl"
+      # shellcheck source=../lib/gate_verdict.sh
+      . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
+      gate_init "inner"
+      # shellcheck disable=SC1090
+      . "$harness"
+      # shellcheck disable=SC2034  # read by run_evidence_gates.
+      ROOT="$dir/repo" CHECK_FROZEN_ACTIVE=1 CHECK_COMMIT_HASH="$commit"
+      printf '{"step":"test","status":"PASS"}\n' >> "$STEP_MANIFEST"
+      run_evidence_gates
+    ) > "$out/stdout.log" 2>&1
+    chmod u+w "$out/logs/frozen-commit-tree" 2>/dev/null
+    if [ "$name" = late-padding ]; then
+      if [ ! -e "$out/ran/gate_evidence_check.sh" ] || [ ! -e "$out/ran/invariants_check.sh" ] \
+        || [ ! -e "$out/ran/invariants_negative.sh" ] || grep -q '^UNRUN ' "$out/stdout.log" \
+        || ! grep -q '^PASS gate-evidence ' "$out/stdout.log" || ! grep -q '^PASS invariants ' "$out/stdout.log" \
+        || ! grep -q '^PASS invariants-negative ' "$out/stdout.log"; then
+        gate_fail "evidence_gates_judge_only_a_whole_frozen_copy — a whole copy after late padding did not run all three gates: $(tr '\n' '|' < "$out/stdout.log")"
+        return 1
+      fi
+    elif [ -n "$(ls -A "$out/ran")" ] \
+      || [ "$(grep -c '"status":"UNRUN"' "$out/step-verdicts.jsonl")" -ne 3 ] \
+      || ! grep -q '^UNRUN gate-evidence — the frozen commit was not copied whole' "$out/stdout.log" \
+      || ! grep -q '^UNRUN invariants — the frozen commit was not copied whole' "$out/stdout.log" \
+      || ! grep -q '^UNRUN invariants-negative — the frozen commit was not copied whole' "$out/stdout.log"; then
+      gate_fail "evidence_gates_judge_only_a_whole_frozen_copy — $name did not leave all three UNRUN unjudged: $(tr '\n' '|' < "$out/stdout.log")"
+      return 1
+    fi
+  done
+  gate_pass "evidence_gates_judge_only_a_whole_frozen_copy (late padding: all three run; failed archive, unwritable copy: all three UNRUN, none run)"
+}
+
 # CHECK_TEST_WORKERS spreads the test step: the jobs are dealt to the workers in
 # turn, each listing runs on the worker of its package's first job, and the
 # workers run side by side (each one's first job here waits until the other
@@ -1335,6 +1408,7 @@ check_summary_matches_the_proof_verifier
 ubs_scan_classifies_each_package_scan
 run_gate_protects_the_step_manifest
 invariant_gates_wait_for_a_passing_test_step
+evidence_gates_judge_only_a_whole_frozen_copy
 test_jobs_and_listings_run_side_by_side_on_their_workers
 a_signal_waits_for_the_submitted_jobs
 compiling_steps_share_the_test_profile

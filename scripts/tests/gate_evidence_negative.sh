@@ -19,7 +19,21 @@
 #   5. a landing of several commits: a test removed in any of them -> FAIL,
 #      unless that test is named exactly; the baseline is a commit whose
 #      verdict note records gate-evidence PASS, and an unreadable baseline is
-#      UNRUN (fa-dcfo).
+#      UNRUN (fa-dcfo); a baseline archive that outlives tar is still read,
+#      and one that tar could not write in full is UNRUN (fa-46mj).
+#
+# The landing cases report themselves through expect_case, so their names are
+# written out here for the acceptance-test inventory:
+#   - scripts/tests/gate_evidence_negative.sh::a_test_removed_in_an_earlier_commit_of_the_landing_fails
+#   - scripts/tests/gate_evidence_negative.sh::a_failed_verdict_is_not_a_baseline
+#   - scripts/tests/gate_evidence_negative.sh::a_pass_that_never_counted_tests_is_not_a_baseline
+#   - scripts/tests/gate_evidence_negative.sh::the_newest_commit_whose_tests_were_counted_is_the_baseline
+#   - scripts/tests/gate_evidence_negative.sh::a_landing_of_one_commit_is_compared_with_its_parent
+#   - scripts/tests/gate_evidence_negative.sh::a_trailer_that_names_only_the_crate_or_a_similar_name_excuses_no_removal
+#   - scripts/tests/gate_evidence_negative.sh::a_retired_test_named_in_that_commit_passes
+#   - scripts/tests/gate_evidence_negative.sh::a_landing_without_a_readable_baseline_is_unrun
+#   - scripts/tests/gate_evidence_negative.sh::a_baseline_archive_that_outlives_tar_is_read
+#   - scripts/tests/gate_evidence_negative.sh::a_baseline_tar_could_not_write_in_full_is_unrun
 # =============================================================================
 set -u
 
@@ -354,6 +368,35 @@ landing_case landing-named "$(land_commit "$WORK/last-msg.txt" "$GONE_RS")"
 expect_case 0 "2 commit(s) in the landing" "a_retired_test_named_in_that_commit_passes"
 landing_case landing-no-commit 0123456789abcdef0123456789abcdef01234567
 expect_case 2 "no baseline to compare with" "a_landing_without_a_readable_baseline_is_unrun"
+
+# 5c. Reading the baseline (fa-46mj). macOS tar exits at the archive's end marker, so git archive
+#     met a closed pipe writing its trailing padding and the landing read as UNRUN although every
+#     file had arrived. A stub `git` writes 256 KiB more after the archive, more than a pipe
+#     holds, as that padding did: the baseline must still be read. And a baseline tar could not
+#     write in full is UNRUN even though crates/ exists. LAST's baseline is START here.
+STUB_GIT="$WORK/stub-git"
+mkdir -p "$STUB_GIT"
+REAL_GIT="$(command -v git)"
+cat >"$STUB_GIT/git" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = archive ]; then
+    "$REAL_GIT" "\$@" || exit
+    head -c 262144 /dev/zero || exit
+    exit 0
+  fi
+done
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$STUB_GIT/git"
+PATH="$STUB_GIT:$PATH" landing_case landing-late-padding "$LAST"
+expect_case 1 "$REMOVED" "a_baseline_archive_that_outlives_tar_is_read"
+PARTIAL="$WORK/case-landing-partial-tree/base-tree-${START:0:12}/crates/fa-sample"
+mkdir -p "$PARTIAL"
+chmod a-w "$PARTIAL"
+landing_case landing-partial-tree "$LAST"
+chmod u+w "$PARTIAL"
+expect_case 2 "cannot read crates/ of baseline" "a_baseline_tar_could_not_write_in_full_is_unrun"
 
 # 6. Direct check of `cargo_build` in scripts/check.sh against a stub `rch` on PATH:
 #    (a) stub `rch` exits 0 without `Remote command finished: exit=0` -> UNRUN;

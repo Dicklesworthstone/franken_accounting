@@ -2132,6 +2132,51 @@ run_invariant_gates() {
   done
 }
 
+# Gate evidence witness & per-crate ratchet (bead fa-czx): listed tests match
+# executed tests, no source test disappears without `Retired-tests:`, and
+# per-crate negative test / assert counts do not decrease without
+# `Weakened-tests:`; then the invariant gates. Under a frozen receipted run
+# (fa-r8zg.52) all three judge a `git archive` copy of the frozen commit, never
+# the live checkout, and only a copy made whole (fa-46mj): both statuses are
+# read and the rest of the stream drained, because macOS tar exits at the
+# archive's end marker and git archive would die of SIGPIPE writing its
+# trailing padding. A copy not made whole leaves all three UNRUN.
+run_evidence_gates() {
+  local evidence_root="$ROOT" evidence_commit="HEAD" copy_failed="" label log now
+  FROZEN_ARCHIVE_ROOT=""
+  if [ "${CHECK_FROZEN_ACTIVE:-0}" = "1" ] && [[ "${CHECK_COMMIT_HASH:-}" =~ ^[0-9a-f]{40}$ ]] \
+    && grep -F '"step":"test",' "$STEP_MANIFEST" 2>/dev/null | tail -n 1 | grep -Fq '"status":"PASS"'; then
+    FROZEN_ARCHIVE_ROOT="$LOG_DIR/frozen-commit-tree"
+    mkdir -p "$FROZEN_ARCHIVE_ROOT"
+    git -C "$ROOT" archive "$CHECK_COMMIT_HASH" 2>"$LOG_DIR/frozen-commit-tree.err" \
+      | { tar -x -C "$FROZEN_ARCHIVE_ROOT" 2>>"$LOG_DIR/frozen-commit-tree.err"; tar_rc=$?; cat >/dev/null; exit "$tar_rc"; }
+    local copy_rc=("${PIPESTATUS[@]}")
+    if [ "${copy_rc[0]}" -ne 0 ] || [ "${copy_rc[1]}" -ne 0 ]; then
+      copy_failed="git archive exit ${copy_rc[0]}, tar exit ${copy_rc[1]}; see $LOG_DIR/frozen-commit-tree.err"
+    fi
+    evidence_root="$FROZEN_ARCHIVE_ROOT"
+    evidence_commit="$CHECK_COMMIT_HASH"
+  fi
+  if [ -n "$copy_failed" ]; then
+    for label in gate-evidence invariants invariants-negative; do
+      log="$LOG_DIR/$label.log"
+      now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      printf 'UNRUN %s — the frozen commit %s was not copied whole (%s)\n' \
+        "$label" "$CHECK_COMMIT_HASH" "$copy_failed" >"$log"
+      record_step_verdict "$label" "UNRUN" "$now" "$now" 0 "$log"
+      gate_unrun "$label — the frozen commit was not copied whole ($copy_failed); log: $log"
+    done
+    return
+  fi
+  run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
+    "$evidence_root" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
+    --require-binary-coverage --landing "$ROOT" "$evidence_commit"
+  # Invariant cross-check (bead fa-37f): every live clause's checker and
+  # negative tests ran and passed in THIS run's test transcript; then the
+  # same gate is shown able to fail on a planted rename.
+  run_invariant_gates
+}
+
 public_ledger_unit() {
   python3 -B "$ROOT/scripts/python_tests.py" --junit "$LOG_DIR/public-ledger-unit.xml"
 }
@@ -2156,30 +2201,9 @@ if [ "$QUICK" -eq 0 ]; then
   # its package's build repeats none of it.
   cargo_test_jobs
   cargo_test_lists
-  # Gate evidence witness & per-crate ratchet (bead fa-czx): listed tests match
-  # executed tests, no source test disappears without `Retired-tests:`, and
-  # per-crate negative test / assert counts do not decrease without
-  # `Weakened-tests:`. Under a frozen receipted run (fa-r8zg.52), evaluate
-  # gate-evidence, invariants, and invariants-negative against a `git archive`
-  # copy of the frozen commit, never the live checkout.
-  FROZEN_ARCHIVE_ROOT=""
-  EVIDENCE_ROOT="$ROOT"
-  EVIDENCE_COMMIT="HEAD"
-  if [ "${CHECK_FROZEN_ACTIVE:-0}" = "1" ] && [[ "${CHECK_COMMIT_HASH:-}" =~ ^[0-9a-f]{40}$ ]] \
-    && grep -F '"step":"test",' "$STEP_MANIFEST" 2>/dev/null | tail -n 1 | grep -Fq '"status":"PASS"'; then
-    FROZEN_ARCHIVE_ROOT="$LOG_DIR/frozen-commit-tree"
-    mkdir -p "$FROZEN_ARCHIVE_ROOT"
-    git -C "$ROOT" archive "$CHECK_COMMIT_HASH" | tar -x -C "$FROZEN_ARCHIVE_ROOT"
-    EVIDENCE_ROOT="$FROZEN_ARCHIVE_ROOT"
-    EVIDENCE_COMMIT="$CHECK_COMMIT_HASH"
-  fi
-  run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
-    "$EVIDENCE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
-    --require-binary-coverage --landing "$ROOT" "$EVIDENCE_COMMIT"
-  # Invariant cross-check (bead fa-37f): every live clause's checker and
-  # negative tests ran and passed in THIS run's test transcript; then the
-  # same gate is shown able to fail on a planted rename.
-  run_invariant_gates
+  # Gate evidence witness & per-crate ratchet (bead fa-czx), then the invariant
+  # cross-check (bead fa-37f).
+  run_evidence_gates
   # The robot-schema fixture pin (plan Appendix D, bead fa-12x): `fa
   # robot-docs schema --json` equals registries/robot_schema/<v>.jsonl byte
   # for byte. Its own target, so a missing pin is a failure, never zero

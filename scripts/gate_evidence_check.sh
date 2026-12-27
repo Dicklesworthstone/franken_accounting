@@ -396,8 +396,13 @@ if [ -z "$BASE_ROOT" ]; then
   if [ -n "$BASELINE" ]; then
     BASE_ROOT="$WORK/base-tree-${BASELINE:0:12}"
     mkdir -p "$BASE_ROOT"
-    git -C "$LANDING_REPO" archive "$BASELINE" -- crates 2>"$WORK/base-tree.err" | tar -x -C "$BASE_ROOT" 2>>"$WORK/base-tree.err"
-    if [ "${PIPESTATUS[0]}" -ne 0 ] || [ ! -d "$BASE_ROOT/crates" ]; then
+    # tar's status is kept and the rest of the stream drained: macOS tar (bsdtar)
+    # exits at the archive's end marker, so without the drain git archive dies of
+    # SIGPIPE (141) writing its trailing padding after every file has arrived.
+    git -C "$LANDING_REPO" archive "$BASELINE" -- crates 2>"$WORK/base-tree.err" \
+      | { tar -x -C "$BASE_ROOT" 2>>"$WORK/base-tree.err"; tar_rc=$?; cat >/dev/null; exit "$tar_rc"; }
+    archive_rc=("${PIPESTATUS[@]}")
+    if [ "${archive_rc[0]}" -ne 0 ] || [ "${archive_rc[1]}" -ne 0 ] || [ ! -d "$BASE_ROOT/crates" ]; then
       gate_abort_unrun "gate-evidence — cannot read crates/ of baseline ${BASELINE:0:12} ($BASELINE_WHY); see $WORK/base-tree.err"
     fi
     git -C "$LANDING_REPO" log --format=%B "$BASELINE..$LANDING_SHA" >"$COMMIT_MSG_PATH" \
