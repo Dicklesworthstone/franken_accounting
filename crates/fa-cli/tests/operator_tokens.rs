@@ -1510,3 +1510,112 @@ fn ordinary_cli_binds_human_operator_tokens_and_keeps_confirmation_explicit() {
     assert_eq!(exit, 0, "{}", closed.render());
     assert_eq!(text(&closed, "to"), "Closed");
 }
+
+/// fa-1ws6: `fa --token` confines host paths to its working directory. Run
+/// from inside another book's directory, the session reaches no host file,
+/// yet a command that names none still runs, and one that names a file is
+/// refused with the reason. Control: the same file command from outside
+/// every book is admitted.
+#[test]
+fn a_token_session_run_inside_another_book_names_no_host_file() {
+    let dir = directory();
+    let book = dir.join("book").display().to_string();
+    let invoke = |cwd: &Path, words: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(cwd)
+            .args(["--book", book.as_str(), "--json"])
+            .args(words)
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .unwrap();
+        let captured = Captured {
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        };
+        (output.status.code().unwrap_or(-1), event(&captured))
+    };
+    let witness = dir.join("witness.token").display().to_string();
+    let schema = dir.join("schema.token").display().to_string();
+    for words in [
+        vec!["book", "create", "--name", "Served by token"],
+        vec!["period", "create", "--fiscal-year", "2026"],
+        vec!["period", "open", PERIOD],
+        vec![
+            "capability",
+            "issue",
+            "--holder",
+            "human-witness",
+            "--profile",
+            "human",
+            "--op",
+            "witness",
+            "--out",
+            witness.as_str(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "witness",
+        ],
+        vec![
+            "capability",
+            "issue",
+            "--holder",
+            "human-schema",
+            "--profile",
+            "human",
+            "--op",
+            "schema_change",
+            "--out",
+            schema.as_str(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "schema_change",
+        ],
+    ] {
+        let (exit, event) = invoke(&dir, &words);
+        assert_eq!(exit, 0, "{words:?}: {}", event.render());
+    }
+    // A second book beside it, holding the same account file.
+    let other = dir.join("other");
+    let created = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&dir)
+        .args([
+            "--book", "other", "--json", "book", "create", "--name", "Other",
+        ])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let account = r#"{"code":"6100","name":"Office supplies","type":"Expense","unit":"USD"}"#;
+    std::fs::write(dir.join("account.json"), account).unwrap();
+    std::fs::write(other.join("account.json"), account).unwrap();
+
+    let (exit, checkpoint) = invoke(&other, &["--token", &witness, "checkpoint", "create"]);
+    assert_eq!(exit, 0, "{}", checkpoint.render());
+    let open = [
+        "--token",
+        schema.as_str(),
+        "chart",
+        "open",
+        "account.json",
+        "--opened",
+        "2026-03-01",
+    ];
+    let (exit, refused) = invoke(&other, &open);
+    assert_eq!(exit, 2, "{}", refused.render());
+    // The withheld root's reason, not the refusal of a path inside a book
+    // that a root set to the working directory would give.
+    let rendered = refused.render();
+    assert!(
+        rendered.contains("the working directory")
+            && rendered.contains("lies inside the book directory")
+            && rendered.contains("reaches no host file"),
+        "{rendered}"
+    );
+    let (exit, opened) = invoke(&dir, &open);
+    assert_eq!(exit, 0, "{}", opened.render());
+    assert_eq!(text(&opened, "code"), "6100");
+}

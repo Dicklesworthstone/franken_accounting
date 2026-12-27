@@ -97,7 +97,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
 #[cfg(target_os = "linux")]
 const O_NOFOLLOW_FLAG: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
 
-fn apply_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
+pub(crate) fn apply_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

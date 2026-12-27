@@ -4354,6 +4354,23 @@ fn fad_refuses_a_files_root_that_reaches_the_book_or_an_explicit_key_file() {
             );
         }
     }
+    // fa-1ws6: nor a root inside another book, as a `--files` launch root
+    // is refused: every path under it would be refused.
+    std::fs::create_dir_all(dir.join("second")).expect("create the second book's dir");
+    // `book` names this test's book here, so the helper is `crate::book`.
+    let (second, _) = crate::book(&dir.join("second"));
+    std::fs::create_dir_all(second.join("attachments")).expect("create attachments");
+    let inside_other = second.join("attachments").display().to_string();
+    let (exit, text) = serve(&[
+        "serve",
+        "--book",
+        &b,
+        "--files-root",
+        &inside_other,
+        "--json",
+    ]);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(text.contains("is inside the book directory"), "{text}");
 
     // Controls: the same key file outside the root serves, and so does the
     // book's own book.keys named explicitly with the book under the root.
@@ -4380,4 +4397,74 @@ fn fad_refuses_a_files_root_that_reaches_the_book_or_an_explicit_key_file() {
         "--json",
     ]);
     assert_eq!(exit, None, "{text}");
+}
+
+/// fa-1ws6: the book's key file stays refused after it is renamed while fad
+/// serves. Renamed within the book directory, it is still inside the served
+/// book. Moved elsewhere under `--files-root`, it is still in a book key
+/// file's format, and that, not its old name, is what is refused. This test
+/// covers the served book's default key file only; other books' key files
+/// are covered by the fa-cli authority tests. Control: an ordinary document
+/// beside it is admitted.
+#[test]
+fn fad_refuses_a_renamed_key_file_it_protected_at_launch() {
+    let dir = tmp("renamed-keys");
+    let (book, _oid) = book(&dir);
+    let b = book.display().to_string();
+    let keys = book.join("book.keys");
+    let daemon = start(&book);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let add = |path: &Path| {
+            fa(&[
+                "document",
+                "add",
+                &path.display().to_string(),
+                "--kind",
+                "Invoice",
+                "--via",
+                "fad",
+                "--book",
+                &b,
+                "--json",
+            ])
+        };
+        let invoice = write(&dir, "invoice.txt", "INVOICE 7");
+        let (code, out, err) = add(Path::new(&invoice));
+        assert_eq!(code, 0, "{out}\n{err}");
+        let head = ok(&["book", "info", "--via", "fad", "--book", &b, "--json"]);
+        let (code, out, _) = add(&keys);
+        assert_eq!(code, 2, "{out}");
+
+        let inside = book.join("archive.txt");
+        std::fs::rename(&keys, &inside).expect("rename the key file in the book");
+        let (code, out, _) = add(&inside);
+        assert_eq!(code, 2, "{out}");
+        // The served book's own check refuses it before any content is read.
+        assert!(out.contains("resolves inside book directory"), "{out}");
+
+        let moved = dir.join("notes.txt");
+        std::fs::rename(&inside, &moved).expect("move the key file out of the book");
+        let (code, out, _) = add(&moved);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("is a book key file"), "{out}");
+        assert_eq!(
+            ok(&["book", "info", "--via", "fad", "--book", &b, "--json"]),
+            head,
+            "a refused key file adds nothing to the book"
+        );
+    }));
+    // Put the key file back wherever a failed assertion left it: `fad stop`
+    // loads it, and without it the daemon would never be stopped.
+    for left in [book.join("archive.txt"), dir.join("notes.txt")] {
+        if left.exists() && !keys.exists() {
+            std::fs::rename(&left, &keys).expect("put the key file back");
+        }
+    }
+    let (stop_code, stopped, stop_err) = fad(&["stop", "--book", &b, "--json"]);
+    let (exit, rest) = daemon.finish();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(stop_code, 0, "{stopped}\n{stop_err}");
+    assert_eq!(exit, 0, "{rest}");
 }

@@ -412,6 +412,21 @@ fn serve(
                     )
                     .0;
                 }
+                // Nor inside another book: every path under it would be
+                // refused (fa-1ws6), as a `--files` launch root is.
+                if let Some(book) = fa_cli::authority::book_directory_holding(&root) {
+                    return cli::usage_error(
+                        argv,
+                        format!(
+                            "invalid --files-root: --files-root `{}` is inside the book directory `{}`",
+                            root.display(),
+                            book.display()
+                        ),
+                        "supply an existing non-symlink directory outside every book directory",
+                        false,
+                    )
+                    .0;
+                }
                 Some(root)
             }
             Err(reason) => {

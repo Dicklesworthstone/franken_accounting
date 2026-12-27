@@ -96,6 +96,9 @@ pub struct LaunchAuthority {
     book: PathBuf,
     keys: Option<PathBuf>,
     files: Option<PathBuf>,
+    /// Why an `fa --token` session has no files root although it has a
+    /// working directory: that directory lies inside a book (fa-1ws6).
+    files_withheld: Option<String>,
     /// Whether `files` was named at launch (`fa-mcp --files`) rather than
     /// taken from the working directory `fa --token` runs in (fa-smz9). Only
     /// a named root travels to the book's fad, which then resolves the
@@ -160,6 +163,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_withheld: None,
             files_named: false,
             principal,
             profile,
@@ -212,6 +216,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_withheld: None,
             files_named: false,
             principal: token.principal().to_string(),
             profile,
@@ -261,6 +266,7 @@ impl LaunchAuthority {
             book: launch_path(book, "book")?,
             keys: keys.map(|path| launch_path(path, "keys")).transpose()?,
             files: None,
+            files_withheld: None,
             files_named: false,
             principal: token.principal().to_string(),
             profile: LaunchProfile::Preparer,
@@ -333,14 +339,11 @@ impl LaunchAuthority {
             None => None,
             Some(path) => {
                 let root = launch_files_root(path)?;
-                let identities = self.protected_identities();
-                if self.protected().iter().any(|book| root.starts_with(book))
-                    || root.ancestors().any(|dir| names_one_of(dir, &identities))
-                {
+                if let Some(book) = self.book_holding_root(&root) {
                     return Err(format!(
                         "launch files root `{}` is inside the book directory `{}`",
                         root.display(),
-                        self.book.display()
+                        book.display()
                     ));
                 }
                 Some(root)
@@ -350,13 +353,51 @@ impl LaunchAuthority {
         Ok(self)
     }
 
-    /// [`Self::with_files`] for the working directory `fa --token` runs in.
-    /// Through a fad, such a session's paths still resolve in the daemon's
-    /// own `--files-root`, as they always have (fa-smz9).
-    pub fn with_working_files(self, cwd: Option<PathBuf>) -> Result<Self, String> {
-        let mut authority = self.with_files(cwd)?;
-        authority.files_named = false;
-        Ok(authority)
+    /// Attach the working directory as the files root of an `fa --token`
+    /// session (fa-yha's containment rule). The holder did not choose it, so
+    /// it refuses nothing at launch. One inside a book directory, or one that
+    /// cannot be a root (not UTF-8, or gone), leaves the session without a
+    /// files root: a command that names no host file still runs, and one
+    /// that names a host file is refused, saying why (fa-1ws6). It is never a
+    /// named root: through a fad, the session's paths still resolve in the
+    /// daemon's own `--files-root`, as they always have (fa-smz9).
+    #[must_use]
+    pub fn with_working_directory(mut self, cwd: Option<PathBuf>) -> Self {
+        let Some(path) = cwd else {
+            return self;
+        };
+        self.files = None;
+        self.files_named = false;
+        self.files_withheld = match launch_files_root(path) {
+            Err(reason) => Some(format!(
+                "the working directory cannot be a files root ({reason}), so this session reaches no host file; run fa from an existing directory whose path is UTF-8"
+            )),
+            Ok(root) => match self.book_holding_root(&root) {
+                Some(book) => Some(format!(
+                    "the working directory `{}` lies inside the book directory `{}`, so this session reaches no host file; run fa from a directory outside every book",
+                    root.display(),
+                    book.display()
+                )),
+                None => {
+                    self.files = Some(root);
+                    None
+                }
+            },
+        };
+        self
+    }
+
+    /// The book directory a launch files root lies in: the served book under
+    /// any spelling, or any other book (fa-1ws6). Every path under such a
+    /// root would be refused.
+    fn book_holding_root(&self, root: &Path) -> Option<PathBuf> {
+        let identities = self.protected_identities();
+        if self.protected().iter().any(|book| root.starts_with(book))
+            || root.ancestors().any(|dir| names_one_of(dir, &identities))
+        {
+            return Some(self.book.clone());
+        }
+        enclosing_book_dir(root, None).map(Path::to_path_buf)
     }
 
     /// The `--files` root named at launch, which a request forwarded to the
@@ -408,6 +449,13 @@ impl LaunchAuthority {
         self.files.as_deref()
     }
 
+    /// Why this session has no files root although it was given a working
+    /// directory (`with_working_directory`).
+    #[must_use]
+    pub fn files_withheld(&self) -> Option<&str> {
+        self.files_withheld.as_deref()
+    }
+
     /// Resolve a caller-supplied relative path under the launch `--files`
     /// root, rejecting absolute paths, `..` traversal, option-shaped strings,
     /// and any symlink component along the path.
@@ -417,9 +465,9 @@ impl LaunchAuthority {
         allow_missing_leaf: bool,
     ) -> Result<PathBuf, String> {
         let Some(root) = self.files.as_deref() else {
-            return Err(
-                "no --files launch root is configured; supply inline content instead".into(),
-            );
+            return Err(self.files_withheld.clone().unwrap_or_else(|| {
+                "no --files launch root is configured; supply inline content instead".into()
+            }));
         };
         if raw.is_empty() || raw == "-" || raw.starts_with('-') {
             return Err(format!(
@@ -513,6 +561,7 @@ impl LaunchAuthority {
         if !cur.starts_with(root) || cur == root || cur.to_str().is_none() {
             return Err(format!("`{raw}` escapes the --files launch root"));
         }
+        refuse_book_material(&cur, root, raw)?;
         Ok(cur)
     }
 
@@ -758,6 +807,7 @@ pub fn resolve_in_daemon_files_root(
     if resolved.to_str().is_none() {
         return Err(format!("`{raw}` is not valid UTF-8 under --files-root"));
     }
+    refuse_book_material(&resolved, root, raw)?;
     Ok(resolved)
 }
 
@@ -807,6 +857,132 @@ pub fn lies_within(path: &Path, dir: &Path) -> bool {
     canonical
         .ancestors()
         .any(|ancestor| names_one_of(ancestor, &identities))
+}
+
+/// The root file a FrankenGraphDB database directory holds from its first
+/// open on (fgdb-chronicle's `store::ROOT_FILE_NAME`): every open creates it
+/// when it is missing.
+const STORE_ROOT_FILE: &str = "manifest.root";
+
+/// Whether `dir` is a book directory: a real directory whose `store` is a
+/// real directory that holds the store's root file. `Lease::is_book_dir`
+/// asks only for `store`, which an ordinary folder holding a `Store` folder
+/// satisfies on a case-folding volume. This reads through std, because the
+/// lease's reader builds a runtime for every call.
+fn is_book_directory(dir: &Path) -> bool {
+    let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let store = dir.join("store");
+    real_dir(dir)
+        && real_dir(&store)
+        && std::fs::symlink_metadata(store.join(STORE_ROOT_FILE)).is_ok_and(|meta| meta.is_file())
+}
+
+/// The innermost book directory that holds `path`, `path` itself included.
+/// With `within`, only `within` and the directories under it are asked: a
+/// resolved caller path lies under its files root, and launch has refused a
+/// root inside a book. No caller path reaches any book's storage or default
+/// key file, not only the served book's (fa-1ws6).
+fn enclosing_book_dir<'a>(path: &'a Path, within: Option<&Path>) -> Option<&'a Path> {
+    path.ancestors()
+        .take_while(|dir| within.is_none_or(|root| dir.starts_with(root)))
+        .find(|dir| is_book_directory(dir))
+}
+
+/// The innermost book directory that holds `path` or one of its ancestors,
+/// `path` itself included. fad refuses a `--files-root` inside any book
+/// (fa-1ws6), as `--files` launch roots are.
+#[must_use]
+pub fn book_directory_holding(path: &Path) -> Option<PathBuf> {
+    enclosing_book_dir(path, None).map(Path::to_path_buf)
+}
+
+/// The most the key-file check reads. A key file is under 300 bytes; the
+/// loaders skip blank lines, so this leaves room for padding.
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Which key file the existing file `path` is, if it is one:
+/// - a book key file (`fa::BookKeys::load`): three lines of 64 hex
+///   characters and nothing else;
+/// - a principal or witness signing key (`fa principal key new`,
+///   `fa checkpoint witness-key`): one such line, in a file only its owner
+///   may read, as the loader requires. Group- or world-readable, it is taken
+///   for a digest.
+///
+/// Whatever it is named and wherever it lies, a key file is a secret, never
+/// host content (fa-1ws6). The file is opened without following a symlink
+/// and without blocking, then judged by the open handle, so a swap after
+/// resolution cannot make the check follow a link or wait on a pipe. At most
+/// `MAX_KEY_FILE_BYTES + 1` bytes are read.
+fn key_file_kind(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    crate::lease::apply_no_follow(&mut options);
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !lines
+        .iter()
+        .all(|line| line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    match lines.len() {
+        3 => Some("a book key file (three lines of 64 hex characters)"),
+        1 if owner_only(&meta) => {
+            Some("a signing key file (one line of 64 hex characters that only its owner may read)")
+        }
+        _ => None,
+    }
+}
+
+/// Whether only the file's owner may read or write it, as the key loaders
+/// require. Off unix there is no mode to ask, so every such file counts.
+#[cfg(unix)]
+fn owner_only(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o077 == 0
+}
+
+#[cfg(not(unix))]
+fn owner_only(_: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Refuse a resolved caller path, under the files root `root`, that lies
+/// inside any book directory or whose existing file is a key file (fa-1ws6).
+/// `shown` names the path as the caller spelled it.
+fn refuse_book_material(resolved: &Path, root: &Path, shown: &str) -> Result<(), String> {
+    if let Some(book) = enclosing_book_dir(resolved, Some(root)) {
+        return Err(format!(
+            "path `{shown}` lies inside the book directory `{}`; no book's storage or key file is a host file",
+            book.file_name().map_or_else(
+                || book.display().to_string(),
+                |name| name.to_string_lossy().into_owned()
+            )
+        ));
+    }
+    if let Some(kind) = key_file_kind(resolved) {
+        return Err(format!(
+            "`{shown}` is {kind}; a key file is never host content, so keep key files outside the files root"
+        ));
+    }
+    Ok(())
 }
 
 fn launch_files_root(path: PathBuf) -> Result<PathBuf, String> {
@@ -1209,7 +1385,7 @@ mod tests {
         let named = session().with_files(Some(base.clone())).unwrap();
         assert!(named.named_files().is_some());
         assert_eq!(named.named_files(), named.files());
-        let working = session().with_working_files(Some(base.clone())).unwrap();
+        let working = session().with_working_directory(Some(base.clone()));
         assert!(working.files().is_some());
         assert_eq!(working.named_files(), None);
         assert_eq!(session().with_files(None).unwrap().named_files(), None);
@@ -1320,6 +1496,234 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(inside.contains("inside the book directory"), "{inside}");
+    }
+
+    /// A fresh directory for one test, under the system temporary directory.
+    fn scratch_root(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "fa-authority-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("create scratch root");
+        std::fs::canonicalize(&base).expect("canonical scratch root")
+    }
+
+    /// What `BookKeys::save` writes: three lines of 64 hex characters.
+    const KEY_FILE: &str = "\
+0101010101010101010101010101010101010101010101010101010101010101
+0202020202020202020202020202020202020202020202020202020202020202
+0303030303030303030303030303030303030303030303030303030303030303
+";
+
+    /// A book directory as an opened book leaves it: a `store` holding the
+    /// store's root file, and the default key file.
+    fn plant_book(dir: &Path) {
+        std::fs::create_dir_all(dir.join("store")).expect("create book store");
+        std::fs::write(dir.join("store").join(STORE_ROOT_FILE), b"slot").expect("write root");
+        std::fs::write(dir.join("book.keys"), KEY_FILE).expect("write book keys");
+    }
+
+    /// Write `contents` to `path` with unix mode `mode`.
+    fn write_with_mode(path: &Path, contents: &str, mode: u32) {
+        std::fs::write(path, contents).expect("write file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set mode");
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+
+    /// fa-1ws6: with books under the files root, a session may name another
+    /// book's key file, or any file in its directory, through neither
+    /// resolver; nor a copy of a key file kept elsewhere under the root. A
+    /// launch root inside another book's directory is refused at launch.
+    #[test]
+    fn another_books_key_file_under_the_files_root_is_refused() {
+        let base = scratch_root("another-book");
+        let served = base.join("books").join("myco");
+        plant_book(&served);
+        let other = base.join("books").join("otherco");
+        plant_book(&other);
+        std::fs::write(other.join("notes.txt"), b"board minutes").expect("write notes");
+        std::fs::write(other.join("store").join("segment-0001"), b"pages").expect("write store");
+        std::fs::create_dir_all(other.join("attachments")).expect("create attachments");
+        std::fs::create_dir_all(base.join("keys")).expect("create keys dir");
+        std::fs::write(base.join("keys").join("otherco.keys"), KEY_FILE).expect("copy keys");
+        // A copy padded past 1 KiB with blank lines still loads as keys.
+        let padded = format!("{KEY_FILE}{}", "\n".repeat(4096));
+        std::fs::write(base.join("keys").join("padded.keys"), padded).expect("pad keys");
+        // A principal's signing key, as `fa principal key new --out` writes it.
+        let seed = format!("{}\n", "ab".repeat(32));
+        write_with_mode(&base.join("keys").join("approver.key"), &seed, 0o600);
+        std::fs::write(base.join("invoice.txt"), b"invoice").expect("write invoice");
+        let authority =
+            LaunchAuthority::new(served.clone(), None, "agent-7", LaunchProfile::Agent, &[])
+                .unwrap()
+                .with_files(Some(base.clone()))
+                .expect("a root that contains the books is allowed");
+        // Positive: an ordinary document beside the books, through both.
+        assert!(
+            authority
+                .resolve_in_files_root("invoice.txt", false)
+                .is_ok()
+        );
+        assert!(resolve_in_daemon_files_root(&base, &served, "invoice.txt", false).is_ok());
+        // Planted negatives: another book's key file, a file and a new file
+        // in its directory, a file of its storage, and a copy of its keys
+        // kept outside it. (Its `store` directory itself is refused already,
+        // as every directory is.)
+        const IN_BOOK: &str = "inside the book directory `otherco`";
+        const KEYS: &str = "is a book key file";
+        const SIGNING: &str = "is a signing key file";
+        for (raw, missing, reason) in [
+            ("books/otherco/book.keys", false, IN_BOOK),
+            ("books/otherco/notes.txt", false, IN_BOOK),
+            ("books/otherco/new.plan", true, IN_BOOK),
+            ("books/otherco/store/segment-0001", false, IN_BOOK),
+            ("keys/otherco.keys", false, KEYS),
+            ("keys/otherco.keys", true, KEYS),
+            ("keys/padded.keys", false, KEYS),
+            ("keys/approver.key", false, SIGNING),
+        ] {
+            let refused = authority.resolve_in_files_root(raw, missing).unwrap_err();
+            assert!(refused.contains(reason), "launch {raw}: {refused}");
+            let refused = resolve_in_daemon_files_root(&base, &served, raw, missing).unwrap_err();
+            assert!(refused.contains(reason), "daemon {raw}: {refused}");
+        }
+        for root in [other.clone(), other.join("attachments")] {
+            let refused =
+                LaunchAuthority::new(served.clone(), None, "agent-7", LaunchProfile::Agent, &[])
+                    .unwrap()
+                    .with_files(Some(root.clone()))
+                    .map(|_| ())
+                    .unwrap_err();
+            assert!(
+                refused.contains("inside the book directory"),
+                "{}: {refused}",
+                root.display()
+            );
+        }
+    }
+
+    /// fa-1ws6: `fa --token` takes the working directory as its files root.
+    /// Inside another book, or the served one, or gone, that refuses nothing
+    /// at launch: the session has no files root, and a host path is refused
+    /// with the reason. Outside every book it is the root, as before.
+    #[test]
+    fn a_working_directory_inside_a_book_withholds_host_files() {
+        let base = scratch_root("cwd");
+        let served = base.join("books").join("myco");
+        let other = base.join("books").join("otherco");
+        plant_book(&served);
+        plant_book(&other);
+        std::fs::create_dir_all(other.join("attachments")).expect("create attachments");
+        std::fs::write(base.join("invoice.txt"), b"invoice").expect("write invoice");
+        let session = |cwd: &Path| {
+            LaunchAuthority::new(served.clone(), None, "agent-7", LaunchProfile::Agent, &[])
+                .unwrap()
+                .with_working_directory(Some(cwd.to_path_buf()))
+        };
+        for (cwd, why) in [
+            (other.clone(), "lies inside the book directory"),
+            (other.join("attachments"), "lies inside the book directory"),
+            (served.clone(), "lies inside the book directory"),
+            (base.join("gone"), "cannot be a files root"),
+        ] {
+            let authority = session(&cwd);
+            assert_eq!(authority.files(), None, "{}", cwd.display());
+            let reason = authority.files_withheld().expect("the reason is kept");
+            assert!(reason.starts_with("the working directory"), "{reason}");
+            assert!(reason.contains(why), "{reason}");
+            assert!(reason.contains("reaches no host file"), "{reason}");
+            let refused = authority
+                .resolve_in_files_root("invoice.txt", false)
+                .unwrap_err();
+            assert_eq!(refused, reason);
+        }
+        let authority = session(&base);
+        assert!(authority.files().is_some());
+        assert_eq!(authority.files_withheld(), None);
+        assert!(
+            authority
+                .resolve_in_files_root("invoice.txt", false)
+                .is_ok()
+        );
+    }
+
+    /// fa-1ws6: only a real book directory and a file that holds exactly a
+    /// key file's contents are refused. Names that resemble them are not.
+    #[test]
+    fn a_name_that_only_resembles_a_book_is_admitted() {
+        let base = scratch_root("resembles");
+        let served = base.join("books").join("myco");
+        plant_book(&served);
+        // A directory named like the books, holding a key file's name.
+        std::fs::create_dir_all(base.join("books2")).expect("create books2");
+        std::fs::write(
+            base.join("books2").join("book.keys.txt"),
+            b"key ceremony notes",
+        )
+        .expect("write notes");
+        // A directory whose `store` is a file, not the book's store.
+        std::fs::create_dir_all(base.join("archive")).expect("create archive");
+        std::fs::write(base.join("archive").join("store"), b"shelf 4").expect("write store");
+        std::fs::write(base.join("archive").join("invoice.txt"), b"invoice")
+            .expect("write invoice");
+        // Hex that is not a key file: a fourth line, or one character short.
+        let four = format!("{KEY_FILE}{}\n", "04".repeat(32));
+        std::fs::write(base.join("archive").join("digests.txt"), four).expect("write digests");
+        let short = KEY_FILE.replacen("0101", "010", 1);
+        std::fs::write(base.join("archive").join("short.txt"), short).expect("write short");
+        // One 64-hex line that others may read is a digest, not a signing key.
+        let digest = format!("{}\n", "cd".repeat(32));
+        write_with_mode(&base.join("archive").join("digest.sha256"), &digest, 0o644);
+        // A shop's folder holding a `store` folder of photos: no store root
+        // file, so no book.
+        std::fs::create_dir_all(base.join("shop").join("store")).expect("create shop store");
+        std::fs::write(base.join("shop").join("store").join("photo.jpg"), b"jpeg")
+            .expect("write photo");
+        std::fs::write(base.join("shop").join("prices.txt"), b"prices").expect("write prices");
+        let authority =
+            LaunchAuthority::new(served.clone(), None, "agent-7", LaunchProfile::Agent, &[])
+                .unwrap()
+                .with_files(Some(base.clone()))
+                .expect("a root that contains the book is allowed");
+        for raw in [
+            "books2/book.keys.txt",
+            "archive/store",
+            "archive/invoice.txt",
+            "archive/digests.txt",
+            "archive/short.txt",
+            "archive/digest.sha256",
+            "shop/prices.txt",
+            "shop/store/photo.jpg",
+        ] {
+            let resolved = authority.resolve_in_files_root(raw, false);
+            assert!(resolved.is_ok(), "launch {raw}: {resolved:?}");
+            let resolved = resolve_in_daemon_files_root(&base, &served, raw, false);
+            assert!(resolved.is_ok(), "daemon {raw}: {resolved:?}");
+        }
+        assert!(
+            authority
+                .resolve_in_files_root("books2/new.plan", true)
+                .is_ok()
+        );
+        LaunchAuthority::new(served.clone(), None, "agent-7", LaunchProfile::Agent, &[])
+            .unwrap()
+            .with_files(Some(base.join("archive")))
+            .expect("a directory holding a file named store is no book");
+        LaunchAuthority::new(served, None, "agent-7", LaunchProfile::Agent, &[])
+            .unwrap()
+            .with_files(Some(base.join("shop")))
+            .expect("a directory holding a store folder without its root file is no book");
+        assert_eq!(book_directory_holding(&base.join("shop")), None);
     }
 
     #[test]

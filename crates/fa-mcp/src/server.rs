@@ -1354,7 +1354,7 @@ fn forbidden_tool_argument(
             return Some(StructuredError::forbidden_path(
                 argument,
                 format!(
-                    "{reason}; paths must stay within the launch --files root without `..`, symlinks, or absolute paths (fa-yha)"
+                    "{reason}; paths must stay within the launch --files root without `..`, symlinks, absolute paths, book directories or key files; keep key files outside the root (fa-yha, fa-1ws6)"
                 ),
             ));
         }

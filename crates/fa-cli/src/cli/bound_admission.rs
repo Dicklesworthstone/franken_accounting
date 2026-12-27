@@ -977,10 +977,13 @@ pub(super) fn confine_to_launch_files(
 ) -> Result<(), Fail> {
     let check_path = |argument: &str, value: &str, allow_missing_leaf: bool, fix: &str| {
         if authority.files().is_none() {
-            return Err(usage(
-                format!("{argument} cannot name a host filesystem path in a launch-bound request"),
-                fix,
-            ));
+            let message = match authority.files_withheld() {
+                Some(reason) => format!("{argument} cannot name a host filesystem path: {reason}"),
+                None => format!(
+                    "{argument} cannot name a host filesystem path in a launch-bound request"
+                ),
+            };
+            return Err(usage(message, fix));
         }
         authority
             .resolve_in_files_root(value, allow_missing_leaf)
@@ -990,7 +993,7 @@ pub(super) fn confine_to_launch_files(
                     format!(
                         "{argument} path `{value}` is outside the launch --files root: {reason}"
                     ),
-                    "paths must stay within the launch --files root without `..`, symlinks, or absolute paths (fa-yha)",
+                    "paths must stay within the launch --files root without `..`, symlinks, absolute paths, book directories or key files; keep key files outside the root (fa-yha, fa-1ws6)",
                 )
             })
     };
@@ -1065,7 +1068,7 @@ pub(super) fn admit_daemon_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Res
         .map_err(|reason| {
             usage(
                 format!("{argument} path `{value}` is outside the daemon --files-root: {reason}"),
-                "paths over fad must stay within the daemon --files-root without `..`, symlinks, or book-directory access (fa-udti)",
+                "paths over fad must stay within the daemon --files-root without `..`, symlinks, book directories or key files; keep key files outside the root (fa-udti, fa-1ws6)",
             )
         })
     };

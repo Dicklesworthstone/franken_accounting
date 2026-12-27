@@ -2589,7 +2589,11 @@ identity, grants, scope, expiry and revocation remain fixed, and independent
 approvals still apply. Plan output shows how to commit with the same token;
 single-entry and batch void plans retain their exact capability binding and
 idempotent retry behavior. File reads and writes remain confined to the caller's
-working directory or the daemon's configured file root.
+working directory or the daemon's configured file root. A working directory
+inside a book directory confines them to nothing: commands that name no host
+file still run, and one that names a host file is refused. A principal's own
+`--sign-key` or `--endorse-key` file is read as given, by the client; a
+command that fad answers refuses it.
 
 MCP retains its Agent/Preparer ceiling and rejects these operator tokens. Tokens
 whose operations fit that ceiling retain the restricted confirmation behavior
@@ -2665,7 +2669,18 @@ session to an issued identity. In the hosted workflow, `fad serve --mcp stdio
 --token` admits a scoped Agent to its draft and refuses a different branch,
 account or period. The allowed proposal reaches trunk only when an
 independent approver promotes it over the same daemon's socket. Host file
-arguments use the server process's filesystem access.
+arguments use the server process's filesystem access. Over the daemon socket
+they must lie under `fad serve --files-root`, which may not lie inside any
+book directory. A path inside a book directory (one whose `store/` holds the
+store's `manifest.root`) is refused. So is a file in a key file's format: a
+book key file's three lines of 64 hex characters, or a signing key's one such
+line in a file only its owner may read. A key file with other text added,
+or padded past 64 KiB, still passes, so keep key files outside the root. A
+further check compares device and inode numbers, to catch other spellings of
+the served book's directory and its `book.keys`; an explicit `--keys` file
+is kept out of the root when fad starts. That check does not exist off unix,
+and a network or FUSE mount that reports other device numbers for the same
+file escapes it. The directory and format checks apply on every platform.
 
 ### Embedded execution
 

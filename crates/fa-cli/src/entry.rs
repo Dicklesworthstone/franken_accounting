@@ -251,7 +251,7 @@ fn fa_with_token(
     // `fa` in (relative paths only, fa-yha's containment rule): the session
     // reads and writes no file the same OS user could not already reach.
     let authority = match LaunchAuthority::from_operator_token(dir.clone(), keys, &token)
-        .and_then(|authority| authority.with_working_files(std::env::current_dir().ok()))
+        .map(|authority| authority.with_working_directory(std::env::current_dir().ok()))
         .map(|authority| authority.with_token_file(token_file))
     {
         Ok(authority) => authority,
