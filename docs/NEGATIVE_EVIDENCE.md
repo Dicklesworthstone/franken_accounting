@@ -4541,3 +4541,38 @@ Prior git blobs retained for attribution:
 - `evidence/lab_campaign/genesis_lab_and_live.toml`: `5b860b4639df848177c078fe59a0b4cfbf349635`
 - `registries/evidence_artifacts.toml`: `244a65d8573bd5cee3f124c46056e3044c5a54a4`
 - `crates/fa/tests/cross_target_determinism.rs`: `29d8a1a8c6de22dbb06e0a9062971c6f6488ebbb`
+
+## 2026-12-27 — three certificate inputs and the totals root moved the genesis digests (fa-r8zg.4, fa-r8zg.54, fa-r8zg.55)
+
+`FA-ART-LAB-04` and `crates/fa/tests/cross_target_determinism.rs` have disagreed with
+their pins on `main` since 2026-12-22, when 1 and 4 below were committed; 2 and 3 followed.
+Four changes explain every digest that moved:
+
+1. **`6fc8e81db`:** the `RuleNoEntry = 68` label in `crates/fa-model/src/symbols.rs`. A
+   book's genesis records the digest of the compiled symbol table, and every report
+   certificate and checkpoint covers that record.
+2. **`fa-r8zg.54`:** `engagement-draw` in two `sod_rules` rows of
+   `registries/entry_classes.toml`, which every report certificate binds byte for byte.
+3. **`fa-r8zg.4`:** the asupersync, FrankenGraphDB and FastMCP revisions in
+   `franken-stack.lock`, bound the same way.
+4. **`fa-r8zg.55`:** a checkpoint commits `totals_index_root` (body minor 1). Only the
+   evidence bundle carries the checkpoint, so only `bundle` moved for this reason.
+
+Attribution, on x86_64: the tree of `c740c9857` with 1, 2 and 3 put back and the totals root
+switched off passes both tests with their previous pins, `bundle` `cd663219…` included
+(run of 2026-12-27, 05:11 to 05:58 UTC). With 1 to 3 put back
+and the totals root left on, all 36 `FA-ART-LAB-04` hashes and the three report
+certificates return and only `bundle` differs. 1, 2 and 3 were not separated from each
+other on this tree; on the tree before 2 and 3, putting back 1 and switching off the totals
+root was enough for both tests.
+
+Unchanged in `cross_target_determinism`: the register fold, the trial balance, balance sheet
+and income statement bytes, the arithmetic, allocation and FX vectors and the planted encoding
+negative. Unchanged in `FA-ART-LAB-04`: the seed manifest, 36 schedules, one interleaving and
+the four live-vs-lab comparisons, which the test makes before it reads its pins. aarch64
+remains unrun.
+
+Prior git blobs:
+- `evidence/lab_campaign/genesis_lab_and_live.toml`: `199895dfe06bc7dff302cadbb7d5707359830285`
+- `registries/evidence_artifacts.toml`: `02b7b16853b78425afcf7e955fc718db4e1fd24d`
+- `crates/fa/tests/cross_target_determinism.rs`: `822367d0ea60119e6beb579024dcc55e1f0b7cdd`

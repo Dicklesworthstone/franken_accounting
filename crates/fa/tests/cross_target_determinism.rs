@@ -938,9 +938,28 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     // 3d8306edbc4ff638ab39a4052a306277f8ba7b08cc33f9f999aca0cf7e0392b5
     // Measured live on x86_64 (`vmi1264463`, `j-30158497307952673`); aarch64
     // cross-target qualification remains separate. See docs/NEGATIVE_EVIDENCE.md.
+    // GOLDEN-CHANGE: four changes since f2223c9e moved the three report
+    // certificate digests and the `.fab` bundle digest:
+    //   1. `6fc8e81db`: the `RuleNoEntry = 68` label in the symbol table that a
+    //      book's genesis commits to.
+    //   2. fa-r8zg.54: `engagement-draw` in two `sod_rules` rows of
+    //      `registries/entry_classes.toml` (hashed by `REPORT_REGISTRIES`).
+    //   3. fa-r8zg.4: three foundation revisions in `franken-stack.lock` (hashed
+    //      by `REPORT_REGISTRIES`).
+    //   4. fa-r8zg.55: a checkpoint commits `totals_index_root`; only the bundle
+    //      carries the checkpoint.
+    // The same tree with 1 to 3 put back and the totals root switched off
+    // computes all previous pins, the bundle's included.
+    // Prior fixture blob: 822367d0ea60119e6beb579024dcc55e1f0b7cdd.
+    // Prior f2223c9e tb_cert / bs_cert / is_cert / bundle:
+    // a363576ef9441e404ab4db3fe925e95b095df04d0d25ffb17b410f4f2b04b535
+    // c946f01f030a9fcda35a530aaf114614662f875bb0219b2a9325cca794c09f68
+    // 04dca3a73cef17a13cf117bf317eb83dbec261d504360cb687e64e974fc847cf
+    // cd6632191d4a7fca9d3f103de84404e4b35257debe62828dd693754f13996b9f
+    // Measured on x86_64; aarch64 remains unrun. See docs/NEGATIVE_EVIDENCE.md.
     assert_eq!(
         hex32(&book_run_1.tb_cert_digest),
-        "a363576ef9441e404ab4db3fe925e95b095df04d0d25ffb17b410f4f2b04b535",
+        "84ac03780bc7c73841659e04cd63956bfbdc4e3e9548f9058806476bb365a7bb",
         "trial balance certificate digest drifted on {}",
         std::env::consts::ARCH
     );
@@ -952,7 +971,7 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     );
     assert_eq!(
         hex32(&book_run_1.bs_cert_digest),
-        "c946f01f030a9fcda35a530aaf114614662f875bb0219b2a9325cca794c09f68",
+        "147a4f49d4dd813671a32546b86bde145faeef8280f768e50503c8bfb6060526",
         "balance sheet certificate digest drifted on {}",
         std::env::consts::ARCH
     );
@@ -964,13 +983,13 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     );
     assert_eq!(
         hex32(&book_run_1.is_cert_digest),
-        "04dca3a73cef17a13cf117bf317eb83dbec261d504360cb687e64e974fc847cf",
+        "eb5fc4303156cf45b73c8f5bd3503bb4c9b2ddbba934564386111f5ee2bfcade",
         "income statement certificate digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.bundle_digest),
-        "cd6632191d4a7fca9d3f103de84404e4b35257debe62828dd693754f13996b9f",
+        "23d163d185e5bcad82d2c17d4f615f2e0bec34173735e2673620a626e9afbc3e",
         "evidence bundle (.fab) digest drifted on {}",
         std::env::consts::ARCH
     );
