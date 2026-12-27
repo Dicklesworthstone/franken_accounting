@@ -378,10 +378,77 @@ impl History {
         Ok(())
     }
 
-    pub(super) fn select(
-        &self,
+    /// The selection a report folds. A company (fa-ci14) is declared by the
+    /// book's genesis, which no journal control repeats. The verifier takes
+    /// the companies from the certificate-bound Book parameters, which only
+    /// the functional transport carries. It does not prove them against the
+    /// genesis registration (`BOOK_PARAMETERS_SOURCE`); it refuses a leg
+    /// that names a company they do not declare.
+    pub(super) fn selection(
+        &mut self,
+        book: &[u8; 16],
         selection: &Selection,
+        parameters: Option<&[u8]>,
     ) -> Result<VerifiedDimensionSelection, ReportError> {
+        if selection.dimension == "legal_entity" {
+            let parameters = parameters.ok_or_else(|| {
+                failed(
+                    "supported_report",
+                    "a company selection is verified against the Book parameters, which only the functional report bundle carries",
+                )
+            })?;
+            let parameters = super::functional::BookParameters::read(parameters, book)?;
+            self.declare_companies(book, &parameters.entities)?;
+        }
+        self.select(selection)
+    }
+
+    /// A company selection needs at least two companies: with one, a leg
+    /// may name none.
+    fn declare_companies(
+        &mut self,
+        book: &[u8; 16],
+        entities: &BTreeMap<u128, String>,
+    ) -> Result<(), ReportError> {
+        if entities.len() < 2 {
+            return Err(failed(
+                "dimension_history",
+                "a company selection requires a book that declares several companies",
+            ));
+        }
+        if self.book.is_some_and(|known| known != *book) {
+            return Err(failed(
+                "dimension_history",
+                "dimension controls cross book namespaces",
+            ));
+        }
+        for (identity, code) in entities {
+            if *identity != value_vid(book, "legal_entity", code)
+                || self.identities.insert(*identity, 1).is_some()
+            {
+                return Err(failed(
+                    "dimension_history",
+                    "a company's identity is not its derived dimension value, or another value holds it",
+                ));
+            }
+            self.values
+                .entry("legal_entity".to_string())
+                .or_default()
+                .insert(
+                    code.clone(),
+                    Value {
+                        name: String::new(),
+                        parent: None,
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                );
+        }
+        self.book = Some(*book);
+        Ok(())
+    }
+
+    fn select(&self, selection: &Selection) -> Result<VerifiedDimensionSelection, ReportError> {
         let values = self.values.get(&selection.dimension).ok_or_else(|| {
             failed(
                 "dimension_history",
@@ -481,8 +548,14 @@ impl<'a> LegFilter<'a> {
         selection: &VerifiedDimensionSelection,
         history: &'a History,
     ) -> Result<Self, ReportError> {
-        let dimension = selector_dimension_id(&selection.dimension)
-            .ok_or_else(|| failed("dimension_history", "unknown selected dimension"))?;
+        // A report also selects a company (1), whose values the Book
+        // parameters declare (`History::declare_companies`, fa-ci14).
+        let dimension = if selection.dimension == "legal_entity" {
+            Some(1)
+        } else {
+            selector_dimension_id(&selection.dimension)
+        }
+        .ok_or_else(|| failed("dimension_history", "unknown selected dimension"))?;
         let values = selection
             .values
             .iter()
@@ -569,7 +642,10 @@ pub(super) fn selected_legs(
             // selected subtree. Otherwise a forged tag could disappear into
             // an apparently empty filtered report. Entity and party tags
             // belong to their separate metadata profiles.
-            if matches!(kind, 2..=9 | 13..=17) || (kind == 12 && filter.dimension == 12) {
+            if matches!(kind, 2..=9 | 13..=17)
+                || (kind == 12 && filter.dimension == 12)
+                || (kind == 1 && filter.dimension == 1)
+            {
                 if filter.declared.get(&value) != Some(&kind) {
                     return Err(failed(
                         "dimension_tags",

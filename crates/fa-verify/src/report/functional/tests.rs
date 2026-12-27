@@ -691,7 +691,7 @@ fn replay_registry_dimension_fixture(
     let dimension = cert
         .dimension
         .as_ref()
-        .map(|selection| dimension_history.select(selection))
+        .map(|selection| dimension_history.selection(&BOOK, selection, Some(spec)))
         .transpose()?;
     replay(
         &cert,

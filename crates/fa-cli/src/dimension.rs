@@ -708,7 +708,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// certificate (native v8 or functional v13) that `fa replay` re-executes.
 /// Only the plain stock, activity and as-of selections.
 pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const TB: &str = "fa tb ((--period <code>)... | --fiscal-year N) --dimension <dimension|party>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension|party>=<value> [--functional] (note: party and analytic dimensions close with their nominal account; for a closed year's per-party or 1099-style totals, pass --activity over the year's operating/fiscal periods so Closing entries are excluded)";
+    const TB: &str = "fa tb ((--period <code>)... | --fiscal-year N) --dimension <dimension|party|legal_entity>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension|party|legal_entity>=<value> [--functional] (note: party and analytic dimensions close with their nominal account; for a closed year's per-party or 1099-style totals, pass --activity over the year's operating/fiscal periods so Closing entries are excluded)";
     for flag in [
         "--root",
         "--branch",
@@ -755,7 +755,14 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             TB,
         ));
     };
-    if dimension != fa_model::PARTY_DIMENSION_CODE {
+    // The company is the legal-entity dimension, named as --entity names it.
+    let dimension = if dimension == "entity" {
+        fa_model::LEGAL_ENTITY_DIMENSION_CODE
+    } else {
+        dimension
+    };
+    let company = dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE;
+    if dimension != fa_model::PARTY_DIMENSION_CODE && !company {
         registered(dimension, TB)?;
     }
     let as_of = if let Some(date) = args.flag("--as-of") {

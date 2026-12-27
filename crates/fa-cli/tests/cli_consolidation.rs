@@ -1101,3 +1101,368 @@ fn posting_an_fx_intercompany_pair_keeps_every_period_consolidatable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `fa tb --dimension legal_entity=<code>` (or `entity=`) folds one company
+/// of a book with several, and its totals balance; a code the book does not
+/// declare is refused naming the companies. The company's report is one
+/// certificate the book replays, and its functional report verifies offline
+/// with the real `fa-verify` (fa-ci14).
+#[test]
+fn one_companys_trial_balance_is_selected_balances_and_verifies_offline() {
+    let dir = temporary_dir();
+    let book = dir.join("companies-book");
+    ok_data(
+        &dir,
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Two companies",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Sub",
+        ],
+    );
+    let chart = write_file(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+{"code":"6000","name":"Operating Expense","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok_data(&dir, &book, &["chart", "import", &chart]);
+    ok_data(&dir, &book, &["period", "create", "--fiscal-year", "2026"]);
+    ok_data(&dir, &book, &["period", "open", "FY2026-P03"]);
+    let support = write_file(&dir, "support.txt", "Capital and rent support");
+    let evidence = ok_data(
+        &dir,
+        &book,
+        &[
+            "document",
+            "add",
+            &support,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(&evidence, "oid").to_string();
+    let capital = write_file(
+        &dir,
+        "capital.json",
+        r#"{"idempotency_key":"capital","effective_date":"2026-03-02","description":"Capital","legs":[
+{"side":"debit","account":"1000","amount":"500.00 USD","entity":"P"},
+{"side":"credit","account":"3000","amount":"500.00 USD","entity":"P"},
+{"side":"debit","account":"1000","amount":"300.00 USD","entity":"S"},
+{"side":"credit","account":"3000","amount":"300.00 USD","entity":"S"}]}"#,
+    );
+    ok_data(
+        &dir,
+        &book,
+        &["post", "--intent", &capital, "--evidence", &evidence],
+    );
+    let rent = write_file(
+        &dir,
+        "rent.json",
+        r#"{"idempotency_key":"rent","effective_date":"2026-03-20","description":"Sub's rent","legs":[
+{"side":"debit","account":"6000","amount":"40.00 USD","entity":"S"},
+{"side":"credit","account":"1000","amount":"40.00 USD","entity":"S"}]}"#,
+    );
+    ok_data(
+        &dir,
+        &book,
+        &["post", "--intent", &rent, "--evidence", &evidence],
+    );
+
+    let moved = |data: &Json| -> Vec<(String, String, String)> {
+        rows(data, "rows")
+            .iter()
+            .filter(|row| text(row, "debits") != "0.00 USD" || text(row, "credits") != "0.00 USD")
+            .map(|row| {
+                (
+                    text(row, "code").to_string(),
+                    text(row, "debits").to_string(),
+                    text(row, "credits").to_string(),
+                )
+            })
+            .collect()
+    };
+    let owned = |code: &str, debits: &str, credits: &str| {
+        (code.to_string(), debits.to_string(), credits.to_string())
+    };
+    let sub = ok_data(
+        &dir,
+        &book,
+        &[
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--dimension",
+            "legal_entity=S",
+        ],
+    );
+    assert_eq!(
+        moved(&sub),
+        vec![
+            owned("1000", "300.00 USD", "40.00 USD"),
+            owned("3000", "0.00 USD", "300.00 USD"),
+            owned("6000", "40.00 USD", "0.00 USD"),
+        ]
+    );
+    assert_eq!(sub.get("balanced"), Some(&Json::Bool(true)));
+    let selected = sub.get("dimension").expect("dimension");
+    assert_eq!(
+        (text(selected, "dimension"), text(selected, "value")),
+        ("legal_entity", "S")
+    );
+    let parent = ok_data(
+        &dir,
+        &book,
+        &["tb", "--period", "FY2026-P03", "--dimension", "entity=P"],
+    );
+    assert_eq!(
+        moved(&parent),
+        vec![
+            owned("1000", "500.00 USD", "0.00 USD"),
+            owned("3000", "0.00 USD", "500.00 USD"),
+        ]
+    );
+    assert_eq!(parent.get("balanced"), Some(&Json::Bool(true)));
+
+    // The functional report keeps each cell's company: only S's here.
+    let functional = ok_data(
+        &dir,
+        &book,
+        &[
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--functional",
+            "--dimension",
+            "legal_entity=S",
+        ],
+    );
+    let cells = rows(&functional, "rows");
+    assert!(!cells.is_empty(), "{functional:?}");
+    assert!(
+        cells.iter().all(|cell| text(cell, "entity") == "S"),
+        "{functional:?}"
+    );
+
+    let (code, stdout, stderr) = run_fa(
+        &dir,
+        &book,
+        &[
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--dimension",
+            "legal_entity=X",
+        ],
+    );
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("companies at"),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("P, S"),
+        "{stdout}{stderr}"
+    );
+
+    // One company's report is one certificate, which the book replays.
+    let events = |args: &[&str]| -> Vec<Json> {
+        let (code, stdout, stderr) = run_fa(&dir, &book, args);
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert_eq!(code, 0, "fa {args:?} failed:\n{stdout}");
+        stdout
+            .lines()
+            .map(|line| json::parse(line).expect("valid json line"))
+            .collect()
+    };
+    let certified = |args: &[&str]| -> (Json, String, Vec<u8>) {
+        let events = events(args);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(text(&events[1], "event"), "report_certificate");
+        let certificate = events[1].get("data").expect("certificate data");
+        let hex = text(certificate, "bytes");
+        let bytes = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        (
+            events[0].get("data").expect("report data").clone(),
+            format!("C:{}", text(certificate, "oid")),
+            bytes,
+        )
+    };
+    let replayed = |locator: &str| -> Json {
+        events(&["replay", locator])[0]
+            .get("data")
+            .expect("replayed data")
+            .clone()
+    };
+    let (native, native_locator, _) = certified(&[
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--dimension",
+        "legal_entity=S",
+        "--certify",
+    ]);
+    assert_eq!(moved(&native), moved(&sub));
+    assert_eq!(native.get("balanced"), Some(&Json::Bool(true)));
+    assert_eq!(replayed(&native_locator), native);
+    let (functional, functional_locator, functional_bytes) = certified(&[
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--functional",
+        "--dimension",
+        "entity=S",
+        "--certify",
+    ]);
+    assert!(
+        rows(&functional, "rows")
+            .iter()
+            .all(|cell| text(cell, "entity") == "S"),
+        "{functional:?}"
+    );
+    assert_eq!(replayed(&functional_locator), functional);
+
+    let cp = ok_data(&dir, &book, &["checkpoint", "create", "--grant", "witness"]);
+    let state_oid = text(&cp, "oid").to_string();
+    // The native transport carries no Book parameters, so the companies
+    // cannot be rebuilt from it; the refusal names the functional report.
+    let (code, stdout, stderr) = run_fa(
+        &dir,
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &native_locator,
+            "--state",
+            &state_oid,
+        ],
+    );
+    assert_eq!(code, 3, "{stdout}{stderr}");
+    let refused = format!("{stdout}{stderr}");
+    assert!(
+        refused.contains("only the functional report bundle carries"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("fa tb --functional --dimension legal_entity=S --certify"),
+        "{refused}"
+    );
+
+    let signed = ok_data(
+        &dir,
+        &book,
+        &["proof", "signed-checkpoint", "--state", &state_oid],
+    );
+    let trusted_key = text(&signed, "checkpoint_public_key").to_string();
+    let cp_hex = text(&signed, "bytes");
+    let cp_bytes: Vec<u8> = (0..cp_hex.len() / 2)
+        .map(|i| u8::from_str_radix(&cp_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let cp_path = dir.join("company.checkpoint");
+    std::fs::write(&cp_path, &cp_bytes).unwrap();
+    let fab = dir.join("company.fab").display().to_string();
+    let receipt = dir.join("company.receipt").display().to_string();
+    ok_data(
+        &dir,
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &functional_locator,
+            "--state",
+            &state_oid,
+            "--out",
+            &fab,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let expect_digest = fa_verify::blake3::hex(
+        fa::ReportArtifact::decode(&functional_bytes)
+            .expect("decode certificate")
+            .digest(),
+    );
+    let verify = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .current_dir(&dir)
+        .args([
+            "report",
+            &fab,
+            "--key",
+            &trusted_key,
+            "--checkpoint",
+            cp_path.to_str().unwrap(),
+            "--receipt",
+            &receipt,
+            "--expect",
+            &expect_digest,
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify report");
+    let v_out = String::from_utf8_lossy(&verify.stdout);
+    let v_err = String::from_utf8_lossy(&verify.stderr);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "fa-verify report failed: stdout={v_out} stderr={v_err}"
+    );
+    assert!(
+        v_out.contains("\"verdict\":\"verified\""),
+        "expected verified verdict: {v_out}"
+    );
+    assert!(
+        v_out.contains("certificate_bound_book_parameters"),
+        "the companies come from the Book parameters: {v_out}"
+    );
+
+    // A later posting by P leaves S's certificates current; one by S
+    // supersedes both.
+    let status = |locator: &str| -> String {
+        text(
+            &ok_data(&dir, &book, &["certificate", "status", locator]),
+            "status",
+        )
+        .to_string()
+    };
+    for (key, company, expected) in [
+        ("parent-rent", "P", "Current"),
+        ("sub-rent", "S", "SupersededBy"),
+    ] {
+        let rent = write_file(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"2026-03-25","description":"Later rent","legs":[
+{{"side":"debit","account":"6000","amount":"10.00 USD","entity":"{company}"}},
+{{"side":"credit","account":"1000","amount":"10.00 USD","entity":"{company}"}}]}}"#
+            ),
+        );
+        ok_data(
+            &dir,
+            &book,
+            &["post", "--intent", &rent, "--evidence", &evidence],
+        );
+        for locator in [&native_locator, &functional_locator] {
+            assert_eq!(
+                status(locator),
+                expected,
+                "{locator} after {company}'s rent"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

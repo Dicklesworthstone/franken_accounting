@@ -376,7 +376,8 @@ impl ReportSelection {
                 selection.is_canonical()
                     && (!self.uses_functional_valuations()
                         || crate::functional_trial_balance::supported_selection(selection))
-                    && fa_model::dimension_kind(dimension).is_some()
+                    && (fa_model::dimension_kind(dimension).is_some()
+                        || dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE)
                     && !value.is_empty()
                     && value.len() <= fa_model::rea::MAX_REA_CODE_BYTES
             }
@@ -491,13 +492,17 @@ impl ReportSelection {
         }
     }
 
-    /// The registered dimension whose values a dimension-filtered report
-    /// binds as one more native input.
-    fn bound_dimension(&self) -> Option<fa_model::DimensionKind> {
+    /// The dimension id whose values a dimension-filtered report binds as
+    /// one more native input: a registered kind's, or the company's.
+    fn bound_dimension_id(&self) -> Option<u32> {
         match self {
             Self::DimensionTrialBalance { dimension, .. }
             | Self::FunctionalDimensionTrialBalance { dimension, .. } => {
-                fa_model::dimension_kind(dimension)
+                if dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE {
+                    Some(fa_model::LEGAL_ENTITY_DIMENSION)
+                } else {
+                    fa_model::dimension_kind(dimension).map(|kind| kind.id)
+                }
             }
             _ => None,
         }
@@ -1696,13 +1701,13 @@ fn statements(at: CommitSeq, selection: &ReportSelection) -> Vec<String> {
             at.0
         ));
     }
-    if let Some(kind) = selection.bound_dimension() {
+    if let Some(id) = selection.bound_dimension_id() {
         // Only the selected dimension's values: their declared parents decide
-        // which tagged legs the report folds. Party and legal-entity values
-        // carry other dimension ids and stay out of the closure.
+        // which tagged legs the report folds. A company selection binds the
+        // company values; party values carry another id and stay out.
         statements.push(format!(
             "MATCH (n:DimensionValue) FOR SYSTEM_TIME AS OF SEQ {} WHERE n.dimension_id = {} RETURN n,n._fa_payload,n.dimension_id ORDER BY n",
-            at.0, kind.id
+            at.0, id
         ));
     }
     if let ReportSelection::CustomStatement(selected) = selection {
@@ -1785,7 +1790,7 @@ fn input_snapshot(at: CommitSeq, selection: &ReportSelection, index: usize) -> C
     if let ReportSelection::CustomStatement(selected) = selection {
         let custom_offset = INPUTS.len()
             + usize::from(selection.uses_functional_valuations())
-            + usize::from(selection.bound_dimension().is_some());
+            + usize::from(selection.bound_dimension_id().is_some());
         if index == custom_offset + 1 || index == custom_offset + 2 {
             return selected.activated_at;
         }
@@ -2198,7 +2203,7 @@ impl ReportCertificate {
             let journal_leaves = r.u64("journal leaves")?;
             let required_inputs = INPUTS.len()
                 + usize::from(selection.uses_functional_valuations())
-                + usize::from(selection.bound_dimension().is_some())
+                + usize::from(selection.bound_dimension_id().is_some())
                 + CUSTOM_STATEMENT_INPUTS
                     * usize::from(matches!(selection, ReportSelection::CustomStatement(_)));
             let count = r.count(required_inputs + 4, "native inputs")?;
@@ -2908,7 +2913,7 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             book.symbols.clone(),
             policy(),
         )? {
-            let extra = if certificate.selection.bound_dimension().is_some() {
+            let extra = if certificate.selection.bound_dimension_id().is_some() {
                 "dimension values"
             } else {
                 "Rate documents"
@@ -3196,6 +3201,19 @@ pub(crate) fn status<V: Vfs + Clone>(
     // A value created under the reported one since joins what a rerun at
     // HEAD folds: its creation and later legs tagged with it are relevant.
     let dimension_report = match &report {
+        // A company has no descendants, and the genesis declaration naming
+        // it never changes: the certified selection itself decides.
+        ReportOutput::DimensionTrialBalance(tagged)
+            if tagged.dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE =>
+        {
+            None
+        }
+        ReportOutput::FunctionalDimensionTrialBalance(tagged)
+            if tagged.dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE =>
+        {
+            fa_journal::verify_entry_history(db, cx, book, Some(head))?;
+            None
+        }
         ReportOutput::DimensionTrialBalance(tagged) => {
             let Some(kind) = fa_model::dimension_kind(&tagged.dimension) else {
                 return Ok(Err(invalid("the certified dimension is not registered")));

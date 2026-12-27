@@ -2747,12 +2747,24 @@ fn render_trial_balance_inner(
             ));
         }
         if let Some(dimension) = dimension {
-            out.line(format!(
-                "only legs tagged {} {} ({}); the other legs of their entries are left out, so the totals need not balance",
-                dimension.dimension,
-                dimension.value,
-                dimension.values.join(", ")
-            ));
+            if dimension.dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE {
+                out.line(format!(
+                    "only the legs of company {}; every entry balances within each company, so unlike an analytic slice these totals {}",
+                    dimension.value,
+                    if tb.is_balanced() {
+                        "balance"
+                    } else {
+                        "should balance, and do not: run fa verify"
+                    }
+                ));
+            } else {
+                out.line(format!(
+                    "only legs tagged {} {} ({}); the other legs of their entries are left out, so the totals need not balance",
+                    dimension.dimension,
+                    dimension.value,
+                    dimension.values.join(", ")
+                ));
+            }
         }
         out.line(out.style().header(&format!(
             "{:<10} {:<28} {:>22} {:>22} {:>22} {:>22}",

@@ -645,6 +645,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "certify fa tb (optionally --functional or --dimension kind=value), fa statement (optionally --functional), fa consolidate (optionally --functional), fa open-items or fa explain balance report, then produce its C:<oid> against a checkpoint covering its sequence and any retained time frontier",
             )));
         }
+        if let crate::ReportSelection::DimensionTrialBalance {
+            dimension, value, ..
+        } = &certificate.selection
+            && dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE
+        {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_notary::code::SCOPE_UNSUPPORTED,
+                fa_journal::exit::REFUSAL,
+                "a company's native trial balance has no portable profile: the verifier rebuilds the companies from the Book parameters, which only the functional report bundle carries",
+                "plan §13.3, bead fa-ci14 (an offline company selection is checked against the certificate-bound Book parameters)",
+                format!(
+                    "run fa tb --functional --dimension legal_entity={value} --certify with this certificate's --period or --as-of, and produce that C:<oid>; fa replay reproduces the native certificate in the book"
+                ),
+            )));
+        }
         if (consolidation
             || matches!(
                 &certificate.selection,

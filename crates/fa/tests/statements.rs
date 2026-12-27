@@ -95,6 +95,11 @@ impl Fixture {
     }
 
     fn at(seed: u8, directory: Option<&Path>) -> Self {
+        Self::declaring(seed, directory, &[])
+    }
+
+    /// The same book declaring `companies`, each in the base currency.
+    fn declaring(seed: u8, directory: Option<&Path>, companies: &[&str]) -> Self {
         let units = UnitRegistry::embedded().unwrap();
         let usd = units.lookup("USD").unwrap();
         let jpy = units.lookup("JPY").unwrap();
@@ -105,7 +110,14 @@ impl Fixture {
             base_unit: usd,
             calendar: FiscalCalendar::monthly("statement-calendar", 1, 1).unwrap(),
             time_zone_policy: None,
-            entities: Vec::new(),
+            entities: companies
+                .iter()
+                .map(|code| fa_journal::LegalEntitySpec {
+                    code: (*code).into(),
+                    name: format!("{code} company"),
+                    functional_unit: usd,
+                })
+                .collect(),
             opening_date: None,
         };
         let keys = BookKeys::for_development(seed);
@@ -183,6 +195,46 @@ impl Fixture {
                 Amount::new(unit, amount),
             ),
         ]
+    }
+
+    /// `legs` with every leg in company `code`.
+    fn in_company(&self, code: &str, mut legs: Vec<LegPayload>) -> Vec<LegPayload> {
+        let value = fa_model::entity_value_vid(self.book.context().book_id, code);
+        for leg in &mut legs {
+            leg.dimension_set = vec![(fa_model::LEGAL_ENTITY_DIMENSION, value)];
+        }
+        legs
+    }
+
+    /// Post `amount` USD from `accounts.1` to `accounts.0` in company `code`.
+    fn company_transfer(
+        &mut self,
+        code: &str,
+        date: DateDay,
+        key: &[u8],
+        accounts: (&str, &str),
+        amount: i128,
+    ) -> Posted {
+        let legs = self.in_company(code, self.legs(self.usd, accounts, amount));
+        let proposal = self.proposal(date, key, EntryClass::ORIGINAL, legs);
+        self.commit(proposal)
+    }
+
+    /// Company `code`'s stock trial balance through January at `at`.
+    fn company_tb(
+        &self,
+        code: &str,
+        at: CommitSeq,
+    ) -> Result<fa::dimension::DimensionTrialBalance, fa_journal::Refusal> {
+        self.book
+            .dimension_trial_balance(
+                &fa::TrialBalanceSelection::Periods(vec![JANUARY.into()]),
+                Some(at),
+                "legal_entity",
+                code,
+                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            )
+            .unwrap()
     }
 
     fn proposal(
@@ -289,6 +341,142 @@ impl Fixture {
         );
         self.commit(proposal)
     }
+}
+
+/// The nonzero rows of a trial balance as (account, unit, debits, credits).
+fn moved(tb: &fa_registers::TrialBalance) -> Vec<(String, u32, i128, i128)> {
+    tb.rows
+        .iter()
+        .filter(|row| row.debits != 0 || row.credits != 0)
+        .map(|row| (row.code.clone(), row.unit_id, row.debits, row.credits))
+        .collect()
+}
+
+/// One company's trial balance folds exactly its own legs at each prefix and
+/// balances, and the two companies' rows add up to the whole book's (fa-ci14).
+#[test]
+fn a_company_trial_balance_folds_only_its_own_legs_at_every_prefix() {
+    let mut f = Fixture::declaring(0xC1, None, &["MAIN", "WEST"]);
+    let usd = f.usd.0;
+    f.company_transfer(
+        "WEST",
+        day(2026, 1, 5),
+        b"west-sale",
+        ("1000", "4000"),
+        30_000,
+    );
+    f.company_transfer(
+        "MAIN",
+        day(2026, 1, 6),
+        b"main-capital",
+        ("1000", "3000"),
+        100_000,
+    );
+    let first = book_head(&f.book);
+    f.company_transfer(
+        "WEST",
+        day(2026, 1, 20),
+        b"west-rent",
+        ("6000", "1000"),
+        12_000,
+    );
+    let second = book_head(&f.book);
+
+    let west = f.company_tb("WEST", first).unwrap();
+    assert_eq!(
+        (
+            west.dimension.as_str(),
+            west.value.as_str(),
+            west.values.clone()
+        ),
+        ("legal_entity", "WEST", vec!["WEST".to_string()])
+    );
+    assert_eq!(
+        moved(&west.trial_balance),
+        vec![
+            ("1000".into(), usd, 30_000, 0),
+            ("4000".into(), usd, 0, 30_000)
+        ]
+    );
+    assert!(west.trial_balance.is_balanced());
+    let west = f.company_tb("WEST", second).unwrap();
+    assert_eq!(
+        moved(&west.trial_balance),
+        vec![
+            ("1000".into(), usd, 30_000, 12_000),
+            ("4000".into(), usd, 0, 30_000),
+            ("6000".into(), usd, 12_000, 0)
+        ]
+    );
+    assert!(west.trial_balance.is_balanced());
+    for at in [first, second] {
+        let main = f.company_tb("MAIN", at).unwrap();
+        assert_eq!(
+            moved(&main.trial_balance),
+            vec![
+                ("1000".into(), usd, 100_000, 0),
+                ("3000".into(), usd, 0, 100_000)
+            ]
+        );
+        assert!(main.trial_balance.is_balanced());
+    }
+
+    // The companies partition the book: their cells add up to its cells.
+    let mut sum: std::collections::BTreeMap<(String, u32), (i128, i128)> = Default::default();
+    for code in ["MAIN", "WEST"] {
+        for (account, unit, debits, credits) in
+            moved(&f.company_tb(code, second).unwrap().trial_balance)
+        {
+            let cell = sum.entry((account, unit)).or_default();
+            cell.0 += debits;
+            cell.1 += credits;
+        }
+    }
+    let whole = f
+        .book
+        .trial_balance_at(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            &[JANUARY.to_string()],
+            Some(second),
+        )
+        .unwrap()
+        .unwrap();
+    let whole: std::collections::BTreeMap<_, _> = moved(&whole)
+        .into_iter()
+        .map(|(account, unit, debits, credits)| ((account, unit), (debits, credits)))
+        .collect();
+    assert_eq!(sum, whole);
+}
+
+/// Where one company cannot be selected, the refusal says what folds instead.
+#[test]
+fn a_company_selection_names_what_folds_when_it_cannot_select() {
+    let several = Fixture::declaring(0xC2, None, &["MAIN", "WEST"]);
+    let refused = several
+        .company_tb("EAST", book_head(&several.book))
+        .unwrap_err();
+    assert_eq!(
+        (refused.code, refused.exit),
+        ("FA-REF-100", 2),
+        "{refused:?}"
+    );
+    assert!(refused.message.contains("MAIN, WEST"), "{refused:?}");
+
+    let one = Fixture::declaring(0xC3, None, &["MAIN"]);
+    let refused = one.company_tb("MAIN", book_head(&one.book)).unwrap_err();
+    assert!(
+        refused.message.contains("one company, `MAIN`"),
+        "{refused:?}"
+    );
+    assert!(refused.fix.contains("leave out --dimension"), "{refused:?}");
+
+    let none = Fixture::new(0xC4);
+    let refused = none.company_tb("MAIN", book_head(&none.book)).unwrap_err();
+    assert!(
+        refused.message.contains("declares no companies"),
+        "{refused:?}"
+    );
+    assert!(refused.fix.contains("leave out --dimension"), "{refused:?}");
 }
 
 fn selection(name: &str, current: &str, comparative: &str) -> StatementSelection {

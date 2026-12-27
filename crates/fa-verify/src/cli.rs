@@ -2405,9 +2405,16 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                         ));
                     }
                     if let Some(dimension) = &report.dimension {
+                        // A company's values are the genesis declaration that
+                        // the certificate-bound Book parameters carry (fa-ci14).
+                        let company = dimension.dimension == "legal_entity";
                         checks.push(Check::pass(
                             "dimension_filter",
-                            "authenticated_journal",
+                            if company {
+                                "certificate_bound_book_parameters"
+                            } else {
+                                "authenticated_journal"
+                            },
                             vec![
                                 ("dimension", s(&dimension.dimension)),
                                 ("value", s(&dimension.value)),
@@ -2417,9 +2424,20 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                                 ),
                                 (
                                     "selection",
-                                    s("tagged legs, including declared descendants"),
+                                    s(if company {
+                                        "legs naming the company"
+                                    } else {
+                                        "tagged legs, including declared descendants"
+                                    }),
                                 ),
-                                ("monetary_footing", s("not required for a filtered view")),
+                                (
+                                    "monetary_footing",
+                                    s(if company {
+                                        "checked: every entry of the bundle balances within each company and native unit (functional_footing)"
+                                    } else {
+                                        "not required for a filtered view"
+                                    }),
+                                ),
                             ],
                         ));
                     }

@@ -1519,7 +1519,7 @@ fn verify_report_with_subledger_inputs(
             &records,
         )?;
     }
-    let historical = historical_inputs(&cert, &prefix.envelopes, &records, &bodies)?;
+    let mut historical = historical_inputs(&cert, &prefix.envelopes, &records, &bodies)?;
     if let Some(units_bytes) = units_registry_bytes {
         registry::verify_evolved_units(units_bytes, &historical.schema.evolved_units)?;
     } else if recipient_units.is_some()
@@ -1537,7 +1537,11 @@ fn verify_report_with_subledger_inputs(
     let dimension = cert
         .dimension
         .as_ref()
-        .map(|selection| historical.dimension_history.select(selection))
+        .map(|selection| {
+            historical
+                .dimension_history
+                .selection(&cert.book, selection, functional_book)
+        })
         .transpose()?;
     let ctx = ReplayCtx {
         major,

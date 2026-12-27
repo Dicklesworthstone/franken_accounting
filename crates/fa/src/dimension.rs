@@ -88,6 +88,14 @@ impl FunctionalDimensionTrialBalance {
 }
 
 fn tags(dimension: &str, values: &[String], book: Id128, leg: &fa_model::LegPayload) -> bool {
+    if dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE {
+        return leg.dimension_set.iter().any(|(id, vid)| {
+            *id == fa_model::LEGAL_ENTITY_DIMENSION
+                && values
+                    .iter()
+                    .any(|code| fa_model::entity_value_vid(book, code) == *vid)
+        });
+    }
     if dimension == fa_model::PARTY_DIMENSION_CODE {
         return leg.dimension_set.iter().any(|(id, vid)| {
             *id == fa_model::PARTY_DIMENSION
@@ -158,6 +166,11 @@ pub(crate) fn verify_functional_hierarchy<V: Vfs + Clone>(
     dimension: &str,
     at: CommitSeq,
 ) -> Result<(), BookError> {
+    if dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE {
+        // A company selection reads only the book's immutable genesis
+        // declaration at `at` (`filter_at`); no projection decides it.
+        return Ok(());
+    }
     if dimension == fa_model::PARTY_DIMENSION_CODE {
         let corrupt = |why: &str| {
             fa_journal::KernelError::Corrupt(format!(
@@ -398,6 +411,9 @@ fn filter_at<V: Vfs + Clone>(
     value: &str,
     at: CommitSeq,
 ) -> Outcome<(DimensionFilter, Vec<String>)> {
+    if dimension == fa_model::LEGAL_ENTITY_DIMENSION_CODE {
+        return company_filter(db, value, at);
+    }
     if dimension == fa_model::PARTY_DIMENSION_CODE {
         let pvid = fa_model::party_vid(book.book_id, value);
         let pval = fa_model::party_value_vid(book.book_id, value);
@@ -439,8 +455,9 @@ fn filter_at<V: Vfs + Clone>(
             format!("`{dimension}` is not a registered dimension"),
             "plan §4.1 (Dimension)",
             format!(
-                "name one of: {}, party",
-                fa_journal::dimension::kinds_listing()
+                "name one of: {}, party, {} (a company)",
+                fa_journal::dimension::kinds_listing(),
+                fa_model::LEGAL_ENTITY_DIMENSION_CODE
             ),
         )));
     };
@@ -461,6 +478,56 @@ fn filter_at<V: Vfs + Clone>(
         values: values.values().copied().collect(),
     };
     Ok(Ok((filter, values.into_keys().collect())))
+}
+
+/// One company of the book (plan §4.1, §5.2, bead `fa-ci14`). The posting
+/// kernel admits on a leg only a company the genesis declaration names, and
+/// every entry balances within each company, so this selection balances. With
+/// one company a leg may leave it out, so a tag filter would drop those legs:
+/// that book's trial balance is the company's, and the refusal says so.
+fn company_filter<V: Vfs + Clone>(
+    db: &Database<V>,
+    value: &str,
+    at: CommitSeq,
+) -> Outcome<(DimensionFilter, Vec<String>)> {
+    let spec = fa_journal::genesis::read_book_spec_at(db, at)?
+        .ok_or_else(|| fa_journal::KernelError::Corrupt("no book spec on the root".into()))?;
+    let codes: Vec<&str> = spec.entities.iter().map(|e| e.code.as_str()).collect();
+    let refused = |what: String, fix: String| {
+        Ok(Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            what,
+            "plan §4.1, §5.2 (a company filter names one of several declared companies)",
+            fix,
+        )))
+    };
+    match codes.as_slice() {
+        [] => refused(
+            "this book declares no companies, so no leg names one".into(),
+            "leave out --dimension: the trial balance is the whole book's".into(),
+        ),
+        [only] => refused(
+            format!("this book has one company, `{only}`, and its legs need not name it"),
+            format!("leave out --dimension: the trial balance is `{only}`'s"),
+        ),
+        _ if !codes.contains(&value) => refused(
+            format!(
+                "`{value}` is not one of this book's companies at {}: {}",
+                at.0,
+                codes.join(", ")
+            ),
+            "name one of them; a company recorded after the book was created carries no legs"
+                .into(),
+        ),
+        _ => Ok(Ok((
+            DimensionFilter {
+                dimension: fa_model::LEGAL_ENTITY_DIMENSION,
+                values: BTreeSet::from([fa_model::entity_value_vid(spec.book_id, value)]),
+            },
+            vec![value.to_string()],
+        ))),
+    }
 }
 
 pub(crate) fn functional_trial_balance_at<V: Vfs + Clone>(

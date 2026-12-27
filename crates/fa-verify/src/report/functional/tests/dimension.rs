@@ -802,10 +802,12 @@ fn excluded_legs_cannot_hide_bad_rates_base_amounts_entities_or_undeclared_tags(
         .predicate,
         "functional_rates"
     );
+    // A company is selectable now that the genesis declares the companies
+    // (fa-ci14), so the refused company is one the genesis does not declare.
     for (dimension, root) in [
         ("fund", "missing"),
         ("party", "root"),
-        ("legal_entity", "A"),
+        ("legal_entity", "C"),
     ] {
         assert!(
             replay_selected(
@@ -1235,4 +1237,151 @@ fn functional_dimension_instants_preserve_one_sided_amounts_and_clock_proof() {
             );
         }
     }
+}
+
+/// A company is selected like any dimension, but the genesis declaration in
+/// the authenticated Book parameters supplies its values; no journal control
+/// does (fa-ci14). Hand-worked: A posts 3 base on a foreign pair and 5 on a
+/// base pair, and B posts 4 on a foreign pair.
+#[test]
+fn a_company_selection_is_rebuilt_from_genesis_and_a_forged_company_is_refused() {
+    let rate = rate_fixture(1, 3, 1, 10);
+    let mut records = schema();
+    records.push(intake(&rate, 3));
+    for (seq, entity, native, base, base_native) in [
+        (4, "A", 9, 3, false),
+        (5, "B", 12, 4, false),
+        (6, "A", 5, 5, true),
+    ] {
+        records.push(entry(
+            seq,
+            1,
+            10,
+            &seq.to_le_bytes(),
+            &entity_pair(entity, native, base, base_native),
+            (!base_native).then_some((1, &rate, None)),
+            None,
+            None,
+        ));
+    }
+    let spec = book(&["A", "B"]);
+    let selected = Selection::AsOf(20);
+    let rates = std::slice::from_ref(&rate);
+    let cells = |tb: &VerifiedFunctionalTrialBalance| -> BTreeMap<_, _> {
+        tb.cells
+            .iter()
+            .map(|cell| {
+                (
+                    (cell.account, cell.entity.clone()),
+                    (cell.debits, cell.credits, cell.entry_count),
+                )
+            })
+            .collect()
+    };
+    let mut union = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    for (company, debit, credit, entries) in [
+        ("A", (8, 0, 2), (0, 8, 2), 2),
+        ("B", (4, 0, 1), (0, 4, 1), 1),
+    ] {
+        let (tb, output) = replay_selected(
+            &records,
+            selected.clone(),
+            6,
+            &spec,
+            rates,
+            &[],
+            "legal_entity",
+            company,
+        )
+        .unwrap();
+        assert_eq!(
+            cells(&tb),
+            BTreeMap::from([
+                ((id("1000"), Some(company.to_string())), debit),
+                ((id("3000"), Some(company.to_string())), credit),
+            ]),
+            "{company}"
+        );
+        assert_eq!(tb.entries, entries, "{company}");
+        union.extend(cells(&tb));
+        outputs.insert(company, output);
+    }
+    // Every leg of a book of several companies names one, so together the
+    // companies' cells are the whole book's.
+    let (whole, _) = replay_fixture(&records, selected.clone(), 6, &spec, rates).unwrap();
+    assert_eq!(union, cells(&whole));
+
+    for (company, other) in [("A", "B"), ("B", "A")] {
+        let pack = |output: &[u8]| {
+            pack_dimension(
+                &records,
+                &selected,
+                6,
+                &spec,
+                rates,
+                output,
+                &[],
+                "legal_entity",
+                company,
+            )
+        };
+        let (bundle, signed, pin) = pack(&outputs[company]);
+        assert_eq!(
+            verify(&bundle, &signed, Some(&pin))
+                .unwrap()
+                .dimension
+                .unwrap()
+                .values,
+            [company]
+        );
+        // The other company's certified figures cannot pass as this one's.
+        let (bundle, signed, pin) = pack(&outputs[other]);
+        assert_eq!(
+            verify(&bundle, &signed, Some(&pin)).unwrap_err().predicate,
+            "report_recomputation",
+            "{other}'s output under {company}"
+        );
+    }
+
+    // A company the genesis does not declare is no selection.
+    let refused = |records: &[Record], known_at: u64, spec: &[u8], company: &str| {
+        replay_selected(
+            records,
+            selected.clone(),
+            known_at,
+            spec,
+            rates,
+            &[],
+            "legal_entity",
+            company,
+        )
+        .unwrap_err()
+        .predicate
+    };
+    assert_eq!(refused(&records, 6, &spec, "C"), "dimension_history");
+    // With one company a leg may name none, so the genesis must declare two.
+    assert_eq!(
+        refused(&records, 6, &book(&["A"]), "A"),
+        "dimension_history"
+    );
+    // A leg naming an undeclared company is refused, never left out as some
+    // other company's leg.
+    let forged = value("legal_entity", "C");
+    let mut forging = records.clone();
+    forging.push(tagged(
+        &entry(
+            7,
+            1,
+            10,
+            b"forged-company",
+            &entity_pair("A", 9, 3, false),
+            Some((1, &rate, None)),
+            None,
+            None,
+        ),
+        1,
+        &[Some(forged), Some(forged)],
+    ));
+    assert_eq!(refused(&forging, 7, &spec, "A"), "functional_entity");
 }
