@@ -902,9 +902,12 @@ fn attributed_disposal_review_and_retained_schedule_preserve_exact_partition() -
         }
         assert!(row.ends_with(named(lot)[0]), "{row}");
     }
+    // Retaining the certificate recorded it at the next sequence; the reads
+    // after it recorded nothing.
+    let held = frontier(&book);
+    assert_eq!(held, Json::Int(at + 1));
     // 33 shares are left, 20 of them without a cost center. A disposal that
     // names none cannot reach the others, and learns how to.
-    let held = frontier(&book);
     let (code, out, err) = run(
         &book,
         "dispose goods held under a cost center without naming it",
