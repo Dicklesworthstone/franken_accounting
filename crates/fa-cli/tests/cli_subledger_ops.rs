@@ -4318,6 +4318,108 @@ fn replace_posts_the_reversal_and_its_replacement_as_one_pair() -> std::io::Resu
     Ok(())
 }
 
+/// A payment entered for the wrong day, and then for the wrong bill, is
+/// corrected with `fa replace` although no amount or account changes. A
+/// replacement that repeats the entry is still refused.
+#[test]
+fn a_payment_for_the_wrong_day_or_the_wrong_bill_is_replaced() -> std::io::Result<()> {
+    let dir = tmp("replace-payment")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Payment Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"2000","name":"Payables","type":"Liability","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let ev = source_doc(&dir, &book);
+    let post = |key: &str, day: &str, legs: &str| -> String {
+        let intent = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(r#"{{"effective_date":"{day}","idempotency_key":"{key}","legs":[{legs}]}}"#),
+        );
+        let out = ok(&["post", "--intent", &intent, "--evidence", &ev, "--json"]);
+        field(&out, "vid").unwrap().to_string()
+    };
+    let bill = r#"{"side":"credit","account":"2000","amount":"100.00 USD"},{"side":"debit","account":"6000","amount":"100.00 USD"}"#;
+    let first = post("bill-1", "2026-03-02", bill);
+    let second = post("bill-2", "2026-03-02", bill);
+    let pays = |bill: &str| {
+        format!(
+            r#"{{"side":"credit","account":"1000","amount":"100.00 USD"}},{{"side":"debit","account":"2000","amount":"100.00 USD","settles":[{{"entry":"{bill}","ordinal":0,"amount":"100.00 USD"}}]}}"#
+        )
+    };
+    let payment = post("payment", "2026-03-03", &pays(&first));
+    let replace = |target: &str, key: &str, day: &str, bill: &str| {
+        let intent = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"{day}","idempotency_key":"{key}","legs":[{}]}}"#,
+                pays(bill)
+            ),
+        );
+        fa(
+            Some(&book),
+            &[
+                "replace",
+                target,
+                "--reason",
+                "DataEntryError",
+                "--intent",
+                &intent,
+                "--evidence",
+                &ev,
+                "--json",
+            ],
+        )
+    };
+    // The bills still open at the end of March.
+    let unpaid = || -> Vec<String> {
+        let aging = doc(&ok(&[
+            "aging",
+            "--as-of",
+            "2026-03-31",
+            "--account",
+            "2000",
+            "--json",
+        ]));
+        arr(&aging, "items")
+            .iter()
+            .map(|item| text(item, "entry").to_string())
+            .collect()
+    };
+    assert_eq!(unpaid(), std::slice::from_ref(&second));
+
+    let (code, out, err) = replace(&payment, "the-same", "2026-03-03", &first);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(out.contains("nothing is replaced"), "{out}");
+
+    let (code, out, err) = replace(&payment, "right-day", "2026-03-12", &first);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let dated = field(&out, "replacement").unwrap().to_string();
+    let shown = doc(&ok(&["entry", "show", &dated, "--json"]));
+    assert_eq!(text(&shown, "effective_date"), "2026-03-12");
+    assert_eq!(
+        unpaid(),
+        std::slice::from_ref(&second),
+        "the same bill stays paid"
+    );
+
+    let (code, out, err) = replace(&dated, "right-bill", "2026-03-12", &second);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(unpaid(), [first], "the other bill is paid now");
+    Ok(())
+}
+
 /// Plan §15.3, Appendix B (bead fa-i7e): `fa post-reserve` posts part of a
 /// two-leg hold (each leg at most what it reserved; the rest released) and
 /// `fa void-reserve` releases a whole hold, which is dangerous and needs

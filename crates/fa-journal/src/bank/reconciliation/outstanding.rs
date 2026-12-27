@@ -1,13 +1,15 @@
 //! Explicit cash-leg selections for outstanding-adjusted statement closes.
 //! No monetary assertion from the caller reaches the retained claim.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use asupersync::fs::Vfs;
-use fa_model::EntryRef;
+use fa_model::{EntryRef, Oid};
 use fgdb::Database;
 use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
 
-use super::super::{lifecycle, verify};
+use super::super::{BankMatchRecorded, lifecycle, verify};
 use super::{checkpoint, invalid};
 use crate::genesis::BookContext;
 use crate::import::BankImportManifest;
@@ -28,8 +30,8 @@ pub struct BankOutstandingLeg {
 pub struct BankOutstandingItem {
     pub entry_ref: EntryRef,
     pub leg_ordinal: u16,
-    /// What no confirmation has taken from the leg: all of it, or the rest
-    /// when a person matched only part of it to the bank's lines so far.
+    /// What the bank had not shown of the leg by the closing date: all of it,
+    /// or the rest when a person matched part of it to statements up to then.
     /// Positive for a debit deposit, negative for a credit payment/check.
     pub signed_amount: i128,
 }
@@ -63,6 +65,35 @@ pub(super) fn canonicalize(
     Ok(references)
 }
 
+/// The statements whose lines `matches` confirm, by manifest. A manifest that
+/// is kept outside the book is not among them.
+pub fn matched_statements<'a, V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    matches: impl IntoIterator<Item = &'a BankMatchRecorded>,
+    at: CommitSeq,
+) -> Outcome<BTreeMap<Oid, BankImportManifest>> {
+    let policy = verify::policy()?;
+    let mut read = BTreeSet::new();
+    let mut statements = BTreeMap::new();
+    for recorded in matches {
+        let manifest_oid = recorded.confirmation.manifest_oid;
+        if !read.insert(manifest_oid) {
+            continue;
+        }
+        checkpoint(cx)?;
+        match verify::statement_of(db, book, &recorded.confirmation, at, &policy)? {
+            Ok(Some(manifest)) => {
+                statements.insert(manifest_oid, manifest);
+            }
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+    Ok(Ok(statements))
+}
+
 pub(super) fn derive<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -87,6 +118,38 @@ pub(super) fn derive<V: Vfs + Clone>(
         Ok(claims) => claims,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // A month may be closed, or closed again, after a later statement has shown
+    // its deposits in transit and unpaid checks. They were outstanding then,
+    // also where the later statement dates a line back into the month: this
+    // one closed without it. A statement with no known date counts as earlier.
+    let named: BTreeSet<_> = references
+        .iter()
+        .map(|reference| (reference.entry_ref.vid, reference.leg_ordinal))
+        .collect();
+    let holders: Vec<_> = history
+        .active
+        .iter()
+        .filter(|recorded| {
+            recorded
+                .confirmation
+                .legs()
+                .iter()
+                .any(|leg| named.contains(&(leg.entry_ref.vid, leg.leg_ordinal)))
+        })
+        .collect();
+    let statements = match matched_statements(db, cx, book, holders.iter().copied(), at)? {
+        Ok(statements) => statements,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let later: BTreeSet<_> = holders
+        .iter()
+        .filter(|recorded| {
+            statements
+                .get(&recorded.confirmation.manifest_oid)
+                .is_some_and(|holder| holder.statement_date > manifest.statement_date)
+        })
+        .map(|recorded| recorded.match_vid)
+        .collect();
     let mut selected = Vec::with_capacity(references.len());
     for reference in references {
         checkpoint(cx)?;
@@ -118,11 +181,11 @@ pub(super) fn derive<V: Vfs + Clone>(
                 "an outstanding cash contribution is outside the exact signed amount range",
             )));
         };
-        let signed_amount =
-            claims.left_of_leg(reference.entry_ref.vid, reference.leg_ordinal, whole);
+        let key = (reference.entry_ref.vid, reference.leg_ordinal);
+        let signed_amount = claims.left_of_leg_before(key, whole, &later);
         if signed_amount == 0 {
             return Ok(Err(invalid(
-                "an outstanding cash leg already has an active native bank confirmation at the reviewed prefix",
+                "an outstanding cash leg already has an active native bank confirmation to a line of this statement or of one that closed no later",
             )));
         }
         selected.push(BankOutstandingItem {

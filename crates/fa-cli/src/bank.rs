@@ -1251,6 +1251,10 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Json::Arr(selection::open_proposals_json(report, &book)?),
         ),
     ];
+    let (statement_close, close_words) = outstanding::close(report, &book)?;
+    if review.is_none() {
+        fields.push(("statement_close", statement_close));
+    }
     let mut suggestion_count = 0;
     if let Some(review) = review {
         let body = review.source.body();
@@ -1413,7 +1417,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return Ok(());
     }
     ctx.out.event_with_actions("bank_matches_proposed", fields, &format!(
-        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; {suggested_count} open lines have cash that might explain them, which a person selects with `fa bank propose`; {} recorded proposals wait for a second person; candidate search: {candidate_window}; outstanding inventory completeness is unestablished",
+        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; {suggested_count} open lines have cash that might explain them, which a person selects with `fa bank propose`; {} recorded proposals wait for a second person; candidate search: {candidate_window}; {close_words}",
         report.account_code, report.known_at.0, report.open_proposals.len(),
     ), &actions);
     Ok(())

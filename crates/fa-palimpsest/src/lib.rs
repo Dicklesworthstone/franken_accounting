@@ -394,8 +394,8 @@ pub fn is_exact_side_swap(target_legs: &[LegPayload], reversal_legs: &[LegPayloa
 ///
 /// Both entries must target `target_ref` (`Reversal` via `SupersessionKind::Reverses`,
 /// `Replacement` via `SupersessionKind::Replaces`), `reversal` must be the exact
-/// side-swap of `target`, and `replacement` must carry valid, balanced legs that
-/// differ from `target`'s original legs.
+/// side-swap of `target`, and `replacement` must be valid and balanced and
+/// change the date, the period, a leg or a settled item of `target`.
 pub fn validate_replacement_pair(
     target: &EntryPayload,
     target_ref: EntryRef,
@@ -454,18 +454,23 @@ pub fn validate_replacement_pair(
     // A replacement that keeps the native legs but values them at a corrected
     // rate (new base amounts from new Rate evidence) does replace something:
     // a Reversal never reprices (plan §4.4, §8.2), so this is the route the
-    // kernel and the CLI name for an FX correction.
-    let same_as_target = target.legs.len() == replacement.legs.len()
+    // kernel and the CLI name for an FX correction. The same legs on another
+    // day, in another period, or settling another item are a correction too:
+    // `WrongPeriod` is a registered reason.
+    let same_as_target = target.effective_date == replacement.effective_date
+        && target.effective_period == replacement.effective_period
+        && target.legs.len() == replacement.legs.len()
         && target.legs.iter().zip(&replacement.legs).all(|(a, b)| {
             a.side == b.side
                 && a.account_ref == b.account_ref
                 && a.amount == b.amount
                 && a.base_amount == b.base_amount
                 && a.dimension_set == b.dimension_set
+                && a.settles == b.settles
         });
     if same_as_target {
         return Err(PalimpsestError::InvalidReplacementPair(
-            "replacement legs are identical to the target entry; nothing is replaced".into(),
+            "the replacement repeats the date, the period, the legs and the settled items of the entry it corrects; nothing is replaced".into(),
         ));
     }
 
@@ -1085,7 +1090,9 @@ impl<'a> LineageIndex<'a> {
 mod tests {
     use super::*;
     use fa_model::entry::SCHEMA_MINOR;
-    use fa_model::{EntryOrigin, Erasable, EvidenceRef, SealKey, Supersession};
+    use fa_model::{
+        EntryOrigin, Erasable, EvidenceRef, PeriodRef, SealKey, Settlement, Supersession,
+    };
     use fa_money::Amount;
 
     const KEY: SealKey = SealKey([7; 32]);
@@ -2079,6 +2086,83 @@ mod tests {
             &replacement_at(110).proposal,
         )
         .unwrap_err();
+        assert!(
+            matches!(&error, PalimpsestError::InvalidReplacementPair(m) if m.contains("nothing is replaced")),
+            "{error:?}"
+        );
+    }
+
+    /// The legs of a payment may be right and its day, its period or the bill
+    /// it settles wrong. Each alone is a correction; repeating all of them
+    /// replaces nothing.
+    #[test]
+    fn the_same_legs_on_another_day_or_for_another_item_are_a_replacement() {
+        let usd = UnitId(1);
+        let bill = |vid| {
+            sample_payload(
+                EntryClass::ORIGINAL,
+                vec![
+                    LegPayload::simple(Side::Debit, VId(6000), Amount::new(usd, 100)),
+                    LegPayload::simple(Side::Credit, VId(2000), Amount::new(usd, 100)),
+                ],
+                Vec::new(),
+            )
+            .seal(Vec::new(), None)
+            .unwrap()
+            .entry_ref(VId(vid))
+        };
+        let legs = |paid| {
+            let mut payable = LegPayload::simple(Side::Debit, VId(2000), Amount::new(usd, 100));
+            payable.settles = vec![Settlement {
+                target: paid,
+                ordinal: 1,
+                amount: Amount::new(usd, 100),
+            }];
+            vec![
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(usd, 100)),
+                payable,
+            ]
+        };
+        let target = sample_payload(EntryClass::ORIGINAL, legs(bill(10)), Vec::new())
+            .seal(Vec::new(), None)
+            .unwrap();
+        let target_ref = target.entry_ref(VId(20));
+        let cites = |kind| {
+            vec![Supersession {
+                kind,
+                target: target_ref,
+                reason_code: 3,
+            }]
+        };
+        let reversal = sample_payload(
+            EntryClass::REVERSAL,
+            vec![
+                LegPayload::simple(Side::Debit, VId(1000), Amount::new(usd, 100)),
+                LegPayload::simple(Side::Credit, VId(2000), Amount::new(usd, 100)),
+            ],
+            cites(SupersessionKind::Reverses),
+        );
+        let same = sample_payload(
+            EntryClass::REPLACEMENT,
+            legs(bill(10)),
+            cites(SupersessionKind::Replaces),
+        );
+        let mut another_day = same.clone();
+        another_day.effective_date = DateDay::from_ymd(2026, 3, 16).unwrap();
+        let mut another_period = same.clone();
+        another_period.effective_period = Some(PeriodRef {
+            calendar: "FY".into(),
+            code: "FY2026-P13".into(),
+        });
+        let mut another_bill = same.clone();
+        another_bill.legs = legs(bill(11));
+        let judged = |replacement: &EntryPayload| {
+            validate_replacement_pair(&target.proposal, target_ref, &reversal, replacement)
+        };
+        for corrected in [&another_day, &another_period, &another_bill] {
+            judged(corrected).expect("one wrong fact is corrected");
+        }
+        let error = judged(&same).unwrap_err();
         assert!(
             matches!(&error, PalimpsestError::InvalidReplacementPair(m) if m.contains("nothing is replaced")),
             "{error:?}"

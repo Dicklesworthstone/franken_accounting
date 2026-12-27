@@ -497,9 +497,15 @@ impl Claims {
     /// How much of a leg of `whole` the active claims leave, in the leg's
     /// own direction. A leg claimed whole has nothing left.
     fn left_of(&self, whole: i128) -> i128 {
+        self.left_before(whole, &BTreeSet::new())
+    }
+
+    /// The same before the claims in `later` were made.
+    fn left_before(&self, whole: i128, later: &BTreeSet<VId>) -> i128 {
         self.active
-            .values()
-            .try_fold(whole, |left, claim| match claim {
+            .iter()
+            .filter(|(confirmation, _)| !later.contains(confirmation))
+            .try_fold(whole, |left, (_, claim)| match claim {
                 Some(part) if part.leg == whole => left.checked_sub(part.taken),
                 _ => None,
             })
@@ -693,6 +699,18 @@ impl<'a> ClaimState<'a> {
         self.legs
             .get(&(entry, leg_ordinal))
             .map_or(whole, |claims| claims.left_of(whole))
+    }
+
+    /// What was left of it before the confirmations in `later`.
+    pub(super) fn left_of_leg_before(
+        &self,
+        (entry, leg_ordinal): (VId, u16),
+        whole: i128,
+        later: &BTreeSet<VId>,
+    ) -> i128 {
+        self.legs
+            .get(&(entry, leg_ordinal))
+            .map_or(whole, |claims| claims.left_before(whole, later))
     }
 
     /// Where the releases of a leg's active claims would be recorded. A new

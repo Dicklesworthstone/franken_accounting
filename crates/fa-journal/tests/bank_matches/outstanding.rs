@@ -1,6 +1,8 @@
 //! Outstanding deposits and checks are exact native cash-leg selections. The
 //! bridge, historical replay and closing lock all use the same retained claim.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use fa_journal::attestation::{
     Attestation, AttestationClaim, CapabilityBinding, Subject, read_attestation, reconciled_vid,
@@ -350,6 +352,53 @@ fn an_active_confirmation_on_any_statement_precludes_outstanding_until_explicit_
     let recorded = close(&mut h, request, vec![selected(entry)]).unwrap();
     assert_eq!(recorded.claim.cash_balance, 500);
     assert_eq!(recorded.claim.adjusted_cash_balance(), Some(0));
+}
+
+/// Statements are often matched several months at once and closed afterwards.
+/// What only a later statement shows was still on its way when an earlier one
+/// closed, even where the bank dates its line back to that day; what a
+/// statement had shown by then, whole or in part, was not.
+#[test]
+fn a_close_counts_what_only_a_later_statement_shows_as_outstanding() {
+    let mut h = Harness::new();
+    let till = cash(&mut h, 1_000, "TILL", b"till");
+    let wire = cash(&mut h, 200, "WIRE", b"wire");
+    let next_day = DateDay(day().0 + 1);
+    let first = reconciliation_tests::statement(&mut h, "", &[500], day(), day(), 0, b"first");
+    let second =
+        reconciliation_tests::statement(&mut h, "", &[300, 200], day(), next_day, 500, b"second");
+    let part = |cents| [selection_tests::leg(till, 0, Some(cents))];
+    h.select(&first.0, &first.1, &part(500));
+    h.select(&second.0, &second.1[..1], &part(300));
+    h.select(
+        &second.0,
+        &second.1[1..],
+        &[selection_tests::leg(wire, 0, None)],
+    );
+
+    let both = vec![selected(till), selected(wire)];
+    let request = close_request(&h, first.0);
+    let recorded = close(&mut h, request, both.clone()).unwrap();
+    let amounts: BTreeMap<_, _> = recorded
+        .claim
+        .outstanding
+        .iter()
+        .map(|item| (item.entry_ref.vid, item.signed_amount))
+        .collect();
+    assert_eq!(amounts, BTreeMap::from([(till.vid, 500), (wire.vid, 200)]));
+    assert_eq!(recorded.claim.cash_balance, 1_200);
+    assert_eq!(recorded.claim.adjusted_cash_balance(), Some(500));
+
+    assert_bank_refusal(
+        &mut h,
+        second.0.clone(),
+        both,
+        "a line of this statement or of one that closed no later",
+    );
+    let request = close_request(&h, second.0);
+    let recorded = close(&mut h, request, vec![selected(till)]).unwrap();
+    assert_eq!(recorded.claim.outstanding[0].signed_amount, 200);
+    assert_eq!(recorded.claim.adjusted_cash_balance(), Some(1_000));
 }
 
 #[test]

@@ -1,14 +1,14 @@
 //! Explicit immutable cash-leg selection for adjusted statement closing.
 
-use fa::bank::{BankOutstandingLeg, BankReconciliationRecorded};
+use fa::bank::{BankMatchReport, BankOutstandingLeg, BankReconciliationRecorded};
 use fa_model::EntryRef;
 use fgdb_types::VId;
 
 use crate::args::Args;
-use crate::cli::{Fail, usage};
+use crate::cli::{Fail, hex, usage};
 use crate::json::{Json, obj, s};
 
-use super::{RECONCILE_EXAMPLE, entry_ref_json, money};
+use super::{RECONCILE_EXAMPLE, entry_ref_json, money, render_amount};
 
 pub(super) fn parse(args: &Args) -> Result<Vec<BankOutstandingLeg>, Fail> {
     let values = args.flag_all("--outstanding");
@@ -62,6 +62,81 @@ pub(super) fn parse(args: &Args) -> Result<Vec<BankOutstandingLeg>, Fail> {
     Ok(selected)
 }
 
+fn kind(signed_amount: i128) -> &'static str {
+    if signed_amount > 0 {
+        "DepositInTransit"
+    } else {
+        "UnclearedPayment"
+    }
+}
+
+/// The `bank_statement_close` of a match report, and the same in words. The
+/// command is there only when the cash it names closes the statement exactly.
+pub(super) fn close(report: &BankMatchReport, book: &fa::Book) -> Result<(Json, String), Fail> {
+    let Some(close) = &report.statement_close else {
+        return Ok((
+            Json::Null,
+            "outstanding inventory completeness is unestablished".into(),
+        ));
+    };
+    let unit = report.manifest.unit;
+    let count = close.unseen.len();
+    let nameable = count <= fa_model::limits::MAX_BANK_OUTSTANDING_ITEMS;
+    let unseen = if nameable { &close.unseen[..] } else { &[] };
+    let mut items = Vec::with_capacity(unseen.len());
+    let mut command = format!(
+        "fa bank reconcile --import {} --source-known-at {}",
+        hex(&report.manifest_oid.0),
+        report.known_at.0
+    );
+    for leg in unseen {
+        command.push_str(&format!(
+            " --outstanding {:032x}:{}:{}",
+            leg.entry_ref.vid.0,
+            leg.leg_ordinal,
+            hex(&leg.entry_ref.entry_digest)
+        ));
+        items.push(obj(vec![
+            ("entry_ref", entry_ref_json(&leg.entry_ref)),
+            ("leg_ordinal", Json::Int(i128::from(leg.leg_ordinal))),
+            ("effective_date", s(leg.effective_date.render())),
+            ("signed_amount", money(leg.signed_amount, unit, book)?),
+            ("kind", s(kind(leg.signed_amount))),
+        ]));
+    }
+    command.push_str(" --grant privileged --yes");
+    let ready = nameable && close.unexplained == 0;
+    let words = if ready {
+        format!(
+            "every line is confirmed and {count} cash legs are still on their way: close the statement with `{command}`"
+        )
+    } else if nameable {
+        format!(
+            "every line is confirmed, but without the {count} cash legs that the bank had not shown by the closing date the book still differs from the closing balance by {}",
+            render_amount(close.unexplained, unit, book)?
+        )
+    } else {
+        format!(
+            "every line is confirmed, but the bank had not shown {count} cash legs by the closing date, more than the {} that a close can name",
+            fa_model::limits::MAX_BANK_OUTSTANDING_ITEMS
+        )
+    };
+    let row = obj(vec![
+        ("unseen_count", Json::Int(count as i128)),
+        ("unseen_cash", Json::Arr(items)),
+        ("unexplained", money(close.unexplained, unit, book)?),
+        (
+            "reconcile_command",
+            if ready {
+                s(format!("{command} --json"))
+            } else {
+                Json::Null
+            },
+        ),
+    ]);
+    Ok((row, words))
+}
+
 pub(super) fn fields(
     recorded: &BankReconciliationRecorded,
     book: &fa::Book,
@@ -78,14 +153,7 @@ pub(super) fn fields(
             ("entry_ref", entry_ref_json(&item.entry_ref)),
             ("leg_ordinal", Json::Int(i128::from(item.leg_ordinal))),
             ("signed_amount", money(item.signed_amount, unit, book)?),
-            (
-                "kind",
-                s(if item.signed_amount > 0 {
-                    "DepositInTransit"
-                } else {
-                    "UnclearedPayment"
-                }),
-            ),
+            ("kind", s(kind(item.signed_amount))),
         ]));
     }
     let adjusted = claim

@@ -634,6 +634,34 @@ pub(super) fn document_at<V: Vfs + Clone>(
     Ok(Ok(record))
 }
 
+/// The statement that a confirmed line belongs to. A manifest that is kept
+/// outside the book gives none.
+pub(super) fn statement_of<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    value: &BankMatchConfirmation,
+    at: CommitSeq,
+    policy: &EvidencePolicy,
+) -> Outcome<Option<BankImportManifest>> {
+    let record = match document_at(db, book, value.manifest_oid, at, policy)? {
+        Ok(record) => record,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let Storage::Inline(bytes) = &record.storage else {
+        return Ok(Ok(None));
+    };
+    let manifest = match BankImportManifest::decode(bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => return Ok(Err(drift(error.to_string()))),
+    };
+    if manifest.document_oid()? != value.manifest_oid || manifest.account != value.account {
+        return Ok(Err(drift(
+            "a confirmed match's bank manifest differs from its committed source bytes",
+        )));
+    }
+    Ok(Ok(Some(manifest)))
+}
+
 fn sources<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,

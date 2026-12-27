@@ -65,7 +65,7 @@ pub use fa_policy::bank_matching::{
 };
 pub use fa_registers::reconciliation::{ReconciliationRegister, UnpostedResidualFinding};
 pub(crate) use kiting::PreparedBankTransfers;
-pub use reconciliation::BankReconciliationRequest;
+pub use reconciliation::{BankReconciliationRequest, BankStatementClose, BankUnseenCash};
 pub use selection::BankProposalRequest;
 
 /// A statement and its manifest occupy the two remaining slots of the
@@ -155,12 +155,12 @@ impl BankMatchCandidate {
 
 /// How much of each cash leg that `claims` hold is still free, in the leg's
 /// own positive amount: nothing, unless a person split it over bank lines.
-fn claimed_cash_legs(
-    claims: &[BankMatchRecorded],
+fn claimed_cash_legs<'a>(
+    claims: impl IntoIterator<Item = &'a BankMatchRecorded>,
 ) -> Result<BTreeMap<(VId, u16), i128>, BookError> {
     let mut claimed = BTreeMap::<(VId, u16), i128>::new();
     for leg in claims
-        .iter()
+        .into_iter()
         .flat_map(|recorded| recorded.confirmation.legs())
     {
         let key = (leg.entry_ref.vid, leg.leg_ordinal);
@@ -273,6 +273,9 @@ pub struct BankMatchReport {
     /// Statement closing less posted book closing, in the bound unit.
     pub closing_difference: i128,
     pub progress: BankReconciliationProgress,
+    /// What the close of a retained statement has to name, once every line is
+    /// confirmed and while no close of it stands.
+    pub statement_close: Option<BankStatementClose>,
     pub verified_predecessors: usize,
 }
 
@@ -1992,6 +1995,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let seq = self.query(cx, |db, _| {
             Ok(fa_registers::resolve_known_at(db, request.known_at)?)
         })?;
+        let mut oldest_import = None;
         let (manifest, lines, verified_predecessors) = if let Some(input) = preview {
             (
                 input.manifest.clone(),
@@ -2013,6 +2017,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(witnesses) => witnesses,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            oldest_import = predecessors.last().map(BankImportWitness::manifest_oid);
             (
                 verified.manifest,
                 verified.lines,
@@ -2098,6 +2103,36 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .iter()
             .map(|line| (line.amount.mantissa, line.side as u8))
             .collect();
+        let explained = preview.is_none() && confirmed_matches.len() == lines.len();
+        // What only a later statement shows was unseen on the closing date.
+        let mut other_statements = BTreeMap::new();
+        let mut seen_by_the_close = BTreeMap::new();
+        if explained {
+            let on_account: Vec<_> = active_claims
+                .iter()
+                .filter(|recorded| recorded.confirmation.account == manifest.account)
+                .collect();
+            let others = on_account
+                .iter()
+                .copied()
+                .filter(|recorded| recorded.confirmation.manifest_oid != request.manifest_oid);
+            other_statements = match self.query(cx, |db, book| {
+                Ok(fa_journal::bank::matched_statements(
+                    db, cx, book, others, seq,
+                )?)
+            })? {
+                Ok(statements) => statements,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            seen_by_the_close =
+                self::claimed_cash_legs(on_account.iter().copied().filter(|recorded| {
+                    other_statements
+                        .get(&recorded.confirmation.manifest_oid)
+                        .is_none_or(|other| other.statement_date <= manifest.statement_date)
+                }))?;
+        }
+        let mut unseen = Vec::new();
+        let mut corrections = reconciliation::CashCorrections::default();
         let (candidates, distant, book_closing_balance, epoch) = self.query(cx, |db, book| {
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(seq))?;
             let entries = fa_registers::entries_at(db, book, seq)?;
@@ -2110,16 +2145,39 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     continue;
                 }
                 let day = entry.proposal.effective_date;
+                if explained {
+                    let by_the_close = day <= manifest.statement_date;
+                    corrections.note(vid, &entry.proposal.supersession, by_the_close);
+                }
                 for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
                     if leg.account_ref != manifest.account || leg.amount.unit != unit {
                         continue;
                     }
+                    let leg_ordinal = u16::try_from(ordinal)
+                        .map_err(|_| corrupt("cash leg ordinal exceeds the Entry schema"))?;
                     if day <= manifest.statement_date {
                         balance = match leg.side {
                             Side::Debit => balance.checked_add(leg.amount.mantissa),
                             Side::Credit => balance.checked_sub(leg.amount.mantissa),
                         }
                         .ok_or_else(|| corrupt("cash balance exceeds the exact integer range"))?;
+                        let left = seen_by_the_close
+                            .get(&(vid, leg_ordinal))
+                            .copied()
+                            .unwrap_or(leg.amount.mantissa);
+                        if explained && left != 0 {
+                            let signed_amount = match leg.side {
+                                Side::Debit => Some(left),
+                                Side::Credit => left.checked_neg(),
+                            }
+                            .ok_or_else(|| corrupt("a cash leg exceeds the exact integer range"))?;
+                            unseen.push(BankUnseenCash {
+                                entry_ref: entry.entry_ref(vid),
+                                leg_ordinal,
+                                effective_date: day,
+                                signed_amount,
+                            });
+                        }
                     }
                     let within_range = candidate_from
                         .zip(candidate_through)
@@ -2156,8 +2214,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                             counterparty: String::new(),
                             reference,
                         },
-                        leg_ordinal: u16::try_from(ordinal)
-                            .map_err(|_| corrupt("cash leg ordinal exceeds the Entry schema"))?,
+                        leg_ordinal,
                         recorded_at,
                         reversed_by: Some(reversal_vid(vid)).filter(|vid| recorded.contains(vid)),
                         replaced: recorded.contains(&replacement_vid(vid)),
@@ -2344,6 +2401,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Err(refusal) => return Ok(Err(refusal)),
             }
         };
+        let statement_close = if explained {
+            other_statements.retain(|_, other| other.unit == unit);
+            let statement = reconciliation::ExplainedStatement {
+                manifest_oid: request.manifest_oid,
+                known_at: seq,
+                oldest_import: oldest_import.filter(|oldest| *oldest != request.manifest_oid),
+                opening: reconciliation::StatementOpening::of(&manifest, &lines),
+                others: other_statements,
+                unseen,
+                corrections,
+                closing_difference,
+            };
+            match self.open_statement_close(cx, capability, statement).await? {
+                Ok(close) => close,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            None
+        };
         Ok(Ok(BankMatchReport {
             manifest_oid: request.manifest_oid,
             manifest,
@@ -2367,6 +2443,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             book_closing_balance,
             closing_difference,
             progress,
+            statement_close,
             verified_predecessors,
         }))
     }

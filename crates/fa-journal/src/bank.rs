@@ -56,7 +56,7 @@ pub use reconciliation::{
     BankReconciliationRecorded, BankReconciliationRequest, BankReconciliationState,
     BankReconciliationStatus, MAX_BANK_OUTSTANDING_ITEMS, PreparedBankReconciliation,
     ReconciliationHistory, bank_reconciliation_status, extend_reconciliation_history,
-    prepare_bank_reconciliation, prepare_bank_reconciliation_with_outstanding,
+    matched_statements, prepare_bank_reconciliation, prepare_bank_reconciliation_with_outstanding,
     read_bank_reconciliation_states, reconcile_bank_statement,
     reconcile_bank_statement_with_outstanding, verify_bank_reconciliation_history,
     witness_reconciliation_locks,

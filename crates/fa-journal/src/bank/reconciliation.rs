@@ -41,7 +41,9 @@ const CASH_FOLD_DOMAIN: &[u8] = b"fa:bank-reconciled-cash-fold:v1";
 
 mod outstanding;
 
-pub use outstanding::{BankOutstandingItem, BankOutstandingLeg, MAX_BANK_OUTSTANDING_ITEMS};
+pub use outstanding::{
+    BankOutstandingItem, BankOutstandingLeg, MAX_BANK_OUTSTANDING_ITEMS, matched_statements,
+};
 
 /// The complete native source witnesses are the only inputs to the close.
 /// Monetary amounts, matches and cash contributions are evaluated internally.
@@ -1390,10 +1392,18 @@ pub fn prepare_bank_reconciliation_with_outstanding<V: Vfs + Clone>(
         )));
     };
     if adjusted_cash != manifest.closing_balance {
-        return Ok(Err(invalid(format!(
-            "cumulative posted cash {} less the selected signed outstanding contributions gives {adjusted_cash}, which differs from statement closing {}",
-            cash.balance, manifest.closing_balance
-        ))));
+        let shown = |amount| book.shown(manifest.unit, amount);
+        let mut refusal = invalid(format!(
+            "cumulative posted cash {} less the selected signed outstanding contributions gives {}, which differs from statement closing {}",
+            shown(cash.balance),
+            shown(adjusted_cash),
+            shown(manifest.closing_balance)
+        ));
+        refusal.fix = format!(
+            "`fa bank match --import {} --grant privileged` lists under statement_close the cash that the bank had not shown by the closing date, and prints the close that names it; post what stays unexplained under its accounting law",
+            crate::evidence::hex(&claim.manifest_oid.0)
+        );
+        return Ok(Err(refusal));
     }
     if let Err(refusal) = verify_sources(db, cx, book, &claim)? {
         return Ok(Err(refusal));
