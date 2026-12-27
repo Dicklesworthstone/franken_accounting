@@ -189,32 +189,6 @@ impl UnvaluedPairs {
     }
 }
 
-/// How to enter amounts in `foreign` that stand in one entry with legs of a
-/// quantity, such as a share purchase paid in euros: a rate values an entry
-/// whole, and a quantity has none. A clause to add to the way out of a refusal;
-/// empty when `legs` move only money.
-#[must_use]
-pub fn legs_without_rate(
-    legs: impl IntoIterator<Item = UnitId>,
-    foreign: &Unit,
-    (base_unit, units): (UnitId, &UnitRegistry),
-) -> String {
-    let quantity = legs
-        .into_iter()
-        .filter_map(|unit| units.get(unit))
-        .find(|unit| unit_functional_role(unit.kind) == FunctionalUnitRole::Quantity);
-    let Some(quantity) = quantity.map(Unit::spelling) else {
-        return String::new();
-    };
-    let own = units
-        .get(base_unit)
-        .map_or_else(|| "the book's currency".into(), Unit::spelling);
-    format!(
-        " ({quantity} has no rate: enter the {} amounts alone, and what moves in {quantity} as another entry, shares together with their cost in {own})",
-        foreign.spelling()
-    )
-}
-
 /// What cannot be done in the book's currency while the entry has no value.
 #[derive(Clone, Copy, Debug)]
 pub enum UnvaluedReading {
@@ -266,11 +240,6 @@ pub fn unvalued_refusal(
             "{what}; entry {opposite} is its exact opposite, but it is dated after {through}, the day of the revaluation"
         ),
     };
-    let alone = legs_without_rate(
-        entry.proposal.legs.iter().map(|leg| leg.amount.unit),
-        unit,
-        (base_unit, units),
-    );
     let fix = match (reading, &opposite) {
         (UnvaluedReading::Report, Some(opposite)) => format!(
             "choose a range that covers both, where they count as zero at any rate; `fa entry show {opposite}` shows the date of the other"
@@ -283,15 +252,15 @@ pub fn unvalued_refusal(
             "an entry is taken back only once, so nothing recorded now gives either of the two its value, and this book cannot close both of their years: keep the books in a new book and enter the {foreign} amounts there with the rates of their days, {FX} in each entry's intent; in this book a report that covers both entries counts them as zero"
         ),
         _ if entry.proposal.class == EntryClass::PENDING => format!(
-            "void the hold with `fa resolve --intent <resolution.json> --yes`, {RATE}, then enter the hold again with {FX} in its intent{alone}; `fa entry show {vid}` shows its amounts"
+            "void the hold with `fa resolve --intent <resolution.json> --yes`, {RATE}, then enter the hold again with {FX} in its intent; `fa entry show {vid}` shows its amounts"
         ),
         // Its period is Locked for good, and the reversal law admits no
         // migrated target.
         _ if entry.proposal.class == EntryClass::MIGRATION => format!(
-            "a finished import cannot be changed: import the old books again into a new book, with {FX} in the intent of `fa migrate stage` or `fa migrate import` (`fa migrate --help` shows both){alone}; in this book `fa tb` without --functional reports the entry in {foreign}"
+            "a finished import cannot be changed: import the old books again into a new book, with {FX} in the intent of `fa migrate stage` or `fa migrate import` (`fa migrate --help` shows both); in this book `fa tb` without --functional reports the entry in {foreign}"
         ),
         _ => format!(
-            "{RATE}, then record the entry again with it: `fa replace {vid} --reason <name> --intent <corrected.json>` with {FX} in the corrected entry{alone}; `fa entry show {vid}` shows its amounts. If its month is Locked, date both halves on one day of a later open month (of the same fiscal year if the entry has income or expense), with `--effective <YYYY-MM-DD>` and the same `effective_date` in the corrected entry, and take the rate of that day"
+            "{RATE}, then record the entry again with it: `fa replace {vid} --reason <name> --intent <corrected.json>` with {FX} in the corrected entry; `fa entry show {vid}` shows its amounts. If its month is Locked, date both halves on one day of a later open month (of the same fiscal year if the entry has income or expense), with `--effective <YYYY-MM-DD>` and the same `effective_date` in the corrected entry, and take the rate of that day"
         ),
     };
     let refusal = Refusal::new(

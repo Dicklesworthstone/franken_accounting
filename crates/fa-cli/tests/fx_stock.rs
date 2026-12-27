@@ -1167,16 +1167,187 @@ fn a_book_with_foreign_sales_and_a_share_lot_reports_and_closes() {
     fixture.verify_offline(&reports);
 }
 
+/// fa-grdf: a book kept in dollars buys 10 shares for 1,000.00 EUR in one
+/// entry: the shares with their cost in dollars, the euros through a
+/// conversion account at the day's rate. The lot carries that cost, the
+/// reports leave the shares out of every money total, the year closes, and a
+/// person without the book checks each report.
+#[test]
+fn shares_bought_in_euros_report_and_close_as_one_entry() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let chart = fixture.file(
+        "shares.json",
+        r#"{"accounts":[{"code":"1300","name":"Shares held","type":"Asset","unit":"any"},{"code":"1310","name":"Shares received","type":"Asset","unit":"SHARE"},{"code":"2991","name":"Currency conversion","type":"Liability","unit":"any-currency"},{"code":"3000","name":"Retained earnings","type":"Equity","unit":"any"}]}"#,
+    );
+    ok(book, &["chart", "import", &chart]);
+    ok(book, &["period", "open", "FY2026-CLOSE"]);
+    ok(
+        book,
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3000",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "map-2026",
+        ],
+    );
+    // The euros come from a sale, at 1.10 on its day.
+    fixture.post("january-sale", "2026-01-05", "1000.00", 11);
+
+    // A price of shares is not an exchange rate.
+    let price = fixture.file(
+        "share-price.json",
+        r#"{"base_unit":"USD","quote_unit":"SHARE","rate_num":"110","rate_den":"1","rounding":"HalfEven","as_of":"2026-02-03","retrieved_at_ns":1767571200000000000,"purpose":"spot_close","source":"a share price"}"#,
+    );
+    let before = head(book);
+    let (status, refused) = run(book, &["fx", "rate", "add", "--from-json", &price]);
+    assert_eq!(status, 2, "{}", refused.render());
+    assert!(
+        text(data(&refused), "message").contains("quote_unit SHARE is not a currency"),
+        "{}",
+        refused.render()
+    );
+    assert_eq!(head(book), before, "a refusal records nothing");
+
+    let rate = fixture.rate("purchase", "2026-02-03", 11);
+    let intent = fixture.file(
+        "shares-bought.json",
+        &format!(
+            r#"{{"effective_date":"2026-02-03","idempotency_key":"shares-bought","legs":[{{"side":"debit","account":"1300","amount":"10 SHARE"}},{{"side":"credit","account":"1310","amount":"10 SHARE"}},{{"side":"debit","account":"1300","amount":"1100.00 USD"}},{{"side":"credit","account":"2991","amount":"1100.00 USD"}},{{"side":"debit","account":"2991","amount":"1000.00 EUR"}},{{"side":"credit","account":"1200","amount":"1000.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#
+        ),
+    );
+    ok(
+        book,
+        &["post", "--intent", &intent, "--evidence", &fixture.evidence],
+    );
+
+    // The lot carries the cost in dollars.
+    let lot = ok(
+        book,
+        &[
+            "lots",
+            "--account",
+            "1300",
+            "--relieve",
+            "10 SHARE",
+            "--law",
+            "FIFO",
+        ],
+    );
+    let plan = data(&lot).get("disposal_plan").expect("disposal_plan");
+    assert_eq!(text(plan, "total_cost"), "1100.00 USD", "{}", lot.render());
+
+    let paper = fixture.file("result.txt", "How the result of the year was computed.");
+    let paper = ok(
+        book,
+        &[
+            "document",
+            "add",
+            &paper,
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let paper = text(data(&paper), "oid");
+    let net = |event: &Json, account: &str| -> Vec<String> {
+        rows(data(event), "rows")
+            .iter()
+            .filter(|row| text(row, "account") == account)
+            .map(|row| text(row, "net").to_string())
+            .collect()
+    };
+    let balance = ["tb", "--functional", "--period", "FY2026-P02"];
+    let position = [
+        "statement",
+        "balance-sheet",
+        "--functional",
+        "--for",
+        "FY2026-P02",
+    ];
+    let mut reports = Vec::new();
+    for (name, command) in [("balance", &balance[..]), ("position", &position[..])] {
+        let file = fixture.dir.join(format!("{name}.cert"));
+        let certified = [command, &["--certificate-out", file.to_str().unwrap()]].concat();
+        let events = ok_many(book, &certified);
+        if name == "balance" {
+            assert_eq!(left_out(&events[0]), ["-/SHARE/2"]);
+            assert_eq!(net(&events[0], "1300"), ["1100.00 USD"]);
+            assert_eq!(net(&events[0], "2991"), ["0.00 USD"]);
+            assert_eq!(net(&events[0], "4000"), ["-1100.00 USD"]);
+        } else {
+            assert_eq!(left_out(&events[0]), ["current/SHARE/2"]);
+            assert_eq!(
+                statement_amounts(data(&events[0]), "assets", "USD"),
+                [Json::Str("1100.00 USD".into())]
+            );
+        }
+        reports.push((file, text(data(&events[1]), "oid").to_string()));
+    }
+
+    let close = [
+        "close",
+        "year-end",
+        "--fiscal-year",
+        "2026",
+        "--period",
+        "FY2026-CLOSE",
+        "--key",
+        "close-2026",
+        "--evidence",
+        paper,
+    ];
+    let reviewed = ok(book, &[&close[..], &["--review-only"]].concat());
+    let residuals = rows(data(&reviewed), "residuals");
+    assert_eq!(residuals.len(), 1, "{}", reviewed.render());
+    assert_eq!(text(&residuals[0], "account"), "4000");
+    assert_eq!(text(&residuals[0], "net"), "-1000.00 EUR");
+    assert_eq!(text(&residuals[0], "base_net"), "-1100.00 USD");
+    ok(book, &[&close[..], &["--yes"]].concat());
+    ok(book, &["verify", "close", "FY2026"]);
+    let file = fixture.dir.join("closed.cert");
+    let closed = ok_many(
+        book,
+        &[
+            "tb",
+            "--functional",
+            "--as-of",
+            "2026-12-31",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(net(&closed[0], "3000"), ["-1100.00 USD"]);
+    assert_eq!(net(&closed[0], "1300"), ["1100.00 USD"]);
+    reports.push((file, text(data(&closed[1]), "oid").to_string()));
+    fixture.verify_offline(&reports);
+}
+
 /// Old books that hold 500.00 EUR and 40.00 USD, and the run that imports them
 /// as an opening balance.
 struct OldBooks {
     fixture: Fixture,
     source: String,
     run: String,
+    shares: bool,
 }
 
 impl OldBooks {
     fn new() -> Self {
+        Self::open(false)
+    }
+
+    /// The same books, whose clients also handed over 10 shares (fa-grdf).
+    fn with_shares() -> Self {
+        Self::open(true)
+    }
+
+    fn open(shares: bool) -> Self {
         let fixture = Fixture::new();
         let book = &fixture.book;
         let chart = fixture.file(
@@ -1240,22 +1411,40 @@ impl OldBooks {
             );
             text(data(&added), "oid").to_string()
         };
+        // A run declares its lines in ascending account order: the shares held
+        // stand after 1200 and the share capital after 3000.
+        let (handed_over, held, shares_held, share_capital) = if shares {
+            (
+                "clients,2025-12-31,Shares held,10,,SHARE,Shares handed over,2025-12-31T12:00:00Z,old-books\n\
+                 clients,2025-12-31,Share capital,,10,SHARE,Shares handed over,2025-12-31T12:00:00Z,old-books\n",
+                "1300,SHARE,10,\n3100,SHARE,,10\n",
+                r#",{"account":"1300","unit":"SHARE","debit":"10"}"#,
+                r#",{"account":"3100","unit":"SHARE","credit":"10"}"#,
+            )
+        } else {
+            ("", "", "", "")
+        };
         let source = paper(
             "old-ledger.csv",
-            "Transaction ID,Date,Account,Debit,Credit,Currency,Memo/Description,Created At,Created By\n\
-             clients,2025-12-31,Clients abroad,500.00,,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
-             clients,2025-12-31,Capital,,500.00,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
-             cash,2025-12-31,Bank,40.00,,USD,Cash,2025-12-31T12:00:00Z,old-books\n\
-             cash,2025-12-31,Capital,,40.00,USD,Cash,2025-12-31T12:00:00Z,old-books\n",
+            &format!(
+                "Transaction ID,Date,Account,Debit,Credit,Currency,Memo/Description,Created At,Created By\n\
+                 clients,2025-12-31,Clients abroad,500.00,,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
+                 clients,2025-12-31,Capital,,500.00,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
+                 {handed_over}\
+                 cash,2025-12-31,Bank,40.00,,USD,Cash,2025-12-31T12:00:00Z,old-books\n\
+                 cash,2025-12-31,Capital,,40.00,USD,Cash,2025-12-31T12:00:00Z,old-books\n"
+            ),
         );
         let balance = paper(
             "old-balance.csv",
-            "account,unit,debit,credit\n1000,USD,40.00,\n1200,EUR,500.00,\n3000,USD,,40.00\n3000,EUR,,500.00\n",
+            &format!(
+                "account,unit,debit,credit\n1000,USD,40.00,\n1200,EUR,500.00,\n3000,USD,,40.00\n3000,EUR,,500.00\n{held}"
+            ),
         );
         let run = fixture.file(
             "run.json",
             &format!(
-                r#"{{"run_key":"go-live","source_system":"quickbooks-csv","mode":"OpeningOnly","trial_balance":"{balance}","opening_date":"2026-01-01","lines":[{{"account":"1000","unit":"USD","debit":"40.00"}},{{"account":"1200","unit":"EUR","debit":"500.00"}},{{"account":"3000","unit":"USD","credit":"40.00"}},{{"account":"3000","unit":"EUR","credit":"500.00"}}]}}"#
+                r#"{{"run_key":"go-live","source_system":"quickbooks-csv","mode":"OpeningOnly","trial_balance":"{balance}","opening_date":"2026-01-01","lines":[{{"account":"1000","unit":"USD","debit":"40.00"}},{{"account":"1200","unit":"EUR","debit":"500.00"}}{shares_held},{{"account":"3000","unit":"USD","credit":"40.00"}},{{"account":"3000","unit":"EUR","credit":"500.00"}}{share_capital}]}}"#
             ),
         );
         let opened = ok(book, &["migrate", "open", "--intent", &run]);
@@ -1264,6 +1453,7 @@ impl OldBooks {
             fixture,
             source,
             run,
+            shares,
         }
     }
 
@@ -1278,10 +1468,15 @@ impl OldBooks {
                 rates.join(",")
             )
         };
+        let shares = if self.shares {
+            r#","Shares held":"1300","Share capital":"3100""#
+        } else {
+            ""
+        };
         let intent = self.fixture.file(
             "import.json",
             &format!(
-                r#"{{"run":"MR:{}","source":"D:{}","format":"quickbooks-csv","account_map":{{"Clients abroad":"1200","Capital":"3000","Bank":"1000"}}{fx}}}"#,
+                r#"{{"run":"MR:{}","source":"D:{}","format":"quickbooks-csv","account_map":{{"Clients abroad":"1200","Capital":"3000","Bank":"1000"{shares}}}{fx}}}"#,
                 self.run, self.source
             ),
         );
@@ -1419,32 +1614,34 @@ fn imported_history_without_rates_still_imports_and_is_listed() {
     );
     assert!(heard.contains(hint), "{heard}");
 
-    // A rate values an entry whole, so one that moves shares too is split.
-    let chunk = old.fixture.file(
-        "mixed-chunk.json",
-        &format!(
-            r#"{{"effective_date":"2026-01-01","effective_period":"FY2026-OPEN","idempotency_key":"with-shares","legs":[{{"side":"debit","account":"1200","amount":"500.00 EUR"}},{{"side":"credit","account":"3000","amount":"500.00 EUR"}},{{"side":"debit","account":"1300","amount":"10 SHARE"}},{{"side":"credit","account":"3100","amount":"10 SHARE"}}],"evidence":["{}"]}}"#,
-            old.source
-        ),
-    );
-    let planned = ok(
-        book,
-        &[
-            "migrate",
-            "stage",
-            &old.run,
-            "--intent",
-            &chunk,
-            "--dry-run",
-        ],
-    );
-    let heard = warning(&planned);
+    // The rate values the money of an entry, so one that moves shares too
+    // hears the same, stays one chunk, and takes the rate (fa-grdf).
+    let mixed = |key: &str, fx: &str| {
+        old.fixture.file(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-01-01","effective_period":"FY2026-OPEN","idempotency_key":"{key}","legs":[{{"side":"debit","account":"1200","amount":"500.00 EUR"}},{{"side":"credit","account":"3000","amount":"500.00 EUR"}},{{"side":"debit","account":"1300","amount":"10 SHARE"}},{{"side":"credit","account":"3100","amount":"10 SHARE"}}],"evidence":["{}"]{fx}}}"#,
+                old.source
+            ),
+        )
+    };
+    let stage = |chunk: &str| {
+        ok(
+            book,
+            &["migrate", "stage", &old.run, "--intent", chunk, "--dry-run"],
+        )
+    };
+    let heard = warning(&stage(&mixed("with-shares", "")));
     assert!(
-        heard.contains("split the entry, because SHARE has no rate")
-            && heard.contains("`fa migrate stage <run> --intent <chunk.json>`")
+        !heard.contains("split")
+            && heard.contains("`fa fx rate add --from-json <rate.json>`")
             && heard.contains(hint),
         "{heard}"
     );
+    let rate = old.fixture.rate("opening", "2026-01-01", 11);
+    let fx = format!(r#","fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#);
+    let valued = stage(&mixed("with-shares-valued", &fx));
+    assert!(rows(&valued, "warnings").is_empty(), "{}", valued.render());
 
     let (status, prepared) = old.prepare(&[]);
     assert_eq!(status, 0, "{}", prepared.render());
@@ -1871,6 +2068,44 @@ fn an_import_takes_the_rate_of_the_opening_date_and_reports_in_dollars() {
     // 550.00 and 40.00 of the old books, then 120.00.
     assert_eq!(total_debits(&events[0]), "710.00 USD");
     f.verify_offline(&[(file, text(data(&events[1]), "oid").to_string())]);
+}
+
+/// fa-grdf: old books whose clients also handed over shares import with the
+/// rate of the opening date as well. The euros take their value, the shares
+/// in the same entry none, and the finished import lists no entry without a
+/// value.
+#[test]
+fn an_import_that_moves_shares_takes_the_rate_of_its_money() {
+    let old = OldBooks::with_shares();
+    let (f, book) = (&old.fixture, &old.fixture.book);
+    let rate = f.rate("opening", "2026-01-01", 11);
+    let (status, prepared) = old.prepare(&[&rate]);
+    assert_eq!(status, 0, "{}", prepared.render());
+    assert!(
+        rows(&prepared, "warnings").is_empty(),
+        "{}",
+        prepared.render()
+    );
+    let legs = prepared_legs(&prepared);
+    let of = |unit: &str| -> Vec<&str> {
+        legs.iter()
+            .filter(|leg| leg.contains(&format!(" {unit} = ")))
+            .map(|leg| leg.rsplit(" = ").next().unwrap())
+            .collect()
+    };
+    assert_eq!(of("EUR"), ["550.00 USD"; 2], "{legs:?}");
+    assert_eq!(of("SHARE"), ["-"; 2], "{legs:?}");
+    // The shares stand in the entry of the euros.
+    let chunk = |unit: &str| {
+        legs.iter()
+            .filter(|leg| leg.contains(&format!(" {unit} = ")))
+            .map(|leg| leg.split('/').next().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(chunk("SHARE"), chunk("EUR"), "{legs:?}");
+
+    old.finish(&prepared);
+    assert_eq!(unvalued(book), (0, None));
 }
 
 /// fa-r8zg.32: closing a month must not put a foreign entry without a value out

@@ -831,10 +831,21 @@ fn acquisition_shape(
     if legs.is_empty() {
         return Ok(());
     }
-    if proposal.base_totals.is_some()
-        || legs.iter().any(|leg| {
-            leg.side != Side::Debit || !leg.settles.is_empty() || leg.base_amount.is_some()
-        })
+    // Shares bought for a foreign currency are one valued entry on an account
+    // without a lot policy (fa-grdf). The lot law here does not take one yet
+    // (fa-nr9h), and the same purchase works as two entries.
+    if proposal.base_totals.is_some() {
+        return Err(Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            "a governed lot account takes no leg of an entry valued under an FX law yet (fa-nr9h)",
+            "plan §5.2 (a lot's cost is a leg in the book's currency) and §6.5",
+            "post the quantity and its cost in the book's currency as one native entry, and the currency paid through the conversion account as a second, valued entry",
+        ));
+    }
+    if legs
+        .iter()
+        .any(|leg| leg.side != Side::Debit || !leg.settles.is_empty() || leg.base_amount.is_some())
     {
         return Err(invalid(
             "credits, applications and foreign-valued adjustments on a governed lot account require its supported source-bound disposal law",

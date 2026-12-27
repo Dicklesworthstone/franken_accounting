@@ -894,6 +894,69 @@ fn quantities_stay_out_of_money_totals_and_only_postable_shapes_are_accepted() {
         assert_eq!(error.predicate, predicate, "{name}: {error}");
     }
 }
+/// fa-grdf: shares bought with euros are one entry. An outsider values the
+/// euros from the cited rate, keeps the shares out of every money total, and
+/// refuses a share leg that carries a value.
+#[test]
+fn an_entry_with_money_and_shares_verifies_offline() {
+    const EUR: u32 = 1;
+    const SHARE: u32 = 10;
+    let leg = |code, debit, unit, native, base| TestLeg {
+        code,
+        debit,
+        unit,
+        native,
+        base,
+        entity: None,
+    };
+    let (records, rate) = basic();
+    let replayed = |records: &[Record], known_at| {
+        replay_fixture(
+            records,
+            Selection::AsOf(20),
+            known_at,
+            &book(&[]),
+            std::slice::from_ref(&rate),
+        )
+    };
+    let (money, _) = replayed(&records, 5).unwrap();
+    // Ten shares, and €3.00 that are $1.00 at the day's rate of 1/3.
+    let purchase = |shares: Option<i128>| {
+        let legs = [
+            leg("1000", true, SHARE, 10, shares),
+            leg("3000", false, SHARE, 10, shares),
+            leg("1000", true, EUR, 300, Some(100)),
+            leg("3000", false, EUR, 300, Some(100)),
+        ];
+        let mut all = records.clone();
+        all.push(entry(
+            6,
+            1,
+            10,
+            b"shares-for-euros",
+            &legs,
+            Some((1, &rate, None)),
+            None,
+            None,
+        ));
+        replayed(&all, 6)
+    };
+    let (result, _) = purchase(None).unwrap();
+    let net = |report: &VerifiedFunctionalTrialBalance, code: &str| {
+        let cell = report
+            .cells
+            .iter()
+            .find(|cell| cell.account == id(code))
+            .unwrap();
+        cell.debits - cell.credits
+    };
+    assert_eq!(net(&result, "1000"), net(&money, "1000") + 100);
+    assert_eq!(net(&result, "3000"), net(&money, "3000") - 100);
+    assert_eq!(result.entries, money.entries + 1);
+
+    let error = purchase(Some(100)).unwrap_err();
+    assert_eq!(error.predicate, "functional_valuation", "{error}");
+}
 /// fa-r8zg.32: an entry in euros without a rate and its exact reversal come to
 /// zero dollars at any rate, so a report that covers both counts neither. A
 /// report that covers one of them has no total to give and is refused by name.

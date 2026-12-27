@@ -86,6 +86,18 @@ pub(crate) fn admit(
             "value the foreign legs under a registered FX law with a witnessed Rate document, or post reciprocal base-unit legs",
         ));
     }
+    // FX admission has already valued every money leg, so a leg without a
+    // value is a quantity, which carries none (fa-grdf). Group readers take a
+    // valued pair entry leg for leg in the book's currency.
+    if fx_valued && proposal.legs.iter().any(|leg| leg.base_amount.is_none()) {
+        return Err(Refusal::new(
+            code::CLASS_NOT_IMPLEMENTED,
+            exit::REFUSAL,
+            "an entry with intercompany pairs values every leg, and a quantity such as shares or hours carries no value",
+            "plan §12.3, FA-INV-13 (intercompany matching reads every leg of a valued entry in the book's currency)",
+            "record what moves in shares or hours in an entry of its own, without intercompany pairs",
+        ));
+    }
     for pair in &pairs.pairs {
         let left = usize::from(pair.left_leg);
         let right = usize::from(pair.right_leg);

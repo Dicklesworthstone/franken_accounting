@@ -1489,7 +1489,8 @@ impl DayRates {
 
     /// The rates that value `proposal`: one of its own day for each currency
     /// that needs it. An entry stays without a value when no rate of its day is
-    /// named, or when it also moves shares or another thing that has no rate.
+    /// named. Shares or another quantity in it carry no value either way: the
+    /// rates value its money (fa-grdf).
     fn of(
         &self,
         book: &Book,
@@ -1497,11 +1498,8 @@ impl DayRates {
     ) -> Result<Vec<&(Oid, FxRateDocument)>, Fail> {
         let day = proposal.effective_date;
         let currencies = crate::fx::unvalued_currencies(book, proposal);
-        let only_money = proposal.legs.iter().all(|leg| {
-            leg.amount.unit == book.base_unit() || currencies.contains(&leg.amount.unit)
-        });
         let named = |currency: &UnitId| self.0.get(&(day, *currency));
-        if !only_money || currencies.iter().all(|currency| named(currency).is_none()) {
+        if currencies.iter().all(|currency| named(currency).is_none()) {
             return Ok(Vec::new());
         }
         currencies

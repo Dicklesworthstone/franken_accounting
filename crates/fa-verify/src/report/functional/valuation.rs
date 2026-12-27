@@ -380,8 +380,16 @@ fn parsed_entry(
                 }
                 None
             }
-            (Some(_), Some((unit, amount)))
-                if unit == spec.base
+            // A quantity is not money: an entry valued from its rates leaves
+            // it without a value, and no other law carries one (fa-grdf).
+            (Some(claim), None)
+                if !unit.currency && [law_oid(1), law_oid(3), law_oid(11)].contains(&claim.law) =>
+            {
+                None
+            }
+            (Some(_), Some((value_unit, amount)))
+                if unit.currency
+                    && value_unit == spec.base
                     && (amount > 0
                         || amount == 0
                             && base.as_ref().is_some_and(|claim| {
@@ -402,7 +410,7 @@ fn parsed_entry(
             _ => {
                 return Err(failed(
                     "functional_valuation",
-                    "an entry values every leg or none; only carrying relief/closing may be zero and base-unit legs stay at par",
+                    "an entry values every money leg or none, and a quantity never; only carrying relief/closing may be zero and base-unit legs stay at par",
                 ));
             }
         };
@@ -505,8 +513,18 @@ fn compute(
     }
     let mut groups: BTreeMap<(Option<String>, u32), Vec<usize>> = BTreeMap::new();
     let mut expected = Vec::with_capacity(legs.len());
+    // Legs in a quantity, which carry no value (fa-grdf).
+    let mut quantity = Vec::with_capacity(legs.len());
     for (ordinal, (leg, entity)) in legs.iter().zip(&entry.entities).enumerate() {
-        if leg.unit == base_unit {
+        let money = leg.unit == base_unit
+            || registry
+                .units
+                .get(&leg.unit)
+                .is_none_or(|unit| unit.currency);
+        quantity.push(!money);
+        if !money {
+            expected.push(0);
+        } else if leg.unit == base_unit {
             expected.push(leg.mantissa);
         } else {
             let rate = by_quote
@@ -570,7 +588,12 @@ fn compute(
         expected[target] = add(expected[target], difference)?;
         residual = Some((target as u16, base_unit, difference));
     }
-    if expected != entry.values(0..legs.len())? || residual != claim.residual {
+    let expected: Vec<Option<i128>> = expected
+        .into_iter()
+        .zip(quantity)
+        .map(|(value, quantity)| (!quantity).then_some(value))
+        .collect();
+    if expected != entry.amounts || residual != claim.residual {
         return Err(failed(
             "functional_valuation",
             "recorded base amounts or designated residual differ from exact independent conversion",

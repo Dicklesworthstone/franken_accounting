@@ -450,7 +450,7 @@ pub fn value_proposal(
     }
 
     for (leg, base_amt) in proposal.legs.iter_mut().zip(computed.base_amounts) {
-        leg.base_amount = Some(base_amt);
+        leg.base_amount = base_amt;
     }
 
     let mut rate_doc_oids = Vec::with_capacity(rate_docs.len());
@@ -793,6 +793,12 @@ fn foreign_money(id: UnitId, base_unit: UnitId, units: &UnitRegistry) -> Option<
         .filter(|unit| id != base_unit && matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
 }
 
+/// Shares, hours, goods and other quantities: not money, so no rate values
+/// them and a valued entry leaves them without a value (fa-grdf).
+fn is_quantity(kind: fa_money::UnitKind) -> bool {
+    crate::unvalued::unit_functional_role(kind) == crate::unvalued::FunctionalUnitRole::Quantity
+}
+
 /// The first leg in foreign money, with its unit.
 fn foreign_money_leg<'a>(
     proposal: &EntryPayload,
@@ -898,15 +904,13 @@ pub(crate) fn refuse_foreign_money(
 ) -> Result<(), Refusal> {
     const RATE: &str = "retain the day's rate with `fa fx rate add --from-json <rate.json>`";
     const FX: &str = r#""fx":{"law":"SpotClose","rates":["D:<oid>"]}"#;
-    let legs: Vec<_> = legs.into_iter().collect();
     let Some((leg, unit)) = legs
-        .iter()
+        .into_iter()
         .enumerate()
-        .find_map(|(leg, id)| foreign_money(*id, base_unit, units).map(|unit| (leg, unit)))
+        .find_map(|(leg, id)| foreign_money(id, base_unit, units).map(|unit| (leg, unit)))
     else {
         return Ok(());
     };
-    let alone = crate::unvalued::legs_without_rate(legs, unit, (base_unit, units));
     let own = units
         .get(base_unit)
         .map_or_else(|| "its own currency".into(), fa_money::Unit::spelling);
@@ -920,7 +924,7 @@ pub(crate) fn refuse_foreign_money(
         Unvalued::Entered => (
             format!("leg {leg} is in {foreign} and carries no value in {own}, the book's currency"),
             format!(
-                "{RATE}, then enter the amounts again with it: `--fx-rate D:<oid>` on `fa invoice` and `fa bill`, or {FX} in the entry's intent (`--intent <entry.json>`){alone}"
+                "{RATE}, then enter the amounts again with it: `--fx-rate D:<oid>` on `fa invoice` and `fa bill`, or {FX} in the entry's intent (`--intent <entry.json>`)"
             ),
         ),
         Unvalued::Built(built) => (
@@ -932,7 +936,7 @@ pub(crate) fn refuse_foreign_money(
         Unvalued::PriorPeriod(built) => (
             no_way(built),
             format!(
-                "correct the books on a day of an open period: retain the rate of that day with `fa fx rate add --from-json <rate.json>`, then `fa replace <entry> --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>` records an entry of this book again, and `fa post --intent <entry.json>` records what was never entered or corrects an imported entry; the new entry takes the same day as `effective_date` and {FX}{alone}"
+                "correct the books on a day of an open period: retain the rate of that day with `fa fx rate add --from-json <rate.json>`, then `fa replace <entry> --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>` records an entry of this book again, and `fa post --intent <entry.json>` records what was never entered or corrects an imported entry; the new entry takes the same day as `effective_date` and {FX}"
             ),
         ),
     };
@@ -1192,7 +1196,7 @@ pub(crate) fn admit_structure(
         }
     }
 
-    // Every leg carries its base amount, and base-unit legs stay at par.
+    // Every money leg carries its base amount, and base-unit legs stay at par.
     // A source-bound application may round to zero functional relief while
     // retaining a strictly positive foreign native amount. Its complete
     // shape and journal-derived relief are checked separately.
@@ -1201,6 +1205,31 @@ pub(crate) fn admit_structure(
     let mut by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
 
     for (idx, (leg, entity)) in proposal.legs.iter().zip(leg_entities).enumerate() {
+        // A quantity is not money: it carries no value and stays out of the
+        // totals. Only a law that values an entry from its rates takes one;
+        // the others carry recorded money alone (fa-grdf).
+        if leg.amount.unit != spec.base_unit
+            && let Some(unit) = units
+                .get(leg.amount.unit)
+                .filter(|unit| is_quantity(unit.kind))
+        {
+            let quantity = unit.spelling();
+            if leg.base_amount.is_some() {
+                return Err(fx_structure(format!(
+                    "leg {idx} is in {quantity}, a quantity, and carries a value in the book's currency: no rate values a quantity, so its legs carry none"
+                )));
+            }
+            if !matches!(
+                law,
+                FxLawId::SpotClose | FxLawId::PeriodAverage | FxLawId::SettlementSpotCarrying
+            ) {
+                return Err(fx_structure(format!(
+                    "leg {idx} is in {quantity}, a quantity, and FX law {} carries recorded money only: record what moves in {quantity} in an entry of its own",
+                    law.name()
+                )));
+            }
+            continue;
+        }
         let Some(base_amt) = leg.base_amount else {
             return Err(fx_structure(format!(
                 "leg {idx} is missing base_amount while base_totals is present"
@@ -1316,6 +1345,11 @@ pub(crate) fn admit_structure(
                 proposal.legs.len()
             )));
         };
+        if target_leg.base_amount.is_none() {
+            return Err(fx_structure(format!(
+                "base_totals.residual targets leg {idx}, a quantity, which carries no value in the book's currency"
+            )));
+        }
         if target_leg.amount.unit == spec.base_unit {
             return Err(Refusal::new(
                 code::UNBALANCED,
@@ -1594,14 +1628,17 @@ fn verify_claim(
             for (idx, (leg, expected_base)) in
                 proposal.legs.iter().zip(&computed.base_amounts).enumerate()
             {
-                if leg.base_amount != Some(*expected_base) {
+                if leg.base_amount != *expected_base {
                     return Ok(Err(Refusal::new(
                         code::UNBALANCED,
                         exit::REFUSAL,
                         format!(
                             "leg {idx} base_amount {:?} does not equal recomputed valuation {} under {}",
                             leg.base_amount,
-                            expected_base.render(units),
+                            expected_base.map_or_else(
+                                || "none (a quantity carries no value)".into(),
+                                |base| base.render(units)
+                            ),
                             claim.law.name()
                         ),
                         "FA-INV-01 (`base` and `base-residual`: kernel recomputes leg valuations and residual absorption from the cited Rate documents)",
@@ -2093,7 +2130,9 @@ fn entry_period(spec: &BookSpec, proposal: &EntryPayload) -> Result<PeriodDef, S
 }
 
 struct ComputedValuation {
-    base_amounts: Vec<Amount>,
+    /// Each leg's value in the book's currency, or `None` for a quantity
+    /// (shares, hours, goods), which carries none (fa-grdf).
+    base_amounts: Vec<Option<Amount>>,
     total_debits: i128,
     total_credits: i128,
     residual: Option<Residual>,
@@ -2135,6 +2174,15 @@ fn compute_entity_valuations(
                 effective_date.render()
             )));
         }
+        if units
+            .get(doc.quote_unit)
+            .is_some_and(|unit| is_quantity(unit.kind))
+        {
+            return Err(fx_structure(format!(
+                "rate document quotes {}, a quantity: a price of shares, hours or goods is not an exchange rate, and a quantity carries no value in the book's currency",
+                unit_code(units, doc.quote_unit)
+            )));
+        }
         if by_quote.insert(doc.quote_unit, doc).is_some() {
             return Err(fx_structure(format!(
                 "multiple rate documents supplied for quote_unit {}",
@@ -2150,18 +2198,22 @@ fn compute_entity_valuations(
         entity_groups.entry(entity.clone()).or_default().push(idx);
     }
 
-    let mut base_amounts = vec![Amount::new(base_unit, 0); legs.len()];
+    let mut base_amounts = vec![None; legs.len()];
     let mut total_debits = 0i128;
     let mut total_credits = 0i128;
     let mut recorded_residual: Option<Residual> = None;
 
     for (_entity, indices) in entity_groups {
-        // Group indices within this entity by foreign currency (base_unit legs stay at par).
+        // Group indices within this entity by foreign currency (base_unit legs
+        // stay at par, and a quantity carries no value).
         let mut foreign_units: BTreeMap<UnitId, Vec<usize>> = BTreeMap::new();
         for &idx in &indices {
             let u = legs[idx].amount.unit;
+            if u != base_unit && units.get(u).is_some_and(|unit| is_quantity(unit.kind)) {
+                continue;
+            }
             if u == base_unit {
-                base_amounts[idx] = legs[idx].amount;
+                base_amounts[idx] = Some(legs[idx].amount);
                 match legs[idx].side {
                     Side::Debit => {
                         total_debits = total_debits
@@ -2181,21 +2233,10 @@ fn compute_entity_valuations(
 
         for (f_unit, f_indices) in foreign_units {
             let Some(&doc) = by_quote.get(&f_unit) else {
-                let mut refusal = fx_structure(format!(
+                return Err(fx_structure(format!(
                     "no FxRateDocument supplied for foreign unit {}",
                     unit_code(units, f_unit)
-                ));
-                // No rate document can name a quantity, so asking for one is
-                // no way out; the entry has to be split.
-                let quoted = rate_docs.first().and_then(|doc| units.get(doc.quote_unit));
-                if let Some(foreign) = quoted {
-                    let alone =
-                        crate::unvalued::legs_without_rate([f_unit], foreign, (base_unit, units));
-                    if !alone.is_empty() {
-                        refusal.fix = format!("split the entry{alone}");
-                    }
-                }
-                return Err(refusal);
+                )));
             };
             let rate = doc.to_rate(budget)?;
             let sub_legs: Vec<LegValue> = f_indices
@@ -2208,7 +2249,7 @@ fn compute_entity_valuations(
             let val = value_legs(budget, &sub_legs, base_unit, &rate, doc.rounding, units)
                 .map_err(valuation_refusal)?;
             for (&orig_idx, &b_amt) in f_indices.iter().zip(&val.base_amounts) {
-                base_amounts[orig_idx] = b_amt;
+                base_amounts[orig_idx] = Some(b_amt);
             }
             total_debits = total_debits
                 .checked_add(val.base_debits.mantissa)
@@ -2484,13 +2525,13 @@ mod tests {
 
     /// The way out names what the kernel takes for this entry, so that nobody
     /// is sent on to the next refusal: a hold is not replaced, an import and an
-    /// entry that was already taken back cannot be, and no rate values shares.
+    /// entry that was already taken back cannot be. Shares in the entry change
+    /// nothing: the rate values its money, and they carry no value (fa-grdf).
     #[test]
     fn the_way_out_of_an_unvalued_entry_is_one_the_kernel_takes() {
         use crate::unvalued::{UnvaluedReading, unvalued_refusal};
 
         const REPLACE: &str = "`fa replace ";
-        const SPLIT: &str = "(SHARE has no rate: enter the EUR amounts alone, and what moves in SHARE as another entry, shares together with their cost in USD)";
         let (spec, units, mut sale) = carrying_close(110);
         let eur = units.get(units.lookup("EUR").unwrap()).unwrap();
         let share = units.lookup("SHARE").unwrap();
@@ -2532,7 +2573,7 @@ mod tests {
                 assert_eq!(alone.contains(REPLACE), way == REPLACE, "{alone}");
                 assert!(!alone.contains("SHARE"), "{alone}");
                 let mixed = fix(class, &with_shares, None);
-                assert!(mixed.contains(way) && mixed.contains(SPLIT), "{mixed}");
+                assert_eq!(mixed, alone, "shares change nothing: {mixed}");
             }
             // Its one reversal is recorded, and the reading does not cover it.
             let split = fix(EntryClass::ORIGINAL, &money, Some(VId(4)));
@@ -2551,10 +2592,13 @@ mod tests {
                 .fix
         };
         let prior = Unvalued::PriorPeriod("a restatement");
-        for (legs, mixed) in [(&money, false), (&with_shares, true)] {
-            assert_eq!(refused(legs, Unvalued::Entered).contains(SPLIT), mixed);
+        for legs in [&money, &with_shares] {
+            assert_eq!(
+                refused(legs, Unvalued::Entered),
+                refused(&money, Unvalued::Entered)
+            );
             let correction = refused(legs, prior);
-            assert_eq!(correction.contains(SPLIT), mixed, "{correction}");
+            assert!(!correction.contains("SHARE"), "{correction}");
             // An imported entry has no reversal, and a forgotten one no target.
             for step in [
                 REPLACE,

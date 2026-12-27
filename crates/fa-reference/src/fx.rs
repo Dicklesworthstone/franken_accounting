@@ -605,6 +605,83 @@ pub fn value_entity_legs(
     })
 }
 
+/// Output of [`value_entry_legs`]: each leg's value, `None` for a quantity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleEntryValuation {
+    pub base_mantissas: Vec<Option<i128>>,
+    pub base_debits: i128,
+    pub base_credits: i128,
+    /// `(leg_ordinal, absorbed_base_mantissa)` if a rounding residual was absorbed.
+    pub residual: Option<(u16, i128)>,
+}
+
+/// Independently value an entry that may also move quantities, such as
+/// shares, hours or goods (fa-grdf). A quantity is not money: no rate quotes
+/// it, its legs balance natively per entity and carry no value, and the totals
+/// and any residual cover the money legs alone, valued as
+/// [`value_entity_legs`] values them.
+pub fn value_entry_legs(
+    legs: &[OracleFxLeg],
+    quantities: &BTreeSet<u32>,
+    base_unit: u32,
+    base_scale: u8,
+    rates: &BTreeMap<u32, OracleRateQuote>,
+) -> Result<OracleEntryValuation, String> {
+    if quantities.contains(&base_unit) {
+        return Err(format!("base unit {base_unit} is a quantity"));
+    }
+    if let Some(unit) = rates.keys().find(|unit| quantities.contains(unit)) {
+        return Err(format!(
+            "rate quote for unit {unit}, a quantity: no rate values a quantity"
+        ));
+    }
+    let (quantity, money): (Vec<usize>, Vec<usize>) =
+        (0..legs.len()).partition(|&idx| quantities.contains(&legs[idx].unit));
+    let mut native: BTreeMap<(Option<&str>, u32), (i128, i128)> = BTreeMap::new();
+    for &idx in &quantity {
+        let leg = &legs[idx];
+        if leg.mantissa <= 0 {
+            return Err(format!("leg {idx} has non-positive mantissa"));
+        }
+        let (debits, credits) = native.entry((leg.entity.as_deref(), leg.unit)).or_default();
+        let total = match leg.side {
+            Side::Debit => debits,
+            Side::Credit => credits,
+        };
+        *total = total
+            .checked_add(leg.mantissa)
+            .ok_or_else(|| "native quantity overflow".to_string())?;
+    }
+    if let Some(((entity, unit), (debits, credits))) = native
+        .iter()
+        .find(|(_, (debits, credits))| debits != credits)
+    {
+        return Err(format!(
+            "native legs in unit {unit} for entity {entity:?} do not balance: {debits} != {credits}"
+        ));
+    }
+    let money_legs: Vec<OracleFxLeg> = money.iter().map(|&idx| legs[idx].clone()).collect();
+    let valued = value_entity_legs(&money_legs, base_unit, base_scale, rates)?;
+    let mut base_mantissas = vec![None; legs.len()];
+    for (&idx, value) in money.iter().zip(valued.base_mantissas) {
+        base_mantissas[idx] = Some(value);
+    }
+    let residual = valued
+        .residual
+        .map(|(ordinal, amount)| {
+            u16::try_from(money[usize::from(ordinal)])
+                .map(|ordinal| (ordinal, amount))
+                .map_err(|_| "ordinal overflow".to_string())
+        })
+        .transpose()?;
+    Ok(OracleEntryValuation {
+        base_mantissas,
+        base_debits: valued.base_debits,
+        base_credits: valued.base_credits,
+        residual,
+    })
+}
+
 /// Independently verify a realized FX settlement entry under
 /// `SettlementCarryingBasis` (`FA-INV-01.realized-fx`, plan §5.2).
 ///
@@ -1712,6 +1789,101 @@ mod carrying_tests {
         ] {
             check(legs, 110).expect_err(what);
         }
+    }
+
+    /// fa-grdf: shares bought in euros are one entry. Its money is valued and
+    /// balances in the book's currency; the shares balance in shares alone.
+    #[test]
+    fn base_totals_cover_money_legs_only() {
+        const USD: u32 = 1;
+        const EUR: u32 = 2;
+        const SHARE: u32 = 3;
+        let leg = |side, account, unit, mantissa| OracleFxLeg {
+            side,
+            account,
+            unit,
+            mantissa,
+            entity: None,
+        };
+        let quote = |rate_num, rate_den| {
+            BTreeMap::from([(
+                EUR,
+                OracleRateQuote {
+                    quote_unit: EUR,
+                    quote_scale: 2,
+                    rate_num,
+                    rate_den,
+                    rounding_law: "HalfEven".into(),
+                },
+            )])
+        };
+        let shares = BTreeSet::from([SHARE]);
+
+        // 10 shares at a cost of $11.00, paid with €10.00 at 1.10.
+        let purchase = [
+            leg(Side::Debit, 1300, SHARE, 10),
+            leg(Side::Credit, 1310, SHARE, 10),
+            leg(Side::Debit, 1300, USD, 1100),
+            leg(Side::Credit, 1590, USD, 1100),
+            leg(Side::Debit, 1590, EUR, 1000),
+            leg(Side::Credit, 1288, EUR, 1000),
+        ];
+        let valued = value_entry_legs(&purchase, &shares, USD, 2, &quote(11, 10)).unwrap();
+        assert_eq!(
+            valued,
+            OracleEntryValuation {
+                base_mantissas: vec![None, None, Some(1100), Some(1100), Some(1100), Some(1100)],
+                base_debits: 2200,
+                base_credits: 2200,
+                residual: None,
+            }
+        );
+
+        // A residual lands on a money leg, named by its place in the entry.
+        let rounded = [
+            leg(Side::Debit, 1300, SHARE, 5),
+            leg(Side::Credit, 1310, SHARE, 5),
+            leg(Side::Debit, 1200, EUR, 3),
+            leg(Side::Debit, 1200, EUR, 3),
+            leg(Side::Credit, 4000, EUR, 6),
+        ];
+        let valued = value_entry_legs(&rounded, &shares, USD, 2, &quote(1, 2)).unwrap();
+        assert_eq!(
+            valued.base_mantissas,
+            [None, None, Some(2), Some(2), Some(4)]
+        );
+        assert_eq!((valued.base_debits, valued.base_credits), (4, 4));
+        assert_eq!(valued.residual, Some((4, 1)));
+        // Without the shares, the same money is valued the same way.
+        let money = value_entity_legs(&rounded[2..], USD, 2, &quote(1, 2)).unwrap();
+        assert_eq!(money.base_mantissas, [2, 2, 4]);
+        assert_eq!(money.residual, Some((2, 1)));
+
+        // No rate values a quantity, and shares balance in shares.
+        let mut priced = quote(11, 10);
+        priced.insert(
+            SHARE,
+            OracleRateQuote {
+                quote_unit: SHARE,
+                quote_scale: 0,
+                rate_num: 110,
+                rate_den: 1,
+                rounding_law: "HalfEven".into(),
+            },
+        );
+        let err = value_entry_legs(&purchase, &shares, USD, 2, &priced).unwrap_err();
+        assert!(err.contains("a quantity"), "{err}");
+        let mut short = purchase.clone();
+        short[1].mantissa = 9;
+        let err = value_entry_legs(&short, &shares, USD, 2, &quote(11, 10)).unwrap_err();
+        assert!(err.contains("do not balance"), "{err}");
+        // Read as money, the shares find no rate: the oracle never values them.
+        let err =
+            value_entry_legs(&purchase, &BTreeSet::new(), USD, 2, &quote(11, 10)).unwrap_err();
+        assert!(
+            err.contains("missing rate quote for foreign unit 3"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -367,6 +367,18 @@ fn parse_rate(doc: &Json, book: &Book) -> Result<FxRateDocument, Fail> {
     // which `--reporting-unit` names by its newest version.
     let base = string("base_unit")?;
     let quote = string("quote_unit")?;
+    let quote_unit = resolve_unit_on(book, quote, as_of).ok_or_else(|| unknown(quote))?;
+    // A price of shares, hours or goods is not an exchange rate: an entry
+    // that moves them values its money and leaves them without a value
+    // (fa-grdf).
+    if quote_unit != book.base_unit() && !is_foreign_currency(book, quote_unit) {
+        return Err(usage(
+            format!(
+                "rate: quote_unit {quote} is not a currency; a price of shares, hours or goods is not an exchange rate, and an entry that moves them needs the rate of its money only"
+            ),
+            RATE_USAGE,
+        ));
+    }
     Ok(FxRateDocument::new(
         FxRateTerms {
             base_unit: book
@@ -374,7 +386,7 @@ fn parse_rate(doc: &Json, book: &Book) -> Result<FxRateDocument, Fail> {
                 .units
                 .lookup(base)
                 .ok_or_else(|| unknown(base))?,
-            quote_unit: resolve_unit_on(book, quote, as_of).ok_or_else(|| unknown(quote))?,
+            quote_unit,
             rate_num: rational_term("rate_num")?,
             rate_den: rational_term("rate_den")?,
             rounding,
@@ -476,14 +488,6 @@ pub(crate) fn warn_unvalued_import<'a>(
     let Some((name, currency, proposal)) = unvalued.next() else {
         return;
     };
-    let quantity = proposal
-        .legs
-        .iter()
-        .filter_map(|leg| units.get(leg.amount.unit))
-        .find(|unit| {
-            fa_journal::unvalued::unit_functional_role(unit.kind)
-                == fa_journal::unvalued::FunctionalUnitRole::Quantity
-        });
     let others = match unvalued.count() {
         0 => String::new(),
         1 => ", and so does 1 more".into(),
@@ -493,17 +497,10 @@ pub(crate) fn warn_unvalued_import<'a>(
         .get(book.base_unit())
         .map_or_else(|| "its own currency".into(), fa_money::Unit::spelling);
     let foreign = currency.spelling();
-    // A rate values an entry whole, and shares or hours have none.
-    let value_it = quantity.map(fa_money::Unit::spelling).map_or_else(
-        || format!("{again} with {IMPORT_FX}"),
-        |quantity| {
-            format!(
-                "split the entry, because {quantity} has no rate: in a run without a prepared import (`fa migrate open --intent <run.json>` makes one), `fa migrate stage <run> --intent <chunk.json>` takes its {foreign} amounts as one chunk with {IMPORT_FX}, and the rest as another"
-            )
-        },
-    );
+    // The rate values the money of the entry; shares or hours in it carry no
+    // value and stay in the same chunk (fa-grdf).
     out.warn(format!(
-        "{name} of {} holds {foreign} without its value in {own}, the book's currency{others}: once the run is finalized, no report in {own} can cover such an entry. If the rate is known, retain it with `fa fx rate add --from-json <rate.json>`, then {value_it}",
+        "{name} of {} holds {foreign} without its value in {own}, the book's currency{others}: once the run is finalized, no report in {own} can cover such an entry. If the rate is known, retain it with `fa fx rate add --from-json <rate.json>`, then {again} with {IMPORT_FX}",
         proposal.effective_date.render(),
     ));
 }
