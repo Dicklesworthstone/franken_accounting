@@ -15,6 +15,7 @@
 #   - scripts/tests/tier0_selftest.sh::landing_lease_binds_live_holder
 #   - scripts/tests/tier0_selftest.sh::tier0_fast_g0_preflight_catches_unbacked_proof_prose
 #   - scripts/tests/tier0_selftest.sh::tier0_acceptance_readiness_fails_fast_on_refused_block
+#   - scripts/tests/tier0_selftest.sh::tier0_registry_check_reads_the_copy_on_the_worker
 # =============================================================================
 
 set -uo pipefail
@@ -1230,7 +1231,85 @@ PY
   return 0
 }
 
-if [ "$#" -ne 1 ] || [ "$1" != landing_lease_binds_live_holder ]; then
+# 16. registry-check on a worker (fa-r8zg.1): rch copies the repository to a
+#     folder of its own choosing, so a path of this host may name nothing there.
+#     The stubs model such a worker. Nothing is compiled.
+tier0_registry_check_reads_the_copy_on_the_worker() {
+  local rw_repo="$base/rw-repo" case_name want rc
+  mkdir -p "$base/rw-bin" "$rw_repo/scripts/lib" "$rw_repo/registries" "$rw_repo/tools/registry-check"
+  cp "$SOURCE_ROOT/scripts/tier0.sh" "$rw_repo/scripts/tier0.sh"
+  cp "$SOURCE_ROOT/scripts/lib/gate_verdict.sh" "$rw_repo/scripts/lib/gate_verdict.sh"
+  printf '[workspace]\n' > "$rw_repo/Cargo.toml"
+  printf 'id = "FA-INV-01"\n' > "$rw_repo/registries/invariants.toml"
+
+  cat > "$base/rw-bin/rch" <<'WORKER_RCH'
+#!/usr/bin/env bash
+set -uo pipefail
+shift 2
+host="$PWD"
+worker="$(mktemp -d "$RW_WORKERS/worker.XXXXXX")"
+cp -R "$host/." "$worker"
+cd "$worker" || exit 97
+printf '[RCH] Selected worker: hz2 at 10.0.0.2\n'
+RW_HOST="$host" "$@"
+rc=$?
+printf 'Remote command finished: exit=%s\n' "$rc"
+exit "$rc"
+WORKER_RCH
+  cat > "$base/rw-bin/cargo" <<'WORKER_CARGO'
+#!/usr/bin/env bash
+set -uo pipefail
+if [ "${1:-}" = check ]; then
+  printf '    Finished `dev` profile\n'
+fi
+[ "${1:-}" = run ] || exit 0
+while [ "$#" -gt 1 ] && [ "$1" != --root ]; do shift; done
+root="${2:-.}"
+if [ -n "${RW_HOST:-}" ] && [ "$root" = "$RW_HOST" ]; then
+  printf 'FAIL registry-check — this worker has no folder %s\n' "$root"
+  exit 1
+fi
+if ! grep -Fq FA-INV-01 "$root/registries/invariants.toml"; then
+  printf 'FAIL registry-check — FA-INV-01 is not registered\n'
+  exit 1
+fi
+printf 'registry-check: ok (1 TOML files, 1/1 live invariant clauses)\n'
+WORKER_CARGO
+  chmod +x "$base/rw-bin/rch" "$base/rw-bin/cargo"
+  mkdir -p "$base/rw-workers"
+  git init -q -b main "$rw_repo"
+  git -C "$rw_repo" config user.name "Tier0 RW"
+  git -C "$rw_repo" config user.email "rw@example.invalid"
+
+  for case_name in sound broken; do
+    want=0
+    if [ "$case_name" = broken ]; then
+      want=1
+      printf 'id = "FA-INV-99"\n' > "$rw_repo/registries/invariants.toml"
+    fi
+    git -C "$rw_repo" add -A
+    git -C "$rw_repo" commit -q -m "fixture: $case_name registry"
+    rc=0
+    (
+      cd "$rw_repo" || exit 1
+      unset FA_REGISTRY_CHECK_BIN
+      CARGO_TARGET_DIR="$base/rw-target" RW_WORKERS="$base/rw-workers" \
+        FA_RCH_BIN="$base/rw-bin/rch" FA_CARGO_BIN="$base/rw-bin/cargo" \
+        bash scripts/tier0.sh --full --no-note --log-dir "$base/rw-$case_name-logs"
+    ) >"$base/rw-$case_name.out" 2>"$base/rw-$case_name.err" || rc=$?
+    if [ "$rc" -ne "$want" ] \
+      || ! grep -Eq "^(PASS|FAIL) g0-docs-registry tier0 .* exit_code=$want .* lane=remote " "$base/rw-$case_name.out"; then
+      gate_fail "tier0_registry_check_reads_the_copy_on_the_worker — $case_name registry ended $rc, wanted $want ($(cat "$base/rw-$case_name.out" "$base/rw-$case_name.err" "$base/rw-$case_name-logs/g0-docs-registry.log"))"
+      return 1
+    fi
+  done
+
+  gate_pass "tier0_registry_check_reads_the_copy_on_the_worker (a worker without this host's path: sound registry PASS, broken registry FAIL)"
+  return 0
+}
+
+if [ "$#" -ne 1 ] || { [ "$1" != landing_lease_binds_live_holder ] \
+  && [ "$1" != tier0_registry_check_reads_the_copy_on_the_worker ]; }; then
   setup_fixture_repo
 fi
 
@@ -1252,6 +1331,7 @@ if [ "$#" -gt 0 ]; then
       landing_lease_binds_live_holder|\
       tier0_fast_g0_preflight_catches_unbacked_proof_prose|\
       tier0_acceptance_readiness_fails_fast_on_refused_block|\
+      tier0_registry_check_reads_the_copy_on_the_worker|\
       local_fallback_resolves_real_cargo_only_when_permitted)
         "$fn"
         ;;
@@ -1277,6 +1357,7 @@ else
   landing_lease_binds_live_holder
   tier0_fast_g0_preflight_catches_unbacked_proof_prose
   tier0_acceptance_readiness_fails_fast_on_refused_block
+  tier0_registry_check_reads_the_copy_on_the_worker
 fi
 
 gate_verdict

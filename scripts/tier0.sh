@@ -598,9 +598,10 @@ if [ "$has_reg_check" -eq 1 ] || [ "$has_docs_sync" -eq 1 ]; then
           g0_remote_refused=1
           g0_remote_reason="TIER0_FORCE_LOCAL=1"
         elif command -v "$RCH_BIN" >/dev/null 2>&1; then
+          # The worker runs in its own copy of $repo; a path of this host may not exist there.
           RUST_LOG="${RUST_LOG:-info},rch::hook::transfer_orchestration=info" \
             RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
-            "$RCH_BIN" exec -- "$CARGO_BIN" run --locked -j "$TIER0_JOBS" -p registry-check -- --root "$repo" >"$g0_reg_log" 2>&1
+            "$RCH_BIN" exec -- "$CARGO_BIN" run --locked -j "$TIER0_JOBS" -p registry-check -- --root . >"$g0_reg_log" 2>&1
           g0_reg_rc=$?
           g0_lane="remote"
           g0_worker="$(extract_worker "$g0_reg_log")"
