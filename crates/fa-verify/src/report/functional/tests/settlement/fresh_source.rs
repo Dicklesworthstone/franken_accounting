@@ -11,30 +11,6 @@ fn atomic_history(key: &[u8]) -> (Vec<Record>, Vec<RateFixture>, Record) {
     (records, rates, source)
 }
 
-fn order_publications(records: &mut [Record]) {
-    records.sort_by_key(|record| {
-        (
-            record.envelope.commit_seq,
-            if record.envelope.kind == KIND_ENTRY {
-                handle(record).0
-            } else {
-                0
-            },
-        )
-    });
-    let mut previous = None;
-    let mut ordinal = 0;
-    for record in records {
-        if previous == Some(record.envelope.commit_seq) {
-            ordinal += 1;
-        } else {
-            ordinal = 0;
-            previous = Some(record.envelope.commit_seq);
-        }
-        record.envelope.within_commit_ordinal = ordinal;
-    }
-}
-
 fn refused(mut records: Vec<Record>, rates: &[RateFixture]) {
     order_publications(&mut records);
     assert!(replay_settlements(&records, rates).is_err());

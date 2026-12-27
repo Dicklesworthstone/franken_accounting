@@ -1567,6 +1567,231 @@ fn part_of_a_euro_hold_is_posted_by_following_the_refusal() {
     assert_eq!(unvalued(book), (0, None));
 }
 
+/// fa-7jga: one batch may record an entry and take it back. An outsider can
+/// still check the dollars of a book that also settled a euro invoice.
+#[test]
+fn an_entry_and_its_reversal_in_one_batch_verify_offline_beside_a_settled_euro_invoice() {
+    let f = Fixture::new();
+    let book = &f.book;
+    let chart = f.file(
+        "dollar-chart.json",
+        r#"{"accounts":[{"code":"1100","name":"Cash","type":"Asset","unit":"USD"},{"code":"3900","name":"FX conversion","type":"Equity","unit":"any-currency"},{"code":"4100","name":"Fees","type":"Revenue","unit":"USD"},{"code":"4900","name":"Realized FX","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(book, &["chart", "import", &chart]);
+    let party = f.file(
+        "customer.json",
+        r#"{"code":"CUST","kind":"Customer","name":"Foreign customer"}"#,
+    );
+    ok(book, &["party", "add", &party]);
+    let spot = f.rate("invoice", "2026-01-05", 11);
+    let invoice = f.file(
+        "invoice.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-05","idempotency_key":"invoice","legs":[{{"side":"debit","account":"1200","party":"CUST","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{spot}"]}}}}"#
+        ),
+    );
+    let invoice = ok(
+        book,
+        &["post", "--intent", &invoice, "--evidence", &f.evidence],
+    );
+
+    // The entry's id is known from the plan, so the same batch can name it.
+    let wrong = format!(
+        r#"{{"effective_date":"2026-01-10","idempotency_key":"wrong","legs":[{{"side":"debit","account":"1100","amount":"20.00 USD"}},{{"side":"credit","account":"4100","amount":"20.00 USD"}}],"evidence":["{}"]}}"#,
+        f.evidence
+    );
+    let batch = |name: &str, intents: &str| {
+        f.file(
+            &format!("{name}.json"),
+            &format!(r#"{{"idempotency_key":"{name}","intents":[{intents}]}}"#),
+        )
+    };
+    let planned = ok(
+        book,
+        &["batch", "--intent", &batch("alone", &wrong), "--dry-run"],
+    );
+    let target = text(&rows(data(&planned), "members")[0], "vid");
+    let back = format!(
+        r#"{{"class":"Reversal","reverses":"{target}","reason":"DataEntryError","effective_date":"2026-01-10","idempotency_key":"back"}}"#
+    );
+    let both = batch("both", &format!("{wrong},{back}"));
+    ok(book, &["batch", "--intent", &both]);
+
+    let settlement = f.file(
+        "settlement.json",
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"115","rate_den":"100","rounding":"HalfEven","as_of":"2026-01-20","retrieved_at_ns":1768867200000000000,"purpose":"settlement","source":"Bank receipt advice"}"#,
+    );
+    let settlement = ok(book, &["fx", "rate", "add", "--from-json", &settlement]);
+    let applied = format!("{}:0=100.00 EUR", text(data(&invoice), "vid"));
+    ok(
+        book,
+        &[
+            "receipt",
+            "--party",
+            "CUST",
+            "--number",
+            "R-1",
+            "--date",
+            "2026-01-20",
+            "--cash",
+            "1100",
+            "--receivable",
+            "1200",
+            "--amount",
+            "115.00 USD",
+            "--applies",
+            &applied,
+            "--fx-rate",
+            text(data(&settlement), "oid"),
+            "--conversion",
+            "3900",
+            "--realized-fx",
+            "4900",
+            "--evidence",
+            &f.evidence,
+        ],
+    );
+
+    let file = f.dir.join("january.cert");
+    let january = ok_many(
+        book,
+        &[
+            "tb",
+            "--functional",
+            "--period",
+            "FY2026-P01",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ],
+    );
+    // The invoice 110.00, the batch 40.00, and the receipt: 110.00 relieved,
+    // 115.00 in cash and the 5.00 gained.
+    assert_eq!(total_debits(&january[0]), "380.00 USD");
+    f.verify_offline(&[(file, text(data(&january[1]), "oid").into())]);
+}
+
+/// fa-lh12: a month end promotes one draft with the revaluation of its euros
+/// and the accrued rent. An outsider can check the dollars of that book.
+#[test]
+fn a_revaluation_and_an_accrual_promoted_together_verify_offline() {
+    let f = Fixture::new();
+    let book = &f.book;
+    let chart = f.file(
+        "month-end-chart.json",
+        r#"{"accounts":[{"code":"1290","name":"Receivable valuation","type":"Asset","unit":"USD"},{"code":"2300","name":"Accrued rent","type":"Liability","unit":"USD"},{"code":"4700","name":"Unrealized gain","type":"Revenue","unit":"USD"},{"code":"6100","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(book, &["chart", "import", &chart]);
+    f.post("january-sale", "2026-01-05", "100.00", 11);
+    ok(
+        book,
+        &[
+            "fx",
+            "routes",
+            "set",
+            "--route",
+            "1200:1290:4700",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "routes",
+            "--yes",
+        ],
+    );
+    let closing = f.file(
+        "closing-rate.json",
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"12","rate_den":"10","rounding":"HalfEven","as_of":"2026-01-31","retrieved_at_ns":1769817600000000000,"purpose":"period_close","source":"ECB closing rate"}"#,
+    );
+    let closing = ok(book, &["fx", "rate", "add", "--from-json", &closing]);
+    let closing = format!("D:{}", text(data(&closing), "oid"));
+
+    ok(book, &["draft", "new", "month-end", "--as", "clerk"]);
+    let review = ok(
+        book,
+        &[
+            "fx",
+            "revalue",
+            "--period",
+            "FY2026-P01",
+            "--account",
+            "1200",
+            "--rate",
+            &closing,
+            "--key",
+            "revalue",
+            "--as",
+            "clerk",
+            "--review-only",
+        ],
+    );
+    ok(
+        book,
+        &[
+            "fx",
+            "revalue",
+            "--review",
+            text(data(&review), "bytes"),
+            "--digest",
+            text(data(&review), "review_digest"),
+            "--as",
+            "clerk",
+            "--draft",
+            "month-end",
+        ],
+    );
+    let rent = f.file(
+        "rent.json",
+        r#"{"class":"Adjusting","effective_date":"2026-01-31","idempotency_key":"rent","legs":[{"side":"debit","account":"6100","amount":"7.00 USD"},{"side":"credit","account":"2300","amount":"7.00 USD"}]}"#,
+    );
+    // The draft holds a member whose planner could read the book. Whoever adds
+    // to it needs that right too, and the refusal names it.
+    let mut accrual = vec![
+        "post",
+        "--intent",
+        rent.as_str(),
+        "--evidence",
+        f.evidence.as_str(),
+        "--as",
+        "clerk",
+        "--draft",
+        "month-end",
+    ];
+    let (status, refused) = run(book, &accrual);
+    assert_eq!(status, 7, "{}", refused.render());
+    let refusal = data(&refused).get("refusal").unwrap();
+    let missing = rows(refusal.get("fix").unwrap(), "rerun_with");
+    accrual.extend(missing.iter().map(|word| word.as_str().unwrap()));
+    assert_eq!(accrual[9..], ["--grant", "read"]);
+    ok(book, &accrual);
+    let promoted = ok(
+        book,
+        &[
+            "draft",
+            "promote",
+            "month-end",
+            "--as",
+            "controller",
+            "--yes",
+        ],
+    );
+    assert_eq!(rows(data(&promoted), "entries").len(), 2);
+
+    let file = f.dir.join("january.cert");
+    let january = ok_many(
+        book,
+        &[
+            "tb",
+            "--functional",
+            "--period",
+            "FY2026-P01",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ],
+    );
+    // The sale at 1.10, ten dollars more at the closing 1.20, and the rent.
+    assert_eq!(total_debits(&january[0]), "127.00 USD");
+    f.verify_offline(&[(file, text(data(&january[1]), "oid").into())]);
+}
+
 /// fa-r8zg.32: the same books, imported with the rate of the opening date, are
 /// in every report in the book's own currency, and an outsider can check it.
 #[test]

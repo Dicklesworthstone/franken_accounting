@@ -780,6 +780,7 @@ fn mixed_revaluation_drafts_keep_each_planners_authority_and_refuse_changed_sour
                     refused.message,
                     "the current capability does not admit the complete draft"
                 );
+                assert_eq!(refused.rerun_args(), ["--grant", "read"]);
                 assert_eq!(f.h.db.frontier().unwrap(), head);
                 assert_eq!(f.h.draft(name), retained);
                 members[1].0 = agent.clone();

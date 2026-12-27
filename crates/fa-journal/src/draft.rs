@@ -1901,13 +1901,21 @@ fn admit_retained_members<V: asupersync::fs::Vfs + Clone>(
                 proposal,
                 planned.intent.approvals(),
             )? {
-                return Ok(Err(Refusal::new(
+                let refused = Refusal::new(
                     refusal.code,
                     refusal.exit,
                     "the current capability does not admit the complete draft",
                     "plan §15.2 (draft preparation under current authority)",
                     "use a capability covering every planned request and its reviewed effects",
-                )));
+                );
+                // The owner may hear which right is missing. Any other ground
+                // would say what a member holds.
+                let right = refusal.rerun_args();
+                return Ok(Err(if right.is_empty() {
+                    refused
+                } else {
+                    refused.rerun_with(right.to_vec())
+                }));
             }
         }
     }

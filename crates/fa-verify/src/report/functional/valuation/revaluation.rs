@@ -254,11 +254,29 @@ pub(super) struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
+    /// Whether the entry may be recorded together with a revaluation, by the
+    /// ledger's own rule: an Original or Adjusting entry that takes nothing
+    /// back, holds and settles nothing, and computes nothing from the book.
+    /// It must also stay off every revalued account, which the caller checks.
+    fn routine(&self, index: usize) -> Result<bool, ReportError> {
+        let envelope = &self.envelopes[index];
+        let (length, record) = self.records[index];
+        let shape = metadata::entry_source_shape(&record[..length], envelope)?;
+        Ok(matches!(envelope.class, 1 | 7)
+            && shape.lifecycle_free
+            && !shape.aggregate_basis
+            && self.parsed[&index]
+                .details
+                .iter()
+                .all(|detail| detail.settlements.is_empty()))
+    }
+
     /// Every member of one atomic publication observes its predecessor
-    /// prefix. Only intrinsic adjustments of independent source/valuation
-    /// populations can share that publication, plus one inert promotion
-    /// control. Route selection is authenticated once per publication here;
-    /// each member still independently reproduces both full source proofs.
+    /// prefix. Intrinsic adjustments of independent source/valuation
+    /// populations can share that publication with routine entries on other
+    /// accounts, plus one inert promotion control. Route selection is
+    /// authenticated once per publication here; each revaluation still
+    /// independently reproduces both full source proofs.
     fn independent_publications(
         &self,
         publications: &BTreeMap<u64, Vec<usize>>,
@@ -277,17 +295,16 @@ impl Prepared<'_> {
             let mut promotion_seen = false;
             for &index in members {
                 let Some(basis) = self.bases.get(&index) else {
-                    if promotion_seen
-                        || self.envelopes[index].class != 25
-                        || !super::closing::promotion_control(
+                    let promotion = self.envelopes[index].class == 25
+                        && super::closing::promotion_control(
                             &self.records[index].1[..self.records[index].0],
-                        )?
-                    {
+                        )?;
+                    if promotion && promotion_seen || !promotion && !self.routine(index)? {
                         return Err(invalid(
-                            "revaluation publication permits only independent intrinsic adjustments and one inert promotion control",
+                            "beside a revaluation, one publication holds only independent revaluations, routine entries and one inert promotion control",
                         ));
                     }
-                    promotion_seen = true;
+                    promotion_seen |= promotion;
                     continue;
                 };
                 let map = declarations
@@ -348,7 +365,7 @@ impl Prepared<'_> {
                         .is_some_and(|owner| Some(*owner) != source)
                 }) {
                     return Err(invalid(
-                        "atomic revaluation effects touch another source's protected account",
+                        "an entry recorded together with a revaluation touches its source or valuation account",
                     ));
                 }
             }

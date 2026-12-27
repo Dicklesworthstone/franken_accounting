@@ -113,7 +113,7 @@ pub(super) fn closing_draft_only(verb: &str, args: &Args) -> bool {
                 && args.flag("--digest").is_some()))
 }
 
-/// A retained FX review can only append to a dedicated owned singleton draft.
+/// A retained FX review can only append to a draft of its planner's own.
 /// This exception reaches the typed handler, which rejects selector overrides
 /// and native plan/confirmation modes before reading the review. It never
 /// supplies permission to publish the revaluation itself.

@@ -793,6 +793,36 @@ fn set_live(
     }
 }
 
+/// How many entries of its own publication each entry reverses, one after the
+/// other. A batch stages a target before its reversal, while the leaves of one
+/// publication stand in identity order (fa-7jga).
+fn publication_depths(
+    order: &[usize],
+    parents: &BTreeMap<usize, usize>,
+    envelopes: &[LeafEnvelope],
+) -> Result<BTreeMap<usize, usize>, ReportError> {
+    let mut depths: BTreeMap<usize, usize> = BTreeMap::new();
+    for &index in order {
+        let mut chain = Vec::new();
+        let mut current = index;
+        while !depths.contains_key(&current) {
+            if chain.len() == order.len() {
+                return Err(invalid("a chain of carrying reversals has no first entry"));
+            }
+            chain.push(current);
+            match parents.get(&current) {
+                Some(&parent) if envelopes[parent].commit_seq == envelopes[current].commit_seq => {
+                    current = parent;
+                }
+                _ => break,
+            }
+        }
+        let first = depths.get(&current).map_or(0, |depth| depth + 1);
+        depths.extend(chain.into_iter().rev().zip(first..));
+    }
+    Ok(depths)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify(
     spec: &BookParameters,
@@ -863,16 +893,24 @@ pub(super) fn verify(
         }
     }
     let mut order: Vec<_> = parsed.keys().copied().collect();
-    order.sort_by_key(|index| (envelopes[*index].commit_seq, infos[index].identity));
+    // Two effects on one item still need publications of their own (below).
+    let depths = publication_depths(&order, parents, envelopes)?;
+    order.sort_by_key(|index| {
+        (
+            envelopes[*index].commit_seq,
+            depths[index],
+            infos[index].identity,
+        )
+    });
     let mut roots = BTreeMap::new();
     let mut children = BTreeSet::new();
     for &index in &order {
         if let Some(&parent) = parents.get(&index) {
-            if envelopes[parent].commit_seq >= envelopes[index].commit_seq
+            if envelopes[parent].commit_seq > envelopes[index].commit_seq
                 || !children.insert(parent)
             {
                 return Err(invalid(
-                    "carrying reversals require a unique earlier-publication target",
+                    "carrying reversals require a unique target that was not recorded later",
                 ));
             }
             checked.reversals.insert(parent, index);

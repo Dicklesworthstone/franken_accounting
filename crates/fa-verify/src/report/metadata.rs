@@ -641,9 +641,10 @@ fn entry_info_with_shape<'a>(
                 ));
             }
             previous = Some(tag);
-            // Intrinsic close, revaluation, prior-period adjustment,
-            // allocated carrying, lot disposal and asset-charge sources.
-            aggregate_basis |= matches!(tag, 12 | 16 | 36 | 37 | 38 | 39);
+            // Intrinsic close, revaluation, prior-period adjustment, allocated
+            // carrying and lot disposal; an asset's charge, disposal and
+            // impairment.
+            aggregate_basis |= matches!(tag, 12 | 16 | 36..=39 | 46 | 47);
             descriptive_only &= DESCRIPTIVE_EXTENSIONS.contains(&tag);
             valuation_adjustment |= tag == 34;
             if tag == 12 {

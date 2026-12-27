@@ -280,8 +280,10 @@ fn atomic_history(overlapping_source: bool) -> (Vec<Record>, Vec<RateFixture>) {
         ("1100", 1, 1),
         ("1290", 1, 0),
         ("1390", 1, 0),
+        ("2300", 2, 0),
         ("3000", 3, 1),
         ("4700", 4, 0),
+        ("6100", 5, 0),
     ];
     let mut records = declarations();
     let mut chart = Writer::default();
@@ -421,6 +423,99 @@ fn independent_revaluation_publications_replay_with_shared_gain_offsets_and_prom
                 .unwrap()
                 .output,
             output,
+        );
+    }
+}
+
+/// The accrued rent of 7 dollars, on accounts no revaluation touches.
+fn accrued_rent(seq: u64, class: u16, reverses: Option<&Record>) -> Record {
+    let legs = ["6100", "2300"].map(|code| TestLeg {
+        code,
+        debit: (code == "6100") == reverses.is_none(),
+        unit: 0,
+        native: 7,
+        base: None,
+        entity: None,
+    });
+    let key: &[u8] = if reverses.is_none() {
+        b"accrued-rent"
+    } else {
+        b"rent-taken-back"
+    };
+    entry(seq, class, 30, key, &legs, None, reverses, None)
+}
+
+fn with_extension(original: &Record, tag: u16) -> Record {
+    let mut w = Writer::default();
+    w.fixed(&original.bytes[..original.len]);
+    w.buf[2..4].copy_from_slice(&1u16.to_le_bytes());
+    w.count(1)
+        .u16(tag)
+        .bytes(b"the record this extension holds");
+    finish(w, original.envelope.commit_seq)
+}
+
+/// A month end records its revaluations together with an ordinary accrual. The
+/// ledger admits that, so an outsider can check it (`fa-lh12`).
+#[test]
+fn a_revaluation_replays_beside_a_routine_entry_on_other_accounts() {
+    for (class, promoted) in [(1, false), (7, false), (1, true), (7, true)] {
+        let (mut records, rates) = atomic_history(false);
+        let mut rent = accrued_rent(9, class, None);
+        rent.envelope.within_commit_ordinal = 2;
+        records.push(rent);
+        if promoted {
+            let mut marker = promotion(9, 123, 2);
+            marker.envelope.within_commit_ordinal = 3;
+            records.push(marker);
+        }
+        let (expected, output) = replay(&records, &rates).unwrap();
+        for (account, amount) in [
+            ("1290", 10),
+            ("1390", 20),
+            ("2300", -7),
+            ("4700", -30),
+            ("6100", 7),
+        ] {
+            assert_eq!(net(&expected, account), amount, "{account}");
+        }
+        let verified = migration::verify_packed(&records, 9, &rates, &output, &[]).unwrap();
+        assert_eq!(verified.functional_trial_balance, Some(expected));
+        // The accrual may also come first in the authenticated leaf order.
+        records[8].envelope.within_commit_ordinal = 2;
+        records[10].envelope.within_commit_ordinal = 0;
+        records.swap(8, 10);
+        let reordered = migration::verify_packed(&records, 9, &rates, &output, &[]).unwrap();
+        assert_eq!(reordered.output, output);
+    }
+}
+
+/// Beside a revaluation the ledger records no entry that takes another back or
+/// computes its amounts from the book, whatever accounts it touches.
+#[test]
+fn a_revaluation_beside_a_correction_or_a_computed_entry_is_refused() {
+    let (mut records, rates) = atomic_history(false);
+    let mut rent = accrued_rent(8, 1, None);
+    rent.envelope.within_commit_ordinal = 1;
+    records.insert(8, rent.clone());
+    let (_, output) = replay(&records, &rates).unwrap();
+    migration::verify_packed(&records, 9, &rates, &output, &[]).unwrap();
+
+    let routine = accrued_rent(9, 7, None);
+    for (sibling, reason) in [
+        (accrued_rent(9, 4, Some(&rent)), "a reversal"),
+        (with_extension(&routine, 46), "an asset's disposal"),
+        (with_extension(&routine, 47), "an asset's impairment"),
+    ] {
+        let mut forged = records.clone();
+        let mut sibling = sibling;
+        sibling.envelope.within_commit_ordinal = 2;
+        forged.push(sibling);
+        let refused = migration::verify_packed(&forged, 9, &rates, &output, &[]).unwrap_err();
+        assert_eq!(refused.predicate, "functional_revaluation", "{reason}");
+        assert!(
+            refused.detail.contains("beside a revaluation"),
+            "{reason}: {refused}"
         );
     }
 }

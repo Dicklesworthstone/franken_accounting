@@ -240,6 +240,30 @@ fn payment(seq: u64, day: i32, key: &[u8], legs: &[AppliedLeg], rate: &RateFixtu
     application_entry(seq, 1, day, key, legs, (4, rate, None), None)
 }
 
+fn order_publications(records: &mut [Record]) {
+    records.sort_by_key(|record| {
+        (
+            record.envelope.commit_seq,
+            if record.envelope.kind == KIND_ENTRY {
+                handle(record).0
+            } else {
+                0
+            },
+        )
+    });
+    let mut previous = None;
+    let mut ordinal = 0;
+    for record in records {
+        if previous == Some(record.envelope.commit_seq) {
+            ordinal += 1;
+        } else {
+            ordinal = 0;
+            previous = Some(record.envelope.commit_seq);
+        }
+        record.envelope.within_commit_ordinal = ordinal;
+    }
+}
+
 pub(super) fn swapped(legs: &[AppliedLeg]) -> Vec<AppliedLeg> {
     legs.iter()
         .cloned()
@@ -864,6 +888,94 @@ fn same_commit_recorded_undos_commute_but_undo_and_new_relief_do_not() {
     );
     records[8].envelope.within_commit_ordinal = 1;
     assert!(replay_settlements(&records[..9], &rates).is_err());
+}
+
+/// fa-7jga: a batch may record an entry, its reversal and the reversal of
+/// that. The envelopes of one publication stand in identity order, whatever
+/// the batch did first, so each order must come out among these keys.
+#[test]
+fn a_reversal_may_share_the_sequence_of_its_target_but_not_precede_it() {
+    let (mut settled, rates, source) = history(10, 15, (3, 2), (2, 1));
+    let effects = component(&source, 0, "1100", true, 4, 6, 8);
+    settled.push(payment(6, 20, b"receipt", &effects, &rates[1]));
+    let replay = |members: &[&Record]| {
+        let mut records = settled.clone();
+        records.extend(members.iter().copied().cloned());
+        order_publications(&mut records);
+        replay_settlements(&records, &rates)
+    };
+    let paid = replay(&[]).unwrap();
+    let bill: Vec<_> = [("5000", true), ("2000", false)]
+        .into_iter()
+        .map(|(code, debit)| TestLeg {
+            code,
+            debit,
+            unit: 0,
+            native: 7,
+            base: None,
+            entity: None,
+        })
+        .collect();
+    let paid_back = taken_back(&bill);
+    let mut first_by_identity = BTreeSet::new();
+    for number in 0..8_u8 {
+        let publish = |seq, class, name: &[u8], legs: &[TestLeg], target: Option<&Record>| {
+            let key = [name, &[number]].concat();
+            entry(seq, class, 21, &key, legs, None, target, None)
+        };
+        let wrong = publish(7, 1, b"wrong", &bill, None);
+        let back = publish(7, 4, b"back", &paid_back, Some(&wrong));
+        let again = publish(7, 4, b"again", &bill, Some(&back));
+        first_by_identity.insert(handle(&wrong).0 < handle(&back).0);
+
+        let undone = replay(&[&wrong, &back]).unwrap();
+        for account in ["1000", "1100", "4000"] {
+            assert_eq!(totals(&undone, account), totals(&paid, account));
+        }
+        assert_eq!(totals(&undone, "5000"), (7, 7));
+        let restored = replay(&[&wrong, &back, &again]).unwrap();
+        assert_eq!(totals(&restored, "5000"), (14, 7));
+
+        // Taken back twice, or before it was recorded.
+        let twice = publish(7, 4, b"twice", &paid_back, Some(&wrong));
+        assert!(replay(&[&wrong, &back, &twice]).is_err());
+        let late = publish(8, 1, b"wrong", &bill, None);
+        assert!(replay(&[&back, &late]).is_err());
+    }
+    assert_eq!(first_by_identity.len(), 2, "both orders came out");
+}
+
+/// The kernel gives a settlement and its undo publications of their own, so a
+/// history that shows them in one is not one it wrote (fa-7jga).
+#[test]
+fn a_settlement_and_its_reversal_in_one_batch_are_refused() {
+    let (mut records, rates, source) = history(10, 15, (3, 2), (2, 1));
+    let effects = component(&source, 0, "1100", true, 4, 6, 8);
+    let receipt = payment(6, 20, b"receipt", &effects, &rates[1]);
+    records.push(receipt.clone());
+    let with_undo = |seq| {
+        let claim = (4, &rates[1], None);
+        let legs = swapped(&effects);
+        let mut records = records.clone();
+        records.push(application_entry(
+            seq,
+            4,
+            21,
+            b"undo",
+            &legs,
+            claim,
+            Some(&receipt),
+        ));
+        order_publications(&mut records);
+        replay_settlements(&records, &rates)
+    };
+    assert!(with_undo(7).is_ok());
+    let refused = with_undo(6).unwrap_err();
+    assert!(
+        refused.detail.contains("share a publication"),
+        "{}",
+        refused.detail
+    );
 }
 
 #[test]
