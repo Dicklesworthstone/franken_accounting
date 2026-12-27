@@ -1204,6 +1204,33 @@ impl Harness {
             ))
             .expect("kernel")
     }
+
+    /// Close `code` on `on`, recorded on [`Self::day`].
+    pub(crate) fn try_close(
+        &mut self,
+        code: &str,
+        on: &str,
+    ) -> Result<fa_journal::AccountLifecycleRecorded, fa_journal::Refusal> {
+        let closed_on = DateDay::parse(on).unwrap();
+        let day = self.day();
+        let ctx = self.ctx();
+        let description = self.statement("Retire the account", 96);
+        let capability = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+        self.runtime
+            .block_on(fa_journal::close_account(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                code,
+                closed_on,
+                PRINCIPAL,
+                day,
+                format!("close:{code}:{on}").as_bytes(),
+                description,
+                &capability,
+            ))
+            .expect("kernel")
+    }
 }
 
 /// The handle and period of a fresh commit; `None` for a recorded outcome.

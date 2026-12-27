@@ -23,7 +23,7 @@ use fa_model::{
 };
 use fa_policy::{Capability, Intent, Op, Party, Profile, Reach};
 use fa_time::{DateDay, MonthEndPolicy, MonthlyRecurrence, PeriodKind};
-use fgdb::{Database, MemVfs, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
+use fgdb::{Database, MemVfs, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_delta_types::{DeltaRow, ElementId};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, MarkerRef, VId};
@@ -602,7 +602,17 @@ pub fn plan_recurring<V: Vfs + Clone>(
         Ok(plan) => plan,
         Err(r) => return Ok(Err(r)),
     };
-    Ok(refuse_foreign_template(db, book, &plan.spec.template)?.map(|()| plan))
+    if let Err(r) = refuse_foreign_template(db, book, &plan.spec.template)? {
+        return Ok(Err(r));
+    }
+    // The template's accounts are read only once the capability and its
+    // caveats admit the schedule (doctrine 8).
+    ctx.query().with_restriction(|| {
+        Ok(
+            template_accounts_postable(db, book, &plan.spec, |vid| Ok(db.vertex(vid)?))?
+                .map(|()| plan),
+        )
+    })
 }
 
 /// Every occurrence in foreign money would be refused, because a schedule
@@ -638,7 +648,9 @@ fn end_schedule(name: &str, mut refusal: Refusal) -> Refusal {
     refusal
 }
 
-/// The plan `spec` makes for this creator in this book.
+/// The plan `spec` makes for this creator in this book. [`plan_recurring`]
+/// then checks the template's money and accounts, which a creation checks
+/// again in its own transaction.
 fn bound_plan<V: Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -819,6 +831,18 @@ pub async fn create_recurring<V: Vfs + Clone>(
             "name already exists",
         )));
     }
+    // The template's accounts are read here, after the retry answer, so a
+    // recorded schedule whose finished account later changed still answers as
+    // recorded. Read in the transaction, a close or promotion that commits
+    // first is a conflict, not a stranded schedule (fa-o48x).
+    let reader: &Database<V> = db;
+    if let Err(r) = template_accounts_postable(reader, book, &plan.spec, |vid| {
+        crate::op_witness::record_point_read(1);
+        Ok(txn.vertex(reader, vid)?)
+    })? {
+        txn.abort();
+        return Ok(Err(r));
+    }
     let epoch = policy::epoch_witness(&txn, db)?;
     let key = fa_policy::sod::control_key("ScheduleControl", None, "CreateRecurring");
     if policy::steward()?.preparer_op(&key) != Some(Op::Post) {
@@ -958,7 +982,16 @@ fn next_date_through(
     if record.cancelled_at.is_some() {
         return Ok(None);
     }
-    let spec = &record.plan.spec;
+    spec_date_through(&record.plan.spec, index, through)
+}
+
+/// The date of occurrence `index`, or `None` when the schedule's end (or
+/// `through`, if earlier) comes before it.
+fn spec_date_through(
+    spec: &RecurringSpec,
+    index: u64,
+    through: Option<DateDay>,
+) -> Result<Option<DateDay>, KernelError> {
     let end = spec.end.into_iter().chain(through).min();
     if let Some(end) = end {
         if end < spec.template.effective_date {
@@ -990,6 +1023,124 @@ fn next_date_through(
     .map_err(|e| corrupt(e.to_string()))?
     .date;
     Ok((!end.is_some_and(|end| date > end)).then_some(date))
+}
+
+/// The first occurrence from `index` on that is dated on or after `on` and
+/// that the schedule's end still admits, or `None` when every remaining
+/// occurrence comes before `on` (fa-o48x).
+fn first_remaining_on_or_after(
+    spec: &RecurringSpec,
+    index: u64,
+    on: DateDay,
+) -> Result<Option<DateDay>, KernelError> {
+    // A schedule that ends before `on` has nothing left there. The calendar
+    // is not asked for a month past the end, where PreserveDay may name a
+    // day the month lacks and a long cadence may overflow: either error
+    // would count a finished schedule as live.
+    if spec.end.is_some_and(|end| end < on) {
+        return Ok(None);
+    }
+    let found = MonthlyRecurrence::new(
+        spec.template.effective_date,
+        spec.every_months,
+        spec.month_end,
+    )
+    .map_err(|e| corrupt(e.to_string()))?
+    .first_on_or_after(on)
+    .map_err(|e| corrupt(e.to_string()))?;
+    spec_date_through(spec, found.index.max(index), None)
+}
+
+/// A schedule is never created stranded (fa-o48x). Its first occurrence must
+/// meet the whole posting law for accounts and units, the same law the sweep
+/// applies when it mints the occurrence. A leg's account that already has a
+/// close date must close after the schedule's last occurrence. A later
+/// promotion or close is refused while the schedule still posts to the
+/// account (fa-udh9, [`schedules_posting_to_on_or_after`]). `read` reads an
+/// account row: a plan reads the book, a creation reads its transaction.
+fn template_accounts_postable<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    spec: &RecurringSpec,
+    mut read: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Outcome<()> {
+    let template = &spec.template;
+    let first =
+        match MonthlyRecurrence::new(template.effective_date, spec.every_months, spec.month_end)
+            .map_err(|e| e.to_string())
+            .and_then(|cadence| cadence.occurrence(0).map_err(|e| e.to_string()))
+        {
+            Ok(first) => first.date,
+            Err(why) => return Ok(Err(refusal(why))),
+        };
+    if let Err(r) =
+        crate::post::admit_accounts(db, book, template.class, first, &template.legs, &mut read)?
+    {
+        return Ok(Err(r));
+    }
+    for (i, leg) in template.legs.iter().enumerate() {
+        let row = read(leg.account_ref)?
+            .ok_or_else(|| corrupt("an admitted template leg's account is missing"))?;
+        let Some(closes) = crate::chart::AccountEffectivity::decode_from_row(&row)?.closed else {
+            continue;
+        };
+        // A remaining date the calendar cannot place counts as stranded.
+        let Some(stranded) = first_remaining_on_or_after(spec, 0, closes).unwrap_or(Some(closes))
+        else {
+            continue;
+        };
+        let account = crate::rows::AccountRow::decode(&row)?;
+        return Ok(Err(Refusal::new(
+            code::NOT_A_LEAF,
+            exit::REFUSAL,
+            format!(
+                "leg {i} posts to `{}`, which closes on {closes}; the schedule's occurrence on {stranded} would post on or after the close",
+                account.code
+            ),
+            "FA-INV-01.account-effective (plan §4.3, §5.6, §7.6: every occurrence posts to an open account)",
+            format!(
+                "end the schedule before {closes} (--end), or post to a leaf account that stays open"
+            ),
+        )
+        .at("leg", i)
+        .at("account", account.code)));
+    }
+    Ok(Ok(()))
+}
+
+/// The names of the recurring schedules at `at` whose template posts to
+/// `account` and that still have an occurrence to mint on or after `on`:
+/// closing the account on `on` would strand them (fa-o48x). A schedule that
+/// ends before `on` has none. A remaining date within the end that the
+/// calendar cannot place counts, as a blocked schedule is still live
+/// (fa-udh9). Names are sorted.
+pub(crate) fn schedules_posting_to_on_or_after<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    account: VId,
+    on: DateDay,
+) -> Result<Vec<String>, KernelError> {
+    let mut names = Vec::new();
+    for record in records_with_work(db, ctx, book, at, &mut RecurringReadWork::default())?.values()
+    {
+        let spec = &record.plan.spec;
+        if record.cancelled_at.is_none()
+            && spec
+                .template
+                .legs
+                .iter()
+                .any(|leg| leg.account_ref == account)
+            && first_remaining_on_or_after(spec, record.next_index, on)
+                .unwrap_or(Some(on))
+                .is_some()
+        {
+            names.push(spec.name.clone());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// Refold the immutable lifecycle and occurrence stream and compare every

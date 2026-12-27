@@ -1837,9 +1837,12 @@ fn close_balance_after(balance: i128, side: Side, magnitude: i128) -> Result<i12
 /// - `closed_on` is not strictly after `opened` (or is before `promoted_on`),
 /// - any committed leg on the account has `effective_date >= closed_on`,
 /// - the account has an unresolved `Pending` hold,
-/// - the account has a non-zero net posted balance in any unit, or
+/// - the account has a non-zero net posted balance in any unit,
 /// - the account participates in open-item settlements and has any unsettled
-///   open items.
+///   open items,
+/// - a posting rule still active on or after `closed_on` names it (§10.3), or
+/// - a live recurring schedule would still post to it on or after
+///   `closed_on` (fa-o48x).
 #[allow(clippy::too_many_arguments)]
 pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
@@ -1994,6 +1997,36 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
             format!(
                 "withdraw rule {} on or before {closed_on} (fa rule withdraw), or activate a version that does not post to `{code_str}`, then close the account",
                 rule.name
+            ),
+        )));
+    }
+    // fa-o48x: a recurring schedule that would still post to the account on
+    // or after the close date would be stranded there, as a summary would
+    // strand it (fa-udh9).
+    let live =
+        crate::recurring::schedules_posting_to_on_or_after(db, ctx, book, basis, avid, closed_on)?;
+    if !live.is_empty() {
+        txn.abort();
+        let cancels = live
+            .iter()
+            .map(|name| format!("fa schedule recurring cancel {name} --reason <why>"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let noun = if live.len() == 1 {
+            "schedule"
+        } else {
+            "schedules"
+        };
+        return Ok(Err(Refusal::new(
+            code::NOT_A_LEAF,
+            exit::REFUSAL,
+            format!(
+                "account `{code_str}` cannot close on {closed_on}: recurring {noun} `{}` would still post to it on or after that date",
+                live.join("`, `")
+            ),
+            "FA-INV-01.account-effective (plan §5.6, §7.6: every occurrence posts to an open account)",
+            format!(
+                "{cancels}; or, when every such schedule has an end, close `{code_str}` on a date after its last occurrence"
             ),
         )));
     }

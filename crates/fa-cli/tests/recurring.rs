@@ -1843,6 +1843,58 @@ fn a_promotion_names_the_live_definitions_that_still_post_to_the_account() {
     ok(&book, &["chart", "promote", "6000", "--on", "2026-02-28"]);
 }
 
+/// fa-o48x: a schedule whose template posts to a summary account is refused
+/// when it is planned, before anyone approves it. The refusal is the one the
+/// first occurrence would have met, and no plan file is written. (Recording
+/// an approved plan checks again: `genesis::recurring::
+/// a_chart_change_after_planning_is_refused_when_the_schedule_is_recorded`.)
+#[test]
+fn a_recurring_schedule_naming_a_summary_account_is_refused_at_creation() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    ok(&book, &["chart", "promote", "6000", "--on", "2026-02-28"]);
+    let template = write(
+        &dir,
+        "rent.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-31","description":"Monthly rent","idempotency_key":"month-end","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6000","amount":"150.00 USD"}},{{"side":"credit","account":"1010","amount":"150.00 USD"}}]}}"#
+        ),
+    );
+    let file = dir.join("rent.plan");
+    let file = file.to_str().unwrap();
+    let before = head(&book);
+    let (status, refused) = run(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "rent",
+            "--template",
+            &template,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--dry-run",
+            "--plan-out",
+            file,
+        ],
+    );
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-002");
+    assert!(
+        text(&refused, "message").contains("leg 0 posts to `6000`, a summary account"),
+        "{}",
+        refused.render()
+    );
+    assert_eq!(head(&book), before, "a refused plan records nothing");
+    assert!(
+        !std::path::Path::new(file).exists(),
+        "a refused plan writes no plan file"
+    );
+}
+
 const DAY_NS: u64 = 86_400_000_000_000;
 
 /// This host's clock, as the command under test reads it.

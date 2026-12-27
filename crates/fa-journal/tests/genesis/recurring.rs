@@ -2050,3 +2050,221 @@ fn an_account_a_live_recurring_schedule_posts_to_cannot_become_a_summary() {
     h.try_promote("6000", "2026-02-28")
         .expect("a cancelled schedule posts nothing");
 }
+
+fn refused_plan(h: &Harness, definition: RecurringSpec) -> Refusal {
+    plan_recurring(&h.db, &h.ctx(), &h.book, &capability(), definition)
+        .unwrap()
+        .expect_err("the schedule could never post")
+}
+
+/// fa-o48x: a schedule is never created stranded. Its first occurrence must
+/// meet the posting law for accounts, and an account that already has a
+/// close date must close after the schedule's last occurrence.
+#[test]
+fn a_schedule_naming_an_account_it_can_never_post_to_is_refused() {
+    // An account the book does not have.
+    let h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let mut definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    definition.template.legs[0].account_ref = fgdb_types::VId(u128::MAX - 7);
+    let refused = refused_plan(&h, definition);
+    assert_eq!(refused.code, code::UNKNOWN_ACCOUNT, "{refused:?}");
+
+    // A summary account.
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.try_promote("6000", "2026-02-28")
+        .expect("no schedule posts to rent yet");
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    let refused = refused_plan(&h, definition);
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+    assert!(
+        refused.message.contains("a summary account"),
+        "{}",
+        refused.message
+    );
+
+    // An account closed before the first occurrence.
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.try_close("6000", "2026-03-20")
+        .expect("nothing posts to rent yet");
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    let refused = refused_plan(&h, definition);
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+    assert!(
+        refused.message.contains("outside its effective interval"),
+        "{}",
+        refused.message
+    );
+
+    // An account that closes after the first occurrence but before a later
+    // one; the same schedule ending before the close is created.
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.try_close("6000", "2026-06-15")
+        .expect("nothing posts to rent yet");
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    let refused = refused_plan(&h, definition);
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+    assert!(
+        refused.message.contains(
+            "closes on 2026-06-15; the schedule's occurrence on 2026-06-30 would post on or after the close"
+        ),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused.fix.contains("end the schedule before 2026-06-15"),
+        "{}",
+        refused.fix
+    );
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-05-31");
+    approved(&mut h, definition, &capability());
+
+    // An account the credit leg names that the book does not have.
+    let h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let mut definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    definition.template.legs[1].account_ref = fgdb_types::VId(u128::MAX - 7);
+    let refused = refused_plan(&h, definition);
+    assert_eq!(refused.code, code::UNKNOWN_ACCOUNT, "{refused:?}");
+
+    // An occurrence on the close day is outside the account's interval; a
+    // close the day after the schedule's end strands nothing.
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.try_close("6000", "2026-05-31")
+        .expect("nothing posts to rent yet");
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-05-31");
+    let refused = refused_plan(&h, definition);
+    assert!(
+        refused
+            .message
+            .contains("closes on 2026-05-31; the schedule's occurrence on 2026-05-31"),
+        "{}",
+        refused.message
+    );
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.try_close("6000", "2026-06-01")
+        .expect("nothing posts to rent yet");
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-05-31");
+    approved(&mut h, definition, &capability());
+}
+
+/// fa-o48x: a finished schedule neither holds its account open nor is
+/// refused against an account that closes after its end, even when the
+/// calendar cannot place a month past that end: April has no 31st, and a
+/// cadence of `u32::MAX` months overflows.
+#[test]
+fn a_finished_schedule_the_calendar_cannot_extend_strands_nothing() {
+    for (anchor, interval) in [("2026-03-31", 1), ("2026-03-15", u32::MAX)] {
+        let bounded = |h: &Harness| {
+            let mut definition = spec(h, "bounded-rent", anchor, anchor);
+            definition.month_end = MonthEndPolicy::PreserveDay;
+            definition.every_months = interval;
+            definition
+        };
+        let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+        let definition = bounded(&h);
+        approved(&mut h, definition, &capability());
+        h.try_close("6000", "2026-04-15")
+            .expect("the schedule's only occurrence comes before the close");
+
+        let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+        h.try_close("6000", "2026-04-15")
+            .expect("nothing posts to rent yet");
+        let definition = bounded(&h);
+        approved(&mut h, definition, &capability());
+    }
+}
+
+/// fa-o48x: recording an approved plan checks the accounts again, so a chart
+/// change between planning and recording is refused, not recorded stranded.
+/// A retry of a recorded schedule still answers as recorded after its
+/// account changed, because the retry answer comes before the account read.
+#[test]
+fn a_chart_change_after_planning_is_refused_when_the_schedule_is_recorded() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let planned = plan(
+        &h,
+        spec(&h, "office-rent", "2026-03-31", "2026-12-31"),
+        &capability(),
+    );
+    let approval = h.approve_transition(planned.proposal_digest().unwrap());
+    h.try_promote("6000", "2026-02-28")
+        .expect("no schedule is recorded yet");
+    let refused = create(&mut h, planned, &capability(), vec![approval])
+        .expect_err("6000 became a summary after the plan");
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let planned = plan(
+        &h,
+        spec(&h, "office-rent", "2026-03-31", "2026-12-31"),
+        &capability(),
+    );
+    let approval = h.approve_transition(planned.proposal_digest().unwrap());
+    let first = create(&mut h, planned.clone(), &capability(), vec![approval]).unwrap();
+    assert!(!first.already_recorded);
+    cancel(&mut h, "office-rent");
+    h.try_promote("6000", "2026-02-28")
+        .expect("a cancelled schedule posts nothing");
+    let retried = create(&mut h, planned, &capability(), vec![approval])
+        .expect("a retry answers from the record");
+    assert!(retried.already_recorded);
+    assert_eq!(retried.control_entry, first.control_entry);
+}
+
+/// fa-o48x: an account stays open while a live recurring schedule would still
+/// post to it on or after the close date. A schedule whose last occurrence
+/// comes before the close date, or a cancelled one, does not hold it open.
+#[test]
+fn an_account_a_live_recurring_schedule_posts_to_cannot_close() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    approved(&mut h, definition, &capability());
+    let refused = h
+        .try_close("6000", "2026-06-15")
+        .expect_err("occurrences fall on and after the close");
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("recurring schedule `office-rent` would still post to it"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused
+            .fix
+            .contains("fa schedule recurring cancel office-rent --reason <why>"),
+        "{}",
+        refused.fix
+    );
+    // A second live schedule is named too, each with its cancel command.
+    let definition = spec(&h, "cleaning", "2026-04-30", "2026-12-31");
+    approved(&mut h, definition, &capability());
+    let refused = h
+        .try_close("6000", "2026-06-15")
+        .expect_err("two schedules post after the close");
+    assert!(
+        refused
+            .message
+            .contains("recurring schedules `cleaning`, `office-rent` would still post to it"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused.fix.contains(
+            "fa schedule recurring cancel cleaning --reason <why>; \
+             fa schedule recurring cancel office-rent --reason <why>"
+        ),
+        "{}",
+        refused.fix
+    );
+    cancel(&mut h, "cleaning");
+    cancel(&mut h, "office-rent");
+    h.try_close("6000", "2026-06-15")
+        .expect("a cancelled schedule posts nothing");
+
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-05-31");
+    approved(&mut h, definition, &capability());
+    h.try_close("6000", "2026-06-15")
+        .expect("the last occurrence comes before the close");
+}
