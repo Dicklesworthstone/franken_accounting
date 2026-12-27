@@ -262,12 +262,49 @@ fn run_fa_verify_bin(workdir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
+/// Digests are written as runs of at least this many hex digits.
+const DIGEST_RUN: usize = 16;
+
+/// Whether `needle` occurs in `bytes`. A needle made only of hex digits,
+/// such as the private account code `5900`, also turns up by chance inside
+/// the hex digests that manifests and CLI output carry, so such a match
+/// counts only where the run of hex digits around it is shorter than a
+/// digest. A leaked code stands between quotes, or after its length prefix,
+/// and counts. A hex-only needle as long as a digest run could never count,
+/// so it is refused rather than silently passed.
+fn leaks(bytes: &[u8], needle: &[u8]) -> bool {
+    let hex_only = needle.iter().all(u8::is_ascii_hexdigit);
+    assert!(
+        !hex_only || needle.len() < DIGEST_RUN,
+        "a hex-only sentinel of {} digits is never found outside a digest run; this check cannot judge it",
+        needle.len()
+    );
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .any(|(at, w)| w == needle && (!hex_only || hex_run(bytes, at, needle.len()) < DIGEST_RUN))
+}
+
+/// The length of the run of hex digits that holds `bytes[at..at + len]`.
+fn hex_run(bytes: &[u8], at: usize, len: usize) -> usize {
+    let before = bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    let after = bytes[at + len..]
+        .iter()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    before + len + after
+}
+
 fn assert_no_sentinels(haystack_name: &str, bytes: &[u8], sentinels: &[String]) {
-    for sentinel in sentinels {
-        let needle = sentinel.as_bytes();
+    for (index, sentinel) in sentinels.iter().enumerate() {
         assert!(
-            !bytes.windows(needle.len()).any(|w| w == needle),
-            "PRIVACY LEAK: concealed sentinel detected in {haystack_name} (subject redacted in diagnostic)"
+            !leaks(bytes, sentinel.as_bytes()),
+            "PRIVACY LEAK: concealed sentinel {index} of {} detected in {haystack_name} (subject redacted in diagnostic)",
+            sentinels.len()
         );
     }
 }
@@ -282,6 +319,60 @@ fn decode_hex(s: &str) -> Vec<u8> {
 
 fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The private account code `5900` is all hex digits. Inside a digest it
+/// is chance, not a leak; as a value, in text or in binary, it is a leak.
+#[test]
+fn a_hex_only_needle_inside_a_digest_is_not_a_leak() {
+    let code = b"5900".as_slice();
+    let digest = format!(
+        "{{\"digest\":\"{}5900{}\"}}",
+        "ab".repeat(20),
+        "cd".repeat(10)
+    );
+    assert!(!leaks(digest.as_bytes(), code), "inside a digest");
+    assert!(leaks(br#"{"account":"5900"}"#, code), "as a JSON value");
+    let mut binary = vec![0x04, 0x00, 0x00, 0x00];
+    binary.extend_from_slice(code);
+    binary.extend_from_slice(&[0x17, 0x00, 0x00, 0x00]);
+    assert!(leaks(&binary, code), "after its length prefix");
+    let sentinel = b"SENTINEL-BANKSTMT-A-ACCT-99887766".as_slice();
+    let hidden = [b"deadbeef".as_slice(), sentinel, b"cafef00d"].concat();
+    assert!(leaks(&hidden, sentinel), "another needle matches anywhere");
+
+    // The boundary: a run one digit shorter than a digest is a leak, a run
+    // of a digest's length is not.
+    let run = |len: usize| format!("\"{}5900\"", "a".repeat(len - 4));
+    assert!(leaks(run(DIGEST_RUN - 1).as_bytes(), code), "15 hex digits");
+    assert!(!leaks(run(DIGEST_RUN).as_bytes(), code), "16 hex digits");
+    // A short hex neighbour does not make a digest.
+    assert!(leaks(br#"{"x":"5900ab"}"#, code), "beside two hex digits");
+    // Uppercase hex is a digest too.
+    let upper = format!("\"{}5900{}\"", "AB".repeat(8), "CD".repeat(8));
+    assert!(!leaks(upper.as_bytes(), code), "inside an uppercase digest");
+    // At either end of the bytes.
+    assert!(leaks(code, code), "the whole input");
+    assert!(leaks(b"5900\"}", code), "at the start");
+    assert!(leaks(b"{\"a\":5900", code), "at the end");
+    let edge = format!("5900{}", "ef".repeat(8));
+    assert!(
+        !leaks(edge.as_bytes(), code),
+        "a digest that starts the input"
+    );
+    let edge = format!("{}5900", "ef".repeat(8));
+    assert!(
+        !leaks(edge.as_bytes(), code),
+        "a digest that ends the input"
+    );
+}
+
+/// A hex-only sentinel as long as a digest run is refused: the matcher
+/// would otherwise pass it whatever the bytes hold.
+#[test]
+#[should_panic(expected = "this check cannot judge it")]
+fn a_hex_only_sentinel_as_long_as_a_digest_is_refused() {
+    leaks(b"anything", "0123456789abcdef".as_bytes());
 }
 
 #[test]
