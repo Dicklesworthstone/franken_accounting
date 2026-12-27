@@ -39,6 +39,7 @@ use fgdb::MemVfs;
 use fgdb_types::{CommitSeq, VId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 const BOOK_DIR: &str = "./lc-book";
@@ -1464,6 +1465,30 @@ async fn seed_initial_branch(cx: &PurposeContexts) -> (HarnessConfig, KernelBran
     (cfg, root)
 }
 
+/// An open book on the heap: the walk keeps one across steps that are deep
+/// themselves, and held inline it would make the walk's own future larger.
+type OpenBook = Box<AsyncBook<MemVfs>>;
+
+fn open_book<'a>(
+    cx: &'a PurposeContexts,
+    cfg: &'a HarnessConfig,
+    vfs: MemVfs,
+    entropy: u64,
+) -> Pin<Box<dyn Future<Output = OpenBook> + 'a>> {
+    Box::pin(async move {
+        let book = AsyncBook::open_with_vfs(
+            cx,
+            vfs,
+            Path::new(BOOK_DIR),
+            cfg.keys.clone(),
+            Entropy::deterministic(0x5300 + entropy),
+        )
+        .await
+        .expect("open the book of a branch");
+        Box::new(book)
+    })
+}
+
 async fn run_conformance_bfs(
     cx: &PurposeContexts,
     max_depth: usize,
@@ -1494,15 +1519,7 @@ async fn run_conformance_bfs(
         }
         if depth >= max_depth {
             // Law 5: `verify book` passes at the end of every leaf path.
-            let leaf_book = AsyncBook::open_with_vfs(
-                cx,
-                branch.vfs.clone(),
-                Path::new(BOOK_DIR),
-                cfg.keys.clone(),
-                Entropy::deterministic(0x5300 + entropy_counter),
-            )
-            .await
-            .expect("reopen leaf book");
+            let leaf_book = open_book(cx, &cfg, branch.vfs.clone(), entropy_counter).await;
             assert_verify_book_green(&leaf_book, cx, &branch.path);
             verify_book_runs += 1;
             continue;
@@ -1514,6 +1531,11 @@ async fn run_conformance_bfs(
         }
 
         let cmds = model.commands(&branch.model, depth);
+        // Copying and opening the book is most of a step. A command that
+        // records nothing leaves the book as it was (laws 2 and 4 below), so
+        // these commands of one state share an open book; a command that
+        // records gets its own copy.
+        let mut unchanged: Option<(MemVfs, OpenBook)> = None;
         for cmd in cmds {
             if t0.elapsed() >= time_budget {
                 timed_out = true;
@@ -1523,16 +1545,15 @@ async fn run_conformance_bfs(
             entropy_counter = entropy_counter.wrapping_add(1);
 
             let (expected_next, expected_outcome) = model.step(&branch.model, &cmd);
-            let child_vfs = clone_mem_vfs(&branch.vfs, Path::new(BOOK_DIR)).await;
-            let mut book = AsyncBook::open_with_vfs(
-                cx,
-                child_vfs.clone(),
-                Path::new(BOOK_DIR),
-                cfg.keys.clone(),
-                Entropy::deterministic(0x5300 + entropy_counter),
-            )
-            .await
-            .expect("open cloned child book");
+            let records = expected_outcome == StepOutcome::Recorded;
+            let (child_vfs, mut book) = match unchanged.take_if(|_| !records) {
+                Some(opened) => opened,
+                None => {
+                    let vfs = clone_mem_vfs(&branch.vfs, Path::new(BOOK_DIR)).await;
+                    let book = open_book(cx, &cfg, vfs.clone(), entropy_counter).await;
+                    (vfs, book)
+                }
+            };
 
             let exec = execute_step(&mut book, cx, &cfg, &branch, cmd, mode).await;
             let mut step_path = branch.path.clone();
@@ -1586,6 +1607,7 @@ async fn run_conformance_bfs(
                         branch.model.pending_balance(),
                         "refusal moved pending balance on {step_path:?}"
                     );
+                    unchanged = Some((child_vfs, book));
                 }
                 StepOutcome::AlreadyRecorded => {
                     // Law 4: late retry changes nothing and names the same record.
@@ -1639,6 +1661,7 @@ async fn run_conformance_bfs(
                             _ => {}
                         }
                     }
+                    unchanged = Some((child_vfs, book));
                 }
                 StepOutcome::Recorded => {
                     commands_recorded.insert(CoreCommand::name(cmd));
