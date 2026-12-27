@@ -3620,7 +3620,7 @@ Universal rules: an `Original` is never admissible in `Closed` or `Locked`; a `R
 | FA-REF-003 | `UNIT_POLICY` | Unit policy mismatch on account | post in the account's unit or choose an account whose policy admits it |
 | FA-REF-004 | `UNKNOWN_ACCOUNT` | Unknown account code | `fa chart list --json` to find the account, or `fa chart import` to add it |
 | FA-REF-005 | `DIMENSION_MISSING` | Missing required dimension | the dimension and its allowed values (`legal_entity` in multi-entity books) |
-| FA-REF-006 | *(reserved)* | Looks like a reversal | `fa reverse <ref> --reason …` |
+| FA-REF-006 | `LOOKS_LIKE_REVERSAL` | Over MCP, an `Original` entry, alone or in a batch, is the mirror image of one posted in the session, with neither a document of its own nor a stated reason | `fa reverse <ref> --reason …`; or cite the document that shows the money really came back, or state with `--allow-duplicate <reason>` why the entry is separate |
 | FA-REF-007 | `CONFIRMATION_REQUIRED` | `confirm_plan` / `--yes` missing on a dangerous class | the dry-run or safe command to run first, or rerun with `--yes` |
 | FA-REF-008 | `SOD` | SoD: approver prepared an entry in the case / self-approval | the policy row; collect approval from a different admissible principal |
 | FA-REF-009 | *(reserved alias)* | Idempotency conflict (canonical: `FA-REF-032`) | the recorded digest and outcome; a new key suggestion |

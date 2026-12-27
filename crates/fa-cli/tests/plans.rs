@@ -3943,7 +3943,8 @@ fn dry_run_warnings_name_what_journal_entry_testing_would_flag() {
     );
     assert_eq!(code, 2, "{}", bad_opt.render());
 
-    // Explicit `--allow-duplicate <reason>` admits the Agent draft posting cleanly.
+    // Explicit `--allow-duplicate <reason>` admits the Agent draft posting, and
+    // the answer still names the entry it resembles.
     let (code, admitted_dup) = run(
         &f.book,
         &[
@@ -3962,13 +3963,15 @@ fn dry_run_warnings_name_what_journal_entry_testing_would_flag() {
         Some(dup_intent_body.as_bytes()),
     );
     assert_eq!(code, 0, "{}", admitted_dup.render());
-    assert!(
-        envelope_warnings(&admitted_dup)
-            .iter()
-            .any(|w| w.contains("PossibleDuplicate opt-in recorded")),
-        "{}",
-        admitted_dup.render()
-    );
+    for expected in ["PossibleDuplicate opt-in recorded", first_vid.as_str()] {
+        assert!(
+            envelope_warnings(&admitted_dup)
+                .iter()
+                .any(|w| w.contains(expected)),
+            "{}",
+            admitted_dup.render()
+        );
+    }
 }
 
 fn scan_truncating_writes(source: &str) -> Vec<(usize, String)> {

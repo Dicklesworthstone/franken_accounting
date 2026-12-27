@@ -9193,3 +9193,238 @@ fn an_agent_cannot_post_a_known_duplicate_without_approval() {
         .unwrap();
     assert_eq!(receivable["net"], "200.00 USD");
 }
+
+/// A sale and its mirror image, as an Agent would write the undoing by hand.
+fn sale_and_mirror() -> (JsonValue, JsonValue) {
+    let entry = |key: &str, cash: &str, revenue: &str| {
+        json!({
+            "effective_date": "2026-03-15", "idempotency_key": key,
+            "legs": [
+                {"side": cash, "account": "1000", "amount": "50.00 USD"},
+                {"side": revenue, "account": "4000", "amount": "50.00 USD"},
+            ],
+        })
+    };
+    (
+        entry("sale", "debit", "credit"),
+        entry("undo-sale", "credit", "debit"),
+    )
+}
+
+fn posted_vid(mcp: &mut Mcp, arguments: JsonValue) -> String {
+    let (error, text, _) = call_tool(mcp, "fa_post_post", arguments);
+    assert!(!error, "{text}");
+    let posted: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    posted["vid"].as_str().expect("the entry").to_string()
+}
+
+/// fa-btfe: undoing an entry by hand would leave two unrelated entries. The
+/// server refuses it, and the call it suggests records the reversal.
+#[test]
+fn a_bare_mirror_image_is_refused_and_its_suggested_reversal_runs() {
+    let (_, book, b, evidence) = bank_preview_book("mirror-refused");
+    let (sale, undo) = sale_and_mirror();
+    let mut mcp = Mcp::start_with(&book, &["--profile", "preparer", "--principal", "operator"]);
+    mcp.discover();
+    let vid = posted_vid(&mut mcp, json!({"intent": sale, "evidence": [evidence]}));
+
+    let cash = || {
+        let tb = cli_data(&["tb", "--period", "FY2026-P03", "--book", &b, "--json"]);
+        let tb: JsonValue = fastmcp_rust::serde_json::from_str(&tb).unwrap();
+        let rows = tb["rows"].as_array().expect("rows").clone();
+        rows.iter().find(|row| row["code"] == "1000").unwrap()["net"].clone()
+    };
+    let mut respelled = undo.clone();
+    for leg in respelled["legs"].as_array_mut().unwrap() {
+        leg["amount"] = json!("50 USD");
+    }
+    let mut suggested = JsonValue::Null;
+    for (what, arguments) in [
+        ("no document", json!({"intent": undo})),
+        (
+            "the sale's own document",
+            json!({"intent": undo, "evidence": [evidence]}),
+        ),
+        ("the amount spelled otherwise", json!({"intent": respelled})),
+        (
+            "in a batch",
+            json!({"intent": {"idempotency_key": "several", "intents": [undo]}}),
+        ),
+    ] {
+        let (error, text, _) = call_tool(&mut mcp, "fa_post_post", arguments);
+        assert!(error, "{what}: {text}");
+        let refusal = structured_error(&text);
+        assert_eq!(refusal["refusal_id"], "FA-REF-006", "{what}: {text}");
+        assert_eq!(refusal["detector"], "looks_like_reversal", "{what}: {text}");
+        let fix = refusal["fix_hint"].as_str().unwrap();
+        assert!(fix.contains(&format!("fa reverse {vid} ")), "{what}: {fix}");
+        assert!(fix.contains("fa_evidence_import_document"), "{what}: {fix}");
+        assert_eq!(cash(), "50.00 USD", "{what}: nothing is posted");
+        suggested = refusal["suggested_tool_calls"][0].clone();
+        assert_eq!(suggested["tool"], "fa_post_reverse", "{what}: {text}");
+    }
+    let (error, text, _) = call_tool(
+        &mut mcp,
+        suggested["tool"].as_str().unwrap(),
+        suggested["arguments"].clone(),
+    );
+    assert!(!error, "the suggested call runs: {text}");
+    let reversed: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    assert_eq!(reversed["target"], json!(vid), "{text}");
+    assert_eq!(cash(), "0.00 USD");
+    assert_eq!(mcp.finish(), 0);
+}
+
+/// fa-btfe: a refund of the full amount is an entry of its own. The credit note
+/// that shows it is all the caller needs.
+#[test]
+fn a_mirror_entry_citing_its_own_document_is_accepted() {
+    let (dir, book, b, evidence) = bank_preview_book("mirror-accepted");
+    let (sale, mut refund) = sale_and_mirror();
+    refund["idempotency_key"] = json!("refund");
+    let mut mcp = Mcp::start_with(&book, &["--profile", "preparer", "--principal", "operator"]);
+    mcp.discover();
+    let sold = posted_vid(&mut mcp, json!({"intent": sale, "evidence": [evidence]}));
+
+    let file = dir.join("credit-note.txt");
+    std::fs::write(
+        &file,
+        "CREDIT NOTE 1: the sale of 15 March, refunded in full",
+    )
+    .unwrap();
+    let note = cli_data(&[
+        "document",
+        "add",
+        &file.display().to_string(),
+        "--kind",
+        "Invoice",
+        "--grade",
+        "HumanUpload",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let note: JsonValue = fastmcp_rust::serde_json::from_str(&note).unwrap();
+    let refunded = posted_vid(
+        &mut mcp,
+        json!({"intent": refund, "evidence": [note["oid"]]}),
+    );
+    assert_ne!(refunded, sold);
+    let shown = cli_data(&["entry", "show", &refunded, "--book", &b, "--json"]);
+    let shown: JsonValue = fastmcp_rust::serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["supersedes"], json!([]), "{shown}");
+    assert_eq!(mcp.finish(), 0);
+}
+
+/// fa-btfe: one bank statement can show a payment and its return, so the second
+/// entry has no document of its own. The caller says why it is separate, and
+/// either entry may then be sent again. The first one came from a plan.
+#[test]
+fn a_stated_reason_lets_a_mirror_entry_pass_and_repeats_are_answered() {
+    let (_, book, _, evidence) = bank_preview_book("mirror-stated");
+    let (sale, mut refund) = sale_and_mirror();
+    refund["idempotency_key"] = json!("refund");
+    let mut mcp = Mcp::start_with(&book, &["--profile", "preparer", "--principal", "operator"]);
+    mcp.discover();
+    let sale = json!({"intent": sale, "evidence": [evidence]});
+    let mut rehearsal = sale.clone();
+    rehearsal["dry_run"] = json!(true);
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_post", rehearsal);
+    assert!(!error, "{text}");
+    let plan: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let commit = json!({"plan": plan["bytes"]});
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_commit_plan", commit);
+    assert!(!error, "{text}");
+    let committed: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let sold = committed["vid"].as_str().expect("the sale").to_string();
+
+    let mut refund = json!({"intent": refund, "evidence": [evidence]});
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_post", refund.clone());
+    assert!(error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-006", "{text}");
+    let fix = refusal["fix_hint"].as_str().unwrap();
+    assert!(fix.contains(&format!("fa reverse {sold} ")), "{fix}");
+    assert!(fix.contains("`allow_duplicate`"), "{fix}");
+
+    refund["allow_duplicate"] = json!("The customer was paid back the same day");
+    let refunded = posted_vid(&mut mcp, refund.clone());
+    assert_ne!(refunded, sold);
+    assert_eq!(posted_vid(&mut mcp, sale), sold);
+    assert_eq!(posted_vid(&mut mcp, refund.clone()), refunded);
+    // The entry keeps the reason, so the same key without it is other content.
+    refund.as_object_mut().unwrap().remove("allow_duplicate");
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_post", refund);
+    assert!(error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-032", "{text}");
+    let fix = refusal["fix_hint"].as_str().unwrap();
+    assert!(fix.contains(&format!("fa entry show {refunded}")), "{fix}");
+    assert_eq!(mcp.finish(), 0);
+}
+
+/// fa-btfe: a reversal or a replacement may be prepared as a plan or a review
+/// first. Once it is committed, the reversed entry needs no undoing, and the
+/// replacement is the one that must not be undone by hand.
+#[test]
+fn a_correction_committed_from_its_plan_or_review_is_remembered() {
+    let (_, book, _, evidence) = bank_preview_book("mirror-corrected");
+    let (sale, mut refund) = sale_and_mirror();
+    let mut mcp = Mcp::start_with(&book, &["--profile", "preparer", "--principal", "operator"]);
+    mcp.discover();
+    let corrected_by_plan = |mcp: &mut Mcp, mut arguments: JsonValue| -> JsonValue {
+        arguments["dry_run"] = json!(true);
+        let (error, text, _) = call_tool(mcp, "fa_post_reverse", arguments);
+        assert!(!error, "{text}");
+        let plan: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+        let commit = json!({"plan": plan["bytes"]});
+        let (error, text, _) = call_tool(mcp, "fa_post_commit_plan", commit);
+        assert!(!error, "{text}");
+        fastmcp_rust::serde_json::from_str(&text).unwrap()
+    };
+    let of = |amount: &str, entry: &JsonValue, key: &str| {
+        let mut entry = entry.clone();
+        entry["idempotency_key"] = json!(key);
+        for leg in entry["legs"].as_array_mut().unwrap() {
+            leg["amount"] = json!(amount);
+        }
+        entry
+    };
+    // Undoing the corrected refund by hand is refused in favour of `standing`.
+    let refused_for = |mcp: &mut Mcp, undo: JsonValue, standing: &JsonValue| {
+        let undo = json!({"intent": undo, "evidence": [evidence]});
+        let (error, text, _) = call_tool(mcp, "fa_post_post", undo);
+        assert!(error, "{text}");
+        let refusal = structured_error(&text);
+        assert_eq!(refusal["refusal_id"], "FA-REF-006", "{text}");
+        let fix = refusal["fix_hint"].as_str().unwrap();
+        let standing = standing.as_str().expect("the replacement");
+        assert!(fix.contains(&format!("fa reverse {standing} ")), "{fix}");
+    };
+
+    let sold = posted_vid(&mut mcp, json!({"intent": sale, "evidence": [evidence]}));
+    let reversal = json!({"vid": sold, "reason": "DataEntryError"});
+    corrected_by_plan(&mut mcp, reversal);
+    refund["idempotency_key"] = json!("refund");
+    let refunded = posted_vid(&mut mcp, json!({"intent": refund, "evidence": [evidence]}));
+
+    let mut correction = json!({"vid": refunded, "reason": "WrongAmount", "evidence": [evidence]});
+    correction["replace_with"] = of("40.00 USD", &refund, "refund-corrected");
+    let pair = corrected_by_plan(&mut mcp, correction.clone());
+    let undo = of("40.00 USD", &sale, "undo-refund");
+    refused_for(&mut mcp, undo, &pair["replacement"]);
+
+    correction["vid"] = pair["replacement"].clone();
+    correction["replace_with"] = of("30.00 USD", &refund, "refund-corrected-again");
+    correction["review_only"] = json!(true);
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_reverse", correction);
+    assert!(!error, "{text}");
+    let review: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let restore = json!({"review": review["bytes"], "digest": review["review_digest"]});
+    let (error, text, _) = call_tool(&mut mcp, "fa_post_reverse", restore);
+    assert!(!error, "{text}");
+    let pair: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let undo = of("30.00 USD", &sale, "undo-refund-again");
+    refused_for(&mut mcp, undo, &pair["replacement"]);
+    assert_eq!(mcp.finish(), 0);
+}

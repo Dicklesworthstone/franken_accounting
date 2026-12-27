@@ -24,7 +24,8 @@
 //!   a JSON number where an amount string is required, an instant where a
 //!   civil date is required (`FA-REF-100`), a posting leg on a summary account
 //!   (`FA-REF-002`), a wildcard/broadcast scope on a write call, an unlinked
-//!   mirror-image `Original` entry (`FA-REF-006`), an intent re-dated after a
+//!   mirror-image `Original` entry without a document of its own
+//!   (`FA-REF-006`), an intent re-dated after a
 //!   period-law refusal (never a suggestion to re-date), a self-approval,
 //!   third-party `untrusted_content` copied into control arguments, and
 //!   placeholder text;

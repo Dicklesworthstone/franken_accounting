@@ -16,16 +16,23 @@
 //!   (`*`, `all`, `everything`, `6*`) where an explicit target identifier is
 //!   required;
 //! - [`looks_like_reversal`]: an `Original` entry whose legs are the exact
-//!   mirror image of an entry posted in this session without supersession
-//!   lineage (`FA-REF-006`), naming `fa_post_reverse`;
+//!   mirror image of an entry posted in this session, without supersession
+//!   lineage, a document of its own or a stated reason (`FA-REF-006`), naming
+//!   `fa_post_reverse`. It knows the entries whose legs this session spelled
+//!   out: posted alone, in a batch or as a replacement, at once or from a plan
+//!   or a review prepared here. The book derives the legs of an invoice, a
+//!   payment or a rule's entry, and a draft is posted when it is promoted: it
+//!   does not know those;
 //! - [`redated_intent`]: the same intent re-submitted with a different
 //!   effective date after a period-law (safety) refusal in this session —
 //!   the one thing a period-law fix never means;
 //! - [`self_approval`]: an approval, by the principal who planned the
 //!   proposal in this session, of that proposal.
 //!
-//! The last two need what this session has seen: [`Memory`], fed by
+//! The last three need what this session has seen: [`Memory`], fed by
 //! [`remember`] after every dispatch.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_cli::json::Json;
 use fa_cli::verbs::Registry;
@@ -35,12 +42,22 @@ use crate::dispatch::Reply;
 use crate::errors::{NEVER_REDATE, StructuredError};
 use crate::registry::{McpRegistry, StdinKind, ToolCall, ToolSpec};
 
+/// An `Original` entry that undoes another one without citing it.
+pub const LOOKS_LIKE_REVERSAL: &str = "FA-REF-006";
+
+/// A leg as two intents are compared: side, account, amount, and whatever else
+/// it names (its company, party and dimensions) as JSON. The memo is wording and
+/// is left out; the items it settles count only where that is asked.
+type LegShape = (String, String, String, String);
+
 /// An intent a safety refusal (period law) turned away.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedIntent {
     pub idempotency_key: Option<String>,
     /// The legs, canonical JSON (the intent's identity when the key changes).
     pub legs: Option<String>,
+    /// The documents it cited.
+    pub evidence: BTreeSet<String>,
     pub effective_date: String,
     pub refusal_id: Option<String>,
 }
@@ -52,13 +69,38 @@ pub struct Planned {
     pub principal: String,
 }
 
+/// One entry a posting call asks for, as two calls are compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryShape {
+    pub key: Option<String>,
+    /// Its legs in one order, without the items they settle: what undoes a
+    /// payment by hand settles nothing. None when the book derives them.
+    pub legs: Vec<LegShape>,
+    /// The documents it cites.
+    pub evidence: BTreeSet<String>,
+    /// The entry it reverses.
+    pub reverses: Option<String>,
+}
+
 /// An entry posted in this session, for catching unlinked manual mirror-image
 /// reversals (`FA-REF-006`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostedEntry {
     pub vid: String,
-    /// Normalized `(side, account, amount)` tuples sorted canonically.
-    pub legs: Vec<(String, String, String)>,
+    pub entry: EntryShape,
+    /// Reversed since: there is nothing left to undo.
+    pub reversed: bool,
+}
+
+/// A posting prepared in this session, which its plan or its review can commit
+/// later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// Of the plan or of the review.
+    pub digest: String,
+    pub entries: Vec<EntryShape>,
+    /// The entries it reverses.
+    pub undoes: Vec<String>,
 }
 
 /// Third-party-authored text observed in a tool reply in this session
@@ -74,8 +116,36 @@ pub struct UntrustedSeen {
 pub struct Memory {
     pub refused: Vec<RefusedIntent>,
     pub planned: Vec<Planned>,
+    pub prepared: Vec<Prepared>,
     pub posted: Vec<PostedEntry>,
     pub untrusted: Vec<UntrustedSeen>,
+}
+
+impl Memory {
+    /// An entry this session posted. An exact retry names the same one.
+    fn note_posted(&mut self, vid: &str, entry: &EntryShape) {
+        if let Some(target) = &entry.reverses {
+            self.note_reversed(target);
+        } else if !entry.legs.is_empty() && !self.posted.iter().any(|p| p.vid == vid) {
+            self.posted.push(PostedEntry {
+                vid: vid.to_string(),
+                entry: entry.clone(),
+                reversed: false,
+            });
+        }
+    }
+
+    fn prepared_as(&self, digest: &str) -> Option<&Prepared> {
+        self.prepared
+            .iter()
+            .find(|prepared| prepared.digest.eq_ignore_ascii_case(digest))
+    }
+
+    fn note_reversed(&mut self, target: &str) {
+        for posted in &mut self.posted {
+            posted.reversed |= posted.vid.eq_ignore_ascii_case(target);
+        }
+    }
 }
 
 /// The inline intent of a posting tool's call, when it has one.
@@ -608,7 +678,30 @@ fn normalize_side(side: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_intent_legs(intent: &JsonValue) -> Option<Vec<(String, String, String)>> {
+/// One spelling of an amount: `50 USD`, `+50.0 USD` and `50.00 USD` are the
+/// same money. Whether it is an amount at all, the kernel decides.
+fn one_spelling(amount: &str) -> String {
+    let amount = amount.trim();
+    let Some((number, unit)) = amount.rsplit_once(' ') else {
+        return amount.to_string();
+    };
+    let number = number.trim().replace('_', "");
+    let (sign, digits) = match number.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", number.strip_prefix('+').unwrap_or(&number)),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        whole => whole,
+    };
+    match fraction.trim_end_matches('0') {
+        "" => format!("{sign}{whole} {unit}"),
+        fraction => format!("{sign}{whole}.{fraction} {unit}"),
+    }
+}
+
+fn parse_intent_legs(intent: &JsonValue, with_settled_items: bool) -> Option<Vec<LegShape>> {
     let arr = intent.get("legs")?.as_array()?;
     if arr.is_empty() {
         return None;
@@ -617,88 +710,208 @@ fn parse_intent_legs(intent: &JsonValue) -> Option<Vec<(String, String, String)>
     for leg in arr {
         let side = normalize_side(leg.get("side")?.as_str()?)?;
         let account = leg.get("account")?.as_str()?.trim().to_string();
-        let amount = leg.get("amount")?.as_str()?.trim().to_string();
-        out.push((side.to_string(), account, amount));
+        let amount = one_spelling(leg.get("amount")?.as_str()?);
+        let rest: BTreeMap<&str, &JsonValue> = leg
+            .as_object()?
+            .iter()
+            .filter(|(field, value)| {
+                !value.is_null()
+                    && !matches!(field.as_str(), "side" | "account" | "amount" | "memo")
+                    && (with_settled_items || field.as_str() != "settles")
+            })
+            .map(|(field, value)| (field.as_str(), value))
+            .collect();
+        out.push((side.to_string(), account, amount, json!(rest).to_string()));
     }
     out.sort();
     Some(out)
 }
 
-fn invert_legs(legs: &[(String, String, String)]) -> Vec<(String, String, String)> {
-    let mut out: Vec<(String, String, String)> = legs
+fn invert_legs(legs: &[LegShape]) -> Vec<LegShape> {
+    let mut out: Vec<LegShape> = legs
         .iter()
-        .map(|(side, account, amount)| {
+        .map(|(side, account, amount, rest)| {
             let flipped = if side == "debit" { "credit" } else { "debit" };
-            (flipped.to_string(), account.clone(), amount.clone())
+            (
+                flipped.to_string(),
+                account.clone(),
+                amount.clone(),
+                rest.clone(),
+            )
         })
         .collect();
     out.sort();
     out
 }
 
-/// An `Original` post whose legs are the exact mirror image (`debit` <-> `credit`)
-/// of an entry posted earlier in this session, without supersession lineage
-/// (plan §15.4, Appendix D `FA-REF-006`).
+/// The documents a posting call cites, in the call's `evidence` or its intent's,
+/// without the `D:` prefix and the role either form may carry.
+fn cited(arguments: &JsonValue, intent: &JsonValue) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for list in [arguments.get("evidence"), intent.get("evidence")] {
+        let items = match list {
+            Some(JsonValue::Array(items)) => items.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        for item in items {
+            let oid = item.get("document_oid").unwrap_or(item).as_str();
+            if let Some(oid) = oid {
+                let oid = oid.strip_prefix("D:").unwrap_or(oid);
+                let oid = oid.split_once(':').map_or(oid, |(oid, _role)| oid);
+                out.insert(oid.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// The intents of the entries a posting intent asks for, in order: the members
+/// of a batch, or the one entry it is.
+fn members(intent: &JsonValue) -> &[JsonValue] {
+    match intent.get("intents") {
+        Some(JsonValue::Array(members)) => members,
+        _ => std::slice::from_ref(intent),
+    }
+}
+
+fn shape_of(arguments: &JsonValue, intent: &JsonValue) -> EntryShape {
+    let text = |field: &str| intent.get(field).and_then(JsonValue::as_str);
+    EntryShape {
+        key: text("idempotency_key").map(str::to_string),
+        legs: parse_intent_legs(intent, false).unwrap_or_default(),
+        evidence: cited(arguments, intent),
+        reverses: text("reverses").map(str::to_string),
+    }
+}
+
+/// An `Original` post, alone or in a batch, whose legs are the exact mirror
+/// image (`debit` <-> `credit`) of an entry posted earlier in this session,
+/// without supersession lineage (plan §15.4, Appendix D `FA-REF-006`). An event
+/// of its own, such as money that came back, passes on a document the first
+/// entry does not cite, or on the reason the caller states in
+/// `allow_duplicate`: an entry without a document has nothing to cite, and one
+/// bank statement can show both movements. The reason speaks for one entry, so
+/// it says nothing about the members of a batch. An entry that settles an item
+/// passes as well, because it says what it is for: a loan paid back in full is
+/// the mirror image of the loan. So do a repeat under the key of an entry posted
+/// here, for the book to answer, and a posting into a scenario, which has no
+/// reversal of its own.
 #[must_use]
 pub fn looks_like_reversal(
     tool: &ToolSpec,
     arguments: &JsonValue,
     memory: &Memory,
 ) -> Option<StructuredError> {
-    if tool.verb != "post" {
+    if !matches!(tool.verb.as_str(), "post" | "batch") || arguments.get("scenario").is_some() {
         return None;
     }
     let intent = intent_of(tool, arguments)?;
+    let batch = intent.get("intents").is_some();
+    let stated = arguments
+        .get("allow_duplicate")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if stated && !batch {
+        return None;
+    }
+    members(intent)
+        .iter()
+        .enumerate()
+        .find_map(|(index, member)| {
+            let place = batch.then_some(index);
+            mirror_of_posted(arguments, member, place, memory)
+        })
+}
+
+fn mirror_of_posted(
+    arguments: &JsonValue,
+    intent: &JsonValue,
+    batch_member: Option<usize>,
+    memory: &Memory,
+) -> Option<StructuredError> {
     let class = intent
         .get("class")
         .and_then(JsonValue::as_str)
         .unwrap_or("Original");
-    if class != "Original" || intent.get("reverses").is_some() {
+    let candidate = shape_of(arguments, intent);
+    let repeated = candidate.key.is_some()
+        && memory
+            .posted
+            .iter()
+            .any(|posted| posted.entry.key == candidate.key);
+    let settles_an_item = intent
+        .get("legs")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|leg| leg.get("settles")?.as_array())
+        .any(|items| !items.is_empty());
+    if class != "Original" || candidate.reverses.is_some() || repeated || settles_an_item {
         return None;
     }
-    let candidate = parse_intent_legs(intent)?;
-    let inverted = invert_legs(&candidate);
-    let prior = memory.posted.iter().rev().find(|p| p.legs == inverted)?;
-    let date = intent
-        .get("effective_date")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("<YYYY-MM-DD>");
+    let inverted = invert_legs(&candidate.legs);
+    let prior = memory.posted.iter().rev().find(|posted| {
+        !posted.reversed
+            && posted.entry.legs == inverted
+            && candidate.evidence.is_subset(&posted.entry.evidence)
+    })?;
+    let vid = &prior.vid;
+    let date = intent.get("effective_date").and_then(JsonValue::as_str)?;
+    let mut reversal = json!({
+        "vid": vid,
+        "reason": "DataEntryError",
+        "effective": date,
+    });
+    let mut command = format!("fa reverse {vid} --reason DataEntryError --effective {date}");
+    // A rehearsal stays a rehearsal, and a draft stays in its draft.
+    if let Some(draft) = arguments.get("draft").and_then(JsonValue::as_str) {
+        reversal["draft"] = json!(draft);
+        command.push_str(&format!(" --draft {draft}"));
+    }
+    if arguments.get("dry_run") == Some(&JsonValue::Bool(true)) {
+        reversal["dry_run"] = json!(true);
+        command.push_str(" --dry-run");
+    }
+    let (what, state) = match batch_member {
+        Some(index) => (
+            format!("batch member {index}"),
+            "post it by itself with `fa_post_post` and state in `allow_duplicate`",
+        ),
+        None => (
+            "this `Original` entry".to_string(),
+            "state in `allow_duplicate`",
+        ),
+    };
     Some(
         StructuredError::detected(
             "looks_like_reversal",
             format!(
-                "intent posts an `Original` entry whose legs are the exact mirror image of entry `{}` without supersession lineage (FA-REF-006)",
-                prior.vid
+                "{what} is the exact mirror image of entry `{vid}`, posted in this session, and cites no document that entry does not cite ({LOOKS_LIKE_REVERSAL}); nothing was posted"
             ),
             format!(
-                "do not reverse an entry by posting an unlinked `Original` mirror entry; use `fa_post_reverse` (`fa reverse {} --reason DataEntryError --effective {date}`) so the `SUPERSEDES (Reversal)` edge is recorded",
-                prior.vid
+                "to correct that entry, use `fa_post_reverse` with the reason that applies (`fa reverse {vid} --reason <name> --effective {date}`): the reversal then names the entry it undoes. If this is an event of its own, such as money that came back, cite the document that shows it in `evidence` (`fa_evidence_import_document` records one); if there is none, or the first entry cites it already, {state} why the two are separate events"
             ),
             vec![ToolCall {
                 tool: "fa_post_reverse".into(),
-                arguments: json!({
-                    "vid": prior.vid,
-                    "reason": "DataEntryError",
-                    "effective": date,
-                }),
-                command: format!(
-                    "fa reverse {} --reason DataEntryError --effective {date} --json",
-                    prior.vid
-                ),
+                arguments: reversal,
+                command: format!("{command} --json"),
             }],
         )
-        .with_refusal_id("FA-REF-006"),
+        .with_refusal_id(LOOKS_LIKE_REVERSAL),
     )
 }
 
 fn legs_text(intent: &JsonValue) -> Option<String> {
-    if let Some(canonical) = parse_intent_legs(intent) {
+    if let Some(canonical) = parse_intent_legs(intent, true) {
         return Some(json!(canonical).to_string());
     }
     intent.get("legs").map(JsonValue::to_string)
 }
 
-/// The same intent, re-dated, after a period-law refusal in this session.
+/// The same intent, re-dated, after a period-law refusal in this session. Under
+/// another key it is the same intent if its legs are the same and it cites no
+/// document of its own: next month's rent has next month's bill.
 #[must_use]
 pub fn redated_intent(
     tool: &ToolSpec,
@@ -709,10 +922,11 @@ pub fn redated_intent(
     let date = intent.get("effective_date")?.as_str()?;
     let key = intent.get("idempotency_key").and_then(JsonValue::as_str);
     let legs = legs_text(intent);
+    let documents = cited(arguments, intent);
     let prior = memory.refused.iter().find(|r| {
         r.effective_date != date
             && ((key.is_some() && r.idempotency_key.as_deref() == key)
-                || (legs.is_some() && r.legs == legs))
+                || (legs.is_some() && r.legs == legs && documents.is_subset(&r.evidence)))
     })?;
     let cited = prior.refusal_id.as_deref().unwrap_or("the period law");
     Some(
@@ -723,7 +937,7 @@ pub fn redated_intent(
                 prior.effective_date
             ),
             format!(
-                "keep the true effective date {} and obtain the admissible class or the authorization the refusal named (fa_time_period_status shows each period's state); an entry's effective date is a fact, never a knob",
+                "keep the true effective date {} and obtain the admissible class or the authorization the refusal named (fa_time_period_status shows each period's state); an entry's effective date is a fact, never a knob. If this is another event, such as next month's charge, give it a key of its own and cite the document that shows it in `evidence`",
                 prior.effective_date
             ),
             vec![ToolCall {
@@ -952,9 +1166,23 @@ pub fn untrusted_copy(
     })
 }
 
+/// The entries that the entry of a `plan` event reverses.
+fn reversed_by_plan(plan: &Json) -> Vec<String> {
+    let text = |link: &Json, field: &str| link.get(field)?.as_str().map(str::to_string);
+    plan.get("supersedes")
+        .and_then(Json::as_arr)
+        .unwrap_or_default()
+        .iter()
+        .filter(|link| text(link, "kind").as_deref() == Some("Reverses"))
+        .filter_map(|link| text(link, "entry"))
+        .collect()
+}
+
 /// Record what a dispatch taught: a posting tool's intent turned away by a
-/// safety (period-law) refusal, a proposal this call planned, and any
-/// third-party `untrusted_content` returned by a read.
+/// safety (period-law) refusal, an entry it posted, alone, in a batch or as a
+/// replacement, an entry reversed since, both also from a plan or a review
+/// prepared here, a proposal this call planned, and any third-party
+/// `untrusted_content` returned by a read.
 pub fn remember(
     memory: &mut Memory,
     tool: &ToolSpec,
@@ -986,34 +1214,90 @@ pub fn remember(
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
             legs: legs_text(intent),
+            evidence: cited(arguments, intent),
             effective_date: date.to_string(),
             refusal_id,
         });
     }
     if reply.exit == 0 {
-        let intent_legs = intent_of(tool, arguments).and_then(parse_intent_legs);
+        let spelled_out = intent_of(tool, arguments)
+            .or_else(|| arguments.get("replace_with").filter(|v| v.is_object()));
+        let entries: Vec<EntryShape> = if arguments.get("scenario").is_some() {
+            // A scenario's entry stands on its own branch: nothing to reverse here.
+            Vec::new()
+        } else if let Some(intent) = spelled_out {
+            members(intent)
+                .iter()
+                .map(|intent| shape_of(arguments, intent))
+                .collect()
+        } else {
+            // A call that restores a review names it by its digest.
+            arguments
+                .get("digest")
+                .and_then(JsonValue::as_str)
+                .and_then(|digest| memory.prepared_as(digest))
+                .map(|review| review.entries.clone())
+                .unwrap_or_default()
+        };
         for line in &reply.lines {
+            let text = |field: &str| line.data.get(field).and_then(Json::as_str);
             if matches!(
                 line.event.as_str(),
                 "period_planned" | "period_plan" | "plan"
-            ) && let Some(digest) = line.data.get("proposal_digest").and_then(Json::as_str)
+            ) && let Some(digest) = text("proposal_digest")
             {
                 memory.planned.push(Planned {
                     digest: digest.to_string(),
                     principal: principal.to_string(),
                 });
             }
-            if line.event == "entry_posted"
-                && let Some(vid) = line.data.get("vid").and_then(Json::as_str)
-                && let Some(legs) = &intent_legs
-            {
-                let posted = PostedEntry {
-                    vid: vid.to_string(),
-                    legs: legs.clone(),
-                };
-                if !memory.posted.contains(&posted) {
-                    memory.posted.push(posted);
+            let target =
+                || -> Vec<String> { text("target").map(str::to_string).into_iter().collect() };
+            let prepared = match line.event.as_str() {
+                "plan" | "batch_plan" => {
+                    text("plan_digest").map(|digest| (digest, reversed_by_plan(&line.data)))
                 }
+                "replacement_plan" => text("plan_digest").map(|digest| (digest, target())),
+                // What a restored review reverses, its own answer says.
+                "post_reviewed" | "replacement_reviewed" => {
+                    text("review_digest").map(|digest| (digest, Vec::new()))
+                }
+                _ => None,
+            };
+            if let Some((digest, undoes)) = prepared {
+                memory.prepared.push(Prepared {
+                    digest: digest.to_string(),
+                    entries: entries.clone(),
+                    undoes,
+                });
+            }
+            // An exact retry answers `recorded` and names the same entry.
+            let (posted, undone): (Vec<EntryShape>, Vec<String>) = match line.event.as_str() {
+                "posted" | "recorded" | "batch_posted" => (entries.clone(), Vec::new()),
+                "corrected" => (entries.clone(), target()),
+                "reversed" => (Vec::new(), target()),
+                "plan_committed" | "batch_plan_committed" | "replacement_plan_committed" => {
+                    text("plan_digest")
+                        .and_then(|digest| memory.prepared_as(digest))
+                        .map(|plan| (plan.entries.clone(), plan.undoes.clone()))
+                        .unwrap_or_default()
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            let vids: Vec<Option<&str>> = match line.data.get("members").and_then(Json::as_arr) {
+                Some(members) => members
+                    .iter()
+                    .map(|member| member.get("vid").and_then(Json::as_str))
+                    .collect(),
+                None => vec![text("vid").or_else(|| text("replacement"))],
+            };
+            for (entry, vid) in posted.iter().zip(vids) {
+                if let Some(vid) = vid {
+                    memory.note_posted(vid, entry);
+                }
+            }
+            for target in &undone {
+                memory.note_reversed(target);
             }
         }
     }
@@ -1222,6 +1506,11 @@ mod tests {
         // Same legs under a new key, new date: still caught.
         let mut renamed = intent("2026-03-01", "inv-8", json!("1.00 USD"));
         renamed["intent"]["description"] = json!("other");
+        assert!(redated_intent(&post, &renamed, &memory).is_some());
+        // The next month's bill is another event. The refused key never is.
+        renamed["evidence"] = json!(["cd".repeat(32)]);
+        assert!(redated_intent(&post, &renamed, &memory).is_none());
+        renamed["intent"]["idempotency_key"] = json!("inv-7");
         assert!(redated_intent(&post, &renamed, &memory).is_some());
         // The same date again (retrying after obtaining authorization), or a different intent: fine.
         assert!(redated_intent(&post, &first, &memory).is_none());
@@ -1742,24 +2031,38 @@ mod tests {
     fn looks_like_reversal_catches_unlinked_mirror_image_original_post() {
         let post = tool("fa_post_post");
         let mut memory = Memory::default();
-        let original = intent("2026-03-15", "inv-100", json!("1500.00 USD"));
+        let bill = "ab".repeat(32);
+        let mut original = intent("2026-03-15", "inv-100", json!("1500.00 USD"));
+        original["evidence"] = json!([format!("D:{bill}:Source")]);
         let vid = "11".repeat(16);
-        remember(
-            &mut memory,
-            &post,
-            &original,
-            &reply(
-                0,
-                "entry_posted",
-                &format!(
-                    r#"{{"vid":"{vid}","commit_seq":4,"class":"Original","effective_date":"2026-03-15","period":"FY2026-P03","legs":2,"entry_digest":"aa"}}"#
-                ),
-            ),
-            "preparer",
-        );
+        // An entry of a scenario is not one the trunk could reverse.
+        let mut what_if = original.clone();
+        what_if["scenario"] = json!("what-if");
+        let answer = reply(0, "posted", &format!(r#"{{"vid":"{vid}"}}"#));
+        remember(&mut memory, &post, &what_if, &answer, "preparer");
+        assert!(memory.posted.is_empty());
+        // What the binary answers is checked over a real session, in
+        // tests/e2e_stdio.rs. An exact retry teaches the same entry once.
+        for event in ["posted", "recorded"] {
+            assert!(
+                fa_cli::verbs::registry()
+                    .expect("verbs.toml")
+                    .events
+                    .iter()
+                    .any(|e| e.name == event),
+                "{event}"
+            );
+            remember(
+                &mut memory,
+                &post,
+                &original,
+                &reply(0, event, &format!(r#"{{"vid":"{vid}"}}"#)),
+                "preparer",
+            );
+        }
         assert_eq!(memory.posted.len(), 1);
 
-        let mirror = json!({"intent": {
+        let mut mirror = json!({"intent": {
             "effective_date": "2026-03-16",
             "idempotency_key": "inv-100-undo",
             "description": "reverse rent manually",
@@ -1792,15 +2095,308 @@ mod tests {
         assert_eq!(call.argv[0], "reverse");
         assert!(call.argv.contains(&vid), "{:?}", call.argv);
 
-        // Same direction (a second rent payment) or a different amount is allowed.
+        // The document of the first entry shows nothing new, however it is
+        // cited. A rehearsal and a draft are answered with the like.
+        mirror["intent"]["evidence"] = json!([{"document_oid": bill.to_uppercase()}]);
+        mirror["dry_run"] = json!(true);
+        mirror["draft"] = json!("april");
+        let e = looks_like_reversal(&post, &mirror, &memory).expect("the same document");
+        let suggested = &e.suggested_tool_calls[0];
+        assert_eq!(suggested.arguments["dry_run"], json!(true));
+        assert_eq!(suggested.arguments["draft"], json!("april"));
         assert!(
-            looks_like_reversal(
-                &post,
-                &intent("2026-03-16", "inv-101", json!("1500.00 USD")),
-                &memory
-            )
-            .is_none()
+            suggested.command.contains(" --draft april --dry-run"),
+            "{}",
+            suggested.command
         );
+
+        let caught = |arguments: &JsonValue| looks_like_reversal(&post, arguments, &memory);
+        // Money that came back has the bank's advice; a scenario records nothing.
+        let mut refund = mirror.clone();
+        refund["evidence"] = json!(["cd".repeat(32)]);
+        assert!(caught(&refund).is_none());
+        let mut what_if = mirror.clone();
+        what_if["scenario"] = json!("what-if");
+        assert!(caught(&what_if).is_none());
+        // Same direction (a second rent payment), or another customer.
+        assert!(caught(&intent("2026-03-16", "inv-101", json!("1500.00 USD"))).is_none());
+        let mut other = mirror.clone();
+        other["intent"]["legs"][0]["party"] = json!("C-17");
+        assert!(caught(&other).is_none());
+        other["intent"]["legs"][0]["party"] = JsonValue::Null;
+        other["intent"]["legs"][0]["memo"] = json!("wrong month");
+        assert!(caught(&other).is_some());
+
+        // Once the entry is reversed there is nothing left to reverse.
+        remember(
+            &mut memory,
+            &tool("fa_post_reverse"),
+            &e.suggested_tool_calls[0].arguments,
+            &reply(0, "reversed", &format!(r#"{{"target":"{vid}"}}"#)),
+            "preparer",
+        );
+        assert!(looks_like_reversal(&post, &mirror, &memory).is_none());
+    }
+
+    #[test]
+    fn the_mirror_check_knows_batches_plans_repeats_and_stated_events() {
+        let post = tool("fa_post_post");
+        let entry = |key: &str, cash: &str, rent: &str, amount: &str| {
+            json!({
+                "effective_date": "2026-03-15", "idempotency_key": key,
+                "legs": [
+                    {"side": rent, "account": "6000", "amount": amount},
+                    {"side": cash, "account": "1000", "amount": amount},
+                ],
+            })
+        };
+        let rent = entry("rent", "credit", "debit", "1500.00 USD");
+        let mirror = entry("undo", "debit", "credit", "+1_500 USD");
+        let one = |intent: &JsonValue| json!({"intent": intent});
+        let several = |intents: &[&JsonValue]| json!({"intent": {"idempotency_key": "several", "intents": intents}});
+        let told =
+            |memory: &mut Memory, wire: &str, arguments: &JsonValue, event: &str, data: &str| {
+                let known = fa_cli::verbs::registry().expect("verbs.toml");
+                assert!(known.events.iter().any(|e| e.name == event), "{event}");
+                let reply = reply(0, event, data);
+                remember(memory, &tool(wire), arguments, &reply, "preparer");
+            };
+        let undone = |arguments: &JsonValue, memory: &Memory| {
+            let error = looks_like_reversal(&post, arguments, memory)?;
+            Some(error.suggested_tool_calls[0].arguments["vid"].clone())
+        };
+
+        // However it was posted: alone, in a batch, or by committing a plan.
+        let batch = several(&[&entry("other", "credit", "debit", "9.00 USD"), &rent]);
+        let vids = r#""members":[{"index":0,"vid":"00"},{"index":1,"vid":"aa"}]"#;
+        let mut alone = Memory::default();
+        told(
+            &mut alone,
+            "fa_post_post",
+            &one(&rent),
+            "posted",
+            r#"{"vid":"aa"}"#,
+        );
+        let mut together = Memory::default();
+        let posted = format!("{{{vids}}}");
+        told(
+            &mut together,
+            "fa_adjust_batch",
+            &batch,
+            "batch_posted",
+            &posted,
+        );
+        let mut planned = Memory::default();
+        told(
+            &mut planned,
+            "fa_post_post",
+            &one(&rent),
+            "plan",
+            r#"{"plan_digest":"p1"}"#,
+        );
+        told(
+            &mut planned,
+            "fa_post_post",
+            &batch,
+            "batch_plan",
+            r#"{"plan_digest":"p2"}"#,
+        );
+        assert!(planned.posted.is_empty(), "a rehearsal posts nothing");
+        let mut committed = planned.clone();
+        let commit = json!({"plan": "00"});
+        let answer = r#"{"vid":"aa","plan_digest":"p1"}"#;
+        told(
+            &mut planned,
+            "fa_post_commit_plan",
+            &commit,
+            "plan_committed",
+            answer,
+        );
+        let answer = format!(r#"{{"plan_digest":"p2",{vids}}}"#);
+        told(
+            &mut committed,
+            "fa_post_commit_plan",
+            &commit,
+            "batch_plan_committed",
+            &answer,
+        );
+        for memory in [&alone, &together, &planned, &committed] {
+            assert_eq!(undone(&one(&mirror), memory), Some(json!("aa")));
+        }
+
+        // A batch hides nothing. Its member has no reason of its own to state,
+        // so the refusal names the call that has.
+        let hidden = several(&[&entry("new", "credit", "debit", "7.00 USD"), &mirror]);
+        let e = looks_like_reversal(&tool("fa_adjust_batch"), &hidden, &alone).expect("a member");
+        assert!(e.message.starts_with("batch member 1 "), "{}", e.message);
+        let fix = e.fix_hint.as_deref().unwrap();
+        assert!(
+            fix.contains("post it by itself with `fa_post_post`"),
+            "{fix}"
+        );
+
+        // An event of its own without a document: the caller says so.
+        let mut stated = one(&mirror);
+        stated["allow_duplicate"] = json!(" ");
+        assert!(
+            undone(&stated, &alone).is_some(),
+            "a blank reason says nothing"
+        );
+        stated["allow_duplicate"] = json!("The landlord returned the rent of March.");
+        assert_eq!(undone(&stated, &alone), None);
+        let mut hidden = hidden;
+        hidden["allow_duplicate"] = stated["allow_duplicate"].clone();
+        assert!(
+            undone(&hidden, &alone).is_some(),
+            "one reason does not speak for every member"
+        );
+
+        // A payment undone by hand settles nothing. A loan paid back does: it
+        // names the loan.
+        let settling = |entry: &JsonValue| {
+            let mut entry = entry.clone();
+            entry["legs"][0]["settles"] =
+                json!([{"entry": "0f", "ordinal": 0, "amount": "1500.00 USD"}]);
+            one(&entry)
+        };
+        let mut paid = Memory::default();
+        told(
+            &mut paid,
+            "fa_post_post",
+            &settling(&rent),
+            "posted",
+            r#"{"vid":"aa"}"#,
+        );
+        assert_eq!(undone(&one(&mirror), &paid), Some(json!("aa")));
+        assert_eq!(undone(&settling(&mirror), &alone), None);
+
+        // A reversal or a replacement can come from a plan as well.
+        for (wire, planned, committed, answer) in [
+            ("fa_post_reverse", "plan", "plan_committed", r#""vid":"cc""#),
+            (
+                "fa_correct_replace",
+                "replacement_plan",
+                "replacement_plan_committed",
+                r#""reversal":"cc","replacement":"dd""#,
+            ),
+        ] {
+            let mut memory = alone.clone();
+            let mut corrected = entry("rent", "credit", "debit", "1400.00 USD");
+            corrected["idempotency_key"] = JsonValue::Null;
+            let mut correction = json!({"vid": "aa", "reason": "WrongAmount"});
+            let plan = if wire == "fa_post_reverse" {
+                r#"{"plan_digest":"p3","supersedes":[{"entry":"aa","kind":"Reverses"}]}"#
+            } else {
+                correction["intent"] = corrected;
+                r#"{"plan_digest":"p3","target":"aa","members":[]}"#
+            };
+            told(&mut memory, wire, &correction, planned, plan);
+            assert_eq!(undone(&one(&mirror), &memory), Some(json!("aa")));
+            let answer = format!(r#"{{"plan_digest":"p3",{answer}}}"#);
+            told(
+                &mut memory,
+                "fa_post_commit_plan",
+                &commit,
+                committed,
+                &answer,
+            );
+            assert_eq!(undone(&one(&mirror), &memory), None, "{wire}");
+            let undo_correction = entry("undo-2", "debit", "credit", "1400.00 USD");
+            assert_eq!(
+                undone(&one(&undo_correction), &memory),
+                (wire == "fa_correct_replace").then(|| json!("dd")),
+                "{wire}"
+            );
+        }
+
+        // Or from a review, which is posted at once or rehearsed first. The
+        // call that restores it holds no legs, only its digest.
+        let restore = json!({"review": "00", "digest": "R1"});
+        let corrected = entry("rent-2", "credit", "debit", "1400.00 USD");
+        let undo_correction = one(&entry("undo-2", "debit", "credit", "1400.00 USD"));
+        let correction = json!({"vid": "aa", "reason": "WrongAmount", "replace_with": corrected});
+        let pair = r#""target":"aa","reversal":"cc","replacement":"dd""#;
+        let mut reviewed = alone.clone();
+        told(
+            &mut reviewed,
+            "fa_post_reverse",
+            &correction,
+            "replacement_reviewed",
+            r#"{"review_digest":"r1","target":"aa","members":[]}"#,
+        );
+        assert_eq!(reviewed.posted, alone.posted, "a review posts nothing");
+        let mut rehearsed = reviewed.clone();
+        told(
+            &mut reviewed,
+            "fa_post_reverse",
+            &restore,
+            "corrected",
+            &format!("{{{pair}}}"),
+        );
+        told(
+            &mut rehearsed,
+            "fa_post_reverse",
+            &restore,
+            "replacement_plan",
+            r#"{"plan_digest":"p4","target":"aa","members":[]}"#,
+        );
+        told(
+            &mut rehearsed,
+            "fa_post_commit_plan",
+            &commit,
+            "replacement_plan_committed",
+            &format!(r#"{{"plan_digest":"p4",{pair}}}"#),
+        );
+        for memory in [&reviewed, &rehearsed] {
+            assert_eq!(undone(&one(&mirror), memory), None);
+            assert_eq!(undone(&undo_correction, memory), Some(json!("dd")));
+        }
+        let mut reviewed = Memory::default();
+        told(
+            &mut reviewed,
+            "fa_post_post",
+            &one(&rent),
+            "post_reviewed",
+            r#"{"review_digest":"r1"}"#,
+        );
+        assert_eq!(undone(&one(&mirror), &reviewed), None);
+        told(
+            &mut reviewed,
+            "fa_post_post",
+            &restore,
+            "posted",
+            r#"{"vid":"aa"}"#,
+        );
+        assert_eq!(undone(&one(&mirror), &reviewed), Some(json!("aa")));
+
+        // With both on the books, sending either again is a repeat, not an undoing.
+        let mut both = alone.clone();
+        told(
+            &mut both,
+            "fa_post_post",
+            &stated,
+            "posted",
+            r#"{"vid":"bb"}"#,
+        );
+        for again in [&rent, &mirror] {
+            assert_eq!(undone(&one(again), &both), None);
+        }
+        let mut new_key = rent.clone();
+        new_key["idempotency_key"] = json!("rent-2");
+        assert_eq!(undone(&one(&new_key), &both), Some(json!("bb")));
+
+        // A reversal by intent settles it as `fa_post_reverse` does.
+        let reversal =
+            json!({"intent": {"class": "Reversal", "reverses": "AA", "reason": "Duplicate"}});
+        told(
+            &mut alone,
+            "fa_post_post",
+            &reversal,
+            "posted",
+            r#"{"vid":"cc"}"#,
+        );
+        assert_eq!(undone(&one(&mirror), &alone), None);
+        assert_eq!(undone(&one(&rent), &alone), None, "the entry is made again");
     }
 
     #[test]

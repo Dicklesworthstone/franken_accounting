@@ -37,6 +37,10 @@ use refusal_cases::{Apply, CASES, Case, MORE_CASES, argv, execute, fix_verb};
 /// exact reason each belongs outside the single-step CLI fixture loop.
 const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     (
+        "FA-REF-006",
+        "raised by an MCP session that remembers what it posted; fa-mcp/tests/e2e_stdio.rs refuses the mirror image and runs both ways out",
+    ),
+    (
         "FA-REF-008",
         "multi-principal SoD workflow (preparer vs approver)",
     ),

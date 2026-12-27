@@ -83,9 +83,13 @@ cite = "plan §4.4 (amounts are mantissas at a registered unit version's scale)"
 fix = "post in a unit registered in registries/units.toml (fa book info --json reports units_registered)"
 
 # ---- Teller: dangerous operations and mistake detection (006–007, 009) ---
-[[reserved]]
+[[refusal]]
 code = "FA-REF-006"
-holder = "fa-cli / fa-mcp reversal mistake detector (plan Appendix D)"
+name = "LOOKS_LIKE_REVERSAL"
+owners = ["fa-mcp"]
+exit = "usage"
+cite = "plan §8.2 (a correction names the entry it reverses), §15.4; Appendix D FA-REF-006"
+fix = "to undo the entry, `fa reverse <vid> --reason <name>`; an event of its own, such as money that came back, cites the document that shows it, or states with `--allow-duplicate <reason>` why it is separate"
 
 [[refusal]]
 code = "FA-REF-007"

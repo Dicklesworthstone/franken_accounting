@@ -726,14 +726,10 @@ pub(super) fn plan_document_into_draft(
     )?;
     let req = prepare_balancing_request(args, req)?;
     // A similar entry (plan §10.4; fa-d5un) may be recorded, or staged earlier
-    // in this draft; `--allow-duplicate <reason>` has already answered both.
-    let staged_entries: Vec<fa_model::Entry> = if args.flag("--allow-duplicate").is_none() {
-        match book.draft_entries(&with_read, name) {
-            Ok(Ok(entries)) => entries,
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
+    // in this draft.
+    let staged_entries: Vec<fa_model::Entry> = match book.draft_entries(&with_read, name) {
+        Ok(Ok(entries)) => entries,
+        _ => Vec::new(),
     };
     let mut staged_peers: Vec<(VId, &fa_model::EntryPayload)> =
         Vec::with_capacity(staged_entries.len());

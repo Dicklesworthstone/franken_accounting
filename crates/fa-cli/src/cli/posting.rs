@@ -2569,6 +2569,8 @@ pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail>
 /// fa-r8zg.38). An Agent needs `--allow-duplicate <reason>` to go on. A
 /// person is told and goes on, unless a document number cannot tell the two
 /// entries apart because one of them has none: then the reason is needed too.
+/// Whoever gives the reason is still told, because it may have been given for
+/// another entry.
 pub(crate) fn check_similar_entries(
     out: &Out,
     book: &Book,
@@ -2581,16 +2583,15 @@ pub(crate) fn check_similar_entries(
     let is_agent = out.is_bound_agent()
         || capability.profile() == fa_policy::Profile::Agent
         || capability.operator_kind() == fa_policy::OperatorKind::Agent;
-    if let Some(reason) = allow_dup {
+    if let Some(reason) = &allow_dup {
         out.warn(format!(
             "PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}"
         ));
-        return Ok(());
     }
     if let Some((warning, needs_reason)) =
         book.similar_entries(proposal, capability, extra_peers)?
     {
-        if !is_agent && !needs_reason {
+        if allow_dup.is_some() || (!is_agent && !needs_reason) {
             out.warn(warning.message);
             return Ok(());
         }
