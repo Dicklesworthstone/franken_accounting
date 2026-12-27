@@ -32,7 +32,6 @@ pub struct CompanyYearRow {
     pub name: String,
     pub summary: String,
     pub test_target: String,
-    pub lane: String,
     pub features: Vec<String>,
 }
 
@@ -113,9 +112,9 @@ impl CompanyYearsRegistry {
             .get("schema_version")
             .and_then(Value::as_int)
             .ok_or_else(|| format!("{FILE}: missing integer `schema_version`"))?;
-        if schema != 1 {
+        if schema != 2 {
             return Err(format!(
-                "{FILE}: unsupported schema_version {schema} (expected 1)"
+                "{FILE}: unsupported schema_version {schema} (expected 2)"
             ));
         }
 
@@ -190,12 +189,6 @@ impl CompanyYearsRegistry {
                     "{FILE}: duplicate test_target `{test_target}` on {ctx}"
                 ));
             }
-            let lane = req_str(row, &ctx, "lane")?;
-            if !matches!(lane.as_str(), "test" | "company-years") {
-                return Err(format!(
-                    "{FILE}: {ctx} lane `{lane}` must be `test` or `company-years`"
-                ));
-            }
             let feat_list = req_str_array(row, &ctx, "features")?;
             if feat_list.is_empty() {
                 return Err(format!("{FILE}: {ctx} features must not be empty"));
@@ -214,7 +207,6 @@ impl CompanyYearsRegistry {
                 name,
                 summary,
                 test_target,
-                lane,
                 features: feat_list,
             });
         }

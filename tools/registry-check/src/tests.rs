@@ -2308,16 +2308,17 @@ fn every_pair_of_routine_features_meets_in_one_company_year() {
             company.id
         );
     }
-    assert_eq!(
-        reg.company("consulting").expect("consulting").lane,
-        "test",
-        "consulting firm belongs in the normal `test` lane"
-    );
-    for id in ["shop", "manufacturer", "charity", "group"] {
-        assert_eq!(
-            reg.company(id).expect("company present").lane,
-            "company-years",
-            "company `{id}` belongs in the `company-years` lane"
+    // A verdict lists the tests that ran, so an ignored year would prove nothing.
+    let source = fs::read_to_string(root.join("crates/fa-cli/tests/operability.rs"))
+        .expect("read crates/fa-cli/tests/operability.rs");
+    for company in &reg.companies {
+        let name = company
+            .test_target
+            .strip_prefix("fa-cli::operability::")
+            .expect("a company year is a test of fa-cli's operability target");
+        assert!(
+            source.contains(&format!("#[test]\nfn {name}() {{")),
+            "`{name}` must be a test that every full run executes"
         );
     }
 

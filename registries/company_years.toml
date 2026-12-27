@@ -4,9 +4,9 @@
 # Every unordered pair of declared [[feature]] rows (15 features -> 105 pairs)
 # must meet in at least one [[company]] row. Adding a routine feature without
 # covering all pairs with existing features fails `registry-check` naming the
-# exact missing pairs.
+# exact missing pairs. All five years run in the ordinary `test` step.
 
-schema_version = 1
+schema_version = 2
 
 [[feature]]
 id = "foreign_receipts_and_revaluation"
@@ -120,7 +120,6 @@ id = "consulting"
 name = "Consulting firm"
 summary = "Invoices and receipts in EUR and USD, month-end revaluation, hours, prepaid insurance, and payroll with two equal salaries."
 test_target = "fa-cli::operability::consulting_firm_year_closes_ties_and_verifies_offline"
-lane = "test"
 features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "prepaid_expense_schedule", "payroll_equal_salaries", "sales_tax", "returns_and_write_offs", "asset_bought_depreciated_sold", "accruals_that_reverse", "rules_that_post_from_events"]
 
 [[company]]
@@ -128,7 +127,6 @@ id = "shop"
 name = "Shop"
 summary = "Real-looking bank feed wording, batched card deposits, sales tax, inventory lots, returns, and write-offs."
 test_target = "fa-cli::operability::shop_year_reconciles_a_real_looking_bank_feed"
-lane = "company-years"
 features = ["foreign_receipts_and_revaluation", "batched_card_deposits", "sales_tax", "inventory_lots", "returns_and_write_offs", "asset_bought_depreciated_sold", "accruals_that_reverse", "loan_with_interest", "rules_that_post_from_events"]
 
 [[company]]
@@ -136,7 +134,6 @@ id = "manufacturer"
 name = "Small manufacturer"
 summary = "Equipment bought, depreciated, and one machine sold on the shipped small-company chart; reversing accruals; loan."
 test_target = "fa-cli::operability::manufacturer_year_sells_a_machine_and_closes"
-lane = "company-years"
 features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "prepaid_expense_schedule", "payroll_equal_salaries", "inventory_lots", "asset_bought_depreciated_sold", "accruals_that_reverse", "loan_with_interest", "intercompany"]
 
 [[company]]
@@ -144,7 +141,6 @@ id = "charity"
 name = "Charity"
 summary = "Funds, grants, restricted money, and a board that receives issued comparative statements."
 test_target = "fa-cli::operability::charity_year_preserves_funds_and_issues_statements"
-lane = "company-years"
 features = ["foreign_receipts_and_revaluation", "hours_quantity_unit", "payroll_equal_salaries", "batched_card_deposits", "inventory_lots", "accruals_that_reverse", "loan_with_interest", "funds_and_grants", "foreign_subsidiary_consolidated"]
 
 [[company]]
@@ -152,5 +148,4 @@ id = "group"
 name = "Two-entity group"
 summary = "Intercompany sales, a foreign subsidiary, 80% ownership, and consolidated translated statements."
 test_target = "fa-cli::operability::group_year_consolidates_a_foreign_subsidiary"
-lane = "company-years"
 features = ["prepaid_expense_schedule", "batched_card_deposits", "sales_tax", "returns_and_write_offs", "asset_bought_depreciated_sold", "funds_and_grants", "intercompany", "foreign_subsidiary_consolidated", "rules_that_post_from_events"]

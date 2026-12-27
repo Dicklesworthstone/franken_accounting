@@ -18,7 +18,7 @@
 //!    logging and refold verification.
 //! 5. A company's whole year, by `fa` commands alone, closes, ties to totals
 //!    worked out from its papers, and verifies offline (`fa-r8zg.50`). The
-//!    consulting firm runs in the normal lane, the others in `company-years`.
+//!    five years side by side take about an hour in a test build.
 //! 6. From every state the ledger accepts, a required task succeeds, or is
 //!    refused with advice that leads to its success (`fa-r8zg.49`).
 //! 7. Every command that only prepares a change names the commands that record
@@ -99,25 +99,21 @@ fn consulting_firm_year_closes_ties_and_verifies_offline() {
 }
 
 #[test]
-#[ignore = "fa-r8zg.50 company-years lane: about 500 commands; run with --ignored"]
 fn manufacturer_year_sells_a_machine_and_closes() {
     manufacturer_year::keep_the_books();
 }
 
 #[test]
-#[ignore = "fa-r8zg.50 company-years lane: about 750 commands; run with --ignored"]
 fn shop_year_reconciles_a_real_looking_bank_feed() {
     shop_year::keep_the_books();
 }
 
 #[test]
-#[ignore = "fa-r8zg.50 company-years lane: about 800 commands; run with --ignored"]
 fn charity_year_preserves_funds_and_issues_statements() {
     charity_year::keep_the_books();
 }
 
 #[test]
-#[ignore = "fa-r8zg.50 company-years lane: about 900 commands; run with --ignored"]
 fn group_year_consolidates_a_foreign_subsidiary() {
     group_year::keep_the_books();
 }
