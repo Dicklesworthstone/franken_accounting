@@ -442,6 +442,7 @@ impl SignedDocumentSignature {
     /// Decode canonical `fa:document-signature-record:v1` bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
+        // ubs:ignore[rust.security.constant-time-compare] — a format version, no secret.
         if r.u16("document_signature.version")? != DOCUMENT_SIGNATURE_RECORD_VERSION {
             return Err(r.invalid("document_signature.version"));
         }
@@ -1516,16 +1517,17 @@ pub fn read_document_signature<V: asupersync::fs::Vfs + Clone>(
     book_id: Id128,
     doc_commit: &[u8; 32],
 ) -> Result<Option<SignedDocumentSignature>, KernelError> {
-    let vid = document_signature_vid(book_id, doc_commit);
-    let Some(row) = db.vertex(vid)? else {
+    let slot = document_signature_vid(book_id, doc_commit);
+    let Some(row) = db.vertex(slot)? else {
         return Ok(None);
     };
     let raw = crate::rows::bytes(&row, property::FA_PAYLOAD, "document_signature")?;
     let sig = SignedDocumentSignature::decode(&raw).map_err(|e| KernelError::Model(e.into()))?;
+    // ubs:ignore[rust.security.constant-time-compare] — a book id and a public commitment, no secret.
     if sig.book_id != book_id || &sig.doc_commit != doc_commit {
         return Err(KernelError::Corrupt(format!(
             "document signature slot {:032x} does not match book/document commitment",
-            vid.0
+            slot.0
         )));
     }
     Ok(Some(sig))

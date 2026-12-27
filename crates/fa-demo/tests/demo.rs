@@ -64,8 +64,8 @@ fn retail_seed_7_is_byte_deterministic_across_runs() {
 fn all_scenarios_initialize_verify_and_trigger_planted_lantern_findings() {
     let units = UnitRegistry::embedded().expect("units");
     let usd = units.lookup("USD").expect("USD");
-    let smb = us_gaap_smb_accounts(usd);
-    let bank = us_bank_call_report_accounts(usd);
+    let smb = us_gaap_smb_accounts(usd).expect("smb template");
+    let bank = us_bank_call_report_accounts(usd).expect("bank template");
     assert_eq!(smb.len(), 52);
     assert_eq!(bank.len(), 59);
     // Shipped contra accounts preserve their template normal_balance (fa-r8zg.51).

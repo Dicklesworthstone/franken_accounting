@@ -85,7 +85,7 @@ impl Ledger {
         let controller = principal_vid("controller");
         let schema = Capability::embedded(operator, &["schema_change"]).map_err(exec)?;
         book.install_chart(
-            &us_gaap_smb_accounts(usd),
+            &us_gaap_smb_accounts(usd).map_err(exec)?,
             operator,
             opening,
             b"bench:chart",

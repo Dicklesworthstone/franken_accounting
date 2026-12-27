@@ -257,41 +257,47 @@ fn derive_seeds(scenario: Scenario, seed: u64) -> (u64, u64, Id128) {
     )
 }
 
+fn malformed_template(what: &str) -> DemoError {
+    DemoError::Verification(format!("chart template: {what}"))
+}
+
 /// Parse `AccountSpec` rows directly from an embedded chart template JSON
 /// (`templates/charts/*.json`) so `fa-demo` never drifts from shipped
 /// templates or their contra `normal_balance` declarations (`fa-r8zg.51`).
-fn template_accounts(text: &str, base_unit: UnitId) -> Vec<AccountSpec> {
-    let doc = fa_verbs::json::parse(text).expect("embedded chart template parses as JSON");
+fn template_accounts(text: &str, base_unit: UnitId) -> Result<Vec<AccountSpec>, DemoError> {
+    let doc = fa_verbs::json::parse(text).map_err(|e| malformed_template(&format!("{e:?}")))?;
     let accounts = doc
         .get("accounts")
         .and_then(fa_verbs::json::Json::as_arr)
-        .expect("embedded chart template has accounts array");
+        .ok_or_else(|| malformed_template("no accounts array"))?;
     let mut out = Vec::with_capacity(accounts.len());
     for row in accounts {
-        let code = row
-            .get("code")
-            .and_then(fa_verbs::json::Json::as_str)
-            .expect("template account code")
-            .to_string();
-        let name = row
-            .get("name")
-            .and_then(fa_verbs::json::Json::as_str)
-            .expect("template account name")
-            .to_string();
-        let type_name = row
-            .get("type")
-            .and_then(fa_verbs::json::Json::as_str)
-            .expect("template account type");
+        let field = |name: &str| {
+            row.get(name)
+                .and_then(fa_verbs::json::Json::as_str)
+                .ok_or_else(|| malformed_template(&format!("an account without a {name}")))
+        };
+        let code = field("code")?.to_string();
+        let name = field("name")?.to_string();
+        let type_name = field("type")?;
         let (account_type, default_normal) = AccountType::ALL
             .iter()
             .find(|(_, n, _, _)| *n == type_name)
             .map(|(tag, _, _, nb)| (*tag, *nb))
-            .unwrap_or_else(|| panic!("unknown account type `{type_name}` in template"));
+            .ok_or_else(|| {
+                malformed_template(&format!(
+                    "unknown account type `{type_name}` on account `{code}`"
+                ))
+            })?;
         let normal_balance = match row.get("normal_balance") {
             None | Some(fa_verbs::json::Json::Null) => default_normal,
             Some(fa_verbs::json::Json::Str(side)) if side == "debit" => 0,
             Some(fa_verbs::json::Json::Str(side)) if side == "credit" => 1,
-            other => panic!("invalid normal_balance {other:?} on account `{code}`"),
+            other => {
+                return Err(malformed_template(&format!(
+                    "invalid normal_balance {other:?} on account `{code}`"
+                )));
+            }
         };
         let is_leaf = row
             .get("leaf")
@@ -301,7 +307,11 @@ fn template_accounts(text: &str, base_unit: UnitId) -> Vec<AccountSpec> {
             None | Some("any") => UnitPolicy::AnyUnit,
             Some("any-currency") => UnitPolicy::AnyCurrency,
             Some("base") => UnitPolicy::Single(base_unit),
-            Some(other) => panic!("unsupported template unit `{other}` on account `{code}`"),
+            Some(other) => {
+                return Err(malformed_template(&format!(
+                    "unsupported unit `{other}` on account `{code}`"
+                )));
+            }
         };
         let parent_code = row
             .get("parent")
@@ -318,18 +328,17 @@ fn template_accounts(text: &str, base_unit: UnitId) -> Vec<AccountSpec> {
             limit: None,
         });
     }
-    out
+    Ok(out)
 }
 
 /// The `(code, role)` pairs a chart template's accounts carry (its
 /// `"roles": [...]`), in document order.
 fn template_roles(text: &str) -> Result<Vec<(String, String)>, DemoError> {
-    let malformed = |what: &str| DemoError::Verification(format!("chart template: {what}"));
-    let doc = fa_verbs::json::parse(text).map_err(|e| malformed(&format!("{e:?}")))?;
+    let doc = fa_verbs::json::parse(text).map_err(|e| malformed_template(&format!("{e:?}")))?;
     let accounts = doc
         .get("accounts")
         .and_then(fa_verbs::json::Json::as_arr)
-        .ok_or_else(|| malformed("no accounts array"))?;
+        .ok_or_else(|| malformed_template("no accounts array"))?;
     let mut roles = Vec::new();
     for account in accounts {
         let Some(held) = account.get("roles") else {
@@ -338,14 +347,14 @@ fn template_roles(text: &str) -> Result<Vec<(String, String)>, DemoError> {
         let code = account
             .get("code")
             .and_then(fa_verbs::json::Json::as_str)
-            .ok_or_else(|| malformed("an account without a code"))?;
+            .ok_or_else(|| malformed_template("an account without a code"))?;
         for role in held
             .as_arr()
-            .ok_or_else(|| malformed("roles is not an array"))?
+            .ok_or_else(|| malformed_template("roles is not an array"))?
         {
             let role = role
                 .as_str()
-                .ok_or_else(|| malformed("a role that is not a string"))?;
+                .ok_or_else(|| malformed_template("a role that is not a string"))?;
             roles.push((code.to_string(), role.to_string()));
         }
     }
@@ -353,14 +362,12 @@ fn template_roles(text: &str) -> Result<Vec<(String, String)>, DemoError> {
 }
 
 /// The `us-gaap-smb` chart of accounts parsed directly from `templates/charts/us-gaap-smb.json`.
-#[must_use]
-pub fn us_gaap_smb_accounts(base_unit: UnitId) -> Vec<AccountSpec> {
+pub fn us_gaap_smb_accounts(base_unit: UnitId) -> Result<Vec<AccountSpec>, DemoError> {
     template_accounts(US_GAAP_SMB_TEXT, base_unit)
 }
 
 /// The `us-bank-call-report` chart of accounts parsed directly from `templates/charts/us-bank-call-report.json`.
-#[must_use]
-pub fn us_bank_call_report_accounts(base_unit: UnitId) -> Vec<AccountSpec> {
+pub fn us_bank_call_report_accounts(base_unit: UnitId) -> Result<Vec<AccountSpec>, DemoError> {
     template_accounts(US_BANK_CALL_REPORT_TEXT, base_unit)
 }
 
@@ -597,8 +604,8 @@ pub fn init_dir(
 
     // 1. Install chart of accounts from the scenario's template.
     let (template_text, chart_accounts) = match scenario {
-        Scenario::Bank => (US_BANK_CALL_REPORT_TEXT, us_bank_call_report_accounts(usd)),
-        _ => (US_GAAP_SMB_TEXT, us_gaap_smb_accounts(usd)),
+        Scenario::Bank => (US_BANK_CALL_REPORT_TEXT, us_bank_call_report_accounts(usd)?),
+        _ => (US_GAAP_SMB_TEXT, us_gaap_smb_accounts(usd)?),
     };
     let schema_cap = Capability::embedded(operator, &["schema_change"])
         .map_err(|e| BookError::KeyFile(e.to_string()))?;
@@ -2074,5 +2081,44 @@ mod tests {
         ensure_keys_parent_dir(&keys_path).expect("nested parent should be created");
         assert!(nested_parent.is_dir());
         let _ = std::fs::remove_dir(&nested_parent);
+    }
+
+    #[test]
+    fn a_malformed_chart_template_is_an_error_that_names_the_account() {
+        let usd = fa_money::UnitRegistry::embedded()
+            .expect("units")
+            .lookup("USD")
+            .expect("USD");
+        let read = |account: &str| {
+            template_accounts(&format!(r#"{{"accounts":[{account}]}}"#), usd)
+                .map(|accounts| accounts.len())
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            read(r#"{"code":"1000","name":"Cash","type":"Asset","unit":"base"}"#),
+            Ok(1)
+        );
+        for (account, said) in [
+            (r#"{"name":"Cash","type":"Asset"}"#, "without a code"),
+            (r#"{"code":"1000","type":"Asset"}"#, "without a name"),
+            (r#"{"code":"1000","name":"Cash"}"#, "without a type"),
+            (
+                r#"{"code":"1000","name":"Cash","type":"Money"}"#,
+                "unknown account type `Money` on account `1000`",
+            ),
+            (
+                r#"{"code":"1000","name":"Cash","type":"Asset","normal_balance":"left"}"#,
+                "on account `1000`",
+            ),
+            (
+                r#"{"code":"1000","name":"Cash","type":"Asset","unit":"gold"}"#,
+                "unsupported unit `gold` on account `1000`",
+            ),
+        ] {
+            let error = read(account).expect_err(account);
+            assert!(error.contains(said), "{account}: {error}");
+        }
+        assert!(template_accounts("{}", usd).is_err());
+        assert!(template_accounts("not json", usd).is_err());
     }
 }

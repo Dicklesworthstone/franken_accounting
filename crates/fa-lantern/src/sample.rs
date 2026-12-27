@@ -72,8 +72,8 @@ pub fn verify_seed_commitment(
     stated_seed: u64,
     secret: &[u8; 32],
 ) -> Result<(), LanternError> {
-    let expected = compute_seed_commitment(stated_seed, secret);
-    if !ct_eq_bytes(&expected, commitment) {
+    let recomputed = compute_seed_commitment(stated_seed, secret);
+    if !ct_eq_bytes(&recomputed, commitment) {
         return Err(LanternError::Parameter {
             procedure: "sample.seed".into(),
             name: "secret".into(),

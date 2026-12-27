@@ -712,7 +712,7 @@ pub fn measure_kernel_op_witness(op_id: &str) -> Result<OpCount, BenchError> {
         .map_err(|e| BenchError::Execution(e.to_string()))?;
     let operator = principal_vid("operator");
     let controller = principal_vid("controller");
-    let mut chart = us_gaap_smb_accounts(usd);
+    let mut chart = us_gaap_smb_accounts(usd).map_err(|e| BenchError::Execution(e.to_string()))?;
     // Attach a balance limit to Petty cash (1030) for `reserve` / `resolve` LimitCell witness.
     for acct in &mut chart {
         if acct.code == "1030" {
@@ -1854,7 +1854,7 @@ mod tests {
         .expect("book");
         let operator = principal_vid("operator");
         let controller = principal_vid("controller");
-        let mut chart = us_gaap_smb_accounts(usd);
+        let mut chart = us_gaap_smb_accounts(usd).expect("chart template");
         for acct in &mut chart {
             if acct.code == "1030" {
                 acct.limit = Some(BalanceLimit {

@@ -366,6 +366,7 @@ fn connector_keys(
         };
         let public = fa::SigningKey::from_seed(&seed).public_key();
         for (name, key) in &enrolled {
+            // ubs:ignore[rust.security.constant-time-compare] — two public keys; nothing secret is compared.
             if public == *key {
                 found.push(format!(
                     "{} holds the private key of connector {name} (key {}…)",

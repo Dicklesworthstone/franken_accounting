@@ -101,6 +101,7 @@ fn read_secret(files: &Files, path: &str) -> Result<[u8; 32], Fail> {
     }
     // One byte repeated (all zeros, all `f`) is no secret: anyone can try it.
     // This catches only that; it cannot judge how random other digits are.
+    // ubs:ignore[rust.security.constant-time-compare] — the caller's own file, compared with itself.
     if secret.iter().all(|byte| *byte == secret[0]) {
         return Err(usage(
             "--secret repeats one byte 32 times, which anyone can guess; use 32 random bytes",
@@ -784,6 +785,7 @@ pub(crate) fn evaluate_draw(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     let view = book
         .engagement(&capability, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
+    // ubs:ignore[rust.security.constant-time-compare] — draw numbers; nothing secret is compared.
     let Some(drawn) = view.draws.iter().find(|d| d.number == number).cloned() else {
         return Err(usage(
             format!(

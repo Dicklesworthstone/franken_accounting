@@ -69,6 +69,7 @@ impl SignerStubProof {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         let version = r.u16("document_signature.version")?;
+        // ubs:ignore[rust.security.constant-time-compare] — a format version, no secret.
         if version != DOCUMENT_SIGNATURE_RECORD_VERSION {
             return Err(r.error(
                 "document_signature.version",
