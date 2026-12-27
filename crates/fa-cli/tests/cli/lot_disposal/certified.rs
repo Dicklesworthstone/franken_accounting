@@ -489,21 +489,51 @@ fn certified_weighted_lots_replay_and_verify_offline_across_cost_only_relief_and
         assert_eq!(cost_only.live, live);
     }
 
-    // The share account becomes a summary and keeps the lots it had.
+    // While lots are open the share account stays a posting leaf: their
+    // disposals post to it, and a summary takes no postings (fa-udh9). The
+    // refusal records nothing.
+    let held = frontier(&book);
+    let (code, out, err) = run(
+        &book,
+        "refuse to turn an account with open lots into a summary",
+        &["chart", "promote", "1400", "--on", "2026-03-31", "--json"],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-002"), "{out}");
+    assert!(
+        text(&doc(&out), "message").contains("its lot policy, with lots still open"),
+        "{out}"
+    );
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
+
+    // Once the restored shares are disposed of again, the share account
+    // becomes a summary and keeps the lots it had.
+    let again = dispose(&book, &evidence, "2026-03-28", "certified-redisposal");
+    let changed = status(&book, &restored);
+    assert_eq!(text(&changed, "status"), "SupersededBy");
+    assert_eq!(arr(&changed, "later_entries"), &[Json::Str(again.clone())]);
+    let disposed_at = frontier(&book).render();
+    let disposed = certify(&book, &dir, "disposed-again", None, &disposed_at)?;
+    assert_pool(&disposed.report, false);
+    assert_cost_only(&disposed.report, &again, true);
     let promoted = doc(&ok(
         &book,
         "turn the lot account into a summary",
         &["chart", "promote", "1400", "--on", "2026-03-31", "--json"],
     ));
+    let control = Json::Str(text(&promoted, "control_entry").to_string());
     let changed = status(&book, &restored);
     assert_eq!(text(&changed, "status"), "SupersededBy");
     assert_eq!(
         arr(&changed, "later_entries"),
-        &[Json::Str(text(&promoted, "control_entry").to_string())]
+        &[Json::Str(again.clone()), control.clone()]
     );
+    let changed = status(&book, &disposed);
+    assert_eq!(text(&changed, "status"), "SupersededBy");
+    assert_eq!(arr(&changed, "later_entries"), &[control]);
     let summary_at = frontier(&book).render();
     let summary = certify(&book, &dir, "summary", None, &summary_at)?;
-    assert_eq!(arr(&summary.report, "lots"), arr(&restored.report, "lots"));
+    assert_eq!(arr(&summary.report, "lots"), arr(&disposed.report, "lots"));
     ok(
         &book,
         "checkpoint the summary account",
@@ -519,6 +549,97 @@ fn certified_weighted_lots_replay_and_verify_offline_across_cost_only_relief_and
         quantity_unit,
     )?;
     assert_eq!(text(&status(&book, &summary), "status"), "Current");
+    Ok(())
+}
+
+/// fa-udh9: a lot account whose lots are all disposed of can become a summary.
+/// A reversal still reaches it (fa-wbwd), so undoing a disposal reopens its
+/// lots on the summary, where no disposal can reach them. Reversing that
+/// reversal disposes of them again, so the lots are never stranded.
+#[test]
+fn a_disposal_reversed_after_its_account_became_a_summary_can_be_reversed_again()
+-> std::io::Result<()> {
+    let (dir, book, evidence) = setup("WeightedAverage")?;
+    dispose(&book, &evidence, "2026-03-15", "summary-first-disposal");
+    let last = dispose(&book, &evidence, "2026-03-20", "summary-last-disposal");
+    ok(
+        &book,
+        "turn the emptied lot account into a summary",
+        &["chart", "promote", "1400", "--on", "2026-03-31", "--json"],
+    );
+
+    let undo = doc(&ok(
+        &book,
+        "reverse the last disposal onto the summary",
+        &[
+            "reverse",
+            &last,
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-03-31",
+            "--json",
+        ],
+    ));
+    let reversal = text(&undo, "vid").to_string();
+    let reopened_at = frontier(&book).render();
+    let reopened = certify(&book, &dir, "reopened-on-summary", None, &reopened_at)?;
+    assert_pool(&reopened.report, true);
+
+    // No disposal can reach the reopened lots: the account takes no postings.
+    // The lot planner refuses it before anything posts, since the account is
+    // no longer a posting leaf (FA-REF-071, ahead of the kernel's FA-REF-002).
+    let held = frontier(&book);
+    let (code, out, err) = run(
+        &book,
+        "dispose of shares held on a summary account",
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "10.000000 SHARE",
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-31",
+            "--key",
+            "summary-stranded-disposal",
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{out}");
+    assert!(
+        text(&refused, "message").contains("no longer a debit-normal AnyUnit Asset posting leaf"),
+        "{out}"
+    );
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
+
+    // Reversing the reversal disposes of them again.
+    ok(
+        &book,
+        "reverse the reversal",
+        &[
+            "reverse",
+            &reversal,
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-03-31",
+            "--json",
+        ],
+    );
+    let emptied_at = frontier(&book).render();
+    let emptied = certify(&book, &dir, "emptied-again", None, &emptied_at)?;
+    assert_pool(&emptied.report, false);
+    replay(&book, &dir, "reopened-on-summary", &reopened)?;
+    replay(&book, &dir, "emptied-again", &emptied)?;
     Ok(())
 }
 

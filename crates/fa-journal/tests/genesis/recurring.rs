@@ -2022,3 +2022,31 @@ fn recurring_history_from_a_different_native_prefix_is_rebuilt() {
         recurring_occurrence_vid(created.schedule, 0)
     );
 }
+
+/// fa-udh9: a schedule with an occurrence left keeps the accounts of its
+/// template posting leaves; cancelled, it posts nothing more.
+#[test]
+fn an_account_a_live_recurring_schedule_posts_to_cannot_become_a_summary() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let definition = spec(&h, "office-rent", "2026-03-31", "2026-12-31");
+    approved(&mut h, definition, &capability());
+    let refused = h
+        .try_promote("6000", "2026-02-28")
+        .expect_err("an occurrence is left");
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+    assert!(
+        refused.message.contains("recurring schedule `office-rent`"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused
+            .fix
+            .contains("fa schedule recurring cancel office-rent --reason <why>"),
+        "{}",
+        refused.fix
+    );
+    cancel(&mut h, "office-rent");
+    h.try_promote("6000", "2026-02-28")
+        .expect("a cancelled schedule posts nothing");
+}

@@ -1362,6 +1362,35 @@ pub fn recurring_schedules_at<V: Vfs + Clone>(
     Ok(Ok((at, out)))
 }
 
+/// The names of the recurring schedules at `at` whose template posts to
+/// `account` and that still have an occurrence to mint (fa-udh9). A
+/// cancelled or completed schedule names nothing; one whose next date the
+/// calendar cannot place is blocked, not finished. Names are sorted.
+pub(crate) fn live_schedules_posting_to<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    account: VId,
+) -> Result<Vec<String>, KernelError> {
+    let mut names = Vec::new();
+    for record in records_with_work(db, ctx, book, at, &mut RecurringReadWork::default())?.values()
+    {
+        let spec = &record.plan.spec;
+        if spec
+            .template
+            .legs
+            .iter()
+            .any(|leg| leg.account_ref == account)
+            && !matches!(next_date(record), Ok(None))
+        {
+            names.push(spec.name.clone());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Derive the entire set of unminted monthly occurrences through the last
 /// civil day of `period` at `known_at`. A size or time refusal leaves the
 /// source untouched and never returns a partial set to a close rehearsal.

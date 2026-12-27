@@ -1745,6 +1745,104 @@ fn exercise_reviewed_recurring_close(
     }
 }
 
+/// fa-udh9: a schedule with a month left to post keeps its accounts posting
+/// leaves. The refusal names the schedule and the command that settles it,
+/// and records nothing; once the schedule is cancelled the account becomes a
+/// summary.
+#[test]
+fn a_promotion_names_the_live_definitions_that_still_post_to_the_account() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let template = write(
+        &dir,
+        "rent.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-31","description":"Monthly rent","idempotency_key":"month-end","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6000","amount":"150.00 USD"}},{{"side":"credit","account":"1010","amount":"150.00 USD"}}]}}"#
+        ),
+    );
+    let file = dir.join("rent.plan");
+    let file = file.to_str().unwrap();
+    let plan = ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "rent",
+            "--template",
+            &template,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--dry-run",
+            "--plan-out",
+            file,
+        ],
+    );
+    let approval = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            text(&plan, "proposal_digest"),
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "rent",
+            "--plan",
+            file,
+            "--approval",
+            text(&approval, "approval_vid"),
+        ],
+    );
+
+    let before = head(&book);
+    for account in ["6000", "1010"] {
+        let (status, refused) = run(&book, &["chart", "promote", account, "--on", "2026-02-28"]);
+        assert_eq!(status, 3, "{}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-002");
+        assert!(
+            text(&refused, "message").contains("recurring schedule `rent` would still post to it"),
+            "{}",
+            refused.render()
+        );
+        assert!(
+            text(&refused, "fix").contains("fa schedule recurring cancel rent --reason <why>"),
+            "{}",
+            refused.render()
+        );
+        assert!(
+            text(&refused, "fix").contains(&format!("keep `{account}` as a posting leaf")),
+            "{}",
+            refused.render()
+        );
+    }
+    assert_eq!(head(&book), before, "a refused promotion records nothing");
+
+    ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "cancel",
+            "rent",
+            "--reason",
+            "the rent moves to the new office's account",
+        ],
+    );
+    ok(&book, &["chart", "promote", "6000", "--on", "2026-02-28"]);
+}
+
 const DAY_NS: u64 = 86_400_000_000_000;
 
 /// This host's clock, as the command under test reads it.

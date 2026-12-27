@@ -1356,3 +1356,51 @@ fn a_withdrawal_approved_for_one_version_never_withdraws_its_replacement() {
     .expect("the current version is withdrawn");
     assert_eq!(bindings_of(&h, "fee_sale").in_force(ymd(2026, 4, 1)), None);
 }
+
+/// fa-udh9: a rule in force on the promotion date or later keeps the
+/// accounts it posts to posting leaves (plan §10.3); withdrawn from that
+/// date on, it no longer does.
+#[test]
+fn an_account_a_live_rule_posts_to_cannot_become_a_summary() {
+    use fa_journal::refusal::code;
+    use rule_lifecycle_helpers::*;
+
+    let mut h = harness();
+    let src = r#"rule rent_sale v1 for event Sale {
+  let net = event.resource("net", "USD")
+  debit "1200" net
+  credit "6000" net
+}"#;
+    let digest = propose(&mut h, src, b"propose-rent-sale");
+    activate(&mut h, &digest, ymd(2026, 1, 1), None, b"act-rent-sale");
+
+    let blocked = h
+        .try_promote("6000", "2026-03-01")
+        .expect_err("a live rule posts to 6000");
+    assert_eq!(blocked.code, code::NOT_A_LEAF, "{blocked:?}");
+    assert!(
+        blocked
+            .message
+            .contains("rule rent_sale v1 in force from 2026-01-01"),
+        "{}",
+        blocked.message
+    );
+    assert!(
+        blocked
+            .fix
+            .contains("fa rule withdraw rent_sale --from 2026-03-01"),
+        "{}",
+        blocked.fix
+    );
+
+    withdraw(
+        &mut h,
+        "rent_sale",
+        ymd(2026, 3, 1),
+        "the account becomes a summary",
+        b"wd-rent-sale",
+    )
+    .expect("withdrawal succeeds");
+    h.try_promote("6000", "2026-03-01")
+        .expect("the rule is withdrawn from the promotion date on");
+}

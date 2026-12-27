@@ -2129,3 +2129,33 @@ fn lot_policy_authority_precedes_occupied_claim_observation() {
     assert_eq!(h.db.frontier().unwrap(), before);
     assert_eq!(h.db.vertices().unwrap(), vertices);
 }
+
+/// fa-udh9: the inventory account's lot policy relieves its open lots there,
+/// so while lots are open the account stays a posting leaf.
+#[test]
+fn an_account_with_open_lots_under_its_policy_cannot_become_a_summary() {
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let refused =
+        f.h.try_promote("1400", "2026-12-31")
+            .expect_err("its lots are open");
+    assert_eq!(
+        refused.code,
+        fa_journal::refusal::code::NOT_A_LEAF,
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .message
+            .contains("its lot policy, with lots still open"),
+        "{}",
+        refused.message
+    );
+    // Disposing of lots is a business event, so the refusal names none: only
+    // how to keep the account a posting leaf.
+    assert!(!refused.fix.contains("fa dispose"), "{}", refused.fix);
+    assert!(
+        refused.fix.contains("keep `1400` as a posting leaf"),
+        "{}",
+        refused.fix
+    );
+}

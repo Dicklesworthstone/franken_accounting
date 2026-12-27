@@ -1262,6 +1262,14 @@ mod disposal_assets_fixture {
 
         /// The account becomes a summary at the end of the year.
         pub(super) fn promote(&mut self, code: &str) {
+            self.try_promote(code).expect("account promoted");
+        }
+
+        /// The same promotion, refused or not.
+        pub(super) fn try_promote(
+            &mut self,
+            code: &str,
+        ) -> Result<fa_journal::AccountLifecycleRecorded, fa_journal::Refusal> {
             let day = Self::period_end_day(12);
             let ctx = self.ctx();
             let cap = self.schema_cap();
@@ -1280,7 +1288,6 @@ mod disposal_assets_fixture {
                     &cap,
                 ))
                 .expect("kernel")
-                .expect("account promoted");
         }
 
         pub(super) fn period_end_day(month: u8) -> DateDay {
@@ -1762,4 +1769,79 @@ fn reconcile_asset_register_counts_resolution_and_ignores_unfinalized_migration(
         "unfinalized migration chunk on Equipment must not leak into reconcile_asset_register: {:?}",
         rec.unscheduled_assets
     );
+}
+
+/// fa-udh9: a schedule keeps its expense, asset and accumulated-depreciation
+/// accounts posting leaves until the asset is retired, even once no
+/// depreciation remains: preparing the disposal checks all three. The land,
+/// which nothing posts to, is promoted as before.
+#[test]
+fn an_account_a_live_schedule_posts_to_cannot_become_a_summary() {
+    let mut b = AssetBook::new(12);
+    // $900.00 equipment, no salvage, 3 months ($300.00/mo).
+    let sched = b.buy_and_schedule("press-12", 90_000, 0, 3, "p12");
+    b.depreciate(sched.entry, 1, "dep-1");
+    let refused = |b: &mut AssetBook, code: &str| {
+        let refusal = b
+            .try_promote(code)
+            .expect_err("a live schedule posts to the account");
+        assert_eq!(
+            refusal.code,
+            fa_journal::refusal::code::NOT_A_LEAF,
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.message.contains(
+                "asset schedule `press-12` (until the asset is disposed of or its acquisition reversed)"
+            ),
+            "{}",
+            refusal.message
+        );
+        // A disposal is a business event, so the refusal names none: only
+        // how to keep the account a posting leaf.
+        assert!(!refusal.fix.contains("fa asset dispose"), "{}", refusal.fix);
+        assert!(
+            refusal
+                .fix
+                .contains(&format!("keep `{code}` as a posting leaf")),
+            "{}",
+            refusal.fix
+        );
+    };
+    for code in ["1500", "1590", "6100"] {
+        refused(&mut b, code);
+    }
+    b.try_promote("1510").expect("nothing posts to the land");
+
+    // Fully depreciated but not retired: the disposal still needs all three.
+    for month in 2..=3 {
+        b.depreciate(sched.entry, month, &format!("dep-{month}"));
+    }
+    for code in ["1500", "1590", "6100"] {
+        refused(&mut b, code);
+    }
+
+    // Scrapped in April: nothing posts to either any more.
+    let day = DateDay::from_ymd(2026, 4, 10).expect("apr 10");
+    let tmpl = b.template(day, None, b"scrap-press-12");
+    let req = AssetDisposalRequest {
+        schedule: sched.entry,
+        kind: AssetDisposalKind::Scrap,
+        disposal_date: day,
+        final_period: FinalPeriodConvention::None,
+        fraction: AssetFraction::FULL,
+        proceeds: Amount::new(b.usd, 0),
+        proceeds_account: None,
+        gain_loss_account: b.gain_loss,
+        rounding_law: RoundingLaw::HalfEven,
+        replacement_asset_account: None,
+    };
+    let prep = prepare_asset_disposal(&b.db, &b.ctx(), &b.book, &b.cap(), &req, &tmpl)
+        .expect("kernel")
+        .expect("scrap prepared");
+    b.post_entry(prep.proposal(tmpl).expect("proposal"))
+        .expect("post the scrap");
+    for code in ["1500", "1590", "6100"] {
+        b.try_promote(code).expect("the asset is retired");
+    }
 }

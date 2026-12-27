@@ -275,6 +275,27 @@ impl Harness {
         ))
     }
 
+    /// Make `code` a summary at mid-year (plan §5.6), refused or not.
+    fn promote(&mut self, code: &str) -> Result<fa_journal::AccountLifecycleRecorded, Refusal> {
+        let on = day(6, 30);
+        let cx = self.cx();
+        let description = self.seal("Make the account a summary");
+        self.runtime
+            .block_on(fa_journal::promote_to_summary(
+                &mut self.db,
+                &cx,
+                &self.book,
+                code,
+                on,
+                PRINCIPAL,
+                on,
+                format!("promote:{code}").as_bytes(),
+                description,
+                &authority(),
+            ))
+            .unwrap()
+    }
+
     fn selected(&self, date: DateDay, prefix: CommitSeq) -> Option<FxRevaluationRoutes> {
         fx_revaluation_routes_at(&self.db, &self.book, date, prefix).unwrap()
     }
@@ -635,4 +656,31 @@ fn denied_route_authority_does_not_decode_corrupt_book_contents() {
         "authorized access reaches the damaged source"
     );
     assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+/// fa-udh9: route maps only ever add routes, so no account a route names
+/// (source, valuation leaf or unrealized destination) can become a summary.
+/// An account no route names still can.
+#[test]
+fn no_account_an_fx_route_names_can_become_a_summary() {
+    let mut h = Harness::new();
+    let request = h.request(&[("1200", "1290", "4000")], day(1, 1), b"first-map");
+    h.set(&authority(), request).unwrap().unwrap();
+    for account in ["1200", "1290", "4000"] {
+        let refused = h.promote(account).expect_err("an FX route names it");
+        assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+        assert!(
+            refused.message.contains("its FX revaluation route"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused
+                .fix
+                .contains(&format!("keep `{account}` as a posting leaf")),
+            "{}",
+            refused.fix
+        );
+    }
+    h.promote("6000").expect("no route names 6000");
 }

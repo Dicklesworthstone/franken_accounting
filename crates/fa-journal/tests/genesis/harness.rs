@@ -1178,6 +1178,32 @@ impl Harness {
             .expect("kernel")
             .expect("the draft exists")
     }
+
+    /// Make `code` a summary from `on` (plan §5.6), refused or not.
+    pub(crate) fn try_promote(
+        &mut self,
+        code: &str,
+        on: &str,
+    ) -> Result<fa_journal::AccountLifecycleRecorded, fa_journal::Refusal> {
+        let day = DateDay::parse(on).unwrap();
+        let ctx = self.ctx();
+        let description = self.statement("Make the account a summary", 94);
+        let capability = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+        self.runtime
+            .block_on(fa_journal::promote_to_summary(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                code,
+                day,
+                PRINCIPAL,
+                day,
+                format!("promote:{code}:{on}").as_bytes(),
+                description,
+                &capability,
+            ))
+            .expect("kernel")
+    }
 }
 
 /// The handle and period of a fresh commit; `None` for a recorded outcome.

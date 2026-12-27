@@ -1491,3 +1491,56 @@ fn opening_with_insufficient_daily_budget_rolls_back_all_effects_and_usage() {
         2
     );
 }
+
+/// fa-udh9: what an account's entries dictate still posts after it becomes
+/// a summary, so neither holds the account as a posting leaf. The sweep
+/// reverses an accrual on its date, and a hold is captured, on an account
+/// promoted before either; a fresh Original to it is still refused.
+#[test]
+fn a_scheduled_reversal_and_a_pending_hold_still_post_after_their_account_becomes_a_summary() {
+    let mut h = fixture();
+    let accrual = accrue(&mut h, 100, b"accrual-before-promotion");
+    h.try_promote("6000", "2026-03-15")
+        .expect("a scheduled reversal does not hold its account as a leaf");
+    open(&mut h, &closer(), b"open-after-promotion").unwrap();
+    tick(&mut h, april(), 161);
+    let capability = executor(&h);
+    let swept = sweep(&mut h, capability).unwrap().unwrap();
+    assert!(swept.blocked.is_empty(), "{swept:?}");
+    assert_eq!(swept.minted.len(), 1, "{swept:?}");
+    assert_eq!(swept.minted[0].0, accrual);
+    assert_eq!(swept.minted[0].1.vid, reversal_vid(accrual.vid));
+    let (reversal, _) = read_entry(&h.db, swept.minted[0].1.vid).unwrap().unwrap();
+    assert_eq!(reversal.proposal.class, EntryClass::REVERSAL);
+    assert!(
+        reversal
+            .proposal
+            .legs
+            .iter()
+            .any(|leg| leg.account_ref == h.rent),
+        "the accrual's reversal posted to the summary account: {reversal:?}"
+    );
+
+    let mut h = fixture();
+    let pending = h.pending(h.rent_legs(200), b"hold-before-promotion");
+    let hold = h.post(h.request(pending, &["post"])).unwrap().entry_ref();
+    h.try_promote("6000", "2026-03-15")
+        .expect("a pending hold does not hold its account as a leaf");
+    let capture = h.resolution_posts(
+        hold,
+        h.rent_legs(200),
+        vec![0, 1],
+        b"capture-after-promotion",
+    );
+    h.post(h.request(capture, &["post"]))
+        .expect("the capture posts the legs the hold dictates");
+    let fresh = h.proposal(
+        h.rent_legs(50),
+        b"fresh-after-promotion",
+        EntryClass::ORIGINAL,
+    );
+    let refused = h
+        .post(h.request(fresh, &["post"]))
+        .expect_err("a summary takes no fresh leg");
+    assert_eq!(refused.code, code::NOT_A_LEAF, "{refused:?}");
+}

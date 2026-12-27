@@ -1975,47 +1975,27 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
     let snapshot_rows = crate::op_witness::vertices_at(db, basis)?;
 
     // Plan §10.3: a chart change that removes an account a live rule
-    // references is refused with the rule's name. A binding is live on or
-    // after the close date unless it was withdrawn or superseded on or before
-    // `closed_on`, or its inclusive `effective_until` ended before `closed_on`;
-    // each live version is a point witness of this transaction.
-    for vrow in &snapshot_rows {
-        let Some(name) = crate::rule::RuleNameRow::decode(vrow)? else {
-            continue;
-        };
-        for binding in name.bindings.active_on_or_after(closed_on) {
-            let version_vid = fa_model::rule_version_vid(book.book_id, &binding.ir_digest);
-            let version = match txn.vertex(db, version_vid)? {
-                Some(row) => crate::rule::RuleVersionRow::read_staged(&txn, db, &row, book)?,
-                None => None,
-            };
-            let Some(version) = version else {
-                txn.abort();
-                return Err(KernelError::Corrupt(format!(
-                    "rule {} binds a version this book does not hold",
-                    name.name
-                )));
-            };
-            if version.rule.dependencies().accounts.contains(code_str) {
-                txn.abort();
-                return Ok(Err(Refusal::new(
-                    code::CANON_RULE,
-                    exit::REFUSAL,
-                    format!(
-                        "account `{code_str}` is posted to by rule {} v{} ({}), in force from {}; closing it on {closed_on} would remove an account a live rule references",
-                        name.name,
-                        version.rule.version(),
-                        crate::evidence::hex(&binding.ir_digest),
-                        binding.effective_from.render()
-                    ),
-                    "plan §10.3 (a chart change that removes an account a live rule references is refused with the rule's name)",
-                    format!(
-                        "withdraw rule {} on or before {closed_on} (fa rule withdraw), or activate a version that does not post to `{code_str}`, then close the account",
-                        name.name
-                    ),
-                )));
-            }
-        }
+    // references is refused with the rule's name.
+    if let Some(rule) =
+        live_rules_posting_to(&txn, db, book, &snapshot_rows, code_str, closed_on)?.first()
+    {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::CANON_RULE,
+            exit::REFUSAL,
+            format!(
+                "account `{code_str}` is posted to by rule {} v{} ({}), in force from {}; closing it on {closed_on} would remove an account a live rule references",
+                rule.name,
+                rule.version,
+                crate::evidence::hex(&rule.digest),
+                rule.from.render()
+            ),
+            "plan §10.3 (a chart change that removes an account a live rule references is refused with the rule's name)",
+            format!(
+                "withdraw rule {} on or before {closed_on} (fa rule withdraw), or activate a version that does not post to `{code_str}`, then close the account",
+                rule.name
+            ),
+        )));
     }
     let mut all_entries: Vec<(VId, Entry)> = Vec::new();
     let mut resolved_holds: BTreeSet<VId> = BTreeSet::new();
@@ -2220,6 +2200,190 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
+/// A rule version in force on some day or later that posts to an account.
+struct LiveRule {
+    name: String,
+    version: u32,
+    digest: [u8; 32],
+    from: DateDay,
+}
+
+/// Plan §10.3: every rule version in force on `day` or later whose legs or
+/// grants name `code_str`, in row and then binding order. A binding is live
+/// on or after `day` unless it was withdrawn or superseded on or before
+/// `day`, or its inclusive `effective_until` ended before `day`; each live
+/// version is a point witness of `txn`.
+fn live_rules_posting_to<V: asupersync::fs::Vfs + Clone>(
+    txn: &fgdb::WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    snapshot_rows: &[VertexRow],
+    code_str: &str,
+    day: DateDay,
+) -> Result<Vec<LiveRule>, KernelError> {
+    let mut live = Vec::new();
+    for vrow in snapshot_rows {
+        let Some(name) = crate::rule::RuleNameRow::decode(vrow)? else {
+            continue;
+        };
+        for binding in name.bindings.active_on_or_after(day) {
+            let version_vid = fa_model::rule_version_vid(book.book_id, &binding.ir_digest);
+            let version = match txn.vertex(db, version_vid)? {
+                Some(row) => crate::rule::RuleVersionRow::read_staged(txn, db, &row, book)?,
+                None => None,
+            };
+            let Some(version) = version else {
+                return Err(KernelError::Corrupt(format!(
+                    "rule {} binds a version this book does not hold",
+                    name.name
+                )));
+            };
+            if version.rule.dependencies().accounts.contains(code_str) {
+                live.push(LiveRule {
+                    name: name.name.clone(),
+                    version: version.rule.version(),
+                    digest: binding.ir_digest,
+                    from: binding.effective_from,
+                });
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// What the journal at `txn`'s basis holds that will still post to
+/// `account` (`code_str`) once it is a summary from `promotion_date` on
+/// (fa-udh9), each with the command that settles it, or an empty string when
+/// only keeping the account a leaf does:
+///
+/// - a depreciation schedule holds its expense, asset and
+///   accumulated-depreciation accounts until the asset is retired: its
+///   charges post to the first, its disposal to the other two, and preparing
+///   a disposal or an impairment checks all three;
+/// - a recurring schedule posts to the accounts of its template while it has
+///   an occurrence left;
+/// - a rule version in force on `promotion_date` or later posts to the
+///   accounts its legs and grants name (plan §10.3);
+/// - an FX revaluation route names its source, valuation and unrealized
+///   accounts for good: route maps only ever add routes;
+/// - a lot policy's account takes the disposals of the lots still open on
+///   it, which it holds while it carries a posted balance.
+///
+/// A scheduled reversal and a pending hold hold nothing: the kernel admits a
+/// Reversal and a hold's Resolution on an account that became a summary,
+/// since the entries already there dictate their legs (post/accounts.rs).
+///
+/// A definition that is a business event (an asset, open lots) is named
+/// with no command: recording a disposal to restructure the chart would
+/// invent an event.
+#[allow(clippy::too_many_arguments)]
+fn definitions_posting_to<V: asupersync::fs::Vfs + Clone>(
+    txn: &fgdb::WriteTxn,
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    snapshot_rows: &[VertexRow],
+    account: VId,
+    code_str: &str,
+    promotion_date: DateDay,
+) -> Result<Vec<(String, String)>, KernelError> {
+    let basis = txn.basis();
+    let mut found = Vec::new();
+    for name in crate::asset_cost::live_schedules_posting_to(db, ctx, book, basis, account)? {
+        found.push((
+            format!(
+                "asset schedule `{name}` (until the asset is disposed of or its acquisition reversed)"
+            ),
+            String::new(),
+        ));
+    }
+    for name in crate::recurring::live_schedules_posting_to(db, ctx, book, basis, account)? {
+        found.push((
+            format!("recurring schedule `{name}`"),
+            format!("fa schedule recurring cancel {name} --reason <why>"),
+        ));
+    }
+    for rule in live_rules_posting_to(txn, db, book, snapshot_rows, code_str, promotion_date)? {
+        found.push((
+            format!(
+                "rule {} v{} in force from {}",
+                rule.name,
+                rule.version,
+                rule.from.render()
+            ),
+            format!(
+                "plan `fa rule withdraw {} --from {} --reason <why> --dry-run --plan-out <file>` and commit it with `fa rule withdraw --plan <file> --approval <vid> --approval <vid>`",
+                rule.name,
+                promotion_date.render()
+            ),
+        ));
+    }
+    let routed = read_at(db, book, basis)?
+        .fx_revaluation_routes
+        .iter()
+        .flat_map(|map| map.routes.iter())
+        .any(|(source, route)| {
+            *source == account
+                || route.valuation_account == account
+                || route.unrealized_account == account
+        });
+    if routed {
+        found.push(("its FX revaluation route".to_string(), String::new()));
+    }
+    if lots::policy_at(db, book, account, basis)?.is_some()
+        && carries_balance(db, book, snapshot_rows, account, basis)?
+    {
+        found.push((
+            "its lot policy, with lots still open (until they are disposed of)".to_string(),
+            String::new(),
+        ));
+    }
+    Ok(found)
+}
+
+/// Whether `account` holds a nonzero posted balance in any unit over the
+/// book's trunk entries selected at `basis` (FA-INV-07 migration
+/// visibility). As in [`close_account`], a pending hold and a control entry
+/// post nothing; a captured hold counts through its resolution.
+fn carries_balance<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    snapshot_rows: &[VertexRow],
+    account: VId,
+    basis: CommitSeq,
+) -> Result<bool, KernelError> {
+    let mut runs = BTreeMap::new();
+    let mut held: BTreeMap<UnitId, i128> = BTreeMap::new();
+    for row in snapshot_rows {
+        if !row.labels.contains(&label::ENTRY) {
+            continue;
+        }
+        let entry = crate::entry_storage::decode_at(db, row, basis)?;
+        if entry.proposal.book_id != book.book_id
+            || entry.proposal.branch_id != Id128::TRUNK
+            || entry.proposal.class == EntryClass::PENDING
+            || entry.proposal.class.is_control()
+            || !crate::migration::visible_at(db, &entry, basis, &mut runs)?
+        {
+            continue;
+        }
+        for leg in entry
+            .proposal
+            .legs
+            .iter()
+            .filter(|leg| leg.account_ref == account)
+        {
+            let balance = held.entry(leg.amount.unit).or_default();
+            *balance = match leg.side {
+                Side::Debit => balance.checked_add(leg.amount.mantissa),
+                Side::Credit => balance.checked_sub(leg.amount.mantissa),
+            }
+            .ok_or_else(|| corrupt("an account balance overflows"))?;
+        }
+    }
+    Ok(held.values().any(|balance| *balance != 0))
+}
+
 /// Promote a leaf account to a summary account at `promotion_date` as a
 /// journaled `SchemaChange` (`kind = 4`, plan §5.6).
 ///
@@ -2228,7 +2392,9 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
 /// - the account carries a balance limit (only leaves carry balance limits),
 /// - `promotion_date` lies outside the account's `[opened, closed)` interval, or
 /// - any committed entry has a leg on the account with
-///   `effective_date > promotion_date` (naming the exact blocking `Entry` `VId`s).
+///   `effective_date > promotion_date` (naming the exact blocking `Entry` `VId`s), or
+/// - a journaled definition still posts to the account (fa-udh9, naming each:
+///   see [`definitions_posting_to`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
@@ -2416,6 +2582,53 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
             format!(
                 "promote it from the day of its last posting on: `fa chart promote {code_str} --on {last}`. Its child accounts can be opened after that"
             ),
+        )));
+    }
+
+    // A summary takes no postings, so a definition that still posts to the
+    // account would be refused at each later run, and none can be pointed at
+    // a child account. Name each one instead (fa-udh9).
+    let stranded = definitions_posting_to(
+        &txn,
+        db,
+        ctx,
+        book,
+        &snapshot_rows,
+        avid,
+        code_str,
+        promotion_date,
+    )?;
+    if !stranded.is_empty() {
+        txn.abort();
+        let (named, fixes): (Vec<String>, BTreeSet<String>) = stranded.into_iter().unzip();
+        // A shared expense account can be named by hundreds of schedules.
+        let capped = |items: Vec<String>, sep: &str| {
+            const SHOWN: usize = 8;
+            let more = items.len().saturating_sub(SHOWN);
+            let text = items.into_iter().take(SHOWN).collect::<Vec<_>>().join(sep);
+            if more > 0 {
+                format!("{text}{sep}and {more} more")
+            } else {
+                text
+            }
+        };
+        let keep = format!(
+            "keep `{code_str}` as a posting leaf, and open the new accounts under a new summary account (`fa chart open <account.json> --opened <date>`, naming that summary as their parent)"
+        );
+        let fixes: Vec<String> = fixes.into_iter().filter(|fix| !fix.is_empty()).collect();
+        return Ok(Err(Refusal::new(
+            code::NOT_A_LEAF,
+            exit::REFUSAL,
+            format!(
+                "cannot promote `{code_str}` to a summary on {promotion_date}: {} would still post to it or need it as a posting leaf, and a summary takes no postings",
+                capped(named, ", ")
+            ),
+            "plan §5.6, §10.3 (a promotion must not strand a journaled definition that posts to the account)",
+            if fixes.is_empty() {
+                keep
+            } else {
+                format!("{}; or {keep}", capped(fixes, "; "))
+            },
         )));
     }
 

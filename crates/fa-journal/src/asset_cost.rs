@@ -2275,15 +2275,24 @@ pub fn asset_register<V: Vfs + Clone>(
         Ok(history) => history,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    Ok(Ok(register_of(cx, &history, at)?))
+}
+
+/// The asset register `history` holds at `at`.
+fn register_of(
+    cx: &PurposeContexts,
+    history: &History,
+    at: CommitSeq,
+) -> Result<AssetRegister, KernelError> {
     let mut rows = Vec::with_capacity(history.schedules.len());
     for schedule in history.schedules.values() {
         cx.query()
             .checkpoint()
             .map_err(WriteTxnError::Interrupted)?;
-        let original_cost = source_leg(&history, schedule)
+        let original_cost = source_leg(history, schedule)
             .map_err(|refusal| corrupt(refusal.message))?
             .amount;
-        let source_live = live_source(&history, schedule.spec.acquisition.vid)
+        let source_live = live_source(history, schedule.spec.acquisition.vid)
             .map_err(|refusal| corrupt(refusal.message))?;
         let state = history
             .states
@@ -2331,7 +2340,47 @@ pub fn asset_register<V: Vfs + Clone>(
         });
     }
     rows.sort_by(|a, b| a.schedule.spec.name.cmp(&b.schedule.spec.name));
-    Ok(Ok(AssetRegister { known_at: at, rows }))
+    Ok(AssetRegister { known_at: at, rows })
+}
+
+/// The names of the asset schedules at `at` that still need `account` to be a
+/// posting leaf (fa-udh9): its expense, asset and accumulated-depreciation
+/// accounts, until the asset is retired or its acquisition reversed.
+/// Depreciation posts to the expense account and the disposal to the other
+/// two, and preparing a disposal or an impairment checks all three, so a
+/// fully depreciated asset still holds its expense account. Names are in
+/// schedule-name order.
+pub(crate) fn live_schedules_posting_to<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    account: VId,
+) -> Result<Vec<String>, KernelError> {
+    let history = history(db, cx, book, at)?;
+    let register = register_of(cx, &history, at)?;
+    let mut names = Vec::new();
+    for row in &register.rows {
+        let retired = !row.source_live
+            || history
+                .states
+                .get(&row.schedule.entry.vid)
+                .is_some_and(|state| state.retired_by.is_some());
+        if retired {
+            continue;
+        }
+        let spec = &row.schedule.spec;
+        let asset = source_leg(&history, &row.schedule)
+            .map_err(|refusal| corrupt(refusal.message))?
+            .account_ref;
+        if asset == account
+            || spec.accumulated_account == account
+            || spec.expense_account == account
+        {
+            names.push(spec.name.clone());
+        }
+    }
+    Ok(names)
 }
 
 fn derive<V: Vfs + Clone>(
