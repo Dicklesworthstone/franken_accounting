@@ -585,6 +585,53 @@ fn statements_do_not_hide_unsupported_or_false_valuations_outside_the_selected_c
     );
 }
 
+/// fa-r8zg.32: each column of a statement is a total of its own. It leaves out
+/// a euro sale without a rate only where it covers the reversal as well.
+#[test]
+fn a_statement_column_leaves_out_an_unvalued_sale_only_with_its_reversal() {
+    let (mut records, rates) = history();
+    let sale = without_value("1000", "4000", 70);
+    records.push(entry(14, 1, 10, b"unvalued", &sale, None, None, None));
+    let back = entry(
+        15,
+        4,
+        40,
+        b"unvalued-back",
+        &taken_back(&sale),
+        None,
+        Some(&records[13]),
+        None,
+    );
+    records.push(back);
+    for activity in [false, true] {
+        let mut whole = request(activity);
+        whole.current = vec!["P1".into(), "P2".into()];
+        whole.comparative.clear();
+        whole.known_at = 15;
+        let mut expected = expected(&whole, 9990);
+        expected.statement.columns.truncate(1);
+        for line in &mut expected.statement.lines {
+            line.amounts.truncate(1);
+        }
+        let output = output(&expected, &whole);
+        let (bundle, signed, pin) = pack_statement(&records, &whole, &book(&[]), &rates, &output);
+        let verified = verify(&bundle, &signed, &pin).unwrap();
+        assert_eq!(verified.functional_statement, Some(expected));
+        assert_eq!(verified.output, output);
+
+        // February beside January: the balance sheet's comparative column
+        // covers only the sale, the income statement's first column only the
+        // reversal.
+        let mut months = request(activity);
+        months.known_at = 15;
+        let (bundle, signed, pin) = pack_statement(&records, &months, &book(&[]), &rates, &output);
+        let error = verify(&bundle, &signed, &pin).unwrap_err();
+        assert_eq!(error.predicate, "functional_valuation", "{error}");
+        let named = handle(&records[if activity { 14 } else { 13 }]).0;
+        assert!(error.detail.contains(&format!("{named:032x}")), "{error}");
+    }
+}
+
 #[test]
 fn source_bound_carrying_close_reproduces_independent_balance_sheet_and_income() {
     let (records, rates) = super::closing::history();

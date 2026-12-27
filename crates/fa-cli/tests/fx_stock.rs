@@ -25,6 +25,8 @@ mod functional_health;
 mod functional_registers;
 #[path = "fx_stock/issuance.rs"]
 mod issuance;
+#[path = "cli_support/older_book.rs"]
+mod older_book;
 #[path = "cli_support/signing_key.rs"]
 mod signing_key;
 
@@ -141,6 +143,21 @@ fn access_events_since(book: &Path, since: i128) -> i128 {
 
 fn total_debits(event: &Json) -> &str {
     text(data(event).get("totals").unwrap(), "debits")
+}
+
+/// The units a report or a close left out, as `column/unit/legs`.
+fn left_out(event: &Json) -> Vec<String> {
+    rows(data(event), "excluded_quantity_units")
+        .iter()
+        .map(|row| {
+            format!(
+                "{}/{}/{}",
+                row.get("column").and_then(Json::as_str).unwrap_or("-"),
+                text(row, "unit"),
+                integer(row, "legs")
+            )
+        })
+        .collect()
 }
 
 fn db_keys(seed: u8) -> DatabaseKeys {
@@ -261,6 +278,71 @@ impl Fixture {
             &self.book,
             &["post", "--intent", &path, "--evidence", &self.evidence],
         )
+    }
+
+    /// A sale an older book holds in euros alone; answers its id.
+    fn post_unvalued(&self, key: &str, date: &str, amount: &str) -> String {
+        let amount = format!("{amount} EUR");
+        older_book::post_unvalued(
+            &self.book,
+            (key, date),
+            &self.evidence,
+            None,
+            &[("debit", "1200", &amount), ("credit", "4000", &amount)],
+        )
+    }
+
+    /// `who` approves the proposal; answers the approval's id.
+    fn approve(&self, digest: &str, who: &str) -> String {
+        let approved = ok(
+            &self.book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&self.book, who),
+            ],
+        );
+        text(data(&approved), "approval_vid").into()
+    }
+
+    /// Every report, given as its certificate file and object id, is the same
+    /// when an outsider computes it from its bundle.
+    fn verify_offline(&self, reports: &[(PathBuf, String)]) {
+        let book = &self.book;
+        let checkpoint = ok(book, &["checkpoint", "create", "--grant", "witness"]);
+        let state = text(data(&checkpoint), "oid");
+        let signed = ok(book, &["proof", "signed-checkpoint", "--state", state]);
+        let key: [u8; 32] = unhex(text(data(&signed), "checkpoint_public_key"))
+            .try_into()
+            .unwrap();
+        for (file, oid) in reports {
+            let certificate = fa::ReportCertificate::decode(&std::fs::read(file).unwrap()).unwrap();
+            let reference = format!("C:{oid}");
+            let produced = ok(
+                book,
+                &[
+                    "bundle",
+                    "produce",
+                    "--certificate",
+                    &reference,
+                    "--state",
+                    state,
+                ],
+            );
+            let offline = fa_verify::report::verify_report_expected(
+                &unhex(text(data(&produced), "bytes")),
+                &[key],
+                None,
+                Some(&unhex(text(data(&produced), "receipt"))),
+                Some(&certificate.digest),
+            )
+            .unwrap_or_else(|error| panic!("{}: {error:?}", file.display()));
+            assert_eq!(offline.output, certificate.output, "{}", file.display());
+        }
     }
 
     fn compact(&self, seed: u8) {
@@ -864,17 +946,7 @@ fn functional_statement_cli_refuses_unsupported_workflows_and_unvalued_foreign_r
         before,
         "both report paths are read-only"
     );
-    let unvalued = fixture.file("unvalued-statement.json", r#"{"effective_date":"2026-02-05","idempotency_key":"unvalued-statement","legs":[{"side":"debit","account":"1200","amount":"10.00 EUR"},{"side":"credit","account":"4000","amount":"10.00 EUR"}]}"#);
-    ok(
-        &fixture.book,
-        &[
-            "post",
-            "--intent",
-            &unvalued,
-            "--evidence",
-            &fixture.evidence,
-        ],
-    );
+    fixture.post_unvalued("unvalued-statement", "2026-02-05", "10.00");
     let before = head(&fixture.book);
     let (status, event) = run(
         &fixture.book,
@@ -889,6 +961,1079 @@ fn functional_statement_cli_refuses_unsupported_workflows_and_unvalued_foreign_r
     assert_ne!(status, 0, "{}", event.render());
     assert_ne!(text(&event, "event"), "statement");
     assert_eq!(head(&fixture.book), before);
+}
+
+/// fa-r8zg.32: euro sales, a share lot, shares given to staff, hours, and a
+/// euro sale that an older `fa` recorded without its rate. The commands the
+/// refusals name lead to a trial balance, both statements and the closed year,
+/// and a person without the book can check each of them.
+#[test]
+fn a_book_with_foreign_sales_and_a_share_lot_reports_and_closes() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let chart = fixture.file(
+        "lots.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1300","name":"Shares held","type":"Asset","unit":"any"},{"code":"1310","name":"Shares received or given","type":"Asset","unit":"SHARE"},{"code":"3000","name":"Retained earnings","type":"Equity","unit":"any"},{"code":"6100","name":"Shares given to staff","type":"Expense","unit":"any"},{"code":"9010","name":"Hours worked","type":"Statistical","unit":"HOUR"}]}"#,
+    );
+    ok(book, &["chart", "import", &chart]);
+    ok(book, &["period", "open", "FY2026-CLOSE"]);
+    ok(
+        book,
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3000",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "map-2026",
+        ],
+    );
+    fixture.post("january-sale", "2026-01-05", "100.00", 11);
+    fixture.post("february-sale", "2026-02-05", "50.00", 12);
+    for (key, date, legs) in [
+        (
+            "shares-bought",
+            "2026-02-03",
+            r#"{"side":"debit","account":"1300","amount":"10 SHARE"},{"side":"credit","account":"1310","amount":"10 SHARE"},{"side":"debit","account":"1300","amount":"1000.00 USD"},{"side":"credit","account":"1000","amount":"1000.00 USD"}"#,
+        ),
+        (
+            "shares-to-staff",
+            "2026-02-04",
+            r#"{"side":"debit","account":"6100","amount":"2 SHARE"},{"side":"credit","account":"1310","amount":"2 SHARE"}"#,
+        ),
+        (
+            "hours",
+            "2026-02-06",
+            r#"{"side":"debit","account":"9010","amount":"8 HOUR"}"#,
+        ),
+    ] {
+        let intent = fixture.file(
+            &format!("{key}.json"),
+            &format!(r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{legs}]}}"#),
+        );
+        ok(
+            book,
+            &["post", "--intent", &intent, "--evidence", &fixture.evidence],
+        );
+    }
+    let sale = fixture.post_unvalued("old-sale", "2026-02-10", "30.00");
+    let paper = fixture.file("result.txt", "How the result of the year was computed.");
+    let paper = ok(
+        book,
+        &[
+            "document",
+            "add",
+            &paper,
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let paper = text(data(&paper), "oid");
+
+    let balance = ["tb", "--functional", "--period", "FY2026-P02"];
+    let position = [
+        "statement",
+        "balance-sheet",
+        "--functional",
+        "--for",
+        "FY2026-P02",
+    ];
+    let income = [
+        "statement",
+        "income-statement",
+        "--functional",
+        "--for",
+        "FY2026-P02",
+    ];
+    let close = [
+        "close",
+        "year-end",
+        "--fiscal-year",
+        "2026",
+        "--period",
+        "FY2026-CLOSE",
+        "--key",
+        "close-2026",
+        "--evidence",
+        paper,
+    ];
+    let review = [&close[..], &["--review-only"]].concat();
+    // January ends before the sale, so its report stands.
+    let january = ["tb", "--functional", "--period", "FY2026-P01"];
+    assert_eq!(total_debits(&ok(book, &january)), "110.00 USD");
+    let before = head(book);
+    for command in [&balance[..], &position[..], &income[..], &review[..]] {
+        let (status, refused) = run(book, command);
+        assert_eq!(status, 3, "{command:?}: {}", refused.render());
+        let refused = data(&refused);
+        assert_eq!(text(refused, "refusal_id"), "FA-REF-222", "{command:?}");
+        assert!(text(refused, "message").contains(&sale), "{command:?}");
+        for step in [
+            "`fa fx rate add --from-json <rate.json>`".to_string(),
+            format!("`fa replace {sale} --reason"),
+        ] {
+            assert!(text(refused, "fix").contains(&step), "{command:?}: {step}");
+        }
+    }
+    assert_eq!(head(book), before, "a refusal records nothing");
+
+    let rate = fixture.rate("old-sale-rate", "2026-02-10", 12);
+    let corrected = fixture.file(
+        "old-sale-corrected.json",
+        &format!(
+            r#"{{"legs":[{{"side":"debit","account":"1200","amount":"30.00 EUR"}},{{"side":"credit","account":"4000","amount":"30.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#
+        ),
+    );
+    ok(
+        book,
+        &[
+            "replace",
+            &sale,
+            "--reason",
+            "DataEntryError",
+            "--intent",
+            &corrected,
+            "--evidence",
+            &fixture.evidence,
+        ],
+    );
+
+    // 110.00 of January, then 60.00 and 36.00; the shares cost 1,000.00.
+    let mut reports = Vec::new();
+    for (name, command, expected) in [
+        ("balance", &balance[..], ["-/HOUR/1", "-/SHARE/4"]),
+        (
+            "position",
+            &position[..],
+            ["current/HOUR/1", "current/SHARE/4"],
+        ),
+        ("income", &income[..], ["current/HOUR/1", "current/SHARE/4"]),
+    ] {
+        let file = fixture.dir.join(format!("{name}.cert"));
+        let certified = [command, &["--certificate-out", file.to_str().unwrap()]].concat();
+        let events = ok_many(book, &certified);
+        assert_eq!(left_out(&events[0]), expected, "{name}");
+        match name {
+            "balance" => assert_eq!(total_debits(&events[0]), "1206.00 USD"),
+            "position" => assert_eq!(
+                statement_amounts(data(&events[0]), "assets", "USD"),
+                [Json::Str("206.00 USD".into())]
+            ),
+            _ => assert_eq!(
+                statement_amounts(data(&events[0]), "net_income", "USD"),
+                [Json::Str("96.00 USD".into())]
+            ),
+        }
+        reports.push((file, text(data(&events[1]), "oid").to_string()));
+    }
+
+    let reviewed = ok(book, &review);
+    assert_eq!(text(&reviewed, "event"), "closing_reviewed");
+    assert_eq!(left_out(&reviewed), ["-/SHARE/1"]);
+    let residuals = rows(data(&reviewed), "residuals");
+    assert_eq!(residuals.len(), 1, "{}", reviewed.render());
+    assert_eq!(text(&residuals[0], "account"), "4000");
+    assert_eq!(text(&residuals[0], "net"), "-180.00 EUR");
+    assert_eq!(text(&residuals[0], "base_net"), "-206.00 USD");
+    ok(book, &[&close[..], &["--yes"]].concat());
+    let verified = ok(book, &["verify", "close", "FY2026"]);
+    assert_eq!(left_out(&verified), ["-/SHARE/1"]);
+    let file = fixture.dir.join("closed.cert");
+    let closed = ok_many(
+        book,
+        &[
+            "tb",
+            "--functional",
+            "--as-of",
+            "2026-12-31",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ],
+    );
+    let net = |account: &str| -> Vec<String> {
+        rows(data(&closed[0]), "rows")
+            .iter()
+            .filter(|row| text(row, "account") == account)
+            .map(|row| text(row, "net").to_string())
+            .collect()
+    };
+    assert_eq!(net("3000"), ["-206.00 USD"]);
+    assert_eq!(net("4000"), ["0.00 USD"]);
+    reports.push((file, text(data(&closed[1]), "oid").to_string()));
+    fixture.verify_offline(&reports);
+}
+
+/// Old books that hold 500.00 EUR and 40.00 USD, and the run that imports them
+/// as an opening balance.
+struct OldBooks {
+    fixture: Fixture,
+    source: String,
+    run: String,
+}
+
+impl OldBooks {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let book = &fixture.book;
+        let chart = fixture.file(
+            "opening-chart.json",
+            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"any-currency"},{"code":"1300","name":"Shares held","type":"Asset","unit":"any"},{"code":"3100","name":"Share capital","type":"Equity","unit":"any"}]}"#,
+        );
+        ok(book, &["chart", "import", &chart]);
+        for step in [
+            &["period", "open", "FY2026-OPEN"][..],
+            &["period", "soft-close", "FY2026-OPEN"],
+            &[
+                "period",
+                "close",
+                "FY2026-OPEN",
+                "--reason",
+                "Scheduled",
+                "--yes",
+            ],
+        ] {
+            ok(book, step);
+        }
+        let lock = fixture.dir.join("lock.plan").display().to_string();
+        let planned = ok(
+            book,
+            &[
+                "period",
+                "lock",
+                "FY2026-OPEN",
+                "--reason",
+                "Scheduled",
+                "--plan-out",
+                &lock,
+            ],
+        );
+        let approval = fixture.approve(text(data(&planned), "proposal_digest"), "controller");
+        ok(
+            book,
+            &[
+                "period",
+                "lock",
+                "FY2026-OPEN",
+                "--plan",
+                &lock,
+                "--approval",
+                &approval,
+            ],
+        );
+        let paper = |name: &str, content: &str| {
+            let path = fixture.file(name, content);
+            let added = ok(
+                book,
+                &[
+                    "document",
+                    "add",
+                    &path,
+                    "--kind",
+                    "Spreadsheet",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            );
+            text(data(&added), "oid").to_string()
+        };
+        let source = paper(
+            "old-ledger.csv",
+            "Transaction ID,Date,Account,Debit,Credit,Currency,Memo/Description,Created At,Created By\n\
+             clients,2025-12-31,Clients abroad,500.00,,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
+             clients,2025-12-31,Capital,,500.00,EUR,Open invoices,2025-12-31T12:00:00Z,old-books\n\
+             cash,2025-12-31,Bank,40.00,,USD,Cash,2025-12-31T12:00:00Z,old-books\n\
+             cash,2025-12-31,Capital,,40.00,USD,Cash,2025-12-31T12:00:00Z,old-books\n",
+        );
+        let balance = paper(
+            "old-balance.csv",
+            "account,unit,debit,credit\n1000,USD,40.00,\n1200,EUR,500.00,\n3000,USD,,40.00\n3000,EUR,,500.00\n",
+        );
+        let run = fixture.file(
+            "run.json",
+            &format!(
+                r#"{{"run_key":"go-live","source_system":"quickbooks-csv","mode":"OpeningOnly","trial_balance":"{balance}","opening_date":"2026-01-01","lines":[{{"account":"1000","unit":"USD","debit":"40.00"}},{{"account":"1200","unit":"EUR","debit":"500.00"}},{{"account":"3000","unit":"USD","credit":"40.00"}},{{"account":"3000","unit":"EUR","credit":"500.00"}}]}}"#
+            ),
+        );
+        let opened = ok(book, &["migrate", "open", "--intent", &run]);
+        let run = text(data(&opened), "run_vid").to_string();
+        Self {
+            fixture,
+            source,
+            run,
+        }
+    }
+
+    /// Prepare the import; `rates` are the documents its `fx` names.
+    fn prepare(&self, rates: &[&str]) -> (i32, Json) {
+        let fx = if rates.is_empty() {
+            String::new()
+        } else {
+            let rates: Vec<_> = rates.iter().map(|oid| format!(r#""D:{oid}""#)).collect();
+            format!(
+                r#","fx":{{"law":"SpotClose","rates":[{}]}}"#,
+                rates.join(",")
+            )
+        };
+        let intent = self.fixture.file(
+            "import.json",
+            &format!(
+                r#"{{"run":"MR:{}","source":"D:{}","format":"quickbooks-csv","account_map":{{"Clients abroad":"1200","Capital":"3000","Bank":"1000"}}{fx}}}"#,
+                self.run, self.source
+            ),
+        );
+        run(
+            &self.fixture.book,
+            &[
+                "migrate", "import", "--action", "prepare", "--intent", &intent,
+            ],
+        )
+    }
+
+    /// Stage every chunk of the prepared package and finish the run.
+    fn finish(&self, prepared: &Json) {
+        let f = &self.fixture;
+        let package = format!("D:{}", text(data(prepared), "package_oid"));
+        let both = |digest: &str| ["controller", "partner"].map(|who| f.approve(digest, who));
+        for chunk in rows(data(prepared), "chunks") {
+            let [first, second] = both(text(chunk, "proposal_digest"));
+            ok(
+                &f.book,
+                &[
+                    "migrate",
+                    "import",
+                    "--action",
+                    "stage",
+                    "--package",
+                    &package,
+                    "--chunk",
+                    &integer(chunk, "index").to_string(),
+                    "--approval",
+                    &first,
+                    "--approval",
+                    &second,
+                ],
+            );
+        }
+        let plan = f.dir.join("finalize.plan").display().to_string();
+        let planned = ok(
+            &f.book,
+            &["migrate", "finalize", &self.run, "--plan-out", &plan],
+        );
+        let [first, second] = both(text(data(&planned), "proposal_digest"));
+        ok(
+            &f.book,
+            &[
+                "migrate",
+                "finalize",
+                &self.run,
+                "--plan",
+                &plan,
+                "--approval",
+                &first,
+                "--approval",
+                &second,
+            ],
+        );
+    }
+}
+
+/// Each leg of a prepared import, as `chunk/account amount = value`.
+fn prepared_legs(prepared: &Json) -> Vec<String> {
+    rows(data(prepared), "chunks")
+        .iter()
+        .flat_map(|chunk| {
+            let index = integer(chunk, "index");
+            rows(chunk, "legs").iter().map(move |leg| {
+                format!(
+                    "{index}/{} {} = {}",
+                    text(leg, "account"),
+                    text(leg, "amount"),
+                    leg.get("base_amount").and_then(Json::as_str).unwrap_or("-")
+                )
+            })
+        })
+        .collect()
+}
+
+/// The entries in foreign money without a value, as both commands report them.
+fn unvalued(book: &Path) -> (i128, Option<String>) {
+    let [checked, triage] = [&["verify", "fx-conversion"][..], &["triage"]].map(|command| {
+        let event = ok(book, command);
+        (
+            integer(data(&event), "unvalued_foreign_entries"),
+            data(&event)
+                .get("first_unvalued_entry")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+        )
+    });
+    assert_eq!(checked, triage);
+    checked
+}
+
+/// fa-r8zg.32: old books often hold no rate. They can still be imported; the
+/// person hears it while the run can still be given one, and the finished
+/// import is listed, not discovered at the close.
+#[test]
+fn imported_history_without_rates_still_imports_and_is_listed() {
+    let old = OldBooks::new();
+    let book = &old.fixture.book;
+    let warning = |event: &Json| -> String {
+        let warnings = rows(event, "warnings");
+        assert_eq!(warnings.len(), 1, "{}", event.render());
+        warnings[0].as_str().unwrap().to_string()
+    };
+    let hint = r#""fx":{"law":"SpotClose","rates":["D:<oid>"]}"#;
+
+    // One chunk written by hand hears the same as a whole package.
+    let chunk = old.fixture.file(
+        "chunk.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-01","effective_period":"FY2026-OPEN","idempotency_key":"by-hand","legs":[{{"side":"debit","account":"1200","amount":"500.00 EUR"}},{{"side":"credit","account":"3000","amount":"500.00 EUR"}}],"evidence":["{}"]}}"#,
+            old.source
+        ),
+    );
+    let plan = old.fixture.dir.join("chunk.plan").display().to_string();
+    let planned = ok(
+        book,
+        &[
+            "migrate",
+            "stage",
+            &old.run,
+            "--intent",
+            &chunk,
+            "--plan-out",
+            &plan,
+        ],
+    );
+    let heard = warning(&planned);
+    assert!(
+        heard.starts_with(
+            "chunk `by-hand` of 2026-01-01 holds EUR without its value in USD, the book's currency: "
+        ),
+        "{heard}"
+    );
+    assert!(heard.contains(hint), "{heard}");
+
+    // A rate values an entry whole, so one that moves shares too is split.
+    let chunk = old.fixture.file(
+        "mixed-chunk.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-01","effective_period":"FY2026-OPEN","idempotency_key":"with-shares","legs":[{{"side":"debit","account":"1200","amount":"500.00 EUR"}},{{"side":"credit","account":"3000","amount":"500.00 EUR"}},{{"side":"debit","account":"1300","amount":"10 SHARE"}},{{"side":"credit","account":"3100","amount":"10 SHARE"}}],"evidence":["{}"]}}"#,
+            old.source
+        ),
+    );
+    let planned = ok(
+        book,
+        &[
+            "migrate",
+            "stage",
+            &old.run,
+            "--intent",
+            &chunk,
+            "--dry-run",
+        ],
+    );
+    let heard = warning(&planned);
+    assert!(
+        heard.contains("split the entry, because SHARE has no rate")
+            && heard.contains("`fa migrate stage <run> --intent <chunk.json>`")
+            && heard.contains(hint),
+        "{heard}"
+    );
+
+    let (status, prepared) = old.prepare(&[]);
+    assert_eq!(status, 0, "{}", prepared.render());
+    let heard = warning(&prepared);
+    assert!(
+        heard.starts_with(
+            "chunk 0 of 2026-01-01 holds EUR without its value in USD, the book's currency: "
+        ),
+        "{heard}"
+    );
+    assert!(
+        heard.contains("`fa fx rate add --from-json <rate.json>`") && heard.contains(hint),
+        "{heard}"
+    );
+    assert_eq!(
+        prepared_legs(&prepared),
+        [
+            "0/1200 500.00 EUR = -",
+            "0/3000 500.00 EUR = -",
+            "1/1000 40.00 USD = -",
+            "1/3000 40.00 USD = -",
+        ]
+    );
+    assert_eq!(unvalued(book), (0, None), "an open run counts nowhere");
+
+    old.finish(&prepared);
+    let entry = text(&rows(data(&prepared), "chunks")[0], "entry_vid");
+    assert_eq!(unvalued(book), (1, Some(entry.to_string())));
+    let native = ok(book, &["tb", "--as-of", "2026-01-31"]);
+    assert!(
+        rows(data(&native), "rows")
+            .iter()
+            .any(|row| text(row, "code") == "1200" && text(row, "net") == "500.00 EUR"),
+        "{}",
+        native.render()
+    );
+    let (status, refused) = run(book, &["tb", "--functional", "--as-of", "2026-01-31"]);
+    assert_eq!(status, 3, "{}", refused.render());
+    let refused = data(&refused);
+    assert_eq!(text(refused, "refusal_id"), "FA-REF-222");
+    assert!(text(refused, "message").contains(entry));
+    // Its period is locked for good, so the refusal sends nobody to a
+    // correction the kernel would refuse.
+    let fix = text(refused, "fix");
+    assert!(
+        fix.starts_with(
+            "a finished import cannot be changed: import the old books again into a new book, with "
+        ),
+        "{fix}"
+    );
+    assert!(!fix.contains("fa replace"), "{fix}");
+    // The survey gives the same answer.
+    let survey = ok(book, &["triage"]);
+    let why = rows(&survey, "next_actions")
+        .iter()
+        .map(|step| text(step, "why"))
+        .find(|why| why.contains("in foreign money"))
+        .expect("a step about the unvalued entry");
+    assert!(
+        why.contains("an imported entry") && !why.contains("fa replace"),
+        "{why}"
+    );
+}
+
+/// fa-r8zg.32: a hold in euros carries the value of the day it was entered, so
+/// neither a share of it nor an amount says what a part is worth on a later
+/// day. Both name the command that posts the part with the rate of its day.
+#[test]
+fn part_of_a_euro_hold_is_posted_by_following_the_refusal() {
+    let f = Fixture::new();
+    let book = &f.book;
+    let amounts = |amount: &str, rate: &str| {
+        format!(
+            r#""legs":[{{"side":"debit","account":"1200","amount":"{amount} EUR"}},{{"side":"credit","account":"4000","amount":"{amount} EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#
+        )
+    };
+    let entered = amounts("100.00", &f.rate("hold", "2026-01-05", 11));
+    let hold = f.file(
+        "hold.json",
+        &format!(r#"{{"effective_date":"2026-01-05","idempotency_key":"hold",{entered}}}"#),
+    );
+    let held = ok(
+        book,
+        &["reserve", "--intent", &hold, "--evidence", &f.evidence],
+    );
+    let held = text(data(&held), "vid");
+
+    let before = head(book);
+    for how in [
+        &["--amount", "60.00 EUR"][..],
+        &["--proportion", "0.6", "--law", "BalancedLargestRemainder"],
+    ] {
+        let part = ["post-reserve", held, "--date", "2026-01-12"];
+        let (status, refused) = run(book, &[&part[..], how].concat());
+        assert!(matches!(status, 2 | 3), "{}", refused.render());
+        let fix = text(data(&refused), "fix");
+        for step in [
+            "`fa resolve --intent <resolution.json>`",
+            r#""disposition":"posts""#,
+            r#""fx":{"law":"SpotClose","rates":["D:<oid>"]}"#,
+        ] {
+            assert!(fix.contains(step), "{fix}");
+        }
+    }
+    assert_eq!(head(book), before, "a refusal records nothing");
+
+    let posted = amounts("60.00", &f.rate("part", "2026-01-12", 12));
+    let part = f.file(
+        "part.json",
+        &format!(
+            r#"{{"resolves":"{held}","disposition":"posts","effective_date":"2026-01-12","idempotency_key":"part",{posted}}}"#
+        ),
+    );
+    ok(
+        book,
+        &["resolve", "--intent", &part, "--evidence", &f.evidence],
+    );
+    let january = ok(book, &["tb", "--functional", "--period", "FY2026-P01"]);
+    assert_eq!(total_debits(&january), "72.00 USD", "60.00 EUR at 1.20");
+    assert_eq!(unvalued(book), (0, None));
+}
+
+/// fa-r8zg.32: the same books, imported with the rate of the opening date, are
+/// in every report in the book's own currency, and an outsider can check it.
+#[test]
+fn an_import_takes_the_rate_of_the_opening_date_and_reports_in_dollars() {
+    let old = OldBooks::new();
+    let (f, book) = (&old.fixture, &old.fixture.book);
+    let of_the_old_books = f.rate("last-day-of-2025", "2025-12-31", 12);
+    let rate = f.rate("opening", "2026-01-01", 11);
+    let other = f.rate("opening-again", "2026-01-01", 13);
+    let before = head(book);
+    for (rates, reason) in [
+        (
+            &[of_the_old_books.as_str()][..],
+            "the rate of 2025-12-31 for EUR values no imported entry: the first entry in EUR without a value is of 2026-01-01",
+        ),
+        (
+            &[rate.as_str(), &of_the_old_books],
+            "the rate of 2025-12-31 for EUR values no imported entry: no entry without a value moves EUR",
+        ),
+        (
+            &[rate.as_str(), &other],
+            "intent.fx.rates names two rates of 2026-01-01 for EUR",
+        ),
+        (&[old.source.as_str()], "which is no rate document"),
+    ] {
+        let (status, refused) = old.prepare(rates);
+        assert_eq!(status, 2, "{}", refused.render());
+        let message = text(data(&refused), "message");
+        assert!(message.contains(reason), "{message}");
+    }
+    assert_eq!(head(book), before, "a refusal records nothing");
+
+    let (status, prepared) = old.prepare(&[&rate]);
+    assert_eq!(status, 0, "{}", prepared.render());
+    assert!(
+        rows(&prepared, "warnings").is_empty(),
+        "{}",
+        prepared.render()
+    );
+    let valued = [
+        "0/1200 500.00 EUR = 550.00 USD",
+        "0/3000 500.00 EUR = 550.00 USD",
+        "1/1000 40.00 USD = -",
+        "1/3000 40.00 USD = -",
+    ];
+    assert_eq!(prepared_legs(&prepared), valued);
+    // A reader of the retained package sees the values computed again.
+    let package = format!("D:{}", text(data(&prepared), "package_oid"));
+    let shown = ok(
+        book,
+        &[
+            "migrate",
+            "import",
+            "--action",
+            "show",
+            "--package",
+            &package,
+        ],
+    );
+    assert_eq!(prepared_legs(&shown), valued);
+
+    old.finish(&prepared);
+    assert_eq!(unvalued(book), (0, None));
+    f.post("january-sale", "2026-01-05", "100.00", 12);
+    let file = f.dir.join("january.cert");
+    let events = ok_many(
+        book,
+        &[
+            "tb",
+            "--functional",
+            "--as-of",
+            "2026-01-31",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ],
+    );
+    // 550.00 and 40.00 of the old books, then 120.00.
+    assert_eq!(total_debits(&events[0]), "710.00 USD");
+    f.verify_offline(&[(file, text(data(&events[1]), "oid").to_string())]);
+}
+
+/// fa-r8zg.32: closing a month must not put a foreign entry without a value out
+/// of reach. The refusals alone lead from the failing report to a corrected
+/// month: its own rate, the right to post there, and one independent approval.
+#[test]
+fn an_unvalued_entry_in_a_closed_month_can_be_given_its_rate_and_reported() {
+    let f = Fixture::new();
+    let book = &f.book;
+    f.post("january-sale", "2026-01-05", "100.00", 12);
+    let sale = f.post_unvalued("old-sale", "2026-01-15", "30.00");
+    ok(book, &["period", "soft-close", "FY2026-P01"]);
+    ok(
+        book,
+        &[
+            "period",
+            "close",
+            "FY2026-P01",
+            "--reason",
+            "Scheduled",
+            "--yes",
+        ],
+    );
+    assert_eq!(unvalued(book), (1, Some(sale.clone())));
+    let january = ["tb", "--functional", "--period", "FY2026-P01"];
+    let (status, refused) = run(book, &january);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-222");
+    assert!(text(data(&refused), "fix").contains(&format!("`fa replace {sale} --reason")));
+
+    let rate = f.rate("old-sale-rate", "2026-01-15", 11);
+    let corrected = f.file(
+        "old-sale-corrected.json",
+        &format!(
+            r#"{{"legs":[{{"side":"debit","account":"1200","amount":"30.00 EUR"}},{{"side":"credit","account":"4000","amount":"30.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#
+        ),
+    );
+    let correction = [
+        "replace",
+        &sale,
+        "--reason",
+        "DataEntryError",
+        "--intent",
+        &corrected,
+        "--evidence",
+        &f.evidence,
+    ];
+    let before = head(book);
+    let mut granted: Vec<String> = Vec::new();
+    let mut seen = Vec::new();
+    let last = loop {
+        let mut command = correction.to_vec();
+        command.extend(granted.iter().map(String::as_str));
+        let (status, refused) = run(book, &command);
+        assert_eq!(status, 7, "{}", refused.render());
+        let refused = data(&refused);
+        seen.push(text(refused, "refusal_id").to_string());
+        let Some(more) = refused
+            .get("refusal")
+            .and_then(|refusal| refusal.get("fix"))
+            .and_then(|fix| fix.get("rerun_with"))
+            .and_then(Json::as_arr)
+        else {
+            break text(refused, "fix").to_string();
+        };
+        assert!(seen.len() < 4, "{seen:?}");
+        granted.extend(more.iter().map(|word| word.as_str().unwrap().to_string()));
+    };
+    assert_eq!(seen, ["FA-REF-011", "FA-REF-007", "FA-REF-012"]);
+    assert_eq!(granted, ["--grant", "post_closed", "--yes"]);
+    assert!(
+        last.contains("--review-out that of a correction"),
+        "it says where the digest to approve comes from: {last}"
+    );
+    assert_eq!(head(book), before, "a refusal records nothing");
+
+    // A person signs the review, so one that could not be posted is not made.
+    let review = f.dir.join("correction.review").display().to_string();
+    let bare = f.file(
+        "old-sale-bare.json",
+        r#"{"legs":[{"side":"debit","account":"1200","amount":"30.00 EUR"},{"side":"credit","account":"4000","amount":"30.00 EUR"}]}"#,
+    );
+    let mut without_rate = correction.to_vec();
+    without_rate[5] = &bare;
+    without_rate.extend(["--review-out", &review]);
+    let (status, refused) = run(book, &without_rate);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-222");
+    assert!(!Path::new(&review).exists());
+
+    let reviewed = ok(
+        book,
+        &[&correction[..], &["--review-out", &review]].concat(),
+    );
+    let replacement = rows(data(&reviewed), "members")
+        .iter()
+        .find(|member| text(member, "class") == "Replacement")
+        .unwrap();
+    // The signer sees the value in dollars that will be posted.
+    for leg in rows(replacement, "legs") {
+        assert_eq!(text(leg, "amount"), "30.00 EUR");
+        assert_eq!(text(leg, "base_amount"), "33.00 USD");
+    }
+    let approval = f.approve(text(replacement, "proposal_digest"), "controller");
+    let digest = text(data(&reviewed), "review_digest");
+    let mut command = vec![
+        "replace",
+        "--review",
+        &review,
+        "--digest",
+        digest,
+        "--approval",
+        &approval,
+    ];
+    command.extend(granted.iter().map(String::as_str));
+    let posted = ok(book, &command);
+    assert_eq!(text(&posted, "event"), "corrected");
+    for period in ["reversal_period", "replacement_period"] {
+        assert_eq!(text(data(&posted), period), "FY2026-P01");
+    }
+
+    assert_eq!(unvalued(book), (0, None));
+    let file = f.dir.join("january.cert");
+    let events = ok_many(
+        book,
+        &[&january[..], &["--certificate-out", file.to_str().unwrap()]].concat(),
+    );
+    // 120.00 and 33.00; the first sale and its reversal count as zero.
+    assert_eq!(total_debits(&events[0]), "153.00 USD");
+    f.verify_offline(&[(file, text(data(&events[1]), "oid").to_string())]);
+}
+
+/// fa-r8zg.32: one entry in foreign money without its value used to stop every
+/// later report in the book's own currency. A command that builds an entry
+/// values it with the day's rate, or refuses it before a person reviews it or
+/// anything is written.
+#[test]
+fn every_command_that_builds_an_entry_values_foreign_amounts_or_refuses_them_early() {
+    const DAY: &str = "2026-01-12";
+    const SALE: (&str, &str) = ("1200", "4000");
+    const COST: (&str, &str) = ("6000", "2000");
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    for (code, kind) in [
+        ("2000", "Liability"),
+        ("6000", "Expense"),
+        ("6010", "Expense"),
+    ] {
+        let account = fixture.file(
+            &format!("{code}.json"),
+            &format!(
+                r#"{{"code":"{code}","name":"EUR {kind} {code}","type":"{kind}","unit":"EUR"}}"#
+            ),
+        );
+        ok(book, &["chart", "open", &account, "--opened", "2026-01-01"]);
+    }
+    for (code, kind) in [("CUST", "Customer"), ("VEND", "Vendor")] {
+        let party = fixture.file(
+            &format!("{code}.json"),
+            &format!(r#"{{"code":"{code}","kind":"{kind}","name":"{kind}"}}"#),
+        );
+        ok(book, &["party", "add", &party]);
+    }
+    ok(book, &["draft", "new", "january"]);
+
+    let entry = |key: &str, (debit, credit): (&str, &str), amount: &str, fx: &str| {
+        format!(
+            r#"{{"effective_date":"{DAY}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} EUR"}},{{"side":"credit","account":"{credit}","amount":"{amount} EUR"}}],"evidence":["{}"]{fx}}}"#,
+            fixture.evidence
+        )
+    };
+    let line = |args: &[&str]| -> Vec<String> { args.iter().map(ToString::to_string).collect() };
+    // The commands that can name the day's rate, called with it or without.
+    let commands = |word: &str, fx: &str, flag: &[&str]| -> Vec<Vec<String>> {
+        let file = |name: &str, accounts: (&str, &str)| {
+            let key = format!("{name}-{word}");
+            fixture.file(&format!("{key}.json"), &entry(&key, accounts, "10.00", fx))
+        };
+        let member = entry(&format!("member-{word}"), SALE, "10.00", fx);
+        let batch = fixture.file(
+            &format!("batch-{word}.json"),
+            &format!(r#"{{"idempotency_key":"batch-{word}","intents":[{member}]}}"#),
+        );
+        let document = |verb: &str, party: &str, own: [&str; 4]| {
+            let mut args = line(&[
+                verb,
+                "--party",
+                party,
+                "--number",
+                &format!("{verb}-{word}"),
+                "--date",
+                DAY,
+                "--line",
+                r#"amount="10.00 EUR" item=work"#,
+                "--evidence",
+                &fixture.evidence,
+            ]);
+            args.extend(line(&own));
+            args.extend(line(flag));
+            args
+        };
+        vec![
+            line(&["post", "--intent", &file("post", SALE)]),
+            line(&["accrue", "--intent", &file("accrue", COST)]),
+            line(&["defer", "--intent", &file("defer", SALE)]),
+            line(&["batch", "--intent", &batch]),
+            document(
+                "invoice",
+                "CUST",
+                ["--receivable", "1200", "--revenue", "4000"],
+            ),
+            document("bill", "VEND", ["--payable", "2000", "--expense", "6000"]),
+            line(&["reserve", "--intent", &file("hold", SALE)]),
+            line(&["post", "--intent", &file("plan", SALE), "--dry-run"]),
+            line(&["post", "--intent", &file("review", SALE), "--review-only"]),
+            line(&[
+                "post",
+                "--intent",
+                &file("draft", SALE),
+                "--draft",
+                "january",
+            ]),
+        ]
+    };
+    let call = |args: &[String]| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(book, &args)
+    };
+    // Six entries of 10.00 EUR at 1.10; a hold, a plan, a review and a draft
+    // are not in the trial balance.
+    let balanced = |expected: &str| {
+        let report = ok(book, &["tb", "--functional", "--period", "FY2026-P01"]);
+        let totals = data(&report).get("totals").unwrap();
+        assert_eq!(
+            (text(totals, "debits"), text(totals, "credits")),
+            (expected, expected),
+            "{}",
+            report.render()
+        );
+    };
+
+    let rate = format!("D:{}", fixture.rate("january", DAY, 11));
+    let fx = format!(r#","fx":{{"law":"SpotClose","rates":["{rate}"]}}"#);
+    let mut answers = Vec::new();
+    for args in commands("valued", &fx, &["--fx-rate", &rate]) {
+        let (status, answer) = call(&args);
+        assert_eq!(status, 0, "{args:?}: {}", answer.render());
+        answers.push(answer);
+    }
+    let sale = text(data(&answers[0]), "vid").to_string();
+    balanced("66.00 USD");
+
+    // The same without the rate, and the commands that have no way to name one.
+    let mut entered = commands("bare", "", &[]);
+    let corrected = |key: &str, fx: &str| {
+        let intent = fixture.file(&format!("{key}.json"), &entry(key, SALE, "9.00", fx));
+        line(&[
+            "replace",
+            &sale,
+            "--reason",
+            "WrongAmount",
+            "--intent",
+            &intent,
+        ])
+    };
+    entered.push(corrected("corrected-bare", ""));
+    entered.push(line(&[
+        "accrue",
+        "--date",
+        DAY,
+        "--debit",
+        "6000",
+        "--credit",
+        "2000",
+        "--amount",
+        "10.00 EUR",
+        "--evidence",
+        &fixture.evidence,
+    ]));
+    let allocation = fixture.file(
+        "allocation.json",
+        &format!(
+            r#"{{"source":"6000","effective_date":"{DAY}","idempotency_key":"share","description":"Share the cost","total":"10.00 EUR","source_side":"credit","method":"largest_remainder","targets":[{{"account":"6010","weight":1}}]}}"#
+        ),
+    );
+    let batch = fixture.file(
+        "feed.json",
+        &format!(
+            r#"{{"feed":"shop","batch_key":"january","effective_date":"{DAY}","rows":[{{"source_digest":"{}","account":"1200","side":"debit","amount":"10.00 EUR"}},{{"source_digest":"{}","account":"4000","side":"credit","amount":"10.00 EUR"}}]}}"#,
+            "01".repeat(32),
+            "02".repeat(32)
+        ),
+    );
+    let detail = fixture.dir.join("feed.bin").display().to_string();
+    ok(
+        book,
+        &["subledger", "detail", "--input", &batch, "--out", &detail],
+    );
+    let summary = ok(
+        book,
+        &[
+            "document",
+            "add",
+            &detail,
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let summary = text(data(&summary), "oid");
+    ok(book, &["attest", "review", summary, "--as", "reviewer"]);
+    let built = [
+        line(&["allocate", "--intent", &allocation, "--dry-run"]),
+        line(&["allocate", "--intent", &allocation, "--review-only"]),
+        line(&["allocate", "--intent", &allocation]),
+        line(&[
+            "subledger",
+            "feed",
+            "--document",
+            &format!("D:{summary}"),
+            "--date",
+            DAY,
+            "--key",
+            "shop-january",
+        ]),
+    ];
+    let before = head(book);
+    let refused = |args: &[String], needle: &str| {
+        let (status, answer) = call(args);
+        assert_eq!(status, 3, "{args:?}: {}", answer.render());
+        let answer = data(&answer);
+        assert_eq!(text(answer, "refusal_id"), "FA-REF-222", "{args:?}");
+        let message = text(answer, "message");
+        assert!(message.contains(needle), "{args:?}: {message}");
+        assert!(
+            text(answer, "fix").contains("`fa fx rate add --from-json <rate.json>`"),
+            "{args:?}: {}",
+            answer.render()
+        );
+    };
+    for args in &entered {
+        refused(args, "is in EUR and carries no value in USD");
+    }
+    for args in &built {
+        refused(args, "does not take foreign amounts yet");
+    }
+    assert_eq!(head(book), before, "a refusal records nothing");
+    balanced("66.00 USD");
+
+    // A correction carries the rate too: the sale of 11.00 is undone and stands
+    // again at 9.90.
+    let (status, answer) = call(&corrected("corrected", &fx));
+    assert_eq!(status, 0, "{}", answer.render());
+    balanced("86.90 USD");
+
+    // A schedule needs a book with a time zone.
+    let zoned = fixture.dir.join("zoned");
+    ok(
+        &zoned,
+        &["book", "create", "--name", "Zoned", "--time-zone", "UTC"],
+    );
+    let chart = fixture.dir.join("chart.json").display().to_string();
+    ok(&zoned, &["chart", "import", &chart]);
+    let template = fixture.file("rent.json", &entry("rent", SALE, "10.00", ""));
+    let (status, answer) = run(
+        &zoned,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "rent",
+            "--template",
+            &template,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(status, 3, "{}", answer.render());
+    assert_eq!(text(data(&answer), "refusal_id"), "FA-REF-222");
+    assert!(
+        text(data(&answer), "message").contains("a recurring entry does not take foreign amounts"),
+        "{}",
+        answer.render()
+    );
 }
 
 #[test]

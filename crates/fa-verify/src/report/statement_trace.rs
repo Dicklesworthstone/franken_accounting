@@ -286,9 +286,13 @@ fn source(
         } else {
             None
         };
-        let (units, legs) = match &valued {
-            Some((base, values)) => (std::slice::from_ref(base), values.as_slice()),
-            None => (units, legs),
+        let (units, legs, unvalued) = match &valued {
+            Some(valued) => (
+                std::slice::from_ref(&valued.base_unit),
+                valued.legs.as_slice(),
+                Some(&valued.unvalued),
+            ),
+            None => (units, legs, None),
         };
         let (statement, output) = custom_statement::replay(
             selection,
@@ -301,6 +305,7 @@ fn source(
             records,
             &inputs.infos,
             legs,
+            unvalued,
             &inputs.visible_migrations,
             &inputs.resolved,
         )?;
@@ -351,6 +356,7 @@ fn source(
             envelopes,
             &inputs.infos,
             legs,
+            None,
             &inputs.visible_migrations,
             &inputs.resolved,
         )?

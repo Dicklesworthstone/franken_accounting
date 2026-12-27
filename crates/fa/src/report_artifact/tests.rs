@@ -16,6 +16,7 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 
+use crate::foreign_money::ValuedAtParAsync;
 use crate::{
     AgingBuckets, AgingRequest, BookKeys, Entropy, RollForwardRequest, SummaryRequest,
     SummaryScope, TrialBalanceSelection,
@@ -185,6 +186,7 @@ impl Harness {
             tags: Vec::new(),
             extensions: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,

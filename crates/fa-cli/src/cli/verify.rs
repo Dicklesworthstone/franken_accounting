@@ -360,9 +360,19 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let v = book.verify_fx_conversions_with_history(&capability, known_at)??;
     out.at_prefix(&book, v.known_at);
     let valued: u64 = v.checked.values().sum();
+    let unvalued = book.unvalued_foreign_entries(&capability, Some(v.known_at))??;
+    let first_unvalued = unvalued.first.map(|(vid, _)| format!("{:032x}", vid.0));
     let fields = vec![
         ("known_at", Json::Int(i128::from(v.known_at.0))),
         ("valued_entries", Json::Int(i128::from(valued))),
+        (
+            "unvalued_foreign_entries",
+            Json::Int(i128::from(unvalued.entries)),
+        ),
+        (
+            "first_unvalued_entry",
+            first_unvalued.as_ref().map_or(Json::Null, s),
+        ),
         (
             "by_law",
             Json::Obj(
@@ -390,15 +400,20 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ),
     ];
     if v.is_green() {
-        out.event(
-            "fx_conversion_verified",
-            fields,
-            &format!(
-                "{valued} FX-valued entr{} recompute from their Rate documents at sequence {}",
-                if valued == 1 { "y" } else { "ies" },
-                v.known_at.0
-            ),
+        let mut human = format!(
+            "{valued} FX-valued entr{} recompute from their Rate documents at sequence {}",
+            if valued == 1 { "y" } else { "ies" },
+            v.known_at.0
         );
+        if let Some(first) = &first_unvalued {
+            human.push_str(&format!(
+                "; {} in foreign money carr{} no value, first {first}: no report in the book's currency can cover {}",
+                unvalued.entries,
+                if unvalued.entries == 1 { "ies" } else { "y" },
+                if unvalued.entries == 1 { "it" } else { "them" },
+            ));
+        }
+        out.event("fx_conversion_verified", fields, &human);
         Ok(())
     } else {
         Err(Fail::Verification {

@@ -37,6 +37,10 @@ use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+use foreign_money::ValuedAtParAsync;
+
 const OWNER: VId = VId(1);
 const AUDITOR: VId = VId(42);
 const OTHER_AUDITOR: VId = VId(43);
@@ -262,6 +266,7 @@ impl ScopedHarness {
             tags: Vec::new(),
             extensions: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         let committed = self
             .runtime
             .block_on(self.book.post(

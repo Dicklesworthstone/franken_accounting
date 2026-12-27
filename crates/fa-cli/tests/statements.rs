@@ -134,17 +134,40 @@ impl Fixture {
             ("feb-rent", "2026-02-11", "6000", "1000", "25.00 USD"),
             ("mar-sale", "2026-03-10", "1000", "4000", "90.00 USD"),
             ("mar-rent", "2026-03-11", "6000", "1000", "10.00 USD"),
-            ("yen-sale", "2026-03-10", "1100", "4100", "111 JPY"),
-            ("yen-expense", "2026-03-11", "6100", "1100", "22 JPY"),
         ] {
             fixture.post(key, day, debit, credit, amount);
         }
+        fixture.post_yen("yen-sale", "2026-03-10", "1100", "4100", "111 JPY");
+        fixture.post_yen("yen-expense", "2026-03-11", "6100", "1100", "22 JPY");
         fixture
     }
 
     fn post(&self, key: &str, day: &str, debit: &str, credit: &str, amount: &str) {
+        self.post_entry(key, day, (debit, credit, amount), "");
+    }
+
+    /// An entry in yen, valued at the day's rate of one cent.
+    fn post_yen(&self, key: &str, day: &str, debit: &str, credit: &str, amount: &str) {
+        let quote = self.dir.join(format!("{key}-rate.json"));
+        std::fs::write(&quote, format!(r#"{{"base_unit":"USD","quote_unit":"JPY","rate_num":"1","rate_den":"100","rounding":"HalfEven","as_of":"{day}","retrieved_at_ns":1773100800000000000,"purpose":"spot_close","source":"The day's published yen rate"}}"#)).unwrap();
+        let retained = ok(
+            &self.book,
+            &["fx", "rate", "add", "--from-json", quote.to_str().unwrap()],
+        );
+        let rate = text(data(&retained[0]), "oid");
+        let value = format!(r#","fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#);
+        self.post_entry(key, day, (debit, credit, amount), &value);
+    }
+
+    fn post_entry(
+        &self,
+        key: &str,
+        day: &str,
+        (debit, credit, amount): (&str, &str, &str),
+        value: &str,
+    ) {
         let path = self.dir.join(format!("{key}.json"));
-        std::fs::write(&path, format!(r#"{{"idempotency_key":"{key}","effective_date":"{day}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}]}}"#)).unwrap();
+        std::fs::write(&path, format!(r#"{{"idempotency_key":"{key}","effective_date":"{day}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}]{value}}}"#)).unwrap();
         ok(
             &self.book,
             &[

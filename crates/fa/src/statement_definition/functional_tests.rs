@@ -483,6 +483,10 @@ fn retained_functional_company_report_does_not_reselect_new_rates_or_layouts() {
 #[test]
 fn functional_company_report_requires_every_foreign_contribution_to_be_valued() {
     let mut harness = Harness::new();
+    // An older book may hold such an entry; a new one needs its value.
+    let currencies = harness.book.context.units.clone();
+    harness.book.context.units =
+        crate::foreign_money::kernel::as_quantities(&currencies, currencies.lookup("USD").unwrap());
     post_amount(
         &mut harness,
         b"unvalued-foreign-sales",
@@ -492,6 +496,7 @@ fn functional_company_report_requires_every_foreign_contribution_to_be_valued() 
         Activity::Revenue,
         None,
     );
+    harness.book.context.units = currencies;
     let active = activate_layout(&mut harness, definition(1), day(1), b"unvalued-layout");
     let mut selected = selection(&active);
     selected.periods = vec!["FY2026-P01".into()];
@@ -508,10 +513,9 @@ fn functional_company_report_requires_every_foreign_contribution_to_be_valued() 
         ));
     assert!(
         matches!(&read, Ok(Err(refusal))
-        if refusal.code == crate::statements::STATEMENT_INVALID
-            && refusal.message.contains("foreign monetary unit `EUR`")
-            && refusal.message.contains("without a functional base_amount")
-            && refusal.message.contains("--fx-rate")),
+        if refusal.code == fa_journal::refusal::code::FOREIGN_UNVALUED
+            && refusal.message.contains("is in EUR and carries no value in USD")
+            && refusal.fix.contains("fa fx rate add")),
         "{read:?}"
     );
     let certified = harness
@@ -524,8 +528,8 @@ fn functional_company_report_requires_every_foreign_contribution_to_be_valued() 
         ));
     assert!(
         matches!(&certified, Ok(Err(refusal))
-        if refusal.code == crate::statements::STATEMENT_INVALID
-            && refusal.message.contains("without a functional base_amount")),
+        if refusal.code == fa_journal::refusal::code::FOREIGN_UNVALUED
+            && refusal.message.contains("is in EUR and carries no value in USD")),
         "{certified:?}"
     );
     assert_eq!(

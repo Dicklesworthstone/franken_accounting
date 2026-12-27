@@ -5,6 +5,7 @@ mod revaluation;
 mod settlement;
 
 use super::super::{ReportError, failed, metadata, registry, text};
+use super::unvalued::Unvalued;
 use super::{BookParameters, add, framed_hash};
 use crate::codec::Reader;
 use crate::envelope::{
@@ -280,15 +281,20 @@ struct ParsedEntry {
     base: Option<BaseTotals>,
     entities: Vec<Option<String>>,
     amounts: Vec<Option<i128>>,
+    /// The first leg in foreign money without its value, and its unit.
+    unvalued: Option<(usize, u32)>,
 }
 impl ParsedEntry {
-    /// The leg's amount in the book's currency. A quantity has none, so a
-    /// law that needs its value refuses the entry.
+    /// The leg's amount in the book's currency. A quantity has none, nor has
+    /// foreign money recorded without its value, so a law that needs the
+    /// amount refuses the entry.
     fn value(&self, ordinal: usize) -> Result<i128, ReportError> {
         self.amounts.get(ordinal).copied().flatten().ok_or_else(|| {
             failed(
                 "functional_valuation",
-                "a quantity leg has no amount in the book's currency",
+                format!(
+                    "leg {ordinal} has no amount in the book's currency: it is a quantity, or foreign money without its value"
+                ),
             )
         })
     }
@@ -298,6 +304,8 @@ impl ParsedEntry {
 }
 /// Each leg's amount in the book's currency, or `None` for a quantity such
 /// as hours or shares: it is not money and stays out of every money total.
+/// Foreign money without its value has none either; [`Unvalued`] knows those
+/// entries, and a total that covers one has to ask it.
 pub(super) struct CheckedEntry {
     pub entities: Vec<Option<String>>,
     pub amounts: Vec<Option<i128>>,
@@ -347,14 +355,16 @@ fn parsed_entry(
             base,
             entities: Vec::new(),
             amounts: Vec::new(),
+            unvalued: None,
         });
     }
     let mut entities = Vec::with_capacity(legs.len());
     let mut amounts = Vec::with_capacity(legs.len());
+    let mut unvalued = None;
     let mut native: BTreeMap<(Option<String>, u32), (i128, i128)> = BTreeMap::new();
     let mut functional: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     let mut totals = (0i128, 0i128);
-    for (leg, detail) in legs.iter().zip(&details) {
+    for (ordinal, (leg, detail)) in legs.iter().zip(&details).enumerate() {
         let Some(&unit) = registry.units.get(&leg.unit).filter(|_| leg.mantissa > 0) else {
             return Err(failed(
                 "functional_valuation",
@@ -364,7 +374,12 @@ fn parsed_entry(
         let entity = spec.entity(&detail.dimensions)?;
         let value = match (&base, detail.base_amount) {
             (None, None) if leg.unit == spec.base => Some(leg.mantissa),
-            (None, None) if !unit.currency => None,
+            (None, None) => {
+                if unit.currency {
+                    unvalued.get_or_insert((ordinal, leg.unit));
+                }
+                None
+            }
             (Some(_), Some((unit, amount)))
                 if unit == spec.base
                     && (amount > 0
@@ -387,7 +402,7 @@ fn parsed_entry(
             _ => {
                 return Err(failed(
                     "functional_valuation",
-                    "foreign-currency legs require a complete claim; only carrying relief/closing may be zero and base-unit legs stay at par",
+                    "an entry values every leg or none; only carrying relief/closing may be zero and base-unit legs stay at par",
                 ));
             }
         };
@@ -435,6 +450,7 @@ fn parsed_entry(
         base,
         entities,
         amounts,
+        unvalued,
     })
 }
 fn compute(
@@ -574,7 +590,7 @@ pub(super) fn verify_history(
     legs: &[Vec<Leg>],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
-) -> Result<BTreeMap<usize, CheckedEntry>, ReportError> {
+) -> Result<(BTreeMap<usize, CheckedEntry>, Unvalued), ReportError> {
     if documents.len() > MAX_RATES || !documents.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         return Err(failed(
             "functional_rates",
@@ -899,6 +915,13 @@ pub(super) fn verify_history(
         }
         complete.extend(path);
     }
+    let mut unvalued = Unvalued::default();
+    for (&index, entry) in &parsed {
+        if let Some(leg) = entry.unvalued {
+            let recorded = (envelopes[index].commit_seq, infos[&index].identity);
+            unvalued.insert(index, recorded, leg, parents.get(&index).copied());
+        }
+    }
     let revaluations = revaluation::prepare(
         spec,
         registry,
@@ -908,6 +931,7 @@ pub(super) fn verify_history(
         infos,
         legs,
         &parsed,
+        &unvalued,
         migration_activations,
     )?;
     settlement::verify(
@@ -932,9 +956,10 @@ pub(super) fn verify_history(
         infos,
         legs,
         &parsed,
+        &unvalued,
         migration_activations,
     )?;
-    Ok(parsed
+    let checked = parsed
         .into_iter()
         .map(|(index, entry)| {
             (
@@ -945,5 +970,6 @@ pub(super) fn verify_history(
                 },
             )
         })
-        .collect())
+        .collect();
+    Ok((checked, unvalued))
 }

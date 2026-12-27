@@ -22,8 +22,11 @@ use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
 #[path = "support/signed_approval.rs"]
 mod signed_approval;
+use foreign_money::ValuedAtParAsync;
 use signed_approval::ApproveWithKeyAsync;
 
 const BOOK: Id128 = Id128([0xBA; 16]);
@@ -229,6 +232,7 @@ impl Harness {
         ];
         proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
         let cx = self.cx();
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,

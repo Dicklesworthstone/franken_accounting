@@ -197,7 +197,7 @@ fn a_promoted_account_stays_in_the_portfolio_while_it_has_rows() {
     assert!(named.accounts()[1].rows().is_empty());
 
     // The reversal of its own entry still belongs to it.
-    h.reverse("undo", "2026-03-20", h.usd, ("ar", "sales"), 100, invoice);
+    h.reverse("undo", "2026-03-20", invoice);
     let undone = h.report(&h.request());
     assert!(undone.is_complete_and_reconciled());
     let row = &undone.accounts()[1].rows()[0];

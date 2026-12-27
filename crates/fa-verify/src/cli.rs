@@ -3077,7 +3077,7 @@ fn an_unknown_closing_version_is_refused_by_name() {
         (bundle.buf, hex(&public_key), hex(&pin))
     };
 
-    for unknown in [0u16, 5, 99] {
+    for unknown in [0u16, 6, 99] {
         let (bundle, key_hex, pin_hex) = build_bundle(unknown);
         let fs = BTreeMap::from([("bundle.far".to_string(), bundle)]);
         let read = |p: &str| {

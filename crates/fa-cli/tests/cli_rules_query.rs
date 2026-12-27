@@ -1126,6 +1126,109 @@ fn sale_rule(version: u32, credit: &str) -> String {
     )
 }
 
+/// fa-r8zg.32: a rule cannot name the day's rate yet, so everything it derived
+/// in foreign money would be refused. Its activation is, before anyone signs
+/// it, and the way the refusal names books the sale.
+#[test]
+fn a_rule_on_a_foreign_event_carries_its_declared_rate_or_is_refused_at_activation()
+-> std::io::Result<()> {
+    let (book, ev, dir) = envelope_book("rule-foreign")?;
+    let ok = |args: &[&str]| -> Json {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        doc(&out)
+    };
+    for (code, name, kind) in [
+        ("1200", "Euro receivable", "Asset"),
+        ("4000", "Euro sales", "Revenue"),
+    ] {
+        let opened = write(
+            &dir,
+            &format!("{code}.json"),
+            &format!(r#"{{"code":"{code}","name":"{name}","type":"{kind}","unit":"EUR"}}"#),
+        );
+        ok(&["chart", "open", &opened, "--opened", "2026-01-01", "--json"]);
+    }
+    ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-1",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-03-12",
+        "--evidence",
+        &ev,
+        "--resource",
+        "net:40.00 EUR",
+        "--json",
+    ]);
+    let source = write(
+        &dir,
+        "sale.rule",
+        "rule sale v1 for event Sale {\n  let net = event.resource(\"net\", \"EUR\")\n  debit \"1200\" net\n  credit \"4000\" net\n}",
+    );
+    let proposed = ok(&["rule", "propose", &source, "--json"]);
+    let plan = dir.join("sale.plan").display().to_string();
+    let activation = [
+        "rule",
+        "activate",
+        text(&proposed, "ir_digest"),
+        "--from",
+        "2026-03-01",
+        "--dry-run",
+        "--plan-out",
+        &plan,
+        "--json",
+    ];
+    let (code, out, err) = fa(Some(&book), &activation);
+    assert_eq!(code, 3, "{out}{err}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-222", "{out}");
+    for needle in [
+        "leg 0 is in EUR",
+        "an entry derived by a rule does not take foreign amounts yet",
+    ] {
+        assert!(text(&refused, "message").contains(needle), "{out}");
+    }
+    for command in [
+        "`fa fx rate add --from-json <rate.json>`",
+        "`fa post --intent <entry.json>`",
+    ] {
+        assert!(text(&refused, "fix").contains(command), "{out}");
+    }
+    assert!(
+        !std::path::Path::new(&plan).exists(),
+        "there is no plan to sign"
+    );
+
+    let rate = write(
+        &dir,
+        "rate.json",
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"2026-03-12","retrieved_at_ns":1767571200000000000,"purpose":"spot_close","source":"ECB reference rate"}"#,
+    );
+    let rate = ok(&["fx", "rate", "add", "--from-json", &rate, "--json"]);
+    let entry = write(
+        &dir,
+        "entry.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-12","idempotency_key":"EV-1","legs":[{{"side":"debit","account":"1200","amount":"40.00 EUR"}},{{"side":"credit","account":"4000","amount":"40.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{}"]}}}}"#,
+            text(&rate, "oid")
+        ),
+    );
+    ok(&["post", "--intent", &entry, "--evidence", &ev, "--json"]);
+    let report = ok(&["tb", "--functional", "--period", "FY2026-P03", "--json"]);
+    let totals = report.get("totals").unwrap_or(&Json::Null);
+    assert_eq!(
+        (text(totals, "debits"), text(totals, "credits")),
+        ("44.00 USD", "44.00 USD"),
+        "40.00 EUR at 1.10: {}",
+        report.render()
+    );
+    Ok(())
+}
+
 /// One binding of a plan's `displaces` or of `rule list`: its date, whether it
 /// is a withdrawal, and the version or the reason it names.
 fn binding_row(binding: &Json) -> (String, bool, String) {

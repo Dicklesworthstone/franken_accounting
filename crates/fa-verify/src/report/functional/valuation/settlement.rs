@@ -282,9 +282,11 @@ fn carries(entry: &ParsedEntry) -> bool {
 ///
 /// Goods or shares sold out of a lot are applied to the purchase as well. A
 /// quantity has no amount in the book's currency to relieve: its cost is the
-/// companion leg in that currency.
+/// companion leg in that currency. Foreign money without its value has none
+/// either, and it is still an application outside the carrying laws.
 fn unsupported_application(
     spec: &BookParameters,
+    registry: &registry::FunctionalRegistry,
     envelope: &LeafEnvelope,
     entry: &ParsedEntry,
     legs: &[Leg],
@@ -295,9 +297,13 @@ fn unsupported_application(
         .zip(legs)
         .zip(&entry.amounts)
         .any(|((detail, leg), amount)| {
+            let money = amount.is_some()
+                || registry
+                    .units
+                    .get(&leg.unit)
+                    .is_some_and(|unit| unit.currency);
             !detail.settlements.is_empty()
-                && (envelope.class == 4
-                    || amount.is_some() && leg.unit != spec.base && !carries(entry))
+                && (envelope.class == 4 || money && leg.unit != spec.base && !carries(entry))
         })
 }
 fn unsupported_application_error() -> ReportError {
@@ -825,7 +831,7 @@ pub(super) fn verify(
         })
     {
         if parsed.iter().any(|(&index, entry)| {
-            unsupported_application(spec, &envelopes[index], entry, &legs[index])
+            unsupported_application(spec, registry, &envelopes[index], entry, &legs[index])
         }) {
             return Err(unsupported_application_error());
         }
@@ -874,7 +880,13 @@ pub(super) fn verify(
         } else {
             roots.insert(index, index);
         }
-        if unsupported_application(spec, &envelopes[index], &parsed[&index], &legs[index]) {
+        if unsupported_application(
+            spec,
+            registry,
+            &envelopes[index],
+            &parsed[&index],
+            &legs[index],
+        ) {
             return Err(unsupported_application_error());
         }
     }

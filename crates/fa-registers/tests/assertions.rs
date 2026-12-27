@@ -42,6 +42,10 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../fa-journal/tests/support/foreign_money.rs"]
+mod foreign_money;
+
 const PREPARER: VId = VId(7);
 const CONTROLLER: VId = VId(8);
 const SECOND_CONTROLLER: VId = VId(9);
@@ -138,16 +142,18 @@ impl Book {
             extensions: Vec::new(),
             tags: Vec::new(),
         };
-        let req = PostRequest {
-            proposal,
-            approvals: Vec::new(),
-            plan_certificate: None,
-            capability: Capability::embedded(PREPARER, &["post"]).expect("post"),
-        };
         let ctx = self.ctx();
         let (db, book) = (&mut self.db, &self.book);
         self.runtime
-            .block_on(async move { post(db, &ctx, book, req).await })
+            .block_on(async move {
+                let req = PostRequest {
+                    proposal: foreign_money::at_par(db, &ctx, book, proposal).await,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: Capability::embedded(PREPARER, &["post"]).expect("post"),
+                };
+                post(db, &ctx, book, req).await
+            })
             .expect("kernel")
             .expect("a balanced Original in an Open period posts")
     }

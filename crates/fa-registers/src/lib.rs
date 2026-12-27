@@ -72,13 +72,14 @@ pub use fx::{
     REMEASUREMENT_CERTIFICATE_DOMAIN, RemeasurementBasis, RemeasurementInputLine,
     RemeasurementLineResult, RemeasurementRunResult, TRANSACTION_AMOUNT_DOMAIN,
     TRANSLATION_CERTIFICATE_DOMAIN, TransactionAmount, TranslatedStatement, TranslationInputLine,
-    TranslationItemKind, TranslationLineResult, fold_functional_stock,
+    TranslationItemKind, TranslationLineResult, UnvaluedForeignEntries, fold_functional_stock,
     fold_functional_stock_tagged, fold_period_functional, fold_period_functional_excluding_classes,
     fold_period_functional_tagged, fold_periods_functional_excluding_classes,
     fold_periods_functional_excluding_classes_counted, fold_periods_functional_tagged,
     plan_cta_deconsolidation_recycling, plan_remeasurement_entry, remeasure_temporal,
-    translate_current_rate, verify_functional_fold, verify_functional_fold_excluding_classes,
-    verify_functional_stock, verify_remeasurement_certificate, verify_translation_certificate,
+    translate_current_rate, unvalued_foreign_entries, verify_functional_fold,
+    verify_functional_fold_excluding_classes, verify_functional_stock,
+    verify_remeasurement_certificate, verify_translation_certificate,
 };
 pub use lots::{
     LotDisposalPlan, LotDisposalRequest, LotDisposalSlice, LotItem, LotReliefEdge, LotsReport,
@@ -222,6 +223,9 @@ pub enum RegisterError {
     /// The read names an account, period or entity this book does not have at
     /// the read's sequence; the refusal says which.
     Missing(Box<fa_journal::Refusal>),
+    /// A report in the book's own currency covers foreign money without its
+    /// value; the refusal names the entry and the way out.
+    Unvalued(Box<fa_journal::Refusal>),
     Encoding(fa_model::EncodeError),
     /// A caller supplied an old or modified projection instead of the current fold.
     StaleFold,
@@ -243,7 +247,9 @@ impl fmt::Display for RegisterError {
                 fa_model::limits::MAX_BATCH_ENTRIES
             ),
             Self::InvalidSelection(e) => write!(f, "invalid report selection: {e}"),
-            Self::Missing(refusal) => write!(f, "{}", refusal.message),
+            Self::Missing(refusal) | Self::Unvalued(refusal) => {
+                write!(f, "{}", refusal.message)
+            }
             Self::Encoding(e) => write!(f, "register encoding: {e}"),
             Self::StaleFold => write!(
                 f,

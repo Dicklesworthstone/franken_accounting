@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
 
+#[path = "cli_support/older_book.rs"]
+mod older_book;
+
 fn temporary(name: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -88,6 +91,11 @@ impl Fixture {
     /// A book with a Saturday posting (a `jet.weekend` finding), drafts, and
     /// a materialized register cache that later postings leave behind.
     fn new(name: &str) -> Self {
+        Self::with_accounts(name, "")
+    }
+
+    /// The same book with `more` accounts, each a chart row after a comma.
+    fn with_accounts(name: &str, more: &str) -> Self {
         let root = temporary(name);
         let f = Self {
             root,
@@ -96,7 +104,9 @@ impl Fixture {
         f.ok(&["book", "create", "--name", "Triage Co"]);
         std::fs::write(
             f.root.join("chart.json"),
-            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"}]}"#,
+            format!(
+                r#"{{"accounts":[{{"code":"1000","name":"Cash","type":"Asset","unit":"USD"}},{{"code":"3000","name":"Capital","type":"Equity","unit":"USD"}}{more}]}}"#
+            ),
         )
         .unwrap();
         f.ok(&["chart", "import", "chart.json"]);
@@ -369,6 +379,7 @@ fn fields_match_dedicated_commands() {
     assert_eq!(number(data(&survey), "finding_runs"), 0);
     assert_eq!(number(data(&survey), "drafts_awaiting_promotion"), 0);
     assert_eq!(number(data(&survey), "unmatched_bank_lines"), 0);
+    assert_eq!(number(data(&survey), "unvalued_foreign_entries"), 0);
     assert!(rows(data(&survey), "register_watermark_lag").is_empty());
     assert!(
         !rows(&survey, "next_actions")
@@ -378,6 +389,113 @@ fn fields_match_dedicated_commands() {
                 || text(a, "command").starts_with("fa bank")),
         "{survey:?}"
     );
+}
+
+/// Two euro sales that an older book holds without a value (fa-r8zg.32). No
+/// report in dollars covers them, and nobody should learn that at month-end:
+/// the survey and the verifier count them and name the first until each is
+/// taken back or recorded again with its rate.
+#[test]
+fn unvalued_foreign_entries_are_reported_before_month_end() {
+    let f = Fixture::with_accounts(
+        "unvalued",
+        r#",{"code":"1200","name":"Euro receivables","type":"Asset","unit":"EUR"},{"code":"4000","name":"Euro sales","type":"Revenue","unit":"EUR"}"#,
+    );
+    let steps = |survey: &Json| -> Vec<String> {
+        rows(survey, "next_actions")
+            .iter()
+            .filter(|step| text(step, "why").contains("in foreign money"))
+            .map(|step| text(step, "command").to_string())
+            .collect()
+    };
+    // Both commands give one answer, and the survey offers one step for it.
+    let report = |entries: i128, first: Option<&str>| {
+        let first_named = first.map_or(Json::Null, |vid| Json::Str(vid.to_string()));
+        let survey = f.ok(&["triage"]);
+        let verified = f.ok(&["verify", "fx-conversion"]);
+        for answer in [&survey, &verified] {
+            assert_eq!(number(data(answer), "unvalued_foreign_entries"), entries);
+            assert_eq!(data(answer).get("first_unvalued_entry"), Some(&first_named));
+        }
+        let command = first.map(|vid| format!("fa entry show {vid} --json"));
+        assert_eq!(steps(&survey), command.as_slice());
+        survey
+    };
+    report(0, None);
+
+    let sale = |key: &str, day: &str, amount: &str| {
+        older_book::post_unvalued(
+            &f.root.join("book"),
+            (key, day),
+            &f.evidence,
+            None,
+            &[("debit", "1200", amount), ("credit", "4000", amount)],
+        )
+    };
+    let first = sale("euro-sale", "2026-01-08", "100.00 EUR");
+    let second = sale("second-euro-sale", "2026-01-09", "40.00 EUR");
+    let survey = report(2, Some(&first));
+    assert!(
+        rows(&survey, "next_actions").iter().any(|step| {
+            text(step, "why")
+                .contains("This is the first: `fa replace` records it again with the rate")
+        }),
+        "{survey:?}"
+    );
+    let next = f.ok(&["next"]);
+    check_no_placeholder_tokens("unvalued_foreign", &collect_actions(&survey, &next)).unwrap();
+    let shown = f.ok(&["entry", "show", &first]);
+    assert_eq!(text(data(&shown), "vid"), first);
+    // The books are in order: no law is broken, and nothing has drifted.
+    let verified = f.ok(&["verify", "book"]);
+    assert_eq!(data(&verified).get("green"), Some(&Json::Bool(true)));
+    let both = number(data(&f.ok(&["verify", "fx-conversion"])), "known_at");
+    let dollars = ["tb", "--functional", "--period", "FY2026-P01"];
+    let (exit, refused) = f.run(&dollars);
+    assert_eq!(exit, 3, "{refused:?}");
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-222");
+    assert!(
+        text(data(&refused), "message").contains(&first),
+        "{refused:?}"
+    );
+
+    // One sale never happened; the other gets the rate of its day.
+    f.ok(&["reverse", &second, "--reason", "DataEntryError"]);
+    report(1, Some(&first));
+    std::fs::write(
+        f.root.join("euro-rate.json"),
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"2026-01-08","retrieved_at_ns":1767830400000000000,"purpose":"spot_close","source":"The bank's closing rates"}"#,
+    )
+    .unwrap();
+    let rate = f.ok(&["fx", "rate", "add", "--from-json", "euro-rate.json"]);
+    std::fs::write(
+        f.root.join("corrected.json"),
+        format!(
+            r#"{{"legs":[{{"side":"debit","account":"1200","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{}"]}}}}"#,
+            text(data(&rate), "oid")
+        ),
+    )
+    .unwrap();
+    f.ok(&[
+        "replace",
+        &first,
+        "--reason",
+        "DataEntryError",
+        "--intent",
+        "corrected.json",
+        "--evidence",
+        &f.evidence,
+    ]);
+    report(0, None);
+    let balance = f.ok(&dollars);
+    let totals = data(&balance).get("totals").expect("totals");
+    assert_eq!(text(totals, "debits"), "110.00 USD");
+    assert_eq!(text(totals, "credits"), "110.00 USD");
+
+    // What the book held before stays readable as it was.
+    let earlier = both.to_string();
+    let then = f.ok(&["verify", "fx-conversion", "--as-known-at", &earlier]);
+    assert_eq!(number(data(&then), "unvalued_foreign_entries"), 2);
 }
 
 #[test]

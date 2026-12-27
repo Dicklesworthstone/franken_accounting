@@ -1246,24 +1246,26 @@ pub(super) fn an_entropy_failure_in_the_reversal_sweep_commits_nothing_and_the_r
     assert_eq!(batch.remaining, 0);
 }
 
-/// Plan §5.4 per-leg sub-vectors across units: a USD+EUR hold posts a
+/// Plan §5.4 per-leg sub-vectors across units: a USD+BTC hold posts a
 /// partial sub-vector balanced per unit, an unbalanced one is refused per
 /// unit, and a timed multi-unit hold the sweep expires releases both units'
-/// cells. Kernel and oracle agree on every verdict and cell.
+/// cells. Kernel and oracle agree on every verdict and cell. The second unit
+/// is a quantity: part of a hold in foreign money posts with a rate of its own
+/// day, which this oracle does not model.
 pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit() {
     let (mut k, mut oracle, periods) = setup_with(BUDGETED);
     let usd = k.book.units.lookup("USD").unwrap();
-    let eur = k.book.units.lookup("EUR").unwrap();
+    let btc = k.book.units.lookup("BTC").unwrap();
     open_period(&mut k, &mut oracle, &periods[2], 1);
-    // EUR cash (with a floor) and EUR expense, in a second chart effect.
-    let eur_chart = [
+    // A BTC holding (with a floor) and BTC spent, in a second chart effect.
+    let btc_chart = [
         AccountSpec {
             code: "1010".into(),
-            name: "Cash EUR".into(),
+            name: "Held BTC".into(),
             account_type: 1,
             normal_balance: 0,
             is_leaf: true,
-            unit_policy: UnitPolicy::Single(eur),
+            unit_policy: UnitPolicy::Single(btc),
             parent_code: None,
             limit: Some(BalanceLimit {
                 lower: Some(0),
@@ -1273,21 +1275,21 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
         },
         AccountSpec {
             code: "6010".into(),
-            name: "Expense EUR".into(),
+            name: "Expense BTC".into(),
             account_type: 5,
             normal_balance: 0,
             is_leaf: true,
-            unit_policy: UnitPolicy::Single(eur),
+            unit_policy: UnitPolicy::Single(btc),
             parent_code: None,
             limit: None,
         },
         AccountSpec {
             code: "3010".into(),
-            name: "Equity EUR".into(),
+            name: "Equity BTC".into(),
             account_type: 3,
             normal_balance: 1,
             is_leaf: true,
-            unit_policy: UnitPolicy::Single(eur),
+            unit_policy: UnitPolicy::Single(btc),
             parent_code: None,
             limit: None,
         },
@@ -1297,17 +1299,17 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
         let db = &mut k.db;
         let book = &k.book;
         let day = DateDay::from_ymd(2026, 1, 1).unwrap();
-        let description = fresh_seal(&book.seal_key, "eur chart");
+        let description = fresh_seal(&book.seal_key, "btc chart");
         k.runtime
             .block_on(async move {
                 install_chart(
                     db,
                     &ctx,
                     book,
-                    &eur_chart,
+                    &btc_chart,
                     PRINCIPAL,
                     day,
-                    b"eur",
+                    b"btc",
                     description,
                     &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
                 )
@@ -1320,7 +1322,7 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
         oracle.add_account(Account {
             code: code.into(),
             is_leaf: true,
-            unit: Some(eur.0),
+            unit: Some(btc.0),
         });
     }
     oracle.set_limit(
@@ -1385,20 +1387,20 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
             vec![leg(dr, "1000", usd, 1_000), leg(cr, "3000", usd, 1_000)],
         ),
         (
-            "fund-eur",
-            vec![leg(dr, "1010", eur, 800), leg(cr, "3010", eur, 800)],
+            "fund-btc",
+            vec![leg(dr, "1010", btc, 800), leg(cr, "3010", btc, 800)],
         ),
     ] {
         let i = intent("Original", legs, key, None);
         refs.push(run(&mut k, &i, &refs, None).expect("funds").entry_ref());
         assert!(matches!(oracle.post(&i), Verdict::Posted { .. }));
     }
-    // Hold: Dr 6000 USD 100, Dr 6010 EUR 50 / Cr 1000 USD 100, Cr 1010 EUR 50.
+    // Hold: Dr 6000 USD 100, Dr 6010 BTC 50 / Cr 1000 USD 100, Cr 1010 BTC 50.
     let hold_legs = vec![
         leg(dr, "6000", usd, 100),
-        leg(dr, "6010", eur, 50),
+        leg(dr, "6010", btc, 50),
         leg(cr, "1000", usd, 100),
-        leg(cr, "1010", eur, 50),
+        leg(cr, "1010", btc, 50),
     ];
     let hold = intent("Pending", hold_legs.clone(), "hold", None);
     refs.push(run(&mut k, &hold, &refs, None).expect("hold").entry_ref());
@@ -1417,24 +1419,24 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
             }),
         )
     };
-    // Unbalanced in EUR (20 vs 30): refused per unit, by both.
+    // Unbalanced in BTC (20 vs 30): refused per unit, by both.
     let bad = posts(
         vec![
             leg(dr, "6000", usd, 60),
-            leg(dr, "6010", eur, 20),
+            leg(dr, "6010", btc, 20),
             leg(cr, "1000", usd, 60),
-            leg(cr, "1010", eur, 30),
+            leg(cr, "1010", btc, 30),
         ],
         "bad",
     );
-    let r = run(&mut k, &bad, &refs, None).expect_err("EUR unbalanced");
+    let r = run(&mut k, &bad, &refs, None).expect_err("BTC unbalanced");
     assert_eq!(oracle.post(&bad), Verdict::Refused { code: "FA-REF-001" });
     assert_eq!(r.code, "FA-REF-001", "{r}");
-    assert!(r.message.contains("EUR"), "{r}");
-    // A EUR leg drawn from a USD pending leg: refused, by both.
+    assert!(r.message.contains("BTC"), "{r}");
+    // A BTC leg drawn from a USD pending leg: refused, by both.
     let crossed = intent(
         "Resolution",
-        vec![leg(dr, "6010", eur, 20), leg(cr, "1010", eur, 20)],
+        vec![leg(dr, "6010", btc, 20), leg(cr, "1010", btc, 20)],
         "crossed",
         Some(Resolve {
             target: 2,
@@ -1452,9 +1454,9 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
     let good = posts(
         vec![
             leg(dr, "6000", usd, 60),
-            leg(dr, "6010", eur, 20),
+            leg(dr, "6010", btc, 20),
             leg(cr, "1000", usd, 60),
-            leg(cr, "1010", eur, 20),
+            leg(cr, "1010", btc, 20),
         ],
         "good",
     );
@@ -1469,11 +1471,11 @@ pub(super) fn multi_unit_holds_post_partially_per_unit_and_expire_in_every_unit(
     ));
     assert_cell_in(&k, &oracle, "1000", None, 1);
     assert_cell_in(&k, &oracle, "1010", None, 1);
-    let eur_cash = oracle.availability("1010");
+    let held = oracle.availability("1010");
     assert_eq!(
         (
-            eur_cash.credits_posted.to_i128(),
-            eur_cash.credits_pending.to_i128()
+            held.credits_posted.to_i128(),
+            held.credits_pending.to_i128()
         ),
         (Some(20), Some(0))
     );

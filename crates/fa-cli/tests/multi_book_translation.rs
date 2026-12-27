@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fa_cli::json::{self, Json};
 use fa_cli::verbs::registry;
 
+#[path = "cli_support/older_book.rs"]
+mod older_book;
 // `consolidated_suite` loads this file beside others that use the fixture.
 #[allow(clippy::duplicate_mod)]
 #[path = "cli_support/signing_key.rs"]
@@ -533,6 +535,18 @@ impl Fixture {
     fn post_subsidiary_native(&self, date: &str, key: &str, legs: &[(&str, &str, &str)]) -> Json {
         let book = (&*self.subsidiary, "LOCAL-S", &*self.subsidiary_evidence);
         self.post_legs(book, date, key, legs, None)
+    }
+
+    /// A euro sale the subsidiary's older book holds without a rate; answers
+    /// its id.
+    fn older_euro_sale(&self, date: &str, key: &str, amount: &str) -> String {
+        older_book::post_unvalued(
+            &self.subsidiary,
+            (key, date),
+            &self.subsidiary_evidence,
+            Some("LOCAL-S"),
+            &[("debit", "S105", amount), ("credit", "S405", amount)],
+        )
     }
 
     fn post_legs(
@@ -3389,19 +3403,12 @@ fn an_unvalued_foreign_entry_reversed_or_dated_later_leaves_the_consolidation_al
     // functional folds count them; dated after the period, no fold of the
     // period reaches it (`fa-j3tm`).
     let f = Fixture::with_accounts(["", "", EURO_ACCOUNTS]);
-    let unvalued = f.post_subsidiary_native(
-        "2026-03-12",
-        "unvalued-euros",
-        &[
-            ("debit", "S105", "50.00 EUR"),
-            ("credit", "S405", "50.00 EUR"),
-        ],
-    );
+    let unvalued = f.older_euro_sale("2026-03-12", "unvalued-euros", "50.00 EUR");
     f.ok(
         &f.subsidiary,
         &[
             "reverse",
-            text(&unvalued, "vid"),
+            &unvalued,
             "--reason",
             "WrongAmount",
             "--effective",
@@ -3414,14 +3421,7 @@ fn an_unvalued_foreign_entry_reversed_or_dated_later_leaves_the_consolidation_al
             "read",
         ],
     );
-    f.post_subsidiary_native(
-        "2026-04-05",
-        "april-euros",
-        &[
-            ("debit", "S105", "20.00 EUR"),
-            ("credit", "S405", "20.00 EUR"),
-        ],
-    );
+    f.older_euro_sale("2026-04-05", "april-euros", "20.00 EUR");
     let report = f.report("march-unvalued.json", &march_now(&f), &[]);
     assert_group(&report, "13400.00 USD", "1800.00 USD", "1152.00 USD");
     assert_eq!(
@@ -3436,21 +3436,15 @@ fn an_unvalued_foreign_entry_in_the_period_is_refused_with_the_way_to_value_it()
     // member's books are what is refused (exit 3, not a usage error), with the
     // entry named and the way to post it again with a rate.
     let f = Fixture::with_accounts(["", "", EURO_ACCOUNTS]);
-    f.post_subsidiary_native(
-        "2026-03-12",
-        "unvalued-euros",
-        &[
-            ("debit", "S105", "50.00 EUR"),
-            ("credit", "S405", "50.00 EUR"),
-        ],
-    );
+    let unvalued = f.older_euro_sale("2026-03-12", "unvalued-euros", "50.00 EUR");
     let march = march_now(&f);
     let heads = f.heads();
     let (exit, refusal) = f.consolidate("march-unvalued.json", &march, &manifest(&march, &[]));
     assert_eq!(exit, 3, "{refusal}");
     for needle in [
-        "is in EUR with no amount in CAD, so the group cannot know what it carries",
-        "--fx-rate <rate_oid>",
+        "FA-REF-222",
+        "is in EUR and carries no value in CAD",
+        &format!("fa replace {unvalued} --reason"),
     ] {
         assert!(refusal.contains(needle), "{needle}: {refusal}");
     }

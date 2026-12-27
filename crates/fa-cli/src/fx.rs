@@ -20,7 +20,8 @@ use fa_time::DateDay;
 
 use crate::args::{Args, nearest};
 use crate::cli::{
-    Ctx, Fail, Out, hex, known_at_read_flag, parse_json, registered_unit_code, render_amount, usage,
+    Ctx, Fail, Out, hex, known_at_read_flag, parse_json, registered_unit_code,
+    registered_unit_spelling, render_amount, resolve_unit_on, usage,
 };
 use crate::json::{Json, obj, s};
 use crate::notary;
@@ -29,6 +30,8 @@ const RATE_USAGE: &str = "fa fx rate add --from-json rate.json (or - for stdin);
 const ACTIVITY_USAGE: &str = "fa tb --functional --activity ((--period <code>)... | --fiscal-year N) [--as-known-at HEAD|<seq>|<RFC3339> | --as-currently-stated] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
 const STOCK_USAGE: &str = "fa tb --functional ((--period <code>)... | --fiscal-year N | --as-of YYYY-MM-DD) [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; add --activity for selected-period movement; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
 const INTENT_USAGE: &str = r#""fx":{"law":"SpotClose","rates":["D:<retained Rate document oid>"]}; SpotClose, PeriodAverage and SettlementSpotCarrying require HalfEven. SpotClose and SettlementSpotCarrying as_of equal effective_date; PeriodAverage as_of is the posting period's last included day. SettlementSpotCarrying uses Settlement quotes, permits no absorbed residual, and requires exact agreement with each foreign application's remaining carrying relief. Base amounts are calculated from retained evidence"#;
+
+const IMPORT_FX: &str = r#""fx":{"law":"SpotClose","rates":["D:<oid>"]}, one rate for each currency and effective date"#;
 
 /// Embedded owners acquire the read operation needed to resolve retained source
 /// bytes, including the source history named by a disposal review.
@@ -103,6 +106,12 @@ fn is_foreign_currency(book: &Book, unit: fa_money::UnitId) -> bool {
             .units
             .get(unit)
             .is_some_and(|unit| matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
+}
+
+/// Refuse foreign money without its value before a person reviews `proposal`.
+pub(crate) fn admit_reviewed(book: &Book, proposal: &EntryPayload) -> Result<(), Fail> {
+    fa_journal::fx::admit_reviewed_unvalued(proposal, book.base_unit(), &book.context().units)
+        .map_err(Fail::Refusal)
 }
 
 /// An evidence-backed intent observes retained sources. Admit that read before
@@ -203,7 +212,7 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.preflight_intake(&capability, fa::IntakeAction::Upload)??;
         let source = ctx.files.read_text(path)?;
         let doc = parse_json(path, &source)?;
-        rate = Some(parse_rate(&doc, &book.context().units)?);
+        rate = Some(parse_rate(&doc, book)?);
         Ok(())
     })?;
     let rate = rate.ok_or_else(|| Fail::Internal("FX rate missing after admission".into()))?;
@@ -213,8 +222,8 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let grade = policy
         .grade_by_tag(added.grade)
         .ok_or_else(|| Fail::Internal(format!("unregistered intake grade {}", added.grade)))?;
-    let base = registered_unit_code(rate.base_unit, &book.context().units)?;
-    let quote = registered_unit_code(rate.quote_unit, &book.context().units)?;
+    let base = registered_unit_spelling(rate.base_unit, &book.context().units)?;
+    let quote = registered_unit_spelling(rate.quote_unit, &book.context().units)?;
     let oid = hex(&added.oid.0);
     ctx.out.at_book(&book)?;
     ctx.out.event(
@@ -284,7 +293,7 @@ fn required_string<'a>(doc: &'a Json, name: &str, what: &str, fix: &str) -> Resu
         .ok_or_else(|| usage(format!("{what}: {name} must be a non-empty string"), fix))
 }
 
-fn parse_rate(doc: &Json, units: &UnitRegistry) -> Result<FxRateDocument, Fail> {
+fn parse_rate(doc: &Json, book: &Book) -> Result<FxRateDocument, Fail> {
     strict_object(
         doc,
         &[
@@ -302,12 +311,7 @@ fn parse_rate(doc: &Json, units: &UnitRegistry) -> Result<FxRateDocument, Fail> 
         RATE_USAGE,
     )?;
     let string = |field| required_string(doc, field, "rate", RATE_USAGE);
-    let unit = |field| {
-        let code = string(field)?;
-        units
-            .lookup(code)
-            .ok_or_else(|| usage(format!("rate: unknown unit `{code}`"), RATE_USAGE))
-    };
+    let unknown = |code: &str| usage(format!("rate: unknown unit `{code}`"), RATE_USAGE);
     let rational_term = |field| {
         let value = string(field)?;
         if !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -357,10 +361,20 @@ fn parse_rate(doc: &Json, units: &UnitRegistry) -> Result<FxRateDocument, Fail> 
             ));
         }
     };
+    // An amount in a bare currency code means the version in force on its day,
+    // so that day's rate has to mean the same one. The base unit is the book's
+    // own, which has one version, or the currency a report is translated into,
+    // which `--reporting-unit` names by its newest version.
+    let base = string("base_unit")?;
+    let quote = string("quote_unit")?;
     Ok(FxRateDocument::new(
         FxRateTerms {
-            base_unit: unit("base_unit")?,
-            quote_unit: unit("quote_unit")?,
+            base_unit: book
+                .context()
+                .units
+                .lookup(base)
+                .ok_or_else(|| unknown(base))?,
+            quote_unit: resolve_unit_on(book, quote, as_of).ok_or_else(|| unknown(quote))?,
             rate_num: rational_term("rate_num")?,
             rate_den: rational_term("rate_den")?,
             rounding,
@@ -379,6 +393,119 @@ fn moves_foreign_currency(book: &Book, proposal: &EntryPayload) -> bool {
         .legs
         .iter()
         .any(|leg| is_foreign_currency(book, leg.amount.unit))
+}
+
+/// The Rate documents that an intent's `fx.rates` names, each once.
+fn rate_oids(fx: &Json) -> Result<BTreeSet<Oid>, Fail> {
+    let rates = fx
+        .get("rates")
+        .and_then(Json::as_arr)
+        .filter(|rates| !rates.is_empty())
+        .ok_or_else(|| {
+            usage(
+                "intent.fx.rates must be a non-empty array of retained Rate document OIDs",
+                INTENT_USAGE,
+            )
+        })?;
+    let mut oids = BTreeSet::new();
+    for rate in rates {
+        let text = rate.as_str().ok_or_else(|| {
+            usage(
+                "intent.fx.rates entries must be document OID strings",
+                INTENT_USAGE,
+            )
+        })?;
+        let oid = Oid(crate::document::hex32(text, "intent.fx.rates")?);
+        if !oids.insert(oid) {
+            return Err(usage(
+                "intent.fx.rates repeats a document OID",
+                INTENT_USAGE,
+            ));
+        }
+    }
+    Ok(oids)
+}
+
+/// The Rate documents of a legacy import's `fx`. The registry admits one law
+/// for a Migration, the rate of the entry's own day.
+pub(crate) fn import_rates(fx: &Json) -> Result<BTreeSet<Oid>, Fail> {
+    strict_object(fx, &["law", "rates"], "intent.fx", INTENT_USAGE)?;
+    if required_string(fx, "law", "intent.fx", INTENT_USAGE)? != "SpotClose" {
+        return Err(usage(
+            "an import values each entry with a rate of its own date: intent.fx.law must be SpotClose",
+            IMPORT_FX,
+        ));
+    }
+    rate_oids(fx)
+}
+
+/// The currencies other than the book's own in which `proposal` moves money
+/// and gives it no value. Foreign money is valued in a whole entry or not at
+/// all.
+pub(crate) fn unvalued_currencies(
+    book: &Book,
+    proposal: &EntryPayload,
+) -> BTreeSet<fa_money::UnitId> {
+    if proposal.base_totals.is_some() {
+        return BTreeSet::new();
+    }
+    proposal
+        .legs
+        .iter()
+        .map(|leg| leg.amount.unit)
+        .filter(|unit| is_foreign_currency(book, *unit))
+        .collect()
+}
+
+/// Tell the people who approve imported entries which of them come without the
+/// value of their foreign money, while the import can still be made with it: a
+/// finished one takes no more entries, and no report in the book's own currency
+/// covers such an entry. Each chunk comes with the name its reader knows;
+/// `again` says how this import starts over.
+pub(crate) fn warn_unvalued_import<'a>(
+    book: &Book,
+    out: &Out,
+    chunks: impl Iterator<Item = (String, &'a EntryPayload)>,
+    again: &str,
+) {
+    let units = &book.context().units;
+    let mut unvalued = chunks.filter_map(|(name, proposal)| {
+        let currency = units.get(unvalued_currencies(book, proposal).pop_first()?)?;
+        Some((name, currency, proposal))
+    });
+    let Some((name, currency, proposal)) = unvalued.next() else {
+        return;
+    };
+    let quantity = proposal
+        .legs
+        .iter()
+        .filter_map(|leg| units.get(leg.amount.unit))
+        .find(|unit| {
+            fa_journal::unvalued::unit_functional_role(unit.kind)
+                == fa_journal::unvalued::FunctionalUnitRole::Quantity
+        });
+    let others = match unvalued.count() {
+        0 => String::new(),
+        1 => ", and so does 1 more".into(),
+        more => format!(", and so do {more} more"),
+    };
+    let own = units
+        .get(book.base_unit())
+        .map_or_else(|| "its own currency".into(), fa_money::Unit::spelling);
+    let foreign = currency.spelling();
+    // A rate values an entry whole, and shares or hours have none.
+    let value_it = quantity.map(fa_money::Unit::spelling).map_or_else(
+        || format!("{again} with {IMPORT_FX}"),
+        |quantity| {
+            format!(
+                "split the entry, because {quantity} has no rate: in a run without a prepared import (`fa migrate open --intent <run.json>` makes one), `fa migrate stage <run> --intent <chunk.json>` takes its {foreign} amounts as one chunk with {IMPORT_FX}, and the rest as another"
+            )
+        },
+    );
+    out.warn(format!(
+        "{name} of {} holds {foreign} without its value in {own}, the book's currency{others}: once the run is finalized, no report in {own} can cover such an entry. If the rate is known, retain it with `fa fx rate add --from-json <rate.json>`, then {value_it}",
+        proposal.effective_date.render(),
+    ));
 }
 
 /// Add only source-derived valuation. A reversal retains the target's exact
@@ -427,33 +554,7 @@ pub(crate) fn value_intent(
             ));
         }
     };
-    let rates = fx
-        .get("rates")
-        .and_then(Json::as_arr)
-        .filter(|rates| !rates.is_empty())
-        .ok_or_else(|| {
-            usage(
-                "intent.fx.rates must be a non-empty array of retained Rate document OIDs",
-                INTENT_USAGE,
-            )
-        })?;
-    let mut oids = BTreeSet::new();
-    for rate in rates {
-        let text = rate.as_str().ok_or_else(|| {
-            usage(
-                "intent.fx.rates entries must be document OID strings",
-                INTENT_USAGE,
-            )
-        })?;
-        let oid = Oid(crate::document::hex32(text, "intent.fx.rates")?);
-        if !oids.insert(oid) {
-            return Err(usage(
-                "intent.fx.rates repeats a document OID",
-                INTENT_USAGE,
-            ));
-        }
-    }
-    let oids = oids.into_iter().collect::<Vec<_>>();
+    let oids = rate_oids(fx)?.into_iter().collect::<Vec<_>>();
     if let Some(name) = draft.filter(|_| capability.branch().is_some()) {
         Ok(book.value_fx_proposal_in_draft(capability, name, proposal, law, &oids)??)
     } else {

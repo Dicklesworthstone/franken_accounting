@@ -447,14 +447,14 @@ pub enum DimensionClosingTreatment {
     /// into its own equity destination.
     BalancingScope,
     /// Analytic dimension (ids 2..=6, 8, 9, 13..=17): closes with its nominal
-    /// account in every `YearEndClose` version (`v1..=v4`); the closing leg
+    /// account in every `YearEndClose` version (`v1..=v5`); the closing leg
     /// carries none.
     ClosesWithAccount,
     /// Preserved fund dimension (`fund`, id 7): preserved per fund in
-    /// `YearEndClose` v3 and v4; refused in v1..=v2.
+    /// `YearEndClose` from v3 on; refused in v1..=v2.
     PreservedFromVersion3,
     /// Counterparty dimension (`party`, id 12): closes with its nominal
-    /// account in `YearEndClose` v4; refused in v1..=v3.
+    /// account in `YearEndClose` from v4 on; refused in v1..=v3.
     ClosesWithAccountFromVersion4,
 }
 

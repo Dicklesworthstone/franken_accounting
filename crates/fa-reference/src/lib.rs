@@ -5934,6 +5934,7 @@ mod tests {
                 leg(false, 500),
                 leg(true, 200),
             ],
+            unvalued: Vec::new(),
         };
         let result = closing::compute_year_end_close(&input).unwrap();
         let sides: Vec<_> = result
@@ -6042,6 +6043,7 @@ mod tests {
             has_foreign_route: false,
             accounts: BTreeMap::from([closing_account(false, true), closing_account(true, false)]),
             legs: vec![leg(true)],
+            unvalued: Vec::new(),
         };
         let closed = closing::compute_year_end_close(&input).unwrap();
         let sides: Vec<_> = closed

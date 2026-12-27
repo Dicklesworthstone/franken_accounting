@@ -8,7 +8,11 @@
 //! preserves each source Fund value, including offsetting fund balances.
 //! Version 4 retains version 3's carrying and Fund rules and additionally
 //! closes Party-tagged nominal legs with their account (carrying no party on
-//! closing legs, matching analytic dimensions; `fa-r8zg.31`).
+//! closing legs, matching analytic dimensions; `fa-r8zg.31`). Version 5 keeps
+//! those rules for the money of the year and leaves out what has no amount in
+//! the book's currency: hours, shares and other quantities, which it lists, and
+//! an entry in foreign money without its value whose exact reversal lies in the
+//! same year (`fa-r8zg.32`).
 //! This is not the larger CloseRun task DAG and does not execute generic
 //! Canon rules.
 //!
@@ -25,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_model::closing::{
-    YEAR_END_CLOSE_CARRYING_VERSION, YEAR_END_CLOSE_FUND_VERSION, YEAR_END_CLOSE_PARTY_VERSION,
-    YEAR_END_CLOSE_VERSION,
+    YEAR_END_CLOSE_CARRYING_VERSION, YEAR_END_CLOSE_FUND_VERSION, YEAR_END_CLOSE_MONEY_VERSION,
+    YEAR_END_CLOSE_PARTY_VERSION, YEAR_END_CLOSE_VERSION,
 };
 use fa_model::entry::{EXTENSIONS_MINOR, YEAR_END_CLOSE_EXTENSION};
 use fa_model::symbols::{label, property};
@@ -51,6 +55,10 @@ use crate::limit::{
 };
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{AccountRow, PeriodRow, bytes, prop};
+use crate::unvalued::{
+    FunctionalUnitRole, UnvaluedPairs, UnvaluedReading, has_unvalued_foreign_money,
+    unit_functional_role, unvalued_refusal,
+};
 
 const FUND_DIMENSION: u32 = 7;
 
@@ -95,6 +103,7 @@ pub struct PreparedYearEndClose {
     review_basis: [u8; 32],
     unit: UnitId,
     residuals: Vec<ClosingResidual>,
+    excluded_quantity_units: BTreeMap<String, u64>,
     legs: Vec<LegPayload>,
     base_totals: Option<BaseTotals>,
     latest_close: Option<ClosingRecord>,
@@ -135,6 +144,12 @@ impl PreparedYearEndClose {
 
     pub fn residuals(&self) -> &[ClosingResidual] {
         &self.residuals
+    }
+
+    /// The hours, shares and other quantities on the year's income and expense
+    /// accounts, which have no amount to close: the number of legs per unit.
+    pub fn excluded_quantity_units(&self) -> &BTreeMap<String, u64> {
+        &self.excluded_quantity_units
     }
 
     pub fn legs(&self) -> &[LegPayload] {
@@ -203,6 +218,9 @@ pub struct YearEndCloseVerification {
     pub nominal_zero_at_close: Option<bool>,
     /// Evaluated at the requested snapshot, including activity after that close.
     pub residuals: Vec<ClosingResidual>,
+    /// The quantities left on the year's income and expense accounts at that
+    /// snapshot: the number of legs per unit.
+    pub excluded_quantity_units: BTreeMap<String, u64>,
     pub needs_reclose: bool,
 }
 
@@ -1321,6 +1339,16 @@ fn bind_funds<V: Vfs + Clone>(
     Ok(declared)
 }
 
+/// Why a leg on an income or expense account has no amount in the book's
+/// currency for version 5 to close.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// Hours, shares or another quantity.
+    Quantity,
+    /// Foreign money without its value, taken back exactly in the same year.
+    CancelledPair,
+}
+
 fn observe<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -1369,6 +1397,8 @@ fn observe<V: Vfs + Clone>(
         )?));
     };
     let mut entries = Vec::new();
+    // Those of the whole book that hold foreign money without its value.
+    let mut unvalued_entries = Vec::new();
     let mut dimension_controls = Vec::new();
     let mut runs = BTreeMap::new();
     for row in crate::op_witness::vertices_at(db, at)? {
@@ -1395,18 +1425,38 @@ fn observe<V: Vfs + Clone>(
             dimension_controls.push((row.vid, entry, row.created_at));
             continue;
         }
-        if entry.proposal.class == EntryClass::PENDING
-            || entry.proposal.class.is_control()
-            || entry.proposal.effective_date < start
-            || entry.proposal.effective_date > end
-            || !crate::migration::visible_at(db, &entry, at, &mut runs)?
-        {
+        if entry.proposal.class == EntryClass::PENDING || entry.proposal.class.is_control() {
             continue;
         }
-        entries.push((row.vid, entry, row.created_at));
+        let in_year = (start..=end).contains(&entry.proposal.effective_date);
+        let unvalued = has_unvalued_foreign_money(&spec, &book.units, &entry);
+        if !(in_year || unvalued) || !crate::migration::visible_at(db, &entry, at, &mut runs)? {
+            continue;
+        }
+        if unvalued {
+            unvalued_entries.push((row.vid, entry.clone(), row.created_at));
+        }
+        if in_year {
+            entries.push((row.vid, entry, row.created_at));
+        }
     }
     entries.sort_by_key(|(vid, _, recorded_at)| (*recorded_at, *vid));
-    let version = version.unwrap_or_else(|| {
+    unvalued_entries.sort_by_key(|(vid, _, recorded_at)| (*recorded_at, *vid));
+    let covered: Vec<(VId, &Entry)> = entries
+        .iter()
+        .map(|(vid, entry, _)| (*vid, entry))
+        .collect();
+    let unvalued = UnvaluedPairs::of(&spec, &book.units, &covered, &unvalued_entries);
+    let left_out = |vid: VId, leg: &LegPayload| {
+        if leg.base_amount.is_some() || leg.amount.unit == spec.base_unit {
+            return None;
+        }
+        match unit_functional_role(book.units.get(leg.amount.unit)?.kind) {
+            FunctionalUnitRole::Quantity => Some(LeftOut::Quantity),
+            FunctionalUnitRole::Monetary => unvalued.cancels(vid).then_some(LeftOut::CancelledPair),
+        }
+    };
+    let without_quantities = || {
         if entries.iter().any(|(_, entry, _)| {
             entry.proposal.legs.iter().any(|leg| {
                 chart
@@ -1458,12 +1508,31 @@ fn observe<V: Vfs + Clone>(
         } else {
             YEAR_END_CLOSE_VERSION
         }
+    };
+    // A year of nothing but the book's own currency, in whatever version of the
+    // unit, keeps its native computation: that one counts every leg.
+    let version = version.unwrap_or_else(|| match without_quantities() {
+        YEAR_END_CLOSE_VERSION => YEAR_END_CLOSE_VERSION,
+        _ if entries.iter().any(|(vid, entry, _)| {
+            entry.proposal.legs.iter().any(|leg| {
+                chart
+                    .accounts()
+                    .get(&leg.account_ref)
+                    .is_some_and(|row| AccountType(row.account_type).is_flow())
+                    && left_out(*vid, leg).is_some()
+            })
+        }) =>
+        {
+            YEAR_END_CLOSE_MONEY_VERSION
+        }
+        valued => valued,
     });
     let valued = match version {
         YEAR_END_CLOSE_VERSION => false,
         YEAR_END_CLOSE_CARRYING_VERSION
         | YEAR_END_CLOSE_FUND_VERSION
-        | YEAR_END_CLOSE_PARTY_VERSION => true,
+        | YEAR_END_CLOSE_PARTY_VERSION
+        | YEAR_END_CLOSE_MONEY_VERSION => true,
         _ => {
             return Ok(Err(unsupported(
                 "unknown year-end closing computation version",
@@ -1472,11 +1541,15 @@ fn observe<V: Vfs + Clone>(
     };
     let preserves_fund = matches!(
         version,
-        YEAR_END_CLOSE_FUND_VERSION | YEAR_END_CLOSE_PARTY_VERSION
+        YEAR_END_CLOSE_FUND_VERSION | YEAR_END_CLOSE_PARTY_VERSION | YEAR_END_CLOSE_MONEY_VERSION
     );
-    let closes_party = version == YEAR_END_CLOSE_PARTY_VERSION;
+    let closes_party = matches!(
+        version,
+        YEAR_END_CLOSE_PARTY_VERSION | YEAR_END_CLOSE_MONEY_VERSION
+    );
     let mut source = ClosingSource::new();
     source.update(match version {
+        YEAR_END_CLOSE_MONEY_VERSION => b"fa:year-end-close-source:v5",
         YEAR_END_CLOSE_PARTY_VERSION => b"fa:year-end-close-source:v4",
         YEAR_END_CLOSE_FUND_VERSION => b"fa:year-end-close-source:v3",
         YEAR_END_CLOSE_CARRYING_VERSION => b"fa:year-end-close-source:v2",
@@ -1580,8 +1653,10 @@ fn observe<V: Vfs + Clone>(
     }
     let mut balances: BTreeMap<(VId, UnitId, Option<VId>, Option<VId>), CarryingCell> =
         BTreeMap::new();
+    let mut excluded_quantity_units: BTreeMap<String, u64> = BTreeMap::new();
     let mut latest_close = None;
-    for (vid, entry, recorded_at) in entries {
+    for (vid, entry, recorded_at) in &entries {
+        let (vid, recorded_at) = (*vid, *recorded_at);
         if entry.proposal.class == EntryClass::CLOSING {
             latest_close = Some(ClosingRecord {
                 entry_ref: entry.entry_ref(vid),
@@ -1605,32 +1680,40 @@ fn observe<V: Vfs + Clone>(
                     "version 1 closes only unvalued native base-currency sources",
                 )));
             }
-            if !book
-                .units
-                .get(leg.amount.unit)
-                .is_some_and(|unit| matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
-            {
+            let left_out = (version == YEAR_END_CLOSE_MONEY_VERSION)
+                .then(|| left_out(vid, leg))
+                .flatten();
+            let Some(unit) = book.units.get(leg.amount.unit).filter(|unit| {
+                left_out.is_some() || matches!(unit.kind, fa_money::UnitKind::Currency { .. })
+            }) else {
                 return Ok(Err(unsupported(
                     "a nominal source uses an unsupported noncurrency unit",
                 )));
-            }
+            };
             let base = match leg.base_amount {
+                _ if left_out.is_some() => None,
                 Some(base)
                     if base.unit == spec.base_unit
                         && base.mantissa >= 0
                         && (leg.amount.unit != spec.base_unit || base == leg.amount) =>
                 {
-                    base.mantissa
+                    Some(base.mantissa)
                 }
                 None if (!valued
                     && same_unit_family(&book.units, leg.amount.unit, spec.base_unit))
                     || leg.amount.unit == spec.base_unit =>
                 {
-                    leg.amount.mantissa
+                    Some(leg.amount.mantissa)
                 }
                 None => {
-                    return Ok(Err(unsupported(
-                        "a foreign nominal source has no retained functional valuation",
+                    return Ok(Err(unvalued_refusal(
+                        UnvaluedReading::YearEndClose {
+                            fiscal_year: request.fiscal_year,
+                        },
+                        (vid, entry),
+                        (ordinal, unit),
+                        (spec.base_unit, &book.units),
+                        unvalued.opposite(vid),
                     )));
                 }
                 Some(_) => {
@@ -1661,6 +1744,12 @@ fn observe<V: Vfs + Clone>(
             source.contribution_at(recorded_at);
             source.update(&entry.entry_digest);
             source.update(&(ordinal as u64).to_le_bytes());
+            let Some(base) = base else {
+                if left_out == Some(LeftOut::Quantity) {
+                    *excluded_quantity_units.entry(unit.spelling()).or_default() += 1;
+                }
+                continue;
+            };
             let quotient = match carrying_quotient(leg.amount.mantissa, base) {
                 Ok(quotient) => quotient,
                 Err(refusal) => return Ok(Err(refusal)),
@@ -1873,6 +1962,7 @@ fn observe<V: Vfs + Clone>(
         review_basis,
         unit: spec.base_unit,
         residuals,
+        excluded_quantity_units,
         legs,
         base_totals,
         latest_close,
@@ -1930,7 +2020,8 @@ pub(crate) fn admit(proposal: &EntryPayload) -> Result<Option<YearEndCloseBasis>
         }
         YEAR_END_CLOSE_CARRYING_VERSION
         | YEAR_END_CLOSE_FUND_VERSION
-        | YEAR_END_CLOSE_PARTY_VERSION => {
+        | YEAR_END_CLOSE_PARTY_VERSION
+        | YEAR_END_CLOSE_MONEY_VERSION => {
             let totals = proposal.base_totals.as_ref().ok_or_else(|| {
                 unsupported(format!(
                     "version {} requires its source-bound retained carrying law",
@@ -2133,6 +2224,7 @@ fn verification_at<V: Vfs + Clone>(
             nominal_zero_at_close,
             needs_reclose: !current.is_noop(),
             residuals: current.residuals,
+            excluded_quantity_units: current.excluded_quantity_units,
         },
         current.basis,
         current.review_basis,
@@ -2285,6 +2377,7 @@ pub(crate) fn verify_recorded_carrying<V: Vfs + Clone>(
         YEAR_END_CLOSE_CARRYING_VERSION
             | YEAR_END_CLOSE_FUND_VERSION
             | YEAR_END_CLOSE_PARTY_VERSION
+            | YEAR_END_CLOSE_MONEY_VERSION
     ) {
         return Ok(false);
     }
@@ -2317,9 +2410,9 @@ fn format_nominal_dimension_refusal(
             let kind_name = closing_dimension_name(dim_id);
             let value_label = value_label.unwrap_or("<unknown>");
             let fix = if dim_id == PARTY_DIMENSION {
-                "prepare a YearEndClose v4 close (auto-selected when nominal legs carry party); versions 1..=3 keep their historical refusal of party dimensions".to_string()
+                "prepare a YearEndClose close of version 4 or later (auto-selected when nominal legs carry party); versions 1..=3 keep their historical refusal of party dimensions".to_string()
             } else if dim_id == FUND_DIMENSION {
-                "prepare a YearEndClose v3 or v4 close (auto-selected when nominal legs carry fund); versions 1..=2 keep their historical refusal of fund dimensions".to_string()
+                "prepare a YearEndClose close of version 3 or later (auto-selected when nominal legs carry fund); versions 1..=2 keep their historical refusal of fund dimensions".to_string()
             } else {
                 format!(
                     "dimension `{kind_name}` (id {dim_id}) has no implemented closing treatment; reverse entry {:032x} (and {other_entries} other offending entry(ies)) or use a supported dimension",

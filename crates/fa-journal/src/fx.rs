@@ -34,8 +34,9 @@ use std::collections::BTreeMap;
 use asupersync::Cx;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
-    BaseTotals, EntryClass, EntryPayload, EntryRef, EvidenceRef, FxCarryingTransferBasis, Id128,
-    LegPayload, Oid, Reader, Residual, Supersession, SupersessionKind, Writer, domain_digest,
+    BaseTotals, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef,
+    FxCarryingTransferBasis, Id128, LegPayload, Oid, Reader, Residual, Supersession,
+    SupersessionKind, Writer, domain_digest,
 };
 use fa_money::rate::{ArithmeticBudget, BudgetLimits};
 use fa_money::valuation::{LegValue, ValuationError, value_legs};
@@ -784,6 +785,169 @@ pub(crate) fn admit_fresh_claim(proposal: &EntryPayload, claim: &FxClaim) -> Res
     Ok(())
 }
 
+/// The unit `id`, if it is another currency than the book's own. Shares,
+/// commodities and hours are quantities: they carry no value.
+fn foreign_money(id: UnitId, base_unit: UnitId, units: &UnitRegistry) -> Option<&fa_money::Unit> {
+    units
+        .get(id)
+        .filter(|unit| id != base_unit && matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
+}
+
+/// The first leg in foreign money, with its unit.
+fn foreign_money_leg<'a>(
+    proposal: &EntryPayload,
+    base_unit: UnitId,
+    units: &'a UnitRegistry,
+) -> Option<(usize, &'a fa_money::Unit)> {
+    proposal.legs.iter().enumerate().find_map(|(ordinal, leg)| {
+        foreign_money(leg.amount.unit, base_unit, units).map(|unit| (ordinal, unit))
+    })
+}
+
+/// What an entry with unvalued foreign money is, for the way out its refusal
+/// names.
+#[derive(Clone, Copy)]
+pub(crate) enum Unvalued {
+    /// An entry whose author can name the rate.
+    Entered,
+    /// Built by something that has no way to name a rate yet.
+    Built(&'static str),
+    /// A correction of an earlier period, which no valuation law admits yet.
+    PriorPeriod(&'static str),
+}
+
+impl Unvalued {
+    fn of(proposal: &EntryPayload) -> Self {
+        use fa_model::entry as extension;
+        match (&proposal.origin, proposal.class) {
+            (EntryOrigin::Rule { .. }, _) => return Self::DERIVED,
+            (EntryOrigin::Schedule { .. }, _) => return Self::RECURRING,
+            (_, EntryClass::ALLOCATION) => return Self::Built("an allocation"),
+            (_, EntryClass::RESTATEMENT) => return Self::PriorPeriod("a restatement"),
+            (_, EntryClass::REVISION) => return Self::PriorPeriod("a revision"),
+            (_, EntryClass::PRIOR_PERIOD_ADJUSTMENT) => {
+                return Self::PriorPeriod("a prior-period adjustment");
+            }
+            _ => {}
+        }
+        // The asset commands need no row: they take the book's own currency only.
+        let carries = |tag: u16| proposal.extensions.iter().any(|(found, _)| *found == tag);
+        if carries(extension::EXTERNAL_SUBLEDGER_EXTENSION) {
+            Self::Built("a subledger summary")
+        } else if carries(extension::LOT_DISPOSAL_EXTENSION) {
+            Self::Built("a lot disposal")
+        } else {
+            Self::Entered
+        }
+    }
+
+    pub(crate) const DERIVED: Self = Self::Built("an entry derived by a rule");
+    pub(crate) const RECURRING: Self = Self::Built("a recurring entry");
+}
+
+/// Foreign money enters the journal with its value in the book's own currency
+/// (plan §5.2). Without it no functional report and no year-end close can read
+/// the entry, and the month may be closed by then (fa-r8zg.32), so a fresh
+/// entry is refused here, after exact recorded-outcome recognition: a repeat
+/// of an entry recorded without a value still returns it.
+///
+/// A Reversal is an exact side swap, so it cancels its target at any rate. A
+/// Migration records history whose rates the old system may not have kept. The
+/// Resolution of a hold that was recorded without a value (`hold`) posts what
+/// the hold reserved. A Reclassification has its own refusal
+/// ([`admit_fresh_reclassification`]).
+pub(crate) fn admit_fresh_unvalued(
+    proposal: &EntryPayload,
+    hold: Option<&EntryPayload>,
+    base_unit: UnitId,
+    units: &UnitRegistry,
+) -> Result<(), Refusal> {
+    if proposal.base_totals.is_some()
+        || matches!(
+            proposal.class,
+            EntryClass::REVERSAL | EntryClass::MIGRATION | EntryClass::RECLASSIFICATION
+        )
+        || hold.is_some_and(|hold| hold.base_totals.is_none())
+    {
+        return Ok(());
+    }
+    let legs = proposal.legs.iter().map(|leg| leg.amount.unit);
+    refuse_foreign_money(legs, Unvalued::of(proposal), base_unit, units)
+}
+
+/// The same refusal before a person reviews `proposal`: their approval would
+/// bind amounts that can never be recorded. Only the posting knows whether a
+/// Resolution releases a hold recorded without a value, so it decides that one.
+pub fn admit_reviewed_unvalued(
+    proposal: &EntryPayload,
+    base_unit: UnitId,
+    units: &UnitRegistry,
+) -> Result<(), Refusal> {
+    if proposal.class == EntryClass::RESOLUTION {
+        return Ok(());
+    }
+    admit_fresh_unvalued(proposal, None, base_unit, units)
+}
+
+/// Refuse the first of the legs' units that is foreign money.
+pub(crate) fn refuse_foreign_money(
+    legs: impl IntoIterator<Item = UnitId>,
+    entry: Unvalued,
+    base_unit: UnitId,
+    units: &UnitRegistry,
+) -> Result<(), Refusal> {
+    const RATE: &str = "retain the day's rate with `fa fx rate add --from-json <rate.json>`";
+    const FX: &str = r#""fx":{"law":"SpotClose","rates":["D:<oid>"]}"#;
+    let legs: Vec<_> = legs.into_iter().collect();
+    let Some((leg, unit)) = legs
+        .iter()
+        .enumerate()
+        .find_map(|(leg, id)| foreign_money(*id, base_unit, units).map(|unit| (leg, unit)))
+    else {
+        return Ok(());
+    };
+    let alone = crate::unvalued::legs_without_rate(legs, unit, (base_unit, units));
+    let own = units
+        .get(base_unit)
+        .map_or_else(|| "its own currency".into(), fa_money::Unit::spelling);
+    let foreign = unit.spelling();
+    let no_way = |built: &str| {
+        format!(
+            "leg {leg} is in {foreign}, and the book keeps its value in {own}: {built} does not take foreign amounts yet, because it cannot name the rate"
+        )
+    };
+    let (message, fix) = match entry {
+        Unvalued::Entered => (
+            format!("leg {leg} is in {foreign} and carries no value in {own}, the book's currency"),
+            format!(
+                "{RATE}, then enter the amounts again with it: `--fx-rate D:<oid>` on `fa invoice` and `fa bill`, or {FX} in the entry's intent (`--intent <entry.json>`){alone}"
+            ),
+        ),
+        Unvalued::Built(built) => (
+            no_way(built),
+            format!(
+                "enter the {foreign} amounts as an entry of their own: {RATE}, then `fa post --intent <entry.json>` with {FX}"
+            ),
+        ),
+        Unvalued::PriorPeriod(built) => (
+            no_way(built),
+            format!(
+                "correct the books on a day of an open period: retain the rate of that day with `fa fx rate add --from-json <rate.json>`, then `fa replace <entry> --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>` records an entry of this book again, and `fa post --intent <entry.json>` records what was never entered or corrects an imported entry; the new entry takes the same day as `effective_date` and {FX}{alone}"
+            ),
+        ),
+    };
+    Err(Refusal::new(
+        code::FOREIGN_UNVALUED,
+        exit::REFUSAL,
+        message,
+        "plan §5.2 (every monetary leg in another currency carries its value in the book's own currency, computed from a retained rate)",
+        fix,
+    )
+    .at("leg", leg)
+    .at("unit", foreign)
+    .at("base_unit", own))
+}
+
 /// Foreign-currency Reclassification requires the registered `CarryingTransfer`
 /// law (`FX law 12`) and its source-bound `fa:fx-carrying-transfer:v1`
 /// extension (`fa-r8zg.27`). Moving native foreign amounts alone or attempting
@@ -797,15 +961,7 @@ pub(crate) fn admit_fresh_reclassification(
     base_unit: UnitId,
     units: &UnitRegistry,
 ) -> Result<(), Refusal> {
-    let foreign = proposal.legs.iter().find_map(|leg| {
-        if leg.amount.unit == base_unit {
-            return None;
-        }
-        units
-            .get(leg.amount.unit)
-            .filter(|unit| matches!(unit.kind, fa_money::UnitKind::Currency { .. }))
-    });
-    if let Some(unit) = foreign {
+    if let Some((_, unit)) = foreign_money_leg(proposal, base_unit, units) {
         let uses_carrying_transfer = proposal
             .base_totals
             .as_ref()
@@ -1992,10 +2148,21 @@ fn compute_entity_valuations(
 
         for (f_unit, f_indices) in foreign_units {
             let Some(&doc) = by_quote.get(&f_unit) else {
-                return Err(fx_structure(format!(
+                let mut refusal = fx_structure(format!(
                     "no FxRateDocument supplied for foreign unit {}",
                     unit_code(units, f_unit)
-                )));
+                ));
+                // No rate document can name a quantity, so asking for one is
+                // no way out; the entry has to be split.
+                let quoted = rate_docs.first().and_then(|doc| units.get(doc.quote_unit));
+                if let Some(foreign) = quoted {
+                    let alone =
+                        crate::unvalued::legs_without_rate([f_unit], foreign, (base_unit, units));
+                    if !alone.is_empty() {
+                        refusal.fix = format!("split the entry{alone}");
+                    }
+                }
+                return Err(refusal);
             };
             let rate = doc.to_rate(budget)?;
             let sub_legs: Vec<LegValue> = f_indices
@@ -2280,6 +2447,160 @@ mod tests {
             tags: Vec::new(),
         };
         (spec, units, proposal)
+    }
+
+    /// The way out names what the kernel takes for this entry, so that nobody
+    /// is sent on to the next refusal: a hold is not replaced, an import and an
+    /// entry that was already taken back cannot be, and no rate values shares.
+    #[test]
+    fn the_way_out_of_an_unvalued_entry_is_one_the_kernel_takes() {
+        use crate::unvalued::{UnvaluedReading, unvalued_refusal};
+
+        const REPLACE: &str = "`fa replace ";
+        const SPLIT: &str = "(SHARE has no rate: enter the EUR amounts alone, and what moves in SHARE as another entry, shares together with their cost in USD)";
+        let (spec, units, mut sale) = carrying_close(110);
+        let eur = units.get(units.lookup("EUR").unwrap()).unwrap();
+        let share = units.lookup("SHARE").unwrap();
+        sale.class = EntryClass::ORIGINAL;
+        sale.base_totals = None;
+        for leg in &mut sale.legs {
+            leg.base_amount = None;
+        }
+        let through = sale.effective_date;
+        let mut entry = sale.seal(Vec::new(), None).unwrap();
+        let money = entry.proposal.legs.clone();
+        let mut with_shares = money.clone();
+        with_shares.extend(
+            [(Side::Debit, VId(1)), (Side::Credit, VId(2))]
+                .map(|(side, account)| LegPayload::simple(side, account, Amount::new(share, 7))),
+        );
+
+        for reading in [
+            UnvaluedReading::Report,
+            UnvaluedReading::YearEndClose { fiscal_year: 2026 },
+            UnvaluedReading::Revaluation { through },
+        ] {
+            let mut fix = |class, legs: &[LegPayload], opposite| {
+                entry.proposal.class = class;
+                entry.proposal.legs = legs.to_vec();
+                let named = (VId(3), &entry);
+                let context = (spec.base_unit, &units);
+                let refused = unvalued_refusal(reading, named, (0, eur), context, opposite);
+                assert_eq!(refused.code, code::FOREIGN_UNVALUED);
+                refused.fix
+            };
+            for (class, way) in [
+                (EntryClass::ORIGINAL, REPLACE),
+                (EntryClass::PENDING, "`fa resolve --intent "),
+                (EntryClass::MIGRATION, "into a new book"),
+            ] {
+                let alone = fix(class, &money, None);
+                assert!(alone.contains(way), "{alone}");
+                assert_eq!(alone.contains(REPLACE), way == REPLACE, "{alone}");
+                assert!(!alone.contains("SHARE"), "{alone}");
+                let mixed = fix(class, &with_shares, None);
+                assert!(mixed.contains(way) && mixed.contains(SPLIT), "{mixed}");
+            }
+            // Its one reversal is recorded, and the reading does not cover it.
+            let split = fix(EntryClass::ORIGINAL, &money, Some(VId(4)));
+            let way = match reading {
+                UnvaluedReading::Report => "choose a range that covers both",
+                UnvaluedReading::YearEndClose { .. } => "keep the books in a new book",
+                UnvaluedReading::Revaluation { .. } => "for a later period, which covers both",
+            };
+            assert!(split.contains(way) && !split.contains(REPLACE), "{split}");
+        }
+
+        let refused = |legs: &[LegPayload], entry| {
+            let moved = legs.iter().map(|leg| leg.amount.unit);
+            refuse_foreign_money(moved, entry, spec.base_unit, &units)
+                .unwrap_err()
+                .fix
+        };
+        let prior = Unvalued::PriorPeriod("a restatement");
+        for (legs, mixed) in [(&money, false), (&with_shares, true)] {
+            assert_eq!(refused(legs, Unvalued::Entered).contains(SPLIT), mixed);
+            let correction = refused(legs, prior);
+            assert_eq!(correction.contains(SPLIT), mixed, "{correction}");
+            // An imported entry has no reversal, and a forgotten one no target.
+            for step in [
+                REPLACE,
+                "`fa post --intent ",
+                "the same day as `effective_date`",
+            ] {
+                assert!(correction.contains(step), "{correction}");
+            }
+        }
+    }
+
+    /// fa-r8zg.32: which fresh entry needs a value, by its class and the kind
+    /// of its unit.
+    #[test]
+    fn only_fresh_entries_in_foreign_money_need_a_value() {
+        use EntryClass as C;
+
+        let (spec, units, valued) = carrying_close(110);
+        let mut entry = valued.clone();
+        entry.base_totals = None;
+        for leg in &mut entry.legs {
+            leg.base_amount = None;
+        }
+        let mut admitted = |class, unit: &str, hold: Option<&EntryPayload>| {
+            entry.class = class;
+            let unit = units.lookup(unit).unwrap();
+            for leg in &mut entry.legs {
+                leg.amount.unit = unit;
+            }
+            match admit_fresh_unvalued(&entry, hold, spec.base_unit, &units) {
+                Ok(()) => true,
+                Err(refused) => {
+                    assert_eq!(refused.code, code::FOREIGN_UNVALUED);
+                    false
+                }
+            }
+        };
+        // An exact side swap, history, and a class with a refusal of its own.
+        let exempt = [C::REVERSAL, C::MIGRATION, C::RECLASSIFICATION];
+        for class in [
+            C::ORIGINAL,
+            C::PENDING,
+            C::RESOLUTION,
+            C::REVERSAL,
+            C::REPLACEMENT,
+            C::RECLASSIFICATION,
+            C::ADJUSTING,
+            C::CLOSING,
+            C::ALLOCATION,
+            C::REVALUATION,
+            C::ELIMINATION,
+            C::MIGRATION,
+            C::REVISION,
+            C::RESTATEMENT,
+            C::PRIOR_PERIOD_ADJUSTMENT,
+        ] {
+            for (unit, needs_value) in [
+                ("USD", false),
+                ("EUR", true),
+                ("JPY", true),
+                ("BTC", false),
+                ("SHARE", false),
+                ("HOUR", false),
+                ("EACH", false),
+            ] {
+                assert_eq!(
+                    admitted(class, unit, None),
+                    !needs_value || exempt.contains(&class),
+                    "{class:?} in {unit}"
+                );
+            }
+        }
+        // What a hold without a value reserved can be posted; a hold with one
+        // is posted with one.
+        let mut hold = valued.clone();
+        assert!(!admitted(C::RESOLUTION, "EUR", Some(&hold)));
+        hold.base_totals = None;
+        assert!(admitted(C::RESOLUTION, "EUR", Some(&hold)));
+        assert!(admit_fresh_unvalued(&valued, None, spec.base_unit, &units).is_ok());
     }
 
     #[test]

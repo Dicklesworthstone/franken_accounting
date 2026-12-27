@@ -10,17 +10,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fa_verify::{Checkpoint, verify_state};
 
 const FIXTURE: &str = include_str!("fixtures/accumulator_v1.txt");
+const FOREIGN_MONEY: &str = include_str!("fixtures/foreign_money_v1.txt");
 
-fn vector(name: &str) -> Vec<u8> {
-    let text = FIXTURE
+fn hex_of<'a>(fixture: &'a str, name: &str) -> &'a str {
+    fixture
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .expect("named frozen vector");
+        .expect("named frozen vector")
+}
+
+fn vector_of(fixture: &str, name: &str) -> Vec<u8> {
+    let text = hex_of(fixture, name);
     assert!(text.len().is_multiple_of(2));
     (0..text.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))
         .collect()
+}
+
+fn vector(name: &str) -> Vec<u8> {
+    vector_of(FIXTURE, name)
 }
 
 fn directory(name: &str) -> PathBuf {
@@ -1489,4 +1498,90 @@ fn filing_tieout_certificate_verifies_offline() {
         assert_eq!(out.status.code(), Some(exit), "{label}: {said}");
         assert_eq!(said.contains("filing_bytes_replay"), exit == 8, "{said}");
     }
+}
+
+/// Check one report of a frozen book with the book's key and the signed
+/// receipt, for a recipient who expects the certificate `expected`.
+fn run_report(fixture: &str, name: &str, bundle: &[u8], expected: &str) -> Output {
+    let dir = directory(name);
+    let bundle = write(&dir, "report.fab", bundle);
+    let receipt = vector_of(fixture, &format!("{name}_receipt"));
+    let receipt = write(&dir, "report.receipt", &receipt);
+    run(&[
+        "report",
+        bundle.to_str().unwrap(),
+        "--key",
+        hex_of(fixture, "key"),
+        "--receipt",
+        receipt.to_str().unwrap(),
+        "--expect",
+        expected,
+        "--json",
+    ])
+}
+
+/// The statement verifies offline and prints these amounts, in cents, for the
+/// lines in the book's own currency. It answers for nothing but itself: another
+/// expected certificate, a changed byte and a missing byte are each refused.
+fn assert_statement_verifies(fixture: &str, name: &str, mode: &str, lines: &[(&str, &str)]) {
+    let bundle = vector_of(fixture, &format!("{name}_bundle"));
+    let expected = hex_of(fixture, &format!("{name}_certificate"));
+    let output = run_report(fixture, name, &bundle, expected);
+    let said = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    assert_eq!(output.status.code(), Some(0), "{name}: {said}");
+    assert!(output.stderr.is_empty(), "{name}");
+    assert!(said.contains("\"verdict\":\"verified\""), "{name}: {said}");
+    assert!(
+        said.contains(&format!("\"report_mode\":\"{mode}\"")),
+        "{name}: {said}"
+    );
+    for (code, cents) in lines {
+        let printed = said
+            .split("\"check\":\"statement_line\"")
+            .skip(1)
+            .find(|line| {
+                line.contains(&format!("\"code\":\"{code}\"")) && line.contains("\"unit\":0,")
+            })
+            .unwrap_or_else(|| panic!("{name} prints no line {code}: {said}"));
+        assert!(
+            printed.contains(&format!("\"amounts\":[\"{cents}\"]")),
+            "{name} {code}: {printed}"
+        );
+    }
+
+    let mut changed = bundle.clone();
+    changed[bundle.len() / 2] ^= 1;
+    let other = "0".repeat(64);
+    for (what, bundle, expected) in [
+        ("another certificate", bundle.as_slice(), other.as_str()),
+        ("a changed byte", changed.as_slice(), expected),
+        ("a missing byte", &bundle[..bundle.len() - 1], expected),
+    ] {
+        let output = run_report(fixture, name, bundle, expected);
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(8), "{name}, {what}: {said}");
+        assert!(
+            said.contains("\"verdict\":\"failed\""),
+            "{name}, {what}: {said}"
+        );
+    }
+}
+
+/// The book sold for 100.00 EUR at 1.10 and for 30.00 EUR at 1.20. An older
+/// program had recorded the second sale without a rate, and it was replaced.
+/// The book also bought 10 shares for 50.00 USD and counts hours. Its statement
+/// in dollars takes the replaced sale once and leaves the quantities out.
+#[test]
+fn a_functional_statement_with_a_share_lot_and_a_repaired_entry_verifies_offline() {
+    assert_statement_verifies(
+        FOREIGN_MONEY,
+        "position",
+        "functional_statement",
+        &[
+            ("assets", "14600"),
+            ("liabilities", "0"),
+            ("unclosed_revenue", "14600"),
+            ("liabilities_and_equity", "14600"),
+        ],
+    );
 }

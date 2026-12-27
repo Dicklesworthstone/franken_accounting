@@ -10,7 +10,43 @@ use fgdb_types::CommitSeq;
 #[path = "fx_law/admission.rs"]
 mod admission;
 
-fn valued_source() -> (Harness, Document, EntryRef) {
+/// Euro cents from revenue to receivables, on the accounts of
+/// [`valued_source`], without a value in dollars.
+pub(super) fn euro_sale(h: &Harness, cents: i128, key: &[u8], class: EntryClass) -> EntryPayload {
+    let euro = Amount::new(h.book.units.lookup("EUR").unwrap(), cents);
+    let leg = |side, code| LegPayload::simple(side, account_vid(h.book.book_id, code), euro);
+    h.proposal(
+        vec![leg(Side::Debit, "1288"), leg(Side::Credit, "4088")],
+        key,
+        class,
+    )
+}
+
+/// `proposal`, valued at the retained quote.
+pub(super) fn valued(h: &Harness, proposal: EntryPayload, rate: FxRateDocument) -> EntryPayload {
+    try_valued(h, proposal, rate).unwrap()
+}
+
+/// [`valued`], or why the quote cannot value it.
+pub(super) fn try_valued(
+    h: &Harness,
+    proposal: EntryPayload,
+    rate: FxRateDocument,
+) -> Result<EntryPayload, Refusal> {
+    let arithmetic = h.root.restrict::<asupersync::cx::cap::None>();
+    let mut budget = ArithmeticBudget::new(&arithmetic, BudgetLimits::uniform(100_000, 0), 4096);
+    value_proposal(
+        &mut budget,
+        proposal,
+        &fa_journal::genesis::read_book_spec(&h.db).unwrap().unwrap(),
+        &h.book.units,
+        FxLawId::SpotClose,
+        &[rate],
+    )
+}
+
+/// A book with euro accounts, the day's quote, and a sale valued at it.
+pub(super) fn valued_source() -> (Harness, Document, EntryRef) {
     let mut h = harness();
     let foreign = h.book.units.lookup("EUR").unwrap();
     let accounts = [("1288", 1, 0), ("4088", 4, 1)]
@@ -63,33 +99,8 @@ fn valued_source() -> (Harness, Document, EntryRef) {
         .document(h.book.book_id, PRINCIPAL, HUMAN_UPLOAD)
         .unwrap();
     h.add_document(&document).unwrap();
-    let proposal = h.proposal(
-        vec![
-            LegPayload::simple(
-                Side::Debit,
-                account_vid(h.book.book_id, "1288"),
-                Amount::new(foreign, 100),
-            ),
-            LegPayload::simple(
-                Side::Credit,
-                account_vid(h.book.book_id, "4088"),
-                Amount::new(foreign, 100),
-            ),
-        ],
-        b"source-bound-quote",
-        EntryClass::ORIGINAL,
-    );
-    let arithmetic = h.root.restrict::<asupersync::cx::cap::None>();
-    let mut budget = ArithmeticBudget::new(&arithmetic, BudgetLimits::uniform(100_000, 0), 4096);
-    let proposal = value_proposal(
-        &mut budget,
-        proposal,
-        &fa_journal::genesis::read_book_spec(&h.db).unwrap().unwrap(),
-        &h.book.units,
-        FxLawId::SpotClose,
-        &[rate],
-    )
-    .unwrap();
+    let sale = euro_sale(&h, 100, b"source-bound-quote", EntryClass::ORIGINAL);
+    let proposal = valued(&h, sale, rate);
     let posted = h.post(h.request(proposal, &["post"])).unwrap().entry_ref();
     assert!(verify(&h, h.db.frontier().unwrap()).is_green());
     (h, document, posted)

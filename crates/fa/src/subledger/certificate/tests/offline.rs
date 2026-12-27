@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::NativeSubledgerKind;
+use crate::foreign_money::ValuedAtPar;
 use fa_journal::{Document, PostRequest, Posted};
 use fa_model::{
     ControlPayload, Disposition, Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef,
@@ -195,6 +196,7 @@ impl Fixture {
     }
 
     fn commit(&mut self, proposal: EntryPayload) -> Posted {
+        let proposal = self.book.at_par(proposal);
         self.book
             .post(PostRequest {
                 proposal,

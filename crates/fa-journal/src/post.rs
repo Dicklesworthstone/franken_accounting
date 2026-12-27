@@ -2807,6 +2807,16 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(refusal));
         }
     };
+    // Every leg stands in an account that takes its unit: only now is a rate
+    // what a foreign leg lacks. A Resolution is judged below, against the
+    // hold it resolves.
+    if resolution.is_none()
+        && let Err(refusal) =
+            crate::fx::admit_fresh_unvalued(proposal, None, spec.base_unit, &book.units)
+    {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     if let Err(refusal) = crate::case::validate_prior_period_adjustment(
         &txn,
         db,
@@ -3789,6 +3799,15 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 return Ok(Err(refusal));
             }
             ctx.txn().checkpoint().map_err(WriteTxnError::Interrupted)?;
+        }
+        if let Err(refusal) = crate::fx::admit_fresh_unvalued(
+            proposal,
+            Some(&pending_entry.proposal),
+            spec.base_unit,
+            &book.units,
+        ) {
+            txn.abort();
+            return Ok(Err(refusal));
         }
         hold = Some(pending_entry.proposal.clone());
         hold_seq = Some(row.created_at);

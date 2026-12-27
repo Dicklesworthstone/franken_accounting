@@ -1440,6 +1440,15 @@ exit = "refusal"
 cite = "plan §7.1a, §13.2; fa-r8zg.55 (a balance is proved for a day the book's own clock record shows to be over)"
 fix = "once the day is over everywhere (12:00 UTC on the next day), run `fa sweep now`, which records the clock and carries out what is due, then `fa checkpoint create --grant witness`, and repeat the command with that checkpoint as `--state`"
 
+# ---- Foreign money without a value (fa-r8zg.32, 222) ------------------------
+[[refusal]]
+code = "FA-REF-222"
+name = "FOREIGN_UNVALUED"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §5.2 (every monetary leg in another currency carries its value in the book's own currency, computed from a retained rate)"
+fix = "retain the day's rate with `fa fx rate add --from-json <rate.json>`, then name it: `--fx-rate D:<oid>` on `fa invoice` and `fa bill`, or \"fx\":{\"law\":\"SpotClose\",\"rates\":[\"D:<oid>\"]} in the intent of `fa post`"
+
 # ---- Closing over a missing scheduled reversal (fa-r8zg.33, 216) -------------
 [[refusal]]
 code = "FA-REF-216"

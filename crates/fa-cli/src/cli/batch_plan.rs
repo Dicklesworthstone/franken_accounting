@@ -4,14 +4,16 @@ use std::collections::BTreeMap;
 
 use fa::{BatchPlan, PostIntent};
 use fa_model::{
-    ControlPayload, Disposition, Entry, EntryClass, EntryOrigin, EntryPayload, SupersessionKind,
+    ControlPayload, Disposition, Entry, EntryClass, EntryOrigin, EntryPayload, LegPayload,
+    SupersessionKind,
 };
 use fa_policy::Capability;
 use fgdb_types::VId;
 
 use super::{
     Args, Book, Condition, Ctx, Fail, Files, Json, Out, ReasonCodes, gate, hex, lineage_json, obj,
-    parse_vid, render_amount, s, side_name, usage, verify_confirm_plan, write_post_plan,
+    parse_vid, plan_dimensions_json, plan_dimensions_text, render_amount, s, side_name, usage,
+    verify_confirm_plan, write_post_plan,
 };
 
 pub(super) type PriorEntries = BTreeMap<VId, Entry>;
@@ -269,6 +271,55 @@ pub(super) fn emit_draft_members(
     Ok(())
 }
 
+/// One leg as a plan or a review of several entries shows it, with its lines
+/// for `human`. Its value in the book's own currency and the items it settles
+/// are part of what a person approves. `account` is the code, where the reader
+/// may know it.
+pub(super) fn member_leg(
+    book: &Book,
+    (ordinal, leg): (usize, &LegPayload),
+    account: Option<&str>,
+    human: &mut String,
+) -> Result<Json, Fail> {
+    let units = &book.context().units;
+    let account_vid = format!("{:032x}", leg.account_ref.0);
+    let account = account.unwrap_or(&account_vid);
+    let amount = render_amount(leg.amount, units)?;
+    let value = leg
+        .base_amount
+        .map(|value| render_amount(value, units))
+        .transpose()?;
+    human.push_str(&format!("\n  {} {account} {amount}", side_name(leg.side)));
+    if let Some(value) = value.as_ref().filter(|value| **value != amount) {
+        human.push_str(&format!(" = {value}"));
+    }
+    human.push_str(&plan_dimensions_text(&leg.dimension_set));
+    let mut settlements = Vec::new();
+    for settlement in &leg.settles {
+        let amount = render_amount(settlement.amount, units)?;
+        human.push_str(&format!(
+            "\n    applies {amount} to {:032x}:{}",
+            settlement.target.vid.0, settlement.ordinal
+        ));
+        settlements.push(obj(vec![
+            ("entry", s(format!("{:032x}", settlement.target.vid.0))),
+            ("entry_digest", s(hex(&settlement.target.entry_digest))),
+            ("ordinal", Json::Int(i128::from(settlement.ordinal))),
+            ("amount", s(amount)),
+        ]));
+    }
+    Ok(obj(vec![
+        ("ordinal", Json::Int(ordinal as i128)),
+        ("account", s(account)),
+        ("account_vid", s(&account_vid)),
+        ("side", s(side_name(leg.side))),
+        ("amount", s(amount)),
+        ("base_amount", value.map_or(Json::Null, s)),
+        ("settles", Json::Arr(settlements)),
+        ("dimensions", plan_dimensions_json(&leg.dimension_set)),
+    ]))
+}
+
 pub(crate) fn emit(
     out: &Out,
     book: &Book,
@@ -330,55 +381,8 @@ pub(crate) fn emit(
         ));
         let mut legs = Vec::new();
         for (ordinal, leg) in proposal.legs.iter().enumerate() {
-            let fallback_code = format!("{:032x}", leg.account_ref.0);
-            let code = accounts
-                .get(&leg.account_ref)
-                .map_or(fallback_code.as_str(), |a| a.code.as_str());
-            let amount = render_amount(leg.amount, &book.context().units)?;
-            human.push_str(&format!("\n  {} {} {amount}", side_name(leg.side), code));
-            let mut settlements = Vec::new();
-            for settlement in &leg.settles {
-                let amount = render_amount(settlement.amount, &book.context().units)?;
-                human.push_str(&format!(
-                    "\n    applies {amount} to {:032x}:{}",
-                    settlement.target.vid.0, settlement.ordinal
-                ));
-                settlements.push(obj(vec![
-                    ("entry", s(format!("{:032x}", settlement.target.vid.0))),
-                    ("entry_digest", s(hex(&settlement.target.entry_digest))),
-                    ("ordinal", Json::Int(i128::from(settlement.ordinal))),
-                    ("amount", s(amount)),
-                ]));
-            }
-            legs.push(obj(vec![
-                ("ordinal", Json::Int(ordinal as i128)),
-                ("account", s(code)),
-                ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
-                ("side", s(side_name(leg.side))),
-                ("amount", s(amount)),
-                (
-                    "base_amount",
-                    leg.base_amount
-                        .map(|amount| render_amount(amount, &book.context().units))
-                        .transpose()?
-                        .map_or(Json::Null, s),
-                ),
-                ("settles", Json::Arr(settlements)),
-                (
-                    "dimensions",
-                    Json::Arr(
-                        leg.dimension_set
-                            .iter()
-                            .map(|(dimension, value)| {
-                                obj(vec![
-                                    ("dimension", Json::Int(i128::from(*dimension))),
-                                    ("value", s(format!("{:032x}", value.0))),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ]));
+            let code = accounts.get(&leg.account_ref).map(|a| a.code.as_str());
+            legs.push(member_leg(book, (ordinal, leg), code, &mut human)?);
         }
         let derivation = match &proposal.origin {
             EntryOrigin::Rule {

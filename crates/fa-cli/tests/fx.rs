@@ -17,6 +17,9 @@ use fa_cli::json::{self, Json, s};
 use fa_model::Entry;
 use fgdb_types::VId;
 
+#[path = "cli_support/older_book.rs"]
+mod older_book;
+
 fn data(value: &Json) -> &Json {
     value.get("data").expect("robot data")
 }
@@ -1611,8 +1614,16 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
     assert_eq!(certified.len(), 2, "{certified:?}");
     assert_eq!(text(&certified[1], "event"), "report_certificate");
     assert_eq!(head(&f.book), before + 1);
-    let unvalued = f.file("unvalued.json", r#"{"effective_date":"2026-03-05","idempotency_key":"unvalued","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"4000","amount":"100.00 EUR"}]}"#);
-    f.post(&unvalued);
+    let unvalued = older_book::post_unvalued(
+        &f.book,
+        ("unvalued", "2026-03-05"),
+        &f.evidence,
+        None,
+        &[
+            ("debit", "1000", "100.00 EUR"),
+            ("credit", "4000", "100.00 EUR"),
+        ],
+    );
     let after = head(&f.book);
     let (status, refused) = run(
         &f.book,
@@ -1620,7 +1631,7 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
         None,
     );
     assert_ne!(status, 0, "{}", refused.render());
-    assert!(refused.render().contains("base_amount") || refused.render().contains("valuation"));
+    assert!(refused.render().contains(&unvalued), "{}", refused.render());
     assert_eq!(head(&f.book), after);
     let historical = ok(
         &f.book,
@@ -2279,14 +2290,15 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
         "a fresh process still replays v7 after a later backdated posting"
     );
 
-    post(
-        "group-unvalued",
-        "2026-03-10",
+    let unvalued = older_book::post_unvalued(
+        &f.book,
+        ("group-unvalued", "2026-03-10"),
+        &f.evidence,
+        Some("S1"),
         &[
-            ("debit", "1000", "1.00 EUR", "S1"),
-            ("credit", "4000", "1.00 EUR", "S1"),
+            ("debit", "1000", "1.00 EUR"),
+            ("credit", "4000", "1.00 EUR"),
         ],
-        None,
     );
     let before = head(&f.book);
     let refused_file = f.dir.join("unvalued-must-not-certify.cert");
@@ -2300,10 +2312,7 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
         assert_ne!(status, 0, "{refused:?}");
         assert_eq!(refused.len(), 1, "no report before the refusal");
         let refused = refused[0].render();
-        assert!(
-            refused.contains("base_amount") || refused.contains("valuation"),
-            "{refused}"
-        );
+        assert!(refused.contains(&unvalued), "{refused}");
         assert!(!refused_file.exists());
         assert_eq!(head(&f.book), before);
     }
@@ -3899,6 +3908,57 @@ fn fx_remeasure_computes_verified_temporal_remeasurement_and_entry_plan() {
     );
     assert_eq!(status, 3, "{}", err.render());
     assert!(err.render().contains("SpotClose"), "{}", err.render());
+
+    // A finer euro from February on changes nothing in January, although the
+    // bare code is by then the newer version's too.
+    ok(
+        &book,
+        &[
+            "unit",
+            "version",
+            "EUR",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-02-01",
+            "--law",
+            "ExactPowerOfTen",
+            "--key",
+            "finer-euro",
+        ],
+    );
+    let later = ok(
+        &book,
+        &[
+            "fx",
+            "remeasure",
+            "--period",
+            "FY2026-P01",
+            "--record-unit",
+            "EUR",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--non-monetary",
+            "1500=2026-01-01",
+            "--non-monetary",
+            "3000=2026-01-01",
+            "--historical-cost",
+            "5100=2026-01-01",
+            "--prior-re-source",
+            "0.00 EUR",
+        ],
+    );
+    for figure in [
+        "pre_fx_net_income",
+        "delta_remeasurement_gain_credit",
+        "remeasured_net_income",
+    ] {
+        assert_eq!(text(data(&later), figure), text(d, figure));
+    }
 }
 
 #[test]

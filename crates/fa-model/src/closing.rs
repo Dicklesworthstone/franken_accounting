@@ -23,6 +23,12 @@ pub const YEAR_END_CLOSE_FUND_VERSION: u16 = 3;
 /// dimensions close. Closing legs carry no party, leaving balance-sheet party
 /// subledgers untouched and preserving versions 1..=3 unchanged (`fa-r8zg.31`).
 pub const YEAR_END_CLOSE_PARTY_VERSION: u16 = 4;
+/// Version 4's rules for the money of the year. A leg in hours, shares or
+/// another quantity stays on its account: it has no amount in the book's
+/// currency. A leg in foreign money without its value is left out together with
+/// its exact reversal, which cancels it at any rate (`fa-r8zg.32`). Both stay
+/// part of the source commitment. Versions 1..=4 refuse such a year.
+pub const YEAR_END_CLOSE_MONEY_VERSION: u16 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YearEndCloseBasis {
@@ -65,6 +71,7 @@ impl YearEndCloseBasis {
                 | YEAR_END_CLOSE_CARRYING_VERSION
                 | YEAR_END_CLOSE_FUND_VERSION
                 | YEAR_END_CLOSE_PARTY_VERSION
+                | YEAR_END_CLOSE_MONEY_VERSION
         ) {
             return Err(r.invalid("year_end_close.version"));
         }
@@ -123,22 +130,29 @@ mod tests {
         let fund_bytes = fund.canonical_bytes().unwrap();
         assert_eq!(YearEndCloseBasis::decode(&fund_bytes).unwrap(), fund);
         assert_eq!(&bytes[16..], &fund_bytes[16..]);
-        let mut party = basis;
+        let mut party = basis.clone();
         party.version = YEAR_END_CLOSE_PARTY_VERSION;
         let party_bytes = party.canonical_bytes().unwrap();
         assert_eq!(YearEndCloseBasis::decode(&party_bytes).unwrap(), party);
         assert_eq!(&bytes[16..], &party_bytes[16..]);
+        let mut money = basis;
+        money.version = YEAR_END_CLOSE_MONEY_VERSION;
+        let money_bytes = money.canonical_bytes().unwrap();
+        assert_eq!(YearEndCloseBasis::decode(&money_bytes).unwrap(), money);
+        assert_eq!(&bytes[16..], &money_bytes[16..]);
         let mut bad_magic = bytes.clone();
         bad_magic[0] ^= 1;
         assert_eq!(
             YearEndCloseBasis::decode(&bad_magic).unwrap_err().what,
             "year_end_close.magic"
         );
-        let mut future = bytes;
-        future[14] = 5;
-        assert_eq!(
-            YearEndCloseBasis::decode(&future).unwrap_err().what,
-            "year_end_close.version"
-        );
+        let mut unknown = bytes;
+        for version in [0, 6] {
+            unknown[14] = version;
+            assert_eq!(
+                YearEndCloseBasis::decode(&unknown).unwrap_err().what,
+                "year_end_close.version"
+            );
+        }
     }
 }

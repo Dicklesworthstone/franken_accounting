@@ -197,9 +197,13 @@ pub(super) fn replay_custom_statement(
     } else {
         None
     };
-    let (report_units, report_legs) = match &valued {
-        Some((base, values)) => (std::slice::from_ref(base), values.as_slice()),
-        None => (ctx.units.as_slice(), ctx.legs.as_slice()),
+    let (report_units, report_legs, report_unvalued) = match &valued {
+        Some(valued) => (
+            std::slice::from_ref(&valued.base_unit),
+            valued.legs.as_slice(),
+            Some(&valued.unvalued),
+        ),
+        None => (ctx.units.as_slice(), ctx.legs.as_slice(), None),
     };
     let (report, output, activity) = {
         let Selection::CustomStatement(selection) = &ctx.cert.selection else {
@@ -219,6 +223,7 @@ pub(super) fn replay_custom_statement(
             &ctx.records,
             &ctx.historical.infos,
             report_legs,
+            report_unvalued,
             &ctx.historical.visible_migrations,
             &ctx.historical.resolved,
         )?;
@@ -317,9 +322,13 @@ pub(super) fn replay_custom_statement(
         } else {
             None
         };
-        let (before_units, before_legs) = match &before_valued {
-            Some((base, values)) => (std::slice::from_ref(base), values.as_slice()),
-            None => (ctx.units.as_slice(), ctx.legs.as_slice()),
+        let (before_units, before_legs, before_unvalued) = match &before_valued {
+            Some(valued) => (
+                std::slice::from_ref(&valued.base_unit),
+                valued.legs.as_slice(),
+                Some(&valued.unvalued),
+            ),
+            None => (ctx.units.as_slice(), ctx.legs.as_slice(), None),
         };
         let (before, before_output) = custom_statement::replay(
             before_selection,
@@ -332,6 +341,7 @@ pub(super) fn replay_custom_statement(
             &ctx.records,
             &before_inputs.infos,
             before_legs,
+            before_unvalued,
             &before_inputs.visible_migrations,
             &before_inputs.resolved,
         )?;
@@ -573,6 +583,7 @@ pub(super) fn replay_native_statement(
             &ctx.envelopes,
             &ctx.historical.infos,
             &ctx.legs,
+            None,
             &ctx.historical.visible_migrations,
             &ctx.historical.resolved,
         )
@@ -643,6 +654,7 @@ pub(super) fn replay_native_statement(
             &ctx.envelopes,
             &before_inputs.infos,
             &ctx.legs,
+            None,
             &before_inputs.visible_migrations,
             &before_inputs.resolved,
         )?;

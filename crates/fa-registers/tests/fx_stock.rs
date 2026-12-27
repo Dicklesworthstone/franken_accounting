@@ -25,7 +25,8 @@ use fa_registers::{
     FunctionalFoldWork, FunctionalStockCell, FunctionalStockCellKey, FunctionalStockFold,
     RegisterError, balance_as_of, fold_functional_stock, fold_period_functional,
     fold_period_functional_excluding_classes, fold_periods_functional_excluding_classes,
-    fold_periods_functional_excluding_classes_counted, verify_functional_stock,
+    fold_periods_functional_excluding_classes_counted, unvalued_foreign_entries,
+    verify_functional_stock,
 };
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::{Database, DatabaseKeys, MemVfs, WriteBatch};
@@ -33,6 +34,8 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[path = "../../fa-journal/tests/support/foreign_money.rs"]
+mod foreign_money;
 #[path = "../../fa-journal/tests/support/signed_approval.rs"]
 mod signed_approval;
 
@@ -115,7 +118,7 @@ impl Fixture {
                 account_type: kind.0,
                 normal_balance: u8::from(kind == AccountType::REVENUE),
                 is_leaf: true,
-                unit_policy: UnitPolicy::AnyCurrency,
+                unit_policy: UnitPolicy::AnyUnit,
                 parent_code: None,
                 limit: None,
             })
@@ -356,6 +359,44 @@ impl Fixture {
             ))
             .unwrap()
             .unwrap()
+    }
+
+    /// An entry in foreign money without its value, as an older book holds it.
+    fn post_unvalued(&mut self, proposal: EntryPayload) -> fa_model::EntryRef {
+        let ctx = self.ctx();
+        self.runtime
+            .block_on(foreign_money::post_unvalued(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                PostRequest {
+                    proposal,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: cap(&["post"]),
+                },
+            ))
+            .entry_ref()
+    }
+
+    /// The entry that takes `target` back exactly.
+    fn reversal_of(&self, key: &str, date: DateDay, target: fa_model::EntryRef) -> EntryPayload {
+        let (entry, _) = fa_journal::post::read_entry(&self.db, target.vid)
+            .unwrap()
+            .unwrap();
+        let mut reversal = self.proposal(key, date, self.usd, 1);
+        reversal.class = EntryClass::REVERSAL;
+        reversal.legs = entry.proposal.legs;
+        for leg in &mut reversal.legs {
+            leg.side = leg.side.flipped();
+        }
+        reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
+        reversal.supersession.push(fa_model::Supersession {
+            target,
+            kind: fa_model::SupersessionKind::Reverses,
+            reason_code: 1,
+        });
+        reversal
     }
 
     /// Fault-inject a canonical retained payload through the substrate. This
@@ -836,19 +877,40 @@ fn holds_release_at_known_at_while_posted_subvectors_obey_the_effective_cutoff()
     );
 }
 
+/// The refusal a functional report gives over foreign money without its value.
+fn unvalued_refusal(error: RegisterError) -> fa_journal::Refusal {
+    let RegisterError::Unvalued(refusal) = error else {
+        panic!("expected the refusal of an unvalued entry: {error}");
+    };
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-222", 3), "{refusal}");
+    *refusal
+}
+
 #[test]
 fn unvalued_foreign_legs_refuse_only_when_selected_and_stock_sums_are_checked() {
     let mut f = Fixture::new();
     f.post(f.proposal("base", day(2026, 1, 5), f.usd, 100));
     let original = f.stock(day(2026, 4, 30), None);
-    f.post(f.proposal("unvalued", day(2026, 3, 5), f.eur, 100));
+    // An older book may hold such an entry; the writer refuses a new one.
+    let (unvalued, _) =
+        f.append_retained_fault(f.proposal("unvalued", day(2026, 3, 5), f.eur, 100));
     let head = f.db.frontier().unwrap();
     assert_eq!(f.stock(day(2026, 1, 31), None).total_debits().unwrap(), 100);
     assert_eq!(f.stock(day(2026, 4, 30), Some(original.known_at)), original);
-    let refused = fold_functional_stock(&f.db, &f.book, day(2026, 3, 5), None).unwrap_err();
+    let refused =
+        unvalued_refusal(fold_functional_stock(&f.db, &f.book, day(2026, 3, 5), None).unwrap_err());
+    let vid = format!("{:032x}", unvalued.vid.0);
+    assert_eq!(
+        refused.message,
+        format!(
+            "entry {vid} leg 0 is in EUR and carries no value in USD, the book's currency, so no report in USD can cover it"
+        )
+    );
     assert!(
-        matches!(&refused, RegisterError::InvalidSelection(what)
-            if what.contains("`EUR`") && what.contains("--fx-rate")),
+        refused.fix.contains("fa fx rate add")
+            && refused.fix.contains(&format!("fa replace {vid} --reason"))
+            && refused.fix.contains("If its month is Locked")
+            && !refused.fix.contains("has no rate"),
         "{refused}"
     );
     assert_eq!(f.db.frontier().unwrap(), head);
@@ -892,6 +954,120 @@ fn unvalued_foreign_legs_refuse_only_when_selected_and_stock_sums_are_checked() 
         amount
     );
     assert_eq!(large.db.frontier().unwrap(), head);
+}
+
+/// How many entries at the head keep a functional report from being made, and
+/// the first of them.
+fn unvalued(f: &Fixture) -> (u64, Option<VId>) {
+    let found = unvalued_foreign_entries(&f.db, &f.book, None).unwrap();
+    assert_eq!(found.known_at, f.db.frontier().unwrap());
+    if let Some((vid, class)) = found.first {
+        let (entry, _) = fa_journal::post::read_entry(&f.db, vid).unwrap().unwrap();
+        assert_eq!(entry.proposal.class, class);
+    }
+    (found.entries, found.first.map(|(vid, _)| vid))
+}
+
+#[test]
+fn an_unvalued_entry_and_its_reversal_count_as_zero_only_together() {
+    let hex = |entry: fa_model::EntryRef| format!("{:032x}", entry.vid.0);
+    let mut f = Fixture::new();
+    f.post(f.proposal("dollars", day(2026, 1, 5), f.usd, 100));
+    assert_eq!(unvalued(&f), (0, None));
+    let sale = f.post_unvalued(f.proposal("euros", day(2026, 1, 10), f.eur, 1_000));
+    assert_eq!(unvalued(&f), (1, Some(sale.vid)));
+    let back = f.post(f.reversal_of("euros-back", day(2026, 3, 10), sale));
+    let back = back.entry_ref();
+    assert_eq!(unvalued(&f), (0, None));
+
+    // Both are in the range: they come to zero at any rate.
+    let through_march = f.stock(day(2026, 3, 31), None);
+    assert_eq!(through_march.total_debits().unwrap(), 100);
+    assert_eq!(through_march.total_credits().unwrap(), 100);
+
+    // One of them is: the refusal names it and the other.
+    let month = |f: &Fixture, period: &str| {
+        let error = fold_period_functional(&f.db, &f.book, period, None).unwrap_err();
+        unvalued_refusal(error).message
+    };
+    let january = unvalued_refusal(
+        fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None).unwrap_err(),
+    );
+    assert!(january.fix.contains("covers both"), "{january}");
+    for (message, covered, other) in [
+        (january.message, sale, back),
+        (month(&f, "FY2026-P01"), sale, back),
+        (month(&f, "FY2026-P03"), back, sale),
+    ] {
+        assert!(
+            message.starts_with(&format!("entry {} leg 0 is in EUR", hex(covered)))
+                && message.contains(&format!("entry {} is its exact opposite", hex(other))),
+            "{message}"
+        );
+    }
+    // A report over January and March together covers both.
+    let months = ["FY2026-P01", "FY2026-P03"];
+    let folds =
+        fold_periods_functional_excluding_classes(&f.db, &f.book, &months, None, &[]).unwrap();
+    let totals: Vec<_> = folds
+        .iter()
+        .map(|fold| (fold.total_debits().unwrap(), fold.total_credits().unwrap()))
+        .collect();
+    assert_eq!(totals, [(100, 100), (0, 0)]);
+
+    // Whoever takes the reversal back brings the euros back, once.
+    let again = f.post(f.reversal_of("euros-again", day(2026, 4, 10), back));
+    let again = again.entry_ref();
+    assert_eq!(unvalued(&f), (1, Some(again.vid)));
+    let april = unvalued_refusal(
+        fold_functional_stock(&f.db, &f.book, day(2026, 4, 30), None).unwrap_err(),
+    );
+    assert!(
+        april
+            .message
+            .starts_with(&format!("entry {} leg 0 is in EUR", hex(again)))
+            && april.message.ends_with("so no report in USD can cover it"),
+        "{april}"
+    );
+    assert_eq!(f.stock(day(2026, 3, 31), None).cells, through_march.cells);
+}
+
+#[test]
+fn an_unvalued_hold_keeps_a_functional_report_from_being_made_until_it_is_released() {
+    let mut f = Fixture::new();
+    let mut hold = f.proposal("euro-hold", day(2026, 1, 10), f.eur, 500);
+    hold.class = EntryClass::PENDING;
+    hold.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: None,
+        disposition: None,
+    });
+    let hold = f.post_unvalued(hold);
+    assert_eq!(unvalued(&f), (1, Some(hold.vid)));
+    let refused = unvalued_refusal(
+        fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None).unwrap_err(),
+    );
+    assert!(
+        refused.message.contains(&format!("{:032x}", hold.vid.0))
+            && refused.fix.contains("fa resolve --intent"),
+        "{refused}"
+    );
+
+    let mut void = f.proposal("release-euro-hold", day(2026, 1, 12), f.usd, 1);
+    void.class = EntryClass::RESOLUTION;
+    void.legs.clear();
+    void.unit_totals.clear();
+    void.control = Some(ControlPayload::ReservationRelease);
+    void.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: Some(hold),
+        disposition: Some(Disposition::Voids),
+    });
+    f.post(void);
+    assert_eq!(unvalued(&f), (0, None));
+    let released = f.stock(day(2026, 1, 31), None);
+    assert_eq!(released.total_debits().unwrap(), 0);
+    assert!(released.pending.is_empty());
 }
 
 #[test]
@@ -1433,6 +1609,162 @@ fn share_and_hour_legs_are_excluded_and_listed_not_refused() {
     assert_eq!(march.excluded_quantity_units.get("HOUR"), Some(&1));
 }
 
+/// fa-r8zg.32: generated months of dollars, euros at changing rates, shares,
+/// hours, and old euro sales that were taken back. Each cell is what the
+/// reference oracle works out from the amounts and the rates alone, and the
+/// dollars balance.
+#[test]
+fn generated_books_in_several_units_equal_their_hand_valued_sum() {
+    use fa_reference::fx::{
+        OracleFunctionalEntry, OracleFxLeg, OracleRateQuote, OracleRealizedLeg,
+        fold_functional_period, value_entity_legs,
+    };
+    use std::collections::BTreeMap;
+
+    const PERIOD: &str = "FY2026-P01";
+    let by_hand = |f: &Fixture, unit: UnitId, amount: i128, numerator: u128| {
+        let scale = |unit| f.book.units.get(unit).unwrap().scale;
+        let legs = [
+            ("1200", fa_reference::Side::Debit),
+            ("4000", fa_reference::Side::Credit),
+        ]
+        .map(|(code, side)| OracleFxLeg {
+            side,
+            account: account_vid(f.book.book_id, code).0,
+            unit: unit.0,
+            mantissa: amount,
+            entity: None,
+        });
+        let quote = OracleRateQuote {
+            quote_unit: f.eur.0,
+            quote_scale: scale(f.eur),
+            rate_num: numerator,
+            rate_den: 10,
+            rounding_law: "HalfEven".into(),
+        };
+        let rates = BTreeMap::from([(f.eur.0, quote)]);
+        let valued = value_entity_legs(&legs, f.usd.0, scale(f.usd), &rates).unwrap();
+        OracleFunctionalEntry {
+            period: PERIOD.into(),
+            is_pending: false,
+            is_resolved: false,
+            legs: legs
+                .into_iter()
+                .zip(valued.base_mantissas)
+                .map(|(leg, base_mantissa)| OracleRealizedLeg {
+                    side: leg.side,
+                    account: leg.account,
+                    unit: leg.unit,
+                    mantissa: leg.mantissa,
+                    base_unit: f.usd.0,
+                    base_mantissa,
+                    entity: None,
+                })
+                .collect(),
+        }
+    };
+
+    for seed in 1..=4_u64 {
+        let mut f = Fixture::new();
+        for (code, kind) in [
+            ("1300", AccountType::ASSET),
+            ("1310", AccountType::ASSET),
+            ("9010", AccountType::STATISTICAL),
+        ] {
+            f.open_quantity_account(code, kind);
+        }
+        let mut state = seed;
+        let mut draw = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let mut expected = Vec::new();
+        let mut left_out = BTreeMap::<String, u64>::new();
+        let mut entries = 0;
+        for step in 0..24 {
+            let key = format!("entry-{step}");
+            let date = u8::try_from(1 + draw(15)).unwrap();
+            let amount = i128::from(100 + draw(99_900));
+            entries += 1;
+            match draw(5) {
+                0 => {
+                    f.post(f.proposal(&key, day(2026, 1, date), f.usd, amount));
+                    expected.push(by_hand(&f, f.usd, amount, 10));
+                }
+                1 | 2 => {
+                    let numerator = u128::from(5 + draw(20));
+                    let date = day(2026, 1, date);
+                    let rate = f.rate(date, numerator, &key);
+                    f.post(f.valued(f.proposal(&key, date, f.eur, amount), &rate));
+                    expected.push(by_hand(&f, f.eur, amount, numerator));
+                }
+                3 if draw(2) == 0 => {
+                    f.post(f.share_transfer(&key, day(2026, 1, date), amount));
+                    *left_out.entry("SHARE".into()).or_default() += 2;
+                }
+                3 => {
+                    let mut sheet = f.proposal(&key, day(2026, 1, date), f.usd, amount);
+                    sheet.legs.push(f.hours(amount));
+                    sheet.unit_totals = EntryPayload::fold_unit_totals(&sheet.legs).unwrap();
+                    f.post(sheet);
+                    expected.push(by_hand(&f, f.usd, amount, 10));
+                    *left_out.entry("HOUR".into()).or_default() += 1;
+                }
+                _ => {
+                    let sale = f.proposal(&key, day(2026, 1, date), f.eur, amount);
+                    let sale = f.post_unvalued(sale);
+                    let back = format!("{key}-back");
+                    f.post(f.reversal_of(&back, day(2026, 1, date + 15), sale));
+                    entries += 1;
+                }
+            }
+        }
+
+        let oracle: BTreeMap<_, _> = fold_functional_period(&expected, f.usd.0, PERIOD)
+            .unwrap()
+            .into_iter()
+            .map(|((account, _, _, _), sums)| (account, sums))
+            .collect();
+        let sum: i128 = oracle.values().map(|(debits, _, _)| debits).sum();
+        let stock = f.stock(day(2026, 1, 31), None);
+        let cells: BTreeMap<_, _> = stock
+            .cells
+            .iter()
+            .map(|cell| {
+                assert_eq!(cell.key.unit_id, f.usd.0);
+                let sums = (cell.debits, cell.credits, cell.entry_count);
+                (cell.key.account.0, sums)
+            })
+            .collect();
+        assert_eq!(cells, oracle, "seed {seed}");
+        let month = fold_period_functional(&f.db, &f.book, PERIOD, None).unwrap();
+        for (debits, credits, counted, excluded) in [
+            (
+                stock.total_debits().unwrap(),
+                stock.total_credits().unwrap(),
+                stock.entries,
+                &stock.excluded_quantity_units,
+            ),
+            (
+                month.total_debits().unwrap(),
+                month.total_credits().unwrap(),
+                month.entries,
+                &month.excluded_quantity_units,
+            ),
+        ] {
+            assert_eq!((debits, credits), (sum, sum), "seed {seed}");
+            assert_eq!((counted, excluded), (entries, &left_out), "seed {seed}");
+        }
+        // Every kind of entry was drawn.
+        assert!(
+            sum > 0 && left_out.len() == 2 && entries > 24,
+            "seed {seed}"
+        );
+    }
+}
+
 /// fa-bgsy: period activity over two periods whose maintained cells are each
 /// in range but sum past i128 refolds literally, as the trial balance does,
 /// so the refusal names the retained source entry instead of a bare overflow.
@@ -1651,9 +1983,13 @@ fn historical_book_spec_and_claim_verification_preserve_the_selected_coordinate(
     f.runtime
         .block_on(f.db.write(&ctx.commit(), batch))
         .unwrap();
-    let refused = fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None).unwrap_err();
+    let refused = unvalued_refusal(
+        fold_functional_stock(&f.db, &f.book, day(2026, 1, 31), None).unwrap_err(),
+    );
     assert!(
-        matches!(&refused, RegisterError::InvalidSelection(what) if what.contains("`USD`")),
+        refused
+            .message
+            .contains("is in USD and carries no value in EUR"),
         "under the damaged base unit the dollars are unvalued foreign money: {refused}"
     );
     assert_eq!(f.stock(day(2026, 1, 31), Some(original.known_at)), original);

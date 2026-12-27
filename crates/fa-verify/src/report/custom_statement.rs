@@ -13,7 +13,9 @@ pub use activation::VerifiedCustomActivation;
 use presentation::PresentationSpec;
 pub use presentation::{PresentedStatementLine, VerifiedPresentedStatement};
 
-use super::{MAX_REPORT_BUNDLE_BYTES, ReportError, failed, metadata, statement, strings};
+use super::{
+    MAX_REPORT_BUNDLE_BYTES, ReportError, failed, functional, metadata, statement, strings,
+};
 use crate::blake3::hash_parts;
 use crate::codec::{Reader, Writer};
 use crate::envelope::{LeafEnvelope, Leg};
@@ -119,6 +121,7 @@ pub(super) fn replay(
     records: &[(usize, &[u8])],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     legs: &[Vec<Leg>],
+    unvalued: Option<&functional::Unvalued>,
     visible_migrations: &BTreeSet<u64>,
     resolved: &BTreeSet<usize>,
 ) -> Result<(VerifiedCustomStatement, Vec<u8>), ReportError> {
@@ -158,6 +161,7 @@ pub(super) fn replay(
         envelopes,
         infos,
         legs,
+        unvalued,
         visible_migrations,
         resolved,
     )?;

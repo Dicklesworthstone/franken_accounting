@@ -285,13 +285,7 @@ fn outstanding_sources_must_be_unique_posted_cash_in_the_exact_account_unit_and_
                     disposition: None,
                 });
             }
-            "unit" => {
-                let eur = h.book.units.lookup("EUR").unwrap();
-                for leg in &mut proposal.legs {
-                    leg.amount.unit = eur;
-                }
-                proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
-            }
+            "unit" => proposal = h.in_euros(proposal),
             _ => {}
         }
         let entry = post_request(&mut h, proposal, cap(OWNER))

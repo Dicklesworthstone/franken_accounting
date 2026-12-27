@@ -531,6 +531,7 @@ pub(super) fn replay(
         source.envelopes,
         source.infos,
         source.legs,
+        None,
         source.visible_migrations,
         source.resolved,
     )?;

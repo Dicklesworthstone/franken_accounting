@@ -1340,8 +1340,8 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
 /// closing versions: backed by the single `ALL_DIMENSION_CLOSING_RULES` table
 /// (plan §7.5, `fa-r8zg.31`). A year-end close or an FX revaluation transfers
 /// an account's net per unit and entity and carries no analytic value.
-/// YearEndClose v3/v4 instead preserve fund balance per fund; v4 additionally
-/// closes party with its nominal account.
+/// YearEndClose v3 and later instead preserve fund balance per fund; v4 and
+/// later additionally close party with its nominal account.
 #[must_use]
 pub fn closes_with_account(id: u32) -> bool {
     matches!(

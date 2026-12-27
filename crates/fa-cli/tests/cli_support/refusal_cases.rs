@@ -579,7 +579,17 @@ pub const CASES: &[Case] = &[
                 ],
             ))
         },
-        steps: &[("FA-REF-003", Apply::FieldChange)],
+        // Accounts that take euros are not enough: the book is in dollars, so
+        // the entry needs the day's rate as well.
+        steps: &[
+            ("FA-REF-003", Apply::FieldChange),
+            (
+                "FA-REF-222",
+                Apply::Judgment(
+                    "the day's rate is a document the preparer retains; no mechanical fix can invent it (fx_stock.rs every_command_that_builds_an_entry_values_foreign_amounts_or_refuses_them_early runs the way out)",
+                ),
+            ),
+        ],
     },
     Case {
         name: "missing-entity",

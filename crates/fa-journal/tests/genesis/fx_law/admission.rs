@@ -1134,7 +1134,7 @@ fn a_foreign_reclassification_cannot_omit_its_functional_carrying_value() {
             Some(Amount::new(h.usd, 110))
         );
         if !valued {
-            // The historical native-only posting subset still exists; it
+            // An older book may hold foreign money without its value; that
             // does not authorize a foreign reclassification without its law.
             let mut unvalued = source.proposal.clone();
             unvalued.idempotency_key = b"native-only-source".to_vec();
@@ -1142,7 +1142,7 @@ fn a_foreign_reclassification_cannot_omit_its_functional_carrying_value() {
             for leg in &mut unvalued.legs {
                 leg.base_amount = None;
             }
-            target = h.post(h.request(unvalued, &["post"])).unwrap().entry_ref();
+            target = recorded_unvalued(&mut h, unvalued);
         }
         let proposal = native_foreign_reclassification(&h, target, b"unvalued-reclass");
         let head = h.db.frontier().unwrap();

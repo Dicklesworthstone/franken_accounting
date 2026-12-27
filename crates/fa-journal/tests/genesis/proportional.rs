@@ -52,7 +52,9 @@ fn cash_period(h: &Harness, period: &str) -> LimitCell {
 #[test]
 fn proportional_post_follows_the_registered_law_with_explicit_residual() {
     let mut h = harness();
-    let eur = h.book.units.lookup("EUR").unwrap();
+    // A quantity: a hold in a foreign currency carries its value in the book's
+    // currency, and this law divides native amounts only.
+    let btc = h.book.units.lookup("BTC").unwrap();
     let accounts =
         [("1290", 1, 0), ("4090", 4, 1)].map(|(code, account_type, normal_balance)| AccountSpec {
             code: code.into(),
@@ -60,13 +62,13 @@ fn proportional_post_follows_the_registered_law_with_explicit_residual() {
             account_type,
             normal_balance,
             is_leaf: true,
-            unit_policy: UnitPolicy::Single(eur),
+            unit_policy: UnitPolicy::Single(btc),
             parent_code: None,
             limit: None,
         });
     let ctx = h.ctx();
     let description = h
-        .proposal(vec![], b"proportional-eur-chart", EntryClass::ORIGINAL)
+        .proposal(vec![], b"proportional-btc-chart", EntryClass::ORIGINAL)
         .description;
     let day = h.day();
     h.runtime
@@ -77,7 +79,7 @@ fn proportional_post_follows_the_registered_law_with_explicit_residual() {
             &accounts,
             PRINCIPAL,
             day,
-            b"proportional-eur-chart",
+            b"proportional-btc-chart",
             description,
             &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
         ))
@@ -88,17 +90,17 @@ fn proportional_post_follows_the_registered_law_with_explicit_residual() {
         LegPayload::simple(
             Side::Debit,
             account_vid(h.book.book_id, "1290"),
-            Amount::new(eur, 101),
+            Amount::new(btc, 101),
         ),
         LegPayload::simple(
             Side::Credit,
             account_vid(h.book.book_id, "4090"),
-            Amount::new(eur, 50),
+            Amount::new(btc, 50),
         ),
         LegPayload::simple(
             Side::Credit,
             account_vid(h.book.book_id, "4090"),
-            Amount::new(eur, 51),
+            Amount::new(btc, 51),
         ),
     ]);
     let held = h.pending(legs, b"proportional-two-units");
@@ -107,8 +109,8 @@ fn proportional_post_follows_the_registered_law_with_explicit_residual() {
         .unwrap()
         .entry_ref();
     let prepared = prepare(&h, &held, "0.37").unwrap();
-    // Independent exact arithmetic: USD target 3700, EUR target 37.
-    // EUR credit floors are 18,18; the 51-cent source has the larger remainder.
+    // Independent exact arithmetic: USD target 3700, BTC target 37.
+    // BTC credit floors are 18,18; the 51-unit source has the larger remainder.
     assert_eq!(prepared.source_ordinals, [0, 1, 2, 3, 4, 5]);
     assert_eq!(
         prepared

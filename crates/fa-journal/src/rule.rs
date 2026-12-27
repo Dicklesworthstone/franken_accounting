@@ -2777,6 +2777,25 @@ fn validate_rule_dependencies(
     )))
 }
 
+/// A rule has no way to name a rate yet, so every entry it derived in foreign
+/// money would be refused (fa-r8zg.32). It is refused before it is in force.
+/// The book's own currency is fixed at its creation.
+fn refuse_foreign_legs<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    rule: &CompiledRule,
+) -> Outcome<()> {
+    let base_unit = crate::genesis::read_book_spec(db)?
+        .ok_or_else(|| corrupt("the book root has no spec"))?
+        .base_unit;
+    Ok(crate::fx::refuse_foreign_money(
+        rule.legs().iter().map(|leg| leg.unit),
+        crate::fx::Unvalued::DERIVED,
+        base_unit,
+        &book.units,
+    ))
+}
+
 /// Authority before any read (doctrine 8): the `PolicyControl`
 /// `ActivateRule` row's preparer op, held by the acting principal for this
 /// book and current at the head.
@@ -2892,6 +2911,9 @@ pub fn plan_rule_activation_until<V: Vfs + Clone>(
         effective_from,
         effective_until,
     )? {
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = refuse_foreign_legs(db, book, &version.rule)? {
         return Ok(Err(refusal));
     }
     if plan.proposal(book).validate().is_err() {
@@ -3132,6 +3154,10 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
         plan.effective_from,
         plan.effective_until,
     )? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = refuse_foreign_legs(db, book, &version.rule)? {
         txn.abort();
         return Ok(Err(refusal));
     }

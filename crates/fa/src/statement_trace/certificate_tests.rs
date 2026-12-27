@@ -146,7 +146,8 @@ fn augmenting_a_saved_comparison_preserves_both_original_endpoint_certificates()
             PRINCIPAL,
             &cap(&["read", "produce"]),
             &diff.certificate,
-            2,
+            // The two entries and the retained rate of the second one.
+            3,
         )
         .unwrap()
         .unwrap();
@@ -181,7 +182,7 @@ fn augmenting_a_saved_comparison_preserves_both_original_endpoint_certificates()
                 PRINCIPAL,
                 &cap(&["read", "produce"]),
                 &diff.certificate,
-                1
+                2
             )
             .unwrap()
             .is_err()

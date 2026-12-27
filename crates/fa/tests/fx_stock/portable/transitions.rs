@@ -270,7 +270,8 @@ fn valued_pending_exports_keep_old_holds_and_release_them_across_periods() {
     assert_eq!(book_head(&fixture.book), head);
 }
 
-fn reverse_valued(
+/// Reverse `target`; the reversal inherits its value, or that it has none.
+pub(super) fn reverse_valued(
     fixture: &mut Fixture,
     target: EntryRef,
     key: &[u8],

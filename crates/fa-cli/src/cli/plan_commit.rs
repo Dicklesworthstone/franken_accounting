@@ -917,25 +917,13 @@ pub(super) fn emit_replacement_plan(
             member.certificate().period
         ));
         for (ordinal, leg) in proposal.legs.iter().enumerate() {
-            let fallback_code = format!("{:032x}", leg.account_ref.0);
-            let code = accounts
-                .get(&leg.account_ref)
-                .map_or(fallback_code.as_str(), |a| a.code.as_str());
-            let amount = render_amount(leg.amount, &book.context().units)?;
-            human.push_str(&format!(
-                "\n  {} {} {amount}{}",
-                side_name(leg.side),
+            let code = accounts.get(&leg.account_ref).map(|a| a.code.as_str());
+            legs.push(batch_plan::member_leg(
+                book,
+                (ordinal, leg),
                 code,
-                plan_dimensions_text(&leg.dimension_set)
-            ));
-            legs.push(obj(vec![
-                ("ordinal", Json::Int(ordinal as i128)),
-                ("account", s(code)),
-                ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
-                ("side", s(side_name(leg.side))),
-                ("amount", s(amount)),
-                ("dimensions", plan_dimensions_json(&leg.dimension_set)),
-            ]));
+                &mut human,
+            )?);
         }
         members.push(obj(vec![
             ("class", s(proposal.class.name().unwrap_or("?"))),

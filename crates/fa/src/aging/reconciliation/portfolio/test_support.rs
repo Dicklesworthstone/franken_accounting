@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::foreign_money::ValuedAtParAsync;
 use crate::{BookKeys, Entropy};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
@@ -185,41 +186,35 @@ impl Harness {
                 amount: Amount::new(unit, amount),
             });
         }
-        self.publish(key, date, EntryClass::ORIGINAL, legs, Vec::new())
+        let proposal = self.proposal(key, date, legs);
+        let cx = self.cx();
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
+        self.try_post(proposal).unwrap()
     }
-    /// Reverse `target`, the `accounts` posting of `amount` in `unit`: its
-    /// legs in their order, each side exchanged.
-    pub(super) fn reverse(
-        &mut self,
-        key: &str,
-        date: &str,
-        unit: UnitId,
-        accounts: (&str, &str),
-        amount: i128,
-        target: EntryRef,
-    ) -> EntryRef {
-        let legs = vec![
-            LegPayload::simple(Side::Credit, self.id(accounts.0), Amount::new(unit, amount)),
-            LegPayload::simple(Side::Debit, self.id(accounts.1), Amount::new(unit, amount)),
-        ];
-        let reverses = Supersession {
+    /// Reverse `target`: its legs in their order, each side exchanged, with
+    /// the value and the evidence it was recorded with.
+    pub(super) fn reverse(&mut self, key: &str, date: &str, target: EntryRef) -> EntryRef {
+        let (entry, _) = self
+            .book
+            .read_entry(&self.cx(), target.vid)
+            .unwrap()
+            .unwrap();
+        let mut legs = entry.proposal.legs;
+        for leg in &mut legs {
+            leg.side = match leg.side {
+                Side::Debit => Side::Credit,
+                Side::Credit => Side::Debit,
+            };
+        }
+        let mut proposal = self.proposal(key, date, legs);
+        proposal.class = EntryClass::REVERSAL;
+        proposal.base_totals = entry.proposal.base_totals;
+        proposal.evidence = entry.proposal.evidence;
+        proposal.supersession = vec![Supersession {
             kind: SupersessionKind::Reverses,
             target,
             reason_code: 1,
-        };
-        self.publish(key, date, EntryClass::REVERSAL, legs, vec![reverses])
-    }
-    fn publish(
-        &mut self,
-        key: &str,
-        date: &str,
-        class: EntryClass,
-        legs: Vec<LegPayload>,
-        supersession: Vec<Supersession>,
-    ) -> EntryRef {
-        let mut proposal = self.proposal(key, date, legs);
-        proposal.class = class;
-        proposal.supersession = supersession;
+        }];
         self.try_post(proposal).unwrap()
     }
     pub(super) fn proposal(&self, key: &str, date: &str, legs: Vec<LegPayload>) -> EntryPayload {

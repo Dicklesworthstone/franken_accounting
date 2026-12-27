@@ -16,9 +16,12 @@
 //! Dimension reports project only after this complete validation. Their
 //! authenticated descendant identities bind the fold, and original leg
 //! ordinals survive projection even when its displayed cells are one-sided.
+//! Quantities have no amount here. Foreign money recorded without its value
+//! is left out only together with its exact reversal.
 
 pub(super) mod arithmetic;
 mod calendar;
+mod unvalued;
 mod valuation;
 
 use super::{
@@ -31,6 +34,7 @@ use crate::envelope::{LeafEnvelope, Leg};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use arithmetic::convert_magnitude;
+pub(super) use unvalued::Unvalued;
 pub(super) use valuation::{MAX_RATE_BYTES, MAX_RATES};
 pub(crate) use valuation::{RateTerms, law_oid, rate_terms};
 pub(super) const MAX_BOOK_BYTES: usize = 1024 * 1024;
@@ -433,9 +437,17 @@ fn contribution(
     previous
 }
 
+struct Sources {
+    spec: BookParameters,
+    checked: BTreeMap<usize, valuation::CheckedEntry>,
+    unvalued: Unvalued,
+}
+
 /// Validate the entire retained valuation prefix before any report selection.
 /// An unsupported or forged entry outside a displayed column cannot escape
 /// the functional accounting predicate by choosing a narrower report.
+/// Foreign money without its value is no forgery: only a total that covers
+/// it is refused, by [`Unvalued::admit`].
 #[allow(clippy::too_many_arguments)]
 fn sources(
     cert: &Certificate<'_>,
@@ -448,7 +460,7 @@ fn sources(
     legs: &[Vec<Leg>],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
-) -> Result<(BookParameters, BTreeMap<usize, valuation::CheckedEntry>), ReportError> {
+) -> Result<Sources, ReportError> {
     // The outer verifier reconstructs the retained TimeEvidence brackets from
     // the complete observation frontier before replay. Valuation still reads
     // only the monetary prefix at cert.known_at, not that later frontier.
@@ -499,7 +511,7 @@ fn sources(
             ));
         }
     }
-    let checked = valuation::verify_history(
+    let (checked, unvalued) = valuation::verify_history(
         cert.known_at,
         &spec,
         registry,
@@ -511,7 +523,18 @@ fn sources(
         infos,
         migration_activations,
     )?;
-    Ok((spec, checked))
+    Ok(Sources {
+        spec,
+        checked,
+        unvalued,
+    })
+}
+
+/// Each entry's amounts in the book's currency by leg, and the entries whose
+/// foreign money has none: a total over those has to be admitted first.
+pub(super) struct ConsolidationAmounts {
+    pub(super) by_entry: BTreeMap<usize, Vec<Option<i128>>>,
+    pub(super) unvalued: Unvalued,
 }
 
 /// Validate every retained valuation before consolidation selects its stock
@@ -530,8 +553,10 @@ pub(super) fn consolidation_amounts(
     legs: &[Vec<Leg>],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
-) -> Result<BTreeMap<usize, Vec<Option<i128>>>, ReportError> {
-    let (_, checked) = sources(
+) -> Result<ConsolidationAmounts, ReportError> {
+    let Sources {
+        checked, unvalued, ..
+    } = sources(
         cert,
         registry,
         book_bytes,
@@ -543,10 +568,21 @@ pub(super) fn consolidation_amounts(
         infos,
         migration_activations,
     )?;
-    Ok(checked
-        .into_iter()
-        .map(|(index, entry)| (index, entry.amounts))
-        .collect())
+    Ok(ConsolidationAmounts {
+        by_entry: checked
+            .into_iter()
+            .map(|(index, entry)| (index, entry.amounts))
+            .collect(),
+        unvalued,
+    })
+}
+
+/// A statement's source in the book's currency: each entry's amounts at its
+/// own position, and the entries whose foreign money has none.
+pub(super) struct ValuedLegs {
+    pub(super) base_unit: u32,
+    pub(super) legs: Vec<Vec<Leg>>,
+    pub(super) unvalued: Unvalued,
 }
 
 /// Reproduce every retained valuation before a statement selects its columns.
@@ -566,8 +602,12 @@ pub(super) fn statement_legs(
     legs: &[Vec<Leg>],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
-) -> Result<(u32, Vec<Vec<Leg>>), ReportError> {
-    let (spec, checked) = sources(
+) -> Result<ValuedLegs, ReportError> {
+    let Sources {
+        spec,
+        checked,
+        unvalued,
+    } = sources(
         cert,
         registry,
         book_bytes,
@@ -609,7 +649,11 @@ pub(super) fn statement_legs(
             })
             .collect();
     }
-    Ok((spec.base, valued_legs))
+    Ok(ValuedLegs {
+        base_unit: spec.base,
+        legs: valued_legs,
+        unvalued,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,7 +672,7 @@ pub(super) fn replay_statement(
     visible_migrations: &BTreeSet<u64>,
     migration_activations: &BTreeMap<u64, u64>,
 ) -> Result<(VerifiedFunctionalStatement, Vec<u8>), ReportError> {
-    let (base_unit, valued_legs) = statement_legs(
+    let valued = statement_legs(
         cert,
         registry,
         book_bytes,
@@ -645,11 +689,12 @@ pub(super) fn replay_statement(
         &cert.book,
         &cert.branch,
         cert.known_at,
-        &[base_unit],
+        &[valued.base_unit],
         schema,
         envelopes,
         infos,
-        &valued_legs,
+        &valued.legs,
+        Some(&valued.unvalued),
         visible_migrations,
         resolved,
     )?;
@@ -666,7 +711,7 @@ pub(super) fn replay_statement(
     }
     Ok((
         VerifiedFunctionalStatement {
-            base_unit,
+            base_unit: valued.base_unit,
             statement,
             book_parameters_source: BOOK_PARAMETERS_SOURCE,
         },
@@ -699,7 +744,11 @@ pub(super) fn replay(
             "functional trial balances require a nonempty period selection",
         ));
     }
-    let (spec, checked) = sources(
+    let Sources {
+        spec,
+        checked,
+        unvalued,
+    } = sources(
         cert,
         registry,
         book_bytes,
@@ -751,6 +800,7 @@ pub(super) fn replay(
         BTreeMap::new()
     };
     let mut source = Writer::default();
+    let mut covered = Vec::new();
     for index in indices {
         if legs[index].is_empty() {
             continue;
@@ -789,6 +839,10 @@ pub(super) fn replay(
             if !mask.iter().any(|selected| *selected) {
                 continue;
             }
+        }
+        // A released hold adds nothing to the report, valued or not.
+        if envelope.class != 2 || !releases.contains_key(&index) {
+            covered.push(index);
         }
         let seq = envelope.commit_seq;
         let entry = &checked[&index];
@@ -893,6 +947,7 @@ pub(super) fn replay(
                 .ok_or_else(|| failed("functional_arithmetic", "posted entry count overflow"))?;
         }
     }
+    unvalued.admit(covered)?;
     let (fold, fold_digest) = if let Some(through) = through {
         let mut w = Writer::default();
         w.bytes(book_bytes)

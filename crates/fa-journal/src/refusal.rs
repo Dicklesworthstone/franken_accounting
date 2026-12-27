@@ -653,6 +653,10 @@ pub mod code {
     /// depreciation, or out-of-order lifecycle reversal (plan §6.3, §8.5;
     /// bead fa-r8zg.40).
     pub const ASSET_LIFECYCLE: &str = "FA-REF-219";
+    /// A leg in another currency carries no value in the book's own currency,
+    /// so no functional report and no year-end close could read the entry
+    /// (plan §5.2; bead fa-r8zg.32).
+    pub const FOREIGN_UNVALUED: &str = "FA-REF-222";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).

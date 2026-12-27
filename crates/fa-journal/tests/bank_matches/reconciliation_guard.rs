@@ -309,12 +309,8 @@ fn a_multi_currency_cash_close_protects_only_its_attested_currency() {
     let mut h = Harness::with_currency_policy(None, None, true);
     let (import, _, _) = confirmed_source(&mut h);
     let recorded = close(&mut h, import.clone());
-    let eur = h.book.units.lookup("EUR").unwrap();
-    let mut other_currency = h.entry_payload(&[500], "EUR receipt", b"guard-eur");
-    for leg in &mut other_currency.legs {
-        leg.amount.unit = eur;
-    }
-    other_currency.unit_totals = EntryPayload::fold_unit_totals(&other_currency.legs).unwrap();
+    let receipt = h.entry_payload(&[500], "EUR receipt", b"guard-eur");
+    let other_currency = h.in_euros(receipt);
     let posted = post_request(
         &mut h,
         request(

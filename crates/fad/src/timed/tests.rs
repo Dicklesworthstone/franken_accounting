@@ -23,6 +23,8 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 use fgdb_types::VId;
 
+#[path = "../../../fa-journal/tests/support/foreign_money.rs"]
+mod foreign_money;
 #[path = "../../../fa/tests/support/signed_approval.rs"]
 mod signed_approval;
 use signed_approval::ApproveWithKeyAsync;
@@ -280,6 +282,54 @@ async fn fixture_with_unit_policy(root: &Cx, seed: u8, unit_policy: UnitPolicy) 
         },
         vfs,
     }
+}
+
+/// A book whose March entry is in euros and carries no value in dollars. Only
+/// an older book holds one, so it is written beneath the closed facade.
+async fn older_foreign_fixture(root: &Cx, seed: u8) -> Fixture {
+    let Fixture { book, request, vfs } =
+        fixture_with_unit_policy(root, seed, UnitPolicy::AnyUnit).await;
+    let cx = PurposeContexts::narrow_runtime_root(root);
+    let context = book.context().clone();
+    drop(book);
+    let mut foreign = request.clone();
+    let eur = context.units.lookup("EUR").unwrap();
+    for leg in &mut foreign.proposal.legs {
+        leg.amount.unit = eur;
+    }
+    foreign.proposal.unit_totals = EntryPayload::fold_unit_totals(&foreign.proposal.legs).unwrap();
+    let commit = cx.commit();
+    let directory = fa_journal::blob::DurableDirectory::open_existing(
+        &commit,
+        vfs.clone(),
+        Path::new("./timed-book"),
+    )
+    .await
+    .unwrap();
+    let mut db = fgdb::Database::open_with_vfs(
+        &commit,
+        vfs.clone(),
+        directory.path().join("store"),
+        fgdb::DatabaseKeys::new(
+            [seed; 32],
+            fgdb_types::ids::DatabaseSecurityNamespaceId([seed + 1; 32]),
+            [seed + 2; 32],
+        ),
+    )
+    .await
+    .unwrap();
+    foreign_money::post_unvalued(&mut db, &cx, &context, foreign).await;
+    drop(db);
+    let book = AsyncBook::open_with_vfs(
+        &cx,
+        vfs.clone(),
+        Path::new("timed-book"),
+        BookKeys::for_development(seed),
+        Entropy::deterministic(u64::from(seed) + 1),
+    )
+    .await
+    .unwrap();
+    Fixture { book, request, vfs }
 }
 
 async fn valued_foreign_fixture(root: &Cx, seed: u8) -> Fixture {
@@ -1955,16 +2005,8 @@ fn an_unvalued_foreign_period_does_not_block_native_or_other_functional_periods(
     use registers::MeasureSelection;
 
     lab(191, |root| async move {
-        let mut fixture = fixture_with_unit_policy(&root, 191, UnitPolicy::AnyCurrency).await;
+        let mut fixture = older_foreign_fixture(&root, 191).await;
         let cx = PurposeContexts::narrow_runtime_root(&root);
-        let mut foreign = fixture.request.clone();
-        let eur = fixture.book.context().units.lookup("EUR").unwrap();
-        for leg in &mut foreign.proposal.legs {
-            leg.amount.unit = eur;
-        }
-        foreign.proposal.unit_totals =
-            EntryPayload::fold_unit_totals(&foreign.proposal.legs).unwrap();
-        fixture.book.post(&cx, foreign).await.unwrap().unwrap();
         let mut april = fixture.request.clone();
         april.proposal.idempotency_key = b"unaffected-april".to_vec();
         april.proposal.effective_date = DateDay::from_ymd(2026, 4, 15).unwrap();
@@ -1997,7 +2039,7 @@ fn an_unvalued_foreign_period_does_not_block_native_or_other_functional_periods(
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("without a functional base_amount")
+                .contains("carries no value in USD")
         );
         assert!(periods[2].last_success.is_some() && periods[2].error.is_none());
         assert!(periods[3].last_success.is_some() && periods[3].error.is_none());

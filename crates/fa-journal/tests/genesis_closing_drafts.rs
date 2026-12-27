@@ -22,6 +22,9 @@ mod rule_draft_admission_tests;
 #[path = "genesis/scheduled_admission.rs"]
 mod scheduled_admission_tests;
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+
 /// `fa-r8zg.31`: closing versions 1, 2, and 3 keep their exact semantics and
 /// continue verifying alongside version 4 (which closes party-tagged nominal
 /// legs with their account while preserving funds); accounts requiring `party`
@@ -614,6 +617,7 @@ fn closing_versions_one_to_three_still_verify_beside_version_four() {
                 other_dimensions: vec![],
             },
         ],
+        unvalued: vec![],
     };
     let oracle = compute_year_end_close(&oracle_in).unwrap();
     assert_eq!(oracle.version, OracleClosingVersion::V4PartyClosing);
@@ -681,4 +685,260 @@ fn closing_versions_one_to_three_still_verify_beside_version_four() {
     assert_eq!(kernel_legs, oracle_legs);
     assert_eq!(oracle.functional_debits, Int::from_u128(9_850));
     assert_eq!(oracle.functional_credits, Int::from_u128(9_850));
+}
+
+/// `fa-r8zg.32`: closing version 5. Shares on an expense account are no money:
+/// the close names them and moves nothing. A euro sale without a rate keeps the
+/// year open until the same year takes it back, and again once the reversal is
+/// itself reversed. Kernel and `fa-reference` agree at every step.
+#[test]
+fn a_year_closes_its_money_and_names_shares_and_a_euro_sale_it_took_back() {
+    use std::collections::BTreeMap;
+
+    use fa_journal::closing::{YearEndCloseRequest, prepare_year_end_close};
+    use fa_journal::refusal::code;
+    use fa_model::closing::{YEAR_END_CLOSE_MONEY_VERSION, YEAR_END_CLOSE_PARTY_VERSION};
+    use fa_model::entry::YEAR_END_CLOSE_EXTENSION;
+    use fa_model::{AccountType, EntryClass, LegPayload, account_vid};
+    use fa_policy::Capability;
+    use fa_reference::Int;
+    use fa_reference::closing::{
+        OracleClosingAccount, OracleClosingInput, OracleClosingLeg, OracleClosingUnvalued,
+        OracleClosingVersion, compute_year_end_close,
+    };
+
+    let (mut h, equity) = year_end_close_fixture();
+    let eur = h.book.units.lookup("EUR").unwrap();
+    let share = h.book.units.lookup("SHARE").unwrap();
+    let account = |code: &str, name: &str, kind: AccountType, normal_balance: u8| AccountSpec {
+        code: code.into(),
+        name: name.into(),
+        account_type: kind.0,
+        normal_balance,
+        is_leaf: true,
+        unit_policy: UnitPolicy::AnyUnit,
+        parent_code: None,
+        limit: None,
+    };
+    let ctx = h.ctx();
+    let description = h.statement("Install accounts open to any unit", 211);
+    h.runtime
+        .block_on(install_chart(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &[
+                account("1225", "Held abroad", AccountType::ASSET, 0),
+                account("4025", "Sales abroad", AccountType::REVENUE, 1),
+                account("6100", "Share awards", AccountType::EXPENSE, 0),
+            ],
+            PRINCIPAL,
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            b"any-unit-chart",
+            description,
+            &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+    let vid = |code: &str| account_vid(h.book.book_id, code);
+    let (held, sales, awards) = (vid("1225"), vid("4025"), vid("6100"));
+    let cap = Capability::embedded(PRINCIPAL, &["read", "post", "close"]).unwrap();
+    let prepare = |h: &Harness| {
+        let request = YearEndCloseRequest {
+            fiscal_year: 2026,
+            closing_period: "FY2026-CLOSE".into(),
+        };
+        prepare_year_end_close(&h.db, &h.ctx(), &h.book, &cap, &request).unwrap()
+    };
+    let refused = |h: &Harness, named: VId| {
+        let refusal = prepare(h).unwrap_err();
+        assert_eq!(refusal.code, code::FOREIGN_UNVALUED, "{refusal}");
+        let what = format!("entry {:032x} leg 1 is in EUR", named.0);
+        assert!(
+            refusal.message.contains(&what) && refusal.message.contains("FY2026 cannot be closed"),
+            "{refusal}"
+        );
+    };
+
+    // The same year for the oracle: entries by number instead of by identity.
+    let oracle_leg = |code: &str, unit: &str, is_debit: bool, native: u128| OracleClosingLeg {
+        account: code.into(),
+        unit: unit.into(),
+        is_currency: unit != "SHARE",
+        is_debit,
+        native: Int::from_u128(native),
+        base: None,
+        entity: None,
+        fund: None,
+        party: None,
+        analytic_dimensions: vec![],
+        other_dimensions: vec![],
+    };
+    let oracle_account = |code: &str, is_flow: bool, is_equity: bool| {
+        let row = OracleClosingAccount {
+            code: code.into(),
+            is_flow,
+            is_equity,
+            is_leaf: true,
+            promoted: false,
+            active_at_year_end: true,
+        };
+        (code.to_string(), row)
+    };
+    let oracle_sale = |entry: u64, reverses: Option<u64>| {
+        let turned = entry.is_multiple_of(2);
+        OracleClosingUnvalued {
+            entry,
+            reverses,
+            legs: vec![
+                oracle_leg("1225", "EUR", !turned, 3_000),
+                oracle_leg("4025", "EUR", turned, 3_000),
+            ],
+        }
+    };
+    let mut year = OracleClosingInput {
+        version: None,
+        base_unit: "USD".into(),
+        entities: vec![],
+        routes: BTreeMap::from([
+            ("4000".into(), "3000".into()),
+            ("6000".into(), "3000".into()),
+        ]),
+        has_foreign_route: false,
+        accounts: BTreeMap::from([
+            oracle_account("1200", false, false),
+            oracle_account("1225", false, false),
+            oracle_account("3000", false, true),
+            oracle_account("4000", true, false),
+            oracle_account("4025", true, false),
+            oracle_account("6100", true, false),
+        ]),
+        legs: vec![
+            oracle_leg("1200", "USD", true, 50_000),
+            oracle_leg("4000", "USD", false, 50_000),
+            oracle_leg("6100", "SHARE", true, 7),
+            oracle_leg("1225", "SHARE", false, 7),
+        ],
+        unvalued: vec![oracle_sale(1, None)],
+    };
+
+    h.post(h.request(h.invoice(50_000, b"dollar-sale"), &["post"]))
+        .unwrap();
+    let shares = vec![
+        LegPayload::simple(Side::Debit, awards, Amount::new(share, 7)),
+        LegPayload::simple(Side::Credit, held, Amount::new(share, 7)),
+    ];
+    h.post(h.request(
+        h.proposal(shares, b"share-award", EntryClass::ORIGINAL),
+        &["post"],
+    ))
+    .unwrap();
+    let euros = vec![
+        LegPayload::simple(Side::Debit, held, Amount::new(eur, 3_000)),
+        LegPayload::simple(Side::Credit, sales, Amount::new(eur, 3_000)),
+    ];
+    let sale = h.request(
+        h.proposal(euros, b"euro-sale", EntryClass::ORIGINAL),
+        &["post"],
+    );
+    let ctx = h.ctx();
+    let sale = h
+        .runtime
+        .block_on(foreign_money::post_unvalued(&mut h.db, &ctx, &h.book, sale))
+        .entry_ref();
+    refused(&h, sale.vid);
+    assert!(compute_year_end_close(&year).is_err());
+
+    let back = h
+        .post(h.request(h.reversal_of_entry(sale, b"euro-sale-back"), &["post"]))
+        .unwrap()
+        .entry_ref();
+    year.unvalued.push(oracle_sale(2, Some(1)));
+    let prepared = prepare(&h).unwrap();
+    let oracle = compute_year_end_close(&year).unwrap();
+    assert_eq!(prepared.basis().version, YEAR_END_CLOSE_MONEY_VERSION);
+    assert_eq!(oracle.version, OracleClosingVersion::V5MoneyOnly);
+    assert_eq!(
+        prepared.excluded_quantity_units(),
+        &BTreeMap::from([("SHARE".to_string(), 1)])
+    );
+    assert_eq!(
+        prepared.excluded_quantity_units(),
+        &oracle.excluded_quantity_units
+    );
+    // Neither the shares nor the euros need a closing destination.
+    let closed_accounts: Vec<_> = prepared.residuals().iter().map(|row| row.account).collect();
+    assert_eq!(closed_accounts, [h.revenue]);
+    let mut kernel_legs: Vec<_> = prepared
+        .legs()
+        .iter()
+        .map(|leg| {
+            let code = if leg.account_ref == equity {
+                "3000"
+            } else if leg.account_ref == h.revenue {
+                "4000"
+            } else {
+                panic!("unexpected account {:?}", leg.account_ref)
+            };
+            assert_eq!(leg.amount.unit, h.usd);
+            assert_eq!(leg.base_amount, Some(leg.amount));
+            (
+                code.to_string(),
+                leg.side == Side::Debit,
+                leg.amount.mantissa,
+            )
+        })
+        .collect();
+    kernel_legs.sort();
+    let mut oracle_legs: Vec<_> = oracle
+        .legs
+        .iter()
+        .map(|leg| {
+            assert_eq!(leg.base.as_ref(), Some(&leg.native));
+            (
+                leg.account.clone(),
+                leg.is_debit,
+                leg.native.to_i128().unwrap(),
+            )
+        })
+        .collect();
+    oracle_legs.sort();
+    assert_eq!(kernel_legs, oracle_legs);
+
+    // Version 4 never closed over either of them.
+    let proposal = year_end_close_proposal(&h, &prepared, b"money-close");
+    let mut older = prepared.basis().clone();
+    older.version = YEAR_END_CLOSE_PARTY_VERSION;
+    let mut older_proposal = proposal.clone();
+    older_proposal.extensions = vec![(YEAR_END_CLOSE_EXTENSION, older.canonical_bytes().unwrap())];
+    let head = h.db.frontier().unwrap();
+    h.post_plan(h.request(older_proposal, &["read", "post", "close"]))
+        .unwrap_err();
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let closed = h
+        .post(h.request(proposal, &["read", "post", "close"]))
+        .unwrap()
+        .recorded_at();
+    assert_eq!(year_end_close_net(&h, h.revenue, closed), 0);
+    let verified = year_end_close_verify(&h, None);
+    assert!(
+        verified.is_green() && !verified.needs_reclose,
+        "{verified:?}"
+    );
+    assert_eq!(
+        verified.excluded_quantity_units,
+        BTreeMap::from([("SHARE".to_string(), 1)])
+    );
+
+    // Whoever takes the reversal back brings the euros back into the year. The
+    // close that was recorded before stays what it was.
+    let again = h
+        .post(h.request(h.reversal_of_entry(back, b"euro-sale-again"), &["post"]))
+        .unwrap()
+        .entry_ref();
+    year.unvalued.push(oracle_sale(3, Some(2)));
+    refused(&h, again.vid);
+    assert!(compute_year_end_close(&year).is_err());
+    assert!(year_end_close_verify(&h, Some(closed)).is_green());
 }

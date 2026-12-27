@@ -17,6 +17,7 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::{MemVfs, WriteBatch, WriteMismatchPolicy};
 use fgdb_types::CanonicalScalar;
 
+use crate::foreign_money::ValuedAtParAsync;
 use crate::{BookKeys, Entropy};
 
 const BOOK: Id128 = Id128([0x59; 16]);
@@ -218,6 +219,7 @@ impl Harness {
             extensions: Vec::new(),
             tags: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,

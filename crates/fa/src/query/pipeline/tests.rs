@@ -1,3 +1,4 @@
+use crate::foreign_money::ValuedAtPar;
 use crate::query::{QUERY_CERTIFICATE_FORMAT_V2, QueryCell, QueryCertificate, QueryRows, code};
 use crate::{Book, BookKeys, Entropy};
 use fa_journal::{AccountSpec, BookSpec, Capability, Document, PostRequest, Refusal, UnitPolicy};
@@ -173,6 +174,7 @@ impl Fixture {
     }
 
     pub(crate) fn post(&mut self, proposal: EntryPayload) -> EntryRef {
+        let proposal = self.book.at_par(proposal);
         self.book
             .post(PostRequest {
                 proposal,

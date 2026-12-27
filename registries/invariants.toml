@@ -141,7 +141,7 @@ enforcement = "Substrate immutability (FG-INV-13) plus FrankenAccounting's secur
 [[invariant]]
 id = "FA-INV-03"
 name = "Period law"
-statement = "**Period law.** A period-scoped entry's effective date and special-period discriminator resolve to exactly one permitted period; book-scoped controls follow their registered authority/SoD row without a posting period; the entry's class is admissible for that period's state under the registered matrix and the principal's capability; period transitions occur only through journaled `PeriodControl` entries with the required approvals; `Locked` admits only case-bound restatement classes, case-bound recloses, and reservation releases; the period-state read is a retained point-read witness validated by the substrate's commit-time certifier (first-committer-wins today, SSI when `fgdb-txn` lands) so a transition and a post cannot both commit against stale state; after the latest `Closing` entry of a fiscal year the nominal accounts fold to zero at that known-at (`nominal-zero`)."
+statement = "**Period law.** A period-scoped entry's effective date and special-period discriminator resolve to exactly one permitted period; book-scoped controls follow their registered authority/SoD row without a posting period; the entry's class is admissible for that period's state under the registered matrix and the principal's capability; period transitions occur only through journaled `PeriodControl` entries with the required approvals; `Locked` admits only case-bound restatement classes, case-bound recloses, and reservation releases; the period-state read is a retained point-read witness validated by the substrate's commit-time certifier (first-committer-wins today, SSI when `fgdb-txn` lands) so a transition and a post cannot both commit against stale state; after the latest `Closing` entry of a fiscal year the money on the nominal accounts folds to zero at that known-at; quantities, which have no value, stay and are named (`nominal-zero`)."
 enforcement = "Generated exhaustive matrix test; conflict oracle over post-vs-close interleavings in both orders under DPOR; reference differential; `fa verify close`; Lean lane for the state machine's reachability."
 
 [[invariant]]
@@ -470,7 +470,7 @@ waiver = "forbidden"
 invariant = "FA-INV-03"
 id = "nominal-zero"
 status = "live"
-statement = "After the latest Closing entry of a fiscal year the nominal accounts fold to zero at that known-at."
+statement = "After the latest Closing entry of a fiscal year the money on the nominal accounts folds to zero at that known-at; quantities, which have no value, stay and are named."
 evidence_class = "invariant"
 checker_strength = "negative_fixture"
 first_gate = "G2"

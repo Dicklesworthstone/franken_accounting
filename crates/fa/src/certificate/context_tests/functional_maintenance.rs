@@ -525,9 +525,8 @@ fn a_later_base_unit_rewrite_cannot_reinterpret_cached_functional_cells() {
     // Dollars are now foreign money, and no leg says what they are worth in euros.
     let refolded = fa_registers::fold_period_functional(&h.book.db, h.book.context(), PERIOD, None);
     assert!(
-        matches!(&refolded, Err(fa_registers::RegisterError::InvalidSelection(message))
-            if message.contains("foreign monetary unit `USD`")
-                && message.contains("without a functional base_amount")),
+        matches!(&refolded, Err(fa_registers::RegisterError::Unvalued(refusal))
+            if refusal.message.contains("is in USD and carries no value in EUR")),
         "{refolded:?}"
     );
     assert_eq!(served(&h, original_at).unwrap().fold, expected);

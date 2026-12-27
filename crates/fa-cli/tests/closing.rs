@@ -21,6 +21,8 @@ mod draft_review;
 mod equity_certificate;
 #[path = "closing/functional.rs"]
 mod functional;
+#[path = "cli_support/older_book.rs"]
+mod older_book;
 #[path = "cli_support/signing_key.rs"]
 mod signing_key;
 #[path = "closing/xbrl.rs"]

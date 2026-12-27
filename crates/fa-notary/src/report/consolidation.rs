@@ -120,8 +120,7 @@ pub(super) fn profile(
 /// Native v6/v14 carries six registries and no Rate documents. Functional v7/v15 adds
 /// the FX registry and every authenticated Rate document its retained values
 /// consume. Both use major 3's BookSpec/rate closure; no new certificate format,
-/// rewritten output or inferred group membership is introduced. `units` is the
-/// book's unit table at known-at.
+/// rewritten output or inferred group membership is introduced.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble(
     journal: &Journal,
@@ -130,7 +129,6 @@ pub fn assemble(
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
     registries: &[(String, Vec<u8>)],
-    units: &fa_money::UnitRegistry,
     book_spec: &[u8],
     rates: &[(Oid, Vec<u8>)],
 ) -> Outcome<Bundle> {
@@ -195,7 +193,7 @@ pub fn assemble(
         )));
     }
     if profile.valued {
-        if let Err(refusal) = functional::validate(journal, known_at, units, book_spec, rates)? {
+        if let Err(refusal) = functional::validate(journal, known_at, book_spec, rates)? {
             return Ok(Err(refusal));
         }
     } else if !rates.is_empty() {
@@ -438,7 +436,6 @@ mod tests {
                     CommitSeq(9),
                     &crate::migration_balance::MigrationInputs::default(),
                     &registries,
-                    &fa_money::UnitRegistry::with_defaults(),
                     &spec,
                     &[],
                 )

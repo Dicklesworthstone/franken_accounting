@@ -975,11 +975,7 @@ fn functional_company_statements_keep_carrying_values_rounding_and_cold_replay()
 #[test]
 fn functional_company_statement_refuses_unvalued_sources_before_certificate_retention() {
     let fixture = Fixture::new();
-    let source = fixture.file("unvalued-company.json", r#"{"effective_date":"2026-02-05","idempotency_key":"unvalued-company","legs":[{"side":"debit","account":"1200","amount":"10.00 EUR"},{"side":"credit","account":"4000","amount":"10.00 EUR"}]}"#);
-    ok(
-        &fixture.book,
-        &["post", "--intent", &source, "--evidence", &fixture.evidence],
-    );
+    fixture.post_unvalued("unvalued-company", "2026-02-05", "10.00");
     activate_layout(
         &fixture,
         "income-statement",

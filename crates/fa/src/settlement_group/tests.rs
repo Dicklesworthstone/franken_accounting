@@ -390,13 +390,16 @@ fn fixture() -> (Harness, EntryRef, EntryRef, SettlementGroupRequest) {
 fn foreign_currency_application_in_a_group_is_refused_without_its_carrying_basis() {
     let mut h = Harness::new();
     let eur = UnitRegistry::embedded().unwrap().lookup("EUR").unwrap();
-    let bill = h.post(h.proposal(
+    // The bill carries its value (FA-REF-222); the group names no basis.
+    let bill = h.proposal(
         "eur-bill",
         vec![
             leg(Side::Debit, "cash", eur, 70),
             leg(Side::Credit, "payable", eur, 70),
         ],
-    ));
+    );
+    let bill = h.value(bill, FxLawId::SpotClose, 1, 1);
+    let bill = h.post(bill);
     let request = SettlementGroupRequest {
         proposal: h.proposal(
             "eur-group",

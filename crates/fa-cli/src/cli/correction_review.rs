@@ -211,6 +211,7 @@ pub(super) fn finish(
     )
     .map_err(|error| usage(format!("correction replacement: {error}"), EXAMPLE))?;
     if args.switch("--review-only") || args.flag("--review-out").is_some() {
+        crate::fx::admit_reviewed(book, replacement.proposal())?;
         let review = ReplacementReview::new(reversal, replacement)
             .map_err(|error| usage(format!("cannot retain correction review: {error}"), EXAMPLE))?;
         return emit(out, book, files, args, &review, &capability);
@@ -344,20 +345,8 @@ fn emit(
             .iter()
             .enumerate()
             .map(|(ordinal, leg)| {
-                let fallback_code = format!("{:032x}", leg.account_ref.0);
-                let account = accounts
-                    .get(&leg.account_ref)
-                    .map_or(fallback_code.as_str(), String::as_str);
-                let amount = render_amount(leg.amount, &book.context().units)?;
-                human.push_str(&format!("\n  {} {account} {amount}", side_name(leg.side)));
-                Ok(obj(vec![
-                    ("ordinal", Json::Int(ordinal as i128)),
-                    ("account", s(account)),
-                    ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
-                    ("side", s(side_name(leg.side))),
-                    ("amount", s(amount)),
-                    ("dimensions", plan_dimensions_json(&leg.dimension_set)),
-                ]))
+                let account = accounts.get(&leg.account_ref).map(String::as_str);
+                batch_plan::member_leg(book, (ordinal, leg), account, &mut human)
             })
             .collect::<Result<Vec<_>, Fail>>()?;
         members.push(obj(vec![

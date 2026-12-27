@@ -21,6 +21,10 @@ use crate::refusal::{Refusal, code, exit};
 
 pub use fa_model::entry::{PROPORTIONAL_POST_EXTENSION, PROPORTIONAL_POST_SCHEMA_MINOR};
 
+/// How to post part of a hold in foreign money: neither a share nor an amount
+/// of it says what the part is worth on the day it is posted.
+pub const VALUED_HOLD_FIX: &str = r#"post the part with `fa resolve --intent <resolution.json>`: `"disposition":"posts"`, the amounts of the part in `legs`, and `"fx":{"law":"SpotClose","rates":["D:<oid>"]}` with the rate of the day it is posted"#;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedProportionalPost {
     pub legs: Vec<LegPayload>,
@@ -59,9 +63,11 @@ pub fn prepare_proportional_post(
         ));
     }
     if hold.base_totals.is_some() || hold.legs.iter().any(|leg| leg.base_amount.is_some()) {
-        return Err(refusal(
+        let mut refused = refusal(
             "a base-valued hold requires an explicit valued resolution; the native proportional law cannot invent or copy a new FX valuation",
-        ));
+        );
+        refused.fix = VALUED_HOLD_FIX.into();
+        return Err(refused);
     }
     if hold.legs.iter().any(|leg| {
         units

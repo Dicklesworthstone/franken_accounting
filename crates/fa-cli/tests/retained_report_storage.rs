@@ -17,6 +17,10 @@ use fa_money::{Amount, Side, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "../../fa/tests/support/foreign_money.rs"]
+mod foreign_money;
+use foreign_money::ValuedAtPar;
+
 const BOOK_ID: Id128 = Id128([0xd1; 16]);
 const PRINCIPAL: VId = VId(1);
 const PERIOD: &str = "FY2026-P01";
@@ -239,6 +243,7 @@ fn post_cash_movement(book: &mut Book, n: u32, unit: &str, amount: i128, side: S
         extensions: Vec::new(),
         tags: Vec::new(),
     };
+    let proposal = book.at_par(proposal);
     book.post(PostRequest {
         proposal,
         approvals: Vec::new(),

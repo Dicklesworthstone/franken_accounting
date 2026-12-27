@@ -1211,6 +1211,128 @@ fn cancellation_stops_unminted_backlog_and_is_a_journaled_idempotent_lineage() {
     assert!(verify_schedules(&h.db, &h.book).unwrap().is_green());
 }
 
+/// fa-r8zg.32: a schedule cannot name the rate of a day to come, so every
+/// occurrence in foreign money would be refused. The schedule is. One that an
+/// older book already holds is still answered, and it stops nothing but
+/// itself.
+#[test]
+fn a_recurring_entry_in_foreign_money_is_refused_when_it_is_planned() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let euro = h.book.units.lookup("EUR").unwrap();
+    let accounts = [("6088", 5), ("1288", 1)].map(|(code, account_type)| AccountSpec {
+        code: code.into(),
+        name: code.into(),
+        account_type,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(euro),
+        parent_code: None,
+        limit: None,
+    });
+    let (ctx, day) = (h.ctx(), h.day());
+    let description = h.statement("Euro accounts", 94);
+    h.runtime
+        .block_on(install_chart(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &accounts,
+            PRINCIPAL,
+            day,
+            b"recurring-euro-chart",
+            description,
+            &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+    let mut rent = spec(&h, "euro-rent", "2026-03-20", "2026-03-20");
+    for (leg, account) in rent.template.legs.iter_mut().zip(&accounts) {
+        leg.account_ref = account_vid(h.book.book_id, &account.code);
+        leg.amount.unit = euro;
+    }
+    rent.template.unit_totals = EntryPayload::fold_unit_totals(&rent.template.legs).unwrap();
+
+    let cap = capability();
+    let head = h.db.frontier().unwrap();
+    let refused = plan_recurring(&h.db, &h.ctx(), &h.book, &cap, rent.clone())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (refused.code, refused.exit),
+        (code::FOREIGN_UNVALUED, exit::REFUSAL),
+        "{refused}"
+    );
+    for word in ["leg 0", "EUR", "USD", "a recurring entry"] {
+        assert!(refused.message.contains(word), "{refused}");
+    }
+    assert!(
+        refused.fix.contains("`fa post --intent <entry.json>`"),
+        "{refused}"
+    );
+
+    // The same schedule as an older kernel planned it. Nothing new starts from
+    // the old plan either, approved or not.
+    let mut older = h.book.clone();
+    older.units = foreign_money::as_quantities(&h.book.units, h.usd);
+    let planned = plan_recurring(&h.db, &h.ctx(), &older, &cap, rent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.db.frontier().unwrap(), head, "a plan records nothing");
+    let approval = h.approve_transition(planned.proposal_digest().unwrap());
+    let refused = create(&mut h, planned.clone(), &cap, vec![approval]).unwrap_err();
+    assert_eq!(refused.code, code::FOREIGN_UNVALUED, "{refused}");
+
+    // Recorded by the older kernel, it is answered when it is asked for again.
+    let recorded = h
+        .runtime
+        .block_on(create_recurring(
+            &mut h.db,
+            &ctx,
+            &older,
+            &cap,
+            planned.clone(),
+            vec![approval],
+        ))
+        .unwrap()
+        .unwrap();
+    let again = create(&mut h, planned, &cap, vec![approval]).unwrap();
+    assert!(again.already_recorded);
+    assert_eq!(again.control_entry, recorded.control_entry);
+
+    // Whoever looks at the schedules learns before the day that it cannot post
+    // and what ends it.
+    let end =
+        "end the schedule with `fa schedule recurring cancel 'euro-rent' --reason <why>`, then ";
+    let waits = |h: &Harness| {
+        let rows = recurring_schedules(&h.db, &h.ctx(), &h.book, &cap)
+            .unwrap()
+            .unwrap();
+        let euro = rows
+            .into_iter()
+            .find(|row| row.name == "euro-rent")
+            .unwrap();
+        euro.blocked
+    };
+    let blocked = waits(&h).unwrap();
+    assert_eq!(blocked.code, code::FOREIGN_UNVALUED, "{blocked}");
+    assert!(blocked.fix.starts_with(end), "{blocked}");
+
+    // Its occurrence waits with the reason; the dollar rent is posted.
+    let dollars = spec(&h, "rent", "2026-03-20", "2026-03-20");
+    approved(&mut h, dollars, &cap);
+    tick_on(&mut h, "2026-03-31");
+    let swept = sweep(&mut h, 8).unwrap();
+    assert_eq!(swept.posted.len(), 1);
+    assert_eq!(swept.blocked.len(), 1);
+    assert_eq!(swept.blocked[0].name, "euro-rent");
+    assert_eq!(swept.blocked[0].refusal.code, code::FOREIGN_UNVALUED);
+    assert!(swept.blocked[0].refusal.fix.starts_with(end));
+
+    // Once it is ended, it blocks nothing.
+    cancel(&mut h, "euro-rent");
+    assert_eq!(waits(&h), None);
+}
+
 #[test]
 fn closed_due_schedule_remains_blocked_without_starving_an_open_schedule() {
     let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);

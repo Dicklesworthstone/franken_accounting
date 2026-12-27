@@ -9,8 +9,8 @@
 mod items;
 
 use super::{
-    BookParameters, LeafEnvelope, Leg, ParsedEntry, Rate, Reader, ReportError, failed, framed_hash,
-    law_oid, metadata, registry, settlement,
+    BookParameters, LeafEnvelope, Leg, ParsedEntry, Rate, Reader, ReportError, Unvalued, failed,
+    framed_hash, law_oid, metadata, registry, settlement,
 };
 use crate::codec::Writer;
 use crate::envelope::proposal_after_legs;
@@ -247,6 +247,7 @@ pub(super) struct Prepared<'a> {
     infos: &'a BTreeMap<usize, metadata::EntryInfo<'a>>,
     legs: &'a [Vec<Leg>],
     parsed: &'a BTreeMap<usize, ParsedEntry>,
+    unvalued: &'a Unvalued,
     activations: &'a BTreeMap<u64, u64>,
     bases: BTreeMap<usize, Basis>,
     order: Vec<usize>,
@@ -623,21 +624,35 @@ impl Prepared<'_> {
             bind_account(&mut source, id, account, &schema);
         }
         let (mut exposure, mut carrying, mut adjustment) = (0i128, 0i128, 0i128);
-        for &previous in &self.order {
+        let standing: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .take_while(|previous| self.envelopes[*previous].commit_seq <= at)
+            .filter(|previous| {
+                let envelope = &self.envelopes[*previous];
+                envelope.class != 2
+                    && envelope.class < 16
+                    && (envelope.class != 12
+                        || self
+                            .activations
+                            .get(&(*previous as u64))
+                            .is_some_and(|seq| *seq <= at))
+            })
+            .collect();
+        let through = |previous: usize| {
+            self.envelopes[previous]
+                .effective_day
+                .is_some_and(|date| date <= basis.date)
+        };
+        let cancelled = self.unvalued.cancelled(
+            standing
+                .iter()
+                .copied()
+                .filter(|previous| through(*previous)),
+        );
+        for previous in standing {
             let envelope = &self.envelopes[previous];
-            if envelope.commit_seq > at {
-                break;
-            }
-            if envelope.class == 2
-                || envelope.class >= 16
-                || envelope.class == 12
-                    && self
-                        .activations
-                        .get(&(previous as u64))
-                        .is_none_or(|seq| *seq > at)
-            {
-                continue;
-            }
             if self.legs[previous]
                 .iter()
                 .any(|leg| leg.account == route.valuation)
@@ -657,7 +672,7 @@ impl Prepared<'_> {
                     )?;
                 }
             }
-            if envelope.effective_day.is_none_or(|date| date > basis.date) {
+            if !through(previous) {
                 continue;
             }
             for (ordinal, leg) in self.legs[previous].iter().enumerate() {
@@ -689,11 +704,15 @@ impl Prepared<'_> {
                     Ok(())
                 };
                 if leg.account == basis.source {
-                    if leg.unit != native
-                        || self.parsed[&previous].details[ordinal]
-                            .base_amount
-                            .is_none()
-                    {
+                    let valued = self.parsed[&previous].details[ordinal]
+                        .base_amount
+                        .is_some();
+                    // Bound into the source, but no exposure: its exact
+                    // opposite is effective by the closing date too.
+                    if !valued && cancelled.contains(&previous) {
+                        continue;
+                    }
+                    if leg.unit != native || !valued {
                         return Err(invalid(
                             "foreign source lacks its retained functional valuation",
                         ));
@@ -741,6 +760,7 @@ impl Prepared<'_> {
                 route,
                 native,
                 [exposure, carrying, adjustment, target],
+                &cancelled,
                 carrying_history,
             );
         }
@@ -764,6 +784,7 @@ pub(super) fn prepare<'a>(
     infos: &'a BTreeMap<usize, metadata::EntryInfo<'a>>,
     legs: &'a [Vec<Leg>],
     parsed: &'a BTreeMap<usize, ParsedEntry>,
+    unvalued: &'a Unvalued,
     activations: &'a BTreeMap<u64, u64>,
 ) -> Result<Prepared<'a>, ReportError> {
     let mut bases = BTreeMap::new();
@@ -798,6 +819,7 @@ pub(super) fn prepare<'a>(
         infos,
         legs,
         parsed,
+        unvalued,
         activations,
         bases,
         order,

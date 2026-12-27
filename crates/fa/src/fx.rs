@@ -1274,7 +1274,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Functional-currency activity in one period at one retained prefix.
     /// This is activity, not cumulative stock or a replay certificate. It
     /// folds committed base valuations, keeps pending holds separate, and
-    /// refuses unvalued foreign legs. It does not assert that source Rate
+    /// refuses foreign money without a value unless the period also holds the
+    /// entry's exact reversal. It does not assert that source Rate
     /// bytes remain disclosed or currently available to this reporting reader.
     /// Current whole-book Read authority precedes all history observation.
     pub async fn functional_period_activity(

@@ -43,6 +43,9 @@ use crate::genesis::{BookContext, BookSpec, UnitPolicy};
 use crate::op_witness::vertices_at;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{AccountRow, PeriodRow, ScalarReads, book_root, bytes};
+use crate::unvalued::{
+    UnvaluedPairs, UnvaluedReading, has_unvalued_foreign_money, unvalued_refusal,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FxRevaluationRequest {
@@ -1152,6 +1155,8 @@ fn observe_using<V: Vfs + Clone>(
         })),
     };
     let mut has_retained_adjustments = false;
+    // Those that hold foreign money without its value, whatever their date.
+    let mut unvalued_entries = Vec::new();
     for candidate in candidates {
         cx.query()
             .checkpoint()
@@ -1180,6 +1185,9 @@ fn observe_using<V: Vfs + Clone>(
             || !crate::migration::visible_at(db, &entry, at, &mut runs)?
         {
             continue;
+        }
+        if has_unvalued_foreign_money(&spec, &book.units, &entry) {
+            unvalued_entries.push((vid, entry.clone().into_owned(), recorded_at));
         }
         if revaluation_touches_valuation.unwrap_or_else(|| {
             entry
@@ -1274,6 +1282,13 @@ fn observe_using<V: Vfs + Clone>(
         }
     }
     entries.sort_by_key(|(recorded_at, vid, _)| (*recorded_at, *vid));
+    unvalued_entries.sort_by_key(|(vid, _, recorded_at)| (*recorded_at, *vid));
+    let covered: Vec<(VId, &Entry)> = unvalued_entries
+        .iter()
+        .filter(|(_, entry, _)| entry.proposal.effective_date <= date)
+        .map(|(vid, entry, _)| (*vid, entry))
+        .collect();
+    let unvalued = UnvaluedPairs::of(&spec, &book.units, &covered, &unvalued_entries);
     let mut source_native_net = 0_i128;
     let mut source_base_net = 0_i128;
     let mut prior_adjustment_net = 0_i128;
@@ -1304,8 +1319,18 @@ fn observe_using<V: Vfs + Clone>(
             hash.update(&(ordinal as u64).to_le_bytes());
             if leg.account_ref == request.source_account {
                 let Some(base) = leg.base_amount else {
-                    return Ok(Err(unsupported(
-                        "a foreign source contribution has no retained functional valuation",
+                    if unvalued.cancels(*vid) {
+                        continue;
+                    }
+                    let unit = book.units.get(leg.amount.unit).ok_or_else(|| {
+                        KernelError::Corrupt("revaluation source names an unknown unit".into())
+                    })?;
+                    return Ok(Err(unvalued_refusal(
+                        UnvaluedReading::Revaluation { through: date },
+                        (*vid, entry),
+                        (ordinal, unit),
+                        (spec.base_unit, &book.units),
+                        unvalued.opposite(*vid),
                     )));
                 };
                 if leg.amount.unit != native_unit
@@ -1409,6 +1434,7 @@ fn observe_using<V: Vfs + Clone>(
             date,
             entity,
             &entries,
+            &unvalued,
             history.map(history::AuthenticatedHistory::index),
             source_native_net,
             source_base_net,

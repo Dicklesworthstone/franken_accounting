@@ -9,10 +9,10 @@ fn fixture(equity_unit: &str) -> Fixture {
         true,
         &format!(
             r#"{{"accounts":[
-                {{"code":"1000","name":"Cash","type":"Asset","unit":"any-currency"}},
+                {{"code":"1000","name":"Cash","type":"Asset","unit":"any"}},
                 {{"code":"3000","name":"Retained earnings","type":"Equity","unit":"{equity_unit}"}},
-                {{"code":"4000","name":"Revenue","type":"Revenue","unit":"any-currency"}},
-                {{"code":"6000","name":"Expense","type":"Expense","unit":"any-currency"}}
+                {{"code":"4000","name":"Revenue","type":"Revenue","unit":"any"}},
+                {{"code":"6000","name":"Expense","type":"Expense","unit":"any"}}
             ]}}"#
         ),
         Some(DEVELOPMENT_SEED),
@@ -838,18 +838,38 @@ fn zero_native_residual_closes_functional_value_and_recloses_source_reversals() 
 
 #[test]
 fn foreign_close_refuses_missing_valuation_and_incompatible_equity_units_without_writes() {
-    for (equity_unit, rate) in [("any-currency", None), ("USD", Some((11, 10)))] {
+    for (equity_unit, rate, refusal, reason) in [
+        (
+            "any-currency",
+            None,
+            "FA-REF-222",
+            "is in EUR and carries no value in USD, the book's currency, so FY2026 cannot be closed",
+        ),
+        (
+            "USD",
+            Some((11, 10)),
+            "FA-REF-102",
+            "a closing route account does not accept the source currency",
+        ),
+    ] {
         let f = fixture(equity_unit);
-        post_foreign(
-            &f,
-            "unsupported-foreign-close",
-            "1000",
-            "4000",
-            "100.00",
-            rate,
-        );
+        let key = "unsupported-foreign-close";
+        if rate.is_some() {
+            post_foreign(&f, key, "1000", "4000", "100.00", rate);
+        } else {
+            older_book::post_unvalued(
+                &f.book,
+                (key, "2026-12-30"),
+                &f.evidence,
+                None,
+                &[
+                    ("debit", "1000", "100.00 EUR"),
+                    ("credit", "4000", "100.00 EUR"),
+                ],
+            );
+        }
         let before = head(&f.book);
-        let (exit, _) = run(
+        let (exit, refused) = run(
             &f.book,
             &[
                 "close",
@@ -863,7 +883,13 @@ fn foreign_close_refuses_missing_valuation_and_incompatible_equity_units_without
                 "--review-only",
             ],
         );
-        assert_ne!(exit, 0);
+        assert_eq!(exit, 3, "{}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), refusal);
+        assert!(
+            text(&refused, "message").contains(reason),
+            "{}",
+            refused.render()
+        );
         assert_eq!(head(&f.book), before);
     }
 }

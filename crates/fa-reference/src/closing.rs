@@ -1,5 +1,5 @@
-//! Independent reference oracle for intrinsic `YearEndClose` versions 1..=4
-//! (`plan §7.5`, bead `fa-r8zg.31`).
+//! Independent reference oracle for intrinsic `YearEndClose` versions 1..=5
+//! (`plan §7.5`, beads `fa-r8zg.31`, `fa-r8zg.32`).
 //!
 //! Boundary: `std` and `crate::Int` only — zero `fa-model`, `fa-journal`,
 //! `fa-money`, or substrate imports.
@@ -15,6 +15,10 @@
 //! - **v4 (party-closing)**: retains v3's carrying and fund preservation rules
 //!   and additionally lets `party` (dimension 12) close with its nominal
 //!   account (closing legs carry no party, matching analytic dimensions).
+//! - **v5 (money only)**: v4's rules for money. Hours, shares and other
+//!   quantities have no carrying amount: they are counted and not closed.
+//!   Foreign money without its value closes at zero when the same year takes it
+//!   back exactly, and refuses the close otherwise.
 
 use std::collections::BTreeMap;
 
@@ -27,6 +31,7 @@ pub enum OracleClosingVersion {
     V2Carrying = 2,
     V3FundPreserving = 3,
     V4PartyClosing = 4,
+    V5MoneyOnly = 5,
 }
 
 impl OracleClosingVersion {
@@ -41,6 +46,7 @@ impl OracleClosingVersion {
             2 => Ok(Self::V2Carrying),
             3 => Ok(Self::V3FundPreserving),
             4 => Ok(Self::V4PartyClosing),
+            5 => Ok(Self::V5MoneyOnly),
             other => Err(format!(
                 "unsupported YearEndClose computation version {other}"
             )),
@@ -81,10 +87,22 @@ pub struct OracleClosingLeg {
     pub other_dimensions: Vec<(u32, String)>,
 }
 
+/// One entry of the year that holds foreign money without its value, with all
+/// its legs in their order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleClosingUnvalued {
+    pub entry: u64,
+    /// The entry it reverses, dated in this year or not.
+    pub reverses: Option<u64>,
+    pub legs: Vec<OracleClosingLeg>,
+}
+
 /// Complete independent input to the year-end close oracle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OracleClosingInput {
-    /// Explicit computation version, or `None` to auto-select using v4 -> v3 -> v2 -> v1 precedence.
+    /// Explicit computation version, or `None` to auto-select: v1 for the
+    /// book's own currency alone, v5 if an income or expense leg has no amount
+    /// in it, else v4 -> v3 -> v2 precedence.
     pub version: Option<OracleClosingVersion>,
     pub base_unit: String,
     pub entities: Vec<String>,
@@ -94,6 +112,9 @@ pub struct OracleClosingInput {
     pub has_foreign_route: bool,
     pub accounts: BTreeMap<String, OracleClosingAccount>,
     pub legs: Vec<OracleClosingLeg>,
+    /// The entries whose legs are not in `legs`, because whether they count
+    /// depends on the other entries of the year.
+    pub unvalued: Vec<OracleClosingUnvalued>,
 }
 
 /// One generated closing leg (ordered deterministically by `(account, unit, entity, fund, bucket)`).
@@ -115,6 +136,8 @@ pub struct OracleClosingResult {
     pub legs: Vec<OracleClosingOutputLeg>,
     pub functional_debits: Int,
     pub functional_credits: Int,
+    /// Legs in each quantity unit that the close names and does not close.
+    pub excluded_quantity_units: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -173,31 +196,64 @@ fn reduced_quotient(native: &Int, base: &Int) -> Result<(u128, u128), String> {
     Ok((b / g, n / g))
 }
 
+/// Whether the entry comes to zero inside the year at any rate. Where entries
+/// take each other back in a row, the second undoes the first and the fourth
+/// the third: an even place always cancels, an odd place only if the next one
+/// is there as well.
+fn comes_to_zero(year: &[OracleClosingUnvalued], entry: &OracleClosingUnvalued) -> bool {
+    let undoes = |later: &OracleClosingUnvalued, earlier: &OracleClosingUnvalued| {
+        later.reverses == Some(earlier.entry)
+            && later.legs.len() == earlier.legs.len()
+            && later.legs.iter().zip(&earlier.legs).all(|(back, leg)| {
+                let mut other_side = leg.clone();
+                other_side.is_debit = !leg.is_debit;
+                *back == other_side
+            })
+    };
+    let mut before = 0;
+    let mut place = entry;
+    while before < year.len()
+        && let Some(earlier) = year.iter().find(|earlier| undoes(place, earlier))
+    {
+        before += 1;
+        place = earlier;
+    }
+    before % 2 == 1 || year.iter().any(|later| undoes(later, entry))
+}
+
 /// Independently compute the intrinsic `YearEndClose` legs and carrying totals.
 pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosingResult, String> {
-    let is_flow = |code: &str| {
-        input
-            .accounts
-            .get(code)
-            .is_some_and(|account| account.is_flow)
+    let sources: Vec<(&OracleClosingLeg, bool)> = input
+        .legs
+        .iter()
+        .map(|leg| (leg, false))
+        .chain(input.unvalued.iter().flat_map(|entry| {
+            let zero = comes_to_zero(&input.unvalued, entry);
+            entry.legs.iter().map(move |leg| (leg, zero))
+        }))
+        .collect();
+    let nominal = |holds: &dyn Fn(&OracleClosingLeg, bool) -> bool| {
+        sources.iter().any(|(leg, zero)| {
+            input
+                .accounts
+                .get(&leg.account)
+                .is_some_and(|account| account.is_flow)
+                && holds(leg, *zero)
+        })
+    };
+    // A leg that has no amount in the book's currency, and needs none.
+    let no_amount = |leg: &OracleClosingLeg, zero: bool| {
+        leg.base.is_none() && leg.unit != input.base_unit && (!leg.is_currency || zero)
     };
     let version = input.version.unwrap_or_else(|| {
-        if input
-            .legs
-            .iter()
-            .any(|leg| is_flow(&leg.account) && leg.party.is_some())
-        {
+        if nominal(&no_amount) {
+            OracleClosingVersion::V5MoneyOnly
+        } else if nominal(&|leg, _| leg.party.is_some()) {
             OracleClosingVersion::V4PartyClosing
-        } else if input
-            .legs
-            .iter()
-            .any(|leg| is_flow(&leg.account) && leg.fund.is_some())
-        {
+        } else if nominal(&|leg, _| leg.fund.is_some()) {
             OracleClosingVersion::V3FundPreserving
         } else if input.has_foreign_route
-            || input.legs.iter().any(|leg| {
-                is_flow(&leg.account) && (leg.unit != input.base_unit || leg.base.is_some())
-            })
+            || nominal(&|leg, _| leg.unit != input.base_unit || leg.base.is_some())
         {
             OracleClosingVersion::V2Carrying
         } else {
@@ -206,16 +262,23 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
     });
 
     let valued = !matches!(version, OracleClosingVersion::V1Native);
+    let money_only = matches!(version, OracleClosingVersion::V5MoneyOnly);
     let preserves_fund = matches!(
         version,
-        OracleClosingVersion::V3FundPreserving | OracleClosingVersion::V4PartyClosing
+        OracleClosingVersion::V3FundPreserving
+            | OracleClosingVersion::V4PartyClosing
+            | OracleClosingVersion::V5MoneyOnly
     );
-    let closes_party = matches!(version, OracleClosingVersion::V4PartyClosing);
+    let closes_party = matches!(
+        version,
+        OracleClosingVersion::V4PartyClosing | OracleClosingVersion::V5MoneyOnly
+    );
 
     type CellKey = (String, String, Option<String>, Option<String>);
     let mut cells: BTreeMap<CellKey, OracleCell> = BTreeMap::new();
+    let mut excluded_quantity_units: BTreeMap<String, u64> = BTreeMap::new();
 
-    for leg in &input.legs {
+    for (leg, zero) in sources {
         let account = input
             .accounts
             .get(&leg.account)
@@ -244,6 +307,22 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
                 version.as_u16()
             ));
         }
+        let entity = match &leg.entity {
+            Some(entity) if input.entities.iter().any(|e| e == entity) => Some(entity.clone()),
+            Some(other) => {
+                return Err(format!("undeclared legal entity `{other}`"));
+            }
+            None if input.entities.len() > 1 => {
+                return Err("multi-entity nominal contribution omits legal entity".to_string());
+            }
+            None => input.entities.first().cloned(),
+        };
+        if money_only && no_amount(leg, zero) {
+            if !leg.is_currency {
+                *excluded_quantity_units.entry(leg.unit.clone()).or_default() += 1;
+            }
+            continue;
+        }
         if !leg.is_currency {
             return Err(format!(
                 "account `{}` uses non-currency unit `{}`",
@@ -268,16 +347,6 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
                     leg.account
                 ));
             }
-        };
-        let entity = match &leg.entity {
-            Some(entity) if input.entities.iter().any(|e| e == entity) => Some(entity.clone()),
-            Some(other) => {
-                return Err(format!("undeclared legal entity `{other}`"));
-            }
-            None if input.entities.len() > 1 => {
-                return Err("multi-entity nominal contribution omits legal entity".to_string());
-            }
-            None => input.entities.first().cloned(),
         };
         let fund = if preserves_fund {
             leg.fund.clone()
@@ -390,6 +459,7 @@ pub fn compute_year_end_close(input: &OracleClosingInput) -> Result<OracleClosin
         legs: output_legs,
         functional_debits,
         functional_credits,
+        excluded_quantity_units,
     })
 }
 
@@ -520,6 +590,7 @@ mod tests {
                     other_dimensions: vec![],
                 },
             ],
+            unvalued: vec![],
         };
 
         let result = compute_year_end_close(&input).expect("v4 auto-selected and succeeds");
@@ -552,6 +623,111 @@ mod tests {
                 prior.as_u16()
             );
         }
-        assert!(OracleClosingVersion::from_u16(5).is_err());
+        assert!(OracleClosingVersion::from_u16(6).is_err());
+    }
+
+    #[test]
+    fn v5_counts_quantities_and_closes_foreign_money_without_value_only_when_taken_back() {
+        let leg = |account: &str, unit: &str, is_debit: bool, native: u128| OracleClosingLeg {
+            account: account.into(),
+            unit: unit.into(),
+            is_currency: unit != "SHARE",
+            is_debit,
+            native: Int::from_u128(native),
+            base: None,
+            entity: None,
+            fund: None,
+            party: None,
+            analytic_dimensions: vec![],
+            other_dimensions: vec![],
+        };
+        // A sale of 30 euros, the same with its sides turned, and so on.
+        let sale = |entry: u64, reverses: Option<u64>| {
+            let turned = entry.is_multiple_of(2);
+            OracleClosingUnvalued {
+                entry,
+                reverses,
+                legs: vec![
+                    leg("1000", "EUR", !turned, 30),
+                    leg("4000", "EUR", turned, 30),
+                ],
+            }
+        };
+        let mut accounts = accounts();
+        let mut cash = accounts["3000"].clone();
+        (cash.code, cash.is_equity) = ("1000".into(), false);
+        accounts.insert("1000".into(), cash);
+        let input = OracleClosingInput {
+            version: None,
+            base_unit: "USD".into(),
+            entities: vec![],
+            routes: routes(),
+            has_foreign_route: false,
+            accounts,
+            legs: vec![
+                leg("6000", "USD", true, 500),
+                leg("6000", "SHARE", true, 7),
+                leg("6000", "SHARE", false, 2),
+            ],
+            unvalued: vec![],
+        };
+        let closed = |unvalued: Vec<OracleClosingUnvalued>| {
+            compute_year_end_close(&OracleClosingInput {
+                unvalued,
+                ..input.clone()
+            })
+        };
+        let shares = closed(vec![]).unwrap();
+        assert_eq!(shares.version, OracleClosingVersion::V5MoneyOnly);
+        assert_eq!(shares.legs.len(), 2);
+        assert_eq!(shares.functional_debits, Int::from_u128(500));
+        assert_eq!(
+            shares.excluded_quantity_units,
+            BTreeMap::from([("SHARE".to_string(), 2)])
+        );
+
+        // One, two, three and four sales, each taking back the one before. An
+        // even number comes to zero, wherever the row begins and in whatever
+        // order the year lists them.
+        let row = [
+            sale(1, None),
+            sale(2, Some(1)),
+            sale(3, Some(2)),
+            sale(4, Some(3)),
+        ];
+        for from in 0..row.len() {
+            for to in from..=row.len() {
+                let mut year = row[from..to].to_vec();
+                year.reverse();
+                let result = closed(year);
+                if (to - from).is_multiple_of(2) {
+                    assert_eq!(result.unwrap(), shares, "{from}..{to}");
+                } else {
+                    let refused = result.unwrap_err();
+                    assert!(
+                        refused.contains("lacks retained"),
+                        "{from}..{to}: {refused}"
+                    );
+                }
+            }
+        }
+        // One cent less is no reversal.
+        let mut short = sale(2, Some(1));
+        for leg in &mut short.legs {
+            leg.native = Int::from_u128(29);
+        }
+        assert!(closed(vec![sale(1, None), short]).is_err());
+
+        // Earlier versions keep refusing both; a quantity never has a value.
+        for prior in 1..=4 {
+            let refused = compute_year_end_close(&OracleClosingInput {
+                version: Some(OracleClosingVersion::from_u16(prior).unwrap()),
+                ..input.clone()
+            });
+            assert!(refused.is_err(), "version {prior}");
+        }
+        let mut valued = input.clone();
+        valued.legs[1].base = Some(Int::from_u128(7));
+        assert!(compute_year_end_close(&valued).is_err());
     }
 }

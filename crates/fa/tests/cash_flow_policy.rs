@@ -20,6 +20,10 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 use fgdb_types::{CommitSeq, VId, context::PurposeContexts};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+use foreign_money::ValuedAtParAsync;
+
 const PRINCIPAL: VId = VId(1);
 fn day(d: u8) -> DateDay {
     DateDay::from_ymd(2026, 1, d).unwrap()
@@ -225,6 +229,7 @@ impl Harness {
             tags: Vec::new(),
             extensions: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,

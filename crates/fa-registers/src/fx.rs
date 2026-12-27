@@ -6,8 +6,10 @@
 //! the book's `base_unit`. Every leg in `base_unit` contributes its native
 //! amount at par (`1:1`), and every foreign-currency leg contributes its
 //! verified `leg.base_amount` computed under the entry's registered FX law.
-//! An unvalued foreign-currency leg in a functional fold is refused as
-//! projection drift.
+//! A foreign-currency leg without its value is refused by name
+//! (`FA-REF-222`), unless the same report covers the exact reversal of its
+//! entry: the two come to zero at any rate (`fa_journal::unvalued`).
+//! Quantities are not money and are left out and listed.
 
 pub mod functional_maintainer;
 
@@ -17,13 +19,15 @@ use fa_journal::entity::leg_entity;
 use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::rows::{book_root, bytes};
+use fa_journal::unvalued::{
+    FunctionalUnitRole, UnvaluedPairs, UnvaluedReading, cancelled_pairs,
+    has_unvalued_foreign_money, unit_functional_role, unvalued_refusal,
+};
 use fa_journal::{FxLawId, FxRateDocument, FxRatePurpose, KernelError};
 use fa_model::symbols::{label, property};
-use fa_model::{
-    AccountType, BaseTotals, Entry, EntryClass, EntryPayload, LegPayload, SupersessionKind, Writer,
-};
+use fa_model::{AccountType, BaseTotals, Entry, EntryClass, EntryPayload, LegPayload, Writer};
 use fa_money::rate::ArithmeticBudget;
-use fa_money::{Amount, AmountError, Side, UnitId, UnitKind, UnitRegistry};
+use fa_money::{Amount, AmountError, Side, UnitId, UnitRegistry};
 use fa_time::DateDay;
 use fgdb::Database;
 use fgdb_crypto::Hasher;
@@ -190,34 +194,6 @@ fn entity_of(spec: &BookSpec, leg: &LegPayload) -> Option<String> {
     })
 }
 
-/// How a registered unit kind participates in functional-currency reports
-/// (`fa-r8zg.32`). Exhaustive with no default arm so any new `UnitKind` forces
-/// an explicit accounting decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FunctionalUnitRole {
-    /// ISO 4217 currency (`Currency`): must either be the book's base currency
-    /// or carry a retained functional `base_amount` (unless cancelled by its
-    /// exact reversal inside the range).
-    Monetary,
-    /// Non-currency quantity (`Share`, `Time`, `Count`, `Commodity`, `Custom`,
-    /// including BTC/ETH registered as `commodity`): excluded from functional
-    /// money totals and listed under `excluded_quantity_units`.
-    Quantity,
-}
-
-/// Exhaustive classification of `UnitKind` for functional reporting (`fa-r8zg.32`).
-#[must_use]
-pub const fn unit_functional_role(kind: UnitKind) -> FunctionalUnitRole {
-    match kind {
-        UnitKind::Currency { .. } => FunctionalUnitRole::Monetary,
-        UnitKind::Share
-        | UnitKind::Time
-        | UnitKind::Count
-        | UnitKind::Commodity
-        | UnitKind::Custom => FunctionalUnitRole::Quantity,
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LegFunctionalOutcome {
     Money(i128),
@@ -225,78 +201,61 @@ enum LegFunctionalOutcome {
     CancelledUnvaluedPair,
 }
 
-fn is_exact_leg_negation(orig: &[LegPayload], rev: &[LegPayload]) -> bool {
-    orig.len() == rev.len()
-        && orig.iter().zip(rev.iter()).all(|(a, b)| {
-            a.account_ref == b.account_ref
-                && a.side == b.side.flipped()
-                && a.amount == b.amount
-                && a.base_amount == b.base_amount
-                && a.dimension_set == b.dimension_set
+/// The entries that keep a report in the book's currency from being made
+/// (`fa-r8zg.32`): each holds foreign money without its value in that
+/// currency, and no exact reversal of it stands in the book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnvaluedForeignEntries {
+    pub known_at: CommitSeq,
+    pub entries: u64,
+    /// The first of them in recording order, with its class: a hold, an imported
+    /// entry and an ordinary one get their value in different ways.
+    pub first: Option<(VId, EntryClass)>,
+}
+
+/// Count them over the whole book at `known_at` (the head when `None`), under
+/// the rule by which every functional fold refuses one: a resolved hold no
+/// longer counts, a quantity never does, and an entry and its exact reversal
+/// count as zero together. A report over a range that holds only one of such a
+/// pair is still refused, and names both.
+pub fn unvalued_foreign_entries<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    known_at: Option<CommitSeq>,
+) -> Result<UnvaluedForeignEntries, RegisterError> {
+    let seq = resolve_known_at(db, known_at)?;
+    let spec = crate::entity::book_spec(db, seq)?;
+    let entries = entries_at(db, book, seq)?;
+    let resolved = resolutions(&entries)?;
+    let standing: Vec<(VId, &Entry)> = entries
+        .iter()
+        .filter(|(vid, entry, _)| {
+            entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid)
         })
-}
-
-fn entry_has_unvalued_foreign_monetary(
-    spec: &BookSpec,
-    units: &UnitRegistry,
-    entry: &Entry,
-) -> bool {
-    entry.proposal.legs.iter().any(|leg| {
-        leg.base_amount.is_none()
-            && leg.amount.unit != spec.base_unit
-            && units
-                .get(leg.amount.unit)
-                .is_some_and(|u| unit_functional_role(u.kind) == FunctionalUnitRole::Monetary)
-    })
-}
-
-/// Collect entry VIDs belonging to an unvalued foreign monetary entry and its
-/// exact `EntryClass::REVERSAL` when BOTH are present inside `selected` (`fa-r8zg.32`).
-/// Under any exchange rate an entry and its exact opposite cancel to zero, so a
-/// report covering both treats them as zero; a report covering only one refuses.
-/// Native consolidation leaves the same legs out (`fa-j3tm`).
-#[must_use]
-pub fn collect_cancelled_unvalued_pairs(
-    spec: &BookSpec,
-    units: &UnitRegistry,
-    selected: &[(VId, &Entry)],
-) -> BTreeSet<VId> {
-    let by_vid: BTreeMap<VId, &Entry> = selected.iter().copied().collect();
-    let mut cancelled = BTreeSet::new();
-    for &(rev_vid, rev_entry) in selected {
-        if rev_entry.proposal.class != EntryClass::REVERSAL {
-            continue;
-        }
-        let [sup] = rev_entry.proposal.supersession.as_slice() else {
-            continue;
-        };
-        if sup.kind != SupersessionKind::Reverses {
-            continue;
-        }
-        let Some(&orig_entry) = by_vid.get(&sup.target.vid) else {
-            continue;
-        };
-        if orig_entry.entry_digest != sup.target.entry_digest {
-            continue;
-        }
-        if !entry_has_unvalued_foreign_monetary(spec, units, orig_entry) {
-            continue;
-        }
-        if is_exact_leg_negation(&orig_entry.proposal.legs, &rev_entry.proposal.legs) {
-            cancelled.insert(sup.target.vid);
-            cancelled.insert(rev_vid);
+        .map(|(vid, entry, _)| (*vid, entry))
+        .collect();
+    let cancelled = cancelled_pairs(&spec, &book.units, &standing);
+    let mut found = UnvaluedForeignEntries {
+        known_at: seq,
+        entries: 0,
+        first: None,
+    };
+    // `entries_at` answers in recording order.
+    for (vid, entry) in standing {
+        if !cancelled.contains(&vid) && has_unvalued_foreign_money(&spec, &book.units, entry) {
+            found.entries += 1;
+            found.first.get_or_insert((vid, entry.proposal.class));
         }
     }
-    cancelled
+    Ok(found)
 }
 
 fn functional_leg_outcome(
     spec: &BookSpec,
     units: &UnitRegistry,
-    entry_vid: VId,
-    ordinal: usize,
-    leg: &LegPayload,
-    cancelled_unvalued: &BTreeSet<VId>,
+    (entry_vid, entry): (VId, &Entry),
+    (ordinal, leg): (usize, &LegPayload),
+    unvalued: &UnvaluedPairs,
 ) -> Result<LegFunctionalOutcome, RegisterError> {
     match leg.base_amount {
         Some(base) => {
@@ -329,13 +288,16 @@ fn functional_leg_outcome(
                     Ok(LegFunctionalOutcome::ExcludedQuantity(unit.spelling()))
                 }
                 FunctionalUnitRole::Monetary => {
-                    if cancelled_unvalued.contains(&entry_vid) {
+                    if unvalued.cancels(entry_vid) {
                         Ok(LegFunctionalOutcome::CancelledUnvaluedPair)
                     } else {
-                        Err(RegisterError::InvalidSelection(format!(
-                            "entry {:032x} leg {ordinal} is in foreign monetary unit `{}` (id {}) without a functional base_amount; reverse entry {:032x} in its original period and repost with a registered FX rate (--fx-rate <rate_oid>)",
-                            entry_vid.0, unit.code, leg.amount.unit.0, entry_vid.0
-                        )))
+                        Err(RegisterError::Unvalued(Box::new(unvalued_refusal(
+                            UnvaluedReading::Report,
+                            (entry_vid, entry),
+                            (ordinal, unit),
+                            (spec.base_unit, units),
+                            unvalued.opposite(entry_vid),
+                        ))))
                     }
                 }
             }
@@ -353,25 +315,29 @@ fn add_functional_entry(
     period: &str,
     (recorded_at, known_at): (CommitSeq, CommitSeq),
     filter: Option<&DimensionFilter>,
-    cancelled_unvalued: &BTreeSet<VId>,
+    unvalued: &UnvaluedPairs,
     excluded_quantity_units: &mut BTreeMap<String, u64>,
 ) -> Result<(), RegisterError> {
     let mut touched = BTreeSet::new();
     let mut by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
-        let mantissa =
-            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
-            {
-                LegFunctionalOutcome::Money(m) => m,
-                LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
-                    if filter.is_none_or(|f| f.admits(leg)) {
-                        let count = excluded_quantity_units.entry(unit_code).or_insert(0);
-                        *count = count.saturating_add(1);
-                    }
-                    continue;
+        let mantissa = match functional_leg_outcome(
+            spec,
+            units,
+            (entry_vid, entry),
+            (ordinal, leg),
+            unvalued,
+        )? {
+            LegFunctionalOutcome::Money(m) => m,
+            LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
+                if filter.is_none_or(|f| f.admits(leg)) {
+                    let count = excluded_quantity_units.entry(unit_code).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
-                LegFunctionalOutcome::CancelledUnvaluedPair => continue,
-            };
+                continue;
+            }
+            LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+        };
         let entity = entity_of(spec, leg);
         // Entry-level entity equality remains a source law. A dimension
         // projection may select only one side, so validate before filtering.
@@ -478,7 +444,7 @@ fn fold_functional_entry_contributions(
     entry_vid: VId,
     entry: &Entry,
     filter: Option<&DimensionFilter>,
-    cancelled_unvalued: &BTreeSet<VId>,
+    unvalued: &UnvaluedPairs,
 ) -> Result<[u8; 32], RegisterError> {
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
         if filter.is_some_and(|filter| !filter.admits(leg)) {
@@ -486,13 +452,17 @@ fn fold_functional_entry_contributions(
         }
         let ord_u16 = u16::try_from(ordinal)
             .map_err(|_| KernelError::Corrupt("leg ordinal exceeds u16".into()))?;
-        let mantissa =
-            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
-            {
-                LegFunctionalOutcome::Money(m) => m,
-                LegFunctionalOutcome::ExcludedQuantity(_)
-                | LegFunctionalOutcome::CancelledUnvaluedPair => continue,
-            };
+        let mantissa = match functional_leg_outcome(
+            spec,
+            units,
+            (entry_vid, entry),
+            (ordinal, leg),
+            unvalued,
+        )? {
+            LegFunctionalOutcome::Money(m) => m,
+            LegFunctionalOutcome::ExcludedQuantity(_)
+            | LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+        };
         let entity = entity_of(spec, leg);
         acc = fold_functional_leg_contribution(
             acc,
@@ -729,7 +699,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
         })
         .map(|(vid, entry, _)| (*vid, *entry))
         .collect();
-    let cancelled_unvalued = collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_pairs);
+    let unvalued = UnvaluedPairs::of(&spec, &book.units, &selected_pairs, &entries);
 
     for (vid, entry, created_at) in selected_entries {
         let contribution = contribution_seq(entry, created_at, &activated)?;
@@ -747,7 +717,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
                     period_code,
                     (created_at, seq),
                     filter,
-                    &cancelled_unvalued,
+                    &unvalued,
                     &mut excluded_quantity_units,
                 )?;
                 let hold_digest = fold_functional_entry_contributions(
@@ -758,7 +728,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
                     vid,
                     entry,
                     filter,
-                    &cancelled_unvalued,
+                    &unvalued,
                 )?;
                 pending_holds.insert((created_at, vid), hold_digest);
             }
@@ -772,7 +742,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
                 period_code,
                 (created_at, seq),
                 filter,
-                &cancelled_unvalued,
+                &unvalued,
                 &mut excluded_quantity_units,
             )?;
             posted_legs_digest = fold_functional_entry_contributions(
@@ -783,7 +753,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
                 vid,
                 entry,
                 filter,
-                &cancelled_unvalued,
+                &unvalued,
             )?;
             entries_count = entries_count
                 .checked_add(1)
@@ -894,8 +864,14 @@ struct FunctionalPeriod {
 /// the journal once instead of once per period. Results retain the request's
 /// order and duplicates, and equal the independent single-period fold byte
 /// for byte, including each digest, pending column and class-exclusion policy.
-/// An empty request reads nothing. Any failed shared attempt falls back to
-/// the literal folds in request order, preserving their first diagnostic.
+/// One case has no such single-period fold: the requested periods are one
+/// report, so foreign money without its value counts as zero when its exact
+/// reversal lies in another of them, while either period alone refuses it.
+///
+/// An empty request reads nothing. A refusal of foreign money without its
+/// value is returned as it is, because it names what the periods together do
+/// not cover. Any other failed shared attempt falls back to the literal folds
+/// in request order, preserving their first diagnostic.
 ///
 /// This is a shared literal fold, not a maintained-register or tail-only read.
 pub fn fold_periods_functional_excluding_classes<V: asupersync::fs::Vfs + Clone>(
@@ -930,7 +906,9 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
 
 /// Dimension-selected functional activity over several periods, from one
 /// authenticated entry selection. Each result is identical to the existing
-/// single-period tagged fold, including its dimension-bound source digest.
+/// single-period tagged fold, including its dimension-bound source digest,
+/// with the one exception that [`fold_periods_functional_excluding_classes`]
+/// names.
 pub fn fold_periods_functional_tagged<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -1020,8 +998,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
             })
             .map(|(_, vid, entry, _)| (*vid, *entry))
             .collect();
-        let cancelled_unvalued =
-            collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_pairs);
+        let unvalued = UnvaluedPairs::of(&spec, &book.units, &selected_pairs, &entries);
 
         for (period, vid, entry, created_at) in selected {
             let Some(fold) = folds.get_mut(period) else {
@@ -1042,7 +1019,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                         period,
                         (created_at, seq),
                         filter,
-                        &cancelled_unvalued,
+                        &unvalued,
                         &mut fold.excluded_quantity_units,
                     )?;
                     let hold_digest = fold_functional_entry_contributions(
@@ -1053,7 +1030,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                         vid,
                         entry,
                         filter,
-                        &cancelled_unvalued,
+                        &unvalued,
                     )?;
                     fold.pending_holds.insert((created_at, vid), hold_digest);
                 }
@@ -1067,7 +1044,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                     period,
                     (created_at, seq),
                     filter,
-                    &cancelled_unvalued,
+                    &unvalued,
                     &mut fold.excluded_quantity_units,
                 )?;
                 fold.posted_legs_digest = fold_functional_entry_contributions(
@@ -1078,7 +1055,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                     vid,
                     entry,
                     filter,
-                    &cancelled_unvalued,
+                    &unvalued,
                 )?;
                 fold.entries = fold.entries.checked_add(1).ok_or(RegisterError::Overflow)?;
             }
@@ -1148,6 +1125,7 @@ fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
                 })
             })
             .collect(),
+        Err(unvalued @ RegisterError::Unvalued(_)) => Err(unvalued),
         Err(_) => periods
             .iter()
             .map(|period| {
@@ -1213,25 +1191,29 @@ fn add_functional_stock_entry(
     entry: &Entry,
     (recorded_at, known_at, through): (CommitSeq, CommitSeq, DateDay),
     filter: Option<&DimensionFilter>,
-    cancelled_unvalued: &BTreeSet<VId>,
+    unvalued: &UnvaluedPairs,
     excluded_quantity_units: &mut BTreeMap<String, u64>,
 ) -> Result<(), RegisterError> {
     let mut touched = BTreeSet::new();
     let mut by_entity: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
-        let mantissa =
-            match functional_leg_outcome(spec, units, entry_vid, ordinal, leg, cancelled_unvalued)?
-            {
-                LegFunctionalOutcome::Money(m) => m,
-                LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
-                    if filter.is_none_or(|f| f.admits(leg)) {
-                        let count = excluded_quantity_units.entry(unit_code).or_insert(0);
-                        *count = count.saturating_add(1);
-                    }
-                    continue;
+        let mantissa = match functional_leg_outcome(
+            spec,
+            units,
+            (entry_vid, entry),
+            (ordinal, leg),
+            unvalued,
+        )? {
+            LegFunctionalOutcome::Money(m) => m,
+            LegFunctionalOutcome::ExcludedQuantity(unit_code) => {
+                if filter.is_none_or(|f| f.admits(leg)) {
+                    let count = excluded_quantity_units.entry(unit_code).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
-                LegFunctionalOutcome::CancelledUnvaluedPair => continue,
-            };
+                continue;
+            }
+            LegFunctionalOutcome::CancelledUnvaluedPair => continue,
+        };
         let entity = entity_of(spec, leg);
         let totals = by_entity.entry(entity.clone()).or_insert((0i128, 0i128));
         let total = match leg.side {
@@ -1409,8 +1391,7 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
         })
         .map(|(vid, entry, _)| (*vid, *entry))
         .collect();
-    let cancelled_unvalued =
-        collect_cancelled_unvalued_pairs(&spec, &book.units, &selected_stock_pairs);
+    let unvalued = UnvaluedPairs::of(&spec, &book.units, &selected_stock_pairs, &entries);
 
     for (vid, entry, created_at) in selected_stock {
         let contribution = contribution_seq(entry, created_at, &activated)?;
@@ -1457,7 +1438,7 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
                     entry,
                     (created_at, seq, effective_through),
                     filter,
-                    &cancelled_unvalued,
+                    &unvalued,
                     &mut excluded_quantity_units,
                 )?;
             }
@@ -1470,7 +1451,7 @@ fn fold_functional_stock_filtered<V: asupersync::fs::Vfs + Clone>(
                 entry,
                 (created_at, seq, effective_through),
                 filter,
-                &cancelled_unvalued,
+                &unvalued,
                 &mut excluded_quantity_units,
             )?;
             entries_count = entries_count
@@ -3462,7 +3443,7 @@ fn cross_currency_settlement_matches_plan_example() {
 mod tests {
     use super::*;
     use fa_journal::FxRateTerms;
-    use fa_model::{EntryOrigin, Erasable, Id128, Oid, SealKey};
+    use fa_model::{EntryOrigin, Erasable, Id128, Oid, SealKey, SupersessionKind};
     use fa_money::{BudgetLimits, RoundingLaw};
 
     struct FxFixture {
@@ -4164,7 +4145,9 @@ mod tests {
 
     #[test]
     fn quantity_units_are_excluded_and_unvalued_pairs_cancel_only_together() {
-        use fa_model::{EntryOrigin, EntryRef, Erasable, Id128, Oid, SealKey, Supersession};
+        use fa_model::{
+            EntryOrigin, EntryRef, Erasable, Id128, Oid, Pending, SealKey, Supersession,
+        };
         use fa_time::FiscalCalendar;
 
         let units = UnitRegistry::with_defaults();
@@ -4237,7 +4220,11 @@ mod tests {
                 session_ref: None,
                 evidence: Vec::new(),
                 supersession: sup.into_iter().collect(),
-                pending: None,
+                pending: (class == EntryClass::PENDING).then_some(Pending {
+                    timeout_ns: None,
+                    resolution_of: None,
+                    disposition: None,
+                }),
                 external_ids: Vec::new(),
                 tags: Vec::new(),
                 extensions: Vec::new(),
@@ -4264,7 +4251,7 @@ mod tests {
         );
         let mut cells = BTreeMap::new();
         let mut excluded = BTreeMap::new();
-        let empty = BTreeSet::new();
+        let empty = UnvaluedPairs::default();
         add_functional_entry(
             &mut cells,
             &spec,
@@ -4282,94 +4269,164 @@ mod tests {
         assert_eq!(excluded.get("HOUR"), Some(&2));
         assert_eq!(cells.len(), 2);
 
-        // 2. Unvalued EUR entry + its exact reversal cancel ONLY when both are present.
-        let unvalued = mk_entry(
-            b"eur1",
+        // 2. A sale in euros without its value, its reversal, and that
+        // reversal's own reversal: each takes back the one before it exactly.
+        let euros = |receivable: Side, cents: i128| {
+            vec![
+                leg(1200, receivable, eur, cents),
+                leg(4000, receivable.flipped(), eur, cents),
+            ]
+        };
+        let taking_back = |vid: u128, entry: &Entry, receivable: Side| {
+            mk_entry(
+                format!("reversal of {vid}").as_bytes(),
+                EntryClass::REVERSAL,
+                euros(receivable, 10_001),
+                Some(Supersession {
+                    kind: SupersessionKind::Reverses,
+                    target: EntryRef {
+                        vid: VId(vid),
+                        entry_digest: entry.entry_digest,
+                    },
+                    reason_code: 1,
+                }),
+            )
+        };
+        let sale = mk_entry(
+            b"euro sale",
             EntryClass::ORIGINAL,
-            vec![
-                leg(1200, Side::Debit, eur, 10_001),
-                leg(4000, Side::Credit, eur, 10_001),
-            ],
+            euros(Side::Debit, 10_001),
             None,
         );
-        let rev = mk_entry(
-            b"eur2",
-            EntryClass::REVERSAL,
-            vec![
-                leg(1200, Side::Credit, eur, 10_001),
-                leg(4000, Side::Debit, eur, 10_001),
-            ],
-            Some(Supersession {
-                kind: SupersessionKind::Reverses,
-                target: EntryRef {
-                    vid: VId(201),
-                    entry_digest: unvalued.entry_digest,
-                },
-                reason_code: 1,
-            }),
-        );
+        let reversal = taking_back(201, &sale, Side::Credit);
+        let again = taking_back(202, &reversal, Side::Debit);
+        let book = [
+            (VId(201), sale, CommitSeq(2)),
+            (VId(202), reversal, CommitSeq(3)),
+            (VId(203), again, CommitSeq(4)),
+        ];
+        // The cells of a report over `covered`, or its refusal.
+        let report = |covered: &[u128], book: &[(VId, Entry, CommitSeq)]| {
+            let selected: Vec<(VId, &Entry)> = book
+                .iter()
+                .filter(|(vid, _, _)| covered.contains(&vid.0))
+                .map(|(vid, entry, _)| (*vid, entry))
+                .collect();
+            let unvalued = UnvaluedPairs::of(&spec, &units, &selected, book);
+            let mut cells = BTreeMap::new();
+            for (vid, entry) in selected {
+                match add_functional_entry(
+                    &mut cells,
+                    &spec,
+                    &units,
+                    vid,
+                    entry,
+                    "FY2026-P03",
+                    (CommitSeq(2), CommitSeq(4)),
+                    None,
+                    &unvalued,
+                    &mut BTreeMap::new(),
+                ) {
+                    Ok(()) => {}
+                    Err(RegisterError::Unvalued(refusal)) => return Err(*refusal),
+                    Err(error) => panic!("{covered:?}: {error}"),
+                }
+            }
+            Ok(cells.len())
+        };
+        let named = |vid: u128| format!("{vid:032x}");
 
-        // Alone -> refused via InvalidSelection naming entry and EUR (never ProjectionDrift).
-        let alone_cancelled =
-            collect_cancelled_unvalued_pairs(&spec, &units, &[(VId(201), &unvalued)]);
-        assert!(alone_cancelled.is_empty());
-        let err = add_functional_entry(
-            &mut BTreeMap::new(),
-            &spec,
-            &units,
-            VId(201),
-            &unvalued,
-            "FY2026-P03",
-            (CommitSeq(2), CommitSeq(2)),
-            None,
-            &alone_cancelled,
-            &mut BTreeMap::new(),
-        )
-        .unwrap_err();
+        // The sale alone is refused, with the command that gives it its value.
+        let refusal = report(&[201], &book[..1]).unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.exit),
+            (code::FOREIGN_UNVALUED, exit::REFUSAL)
+        );
         assert!(
-            matches!(err, RegisterError::InvalidSelection(ref m) if m.contains("EUR") && m.contains("reverse entry")),
-            "expected named InvalidSelection refusal, got {err:?}"
+            refusal.message.starts_with(&format!(
+                "entry {} leg 0 is in EUR and carries no value in USD",
+                named(201)
+            )),
+            "{refusal}"
+        );
+        assert!(
+            refusal
+                .fix
+                .contains(&format!("fa replace {} --reason", named(201))),
+            "{}",
+            refusal.fix
+        );
+        // Beside its reversal it comes to nothing. A report over one of the two
+        // is refused and names the other.
+        assert_eq!(report(&[201, 202], &book[..2]), Ok(0));
+        for (covered, other) in [(201, 202), (202, 201)] {
+            let refusal = report(&[covered], &book[..2]).unwrap_err();
+            assert!(refusal.message.contains(&named(covered)), "{refusal}");
+            assert!(
+                refusal.message.contains(&format!(
+                    "entry {} is its exact opposite, and this report covers only one",
+                    named(other)
+                )),
+                "{refusal}"
+            );
+        }
+        // Once the reversal is itself reversed the sale stands again: the
+        // third entry needs its value, and no pair hides it.
+        let refusal = report(&[201, 202, 203], &book).unwrap_err();
+        assert!(
+            refusal
+                .message
+                .starts_with(&format!("entry {} leg 0", named(203))),
+            "{refusal}"
+        );
+        assert!(!refusal.message.contains("opposite"), "{refusal}");
+        assert_eq!(report(&[202, 203], &book), Ok(0));
+        assert_eq!(report(&[201, 202], &book), Ok(0));
+        // The first two cancel each other, so a report that covers only the
+        // third names no opposite: the third can still be replaced.
+        let refusal = report(&[203], &book).unwrap_err();
+        assert!(!refusal.message.contains("opposite"), "{refusal}");
+        assert!(
+            refusal
+                .fix
+                .contains(&format!("fa replace {} --reason", named(203))),
+            "{}",
+            refusal.fix
+        );
+        let refusal = report(&[202], &book).unwrap_err();
+        assert!(
+            refusal
+                .message
+                .contains(&format!("entry {} is its exact opposite", named(201))),
+            "{refusal}"
+        );
+        // One batch records both reversals under one sequence, and the second
+        // may sort before the first: the sale still counts once.
+        let reversal = book[1].1.clone();
+        let batch = [
+            (VId(201), book[0].1.clone(), CommitSeq(2)),
+            (
+                VId(202),
+                taking_back(203, &reversal, Side::Debit),
+                CommitSeq(3),
+            ),
+            (VId(203), reversal, CommitSeq(3)),
+        ];
+        let refusal = report(&[201, 202, 203], &batch).unwrap_err();
+        assert!(
+            refusal
+                .message
+                .starts_with(&format!("entry {} leg 0", named(202))),
+            "{refusal}"
         );
 
-        // Reversal alone -> refused via InvalidSelection.
-        let rev_alone = collect_cancelled_unvalued_pairs(&spec, &units, &[(VId(202), &rev)]);
-        assert!(rev_alone.is_empty());
-
-        // Together -> both cancelled, fold to zero cleanly!
-        let both_cancelled = collect_cancelled_unvalued_pairs(
-            &spec,
-            &units,
-            &[(VId(201), &unvalued), (VId(202), &rev)],
+        // A hold is voided and entered again; `fa replace` takes no hold.
+        let hold = mk_entry(b"hold", EntryClass::PENDING, euros(Side::Debit, 500), None);
+        let refusal = report(&[301], &[(VId(301), hold, CommitSeq(5))]).unwrap_err();
+        assert!(
+            refusal.fix.starts_with("void the hold with `fa resolve"),
+            "{}",
+            refusal.fix
         );
-        assert!(both_cancelled.contains(&VId(201)));
-        assert!(both_cancelled.contains(&VId(202)));
-        let mut pair_cells = BTreeMap::new();
-        add_functional_entry(
-            &mut pair_cells,
-            &spec,
-            &units,
-            VId(201),
-            &unvalued,
-            "FY2026-P03",
-            (CommitSeq(2), CommitSeq(3)),
-            None,
-            &both_cancelled,
-            &mut BTreeMap::new(),
-        )
-        .unwrap();
-        add_functional_entry(
-            &mut pair_cells,
-            &spec,
-            &units,
-            VId(202),
-            &rev,
-            "FY2026-P03",
-            (CommitSeq(3), CommitSeq(3)),
-            None,
-            &both_cancelled,
-            &mut BTreeMap::new(),
-        )
-        .unwrap();
-        assert!(pair_cells.is_empty());
     }
 }

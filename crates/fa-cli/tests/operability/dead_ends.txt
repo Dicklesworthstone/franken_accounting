@@ -263,8 +263,8 @@ shape euro_revalued
   fa invoice --party CUST --number E-3 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="3000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
   fa fx revalue --period FY2025-P01 --account 1205 --rate D:$january --key revalue --allocate-open-items --entity MAIN --evidence $evidence --yes -> entry=vid
 
-shape euro_without_a_rate
-  post euro-cash 2025-01-11 | debit 1015 400.00 EUR; credit 4010 400.00 EUR
+shape euro_cash_sale
+  post euro-cash 2025-01-10 | debit 1015 400.00 EUR; credit 4010 400.00 EUR | "fx":{"law":"SpotClose","rates":["D:$spot"]}
 
 shape pound_version_later
   file a1018.json: {"code":"1018","name":"Pound bank account","type":"Asset","unit":"GBP","parent":"1","roles":["cash"]}
@@ -282,6 +282,11 @@ shape shares_bought
 shape shares_sold
   post more-shares 2025-01-06 | debit 1410 10 SHARE; credit 1419 10 SHARE; debit 1410 1100.00 USD; credit 1010 1100.00 USD
   fa dispose --account 1410 --quantity '4 SHARE' --dimension legal_entity:MAIN --quantity-offset 1419 --cost-offset 4910 --date 2025-01-20 --key sold --evidence $evidence -> entry=vid
+
+shape shares_given_to_staff
+  file a6110.json: {"code":"6110","name":"Shares given to staff","type":"Expense","unit":"any","parent":"6"}
+  fa chart open a6110.json --opened 2025-01-01
+  post shares-given 2025-01-21 | debit 6110 2 SHARE; credit 1419 2 SHARE
 
 shape goods_from_two_purchases_sold_in_one
   post goods-6 2025-01-06 | debit 1310 5 PCS; credit 1319 5 PCS; debit 1310 60.00 USD; credit 1010 60.00 USD

@@ -182,12 +182,12 @@ fn source_digest_with_funds(
             b"fa:closing-routes:v1",
             &[&BOOK, &route_body()],
         ));
-    if matches!(version, 2..=4) {
+    if matches!(version, 2..=5) {
         w.fixed(spec)
             .fixed(&unit_table_digest())
             .fixed(&valuation::law_oid(8));
     }
-    if matches!(version, 3 | 4) {
+    if matches!(version, 3..=5) {
         w.fixed(b"fa:year-end-close-fund-controls:v1")
             .u64(funds.len() as u64);
         for fund in funds {
@@ -224,6 +224,7 @@ fn source_digest_with_funds(
     }
     hash_parts(
         match version {
+            5 => b"fa:year-end-close-source:v5",
             4 => b"fa:year-end-close-source:v4",
             3 => b"fa:year-end-close-source:v3",
             2 => b"fa:year-end-close-source:v2",
@@ -482,8 +483,8 @@ fn close(
         .bytes(b"cy")
         .bytes(b"FY1970-CLOSE")
         .fixed(&proposal[header_len..base_offset]);
-    header.u8(u8::from(matches!(version, 2..=4)));
-    if matches!(version, 2..=4) {
+    header.u8(u8::from(matches!(version, 2..=5)));
+    if matches!(version, 2..=5) {
         let gross = |debit| {
             legs.iter()
                 .filter(|leg| leg.debit == debit)
@@ -966,22 +967,23 @@ fn resealed_forged_source_route_observation_and_balanced_amounts_are_refused() {
         .predicate,
         "functional_closing"
     );
-    bad[8] = mutate_basis(&records[8], |raw| {
-        raw[14..16].copy_from_slice(&3u16.to_le_bytes())
-    });
     // A supported version still requires its own source commitment; merely
-    // relabeling a carrying v2 basis cannot turn it into a valid fund v3 basis.
-    assert_eq!(
-        replay(&bad, &rates).unwrap_err().predicate,
-        "functional_closing"
-    );
-    bad[8] = mutate_basis(&records[8], |raw| {
-        raw[14..16].copy_from_slice(&5u16.to_le_bytes())
-    });
-    assert_eq!(
-        replay(&bad, &rates).unwrap_err().predicate,
-        "supported_report"
-    );
+    // relabeling a carrying v2 basis cannot turn it into a valid fund v3 or
+    // money-only v5 basis. Version 6 is not defined.
+    for (version, predicate) in [
+        (3u16, "functional_closing"),
+        (5, "functional_closing"),
+        (6, "supported_report"),
+    ] {
+        bad[8] = mutate_basis(&records[8], |raw| {
+            raw[14..16].copy_from_slice(&version.to_le_bytes())
+        });
+        assert_eq!(
+            replay(&bad, &rates).unwrap_err().predicate,
+            predicate,
+            "closing version {version}"
+        );
+    }
 }
 
 #[test]
@@ -1541,7 +1543,7 @@ fn v4_party_closing_verifies_party_and_fund_legs_while_prior_versions_refuse_par
 
     // Unknown future closing versions are refused by name (`supported_report`),
     // never misclassified as a source/leg mismatch.
-    for unknown in [0u16, 5, 99] {
+    for unknown in [0u16, 6, 99] {
         let mut future = records.clone();
         future[8] = mutate_basis(&future[8], |basis| {
             basis[14..16].copy_from_slice(&unknown.to_le_bytes());
@@ -1554,4 +1556,98 @@ fn v4_party_closing_verifies_party_and_fund_legs_while_prior_versions_refuse_par
             err.detail
         );
     }
+}
+
+/// fa-r8zg.32: shares on an expense account and a euro sale without a rate
+/// that the same year takes back have no amount to close. Version 5 names them
+/// in its source and moves nothing for them.
+#[test]
+fn v5_close_names_what_has_no_amount_and_closes_only_the_money() {
+    const SHARE: u32 = 10;
+    let spec = book(&[]);
+    let (mut records, rates) = history();
+    records.pop();
+    let sale = without_value("1000", "4000", 30);
+    records.push(entry(9, 1, 25, b"unvalued", &sale, None, None, None));
+    let back = entry(
+        10,
+        4,
+        26,
+        b"unvalued-back",
+        &taken_back(&sale),
+        None,
+        Some(&records[8]),
+        None,
+    );
+    records.push(back);
+    let mut shares = without_value("5000", "1000", 7);
+    for leg in &mut shares {
+        leg.unit = SHARE;
+    }
+    records.push(entry(11, 1, 27, b"shares", &shares, None, None, None));
+    let closed = |records: &[Record], version, sources: &[(usize, u64)]| {
+        let ordinals: Vec<[u64; 1]> = sources.iter().map(|(_, ordinal)| [*ordinal]).collect();
+        let sources: Vec<(&Record, &[u64])> = sources
+            .iter()
+            .zip(&ordinals)
+            .map(|((index, _), ordinal)| (&records[*index], ordinal.as_slice()))
+            .collect();
+        let observed = records.last().unwrap().envelope.commit_seq;
+        let mut closed = records.to_vec();
+        closed.push(close(
+            observed + 1,
+            observed,
+            version,
+            b"v5-close",
+            &carrying_legs(),
+            &records[3],
+            &sources,
+            &spec,
+        ));
+        closed
+    };
+    let money = [(5, 1), (7, 0)];
+    let everything = [(5, 1), (7, 0), (8, 1), (9, 1), (10, 0)];
+
+    let complete = closed(&records, 5, &everything);
+    let (report, output) = replay(&complete, &rates).unwrap();
+    assert_eq!(
+        ["1000", "3000", "4000", "5000"].map(|code| net(&report, code)),
+        [-10, 10, 0, 0]
+    );
+    assert_eq!(
+        verify_packed(&complete, 12, &rates, &output)
+            .unwrap()
+            .output,
+        output
+    );
+
+    // What the close left out has to be named, each leg of it.
+    for named in [
+        &money[..],
+        &everything[..4],
+        &[(5, 1), (7, 0), (10, 0)],
+        &[(5, 1), (7, 0), (8, 1), (10, 0)],
+    ] {
+        let error = replay(&closed(&records, 5, named), &rates).unwrap_err();
+        assert_eq!(error.predicate, "functional_closing", "{named:?}: {error}");
+        assert!(
+            error.detail.contains("complete fiscal-year source"),
+            "{error}"
+        );
+    }
+    // An earlier version never closed over either of them.
+    let error = replay(&closed(&records, 4, &everything), &rates).unwrap_err();
+    assert_eq!(error.predicate, "functional_valuation", "{error}");
+    let mut only_shares = records[..8].to_vec();
+    only_shares.push(entry(9, 1, 27, b"shares", &shares, None, None, None));
+    let sources = [(5, 1), (7, 0), (8, 0)];
+    let error = replay(&closed(&only_shares, 4, &sources), &rates).unwrap_err();
+    assert_eq!(error.predicate, "functional_closing", "{error}");
+    assert!(replay(&closed(&only_shares, 5, &sources), &rates).is_ok());
+
+    // A sale that nothing takes back keeps the year open.
+    let error = replay(&closed(&records[..9], 5, &everything[..3]), &rates).unwrap_err();
+    assert_eq!(error.predicate, "functional_valuation", "{error}");
+    assert!(error.detail.contains("without its value"), "{error}");
 }

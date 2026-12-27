@@ -363,11 +363,17 @@ fn recurring(
     }
     if let Some(refusal) = &row.blocked {
         item.stage = Stage::Blocked;
-        item.reason = Some("cadence_refused");
-        item.detail = Some(refusal.clone());
+        item.reason = Some(
+            if refusal.code == fa_journal::refusal::code::FOREIGN_UNVALUED {
+                "foreign_unvalued"
+            } else {
+                "cadence_refused"
+            },
+        );
+        item.detail = Some(refusal.message.clone());
         item.next = Some(format!(
             "fa schedule recurring cancel {} --reason <why>",
-            row.name
+            crate::cli::quoted_argument(&row.name)
         ));
         return item;
     }

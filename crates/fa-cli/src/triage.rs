@@ -26,6 +26,7 @@ use crate::lease::Lease;
 use crate::recurring::scheduled::{self, Item as Scheduled, Stage};
 use crate::verbs;
 use fa::Book;
+use fa_model::EntryClass;
 use fa_time::PeriodState;
 
 /// One step an agent should run next: the command and why.
@@ -993,6 +994,8 @@ struct Survey {
     cases_awaiting_approval: usize,
     /// Bank statement lines across retained imports without an active confirmation.
     unmatched_bank_lines: usize,
+    /// Entries in foreign money without their value in the book's currency.
+    unvalued: fa_registers::UnvaluedForeignEntries,
     finding_runs: u32,
     /// Open findings across every recorded run, by severity name, most
     /// severe first; every severity is listed, zero included.
@@ -1117,6 +1120,9 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .collect();
     let (unmatched_bank_lines, first_unmatched_bank_import) =
         book.unmatched_bank_lines(&capability)??;
+    // Said now, because otherwise the first report in the book's currency
+    // says it at the month's end (fa-r8zg.32).
+    let unvalued = book.unvalued_foreign_entries(&capability, None)??;
     // Findings: every recorded run, and each finding's current review
     // status at the head (Open until acknowledged or dismissed).
     let mut open_findings: Vec<(&'static str, usize)> =
@@ -1254,6 +1260,31 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             format!("{blocked} scheduled reversal(s) or recurring entr(ies) are blocked; each names its reason and the command that resolves it"),
         ));
     }
+    if let Some((first, class)) = unvalued.first {
+        let way_out = match class {
+            EntryClass::PENDING => {
+                "This is the first, a hold: `fa resolve` voids it, and the hold is entered again with the rate of its day in the intent's \"fx\" block"
+            }
+            EntryClass::MIGRATION => {
+                "This is the first, an imported entry: a finished import cannot be changed, so only an import into a new book with the rates in its intent's \"fx\" block gives it one"
+            }
+            _ => {
+                "This is the first: `fa replace` records it again with the rate of its day in the intent's \"fx\" block. If its month is Locked, both halves take a day of a later open month and its rate (`--effective`, and the intent's \"effective_date\")"
+            }
+        };
+        let own = book
+            .context()
+            .units
+            .get(book.base_unit())
+            .map_or("its own currency", |unit| unit.code.as_str());
+        steps.push(step(
+            format!("fa entry show {:032x} --json", first.0),
+            format!(
+                "{} entr(ies) in foreign money carry no value in {own}, so no report in {own} can cover them. A year cannot close while one of them, other than a hold, stands on its income or expense accounts. {way_out}",
+                unvalued.entries
+            ),
+        ));
+    }
     if let Some((rank, certificate)) = most_severe {
         let open: usize = open_findings.iter().map(|(_, n)| n).sum();
         steps.push(step(
@@ -1378,6 +1409,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         drafts_awaiting_promotion: awaiting.len(),
         cases_awaiting_approval: rehearsed.len(),
         unmatched_bank_lines,
+        unvalued,
         finding_runs,
         open_findings,
         steps,
@@ -1513,11 +1545,12 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     );
     let open_findings: usize = sv.open_findings.iter().map(|(_, n)| n).sum();
     text.push_str(&format!(
-        "\ndrafts: {} open, {} awaiting promotion · cases awaiting approval: {} · unmatched bank lines: {} · findings: {} open across {} run(s) ({}) · register lag: {}",
+        "\ndrafts: {} open, {} awaiting promotion · cases awaiting approval: {} · unmatched bank lines: {} · foreign entries without a value: {} · findings: {} open across {} run(s) ({}) · register lag: {}",
         sv.open_drafts,
         sv.drafts_awaiting_promotion,
         sv.cases_awaiting_approval,
         sv.unmatched_bank_lines,
+        sv.unvalued.entries,
         open_findings,
         sv.finding_runs,
         sv.open_findings
@@ -1585,6 +1618,16 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             (
                 "unmatched_bank_lines",
                 Json::Int(sv.unmatched_bank_lines as i128),
+            ),
+            (
+                "unvalued_foreign_entries",
+                Json::Int(i128::from(sv.unvalued.entries)),
+            ),
+            (
+                "first_unvalued_entry",
+                sv.unvalued
+                    .first
+                    .map_or(Json::Null, |(vid, _)| s(format!("{:032x}", vid.0))),
             ),
             ("finding_runs", Json::Int(i128::from(sv.finding_runs))),
             (

@@ -1,12 +1,12 @@
-//! Independent native v1, retained-carrying v2, fund-preserving v3, and
-//! party-closing v4 replay (`fa-r8zg.31`).
+//! Independent native v1, retained-carrying v2, fund-preserving v3,
+//! party-closing v4 (`fa-r8zg.31`) and money-only v5 replay (`fa-r8zg.32`).
 //!
 //! Every claimed close is rebuilt at its original observation and immediately
 //! before publication. Older native closes are checked too: they cannot
 //! launder an arbitrary nominal reduction into a later carrying close.
 use super::{
-    BaseTotals, BookParameters, LeafEnvelope, Leg, ParsedEntry, Reader, ReportError, failed,
-    framed_hash, law_oid, metadata, registry,
+    BaseTotals, BookParameters, LeafEnvelope, Leg, ParsedEntry, Reader, ReportError, Unvalued,
+    failed, framed_hash, law_oid, metadata, registry,
 };
 use crate::blake3::hash_parts;
 use crate::codec::Writer;
@@ -214,11 +214,11 @@ impl Basis {
             return Err(invalid("unknown intrinsic Closing basis"));
         }
         let version = r.u16("closing.version")?;
-        if !matches!(version, 1..=4) {
+        if !matches!(version, 1..=5) {
             return Err(failed(
                 "supported_report",
                 format!(
-                    "unsupported YearEndClose computation version {version} (supported versions: 1..=4)"
+                    "unsupported YearEndClose computation version {version} (supported versions: 1..=5)"
                 ),
             ));
         }
@@ -469,6 +469,7 @@ struct History<'a> {
     infos: &'a BTreeMap<usize, metadata::EntryInfo<'a>>,
     legs: &'a [Vec<Leg>],
     parsed: &'a BTreeMap<usize, ParsedEntry>,
+    unvalued: &'a Unvalued,
     activations: &'a BTreeMap<u64, u64>,
     order: Vec<usize>,
 }
@@ -656,9 +657,10 @@ impl History<'_> {
     }
 
     fn reproduce(&self, index: usize, basis: &Basis, at: u64) -> Result<(), ReportError> {
-        let valued = matches!(basis.version, 2..=4);
-        let preserves_fund = matches!(basis.version, 3 | 4);
-        let closes_party = basis.version == 4;
+        let valued = matches!(basis.version, 2..=5);
+        let preserves_fund = matches!(basis.version, 3..=5);
+        let closes_party = matches!(basis.version, 4 | 5);
+        let closes_only_money = basis.version == 5;
         let (start, end) = self.spec.fiscal_calendar.year_bounds(basis.year)?;
         let (schema, maps) = self.snapshot(at)?;
         let (period_start, period_end, kind, state) = schema
@@ -724,25 +726,29 @@ impl History<'_> {
                 super::revaluation::bind_account(&mut source, id, row, &schema);
             }
         }
+        let covered: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .take_while(|previous| self.envelopes[*previous].commit_seq <= at)
+            .filter(|previous| {
+                let envelope = &self.envelopes[*previous];
+                envelope.class != 2
+                    && envelope.class < 16
+                    && envelope
+                        .effective_day
+                        .is_some_and(|date| (start..=end).contains(&date))
+                    && (envelope.class != 12
+                        || self
+                            .activations
+                            .get(&(*previous as u64))
+                            .is_some_and(|activated| *activated <= at))
+            })
+            .collect();
+        let cancelled = self.unvalued.cancelled(covered.iter().copied());
         let mut cells: BTreeMap<(u128, u32, Option<u128>, Option<u128>), Cell> = BTreeMap::new();
-        for &previous in &self.order {
+        for previous in covered {
             let envelope = &self.envelopes[previous];
-            if envelope.commit_seq > at {
-                break;
-            }
-            if envelope.class == 2
-                || envelope.class >= 16
-                || envelope
-                    .effective_day
-                    .is_none_or(|date| date < start || date > end)
-                || envelope.class == 12
-                    && self
-                        .activations
-                        .get(&(previous as u64))
-                        .is_none_or(|activated| *activated > at)
-            {
-                continue;
-            }
             for (ordinal, leg) in self.legs[previous].iter().enumerate() {
                 let row = schema
                     .accounts
@@ -751,19 +757,30 @@ impl History<'_> {
                 if !matches!(row.account_type, 4 | 5) {
                     continue;
                 }
-                let details = &self.parsed[&previous].details[ordinal];
-                if !self
+                let entry = &self.parsed[&previous];
+                let details = &entry.details[ordinal];
+                let currency = self
                     .registry
                     .units
                     .get(&leg.unit)
-                    .is_some_and(|unit| unit.currency)
+                    .is_some_and(|unit| unit.currency);
+                // A quantity, or foreign money without its value that the same
+                // year takes back: bound into the source, but no balance.
+                let left_out = closes_only_money
+                    && entry.amounts[ordinal].is_none()
+                    && (!currency || cancelled.contains(&previous));
+                if !currency && !left_out
                     || !valued && (leg.unit != self.spec.base || details.base_amount.is_some())
                 {
                     return Err(invalid(
                         "nominal source is outside this native/carrying closing version",
                     ));
                 }
-                let base = self.parsed[&previous].value(ordinal)?;
+                let base = if left_out {
+                    None
+                } else {
+                    Some(entry.value(ordinal)?)
+                };
                 let entity = entity(self.spec, &details.dimensions, preserves_fund, closes_party)?;
                 let fund = details
                     .dimensions
@@ -784,6 +801,9 @@ impl History<'_> {
                     .u64(envelope.commit_seq)
                     .fixed(&envelope.record_digest)
                     .u64(ordinal as u64);
+                let Some(base) = base else {
+                    continue;
+                };
                 let native = u128::try_from(leg.mantissa)
                     .ok()
                     .filter(|value| *value > 0)
@@ -868,6 +888,7 @@ impl History<'_> {
             }
         }
         let domain: &[u8] = match basis.version {
+            5 => b"fa:year-end-close-source:v5",
             4 => b"fa:year-end-close-source:v4",
             3 => b"fa:year-end-close-source:v3",
             2 => b"fa:year-end-close-source:v2",
@@ -920,6 +941,7 @@ pub(super) fn verify<'a>(
     infos: &'a BTreeMap<usize, metadata::EntryInfo<'a>>,
     legs: &'a [Vec<Leg>],
     parsed: &'a BTreeMap<usize, ParsedEntry>,
+    unvalued: &'a Unvalued,
     activations: &'a BTreeMap<u64, u64>,
 ) -> Result<(), ReportError> {
     // Existing native report folds may contain historical unbound Closing
@@ -1051,6 +1073,7 @@ pub(super) fn verify<'a>(
         infos,
         legs,
         parsed,
+        unvalued,
         activations,
         order,
     };

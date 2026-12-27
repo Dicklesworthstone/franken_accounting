@@ -44,8 +44,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_concordat::OwnershipSpec;
-use fa_journal::genesis::{BookContext, BookSpec};
+use fa_journal::genesis::BookContext;
 use fa_journal::rows::PeriodRow;
+use fa_journal::unvalued::{
+    FunctionalUnitRole, UnvaluedReading, cancelled_pairs, unit_functional_role, unvalued_refusal,
+};
 use fa_journal::{KernelError, Refusal};
 use fa_model::symbols::label;
 use fa_model::{
@@ -54,7 +57,6 @@ use fa_model::{
 };
 use fa_money::{UnitId, UnitRegistry};
 use fa_policy::Capability;
-use fa_registers::fx::{FunctionalUnitRole, unit_functional_role};
 use fa_statements::{Account, AccountBalance};
 use fa_time::{DateDay, PeriodKind};
 use fgdb::Database;
@@ -271,71 +273,27 @@ fn functional_carrying(
                 {
                     Ok(None)
                 }
-                FunctionalUnitRole::Monetary => {
-                    let digest: String = entry
-                        .entry_digest
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect();
-                    let functional = units
-                        .get(functional_unit)
-                        .map_or_else(|| functional_unit.to_string(), |unit| unit.code.clone());
-                    Err(Unfit::Unvalued(super::refusal(
-                        format!(
-                            "entry {digest} leg {ordinal} is in {} with no amount in {functional}, so the group cannot know what it carries; only its exact reversal cancels it",
-                            unit.code
-                        ),
-                        format!(
-                            "reverse entry {digest} in its own period and post it again with a registered FX rate (--fx-rate <rate_oid>); fa entry show {digest} shows it"
-                        ),
-                    )))
-                }
+                FunctionalUnitRole::Monetary => Err(Unfit::Unvalued(unvalued_refusal(
+                    UnvaluedReading::Report,
+                    (vid, entry),
+                    (ordinal, unit),
+                    (functional_unit, units),
+                    None,
+                ))),
             }
         }
     }
 }
 
-/// A member fold refuses an unvalued foreign leg as an invalid selection, a
-/// usage error. In a consolidation it is the member's books that are refused, so
-/// the refusal is rebuilt from the native sources over the fold's own range,
-/// where the same pairs cancel (`fa-j3tm`): exit 3, naming the entry and the
-/// fix. Any other invalid selection passes through as it was.
-fn member_fold<T, V: Vfs + Clone>(
-    fold: Result<T, fa_registers::RegisterError>,
-    (db, book, at): (&Database<V>, &BookContext, CommitSeq),
-    (spec, through): (&BookSpec, DateDay),
-    in_range: impl Fn(&Entry) -> Result<bool, BookError>,
-) -> Outcome<T> {
-    let message = match fold {
-        Ok(value) => return Ok(Ok(value)),
-        Err(fa_registers::RegisterError::InvalidSelection(message)) => message,
-        Err(error) => return Err(error.into()),
-    };
-    let entries = fa_registers::entries_at(db, book, at)?;
-    let mut scope = Vec::new();
-    for (vid, entry, _) in &entries {
-        if entry.proposal.class != EntryClass::PENDING
-            && entry.proposal.effective_date <= through
-            && in_range(entry)?
-        {
-            scope.push((*vid, entry));
-        }
+/// A member's fold, whose refusal of foreign money without its value (exit 3,
+/// naming the entry and the fix) is the consolidation's refusal of that
+/// member's book (`fa-j3tm`, `fa-r8zg.32`).
+fn member_fold<T>(fold: Result<T, fa_registers::RegisterError>) -> Outcome<T> {
+    match fold {
+        Ok(value) => Ok(Ok(value)),
+        Err(fa_registers::RegisterError::Unvalued(refusal)) => Ok(Err(*refusal)),
+        Err(error) => Err(error.into()),
     }
-    let cancelled = fa_registers::fx::collect_cancelled_unvalued_pairs(spec, &book.units, &scope);
-    for &(vid, entry) in &scope {
-        for leg in entry.proposal.legs.iter().enumerate() {
-            let unfit = functional_carrying(
-                (vid, entry),
-                leg,
-                (spec.base_unit, &book.units),
-                (&cancelled, through),
-            );
-            if let Err(Unfit::Unvalued(refusal)) = unfit {
-                return Ok(Err(refusal));
-            }
-        }
-    }
-    Err(fa_registers::RegisterError::InvalidSelection(message).into())
 }
 
 fn refused(message: impl Into<String>) -> Refusal {
@@ -464,29 +422,19 @@ fn source_at<V: Vfs + Clone>(
     };
     let end = through(&period_row)?;
     let accounts = chart_at(db, book, at)?;
-    let stock = match member_fold(
-        fa_registers::fold_functional_stock(db, book, end, Some(at)),
-        (db, book, at),
-        (&spec, end),
-        |_| Ok(true),
-    )? {
+    let stock = match member_fold(fa_registers::fold_functional_stock(db, book, end, Some(at)))? {
         Ok(stock) => stock,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let income_definition = fa_statements::StatementDefinition::embedded("income-statement")
         .map_err(|error| KernelError::Corrupt(format!("income definition: {error}")))?;
-    let income = match member_fold(
-        fa_registers::fold_period_functional_excluding_classes(
-            db,
-            book,
-            period,
-            Some(at),
-            income_definition.excluded_classes(),
-        ),
-        (db, book, at),
-        (&spec, end),
-        |entry| Ok(fa_registers::entry_period(book, entry)? == period),
-    )? {
+    let income = match member_fold(fa_registers::fold_period_functional_excluding_classes(
+        db,
+        book,
+        period,
+        Some(at),
+        income_definition.excluded_classes(),
+    ))? {
         Ok(income) => income,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -571,8 +519,7 @@ fn source_at<V: Vfs + Clone>(
         })
         .map(|(vid, entry, _)| (*vid, entry))
         .collect();
-    let cancelled =
-        fa_registers::fx::collect_cancelled_unvalued_pairs(&spec, &book.units, &in_scope);
+    let cancelled = cancelled_pairs(&spec, &book.units, &in_scope);
     let intercompany = match intercompany::prepare(
         &intercompany::PrepareInput {
             book_id: book.book_id,

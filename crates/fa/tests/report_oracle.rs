@@ -36,6 +36,10 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition, WeekPattern, Weekday, Y
 use fgdb_bigint::{BigInt, LimbLimit};
 use fgdb_types::VId;
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+use foreign_money::ValuedAtPar;
+
 const PRINCIPAL: VId = VId(1);
 
 fn book_head(book: &Book) -> fgdb_types::CommitSeq {
@@ -326,7 +330,8 @@ struct CommittedEntry {
     vid: VId,
     digest: [u8; 32],
     oracle_index: usize,
-    prod_legs: Vec<LegPayload>,
+    /// As posted, with its value in the book's currency.
+    proposal: EntryPayload,
 }
 
 #[test]
@@ -565,7 +570,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
                 description: book.seal_text("campaign-entry").unwrap(),
                 effective_period: None,
                 unit_totals: EntryPayload::fold_unit_totals(&prod_legs).unwrap(),
-                legs: prod_legs.clone(),
+                legs: prod_legs,
                 control: None,
                 base_totals: None,
                 idempotency_key: key.clone(),
@@ -582,10 +587,11 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
                 tags: Vec::new(),
                 extensions: Vec::new(),
             };
+            let proposal = book.at_par(proposal);
 
             let posted = book
                 .post(PostRequest {
-                    proposal,
+                    proposal: proposal.clone(),
                     approvals: Vec::new(),
                     plan_certificate: None,
                     capability: cap(PRINCIPAL, &["post"]),
@@ -616,7 +622,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
                 vid: entry_ref.vid,
                 digest: entry_ref.entry_digest,
                 oracle_index,
-                prod_legs,
+                proposal,
             }
         };
 
@@ -928,7 +934,8 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
             // Build exact side-swapped Reversal in both Book and Oracle.
             let rev_key = format!("rev-seed-{seed}-u-{}", u.0).into_bytes();
             let rev_legs: Vec<LegPayload> = e_mistake
-                .prod_legs
+                .proposal
+                .legs
                 .iter()
                 .map(|l| LegPayload {
                     side: match l.side {
@@ -950,7 +957,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
                 unit_totals: EntryPayload::fold_unit_totals(&rev_legs).unwrap(),
                 legs: rev_legs,
                 control: None,
-                base_totals: None,
+                base_totals: e_mistake.proposal.base_totals.clone(),
                 idempotency_key: rev_key.clone(),
                 origin: EntryOrigin::Intent {
                     intent_oid: Oid([(seed as u8).wrapping_add(31); 32]),
@@ -958,7 +965,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
                 },
                 principal_ref: PRINCIPAL,
                 session_ref: None,
-                evidence: evidence.clone(),
+                evidence: e_mistake.proposal.evidence.clone(),
                 supersession: vec![Supersession {
                     kind: SupersessionKind::Reverses,
                     target: EntryRef {

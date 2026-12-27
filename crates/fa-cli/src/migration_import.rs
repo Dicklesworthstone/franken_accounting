@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use fa::{Book, BookError};
+use fa::{Book, BookError, FxLawId, FxRateDocument};
 use fa_formats::legacy::{
     AccountMap, LegacyColumnMap, LegacyFormat, LegacyImportBatch, LegacyTimestampProfile,
 };
@@ -298,6 +298,8 @@ struct ImportRequest {
     column_map: Option<String>,
     opening_entries: Option<BTreeSet<String>>,
     entry_periods: Option<BTreeMap<String, String>>,
+    /// The rates of the intent's `fx`; empty when it has none.
+    rates: BTreeSet<Oid>,
 }
 
 fn format_name(format: LegacyFormat) -> &'static str {
@@ -336,6 +338,7 @@ impl ImportRequest {
                     | "column_map"
                     | "opening_entries"
                     | "entry_periods"
+                    | "fx"
             ) || !seen.insert(key)
             {
                 return Err(usage(
@@ -475,6 +478,9 @@ impl ImportRequest {
             column_map,
             opening_entries,
             entry_periods,
+            rates: value
+                .get("fx")
+                .map_or_else(|| Ok(BTreeSet::new()), crate::fx::import_rates)?,
         })
     }
 
@@ -524,6 +530,16 @@ impl ImportRequest {
                         .map(|(id, period)| (id.clone(), s(period)))
                         .collect(),
                 ),
+            ));
+        }
+        if !self.rates.is_empty() {
+            let rates = self.rates.iter().map(|rate| s(hex(&rate.0))).collect();
+            fields.push((
+                "fx",
+                obj(vec![
+                    ("law", s(FxLawId::SpotClose.name())),
+                    ("rates", Json::Arr(rates)),
+                ]),
             ));
         }
         obj(fields).render()
@@ -719,7 +735,7 @@ fn full_document(book: &mut Book, cap: &Capability, oid: Oid) -> Result<Document
         DocumentRead::Redacted(_) => Err(fa_journal::Refusal::new(
             fa_journal::refusal::code::CAPABILITY,
             fa_journal::exit::SAFETY,
-            "legacy migration requires authorized access to the complete retained source and trial balance",
+            "legacy migration requires authorized access to the complete retained source, trial balance and rates",
             "plan §8.6 and §14.6; exact source replay cannot use a redacted projection",
             "use an operator authorized to read the complete source; an embedded owner may explicitly add --grant privileged; a launch-bound capability cannot widen itself",
         ).into()),
@@ -1432,6 +1448,152 @@ fn route_proposals(
     Ok(())
 }
 
+/// The rates an import's `fx` names, by the day and the currency they value.
+struct DayRates(BTreeMap<(DateDay, UnitId), (Oid, FxRateDocument)>);
+
+impl DayRates {
+    fn read(book: &mut Book, cap: &Capability, request: &ImportRequest) -> Result<Self, Fail> {
+        const FIX: &str = "retain each rate with `fa fx rate add --from-json <rate.json>`, quoted in the book's own currency and dated as the entries it values; name each document once";
+        let mut rates = BTreeMap::new();
+        for oid in &request.rates {
+            let document = full_document(book, cap, *oid)?;
+            let name = hex(&oid.0);
+            if document.kind != fa_journal::RATE_DOCUMENT_KIND {
+                return Err(usage(
+                    format!("intent.fx.rates names D:{name}, which is no rate document"),
+                    FIX,
+                ));
+            }
+            let rate = FxRateDocument::decode(&document.bytes)?;
+            if rate.base_unit != book.base_unit() {
+                return Err(usage(
+                    format!("the rate D:{name} is not quoted in the book's own currency"),
+                    FIX,
+                ));
+            }
+            let (day, currency) = (rate.as_of, rate.quote_unit);
+            if let Some((first, _)) = rates.insert((day, currency), (*oid, rate)) {
+                return Err(usage(
+                    format!(
+                        "intent.fx.rates names two rates of {} for {}: D:{} and D:{name}",
+                        day.render(),
+                        unit_spelling(book, currency),
+                        hex(&first.0),
+                    ),
+                    FIX,
+                ));
+            }
+        }
+        Ok(Self(rates))
+    }
+
+    /// The rates that value `proposal`: one of its own day for each currency
+    /// that needs it. An entry stays without a value when no rate of its day is
+    /// named, or when it also moves shares or another thing that has no rate.
+    fn of(
+        &self,
+        book: &Book,
+        proposal: &EntryPayload,
+    ) -> Result<Vec<&(Oid, FxRateDocument)>, Fail> {
+        let day = proposal.effective_date;
+        let currencies = crate::fx::unvalued_currencies(book, proposal);
+        let only_money = proposal.legs.iter().all(|leg| {
+            leg.amount.unit == book.base_unit() || currencies.contains(&leg.amount.unit)
+        });
+        let named = |currency: &UnitId| self.0.get(&(day, *currency));
+        if !only_money || currencies.iter().all(|currency| named(currency).is_none()) {
+            return Ok(Vec::new());
+        }
+        currencies
+            .iter()
+            .map(|currency| {
+                named(currency).ok_or_else(|| {
+                    usage(
+                        format!(
+                            "an entry of {} moves several foreign currencies, and intent.fx.rates has no rate of that day for {}: an entry is valued whole or not at all",
+                            day.render(),
+                            unit_spelling(book, *currency),
+                        ),
+                        "retain the missing rate with `fa fx rate add --from-json <rate.json>` and name it too",
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Value the new proposals. A rate that values none of them was named by
+    /// mistake, most often because it is dated as the old books and not as the
+    /// entry it should value.
+    fn value(
+        &self,
+        book: &mut Book,
+        cap: &Capability,
+        proposals: &mut [EntryPayload],
+    ) -> Result<(), Fail> {
+        let mut unused: BTreeSet<_> = self.0.keys().copied().collect();
+        for proposal in proposals.iter_mut() {
+            let rates = self.of(book, proposal)?;
+            if rates.is_empty() {
+                continue;
+            }
+            for (_, rate) in &rates {
+                unused.remove(&(rate.as_of, rate.quote_unit));
+            }
+            let oids: Vec<_> = rates.iter().map(|(oid, _)| *oid).collect();
+            *proposal =
+                book.value_fx_proposal(cap, proposal.clone(), FxLawId::SpotClose, &oids)??;
+        }
+        let Some((day, currency)) = unused.pop_first() else {
+            return Ok(());
+        };
+        let code = unit_spelling(book, currency);
+        let entries = proposals
+            .iter()
+            .find(|proposal| crate::fx::unvalued_currencies(book, proposal).contains(&currency))
+            .map_or_else(
+                || format!("no entry without a value moves {code}"),
+                |proposal| {
+                    format!(
+                        "the first entry in {code} without a value is of {}",
+                        proposal.effective_date.render()
+                    )
+                },
+            );
+        Err(usage(
+            format!(
+                "the rate of {} for {code} values no imported entry: {entries}",
+                day.render()
+            ),
+            "name rates dated as the entries they value (an opening balance is dated on the run's opening date); an entry that also moves shares or other things than money cannot take a rate",
+        ))
+    }
+
+    /// Repeat [`Self::value`] on proposals made again from the source.
+    fn replay(
+        &self,
+        book: &Book,
+        cap: &Capability,
+        proposals: &mut [EntryPayload],
+    ) -> Result<(), Fail> {
+        for proposal in proposals {
+            let rates = self.of(book, proposal)?;
+            if !rates.is_empty() {
+                let rates: Vec<_> = rates.iter().map(|(_, rate)| rate.clone()).collect();
+                *proposal =
+                    book.repeat_fx_valuation(cap, proposal.clone(), FxLawId::SpotClose, &rates)??;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unit_spelling(book: &Book, unit: UnitId) -> String {
+    book.context()
+        .units
+        .get(unit)
+        .map_or_else(|| "an unregistered unit".into(), fa_money::Unit::spelling)
+}
+
 fn trial_balance_documents(
     book: &mut Book,
     cap: &Capability,
@@ -1468,6 +1630,8 @@ fn package_tags() -> Result<(u8, u8), Fail> {
     Ok((kind, grade))
 }
 
+/// The proposals the source makes, sealed as `package` retains them and without
+/// the value of foreign money, which [`DayRates::replay`] adds.
 fn source_replay(
     book: &Book,
     package: &Package,
@@ -1476,7 +1640,7 @@ fn source_replay(
     period: &str,
     evidence: Vec<EvidenceRef>,
     routes: &[SourceRoute],
-) -> Result<(), Fail> {
+) -> Result<Vec<EntryPayload>, Fail> {
     let mut fields = VecDeque::new();
     for proposal in &package.proposals {
         for leg in &proposal.legs {
@@ -1535,12 +1699,12 @@ fn source_replay(
         },
     )?;
     route_proposals(package.kind, &mut expected, routes)?;
-    if !fields.is_empty() || expected != package.proposals {
+    if !fields.is_empty() {
         return Err(invalid(
-            "retained proposal structure differs from the complete source, mapping or run",
+            "retained proposal structure differs from the complete source: it holds further source fields",
         ));
     }
-    Ok(())
+    Ok(expected)
 }
 
 fn recorded_chunks(
@@ -2020,8 +2184,8 @@ fn retained_package(
         let (retained, _) = loaded.package.open_mapping(book)?;
         if retained != config {
             return Err(usage(
-                "this run already has a retained package with different source or mapping",
-                "resume with the original package OID; open a new independently declared run for changed source, mapping, or parser configuration",
+                "this run already has a retained package with different source or mapping, or with other rates",
+                "resume with the original package OID; open a new independently declared run for changed source, mapping, rates, or parser configuration",
             ));
         }
         return Ok(Some(loaded));
@@ -2106,11 +2270,12 @@ fn load_package(
         ));
     }
     request.resolve_default_unit(book)?;
+    let rates = DayRates::read(book, cap, &request)?;
     let replay = |timestamps| -> Result<(LegacyImportBatch, String), Fail> {
         let batch = parse_source(book, cap, &request, &run, &source, timestamps)?;
         let period = opening_period(book, cap, &run, false)?;
         let routes = source_routes(book, cap, &request, &run, &batch, &period)?;
-        source_replay(
+        let mut expected = source_replay(
             book,
             &package,
             &batch,
@@ -2119,6 +2284,12 @@ fn load_package(
             evidence(&source, &trial_balances),
             &routes,
         )?;
+        rates.replay(book, cap, &mut expected)?;
+        if expected != package.proposals {
+            return Err(invalid(
+                "retained proposal structure differs from the complete source, mapping, rates or run",
+            ));
+        }
         Ok((batch, period))
     };
     // Unmarked V1 mappings were produced under both timestamp parsers. A
@@ -2183,6 +2354,13 @@ fn fields(
                         (
                             "amount",
                             s(render_amount(leg.amount, &book.context().units)?),
+                        ),
+                        (
+                            "base_amount",
+                            leg.base_amount
+                                .map(|value| render_amount(value, &book.context().units))
+                                .transpose()?
+                                .map_or(Json::Null, s),
                         ),
                         (
                             "dimensions",
@@ -2340,16 +2518,35 @@ fn review_text(book: &Book, loaded: &Loaded) -> Result<String, Fail> {
                                 .join(", ")
                         )
                     });
+            let units = &book.context().units;
+            let value = match leg.base_amount {
+                Some(value) if value.unit != leg.amount.unit => {
+                    format!(" = {}", render_amount(value, units)?)
+                }
+                _ => String::new(),
+            };
             lines.push(format!(
-                "  {} {} {}{}",
+                "  {} {} {}{value}{dimensions}",
                 side_name(leg.side),
                 source_leg.account_code,
-                render_amount(leg.amount, &book.context().units)?,
-                dimensions,
+                render_amount(leg.amount, units)?,
             ));
         }
     }
     Ok(lines.join("\n"))
+}
+
+/// A package is fixed for its run, so rates that come later need a new one.
+fn warn_unvalued(book: &Book, out: &Out, loaded: &Loaded) {
+    if loaded.run.state == RunState::Open {
+        let chunks = loaded.package.proposals.iter().enumerate();
+        crate::fx::warn_unvalued_import(
+            book,
+            out,
+            chunks.map(|(index, proposal)| (format!("chunk {index}"), proposal)),
+            "open a new run with `fa migrate open --intent <run.json>` and prepare this import for it",
+        );
+    }
 }
 
 pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -2433,6 +2630,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 |text| book.seal_text(text).map_err(Fail::Book),
             )?;
             route_proposals(kind, &mut proposals, &routes)?;
+            DayRates::read(&mut book, &cap, &request)?.value(&mut book, &cap, &mut proposals)?;
             let package = Package {
                 kind,
                 book_id: book.context().book_id,
@@ -2500,6 +2698,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         output.push(("already_recorded", Json::Bool(added.already_recorded)));
         output.push(("plan", args.flag("--plan-out").map_or(Json::Null, s)));
         ctx.out.at_book(&book)?;
+        warn_unvalued(&book, &ctx.out, &loaded);
         ctx.out.event("migration_import_prepared", output, &format!(
             "prepared {} exact {} chunks for `{}`; package D:{}; source ties to every declared trial balance; collect independent approvals for each proposal digest before staging\n{review}",
             loaded.package.proposals.len(), loaded.package.kind.mode_name(), loaded.run.body.run_key, hex(&added.oid.0),
@@ -2523,6 +2722,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if action == "show" {
         ctx.out.at_book(&book)?;
         let review = review_text(&book, &loaded)?;
+        warn_unvalued(&book, &ctx.out, &loaded);
         ctx.out.event("migration_import_package", fields(&book, &cap, &loaded)?, &format!(
             "legacy {} package D:{} for `{}`: {}/{} exact chunks staged; run {}; finalization remains an independently approved native transition\n{review}",
             loaded.package.kind.mode_name(), hex(&package_oid.0), loaded.run.body.run_key, loaded.tie.chunks.len(), loaded.package.proposals.len(), loaded.run.state.name(),

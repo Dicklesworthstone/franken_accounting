@@ -25,9 +25,10 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
-    ApprovalNeed, Completion, Ctx, Fail, Out, check_post_planning_options, emit_post_plan,
-    emit_posted, hex, parse_digest, parse_vid, read_review_bytes, registered_unit_code,
-    render_amount, review_author, steps_text, usage, write_review_file,
+    ApprovalNeed, Completion, Ctx, EXCLUDED_QUANTITY_UNITS, Fail, Out, check_post_planning_options,
+    emit_post_plan, emit_posted, excluded_quantities_json, hex, parse_digest, parse_vid,
+    read_review_bytes, registered_unit_code, render_amount, review_author, steps_text, usage,
+    write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -453,6 +454,26 @@ fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
+/// The shares, hours and other quantities on the year's income and expense
+/// accounts, which are no money to close: the event field and the end of the
+/// sentence about the close.
+fn quantities_left(units: &BTreeMap<String, u64>) -> (Json, String) {
+    let quantities: Vec<_> = units
+        .iter()
+        .map(|(unit, legs)| (None, unit.as_str(), *legs))
+        .collect();
+    let codes: Vec<_> = units.keys().map(String::as_str).collect();
+    let note = if codes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; what is held in {} is no money and stays on its accounts",
+            codes.join(", ")
+        )
+    };
+    (excluded_quantities_json(&quantities), note)
+}
+
 fn residuals(rows: &[ClosingResidual], book: &Book) -> Result<Json, Fail> {
     Ok(Json::Arr(
         rows.iter()
@@ -787,6 +808,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         preparation.ok_or_else(|| Fail::Internal("closing preparation is missing".into()))?;
     ctx.out
         .effective(format!("fiscal-year:{}", request.fiscal_year));
+    let (quantities, quantities_note) = quantities_left(prepared.excluded_quantity_units());
     if prepared.is_noop() {
         ctx.out.event(
             "closing_noop",
@@ -800,12 +822,15 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         s(format!("{:032x}", close.entry_ref.vid.0))
                     }),
                 ),
+                (EXCLUDED_QUANTITY_UNITS, quantities),
                 (
                     "reason",
                     s("all selected nominal balances are zero; no entry was published"),
                 ),
             ],
-            "year-end close has no residual to transfer; no entry was published",
+            &format!(
+                "year-end close has no residual to transfer; no entry was published{quantities_note}"
+            ),
         );
         return Ok(());
     }
@@ -881,6 +906,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     }),
                 ),
                 ("residuals", balances),
+                (EXCLUDED_QUANTITY_UNITS, quantities),
                 ("legs", legs),
                 ("review_digest", s(hex(&review_digest))),
                 ("proposal_digest", s(hex(&proposal_digest))),
@@ -889,7 +915,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ("scope", s("year-end-close-proposal")),
             ],
             &format!(
-                "review FY{} closing proposal {}; native and retained functional amounts; nothing was published{}",
+                "review FY{} closing proposal {}; native and retained functional amounts; nothing was published{quantities_note}{}",
                 request.fiscal_year,
                 hex(&proposal_digest),
                 steps_text(&steps)
@@ -1084,6 +1110,7 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let verification = book.verify_year_end_close(year, requested_at, &capability)??;
     ctx.out.at_prefix(&book, verification.known_at);
     ctx.out.effective(format!("fiscal-year:{year}"));
+    let (quantities, quantities_note) = quantities_left(&verification.excluded_quantity_units);
     let fields = vec![
         ("fiscal_year", Json::Int(i128::from(year))),
         ("known_at", Json::Int(i128::from(verification.known_at.0))),
@@ -1121,6 +1148,7 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ),
         ("needs_reclose", Json::Bool(verification.needs_reclose)),
         ("residuals", residuals(&verification.residuals, &book)?),
+        (EXCLUDED_QUANTITY_UNITS, quantities),
     ];
     if !verification.is_green() || verification.needs_reclose {
         return Err(Fail::Verification {
@@ -1134,10 +1162,12 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let human = if verification.latest_close.is_some() {
         format!(
-            "FY{year}: nominal native and functional balances were zero at the last close and remain zero"
+            "FY{year}: nominal native and functional balances were zero at the last close and remain zero{quantities_note}"
         )
     } else {
-        format!("FY{year}: no income or expense balance to close, so no closing entry was needed")
+        format!(
+            "FY{year}: no income or expense balance to close, so no closing entry was needed{quantities_note}"
+        )
     };
     ctx.out.event("close_verified", fields, &human);
     Ok(())

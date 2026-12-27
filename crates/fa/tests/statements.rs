@@ -43,8 +43,11 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
 #[path = "support/signed_approval.rs"]
 mod signed_approval;
+use foreign_money::ValuedAtPar;
 use signed_approval::ApproveWithKey;
 
 const PRINCIPAL: VId = VId(1);
@@ -219,6 +222,7 @@ impl Fixture {
     }
 
     fn commit(&mut self, proposal: EntryPayload) -> Posted {
+        let proposal = self.book.at_par(proposal);
         self.book
             .post(PostRequest {
                 proposal,

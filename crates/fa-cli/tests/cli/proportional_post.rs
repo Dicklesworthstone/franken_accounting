@@ -13,6 +13,9 @@ fn run_reservation_step(book: &Path, step: &str, args: &[&str]) -> (i32, String,
     (code, out, err)
 }
 
+/// The second unit is bitcoin, a quantity: part of a hold in foreign money takes
+/// its value from a rate of its own day, so no proportion can post it (see
+/// `fx_stock::part_of_a_euro_hold_is_posted_by_following_the_refusal`).
 #[test]
 fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> std::io::Result<()> {
     let dir = tmp("proportional-reserve")?;
@@ -30,7 +33,7 @@ fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> s
     let chart = write(
         &dir,
         "chart.json",
-        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"2000","name":"Payables","type":"Liability","unit":"USD"},{"code":"2200","name":"Euro payables","type":"Liability","unit":"EUR"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"},{"code":"6010","name":"Services","type":"Expense","unit":"USD"},{"code":"6200","name":"Euro expense","type":"Expense","unit":"EUR"}]}"#,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"2000","name":"Payables","type":"Liability","unit":"USD"},{"code":"2200","name":"Bitcoin payables","type":"Liability","unit":"BTC"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"},{"code":"6010","name":"Services","type":"Expense","unit":"USD"},{"code":"6200","name":"Bitcoin expense","type":"Expense","unit":"BTC"}]}"#,
     );
     ok("chart", &["chart", "import", &chart, "--json"]);
     ok(
@@ -39,7 +42,7 @@ fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> s
     );
     ok("period", &["period", "open", "FY2026-P03", "--json"]);
     let evidence = source_doc(&dir, &book);
-    let legs = r#"[{"side":"debit","account":"6000","amount":"60.01 USD"},{"side":"debit","account":"6010","amount":"39.99 USD"},{"side":"credit","account":"2000","amount":"100.00 USD"},{"side":"debit","account":"6200","amount":"3.01 EUR"},{"side":"credit","account":"2200","amount":"3.01 EUR"}]"#;
+    let legs = r#"[{"side":"debit","account":"6000","amount":"60.01 USD"},{"side":"debit","account":"6010","amount":"39.99 USD"},{"side":"credit","account":"2000","amount":"100.00 USD"},{"side":"debit","account":"6200","amount":"0.00000301 BTC"},{"side":"credit","account":"2200","amount":"0.00000301 BTC"}]"#;
     let reserve = |key: &str| {
         let intent = write(
             &dir,
@@ -124,8 +127,8 @@ fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> s
             ("6000", "22.20 USD"),
             ("6010", "14.80 USD"),
             ("2000", "37.00 USD"),
-            ("6200", "1.11 EUR"),
-            ("2200", "1.11 EUR"),
+            ("6200", "0.00000111 BTC"),
+            ("2200", "0.00000111 BTC"),
         ]
         .into_iter()
         .collect(),
@@ -191,16 +194,16 @@ fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> s
         ("6000", "debits", "22.20 USD"),
         ("6010", "debits", "14.80 USD"),
         ("2000", "credits", "37.00 USD"),
-        ("6200", "debits", "1.11 EUR"),
-        ("2200", "credits", "1.11 EUR"),
+        ("6200", "debits", "0.00000111 BTC"),
+        ("2200", "credits", "0.00000111 BTC"),
     ] {
         let row = arr(&tb, "rows")
             .iter()
             .find(|row| text(row, "code") == account)
             .expect("account row");
         assert_eq!(text(row, measure), amount, "{account}: {tb:?}");
-        let zero = if amount.ends_with("EUR") {
-            "0.00 EUR"
+        let zero = if amount.ends_with("BTC") {
+            "0.00000000 BTC"
         } else {
             "0.00 USD"
         };

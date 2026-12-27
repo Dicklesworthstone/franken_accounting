@@ -1565,10 +1565,7 @@ fn functional_laws(doc: &Document) -> Result<(), ReportError> {
                     "designated_leg"
                 }
             || string(row, "status")? != "live"
-            || text_array(row, "admitted_classes")?
-                .iter()
-                .map(String::as_str)
-                .ne(classes.iter().copied())
+            || !admits_supported_classes(&text_array(row, "admitted_classes")?, id, classes)
         {
             return Err(invalid(
                 "FX law semantics differ from this verifier's supported version",
@@ -1577,6 +1574,16 @@ fn functional_laws(doc: &Document) -> Result<(), ReportError> {
     }
     Ok(())
 }
+
+/// A law's admitted classes are exact. The two laws that value an entry from
+/// one rate also admit a Replacement since fa-r8zg.32; a closure retained
+/// before that keeps its shorter list and stays verifiable.
+fn admits_supported_classes(admitted: &[String], id: i128, classes: &[&str]) -> bool {
+    let named = admitted.iter().map(String::as_str);
+    named.clone().eq(classes.iter().copied())
+        || matches!(id, 1 | 3) && named.eq(classes.iter().copied().chain(["Replacement"]))
+}
+
 fn functional_rounding(doc: &Document) -> Result<(), ReportError> {
     let names = [
         "HalfUp",
@@ -2015,6 +2022,42 @@ pub(super) fn verify_consolidation(
 
 #[cfg(test)]
 mod procedure_tests;
+
+/// fa-r8zg.32: the laws that value an entry from one rate took in the
+/// Replacement. A report signed before that still verifies; no other law and
+/// no other class gets in with it.
+#[cfg(test)]
+#[test]
+fn only_the_two_quote_laws_may_also_admit_a_replacement() {
+    let classes = ["Original", "Adjusting", "Reversal"];
+    let list = |names: &[&str]| names.iter().map(|name| (*name).into()).collect::<Vec<_>>();
+    let widened = list(&["Original", "Adjusting", "Reversal", "Replacement"]);
+    for id in 1..=12 {
+        assert!(admits_supported_classes(&list(&classes), id, &classes));
+        assert_eq!(
+            admits_supported_classes(&widened, id, &classes),
+            matches!(id, 1 | 3),
+            "law {id}"
+        );
+        for foreign in [
+            list(&["Original", "Adjusting"]),
+            list(&["Original", "Adjusting", "Reversal", "Restatement"]),
+            list(&["Original", "Replacement", "Adjusting", "Reversal"]),
+            list(&[
+                "Original",
+                "Adjusting",
+                "Reversal",
+                "Replacement",
+                "Closing",
+            ]),
+        ] {
+            assert!(
+                !admits_supported_classes(&foreign, id, &classes),
+                "law {id}: {foreign:?}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 #[test]

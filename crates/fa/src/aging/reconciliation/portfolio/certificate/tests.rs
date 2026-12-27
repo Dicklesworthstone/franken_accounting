@@ -365,18 +365,10 @@ fn malformed_containers_and_unbounded_or_noncanonical_scopes_are_refused() {
 fn workpaper_keeps_control_only_units_exact_amounts_selected_detail_and_uncovered_leaves() {
     let mut h = Harness::new();
     // EUR is the control-only unit: its invoice is reversed, so its control
-    // moves and no open item remains. A foreign application would relieve a
-    // base carrying value these unvalued invoices lack (FA-REF-071), so the
-    // partial application is in the book's base unit.
+    // moves and no open item remains. The partial application is in the
+    // book's own currency, which needs no settlement rate.
     let invoice = h.post("eur", "2026-03-01", h.eur, ("ar", "sales"), 100, None);
-    h.reverse(
-        "eur-reversed",
-        "2026-03-15",
-        h.eur,
-        ("ar", "sales"),
-        100,
-        invoice,
-    );
+    h.reverse("eur-reversed", "2026-03-15", invoice);
     let exact = (1_i128 << 90) + 1;
     let usd = h.post("usd", "2026-03-01", h.usd, ("ar", "sales"), exact, None);
     h.post(
@@ -680,14 +672,7 @@ fn an_unvalued_foreign_application_is_refused_without_changing_the_workpaper_sou
 
     let mut h = Harness::new();
     let exact = (1_i128 << 90) + 1;
-    let invoice = h.post(
-        "unvalued-eur",
-        "2026-03-01",
-        h.eur,
-        ("ar", "sales"),
-        exact,
-        None,
-    );
+    let invoice = h.post("eur", "2026-03-01", h.eur, ("ar", "sales"), exact, None);
     let before = h.head();
     let rows = h.book.db.vertices().unwrap();
     let report = h.report(&h.request());

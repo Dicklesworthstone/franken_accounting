@@ -1172,6 +1172,7 @@ pub(super) fn emit_allocation_reviewed(
     driver_oid: Oid,
     bytes: &[u8],
 ) -> Result<(), Fail> {
+    crate::fx::admit_reviewed(book, proposal)?;
     let review_out = args.flag("--review-out");
     let workpaper = args
         .flag("--workpaper-out")

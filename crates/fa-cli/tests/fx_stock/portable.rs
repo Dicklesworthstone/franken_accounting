@@ -121,21 +121,6 @@ fn functional_certificates_export_from_retained_and_file_sources_and_verify_offl
     );
 }
 
-/// The units a report left out, as `column/unit/legs`.
-fn left_out(event: &Json) -> Vec<String> {
-    rows(data(event), "excluded_quantity_units")
-        .iter()
-        .map(|row| {
-            format!(
-                "{}/{}/{}",
-                row.get("column").and_then(Json::as_str).unwrap_or("-"),
-                text(row, "unit"),
-                integer(row, "legs")
-            )
-        })
-        .collect()
-}
-
 /// fa-r8zg.32: a firm that records hours and holds shares beside its fees gets
 /// its statements in one currency. Each report names what it left out, also
 /// from the maintained month and in a replay, and an outsider can verify it.

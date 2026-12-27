@@ -85,6 +85,24 @@ pub(crate) fn refused(message: impl Into<String>) -> Refusal {
     )
 }
 
+/// An entry in another currency carries its value in the book's (FA-REF-222),
+/// and the additive method recomputes no conversion.
+fn assumes_foreign_money(source: &ScenarioDiffCertificate) -> Refusal {
+    Refusal::new(
+        fa_notary::code::SCOPE_UNSUPPORTED,
+        exit::REFUSAL,
+        format!(
+            "scenario `{}` assumes an entry in another currency, and a bundle for an outsider cannot prove its conversion yet",
+            source.name()
+        ),
+        "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
+        format!(
+            "check the whole scenario inside the book with `fa replay C:{} --json`; for an outsider, fork a second scenario without the entries in another currency, certify and bundle that one, and tell the recipient which entries it leaves out",
+            crate::certificate::hex(source.digest())
+        ),
+    )
+}
+
 /// Only this module can construct a value eligible for the private receipt
 /// bridge, after native replay and full current-authority disclosure succeed.
 pub(crate) struct PreparedScenarioMath {
@@ -216,6 +234,9 @@ impl Book {
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in view.intents.iter().take(through) {
             let p = planned.intent.proposal();
+            if p.class == EntryClass::ORIGINAL && p.base_totals.is_some() {
+                return Ok(Err(assumes_foreign_money(source)));
+            }
             if p.class != EntryClass::ORIGINAL
                 || p.schema_minor > 1
                 || !matches!(p.origin, EntryOrigin::Intent { intent_kind: 1, .. })

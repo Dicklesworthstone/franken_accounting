@@ -45,7 +45,7 @@ fn account(code: &str, kind: AccountType) -> AccountSpec {
         account_type: kind.0,
         normal_balance: u8::from(kind == AccountType::REVENUE),
         is_leaf: true,
-        unit_policy: UnitPolicy::AnyCurrency,
+        unit_policy: UnitPolicy::AnyUnit,
         parent_code: None,
         limit: None,
     }

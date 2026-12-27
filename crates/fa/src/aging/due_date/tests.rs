@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::foreign_money::ValuedAtParAsync;
 use crate::{BookKeys, Entropy};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
@@ -253,6 +254,7 @@ impl Harness {
             extensions,
             tags: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,

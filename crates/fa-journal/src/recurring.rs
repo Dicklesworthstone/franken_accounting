@@ -138,8 +138,10 @@ pub struct RecurringView {
     pub cancelled_at: Option<CommitSeq>,
     pub next_index: u64,
     pub next_date: Option<DateDay>,
-    /// A cadence-law refusal (for example PreserveDay in a short month).
-    pub blocked: Option<String>,
+    /// Why nothing more can be posted until the schedule is cancelled: a
+    /// cadence-law refusal (for example PreserveDay in a short month), or a
+    /// template in foreign money that an older kernel accepted.
+    pub blocked: Option<Refusal>,
 }
 
 /// An unminted occurrence derived from one independently approved schedule.
@@ -596,6 +598,54 @@ pub fn plan_recurring<V: Vfs + Clone>(
     capability: &Capability,
     spec: RecurringSpec,
 ) -> Outcome<RecurringPlan> {
+    let plan = match bound_plan(db, ctx, book, capability, spec)? {
+        Ok(plan) => plan,
+        Err(r) => return Ok(Err(r)),
+    };
+    Ok(refuse_foreign_template(db, book, &plan.spec.template)?.map(|()| plan))
+}
+
+/// Every occurrence in foreign money would be refused, because a schedule
+/// cannot name the rate of a day to come, so the schedule is (fa-r8zg.32). A
+/// repeat of one that is already recorded still returns it.
+fn refuse_foreign_template<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    template: &EntryPayload,
+) -> Outcome<()> {
+    let base_unit = crate::genesis::read_book_spec(db)?
+        .ok_or_else(|| corrupt("the book root has no spec"))?
+        .base_unit;
+    Ok(crate::fx::refuse_foreign_money(
+        template.legs.iter().map(|leg| leg.amount.unit),
+        crate::fx::Unvalued::RECURRING,
+        base_unit,
+        &book.units,
+    ))
+}
+
+/// The refusal of an occurrence. A template in foreign money is refused every
+/// month, and each one that is due keeps the month from closing, so the way out
+/// begins with the end of its schedule.
+fn end_schedule(name: &str, mut refusal: Refusal) -> Refusal {
+    if refusal.code == code::FOREIGN_UNVALUED {
+        refusal.fix = format!(
+            "end the schedule with `fa schedule recurring cancel '{}' --reason <why>`, then {}",
+            name.replace('\'', "'\\''"),
+            refusal.fix
+        );
+    }
+    refusal
+}
+
+/// The plan `spec` makes for this creator in this book.
+fn bound_plan<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    spec: RecurringSpec,
+) -> Outcome<RecurringPlan> {
     ctx.query().with_restriction(|| {
         if let Err(r) = admit(db, ctx, book, capability, true, None)? {
             return Ok(Err(r));
@@ -697,7 +747,7 @@ pub async fn create_recurring<V: Vfs + Clone>(
             "the approved schedule is bound to a different creator capability or book",
         )));
     }
-    let rebuilt = match plan_recurring(db, ctx, book, capability, plan.spec.clone())? {
+    let rebuilt = match bound_plan(db, ctx, book, capability, plan.spec.clone())? {
         Ok(plan) => plan,
         Err(r) => return Ok(Err(r)),
     };
@@ -748,6 +798,10 @@ pub async fn create_recurring<V: Vfs + Clone>(
             recorded_at: row.created_at,
             already_recorded: true,
         }));
+    }
+    if let Err(r) = refuse_foreign_template(db, book, &plan.spec.template)? {
+        txn.abort();
+        return Ok(Err(r));
     }
     if let Err(r) = crate::outcome::require_unused_legacy_key(
         &txn,
@@ -1280,8 +1334,14 @@ pub fn recurring_schedules_at<V: Vfs + Clone>(
     {
         let spec = &record.plan.spec;
         let (next_date, blocked) = match next_date(&record) {
-            Ok(date) => (date, None),
-            Err(error) => (None, Some(error.to_string())),
+            Ok(None) => (None, None),
+            Ok(date) => (
+                date,
+                refuse_foreign_template(db, book, &spec.template)?
+                    .err()
+                    .map(|refusal| end_schedule(&spec.name, refusal)),
+            ),
+            Err(error) => (None, Some(refusal(error.to_string()))),
         };
         out.push(RecurringView {
             schedule,
@@ -1893,7 +1953,7 @@ fn stage_close_occurrences<V: Vfs + Clone>(
                 )));
             }
             Err(refusal) => {
-                return Ok(Err(refusal
+                return Ok(Err(end_schedule(&candidate.schedule_name, refusal)
                     .at("schedule", candidate.schedule_name.as_str())
                     .at("occurrence_index", candidate.index)));
             }
@@ -2410,7 +2470,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                         name: record.plan.spec.name.clone(),
                         index: record.next_index,
                         date: Some(date),
-                        refusal: r,
+                        refusal: end_schedule(&record.plan.spec.name, r),
                     });
                     break;
                 }

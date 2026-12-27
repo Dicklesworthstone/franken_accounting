@@ -754,9 +754,11 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let batch_oid = match text_field(&doc, "batch_oid", CHUNK)? {
                 Some(b_str) => Oid(document::hex32(b_str, "batch_oid")?),
+                // A rate values the chunk; it is not where the chunk came from.
                 None => proposal
                     .evidence
-                    .first()
+                    .iter()
+                    .find(|e| e.role != fa_journal::fx::RATE_EVIDENCE_ROLE)
                     .map(|e| e.document_oid)
                     .or_else(|| run_row.as_ref().map(|r| r.body.trial_balance))
                     .unwrap_or(Oid([0u8; 32])),
@@ -783,6 +785,13 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // Two people sign this plan next: say now what its commit
                 // would refuse, above all a period that is not Locked yet.
                 book.rehearse_migration_chunk(proposal.clone(), &capability)??;
+                let name = String::from_utf8_lossy(&proposal.idempotency_key);
+                crate::fx::warn_unvalued_import(
+                    &book,
+                    &ctx.out,
+                    std::iter::once((format!("chunk `{name}`"), &proposal)),
+                    "prepare the chunk again",
+                );
                 let bytes = encode_migrate_plan(0, run_vid, &proposal)?;
                 let plan_out = args.flag("--plan-out");
                 if let Some(out_path) = plan_out {

@@ -33,7 +33,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, ObjectId, QueryCx, VId};
 
 use super::{
     FunctionalCell, FunctionalCellKey, FunctionalFold, FunctionalFoldWork, FunctionalState,
-    add_functional_entry, digest_of, fold_functional_entry_contributions,
+    UnvaluedPairs, add_functional_entry, digest_of, fold_functional_entry_contributions,
     literal_period_functional_state,
 };
 use crate::{
@@ -732,7 +732,7 @@ fn release<V: Vfs + Clone>(
     // Derive the release from the immutable original amount/entity payload.
     // One temporary entry fold also reuses the source entity-balance law.
     let mut released = BTreeMap::new();
-    let empty_cancelled = std::collections::BTreeSet::new();
+    let unvalued = UnvaluedPairs::default();
     let mut released_quantities = BTreeMap::new();
     add_functional_entry(
         &mut released,
@@ -743,7 +743,7 @@ fn release<V: Vfs + Clone>(
         period,
         (held_at, at),
         None,
-        &empty_cancelled,
+        &unvalued,
         &mut released_quantities,
     )?;
     for (unit, released) in released_quantities {
@@ -766,7 +766,7 @@ fn release<V: Vfs + Clone>(
         target.vid,
         &hold,
         None,
-        &empty_cancelled,
+        &unvalued,
     )?;
     if state.pending_holds.remove(&(held_at, target.vid)) != Some(expected) {
         return Err(drift(
@@ -913,7 +913,7 @@ fn apply_tail<V: Vfs + Clone>(
                 continue;
             }
             state.fold.watermark = Some(state.fold.watermark.map_or(at, |prior| prior.max(at)));
-            let empty_cancelled = std::collections::BTreeSet::new();
+            let unvalued = UnvaluedPairs::default();
             if entry.proposal.class == EntryClass::PENDING {
                 match add_functional_entry(
                     &mut pending,
@@ -924,7 +924,7 @@ fn apply_tail<V: Vfs + Clone>(
                     &state.fold.period,
                     (at, through),
                     None,
-                    &empty_cancelled,
+                    &unvalued,
                     &mut state.fold.excluded_quantity_units,
                 ) {
                     Ok(()) => {}
@@ -935,7 +935,7 @@ fn apply_tail<V: Vfs + Clone>(
                         RegisterError::Overflow
                         | RegisterError::Capacity(_)
                         | RegisterError::ProjectionDrift(_)
-                        | RegisterError::InvalidSelection(_),
+                        | RegisterError::Unvalued(_),
                     ) => return Ok(Tail::Rebuild),
                     Err(error) => return Err(error),
                 }
@@ -947,7 +947,7 @@ fn apply_tail<V: Vfs + Clone>(
                     vid,
                     &entry,
                     None,
-                    &empty_cancelled,
+                    &unvalued,
                 )?;
                 if state.pending_holds.insert((at, vid), digest).is_some() {
                     return Err(
@@ -964,11 +964,12 @@ fn apply_tail<V: Vfs + Clone>(
                     &state.fold.period,
                     (at, through),
                     None,
-                    &empty_cancelled,
+                    &unvalued,
                     &mut state.fold.excluded_quantity_units,
                 ) {
                     Ok(()) => {}
-                    Err(RegisterError::InvalidSelection(_)) => return Ok(Tail::Rebuild),
+                    // Its exact reversal may stand beside it.
+                    Err(RegisterError::Unvalued(_)) => return Ok(Tail::Rebuild),
                     Err(error) => return Err(error),
                 }
                 state.posted_legs_digest = fold_functional_entry_contributions(
@@ -979,7 +980,7 @@ fn apply_tail<V: Vfs + Clone>(
                     vid,
                     &entry,
                     None,
-                    &empty_cancelled,
+                    &unvalued,
                 )?;
                 state.fold.entries = state
                     .fold

@@ -285,7 +285,7 @@ pub(super) fn fold(
             let (unit_id, left_amt, right_amt) = if let Some(values) = valued {
                 let (Some(left), Some(right)) = (values[pair.left], values[pair.right]) else {
                     return Err(invalid(
-                        "a declared intercompany pair must be money, not a quantity",
+                        "a declared intercompany pair must be money with its value in the book's currency",
                     ));
                 };
                 (spec.base, left, right)

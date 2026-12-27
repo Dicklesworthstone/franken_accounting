@@ -1011,6 +1011,38 @@ impl Book {
         )))
     }
 
+    /// Repeat the valuation of a retained proposal from Rate documents the
+    /// caller has read in full. This needs `Read` alone, because it prepares no
+    /// posting: a new proposal is valued by [`Self::value_fx_proposal`], which
+    /// also checks the custody of its rates, and the posting kernel computes
+    /// the values of either again.
+    pub fn repeat_fx_valuation(
+        &self,
+        capability: &fa_journal::Capability,
+        proposal: fa_model::EntryPayload,
+        law: crate::FxLawId,
+        rates: &[crate::FxRateDocument],
+    ) -> Outcome<fa_model::EntryPayload> {
+        let spec = match self.spec(capability)? {
+            Ok(spec) => spec,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        Ok(fa_journal::fx::value_proposal(
+            &mut budget,
+            proposal,
+            &spec,
+            &self.context().units,
+            law,
+            rates,
+        ))
+    }
+
     /// Derive an FX proposal for the holder's own open draft without granting
     /// document or balance reads. Every generated effect is admitted before
     /// return and independently validated when the intent enters the draft.

@@ -138,6 +138,7 @@ pub(super) fn replay(
         envelopes,
         infos,
         legs,
+        None,
         visible_migrations,
         resolved,
     )?;

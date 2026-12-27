@@ -5,6 +5,8 @@
 
 pub use fa::{Book, BookKeys, Entropy, query};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
 #[path = "support/signed_approval.rs"]
 mod signed_approval;
 

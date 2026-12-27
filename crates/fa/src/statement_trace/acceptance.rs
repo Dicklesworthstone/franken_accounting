@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::foreign_money::ValuedAtParAsync;
 use crate::{BookKeys, Entropy, StatementDefinition, StatementSelection};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
@@ -216,6 +217,7 @@ impl Harness {
             extensions: Vec::new(),
             tags: Vec::new(),
         };
+        let proposal = self.runtime.block_on(self.book.at_par(&cx, proposal));
         self.runtime
             .block_on(self.book.post(
                 &cx,
@@ -420,9 +422,13 @@ fn prior_year_and_native_currency_impacts_use_the_production_stock_activity_rule
         delta(&stock.publications()[1], "assets", h.usd),
         vec![-15, 0]
     );
-    assert_eq!(delta(&stock.publications()[2], "assets", h.usd), vec![0, 0]);
+    // The third publication retains the euro's rate and moves nothing.
+    assert_eq!(stock.publications().len(), 4);
+    assert!(stock.publications()[2].entries.is_empty());
+    assert!(stock.publications()[2].changes.is_empty());
+    assert_eq!(delta(&stock.publications()[3], "assets", h.usd), vec![0, 0]);
     assert_eq!(
-        delta(&stock.publications()[2], "assets", h.eur),
+        delta(&stock.publications()[3], "assets", h.eur),
         vec![-7, 0]
     );
     let income = h.trace(&h.request(before, "income-statement"));
@@ -444,7 +450,7 @@ fn prior_year_and_native_currency_impacts_use_the_production_stock_activity_rule
         vec![15, 0]
     );
     assert_eq!(
-        delta(&income.publications()[2], &expense, h.eur),
+        delta(&income.publications()[3], &expense, h.eur),
         vec![7, 0]
     );
 }

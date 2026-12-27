@@ -3,6 +3,7 @@
 //! only reconstruction from the authenticated complete prefix can reject them.
 
 use super::*;
+use crate::foreign_money::ValuedAtParAsync;
 use fa_verify::report::{VerifiedReport, verify_report_expected};
 
 #[path = "offline/account_screens.rs"]
@@ -131,6 +132,7 @@ fn template(f: &Fixture, source: VId, key: &[u8], date: u8) -> EntryPayload {
 
 fn post(f: &mut Fixture, proposal: EntryPayload) -> VId {
     let cx = f.cx();
+    let proposal = f.runtime.block_on(f.book.at_par(&cx, proposal));
     f.runtime
         .block_on(f.book.post(
             &cx,

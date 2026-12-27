@@ -305,9 +305,6 @@ pub fn assemble_with_registries(
 /// bytes(BookSpec), then list(fixed32 Rate OID, bytes(inline DocumentRecord)).
 /// BookSpec is a declared report basis bound by the expected certificate and
 /// signed bundle; it does not assert separate checkpoint membership at genesis.
-///
-/// `units` is the book's unit table at known-at, the one the `units` registry
-/// frame encodes. It tells money, which needs a value, from quantities.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_functional_with_registries(
     journal: &Journal,
@@ -316,7 +313,6 @@ pub fn assemble_functional_with_registries(
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
     registries: &[(String, Vec<u8>)],
-    units: &fa_money::UnitRegistry,
     book_spec: &[u8],
     rates: &[(Oid, Vec<u8>)],
 ) -> Outcome<Bundle> {
@@ -343,7 +339,7 @@ pub fn assemble_functional_with_registries(
             "functional report requires its exact six-registry closure and supported native source",
         )));
     }
-    if let Err(refusal) = functional::validate(journal, known_at, units, book_spec, rates)? {
+    if let Err(refusal) = functional::validate(journal, known_at, book_spec, rates)? {
         return Ok(Err(refusal));
     }
     assemble_inner(

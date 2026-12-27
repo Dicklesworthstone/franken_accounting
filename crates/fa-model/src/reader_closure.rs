@@ -529,11 +529,12 @@ impl RegisteredReader {
 }
 
 /// Registered refusal code when a functional-only reader encounters an admitted
-/// entry whose non-base legs carry no functional valuation (`base_totals: None`).
-/// References `fa-journal`'s `CLASS_NOT_IMPLEMENTED` (`FA-REF-102`).
+/// entry that holds foreign money without its value (`base_totals: None`) and
+/// that no exact reversal cancels.
+/// References `fa-journal`'s `FOREIGN_UNVALUED` (`FA-REF-222`).
 #[must_use]
 pub const fn refusal_unvalued_foreign() -> &'static str {
-    "FA-REF-102"
+    "FA-REF-222"
 }
 
 /// Registered refusal code when an interop format cannot merge distinct unit
@@ -759,8 +760,9 @@ const fn support_gl_export(shape: EntryShape) -> ReaderSupport {
 
 /// Year-end close (`prepare_year_end_close`, `verify_year_end_close`) reads
 /// every nominal entry in the fiscal year. Party-tagged nominal legs (including
-/// realized FX differences and revaluations) are supported under v4 (`fa-r8zg.31`);
-/// unvalued foreign currency or non-currency nominal legs refuse with `FA-REF-102`.
+/// realized FX differences and revaluations) are supported under v4 (`fa-r8zg.31`),
+/// and shares, hours and other quantities are named and left where they are
+/// under v5 (`fa-r8zg.32`); unvalued foreign currency refuses with `FA-REF-222`.
 const fn support_close_plan(shape: EntryShape) -> ReaderSupport {
     match shape {
         EntryShape::OriginalBaseUnit => ReaderSupport::Supported,

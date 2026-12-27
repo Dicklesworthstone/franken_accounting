@@ -2,6 +2,7 @@
 //! conditional mathematics. The verifier never opens the producer's book.
 
 use super::*;
+use crate::foreign_money::ValuedAtPar;
 use crate::signed_approval::ApproveWithKey;
 use crate::{BookKeys, Entropy, ProducedBundle, scenario_math_request};
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, ScenarioFork, UnitPolicy};
@@ -29,6 +30,7 @@ struct Fixture {
     book: Book,
     usd: UnitId,
     eur: UnitId,
+    share: UnitId,
     evidence: Document,
     assumption: Document,
 }
@@ -37,6 +39,7 @@ impl Fixture {
         let units = UnitRegistry::embedded().unwrap();
         let usd = units.lookup("USD").unwrap();
         let eur = units.lookup("EUR").unwrap();
+        let share = units.lookup("SHARE").unwrap();
         let mut book = Book::create_memory(
             BookKeys::for_development(0x6a),
             BookSpec {
@@ -59,7 +62,7 @@ impl Fixture {
                 account_type: kind,
                 normal_balance: u8::from(kind == 4),
                 is_leaf: true,
-                unit_policy: UnitPolicy::AnyCurrency,
+                unit_policy: UnitPolicy::AnyUnit,
                 parent_code: None,
                 limit: None,
             })
@@ -110,6 +113,7 @@ impl Fixture {
             book,
             usd,
             eur,
+            share,
             evidence,
             assumption,
         };
@@ -207,11 +211,12 @@ impl Fixture {
         unit: UnitId,
         value: i128,
     ) {
-        let intent = fa_intents::PostIntent::new(
-            self.proposal(key, date, debit, credit, unit, value),
-            Vec::new(),
-        )
-        .unwrap();
+        let proposal = self.proposal(key, date, debit, credit, unit, value);
+        self.assume(proposal);
+    }
+
+    fn assume(&mut self, proposal: EntryPayload) {
+        let intent = fa_intents::PostIntent::new(proposal, Vec::new()).unwrap();
         self.book
             .run_in_scenario(cap(&["post"]), NAME, intent)
             .unwrap()
@@ -505,7 +510,7 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
     f.plan("assumed-sale", day(1, 15), "1000", "4000", f.usd, 500);
     f.plan("assumed-cost", day(1, 16), "6000", "1000", f.usd, 120);
     f.plan("outside-january", day(2, 5), "6000", "1000", f.usd, 40);
-    f.plan("assumed-eur", day(1, 17), "1000", "4000", f.eur, 60);
+    f.plan("assumed-shares", day(1, 17), "1000", "4000", f.share, 60);
     let certified = f.certify(false);
     let expected = question(&certified.report);
     let source_bytes = certified.certificate.canonical_bytes().unwrap();
@@ -515,7 +520,7 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
     let produced = f.produce(&certified.certificate);
     let key = f.book.checkpoint_public_key();
     let usd = f.usd.0;
-    let eur = f.eur.0;
+    let share = f.share.0;
     drop(f);
     let replay = verify(&produced, key, &expected, certified.certificate.digest());
     assert_eq!(replay.output, certified.certificate.output());
@@ -565,7 +570,7 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
         replay
             .rows
             .iter()
-            .filter(|row| row.unit == eur)
+            .filter(|row| row.unit == share)
             .map(|row| row.delta)
             .sum::<i128>(),
         0
@@ -606,6 +611,52 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
             .unwrap_err()
             .predicate,
         "scenario_input_authority"
+    );
+}
+
+#[test]
+fn a_scenario_that_assumes_foreign_money_says_why_it_cannot_be_bundled() {
+    let mut f = Fixture::new();
+    // The scenario reads the book as of its fork, so the euro's rate is
+    // retained before that.
+    let assumed = f.proposal("assumed-eur", day(1, 17), "1000", "4000", f.eur, 60);
+    let assumed = f.book.at_par(assumed);
+    f.open();
+    f.plan("assumed-sale", day(1, 15), "1000", "4000", f.usd, 500);
+    f.assume(assumed);
+    let certified = f.certify(false);
+    f.book
+        .checkpoint(PRINCIPAL, &cap(&["read", "produce", "witness"]))
+        .unwrap()
+        .unwrap();
+    let refusal = f
+        .book
+        .produce_scenario_math_bundle(
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            None,
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
+    assert!(
+        refusal
+            .message
+            .contains("assumes an entry in another currency"),
+        "{refusal:?}"
+    );
+    let replay = format!(
+        "fa replay C:{}",
+        crate::certificate::hex(certified.certificate.digest())
+    );
+    assert!(refusal.fix.contains(&replay), "{refusal:?}");
+    assert_eq!(
+        f.book
+            .replay_scenario_diff(PRINCIPAL, &cap(&["read"]), &certified.certificate)
+            .unwrap()
+            .unwrap(),
+        certified.report
     );
 }
 

@@ -356,12 +356,12 @@ fn native_basis<V: Vfs + Clone>(
         .checked_sub(1)
         .map(DateDay)
         .ok_or_else(|| corrupt("opening cutoff underflow"))?;
-    let opening_stock = match super::member_fold(
-        fa_registers::fold_functional_stock(db, book, opening_day, Some(at)),
-        (db, book, at),
-        (&spec, opening_day),
-        |_| Ok(true),
-    )? {
+    let opening_stock = match super::member_fold(fa_registers::fold_functional_stock(
+        db,
+        book,
+        opening_day,
+        Some(at),
+    ))? {
         Ok(stock) => stock,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -467,8 +467,7 @@ fn native_basis<V: Vfs + Clone>(
         })
         .map(|(vid, entry, _)| (*vid, entry))
         .collect();
-    let cancelled =
-        fa_registers::fx::collect_cancelled_unvalued_pairs(&spec, &source.units, &in_scope);
+    let cancelled = fa_journal::unvalued::cancelled_pairs(&spec, &source.units, &in_scope);
     let mut layers = Vec::new();
     let mut origins = BTreeMap::new();
     for (vid, entry, recorded_at) in &entries {

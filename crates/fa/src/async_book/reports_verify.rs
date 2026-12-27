@@ -302,6 +302,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// The entries that keep a report in the book's currency from being made:
+    /// foreign money without its value (fa-r8zg.32). Read-only.
+    pub fn unvalued_foreign_entries(
+        &self,
+        cx: &PurposeContexts,
+        known_at: Option<CommitSeq>,
+    ) -> Result<fa_registers::UnvaluedForeignEntries, BookError> {
+        self.query(cx, |db, book| {
+            Ok(fa_registers::unvalued_foreign_entries(db, book, known_at)?)
+        })
+    }
+
     /// Compare period projections with retained declarations and transitions.
     /// This does not load or validate complete native Entry history; use
     /// [`Self::verify_periods_with_history`] for complete history verification.

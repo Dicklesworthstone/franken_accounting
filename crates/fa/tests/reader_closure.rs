@@ -20,9 +20,9 @@ use fa::{
 use fa_journal::account_role::AccountRoleSpec;
 use fa_journal::chart::ClosingRoutesRequest;
 use fa_journal::{
-    AccountSpec, BookSpec, ExternalEvidenceMode, ExternalEvidencePolicyActivationRequest,
-    ExternalEvidencePolicyRecord, LegalEntitySpec, PostRequest, ScenarioFork, UnitPolicy,
-    WitnessAnchor, WitnessPolicyRecord,
+    AccountSpec, BookSpec, Document, ExternalEvidenceMode, ExternalEvidencePolicyActivationRequest,
+    ExternalEvidencePolicyRecord, LegalEntitySpec, PostRequest, RunBody, RunControlRequest,
+    RunMode, ScenarioFork, TrialBalanceLine, UnitPolicy, WitnessAnchor, WitnessPolicyRecord,
 };
 use fa_model::entry::INTERCOMPANY_PAIRS_EXTENSION;
 use fa_model::intercompany::{IntercompanyPair, IntercompanyPairs};
@@ -73,6 +73,7 @@ fn human_cap(holder: VId) -> Capability {
             Op::Verify,
             Op::Produce,
             Op::Maintain,
+            Op::Migrate,
         ],
         holder,
     )
@@ -582,9 +583,10 @@ enum Action {
         eur_amount: i128,
         entity_idx: usize,
     },
-    ForeignUnvaluedSale {
+    /// A new entry in foreign money carries its value (FA-REF-222); an opening
+    /// balance taken over from another system may come without.
+    ForeignUnvaluedOpening {
         key: String,
-        period_day: DateDay,
         eur_amount: i128,
         entity_idx: usize,
     },
@@ -666,13 +668,12 @@ impl Action {
             } => format!(
                 "fa post --date {period_day} --key {key} --fx-law SpotClose --debit 1010:{eur_amount}:EUR:E{entity_idx} --credit 4010:{eur_amount}:EUR:E{entity_idx}"
             ),
-            Self::ForeignUnvaluedSale {
+            Self::ForeignUnvaluedOpening {
                 key,
-                period_day,
                 eur_amount,
                 entity_idx,
             } => format!(
-                "fa post --date {period_day} --key {key} --debit 1010:{eur_amount}:EUR:E{entity_idx} --credit 4010:{eur_amount}:EUR:E{entity_idx}"
+                "fa migrate stage {key} --debit 1010:{eur_amount}:EUR:E{entity_idx} --credit 3010:{eur_amount}:EUR:E{entity_idx}"
             ),
             Self::IntercompanyBasePair {
                 key,
@@ -1193,6 +1194,181 @@ impl ClosureBook {
         Ok(vec![app_a, app_b])
     }
 
+    /// Take over an opening balance in euros without its value in the book's
+    /// currency, through a complete and approved migration.
+    fn migrate_unvalued_opening(
+        &mut self,
+        key: &str,
+        eur_amount: i128,
+        entity_idx: usize,
+    ) -> Result<(VId, EntryShape), ClosureFailure> {
+        fn done<T>(
+            step: &str,
+            outcome: Result<Result<T, fa_journal::Refusal>, BookError>,
+        ) -> Result<T, ClosureFailure> {
+            outcome
+                .map_err(|e| ClosureFailure {
+                    reader: RegisteredReader::VerifyBook,
+                    outcome_class: "KernelError",
+                    detail: format!("{step}: {e}"),
+                })?
+                .map_err(|r| ClosureFailure {
+                    reader: RegisteredReader::VerifyBook,
+                    outcome_class: "UnexpectedRefusal",
+                    detail: format!("{step}: {}", r.message),
+                })
+        }
+        const OPENING: &str = "FY2026-OPEN";
+        let opening_date = day(2026, 1, 1);
+        for transition in [
+            PeriodTransition::Open,
+            PeriodTransition::SoftClose,
+            PeriodTransition::Close,
+        ] {
+            done(
+                "opening period",
+                self.book.transition_period(
+                    OPENING,
+                    transition,
+                    PRINCIPAL,
+                    1,
+                    format!("{key}-{transition:?}").as_bytes(),
+                    &self.cap,
+                ),
+            )?;
+        }
+        let lock = done(
+            "lock plan",
+            self.book.plan_transition(
+                &self.cap,
+                OPENING,
+                PeriodTransition::Lock,
+                PRINCIPAL,
+                1,
+                format!("{key}-lock").as_bytes(),
+            ),
+        )?;
+        let digest = done("lock digest", self.book.plan_digest(&lock))?;
+        let approvals = self.dual_signed_approvals(digest, opening_date)?;
+        done(
+            "lock",
+            self.book
+                .transition_planned(&lock, PeriodTransition::Lock, &self.cap, &approvals[..1]),
+        )?;
+
+        let balances = Document {
+            book_id: self.book.context().book_id,
+            kind: 18,
+            mime: "text/csv".into(),
+            grade: 3,
+            retrieved_by: PRINCIPAL,
+            bytes: format!("account,EUR cents\n1010,{eur_amount}\n3010,-{eur_amount}\n")
+                .into_bytes(),
+        };
+        done("trial balance", self.book.add_document(&balances))?;
+        let run = RunBody {
+            book_id: balances.book_id,
+            run_key: key.into(),
+            source_system: "legacy".into(),
+            mode: RunMode::OpeningOnly,
+            trial_balance: balances.oid(),
+            opening_date,
+            lines: [("1010", eur_amount), ("3010", -eur_amount)]
+                .into_iter()
+                .map(|(code, mantissa)| TrialBalanceLine {
+                    account_code: code.into(),
+                    unit: self.eur,
+                    mantissa,
+                })
+                .collect(),
+            periods: Vec::new(),
+            detail_base: Vec::new(),
+            sole_opening_source: false,
+        };
+        let cited = balances.evidence_ref(1);
+        let proposal = self
+            .book
+            .open_migration_proposal(
+                PRINCIPAL,
+                &run,
+                vec![cited],
+                format!("{key}-open").as_bytes(),
+                self.book.seal_text(key).expect("seal"),
+            )
+            .expect("migration proposal");
+        done(
+            "migrate open",
+            self.book.open_migration_run(
+                &run,
+                RunControlRequest {
+                    proposal,
+                    capability: self.cap.clone(),
+                    approvals: Vec::new(),
+                },
+            ),
+        )?;
+
+        let entity = Self::entity_code(entity_idx);
+        let mut chunk = self.build_proposal(
+            key,
+            EntryClass::MIGRATION,
+            opening_date,
+            vec![
+                self.leg(Side::Debit, "1010", self.eur, eur_amount, entity),
+                self.leg(Side::Credit, "3010", self.eur, eur_amount, entity),
+            ],
+        );
+        chunk.effective_period = Some(PeriodRef {
+            calendar: self.book.context().calendar.id.clone(),
+            code: OPENING.into(),
+        });
+        chunk.origin = EntryOrigin::Migration {
+            run_ref: run.vid(),
+            source_system: run.source_system.clone(),
+            source_id: self.book.seal_text(key).expect("seal"),
+            source_recorded_at_ns: None,
+            source_entered_by: None,
+            source_approved_by: None,
+            batch_oid: run.trial_balance,
+        };
+        chunk.evidence = vec![cited];
+        let shape = classify_proposal(&chunk, self.usd, &[], &[self.share]);
+        let digest = chunk.proposal_digest().expect("proposal digest");
+        let approvals = self.dual_signed_approvals(digest, opening_date)?;
+        let posted = done(
+            "migrate stage",
+            self.book.post(PostRequest {
+                proposal: chunk,
+                approvals,
+                plan_certificate: None,
+                capability: self.cap.clone(),
+            }),
+        )?;
+
+        let finalize = done(
+            "finalize plan",
+            self.book.plan_migration_transition(
+                &self.cap,
+                run.vid(),
+                fa_journal::migration::kind::FINALIZE,
+                PRINCIPAL,
+                format!("{key}-finalize").as_bytes(),
+                self.book.seal_text(key).expect("seal"),
+            ),
+        )?;
+        let digest = finalize.proposal_digest().expect("proposal digest");
+        let approvals = self.dual_signed_approvals(digest, opening_date)?;
+        done(
+            "migrate finalize",
+            self.book.transition_migration_run(RunControlRequest {
+                proposal: finalize,
+                capability: self.cap.clone(),
+                approvals,
+            }),
+        )?;
+        Ok((posted.entry_ref().vid, shape))
+    }
+
     fn entity_code(idx: usize) -> &'static str {
         if idx.is_multiple_of(2) {
             "PARENT"
@@ -1558,6 +1734,24 @@ impl ClosureBook {
                     }),
                 }
             }
+            Action::ForeignUnvaluedOpening {
+                key,
+                eur_amount,
+                entity_idx,
+            } => {
+                let recorded = self.migrate_unvalued_opening(key, *eur_amount, *entity_idx)?;
+                if faults.fail_unvalued_foreign_in_functional_reports {
+                    return Err(ClosureFailure {
+                        reader: RegisteredReader::TbFunctional,
+                        outcome_class: "UnexpectedRefusal",
+                        detail: format!(
+                            "planted regression (fa-r8zg.32): unvalued foreign entry {:032x} broke functional trial balance and statements",
+                            recorded.0.0
+                        ),
+                    });
+                }
+                Ok(Some(recorded))
+            }
             _ => {
                 let (proposal, has_fx_ic_pair) = match action {
                     Action::BaseSale {
@@ -1618,24 +1812,6 @@ impl ClosureBook {
                             .expect("value fx")
                             .expect("admitted fx");
                         (valued, false)
-                    }
-                    Action::ForeignUnvaluedSale {
-                        key,
-                        period_day,
-                        eur_amount,
-                        entity_idx,
-                    } => {
-                        let e = Self::entity_code(*entity_idx);
-                        let p = self.build_proposal(
-                            key,
-                            EntryClass::ORIGINAL,
-                            *period_day,
-                            vec![
-                                self.leg(Side::Debit, "1010", self.eur, *eur_amount, e),
-                                self.leg(Side::Credit, "4010", self.eur, *eur_amount, e),
-                            ],
-                        );
-                        (p, false)
                     }
                     Action::IntercompanyBasePair {
                         key,
@@ -1788,7 +1964,8 @@ impl ClosureBook {
                     | Action::IssueCapability { .. }
                     | Action::RevokeCapability { .. }
                     | Action::ActivateExternalEvidencePolicy { .. }
-                    | Action::ActivateWitnessPolicy { .. } => unreachable!(),
+                    | Action::ActivateWitnessPolicy { .. }
+                    | Action::ForeignUnvaluedOpening { .. } => unreachable!(),
                 };
                 let is_parent_base_sale = matches!(
                     action,
@@ -1825,18 +2002,6 @@ impl ClosureBook {
                                 outcome_class: "UnexpectedRefusal",
                                 detail: format!(
                                     "planted regression (fa-r8zg.31): party-tagged nominal entry {:032x} blocked year-end close",
-                                    entry_ref.vid.0
-                                ),
-                            });
-                        }
-                        if matches!(action, Action::ForeignUnvaluedSale { .. })
-                            && faults.fail_unvalued_foreign_in_functional_reports
-                        {
-                            return Err(ClosureFailure {
-                                reader: RegisteredReader::TbFunctional,
-                                outcome_class: "UnexpectedRefusal",
-                                detail: format!(
-                                    "planted regression (fa-r8zg.32): unvalued foreign entry {:032x} broke functional trial balance and statements",
                                     entry_ref.vid.0
                                 ),
                             });
@@ -2344,7 +2509,6 @@ fn evaluate_sequence(
                 action,
                 Action::BaseSale { period_day, .. }
                     | Action::ForeignValuedSale { period_day, .. }
-                    | Action::ForeignUnvaluedSale { period_day, .. }
                     | Action::IntercompanyBasePair { period_day, .. }
                     | Action::IntercompanyFxPair { period_day, .. }
                     | Action::PendingHold { period_day, .. }
@@ -2504,9 +2668,8 @@ fn pairwise_admitted_shapes_never_break_a_registered_reader() {
                     entity_idx: 0,
                     with_tag: true,
                 },
-                Action::ForeignUnvaluedSale {
+                Action::ForeignUnvaluedOpening {
                     key: "c4-eur-unval".into(),
-                    period_day: day(2026, 3, 14),
                     eur_amount: 7_500,
                     entity_idx: 1,
                 },
@@ -2784,7 +2947,11 @@ fn closing_reconciliation_replay_and_offline_checks_declare_support_for_every_sh
     }
 
     // Quantity lots (SHARE/HOUR) are Supported in functional reports (`fa-r8zg.32`),
-    // while unvalued foreign monetary entries refuse with `FA-REF-102`.
+    // while unvalued foreign monetary entries refuse with `FA-REF-222`.
+    assert_eq!(
+        fa_model::reader_closure::refusal_unvalued_foreign(),
+        fa_journal::refusal::code::FOREIGN_UNVALUED
+    );
     assert_eq!(
         RegisteredReader::TbFunctional.support(EntryShape::OriginalQuantityOrCommodity),
         ReaderSupport::Supported
@@ -2857,9 +3024,8 @@ fn the_five_pairs_found_on_2026_12_22_are_each_found_when_their_repair_is_switch
         (
             102,
             "pair2-unvalued-fx-functional",
-            Action::ForeignUnvaluedSale {
+            Action::ForeignUnvaluedOpening {
                 key: "culprit-unvalued-eur".into(),
-                period_day: day(2026, 3, 14),
                 eur_amount: 6_500,
                 entity_idx: 0,
             },

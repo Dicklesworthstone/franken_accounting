@@ -227,12 +227,27 @@ impl Fixture {
         } else {
             ("debit", "6000")
         };
+        let value = if amount.ends_with(" EUR") {
+            self.euro_value(date)
+        } else {
+            String::new()
+        };
         let path = self.file(&format!("{key}.json"), &format!(
-            r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"{side}","account":"1000","amount":"{amount}","memo":"{reference}"}},{{"side":"{other_side}","account":"{other_account}","amount":"{amount}"}}]}}"#));
+            r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"{side}","account":"1000","amount":"{amount}","memo":"{reference}"}},{{"side":"{other_side}","account":"{other_account}","amount":"{amount}"}}]{value}}}"#));
         ok(
             &self.book,
             &["post", "--intent", &path, "--evidence", &self.evidence],
         )
+    }
+
+    /// The intent field that values a euro entry of `date` at 1.10 USD, the
+    /// rate retained in the book.
+    fn euro_value(&self, date: &str) -> String {
+        let quote = self.file(&format!("euro-{date}.json"), &format!(
+            r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1772668800000000000,"purpose":"spot_close","source":"ECB reference rate"}}"#));
+        let retained = ok(&self.book, &["fx", "rate", "add", "--from-json", &quote]);
+        let rate = text(data(&retained), "oid");
+        format!(r#","fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#)
     }
 
     fn import(&self, name: &str, format: &str, contents: &str) -> Json {

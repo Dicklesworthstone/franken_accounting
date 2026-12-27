@@ -8756,6 +8756,37 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
         "{versioned}"
     );
 
+    // The day's rate names the bare euro too: the version in force that day.
+    let spot = |as_of: &str| {
+        let quote = dir.join(format!("rate-{as_of}.json"));
+        let terms = json!({
+            "base_unit": "USD",
+            "quote_unit": "EUR",
+            "rate_num": "11",
+            "rate_den": "10",
+            "rounding": "HalfEven",
+            "as_of": as_of,
+            "retrieved_at_ns": 1_773_964_800_000_000_000_u64,
+            "purpose": "spot_close",
+            "source": "ECB reference rate"
+        });
+        std::fs::write(&quote, terms.to_string()).unwrap();
+        let retained: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+            "fx",
+            "rate",
+            "add",
+            "--from-json",
+            &quote.display().to_string(),
+            "--book",
+            &b,
+            "--json",
+        ]))
+        .unwrap();
+        let rate = format!("D:{}", retained["oid"].as_str().unwrap());
+        json!({"law": "SpotClose", "rates": [rate]})
+    };
+    let (march_value, april_value) = (spot("2026-03-20"), spot("2026-04-05"));
+
     // 4. A Preparer MCP session with read + post inspects the journaled units
     //    and cutovers via `fa_registry_unit list`, posts pre/post-cutover bare
     //    "EUR" entries, hits FA-REF-214 on explicit superseded EUR@v0, and
@@ -8813,7 +8844,8 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
                 "legs": [
                     {"side": "debit", "account": "1000", "amount": "100.00 EUR"},
                     {"side": "credit", "account": "4000", "amount": "100.00 EUR"}
-                ]
+                ],
+                "fx": march_value
             },
             "evidence": [ev_oid]
         }),
@@ -8832,7 +8864,8 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
                 "legs": [
                     {"side": "debit", "account": "1000", "amount": "50.1234 EUR"},
                     {"side": "credit", "account": "4000", "amount": "50.1234 EUR"}
-                ]
+                ],
+                "fx": april_value
             },
             "evidence": [ev_oid]
         }),

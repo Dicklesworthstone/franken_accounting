@@ -1070,7 +1070,8 @@ pub(crate) fn excluded_from(
 fn register_refusal<T>(error: fa_registers::RegisterError) -> Outcome<T> {
     match error {
         fa_registers::RegisterError::InvalidSelection(message) => Ok(Err(invalid(message))),
-        fa_registers::RegisterError::Missing(refusal) => Ok(Err(*refusal)),
+        fa_registers::RegisterError::Missing(refusal)
+        | fa_registers::RegisterError::Unvalued(refusal) => Ok(Err(*refusal)),
         fa_registers::RegisterError::Overflow => Ok(Err(invalid(
             "the selected journal amounts exceed the exact register fold range",
         ))),
@@ -1090,14 +1091,17 @@ fn functional_balances<V: Vfs + Clone>(
     through: DateDay,
     at: CommitSeq,
 ) -> Result<FunctionalColumn, fa_registers::RegisterError> {
-    let result = functional_balances_inner(db, book, kind, periods, through, at, true);
-    if result.is_err() && kind.basis() == Basis::Activity {
+    match functional_balances_inner(db, book, kind, periods, through, at, true) {
+        // What the column's periods together leave without a value. One period
+        // at a time would name an entry whose reversal the column does cover.
+        Err(unvalued @ fa_registers::RegisterError::Unvalued(_)) => Err(unvalued),
         // A later period's fold can fail before the shared caller adds an
         // earlier period's totals. Re-run in the original order on error so
         // cross-period overflow retains precedence over any later defect.
-        functional_balances_inner(db, book, kind, periods, through, at, false)
-    } else {
-        result
+        Err(_) if kind.basis() == Basis::Activity => {
+            functional_balances_inner(db, book, kind, periods, through, at, false)
+        }
+        result => result,
     }
 }
 

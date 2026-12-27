@@ -3881,6 +3881,31 @@ fn a_custom_thirteen_period_calendar_posts_and_closes() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Retains the euro's rate of one day, in hundredths of a dollar, and returns
+/// its `D:<oid>` with the event that recorded it.
+fn euro_rate(book: &Path, dir: &Path, date: &str, hundredths: u32) -> (String, String) {
+    let quote = write(
+        dir,
+        &format!("spot-{date}.json"),
+        &format!(
+            r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{hundredths}","rate_den":"100","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1767225600000000000,"purpose":"spot_close","source":"ECB reference rate"}}"#
+        ),
+    );
+    let (code, out, err) = fa(
+        Some(book),
+        &["fx", "rate", "add", "--from-json", &quote, "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let oid = field(&out, "oid").expect("rate oid");
+    (format!("D:{oid}"), out)
+}
+
+/// The intent field that values a euro entry of `date` at 1.10 USD.
+fn euro_value(book: &Path, dir: &Path, date: &str) -> String {
+    let (rate, _) = euro_rate(book, dir, date, 110);
+    format!(r#""fx":{{"law":"SpotClose","rates":["{rate}"]}}"#)
+}
+
 /// fa-thp + fa-waow (plan §4.4, FA-INV-02.unit-version): `fa unit add` and
 /// `fa unit version` journal immutable unit definitions and exact
 /// `ExactPowerOfTen` precision cutovers; posting a superseded unit version
@@ -3926,20 +3951,8 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
 
     // The year-end close needs every sale's value in the book's own USD.
     let spot = |date: &str, hundredths: u32| -> String {
-        let quote = write(
-            &dir,
-            &format!("spot-{date}.json"),
-            &format!(
-                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{hundredths}","rate_den":"100","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1767225600000000000,"purpose":"spot_close","source":"ECB reference rate"}}"#
-            ),
-        );
-        let (code, out, err) = fa(
-            Some(&book),
-            &["fx", "rate", "add", "--from-json", &quote, "--json"],
-        );
-        assert_eq!(code, 0, "{out}\n{err}");
-        let oid = field(&out, "oid").expect("rate oid");
-        format!(r#""fx":{{"law":"SpotClose","rates":["D:{oid}"]}}"#)
+        let (rate, _) = euro_rate(&book, &dir, date, hundredths);
+        format!(r#""fx":{{"law":"SpotClose","rates":["{rate}"]}}"#)
     };
 
     // 1. Historical March entry in EUR@v0 (100.00 EUR) on a USD-base book.
@@ -4433,11 +4446,23 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "ver-eur-v1",
     ]);
 
+    // A day's rate means the version its postings mean, although the newer one
+    // is registered already, and says so.
+    let rate = |date: &str, version: &str| -> String {
+        let (oid, recorded) = euro_rate(&book, &dir, date, 110);
+        assert_eq!(field(&recorded, "quote_unit"), Some(version), "{recorded}");
+        oid
+    };
+    let fx = |oid: String| format!(r#""fx":{{"law":"SpotClose","rates":["{oid}"]}}"#);
+
     // 1. Bare "EUR" on 2026-03-20 (before cutover) posts cleanly as EUR@v0.
     let mar_post = write(
         &dir,
         "mar-post.json",
-        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-bare-eur","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"4000","amount":"100.00 EUR"}],"description":"March bare EUR"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-20","idempotency_key":"mar-bare-eur","legs":[{{"side":"debit","account":"1000","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}],"description":"March bare EUR",{}}}"#,
+            fx(rate("2026-03-20", "EUR@v0"))
+        ),
     );
     let posted_mar = ok(&["post", "--intent", &mar_post, "--evidence", &ev]);
     assert_eq!(field(&posted_mar, "event"), Some("posted"), "{posted_mar}");
@@ -4449,6 +4474,7 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         r#"{"code":"CUST-1","kind":"Customer","name":"Customer One"}"#,
     );
     ok(&["party", "add", &party]);
+    let mar_rate = rate("2026-03-22", "EUR@v0");
     let mar_inv = ok(&[
         "invoice",
         "--party",
@@ -4463,6 +4489,8 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "4000",
         "--line",
         "qty=2 unit_price=\"25.00 EUR\" item=Widget",
+        "--fx-rate",
+        &mar_rate,
         "--evidence",
         &ev,
     ]);
@@ -4496,12 +4524,16 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     let apr_post = write(
         &dir,
         "apr-post.json",
-        r#"{"effective_date":"2026-04-05","idempotency_key":"apr-bare-eur","legs":[{"side":"debit","account":"1000","amount":"50.1234 EUR"},{"side":"credit","account":"4000","amount":"50.1234 EUR"}],"description":"April bare EUR"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-04-05","idempotency_key":"apr-bare-eur","legs":[{{"side":"debit","account":"1000","amount":"50.1234 EUR"}},{{"side":"credit","account":"4000","amount":"50.1234 EUR"}}],"description":"April bare EUR",{}}}"#,
+            fx(rate("2026-04-05", "EUR@v1"))
+        ),
     );
     let posted_apr = ok(&["post", "--intent", &apr_post, "--evidence", &ev]);
     assert_eq!(field(&posted_apr, "event"), Some("posted"), "{posted_apr}");
 
     // 5. Typed `fa invoice` on 2026-04-06 with bare 4dp "EUR" posts cleanly as EUR@v1.
+    let apr_rate = rate("2026-04-06", "EUR@v1");
     let apr_inv = ok(&[
         "invoice",
         "--party",
@@ -4516,6 +4548,8 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "4000",
         "--line",
         "qty=1 unit_price=\"12.3456 EUR\" item=Widget",
+        "--fx-rate",
+        &apr_rate,
         "--evidence",
         &ev,
     ]);
@@ -4641,7 +4675,10 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
     let ok_ob = write(
         &dir,
         "mar-payable.json",
-        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-ap-200","legs":[{"side":"debit","account":"6000","amount":"200.00 EUR"},{"side":"credit","account":"2000","amount":"200.00 EUR"}],"obligation_maturity":[{"ordinal":1,"status":"contractual","installments":[{"due_date":"2026-04-15","amount":"200.00 EUR"}]}],"description":"March payable with obligation maturity"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-20","idempotency_key":"mar-ap-200","legs":[{{"side":"debit","account":"6000","amount":"200.00 EUR"}},{{"side":"credit","account":"2000","amount":"200.00 EUR"}}],"obligation_maturity":[{{"ordinal":1,"status":"contractual","installments":[{{"due_date":"2026-04-15","amount":"200.00 EUR"}}]}}],"description":"March payable with obligation maturity",{}}}"#,
+            euro_value(&book, &dir, "2026-03-20")
+        ),
     );
     let posted = ok(&["post", "--intent", &ok_ob, "--evidence", &ev]);
     assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
@@ -4652,7 +4689,10 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
     let over_cap = write(
         &dir,
         "mar-payable-over.json",
-        r#"{"effective_date":"2026-03-21","idempotency_key":"mar-ap-over","legs":[{"side":"debit","account":"6000","amount":"400.00 EUR"},{"side":"credit","account":"2000","amount":"400.00 EUR"}],"description":"Exceeds 500.00 EUR@v0 ceiling"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-21","idempotency_key":"mar-ap-over","legs":[{{"side":"debit","account":"6000","amount":"400.00 EUR"}},{{"side":"credit","account":"2000","amount":"400.00 EUR"}}],"description":"Exceeds 500.00 EUR@v0 ceiling",{}}}"#,
+            euro_value(&book, &dir, "2026-03-21")
+        ),
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4694,7 +4734,10 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
     let post_file = write(
         &dir,
         "mar-cap.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"3000","amount":"100.00 EUR"}],"description":"March capital contribution"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"mar-cap-100","legs":[{{"side":"debit","account":"1000","amount":"100.00 EUR"}},{{"side":"credit","account":"3000","amount":"100.00 EUR"}}],"description":"March capital contribution",{}}}"#,
+            euro_value(&book, &dir, "2026-03-15")
+        ),
     );
     let posted = ok(&["post", "--intent", &post_file, "--evidence", &ev]);
     let seq_before = int(&doc(&posted), "recorded_at").expect("recorded_at");
@@ -4835,7 +4878,10 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     let post_cap = write(
         &dir,
         "mar-cap.json",
-        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"3000","amount":"100.00 EUR"}],"description":"March capital"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-10","idempotency_key":"mar-cap-100","legs":[{{"side":"debit","account":"1000","amount":"100.00 EUR"}},{{"side":"credit","account":"3000","amount":"100.00 EUR"}}],"description":"March capital",{}}}"#,
+            euro_value(&book, &dir, "2026-03-10")
+        ),
     );
     let posted_cap = ok(&["post", "--intent", &post_cap, "--evidence", &ev]);
     let cap_vid = text(&doc(&posted_cap), "vid").to_string();
@@ -4843,7 +4889,10 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     let post_ar = write(
         &dir,
         "mar-ar.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-ar-40","legs":[{"side":"debit","account":"1200","amount":"40.00 EUR"},{"side":"credit","account":"4000","amount":"40.00 EUR"}],"description":"March invoice"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"mar-ar-40","legs":[{{"side":"debit","account":"1200","amount":"40.00 EUR"}},{{"side":"credit","account":"4000","amount":"40.00 EUR"}}],"description":"March invoice",{}}}"#,
+            euro_value(&book, &dir, "2026-03-15")
+        ),
     );
     let posted_ar = ok(&["post", "--intent", &post_ar, "--evidence", &ev]);
     let seq_before = int(&doc(&posted_ar), "recorded_at").expect("recorded_at");
@@ -5630,16 +5679,18 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         out
     };
 
+    // Fuel in litres: a quantity is allocated without a rate, a currency other
+    // than the book's own is not.
     ok(&["book", "create", "--name", "Unit Alloc Render Co"]);
+    ok(&["unit", "add", "LTR", "--scale", "2", "--kind", "commodity"]);
     let chart_file = write(
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR"},
-            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"EUR"},
-            {"code":"6000","name":"Rent Pool","type":"Expense","leaf":true,"unit":"EUR"},
-            {"code":"6010","name":"Dept A","type":"Expense","leaf":true,"unit":"EUR"},
-            {"code":"6020","name":"Dept B","type":"Expense","leaf":true,"unit":"EUR"}
+            {"code":"1000","name":"Fuel Store","type":"Asset","leaf":true,"unit":"LTR"},
+            {"code":"6000","name":"Fuel Pool","type":"Expense","leaf":true,"unit":"LTR"},
+            {"code":"6010","name":"Dept A","type":"Expense","leaf":true,"unit":"LTR"},
+            {"code":"6020","name":"Dept B","type":"Expense","leaf":true,"unit":"LTR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart_file]);
@@ -5648,21 +5699,21 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     ok(&["period", "open", "FY2026-P04"]);
     let ev = source_doc(&dir, &book);
 
-    let post_rent = write(
+    let post_fuel = write(
         &dir,
-        "mar-rent.json",
-        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-rent-100","legs":[{"side":"debit","account":"6000","amount":"100.00 EUR"},{"side":"credit","account":"1000","amount":"100.00 EUR"}],"description":"March rent pool"}"#,
+        "mar-fuel.json",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-fuel-100","legs":[{"side":"debit","account":"6000","amount":"100.00 LTR"},{"side":"credit","account":"1000","amount":"100.00 LTR"}],"description":"March fuel pool"}"#,
     );
-    let posted = ok(&["post", "--intent", &post_rent, "--evidence", &ev]);
+    let posted = ok(&["post", "--intent", &post_fuel, "--evidence", &ev]);
     let seq_before = int(&doc(&posted), "recorded_at")
         .expect("recorded_at")
         .to_string();
 
-    // Evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Evolve LTR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(&[
         "unit",
         "version",
-        "EUR",
+        "LTR",
         "--scale",
         "4",
         "--effective-from",
@@ -5670,25 +5721,25 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-eur-v1",
+        "ver-ltr-v1",
     ]);
 
-    // 1. Pre-cutover waterfall allocation with bare `"cap": "60.00 EUR"` MUST resolve
-    //    both `total` and `cap` to EUR@v0 (scale 2), succeeding cleanly.
+    // 1. Pre-cutover waterfall allocation with bare `"cap": "60.00 LTR"` MUST resolve
+    //    both `total` and `cap` to LTR@v0 (scale 2), succeeding cleanly.
     let waterfall_ok = write(
         &dir,
         "alloc-waterfall.json",
         r#"{
             "source": "6000",
             "source_side": "debit",
-            "total": "100.00 EUR",
+            "total": "100.00 LTR",
             "effective_date": "2026-03-20",
             "idempotency_key": "alloc-wf-ok",
             "description": "Pre-cutover waterfall allocation",
             "method": "waterfall",
             "targets": [
-                {"account": "6010", "cap": "60.00 EUR"},
-                {"account": "6020", "cap": "100.00 EUR"}
+                {"account": "6010", "cap": "60.00 LTR"},
+                {"account": "6020", "cap": "100.00 LTR"}
             ]
         }"#,
     );
@@ -5699,22 +5750,22 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "{wf_rev}"
     );
 
-    // Planted negative: pre-cutover waterfall `"cap": "60.0001 EUR"` MUST fail usage
-    // (exit 2) because bare EUR on 2026-03-20 resolves to scale-2 EUR@v0, not EUR@v1.
+    // Planted negative: pre-cutover waterfall `"cap": "60.0001 LTR"` MUST fail usage
+    // (exit 2) because bare LTR on 2026-03-20 resolves to scale-2 LTR@v0, not LTR@v1.
     let waterfall_bad = write(
         &dir,
         "alloc-waterfall-bad.json",
         r#"{
             "source": "6000",
             "source_side": "debit",
-            "total": "100.00 EUR",
+            "total": "100.00 LTR",
             "effective_date": "2026-03-20",
             "idempotency_key": "alloc-wf-bad",
             "description": "Pre-cutover invalid scale waterfall cap",
             "method": "waterfall",
             "targets": [
-                {"account": "6010", "cap": "60.0001 EUR"},
-                {"account": "6020", "cap": "100.00 EUR"}
+                {"account": "6010", "cap": "60.0001 LTR"},
+                {"account": "6020", "cap": "100.00 LTR"}
             ]
         }"#,
     );
@@ -5734,7 +5785,7 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     );
 
     // 2. Pre-cutover tiered balance allocation with omitted `"unit"` and bare
-    //    `"upper_bound": "40.00 EUR"` MUST resolve to EUR@v0 cleanly.
+    //    `"upper_bound": "40.00 LTR"` MUST resolve to LTR@v0 cleanly.
     let tiered_ok = write(
         &dir,
         "alloc-tiered.json",
@@ -5750,7 +5801,7 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
                 {"account": "6020"}
             ],
             "brackets": [
-                {"upper_bound": "40.00 EUR", "weights": [1, 1]},
+                {"upper_bound": "40.00 LTR", "weights": [1, 1]},
                 {"upper_bound": "unbounded", "weights": [3, 1]}
             ]
         }"#,
@@ -5762,8 +5813,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "{tiered_rev}"
     );
 
-    // 3. Historical Markdown TB exhibit at `seq_before` MUST preserve clean "EUR"
-    //    spelling without leaking later "EUR@v0" into the rendered document.
+    // 3. Historical Markdown TB exhibit at `seq_before` MUST preserve clean "LTR"
+    //    spelling without leaking later "LTR@v0" into the rendered document.
     let hist_md_out = ok(&[
         "tb",
         "--period",
@@ -5778,18 +5829,18 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let hist_md_doc = doc(hist_md_lines[1]);
     let hist_md = text(&hist_md_doc, "markdown");
     assert!(hist_md.contains("100.00"), "hist md: {hist_md}");
-    assert!(hist_md.contains("EUR"), "hist md: {hist_md}");
+    assert!(hist_md.contains("LTR"), "hist md: {hist_md}");
     assert!(
-        !hist_md.contains("EUR@v0"),
-        "historical TB exhibit leaked EUR@v0: {hist_md}"
+        !hist_md.contains("LTR@v0"),
+        "historical TB exhibit leaked LTR@v0: {hist_md}"
     );
 
-    // 4. Post-cutover Markdown TB exhibit (with both EUR@v0 and EUR@v1 in the book)
-    //    MUST disambiguate EUR@v0 vs EUR@v1 explicitly when rendering both versions.
+    // 4. Post-cutover Markdown TB exhibit (with both LTR@v0 and LTR@v1 in the book)
+    //    MUST disambiguate LTR@v0 vs LTR@v1 explicitly when rendering both versions.
     let post_apr = write(
         &dir,
-        "apr-rent.json",
-        r#"{"effective_date":"2026-04-10","idempotency_key":"apr-rent-25","legs":[{"side":"debit","account":"6000","amount":"25.1250 EUR"},{"side":"credit","account":"1000","amount":"25.1250 EUR"}],"description":"April precision rent"}"#,
+        "apr-fuel.json",
+        r#"{"effective_date":"2026-04-10","idempotency_key":"apr-fuel-25","legs":[{"side":"debit","account":"6000","amount":"25.1250 LTR"},{"side":"credit","account":"1000","amount":"25.1250 LTR"}],"description":"April precision fuel"}"#,
     );
     ok(&["post", "--intent", &post_apr, "--evidence", &ev]);
     let post_md_out = ok(&["tb", "--period", "FY2026-P04", "--render", "md"]);
@@ -5798,8 +5849,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let post_md_doc = doc(post_md_lines[1]);
     let post_md = text(&post_md_doc, "markdown");
     assert!(
-        post_md.contains("25.1250") && post_md.contains("EUR@v1"),
-        "post-cutover TB exhibit must show EUR@v1: {post_md}"
+        post_md.contains("25.1250") && post_md.contains("LTR@v1"),
+        "post-cutover TB exhibit must show LTR@v1: {post_md}"
     );
     Ok(())
 }
@@ -5850,7 +5901,10 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
     let eur_intent = write(
         &dir,
         "eur-sale.json",
-        r#"{"effective_date":"2026-03-05","idempotency_key":"eur-sale-1","legs":[{"side":"debit","account":"1000","amount":"1000.00 EUR"},{"side":"credit","account":"4000","amount":"1000.00 EUR"}],"description":"Pre-cutover EUR sale"}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-05","idempotency_key":"eur-sale-1","legs":[{{"side":"debit","account":"1000","amount":"1000.00 EUR"}},{{"side":"credit","account":"4000","amount":"1000.00 EUR"}}],"description":"Pre-cutover EUR sale",{}}}"#,
+            euro_value(&book, &dir, "2026-03-05")
+        ),
     );
     let eur_out = ok(&["post", "--intent", &eur_intent, "--evidence", &ev]);
     let seq_after_post = int(&doc(&eur_out), "recorded_at")

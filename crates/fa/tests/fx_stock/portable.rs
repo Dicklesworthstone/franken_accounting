@@ -312,7 +312,6 @@ fn forged_rate_receiver(
             certificate.known_at,
             &std::collections::BTreeMap::new(),
             &registries,
-            &fixture.book.context().units,
             book_spec,
             rates,
         )
@@ -457,34 +456,48 @@ mod transitions;
 #[path = "portable/statements.rs"]
 mod statements;
 
+/// `fa-r8zg.32`: a euro sale without its rate stops only the reports that count
+/// it. Those before its date, and those after its exact reversal, are exported
+/// with the complete journal and verify offline.
 #[test]
-fn functional_export_refuses_unvalued_foreign_history_even_outside_selected_dates() {
-    let mut fixture = Fixture::new();
+fn a_functional_export_carries_an_unvalued_sale_that_its_report_does_not_count() {
+    let dir = foreign_money::directory("portable");
+    let mut fixture = Fixture::on_disk(&dir);
     fixture.post(b"portable-valued-original", day(1, 5), 10_000, 11);
     let original = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
-    let unvalued = fixture.proposal(b"portable-unvalued-later-period", day(2, 5), 5_000);
-    fixture.book.post(request(unvalued)).unwrap().unwrap();
-    // A native January fold is still valid: the unvalued posting is effective
-    // in February. The portable profile nevertheless checks every valuation
-    // within its recorded prefix, including out-of-period entries.
-    let current = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
+    let (mut fixture, unvalued) =
+        fixture.post_unvalued(&dir, b"portable-unvalued-later-period", day(2, 5), 5_000);
+    let january = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
+    let head = book_head(&fixture.book);
+    let february = TrialBalanceSelection::AsOf(day(2, 28));
+    let Err(BookError::Registers(RegisterError::Unvalued(refusal))) = fixture
+        .book
+        .certify_functional_trial_balance(&producer(), february.clone(), None)
+    else {
+        panic!("a balance over the unvalued sale is refused");
+    };
+    assert_names_unvalued(&refusal, unvalued);
+    assert_eq!(book_head(&fixture.book), head);
+
     let state = checkpoint(&mut fixture.book);
     let before = book_head(&fixture.book);
-    let historical = produce(&mut fixture, state, &original);
-    assert_eq!(
-        verify(&fixture, &historical, &original).output,
-        original.output
-    );
-    let refusal = fixture
-        .book
-        .produce_report_bundle(PRINCIPAL, &producer(), Some(state), &current)
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        refusal.message.contains("unvalued foreign entry"),
-        "{refusal:?}"
-    );
+    for certificate in [&original, &january] {
+        let produced = produce(&mut fixture, state, certificate);
+        assert_eq!(
+            verify(&fixture, &produced, certificate).output,
+            certificate.output
+        );
+    }
     assert_eq!(book_head(&fixture.book), before);
+
+    transitions::reverse_valued(&mut fixture, unvalued, b"portable-taken-back", day(2, 6));
+    let taken_back = certify(&mut fixture, february);
+    let state = checkpoint(&mut fixture.book);
+    let produced = produce(&mut fixture, state, &taken_back);
+    assert_eq!(
+        verify(&fixture, &produced, &taken_back).output,
+        taken_back.output
+    );
 }
 
 #[path = "portable/settlements.rs"]

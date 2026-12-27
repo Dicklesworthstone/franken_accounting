@@ -460,7 +460,7 @@ impl Denial {
                 "this class lands with the case slice that can decide the exclusion; nothing was written".into()
             }
             Self::TooFewApprovals { .. } => {
-                "approve this proposal digest once per distinct approver (`fa approve --proposal <digest> --as <approver> --json`; a planned period change prints the digest with --plan-out) and resubmit citing each approval vid (--approval <vid>)".into()
+                "approve this proposal digest once per distinct approver (`fa approve --proposal <digest> --as <approver> --json`; --plan-out prints the digest of a planned change, --review-out that of a correction or posting under review) and resubmit citing each approval vid (--approval <vid>)".into()
             }
             Self::ApprovalBinding { .. } => {
                 "approve this proposal's digest; an approval never transfers to another proposal".into()

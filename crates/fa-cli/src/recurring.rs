@@ -682,7 +682,12 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "next_date",
                 next_date.map_or(Json::Null, |day| s(day.render())),
             ),
-            ("blocked", row.blocked.as_ref().map_or(Json::Null, s)),
+            (
+                "blocked",
+                row.blocked
+                    .as_ref()
+                    .map_or(Json::Null, |refusal| s(&refusal.message)),
+            ),
         ]));
     }
     let human = schedules
@@ -696,6 +701,8 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 row.next_date.map_or_else(|| "none".into(), |d| d.render()),
                 if row.cancelled_at.is_some() {
                     "cancelled"
+                } else if row.blocked.is_some() {
+                    "blocked"
                 } else {
                     "active"
                 }

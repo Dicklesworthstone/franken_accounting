@@ -18,9 +18,13 @@ use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+
 const PRINCIPAL: VId = VId(1);
 const PERIOD: &str = "FY2026-P01";
 const RATE_MIME: &str = "application/vnd.franken.fx-rate.v1";
+const KEY_SEED: u8 = 0xf3;
 
 fn day(value: u8) -> DateDay {
     DateDay::from_ymd(2026, 1, value).unwrap()
@@ -53,11 +57,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(None, UnitPolicy::AnyCurrency)
+    }
+
+    /// The fixture's book on disk at `dir`, or in memory without one.
+    fn build(dir: Option<&std::path::Path>, unit_policy: UnitPolicy) -> Self {
         let units = UnitRegistry::embedded().unwrap();
         let usd = units.lookup("USD").unwrap();
         let eur = units.lookup("EUR").unwrap();
         let spec = BookSpec {
-            book_id: Id128([0xf3; 16]),
+            book_id: Id128([KEY_SEED; 16]),
             name: "Retained FX facade".into(),
             base_unit: usd,
             calendar: FiscalCalendar::monthly("fx-facade", 1, 1).unwrap(),
@@ -65,11 +74,12 @@ impl Fixture {
             entities: Vec::new(),
             opening_date: None,
         };
-        let mut book = Book::create_memory(
-            BookKeys::for_development(0xf3),
-            spec,
-            Entropy::deterministic(243),
-        )
+        let keys = BookKeys::for_development(KEY_SEED);
+        let entropy = Entropy::deterministic(243);
+        let mut book = match dir {
+            Some(dir) => Book::create_dir(dir, keys, spec, entropy),
+            None => Book::create_memory(keys, spec, entropy),
+        }
         .unwrap();
         let accounts: Vec<_> = [("1200", AccountType::ASSET), ("4000", AccountType::REVENUE)]
             .into_iter()
@@ -79,7 +89,7 @@ impl Fixture {
                 account_type: kind.0,
                 normal_balance: u8::from(kind == AccountType::REVENUE),
                 is_leaf: true,
-                unit_policy: UnitPolicy::AnyCurrency,
+                unit_policy,
                 parent_code: None,
                 limit: None,
             })
@@ -515,18 +525,37 @@ fn valuation_refuses_missing_malformed_or_inapplicable_rate_evidence() {
 
 #[test]
 fn functional_activity_refuses_unvalued_foreign_postings() {
-    let mut f = Fixture::new();
+    let dir = foreign_money::directory("fx");
+    let mut f = Fixture::build(Some(&dir), UnitPolicy::AnyUnit);
     let before = book_head(&f.book);
     let proposal = f.proposal(b"unvalued-native-invoice");
-    f.book.post(post_request(proposal)).unwrap().unwrap();
+    // The facade records no such entry any more; an older book may hold one.
+    let refusal = f
+        .book
+        .post(post_request(proposal.clone()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, code::FOREIGN_UNVALUED, "{refusal}");
+    assert_eq!(book_head(&f.book), before);
+    let (book, entry) =
+        foreign_money::post_unvalued(f.book, (&dir, KEY_SEED), post_request(proposal));
+    f.book = book;
     let head = book_head(&f.book);
     let result = f
         .book
         .functional_period_activity(&cap(&["read"]), PERIOD, None);
-    let Err(BookError::Registers(RegisterError::InvalidSelection(what))) = result else {
-        panic!("an unvalued foreign entry is lawful, but no functional report covers it");
+    let Err(BookError::Registers(RegisterError::Unvalued(refusal))) = result else {
+        panic!("no functional report covers an unvalued foreign entry");
     };
-    assert!(what.contains("repost with a registered FX rate"), "{what}");
+    assert_eq!(
+        (refusal.code, refusal.exit),
+        (code::FOREIGN_UNVALUED, 3),
+        "{refusal}"
+    );
+    assert!(
+        refusal.message.contains(&format!("{:032x}", entry.vid.0)),
+        "{refusal}"
+    );
     assert_eq!(book_head(&f.book), head);
     let historical = f.activity(Some(before));
     assert_eq!(historical.entries, 0);

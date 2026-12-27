@@ -147,6 +147,7 @@ fn exact(selection: &statement::Selection) -> statement::VerifiedStatement {
         &[envelope],
         &BTreeMap::from([(0, info)]),
         &[legs],
+        None,
         &BTreeSet::new(),
         &BTreeSet::new(),
     )

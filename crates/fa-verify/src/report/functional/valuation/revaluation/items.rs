@@ -193,6 +193,7 @@ pub(super) fn reproduce(
     route: Route,
     native_unit: u32,
     totals: [i128; 4],
+    cancelled: &BTreeSet<usize>,
     carrying: &settlement::CheckedCarrying,
 ) -> Result<(), ReportError> {
     let mut sources = Vec::new();
@@ -218,6 +219,7 @@ pub(super) fn reproduce(
             if leg.account != basis.source
                 || history.item_entity(source, ordinal) != basis.entity
                 || envelope.class == 4
+                || cancelled.contains(&source)
             {
                 continue;
             }

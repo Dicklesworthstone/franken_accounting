@@ -103,7 +103,18 @@ fn parse_signed_carryover(
     let Some(raw) = args.flag(flag) else {
         return Ok(0);
     };
-    let amount = Amount::parse(raw, units)
+    // The carried figure is in the currency this run selected, so its bare code
+    // means that version.
+    let expected = units
+        .get(expected_unit)
+        .ok_or_else(|| Fail::Internal(format!("{flag}: unregistered unit {expected_unit}")))?;
+    let pinned = match raw.trim_end().rsplit_once(' ') {
+        Some((_, code)) if code == expected.code => {
+            format!("{}@v{}", raw.trim_end(), expected.version)
+        }
+        _ => raw.to_string(),
+    };
+    let amount = Amount::parse(&pinned, units)
         .map_err(|err| usage(format!("{flag} `{raw}`: {err}"), example))?;
     if amount.unit != expected_unit {
         let expected_code = registered_unit_code(expected_unit, units)?;
@@ -933,7 +944,23 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let units = crate::cli::units_at_known_at(&book, at).into_owned();
     let functional_unit = book.base_unit();
-    let record_unit = parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?;
+    // Legs in another version of the currency are not in this fold. A code
+    // written alone therefore means the version in force on the period's last
+    // day, as it does in that day's postings and rates.
+    let last_day = book
+        .read_scope(capability.holder(), &capability)??
+        .period_at(&period, Some(at))??
+        .and_then(|row| row.end.pred().ok());
+    let record_unit = match last_day
+        .filter(|_| !record_unit_code.contains("@v"))
+        .and_then(|day| {
+            fa_journal::active_unit_for_code_on(&units, book.unit_cutovers(), record_unit_code, day)
+        })
+        .filter(|unit| units.get(*unit).is_some())
+    {
+        Some(unit) => unit,
+        None => parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?,
+    };
     let prior_re_rec = parse_signed_carryover(
         args,
         "--prior-re-source",

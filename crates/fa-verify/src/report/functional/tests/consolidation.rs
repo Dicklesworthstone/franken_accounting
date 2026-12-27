@@ -1087,6 +1087,61 @@ fn functional_group_requires_each_original_conversion_and_complete_rate_bodies()
     );
 }
 
+/// fa-r8zg.32: a group's balances cover everything to the period's end and its
+/// income only the period, so each asks for the reversal within its own range.
+#[test]
+fn a_group_leaves_out_an_unvalued_sale_only_with_its_reversal() {
+    for (sold, taken, covered) in [(40, 41, true), (10, 40, false)] {
+        let mut fixture = Fixture::new(true);
+        let known_at = fixture.known_at;
+        fixture
+            .records
+            .retain(|record| record.envelope.commit_seq <= known_at);
+        let mut sale = without_value("1000", "4000", 100);
+        for leg in &mut sale {
+            leg.entity = Some("S");
+        }
+        let sold = entry(
+            known_at + 1,
+            1,
+            sold,
+            b"unvalued-sale",
+            &sale,
+            None,
+            None,
+            None,
+        );
+        let taken = entry(
+            known_at + 2,
+            4,
+            taken,
+            b"unvalued-sale-back",
+            &taken_back(&sale),
+            None,
+            Some(&sold),
+            None,
+        );
+        let reversal = handle(&taken).0;
+        fixture.records.extend([sold, taken]);
+        fixture.known_at = known_at + 2;
+        let expected = fixture.output(Lie::None);
+        match fixture.pack(&expected).verify() {
+            Ok(report) => {
+                assert!(covered);
+                assert_eq!(report.output, expected);
+            }
+            Err(error) => {
+                assert!(!covered, "{error}");
+                assert_eq!(error.predicate, "functional_valuation", "{error}");
+                assert!(
+                    error.detail.contains(&format!("{reversal:032x}")),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn consolidation_recipient_pins_and_role_semantics_are_required() {
     for functional in [false, true] {

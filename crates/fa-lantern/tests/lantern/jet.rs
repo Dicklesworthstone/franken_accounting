@@ -35,8 +35,9 @@ fn suspense_harness() -> Harness {
 
 fn post_suspense_proposal(h: &mut Harness, proposal: EntryPayload) -> VId {
     let ctx = h.ctx();
+    let valued = foreign_money::at_par(&mut h.db, &ctx, &h.book, proposal);
     let request = PostRequest {
-        proposal,
+        proposal: h.runtime.block_on(valued),
         approvals: Vec::new(),
         plan_certificate: None,
         capability: Capability::embedded(PREPARER, &["post"]).unwrap(),

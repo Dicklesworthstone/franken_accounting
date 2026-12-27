@@ -41,6 +41,8 @@ pub(crate) use fgdb_types::context::PurposeContexts;
 pub(crate) use fgdb_types::ids::DatabaseSecurityNamespaceId;
 pub(crate) use fgdb_types::{CommitSeq, VId};
 
+#[path = "../../../fa-journal/tests/support/foreign_money.rs"]
+pub(crate) mod foreign_money;
 #[path = "../../../fa-journal/tests/support/signed_approval.rs"]
 pub(crate) mod signed_approval;
 

@@ -6,7 +6,7 @@ pub(super) mod definition;
 #[cfg(test)]
 mod tests;
 
-use super::{ReportError, failed, metadata};
+use super::{ReportError, failed, functional, metadata};
 use crate::blake3::hash_parts;
 use crate::codec::Writer;
 use crate::envelope::{LeafEnvelope, Leg};
@@ -235,6 +235,7 @@ pub(super) fn replay(
     envelopes: &[LeafEnvelope],
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     legs: &[Vec<Leg>],
+    unvalued: Option<&functional::Unvalued>,
     visible_migrations: &BTreeSet<u64>,
     resolved: &BTreeSet<usize>,
 ) -> Result<(VerifiedStatement, Vec<u8>), ReportError> {
@@ -289,9 +290,13 @@ pub(super) fn replay(
             effective_through: last,
         });
         let mut gross: BTreeMap<(u128, u32), [i128; 4]> = BTreeMap::new();
+        let mut without_value = Vec::new();
         for (index, info) in infos {
             let envelope = &envelopes[*index];
-            if legs[*index].is_empty()
+            // An entry with no amount in the book's currency still has to be
+            // looked at when that is because its foreign money has no value.
+            let lacks_value = unvalued.is_some_and(|entries| entries.contains(*index));
+            if (legs[*index].is_empty() && !lacks_value)
                 || (envelope.class == 2 && resolved.contains(index))
                 || (envelope.class == 12 && !visible_migrations.contains(&(*index as u64)))
             {
@@ -328,6 +333,9 @@ pub(super) fn replay(
                     }
                 }
             }
+            if lacks_value {
+                without_value.push(*index);
+            }
             for leg in &legs[*index] {
                 if leg.mantissa < 0 {
                     return Err(failed("exact_arithmetic", "negative journal leg magnitude"));
@@ -341,6 +349,9 @@ pub(super) fn replay(
                     )
                 })?;
             }
+        }
+        if let Some(entries) = unvalued {
+            entries.admit(without_value)?;
         }
         if gross.len() > 2_000_000 {
             return Err(failed(

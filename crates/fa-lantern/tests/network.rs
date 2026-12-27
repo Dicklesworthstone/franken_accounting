@@ -17,6 +17,9 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "../../fa-journal/tests/support/foreign_money.rs"]
+mod foreign_money;
+
 const PRINCIPAL: VId = VId(7);
 const IDS: [&str; 4] = [
     "trace.network_libr",
@@ -267,8 +270,9 @@ impl Fixture {
             tags: Vec::new(),
         };
         let ctx = PurposeContexts::narrow_runtime_root(&self.root);
+        let valued = foreign_money::at_par(&mut self.db, &ctx, &self.book, proposal);
         let request = PostRequest {
-            proposal,
+            proposal: self.runtime.block_on(valued),
             approvals: Vec::new(),
             plan_certificate: None,
             capability: Capability::embedded(PRINCIPAL, &["post"]).unwrap(),

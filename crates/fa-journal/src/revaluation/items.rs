@@ -42,6 +42,7 @@ pub(super) fn population<V: Vfs + Clone>(
     date: DateDay,
     entity: Option<VId>,
     entries: &[(CommitSeq, VId, Cow<'_, Entry>)],
+    unvalued: &UnvaluedPairs,
     shared_index: Option<&std::rc::Rc<crate::carrying::CarryingIndex>>,
     native: i128,
     historical: i128,
@@ -85,7 +86,9 @@ pub(super) fn population<V: Vfs + Clone>(
             {
                 continue;
             }
-            if entry.proposal.class == EntryClass::REVERSAL {
+            // An item recorded without its value is open no longer once it is
+            // taken back; the source fold refused any other.
+            if entry.proposal.class == EntryClass::REVERSAL || unvalued.cancels(*vid) {
                 continue;
             }
             if !leg.settles.is_empty() {

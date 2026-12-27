@@ -51,6 +51,10 @@ use fa_time::{
 };
 use fgdb_types::VId;
 
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
+use foreign_money::ValuedAtPar;
+
 fn book_head(book: &Book) -> fgdb_types::CommitSeq {
     book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
         .unwrap()
@@ -310,7 +314,7 @@ fn generate_n_entries(seed: u64, usd: UnitId, eur: UnitId, count: u8) -> Vec<Spe
     out
 }
 
-fn build_proposal(f: &FixtureBook, spec: &SpecEntry) -> EntryPayload {
+fn build_proposal(f: &mut FixtureBook, spec: &SpecEntry) -> EntryPayload {
     let legs = vec![
         LegPayload::simple(
             Side::Debit,
@@ -323,7 +327,7 @@ fn build_proposal(f: &FixtureBook, spec: &SpecEntry) -> EntryPayload {
             Amount::new(spec.unit, spec.amount),
         ),
     ];
-    EntryPayload {
+    let proposal = EntryPayload {
         schema_minor: 0,
         book_id: f.book_id,
         branch_id: Id128::TRUNK,
@@ -349,7 +353,8 @@ fn build_proposal(f: &FixtureBook, spec: &SpecEntry) -> EntryPayload {
         external_ids: Vec::new(),
         extensions: Vec::new(),
         tags: Vec::new(),
-    }
+    };
+    f.book.at_par(proposal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,7 +416,7 @@ fn metamorphic_fold_invariance_under_commutative_reorder() {
 
         let post_cap = Capability::embedded(f_a.principal, &["post"]).expect("post cap");
         for spec in &entries {
-            let proposal = build_proposal(&f_a, spec);
+            let proposal = build_proposal(&mut f_a, spec);
             f_a.book
                 .post(PostRequest {
                     proposal,
@@ -423,7 +428,7 @@ fn metamorphic_fold_invariance_under_commutative_reorder() {
                 .expect("post a ok");
         }
         for spec in &permuted {
-            let proposal = build_proposal(&f_b, spec);
+            let proposal = build_proposal(&mut f_b, spec);
             f_b.book
                 .post(PostRequest {
                     proposal,
@@ -592,7 +597,7 @@ fn metamorphic_reverse_then_replace_equals_direct_replacement() {
             day_offset: 1,
             intent_byte: 2,
         };
-        let wrong_proposal = build_proposal(&f_rr, &wrong_spec);
+        let wrong_proposal = build_proposal(&mut f_rr, &wrong_spec);
         let wrong_posted = f_rr
             .book
             .post(PostRequest {
@@ -745,7 +750,7 @@ fn metamorphic_plan_then_commit_equals_direct_post() {
         let post_cap = Capability::embedded(f_plan.principal, &["post"]).expect("post cap");
 
         for spec in &entries {
-            let prop_plan = build_proposal(&f_plan, spec);
+            let prop_plan = build_proposal(&mut f_plan, spec);
             let intent = PostIntent::new(prop_plan, Vec::new()).expect("PostIntent::new");
             let rehearsed = f_plan
                 .book
@@ -758,7 +763,7 @@ fn metamorphic_plan_then_commit_equals_direct_post() {
                 .expect("commit_plan io")
                 .expect("commit_plan ok");
 
-            let prop_direct = build_proposal(&f_direct, spec);
+            let prop_direct = build_proposal(&mut f_direct, spec);
             f_direct
                 .book
                 .post(PostRequest {
@@ -802,7 +807,7 @@ fn metamorphic_scratch_replay_preserves_folds_and_reports() {
         let entries = generate_entries(seed ^ 0x4004_0000, f.usd, f.eur);
         let post_cap = Capability::embedded(f.principal, &["post"]).expect("post cap");
         for spec in &entries {
-            let proposal = build_proposal(&f, spec);
+            let proposal = build_proposal(&mut f, spec);
             f.book
                 .post(PostRequest {
                     proposal,
@@ -900,7 +905,7 @@ fn metamorphic_rebuild_registers_equals_incrementally_maintained_registers() {
             .expect("maintenance cap");
 
         for (idx, spec) in entries.iter().enumerate() {
-            let proposal = build_proposal(&f, spec);
+            let proposal = build_proposal(&mut f, spec);
             f.book
                 .post(PostRequest {
                     proposal,
@@ -1083,7 +1088,7 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
         let entries = generate_entries(seed ^ 0x6006_0000, f.usd, f.eur);
         let post_cap = Capability::embedded(f.principal, &["post"]).expect("post cap");
         for spec in &entries {
-            let mut proposal = build_proposal(&f, spec);
+            let mut proposal = build_proposal(&mut f, spec);
             proposal.evidence.push(bank_stmt.evidence_ref(1));
             proposal.evidence.sort();
             f.book
@@ -1395,7 +1400,7 @@ fn metamorphic_draft_promote_equals_trunk_post() {
         );
         let post_cap = Capability::embedded(f_trunk.principal, &["post"]).expect("post cap");
         for spec in &entries {
-            let proposal = build_proposal(&f_trunk, spec);
+            let proposal = build_proposal(&mut f_trunk, spec);
             f_trunk
                 .book
                 .post(PostRequest {
@@ -1424,7 +1429,7 @@ fn metamorphic_draft_promote_equals_trunk_post() {
     promote_through_draft(&mut f_short, &entries[1..], approver);
     let post_cap = Capability::embedded(f_trunk.principal, &["post"]).expect("post cap");
     for spec in &entries {
-        let proposal = build_proposal(&f_trunk, spec);
+        let proposal = build_proposal(&mut f_trunk, spec);
         f_trunk
             .book
             .post(PostRequest {
@@ -1650,18 +1655,16 @@ fn format_export_preserves_native_dimension_identities_and_untagged_legs() {
     let capability = Capability::embedded(fixture.principal, &["post"]).unwrap();
     let mut before_tagged = None;
     for tagged in [false, true] {
-        let mut proposal = build_proposal(
-            &fixture,
-            &SpecEntry {
-                key: format!("dimension-export-{tagged}").into_bytes(),
-                debit_code: "6000",
-                credit_code: "1000",
-                unit: fixture.usd,
-                amount: 12_550,
-                day_offset: 0,
-                intent_byte: if tagged { 2 } else { 1 },
-            },
-        );
+        let spec = SpecEntry {
+            key: format!("dimension-export-{tagged}").into_bytes(),
+            debit_code: "6000",
+            credit_code: "1000",
+            unit: fixture.usd,
+            amount: 12_550,
+            day_offset: 0,
+            intent_byte: if tagged { 2 } else { 1 },
+        };
+        let mut proposal = build_proposal(&mut fixture, &spec);
         if tagged {
             proposal.legs[0].dimension_set = expected
                 .iter()
@@ -1812,7 +1815,7 @@ fn post_entries_batched(f: &mut FixtureBook, entries: &[SpecEntry], tag: &str) {
                     extensions: Vec::new(),
                     tags: Vec::new(),
                 };
-                PostIntent::new(proposal, Vec::new()).expect("intent")
+                PostIntent::new(f.book.at_par(proposal), Vec::new()).expect("intent")
             })
             .collect();
         let batch = fa::PostBatch::new(format!("{tag}-batch-{batch_idx}").into_bytes(), members)
@@ -2320,6 +2323,7 @@ fn import_legs_into_fresh_book(
                 extensions: Vec::new(),
                 tags: Vec::new(),
             };
+            let proposal = f.book.at_par(proposal);
             members.push(PostIntent::new(proposal, Vec::new()).expect("intent"));
         }
         let batch = fa::PostBatch::new(
@@ -2512,7 +2516,7 @@ fn draft_promote_equals_trunk_post() {
                     .expect("open_draft io")
                     .expect("open_draft ok");
                 for spec in chunk {
-                    let intent = PostIntent::new(build_proposal(&f_draft, spec), Vec::new())
+                    let intent = PostIntent::new(build_proposal(&mut f_draft, spec), Vec::new())
                         .expect("intent");
                     f_draft
                         .book
@@ -2550,7 +2554,7 @@ fn planted_breaks_are_caught_for_every_metamorphic_relation() {
     let entries = generate_entries(seed, f.usd, f.eur);
     let post_cap = Capability::embedded(f.principal, &["post"]).expect("post cap");
     for spec in &entries {
-        let proposal = build_proposal(&f, spec);
+        let proposal = build_proposal(&mut f, spec);
         f.book
             .post(PostRequest {
                 proposal,

@@ -563,7 +563,7 @@ pub(super) fn replay(
     units: &[u32],
     role_types: &BTreeMap<String, Vec<u8>>,
     book_bytes: &[u8],
-    functional_amounts: Option<&BTreeMap<usize, Vec<Option<i128>>>>,
+    valuation: Option<&functional::ConsolidationAmounts>,
     schema: &metadata::Schema,
     envelopes: &[LeafEnvelope],
     records: &[(usize, &[u8])],
@@ -571,6 +571,7 @@ pub(super) fn replay(
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     visible_migrations: &BTreeSet<u64>,
 ) -> Result<(VerifiedConsolidation, Vec<u8>), ReportError> {
+    let functional_amounts = valuation.map(|valuation| &valuation.by_entry);
     if cert.branch != [0; 16] || cert.functional != functional_amounts.is_some() {
         return Err(invalid(
             "consolidation requires trunk and its exact valuation basis",
@@ -658,6 +659,7 @@ pub(super) fn replay(
     };
     let mut stock = Balances::new();
     let mut activity = Balances::new();
+    let (mut stock_sources, mut activity_sources) = (Vec::new(), Vec::new());
     let mut lineage = statement::Lineage::default();
     let mut ordered: Vec<_> = infos.iter().collect();
     ordered.sort_by_key(|(index, info)| (envelopes[**index].commit_seq, info.identity));
@@ -714,6 +716,10 @@ pub(super) fn replay(
                 ));
             }
         }
+        stock_sources.push(index);
+        if include_income {
+            activity_sources.push(index);
+        }
         let mut entry_totals: BTreeMap<(Entity, u32), (i128, i128)> = BTreeMap::new();
         for (ordinal, (leg, detail)) in source_legs.iter().zip(&details).enumerate() {
             let account = schema
@@ -739,7 +745,8 @@ pub(super) fn replay(
             let (unit, amount) = match valued.map(|values| values[ordinal]) {
                 Some(Some(amount)) => (spec.base, amount),
                 // Hours or shares are not money: a functional group report
-                // leaves them out.
+                // leaves them out. Foreign money without its value is
+                // admitted below, for the balances and for the period apart.
                 Some(None) => continue,
                 None => (leg.unit, leg.mantissa),
             };
@@ -772,6 +779,10 @@ pub(super) fn replay(
                 "source entry fails monetary balance by legal entity and unit",
             ));
         }
+    }
+    if let Some(valuation) = valuation {
+        valuation.unvalued.admit(stock_sources)?;
+        valuation.unvalued.admit(activity_sources)?;
     }
     let links = ownership(
         &history,

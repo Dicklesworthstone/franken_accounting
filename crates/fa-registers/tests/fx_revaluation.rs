@@ -36,6 +36,9 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[path = "../../fa-journal/tests/support/foreign_money.rs"]
+mod foreign_money;
+
 const PRINCIPAL: VId = VId(7);
 
 fn day(month: u8, day: u8) -> DateDay {
@@ -927,15 +930,99 @@ fn retained_closing_source_and_current_whole_book_authority_are_mandatory() {
             LegPayload::simple(Side::Credit, f.account("4000"), Amount::new(f.eur, 100)),
         ],
     );
-    f.post(unvalued);
+    // An older book may hold such an entry; a new one needs its value.
+    let cx = PurposeContexts::narrow_runtime_root(&f.root);
+    let sale = f
+        .runtime
+        .block_on(foreign_money::post_unvalued(
+            &mut f.db,
+            &cx,
+            &f.book,
+            request(unvalued.clone()),
+        ))
+        .entry_ref();
     let head = f.head();
     let refusal = f
         .prepare(&cap(&["read", "post"]), &selection)
         .unwrap()
         .unwrap_err();
-    assert_eq!(refusal.code, code::CLASS_NOT_IMPLEMENTED);
-    assert!(refusal.message.contains("no retained functional valuation"));
+    assert_eq!(refusal.code, code::FOREIGN_UNVALUED);
+    assert!(
+        refusal.message.contains(&format!("{:032x}", sale.vid.0))
+            && refusal
+                .message
+                .contains("cannot be revalued as of 2026-01-31"),
+        "{refusal}"
+    );
     assert_eq!(f.head(), head);
+
+    // Once its exact reversal is in the same balance, it counts as zero.
+    f.post(f.reversal(
+        sale,
+        &unvalued,
+        day(1, 21),
+        "FY2026-P01",
+        "unvalued-source-back",
+    ));
+    let plan = f.plan(&selection);
+    assert_eq!(
+        (
+            plan.source_native_net().mantissa,
+            plan.source_base_net().mantissa,
+            plan.target_base_net().mantissa
+        ),
+        (10_000, 11_000, 12_000)
+    );
+
+    // Taken back in February, it stands alone in January. The one reversal an
+    // entry can have is recorded, so the way on is the later month.
+    let mut late = unvalued.clone();
+    late.idempotency_key = b"late-source".to_vec();
+    late.effective_date = day(1, 22);
+    let sale = f
+        .runtime
+        .block_on(foreign_money::post_unvalued(
+            &mut f.db,
+            &cx,
+            &f.book,
+            request(late.clone()),
+        ))
+        .entry_ref();
+    let back = f
+        .post(f.reversal(sale, &late, day(2, 2), "FY2026-P02", "late-source-back"))
+        .entry_ref();
+    let refusal = f
+        .prepare(&cap(&["read", "post"]), &selection)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, code::FOREIGN_UNVALUED);
+    let back = format!("{:032x}", back.vid.0);
+    assert!(
+        refusal
+            .message
+            .contains(&format!("entry {back} is its exact opposite"))
+            && refusal
+                .fix
+                .starts_with("revalue the account for a later period")
+            && refusal.fix.contains(&format!("`fa entry show {back}`")),
+        "{refusal}"
+    );
+    let close = f.rate(
+        day(2, 28),
+        12,
+        FxRatePurpose::PeriodClose,
+        RoundingLaw::HalfEven,
+        "February close",
+    );
+    let plan = f.plan(&f.selection("FY2026-P02", "1200", &close));
+    assert_eq!(
+        (
+            plan.source_native_net().mantissa,
+            plan.source_base_net().mantissa,
+            plan.target_base_net().mantissa
+        ),
+        (10_000, 11_000, 12_000)
+    );
 }
 
 #[test]

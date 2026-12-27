@@ -2015,12 +2015,15 @@ pub(super) fn build_post_request_with_prior(
                             "name each posted leg in `legs` (with source_ordinal where an account repeats)",
                         ));
                     };
-                    if first.amount.unit != second.amount.unit
-                        || first.base_amount.is_some()
-                        || second.base_amount.is_some()
-                    {
+                    if first.base_amount.is_some() || second.base_amount.is_some() {
                         return Err(usage(
-                            "`amount` posts a single-unit hold without base valuations",
+                            "`amount` cannot post part of a hold in foreign money: the part takes its value from the rate of the day it is posted",
+                            fa_journal::proportional::VALUED_HOLD_FIX,
+                        ));
+                    }
+                    if first.amount.unit != second.amount.unit {
+                        return Err(usage(
+                            "`amount` posts a single-unit hold",
                             "name each posted leg in `legs`",
                         ));
                     }
@@ -2887,6 +2890,7 @@ fn emit_post_review(
     intent: &PostIntent,
     class_name: &str,
 ) -> Result<(), Fail> {
+    crate::fx::admit_reviewed(book, intent.proposal())?;
     let bytes = intent
         .canonical_bytes()
         .map_err(|e| Fail::Internal(format!("post review bytes: {e}")))?;

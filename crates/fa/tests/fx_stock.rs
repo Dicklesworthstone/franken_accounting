@@ -20,8 +20,11 @@ use fgdb_types::{CommitSeq, VId};
 #[path = "support/signed_approval.rs"]
 mod signed_approval;
 use signed_approval::ApproveWithKey;
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
 
 const PRINCIPAL: VId = VId(1);
+const KEY_SEED: u8 = 0xe4;
 
 fn day(month: u8, day: u8) -> DateDay {
     DateDay::from_ymd(2026, month, day).unwrap()
@@ -50,23 +53,43 @@ impl Fixture {
     }
 
     fn with_time_zone(time_zone_policy: Option<fa_journal::TimeZonePolicy>) -> Self {
+        Self::build(time_zone_policy, None)
+    }
+
+    /// The fixture's book in a directory, where [`Self::post_unvalued`] can
+    /// reach its store. Its accounts admit any unit, as that asks.
+    fn on_disk(dir: &std::path::Path) -> Self {
+        Self::build(None, Some(dir))
+    }
+
+    fn build(
+        time_zone_policy: Option<fa_journal::TimeZonePolicy>,
+        dir: Option<&std::path::Path>,
+    ) -> Self {
         let units = UnitRegistry::embedded().unwrap();
         let usd = units.lookup("USD").unwrap();
         let eur = units.lookup("EUR").unwrap();
-        let mut book = Book::create_memory(
-            BookKeys::for_development(0xe4),
-            BookSpec {
-                book_id: Id128([0xe4; 16]),
-                name: "Cumulative functional stock".into(),
-                base_unit: usd,
-                calendar: FiscalCalendar::monthly("fx-stock", 1, 1).unwrap(),
-                time_zone_policy,
-                entities: Vec::new(),
-                opening_date: None,
-            },
-            Entropy::deterministic(228),
-        )
-        .unwrap();
+        let spec = BookSpec {
+            book_id: Id128([KEY_SEED; 16]),
+            name: "Cumulative functional stock".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("fx-stock", 1, 1).unwrap(),
+            time_zone_policy,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let keys = BookKeys::for_development(KEY_SEED);
+        let entropy = Entropy::deterministic(228);
+        let (mut book, unit_policy) = match dir {
+            Some(dir) => (
+                Book::create_dir(dir, keys, spec, entropy).unwrap(),
+                UnitPolicy::AnyUnit,
+            ),
+            None => (
+                Book::create_memory(keys, spec, entropy).unwrap(),
+                UnitPolicy::AnyCurrency,
+            ),
+        };
         let accounts: Vec<_> = [("1200", AccountType::ASSET), ("4000", AccountType::REVENUE)]
             .into_iter()
             .map(|(code, kind)| AccountSpec {
@@ -75,7 +98,7 @@ impl Fixture {
                 account_type: kind.0,
                 normal_balance: u8::from(kind == AccountType::REVENUE),
                 is_leaf: true,
-                unit_policy: UnitPolicy::AnyCurrency,
+                unit_policy,
                 parent_code: None,
                 limit: None,
             })
@@ -221,6 +244,21 @@ impl Fixture {
             .entry_ref()
     }
 
+    /// This fixture, made by [`Self::on_disk`] at `dir`, with `cents` euros
+    /// recorded without their value, as an older book may hold them.
+    fn post_unvalued(
+        self,
+        dir: &std::path::Path,
+        key: &[u8],
+        effective: DateDay,
+        cents: i128,
+    ) -> (Self, EntryRef) {
+        let proposal = self.proposal(key, effective, cents);
+        let (book, entry) =
+            foreign_money::post_unvalued(self.book, (dir, KEY_SEED), request(proposal));
+        (Self { book, ..self }, entry)
+    }
+
     fn stock(&mut self, effective: DateDay, known_at: Option<CommitSeq>) -> FunctionalStockFold {
         let before = book_head(&self.book);
         let stock = self
@@ -325,26 +363,39 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
     );
 }
 
+/// A report over foreign money without its value names the entry (FA-REF-222).
+fn assert_names_unvalued(refusal: &fa_journal::Refusal, entry: EntryRef) {
+    assert_eq!(
+        (refusal.code, refusal.exit),
+        (code::FOREIGN_UNVALUED, 3),
+        "{refusal}"
+    );
+    assert!(
+        refusal.message.contains(&format!("{:032x}", entry.vid.0)),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn unvalued_foreign_entries_refuse_only_when_their_effective_and_known_prefixes_are_selected() {
-    let mut f = Fixture::new();
+    let dir = foreign_money::directory("fx-stock");
+    let mut f = Fixture::on_disk(&dir);
     f.post(b"valued-january", day(1, 5), 10_000, 11);
     let pin = book_head(&f.book);
-    let unvalued = f.proposal(b"unvalued-february", day(2, 5), 5_000);
-    f.book.post(request(unvalued)).unwrap().unwrap();
+    let (mut f, unvalued) = f.post_unvalued(&dir, b"unvalued-february", day(2, 5), 5_000);
     let head = book_head(&f.book);
     assert_eq!(f.stock(day(1, 31), None).total_debits().unwrap(), 11_000);
     assert_eq!(
         f.stock(day(2, 28), Some(pin)).total_debits().unwrap(),
         11_000
     );
-    let Err(BookError::Registers(RegisterError::InvalidSelection(what))) = f
+    let Err(BookError::Registers(RegisterError::Unvalued(refusal))) = f
         .book
         .functional_balance_as_of(&cap(&["read"]), day(2, 28), None)
     else {
         panic!("a balance over the unvalued entry is refused");
     };
-    assert!(what.contains("repost with a registered FX rate"), "{what}");
+    assert_names_unvalued(&refusal, unvalued);
     assert_eq!(book_head(&f.book), head);
 }
 
@@ -662,11 +713,11 @@ fn functional_statement_scope_and_produce_authority_precede_historical_reads() {
 
 #[test]
 fn functional_statement_refuses_unvalued_foreign_contributions_at_the_selected_prefix() {
-    let mut f = Fixture::new();
+    let dir = foreign_money::directory("fx-stock-statement");
+    let mut f = Fixture::on_disk(&dir);
     f.post(b"statement-valued", day(1, 5), 10_000, 11);
     let pin = book_head(&f.book);
-    let unvalued = f.proposal(b"statement-unvalued", day(2, 5), 5_000);
-    f.book.post(request(unvalued)).unwrap().unwrap();
+    let (mut f, unvalued) = f.post_unvalued(&dir, b"statement-unvalued", day(2, 5), 5_000);
     let head = book_head(&f.book);
     let selection = statement_selection("balance-sheet", true);
     let historical = f
@@ -683,12 +734,7 @@ fn functional_statement_refuses_unvalued_foreign_contributions_at_the_selected_p
         .functional_statement(PRINCIPAL, &cap(&["read"]), selection, None)
         .unwrap()
         .expect_err("a statement over the unvalued entry is refused");
-    assert_eq!(refusal.code, fa::statements::STATEMENT_INVALID);
-    assert!(
-        refusal.message.contains("repost with a registered FX rate"),
-        "{}",
-        refusal.message
-    );
+    assert_names_unvalued(&refusal, unvalued);
     assert_eq!(book_head(&f.book), head);
 }
 

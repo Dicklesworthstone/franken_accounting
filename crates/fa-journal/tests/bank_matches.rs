@@ -37,6 +37,8 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 #[path = "bank_matches/close_run.rs"]
 mod close_run_tests;
+#[path = "support/foreign_money.rs"]
+mod foreign_money;
 #[path = "bank_matches/outstanding.rs"]
 mod outstanding_tests;
 #[path = "bank_matches/reconciliation.rs"]
@@ -232,6 +234,21 @@ impl Harness {
     }
     fn head(&self) -> CommitSeq {
         self.db.frontier().unwrap()
+    }
+    /// The same movement of cash in euros, valued at the day's quote.
+    fn in_euros(&mut self, mut proposal: EntryPayload) -> EntryPayload {
+        let eur = self.book.units.lookup("EUR").unwrap();
+        for leg in &mut proposal.legs {
+            leg.amount.unit = eur;
+        }
+        proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+        let cx = self.cx();
+        self.runtime.block_on(foreign_money::at_par(
+            &mut self.db,
+            &cx,
+            &self.book,
+            proposal,
+        ))
     }
     fn entry(&mut self, amounts: &[i128], reference: &str, key: &[u8]) -> EntryRef {
         let request = PostRequest {

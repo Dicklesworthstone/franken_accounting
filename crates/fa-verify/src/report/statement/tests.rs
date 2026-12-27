@@ -179,6 +179,7 @@ fn closing_period_migration_ancestry_is_refused_but_operating_adjustments_are_in
             &envelopes,
             &infos,
             &legs,
+            None,
             &BTreeSet::from([0]),
             &BTreeSet::new(),
         );
@@ -212,6 +213,7 @@ fn closing_period_migration_ancestry_is_refused_but_operating_adjustments_are_in
         &envelopes,
         &BTreeMap::from([(0, migration), (1, reversal)]),
         &[vec![], legs[0].clone()],
+        None,
         &BTreeSet::from([0]),
         &BTreeSet::new(),
     )
@@ -237,6 +239,7 @@ fn zero_gross_source_cannot_smuggle_an_unregistered_unit() {
             unit: 99,
             mantissa: 0,
         }]],
+        None,
         &BTreeSet::new(),
         &BTreeSet::new(),
     )

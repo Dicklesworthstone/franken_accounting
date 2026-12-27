@@ -264,6 +264,28 @@ impl Book {
         ))
     }
 
+    /// The entries that keep a report in the book's currency from being made:
+    /// foreign money without its value, at `known_at` (the head when `None`).
+    /// The posting kernel records none any more (FA-REF-222); an older book or
+    /// an imported opening balance may hold some.
+    pub fn unvalued_foreign_entries(
+        &self,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_registers::UnvaluedForeignEntries> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.unvalued_foreign_entries(&scope.purposes, Some(seq)))?,
+        ))
+    }
+
     /// Compare period projections with retained birth declarations and
     /// transitions (plan §7.3, FA-INV-02). Complete journal integrity additionally
     /// requires [`Self::verify_periods_with_history`]; this projection check alone

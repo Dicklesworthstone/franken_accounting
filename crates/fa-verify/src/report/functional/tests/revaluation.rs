@@ -731,6 +731,59 @@ fn aggregate_revaluation_reprices_the_exposure_and_only_the_repeated_delta_offli
     );
 }
 
+/// fa-r8zg.32: euros recorded without their value and taken back by the closing
+/// date are no exposure. The adjustment still names both entries.
+#[test]
+fn a_revaluation_passes_over_an_entry_without_a_value_only_with_its_reversal() {
+    let (records, rates) = history();
+    let mut records = records[..7].to_vec();
+    let received = without_value("1000", "3000", 30);
+    records.push(entry(8, 1, 11, b"unvalued", &received, None, None, None));
+    let back = entry(
+        9,
+        4,
+        12,
+        b"unvalued-back",
+        &taken_back(&received),
+        None,
+        Some(&records[7]),
+        None,
+    );
+    records.push(back);
+    let revalued = |records: &[Record], named: &[usize]| {
+        let sources: Vec<&Record> = named.iter().map(|index| &records[*index]).collect();
+        let observed = records.last().unwrap().envelope.commit_seq;
+        let mut revalued = records.to_vec();
+        revalued.push(adjustment(
+            observed + 1,
+            observed,
+            b"close-over-unvalued",
+            10,
+            &records[3],
+            &rates[1],
+            &sources,
+        ));
+        revalued
+    };
+    let complete = revalued(&records, &[5, 7, 8]);
+    let (report, output) = replay(&complete, &rates).unwrap();
+    assert_eq!(
+        ["1000", "1290", "3000", "4700"].map(|code| net(&report, code)),
+        [110, 10, -110, -10]
+    );
+    let verified = migration::verify_packed(&complete, 10, &rates, &output, &[]).unwrap();
+    assert_eq!(verified.functional_trial_balance.unwrap(), report);
+
+    for (records, named, why) in [
+        (&records[..], &[5][..], "source commitment differs"),
+        (&records[..8], &[5, 7][..], "lacks its retained"),
+    ] {
+        let error = replay(&revalued(records, named), &rates).unwrap_err();
+        assert_eq!(error.predicate, "functional_revaluation", "{error}");
+        assert!(error.detail.contains(why), "{error}");
+    }
+}
+
 #[test]
 fn revaluation_refuses_forged_basis_balanced_wrong_delta_and_unsupported_allocations() {
     let (records, rates) = history();

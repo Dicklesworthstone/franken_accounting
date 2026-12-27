@@ -480,7 +480,8 @@ fn functional_fold_uses_the_book_spec_at_its_selected_prefix() {
     let after_damage = h.db.frontier().unwrap();
     let refused = fold_period_functional(&h.db, &h.book, &h.march, None).unwrap_err();
     assert!(
-        matches!(&refused, RegisterError::InvalidSelection(what) if what.contains("`USD`")),
+        matches!(&refused, RegisterError::Unvalued(refusal)
+            if refusal.message.contains("is in USD and carries no value in EUR")),
         "under the damaged base unit the dollars are unvalued foreign money: {refused}"
     );
     assert_eq!(

@@ -51,10 +51,13 @@
 
 #![forbid(unsafe_code)]
 
-// The approval fixture names this crate from outside, as an integration test
-// does; the crate's own tests include the same file.
+// The shared fixtures name this crate from outside, as an integration test
+// does; the crate's own tests include the same files.
 #[cfg(test)]
 extern crate self as fa;
+#[cfg(test)]
+#[path = "../tests/support/foreign_money.rs"]
+pub(crate) mod foreign_money;
 #[cfg(test)]
 #[path = "../tests/support/signed_approval.rs"]
 pub(crate) mod signed_approval;

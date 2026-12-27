@@ -475,6 +475,31 @@ fn pair(native: i128, base: i128) -> Vec<TestLeg> {
         })
         .collect()
 }
+/// Euros without their value in dollars, as a book from before the ledger
+/// asked for a rate holds them.
+fn without_value(debit: &'static str, credit: &'static str, native: i128) -> Vec<TestLeg> {
+    [(debit, true), (credit, false)]
+        .into_iter()
+        .map(|(code, debit)| TestLeg {
+            code,
+            debit,
+            unit: 1,
+            native,
+            base: None,
+            entity: None,
+        })
+        .collect()
+}
+/// The same legs in the same order, each on its other side.
+fn taken_back(legs: &[TestLeg]) -> Vec<TestLeg> {
+    legs.iter()
+        .cloned()
+        .map(|mut leg| {
+            leg.debit = !leg.debit;
+            leg
+        })
+        .collect()
+}
 fn unhex(s: &str) -> Vec<u8> {
     let bytes: Vec<_> = s
         .bytes()
@@ -868,6 +893,93 @@ fn quantities_stay_out_of_money_totals_and_only_postable_shapes_are_accepted() {
         let error = quantity(class, name.as_bytes(), &legs).unwrap_err();
         assert_eq!(error.predicate, predicate, "{name}: {error}");
     }
+}
+/// fa-r8zg.32: an entry in euros without a rate and its exact reversal come to
+/// zero dollars at any rate, so a report that covers both counts neither. A
+/// report that covers one of them has no total to give and is refused by name.
+#[test]
+fn an_entry_without_a_value_counts_as_zero_only_together_with_its_reversal() {
+    let (mut records, rate) = basic();
+    let sale = without_value("1000", "3000", 50);
+    let back = taken_back(&sale);
+    records.push(entry(6, 1, 10, b"euros", &sale, None, None, None));
+    records.push(entry(
+        7,
+        4,
+        40,
+        b"euros-back",
+        &back,
+        None,
+        Some(&records[5]),
+        None,
+    ));
+    let replayed = |records: &[Record], selected: &Selection, known_at| {
+        replay_fixture(
+            records,
+            selected.clone(),
+            known_at,
+            &book(&[]),
+            std::slice::from_ref(&rate),
+        )
+    };
+    let refused = |records: &[Record], selected: &Selection, named: usize| {
+        let known_at = records.last().unwrap().envelope.commit_seq;
+        let error = replayed(records, selected, known_at).unwrap_err();
+        assert_eq!(error.predicate, "functional_valuation", "{error}");
+        let name = format!("entry {:032x} leg 0", handle(&records[named]).0);
+        assert!(error.detail.contains(&name), "{selected:?}: {error}");
+    };
+    let activity = |periods: &[&str]| {
+        Selection::Activity(periods.iter().map(|period| (*period).into()).collect())
+    };
+    let whole = [
+        Selection::AsOf(58),
+        Selection::Periods(vec!["P2".into()]),
+        activity(&["P1", "P2"]),
+    ];
+    for selected in &whole {
+        let (before, _) = replayed(&records, selected, 5).unwrap();
+        let (with_both, _) = replayed(&records, selected, 7).unwrap();
+        assert_eq!(with_both.cells, before.cells, "{selected:?}");
+        assert_eq!(with_both.pending, before.pending, "{selected:?}");
+        assert_eq!(with_both.entries, before.entries + 2, "{selected:?}");
+        assert_ne!(with_both.fold_digest, before.fold_digest, "{selected:?}");
+    }
+    // One of the two only: the sale through January, its reversal in February.
+    refused(&records, &Selection::AsOf(30), 5);
+    refused(&records, &activity(&["P1"]), 5);
+    refused(&records, &activity(&["P2"]), 6);
+
+    // The reversal is itself taken back: the euros stand again, once.
+    records.push(entry(
+        8,
+        4,
+        50,
+        b"euros-again",
+        &sale,
+        None,
+        Some(&records[6]),
+        None,
+    ));
+    for selected in &whole {
+        refused(&records, selected, 7);
+    }
+    assert!(replayed(&records, &Selection::AsOf(45), 8).is_ok());
+
+    // Not every cent came back, so this is no reversal at all.
+    let mut short = back;
+    for leg in &mut short {
+        leg.native = 49;
+    }
+    records.truncate(6);
+    let false_reversal = entry(7, 4, 40, b"short", &short, None, Some(&records[5]), None);
+    records.push(false_reversal);
+    assert_eq!(
+        replayed(&records, &Selection::AsOf(58), 7)
+            .unwrap_err()
+            .predicate,
+        "functional_reversal"
+    );
 }
 /// The ledger writes entries by itself: from a rule, a migration, the expiry
 /// sweep and a schedule, each with an origin of its own. A statement in the
