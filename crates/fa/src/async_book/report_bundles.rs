@@ -1132,15 +1132,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // Functional and group arithmetic use known_at, while the retained
         // time brackets may have been observed later. Their source validators
         // use the monetary prefix; the checkpoint must cover both coordinates.
-        if (consolidation || certificate.selection.uses_functional_valuations())
-            && journal.through_seq < closure_frontier
-        {
+        let needed = if consolidation || certificate.selection.uses_functional_valuations() {
+            certificate.known_at.max(closure_frontier)
+        } else {
+            certificate.known_at
+        };
+        if journal.through_seq < needed {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_notary::code::SCOPE_UNSUPPORTED,
                 fa_journal::exit::REFUSAL,
-                "the checkpoint predates the report's retained frontier",
+                format!(
+                    "the checkpoint is older than the report: it covers sequence {}, and the report needs {}",
+                    journal.through_seq.0, needed.0
+                ),
                 "plan §13.3 (complete authenticated report inputs)",
-                "select a checkpoint covering the report's full observation frontier",
+                "publish a newer checkpoint with `fa checkpoint create --grant witness`, then produce the bundle again without --state",
             )));
         }
         // The verifier authenticates migration run bodies and activation links.

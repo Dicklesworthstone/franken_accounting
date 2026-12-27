@@ -16,7 +16,7 @@ use fgdb_types::{CommitSeq, VId};
 use crate::args::Args;
 
 use super::{
-    Fail, Out, Said, admit_whole_book_read, book_dir, keys_path, known_at_read_flag,
+    Fail, Out, Said, admit_whole_book_read, book_dir, granted, keys_path, known_at_read_flag,
     prepare_native_certificate_history, principal, stamp, usage,
 };
 
@@ -914,12 +914,7 @@ fn select_branch<'b>(
         None => {
             let mut ops = vec!["read"];
             ops.extend(args.flag_all("--grant"));
-            Capability::embedded(principal(args), &ops).map_err(|e| {
-                usage(
-                    e.to_string(),
-                    "--grant takes a registered op name; `fa capabilities --json` lists them",
-                )
-            })?
+            granted(principal(args), &ops)?
         }
     };
     admit_whole_book_read(&book, &reader, &[], "materializing a branch for reading")?;

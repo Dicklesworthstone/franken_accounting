@@ -3264,6 +3264,134 @@ fn reconciled_cash_scenarios_preserve_native_coordinates_and_planner_authority()
     }
 }
 
+/// A restatement moves cash of a month whose bank account somebody has
+/// reconciled. The scenario, and later the posting of the approved case, each
+/// refuse for want of one right; the same command with that right goes through.
+#[test]
+fn a_restatement_touching_reconciled_cash_is_posted_by_following_the_refusals() {
+    let f = Fixture::new();
+    let sale = f.post("sale", "2026-03-10", "debit", "100.00", "SALE");
+    let imported = f.import("march.csv", "csv", &format!(
+        "{CSV_HEADER}1,BANK-1,USD,2026-03-31,0.00,100.00,2026-03-10,2026-03-10,CRDT,100.00,Customer,SALE\n"
+    ));
+    let manifest = text(data(&imported), "manifest_oid");
+    let matched = ok_privileged(&f.book, &["bank", "match", "--import", manifest]);
+    confirm_selection(&f.book, &confirmation_args(&matched, 0, "cash-reviewer"));
+    reconcile_selection(&f.book, &reconciliation_args(manifest, head(&f.book)));
+    ok(&f.book, &["period", "soft-close", "FY2026-P03"]);
+    ok(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--yes",
+        ],
+    );
+
+    let with_the_right_it_asks_for = |args: &[&str]| {
+        let before = head(&f.book);
+        let (exit, refused) = run(&f.book, args);
+        assert_eq!(exit, 7, "{args:?}: {}", refused.render());
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-011");
+        assert_eq!(head(&f.book), before, "a refused command writes nothing");
+        let fix = data(&refused).get("refusal").and_then(|r| r.get("fix"));
+        let right = rows(fix.expect("a fix"), "rerun_with");
+        let again: Vec<&str> = args
+            .iter()
+            .copied()
+            .chain(right.iter().filter_map(Json::as_str))
+            .collect();
+        assert_eq!(again[args.len()..], ["--grant", "reconcile"]);
+        ok(&f.book, &again)
+    };
+
+    ok(
+        &f.book,
+        &[
+            "case",
+            "open",
+            "--kind",
+            "Restatement",
+            "--periods",
+            "FY2026-P03",
+            "--determined-on",
+            "2026-04-02",
+            "--authority",
+            &f.evidence,
+        ],
+    );
+    ok(
+        &f.book,
+        &["scenario", "fork", "restated", "--as", "analyst"],
+    );
+    let intent = f.file(
+        "restatement.json",
+        &format!(
+            r#"{{"class":"Restatement","restates":"{}","reason":"WrongAmount","idempotency_key":"restated-sale","legs":[{{"side":"debit","account":"4000","amount":"5.00 USD"}},{{"side":"credit","account":"1000","amount":"5.00 USD"}}]}}"#,
+            text(data(&sale), "vid")
+        ),
+    );
+    with_the_right_it_asks_for(&[
+        "scenario", "run", "restated", "--as", "analyst", "--grant", "restate", "--intent", &intent,
+    ]);
+    let rehearsal = f.dir.join("rehearsal.cert").display().to_string();
+    certified_events(
+        &f.book,
+        &[
+            "scenario",
+            "diff",
+            "restated",
+            "--period",
+            "FY2026-P03",
+            "--certificate-out",
+            &rehearsal,
+        ],
+    );
+    ok(
+        &f.book,
+        &["case", "rehearse", "1", "--certificate", &rehearsal],
+    );
+    let manifest_to_sign = ok(&f.book, &["case", "approve", "1", "--dry-run"]);
+    let digest = text(data(&manifest_to_sign), "digest");
+    let [first, second] = ["controller", "partner"].map(|who| {
+        let key = cli_support::signing_key(&f.book, who);
+        let args = [
+            "approve",
+            "--proposal",
+            digest,
+            "--sign-key",
+            &key,
+            "--as",
+            who,
+        ];
+        text(data(&ok(&f.book, &args)), "approval_vid").to_string()
+    });
+    ok(
+        &f.book,
+        &[
+            "case",
+            "approve",
+            "1",
+            "--approval",
+            &first,
+            "--approval",
+            &second,
+        ],
+    );
+    let posted = with_the_right_it_asks_for(&["case", "post", "1"]);
+    assert_eq!(text(data(&posted).get("case").unwrap(), "state"), "Posted");
+
+    // The close stands as it was signed, and says that its cash has changed.
+    let status = ok(&f.book, &["bank", "reconciliation", "--import", manifest]);
+    let state = reconciliation_state(&status);
+    assert_eq!(text(state, "cash_balance"), "95.00 USD");
+    assert_eq!(state.get("cash_drift"), Some(&Json::Bool(true)));
+    assert_eq!(rows(state, "citing_entries").len(), 1);
+}
+
 #[test]
 fn soft_closed_scenarios_preserve_only_granted_posting_authority_on_cold_replay() {
     let f = Fixture::new();

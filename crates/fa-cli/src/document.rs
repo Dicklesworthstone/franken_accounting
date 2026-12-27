@@ -287,10 +287,8 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .and_then(|reg| reg.verb("document"))
         .map(|verb| verb.flags.clone())
         .unwrap_or_default();
-    // --grant names the session's ops, as on every read.
     if let Some(flag) = verb_flags
         .iter()
-        .filter(|flag| flag.as_str() != "--grant")
         .find(|flag| !args.flag_all(flag.as_str()).is_empty())
     {
         return Err(usage(

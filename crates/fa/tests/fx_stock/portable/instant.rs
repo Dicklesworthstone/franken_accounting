@@ -106,7 +106,20 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
-        assert!(refusal.message.contains("retained frontier"));
+        // Not the monetary prefix: the checkpoint must cover the tick that
+        // bounds the selected instant from above, which was recorded later.
+        let frontier = certificate
+            .time_selection
+            .as_ref()
+            .unwrap()
+            .resolution
+            .frontier;
+        assert!(
+            refusal
+                .message
+                .contains(&format!("the report needs {frontier}")),
+            "{refusal}"
+        );
     }
     assert_eq!(book_head(&fixture.book), head);
 

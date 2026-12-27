@@ -216,6 +216,13 @@ impl std::fmt::Display for KeyError {
             Self::NotCurrent {
                 generation,
                 current,
+            } if generation == current => write!(
+                f,
+                "the signature was made with another key than the principal's current one, generation {current}"
+            ),
+            Self::NotCurrent {
+                generation,
+                current,
             } => write!(
                 f,
                 "the signature names key generation {generation}; the current generation is {current}"
@@ -703,13 +710,16 @@ mod tests {
                 current: 2
             })
         );
+        let strangers = signature.check(&digest, 1, &[3; 32], &Stand);
         assert_eq!(
-            signature.check(&digest, 1, &[3; 32], &Stand),
+            strangers,
             Err(KeyError::NotCurrent {
                 generation: 1,
                 current: 1
             })
         );
+        let said = strangers.unwrap_err().to_string();
+        assert!(said.contains("another key"), "{said}");
         let other = PrincipalSignature {
             scheme: 2,
             ..signature

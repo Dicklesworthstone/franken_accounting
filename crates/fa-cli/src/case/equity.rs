@@ -211,10 +211,7 @@ pub(super) fn diff(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(), F
         .verb("case")
         .ok_or_else(|| Fail::Internal("case verb is missing".into()))?;
     for flag in &verb.flags {
-        if !args.flag_all(flag).is_empty()
-            && flag != "--grant"
-            && !SELECTION_FLAGS.contains(&flag.as_str())
-        {
+        if !args.flag_all(flag).is_empty() && !SELECTION_FLAGS.contains(&flag.as_str()) {
             return Err(usage(
                 format!("{flag} does not apply to case diff --equity"),
                 EXAMPLE,

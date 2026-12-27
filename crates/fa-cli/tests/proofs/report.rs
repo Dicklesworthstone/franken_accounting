@@ -178,6 +178,45 @@ fn certified_historical_trial_balance_survives_export_and_offline_recomputation(
     );
 }
 
+/// The everyday order: a checkpoint, more work, a report of today. The refusal
+/// names the one command that is missing, not every report that has a bundle.
+#[test]
+fn a_report_newer_than_the_checkpoint_names_the_command_that_covers_it() {
+    let f = Fixture::new();
+    let evidence = f.chart_and_evidence();
+    f.post("before-the-checkpoint", "2026-03-10", "12.34", &evidence);
+    f.checkpoint();
+    f.post("after-the-checkpoint", "2026-03-20", "2.00", &evidence);
+    let (locator, _) = certify(&f, f.head());
+    let bundle = f.dir.join("today.fab");
+    let receipt = f.dir.join("today.receipt");
+    let produce = [
+        "bundle",
+        "produce",
+        "--certificate",
+        &locator,
+        "--out",
+        bundle.to_str().unwrap(),
+        "--receipt-out",
+        receipt.to_str().unwrap(),
+    ];
+    let (exit, refused) = run(&f.book, &produce);
+    assert_eq!(
+        (exit, text(&refused, "refusal_id")),
+        (3, "FA-REF-126"),
+        "{}",
+        refused.render()
+    );
+    let command = text(get(get(&refused, "refusal"), "fix"), "command");
+    assert_eq!(command, "fa checkpoint create --grant witness");
+    assert!(!bundle.exists() && !receipt.exists());
+
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    ok(&f.book, &words);
+    ok(&f.book, &produce);
+    assert!(bundle.exists() && receipt.exists());
+}
+
 #[test]
 fn report_production_admits_authority_before_observing_certificate_files() {
     let dir = temp_dir();

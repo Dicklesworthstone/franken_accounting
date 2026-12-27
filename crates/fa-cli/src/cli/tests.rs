@@ -248,13 +248,7 @@ fn every_registered_flag_is_named_in_a_usage_line() {
                 missing.push(format!("{} {sub}: no usage line", verb.name));
             }
         }
-        // `--grant` belongs to every command; the global help explains it.
-        for flag in verb
-            .flags
-            .iter()
-            .chain(&verb.switches)
-            .filter(|flag| *flag != "--grant")
-        {
+        for flag in verb.flags.iter().chain(&verb.switches) {
             let named = if verb.subcommands.is_empty() {
                 verb.usage.iter().any(|line| {
                     line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
@@ -271,6 +265,37 @@ fn every_registered_flag_is_named_in_a_usage_line() {
         }
     }
     assert!(missing.is_empty(), "verbs.toml: {missing:#?}");
+}
+
+/// A refusal for want of a right says to run the same command again with
+/// `--grant <right>` (`fa_journal::policy::refusal`), so every command takes
+/// the flag, and none ignores a right that does not exist.
+#[test]
+fn every_command_takes_the_right_a_refusal_asks_for() {
+    let reg = verbs::registry().expect("verbs.toml");
+    for verb in &reg.verbs {
+        let subcommands = verb.subcommands.iter().map(Some);
+        for sub in subcommands.chain(verb.subcommands.is_empty().then_some(None)) {
+            let typed: Vec<String> = std::iter::once(&verb.name).chain(sub).cloned().collect();
+            let with_right = |right: &str| {
+                let mut args = Args {
+                    positional: typed.clone(),
+                    ..Args::default()
+                };
+                args.flags.insert("--grant".into(), vec![right.into()]);
+                check_flags(reg, Some(verb), &args, &typed)
+            };
+            assert!(with_right("reconcile").is_ok(), "{typed:?}");
+            let Err(Fail::Usage(error)) = with_right("reconcle") else {
+                panic!("{typed:?} ignores a right that does not exist");
+            };
+            assert!(
+                error.message.contains("did you mean `reconcile`"),
+                "{typed:?}: {}",
+                error.message
+            );
+        }
+    }
 }
 
 /// Every flag of a verb against every subcommand of it: either the usage of

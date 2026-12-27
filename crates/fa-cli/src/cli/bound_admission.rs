@@ -6,7 +6,7 @@ use std::path::Path;
 
 use fa_journal::{Capability, Refusal, exit};
 use fa_model::EntryClass;
-use fgdb_types::CommitSeq;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::authority::LaunchAuthority;
@@ -1345,7 +1345,9 @@ pub(crate) fn gate(
 /// another subcommand's flag, so `fa recon post --draft` would post to the
 /// trunk as if the flag were not there. `typed` holds the command words before
 /// an alias was expanded: the refusal names that command, the flags of its
-/// synopsis, and the subcommands that do take the flag.
+/// synopsis, and the subcommands that do take the flag. Every command takes
+/// `--grant`, and not every handler asks for a right, so a right that does not
+/// exist is refused here too.
 pub(super) fn check_flags(
     reg: &Registry,
     verb: Option<&Verb>,
@@ -1410,7 +1412,18 @@ pub(super) fn check_flags(
             }
         });
     }
-    Ok(())
+    granted(VId(0), &args.flag_all("--grant")).map(drop)
+}
+
+/// The capability of an owner at the keyboard: `holder` with the rights `ops`,
+/// by their registered names.
+pub(super) fn granted(holder: VId, ops: &[&str]) -> Result<Capability, Fail> {
+    Capability::embedded(holder, ops).map_err(|e| {
+        usage(
+            e.to_string(),
+            "--grant takes a registered op name; `fa capabilities --json` lists them",
+        )
+    })
 }
 
 /// A subcommand the registry admitted but this handler does not implement:

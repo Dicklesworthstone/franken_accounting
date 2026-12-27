@@ -674,18 +674,17 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // The case verb's flags belong to its writing subcommands; diff takes
     // only the case number (and --statements, which --certify may certify),
     // so each other is refused rather than passed to a replay that would
-    // ignore it (--grant still names the session's ops).
+    // ignore it.
     if let Some(verb) = fa_verbs::registry().ok().and_then(|reg| reg.verb("case")) {
         let flag = verb
             .flags
             .iter()
             .filter(|flag| {
-                flag.as_str() != "--grant"
-                    && !(statements
-                        && matches!(
-                            flag.as_str(),
-                            "--period" | "--definition" | "--render" | "--out" | "--fmd-bin"
-                        ))
+                !(statements
+                    && matches!(
+                        flag.as_str(),
+                        "--period" | "--definition" | "--render" | "--out" | "--fmd-bin"
+                    ))
             })
             .find(|flag| !args.flag_all(flag.as_str()).is_empty())
             .or_else(|| {

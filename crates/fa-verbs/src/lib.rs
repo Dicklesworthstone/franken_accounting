@@ -165,13 +165,12 @@ impl Verb {
 
     /// Whether the command `fa <verb> <sub>` takes `flag`: a subcommand takes
     /// the flags its own synopsis names, a verb without subcommands all of its
-    /// flags. `--grant` is every command's, since any may need authority.
-    /// Without `sub` the verb's default subcommand is meant.
+    /// flags. Without `sub` the verb's default subcommand is meant.
     #[must_use]
     pub fn takes(&self, sub: Option<&str>, flag: &str) -> bool {
         self.accepts(flag)
             && match sub.or(self.default_subcommand.as_deref()) {
-                Some(sub) if flag != "--grant" && self.subcommands.iter().any(|s| s == sub) => self
+                Some(sub) if self.subcommands.iter().any(|s| s == sub) => self
                     .usage_of(sub)
                     .any(|line| synopsis_words(line).any(|word| word == flag)),
                 _ => true,
@@ -1435,7 +1434,8 @@ impl Registry {
     /// Whether a command names a verb and gives nothing of what the verb
     /// cannot run without: `fa post`, `fa document add --json`. `words` are
     /// its positionals with aliases expanded and `flags` its flags and
-    /// switches; any flag beyond the global ones counts as given. `--help`
+    /// switches; any flag beyond the global ones counts as given, and so does
+    /// `--grant`, which `fa checkpoint create` cannot run without. `--help`
     /// runs on every verb as it stands.
     pub fn lacks_input<'a>(
         &self,
@@ -1443,7 +1443,8 @@ impl Registry {
         mut flags: impl Iterator<Item = &'a String>,
     ) -> bool {
         let global = |f: &String| {
-            f != "--help" && (self.global.flags.contains(f) || self.global.switches.contains(f))
+            !matches!(f.as_str(), "--help" | "--grant")
+                && (self.global.flags.contains(f) || self.global.switches.contains(f))
         };
         flags.all(global)
             && words

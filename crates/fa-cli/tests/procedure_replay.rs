@@ -1465,6 +1465,10 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         );
         assert_eq!(exit, 3, "{stdout}");
         assert!(stdout.contains("FA-REF-126"), "{stdout}");
+        assert!(
+            stdout.contains(r#""command":"fa checkpoint create --grant witness""#),
+            "{stdout}"
+        );
 
         ok(&path, &["checkpoint", "create", "--grant", "witness"]);
         let bundle = file.with_extension("fab");
