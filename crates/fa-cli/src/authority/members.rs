@@ -62,7 +62,8 @@ fn launch_path(cx: &Cx, path: &Path, files: Option<&Path>) -> Result<PathBuf, St
     if !path.is_absolute() || canonical != path {
         return Err("use absolute canonical paths without symlinks for member access".into());
     }
-    if files.is_some_and(|root| path.starts_with(root) || root.starts_with(path)) {
+    // Under any spelling, not only the bytes given (fa-91on).
+    if files.is_some_and(|root| super::lies_within(path, root) || super::lies_within(root, path)) {
         return Err("member paths must be separate from --files-root".into());
     }
     Ok(canonical)

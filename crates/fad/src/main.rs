@@ -399,8 +399,8 @@ fn serve(
     let files_root = match parsed.flag("--files-root") {
         Some(raw) => match fa_cli::authority::validate_files_root(PathBuf::from(raw)) {
             Ok(root) => {
-                let canon_book = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                if root.starts_with(&canon_book) {
+                // Under any spelling, not only the bytes given (fa-91on).
+                if fa_cli::authority::lies_within(&root, dir) {
                     return cli::usage_error(
                         argv,
                         format!(
@@ -431,6 +431,27 @@ fn serve(
         .flag("--keys")
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("book.keys"));
+    // Socket requests and the hosted fa-mcp may name any host file under
+    // --files-root except the book directory and its book.keys, so an
+    // explicit key file kept elsewhere under the root would be readable
+    // through them (fa-91on).
+    if let Some(root) = &files_root
+        && parsed.flag("--keys").is_some()
+        && fa_cli::authority::lies_within(&keys_file, root)
+        && !fa_cli::authority::lies_within(&keys_file, dir)
+    {
+        return cli::usage_error(
+            argv,
+            format!(
+                "--keys `{}` is inside --files-root `{}`, where a session could name it as a host file",
+                keys_file.display(),
+                root.display()
+            ),
+            "keep the key file outside --files-root, or in the book directory as book.keys",
+            false,
+        )
+        .0;
+    }
     let keys = match BookKeys::load(&keys_file) {
         Ok(k) => k,
         Err(e) => return cli::book_error(argv, e, false).0,

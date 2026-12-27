@@ -325,7 +325,10 @@ impl LaunchAuthority {
             None => None,
             Some(path) => {
                 let root = launch_files_root(path)?;
-                if self.protected().iter().any(|book| root.starts_with(book)) {
+                let identities = self.protected_identities();
+                if self.protected().iter().any(|book| root.starts_with(book))
+                    || root.ancestors().any(|dir| names_one_of(dir, &identities))
+                {
                     return Err(format!(
                         "launch files root `{}` is inside the book directory `{}`",
                         root.display(),
@@ -351,6 +354,17 @@ impl LaunchAuthority {
             paths.push(path.clone());
         }
         paths
+    }
+
+    /// The identity of each protected object that exists: the book
+    /// directory, its default key file and an explicit key file.
+    fn protected_identities(&self) -> Vec<(u64, u64)> {
+        let default_keys = self.book.join("book.keys");
+        std::iter::once(&self.book)
+            .chain(self.keys.as_ref())
+            .chain(std::iter::once(&default_keys))
+            .filter_map(|path| std::fs::metadata(path).ok().as_ref().and_then(identity))
+            .collect()
     }
 
     #[must_use]
@@ -420,15 +434,19 @@ impl LaunchAuthority {
             ));
         }
         let protected = self.protected();
+        let identities = self.protected_identities();
+        let named = || {
+            format!(
+                "path `{raw}` names the book directory or its key file, which are never host files"
+            )
+        };
         let mut cur = root.to_path_buf();
         let total = normal_segments.len();
         for (idx, seg) in normal_segments.into_iter().enumerate() {
             let is_last = idx + 1 == total;
             cur.push(seg);
             if protected.iter().any(|path| cur.starts_with(path)) {
-                return Err(format!(
-                    "path `{raw}` names the book directory or its key file, which are never host files"
-                ));
+                return Err(named());
             }
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) => {
@@ -436,6 +454,9 @@ impl LaunchAuthority {
                         return Err(format!(
                             "symlink component in `{raw}` is forbidden under --files"
                         ));
+                    }
+                    if identity(&meta).is_some_and(|id| identities.contains(&id)) {
+                        return Err(named());
                     }
                     if !is_last && !meta.is_dir() {
                         return Err(format!(
@@ -616,6 +637,11 @@ pub fn resolve_in_daemon_files_root(
         ));
     }
     let canon_book = std::fs::canonicalize(book_dir).unwrap_or_else(|_| book_dir.to_path_buf());
+    let default_keys = book_dir.join("book.keys");
+    let identities: Vec<_> = [book_dir, default_keys.as_path()]
+        .into_iter()
+        .filter_map(|path| std::fs::metadata(path).ok().as_ref().and_then(identity))
+        .collect();
     let mut cur = root.to_path_buf();
     let total = normal_segments.len();
     for (idx, seg) in normal_segments.into_iter().enumerate() {
@@ -637,6 +663,12 @@ pub fn resolve_in_daemon_files_root(
                     return Err(format!(
                         "symlink component in `{raw}` is forbidden under --files-root `{}`",
                         root.display()
+                    ));
+                }
+                if identity(&meta).is_some_and(|id| identities.contains(&id)) {
+                    return Err(format!(
+                        "path `{raw}` resolves inside book directory `{}` and cannot be accessed as a host file",
+                        book_dir.display()
                     ));
                 }
                 if !is_last && !meta.is_dir() {
@@ -701,6 +733,54 @@ pub fn resolve_in_daemon_files_root(
         return Err(format!("`{raw}` is not valid UTF-8 under --files-root"));
     }
     Ok(resolved)
+}
+
+/// A filesystem object's identity. Another spelling of a protected path, in
+/// another case or Unicode normalization on a folding volume, or a hard link
+/// to a key file, names the same object without sharing its bytes, and
+/// canonicalization can keep the spelling it was given.
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Whether `path` exists and is one of the objects in `identities`.
+fn names_one_of(path: &Path, identities: &[(u64, u64)]) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .and_then(identity)
+        .is_some_and(|id| identities.contains(&id))
+}
+
+/// Whether `path` is `dir` or lies inside it under any spelling: by its
+/// bytes, as given or canonicalized, or because `path` or one of its
+/// ancestors is `dir` by identity (another case or normalization on a
+/// folding volume). Off unix only the bytes are compared. fad uses it at
+/// launch to keep the book directory and an explicit key file out of its
+/// `--files-root` (fa-91on).
+#[must_use]
+pub fn lies_within(path: &Path, dir: &Path) -> bool {
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if path.starts_with(dir) || canonical.starts_with(&canonical_dir) {
+        return true;
+    }
+    let identities: Vec<_> = std::fs::metadata(dir)
+        .ok()
+        .as_ref()
+        .and_then(identity)
+        .into_iter()
+        .collect();
+    canonical
+        .ancestors()
+        .any(|ancestor| names_one_of(ancestor, &identities))
 }
 
 fn launch_files_root(path: PathBuf) -> Result<PathBuf, String> {
@@ -1040,6 +1120,48 @@ mod tests {
         }
     }
 
+    /// fad's launch checks ask whether one path is a directory or inside it
+    /// under any spelling (fa-91on): a name that only resembles it is not.
+    #[test]
+    fn lies_within_compares_identity_as_well_as_bytes() {
+        let base = std::env::temp_dir().join(format!(
+            "fa-authority-within-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let book = base.join("books").join("myco");
+        std::fs::create_dir_all(&book).expect("create book");
+        std::fs::create_dir_all(base.join("books").join("myco2")).expect("create neighbour");
+        std::fs::write(book.join("book.keys"), b"secret").expect("write keys");
+        assert!(lies_within(&book, &book));
+        assert!(lies_within(&book.join("book.keys"), &book));
+        assert!(
+            lies_within(&book.join("new.plan"), &book),
+            "a file not made yet"
+        );
+        assert!(lies_within(&book, &base));
+        assert!(!lies_within(&base, &book));
+        assert!(
+            !lies_within(&base.join("books").join("myco2"), &book),
+            "a name that only begins like the book's"
+        );
+        assert!(!lies_within(&base.join("books").join("MYCO-copy"), &book));
+        #[cfg(unix)]
+        {
+            let folds = std::fs::metadata(base.join("BOOKS")).is_ok();
+            eprintln!("lies_within_compares_identity_as_well_as_bytes: volume folds case: {folds}");
+            if folds {
+                assert!(lies_within(&base.join("BOOKS").join("MYCO"), &book));
+                assert!(lies_within(&base.join("Books/Myco/book.keys"), &book));
+                assert!(lies_within(&book.join("book.keys"), &base.join("BOOKS")));
+                assert!(!lies_within(&base.join("BOOKS").join("MYCO2"), &book));
+            }
+        }
+    }
+
     /// The registry's own layout (`--book ./books/myco --files .`) puts the
     /// book under the files root. Its storage and key file must stay out of
     /// reach of every caller path, or `document add` could import the key.
@@ -1060,6 +1182,15 @@ mod tests {
         std::fs::create_dir_all(base.join("keys")).expect("create keys dir");
         std::fs::write(&keys, b"secret").expect("write explicit keys");
         std::fs::write(base.join("invoice.txt"), b"invoice").expect("write invoice");
+        // Other names for the key files: hard links beside the documents.
+        std::fs::create_dir_all(base.join("docs")).expect("create docs");
+        std::fs::hard_link(
+            book.join("book.keys"),
+            base.join("docs").join("default.txt"),
+        )
+        .expect("link the default keys");
+        std::fs::hard_link(&keys, base.join("docs").join("explicit.txt"))
+            .expect("link the explicit keys");
         let authority = LaunchAuthority::new(
             book.clone(),
             Some(keys),
@@ -1084,6 +1215,47 @@ mod tests {
                 refused.contains("book directory or its key file"),
                 "{raw}: {refused}"
             );
+        }
+        // Another name for one of them is refused like the name itself: a
+        // hard link to either key file and, on a volume that folds case,
+        // the same path in another case, including a new file in the book.
+        #[cfg(unix)]
+        {
+            let folds = std::fs::metadata(base.join("BOOKS")).is_ok();
+            // Which branch ran is evidence: a case-sensitive volume skips one.
+            eprintln!(
+                "files_root_never_reaches_the_book_or_its_key_file: volume folds case: {folds}"
+            );
+            let mut names = vec![("docs/default.txt", false), ("docs/explicit.txt", false)];
+            let mut in_book = vec![("docs/default.txt", false)];
+            if folds {
+                names.extend([
+                    ("BOOKS/MYCO/book.keys", false),
+                    ("Books/Myco", false),
+                    ("KEYS/MYCO.KEYS", false),
+                    ("BOOKS/MYCO/new.plan", true),
+                ]);
+                in_book.extend([
+                    ("BOOKS/MYCO/book.keys", false),
+                    ("Books/Myco", false),
+                    ("BOOKS/MYCO/new.plan", true),
+                ]);
+            }
+            for (raw, missing) in names {
+                let refused = authority.resolve_in_files_root(raw, missing).unwrap_err();
+                assert!(
+                    refused.contains("book directory or its key file"),
+                    "{raw}: {refused}"
+                );
+            }
+            // The daemon's root knows the book directory and its default keys.
+            for (raw, missing) in in_book {
+                let refused = resolve_in_daemon_files_root(&base, &book, raw, missing).unwrap_err();
+                assert!(
+                    refused.contains("inside book directory"),
+                    "{raw}: {refused}"
+                );
+            }
         }
         // A root inside the book directory is refused at launch.
         let inside = LaunchAuthority::new(book.clone(), None, "agent-7", LaunchProfile::Agent, &[])

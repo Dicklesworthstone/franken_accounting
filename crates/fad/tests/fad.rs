@@ -4069,3 +4069,117 @@ fn fad_emits_bounded_counted_work_witness_over_the_real_socket() {
     assert_eq!(stop_code, 0, "{stopped}\n{stop_err}");
     assert_eq!(exit, 0, "{rest}");
 }
+
+/// fa-91on: socket requests and the hosted fa-mcp may name every host file
+/// under `--files-root` except the book directory and its book.keys. So
+/// `fad serve` refuses, before serving anything, a root that is the book
+/// directory under any spelling and an explicit `--keys` file under the
+/// root. A key file outside the root, or the book's own book.keys named
+/// explicitly, still serves.
+#[test]
+fn fad_refuses_a_files_root_that_reaches_the_book_or_an_explicit_key_file() {
+    let dir = tmp("keys-root");
+    let (book, _oid) = book(&dir);
+    let b = book.display().to_string();
+    let root = dir.display().to_string();
+    std::fs::create_dir_all(dir.join("keys")).expect("create keys dir");
+    let keys = dir.join("keys").join("daemon.keys");
+    std::fs::copy(book.join("book.keys"), &keys).expect("copy the book's keys");
+    let k = keys.display().to_string();
+    let elsewhere = dir.join("documents");
+    std::fs::create_dir_all(&elsewhere).expect("create a root without the keys");
+    // How `fad serve` ends: Some(exit) when it refuses, None when it served
+    // (then it is stopped), and everything it printed.
+    let serve = |args: &[&str]| -> (Option<i32>, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fad"))
+            .args(args)
+            .env_remove("FA_BOOK")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fad");
+        let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut first = String::new();
+        let _ = out.read_line(&mut first);
+        let served = first.contains("\"fad_serving\"");
+        if served {
+            let (code, stopped, stop_err) = fad(&["stop", "--book", &b, "--json"]);
+            assert_eq!(code, 0, "{stopped}\n{stop_err}");
+        }
+        let status = child.wait().expect("wait for fad");
+        let mut rest = String::new();
+        let _ = out.read_to_string(&mut rest);
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err);
+        }
+        let text = format!("{first}{rest}{err}");
+        if served {
+            assert_eq!(status.code(), Some(0), "{text}");
+            (None, text)
+        } else {
+            (status.code(), text)
+        }
+    };
+
+    let (exit, text) = serve(&[
+        "serve",
+        "--book",
+        &b,
+        "--keys",
+        &k,
+        "--files-root",
+        &root,
+        "--json",
+    ]);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(text.contains("is inside --files-root"), "{text}");
+    let (exit, text) = serve(&["serve", "--book", &b, "--files-root", &b, "--json"]);
+    assert_eq!(exit, Some(2), "{text}");
+    assert!(
+        text.contains("may not be the book directory or inside it"),
+        "{text}"
+    );
+    #[cfg(unix)]
+    {
+        let folds = std::fs::metadata(dir.join("BOOK")).is_ok();
+        eprintln!(
+            "fad_refuses_a_files_root_that_reaches_the_book_or_an_explicit_key_file: volume folds case: {folds}"
+        );
+        if folds {
+            let other = dir.join("BOOK").display().to_string();
+            let (exit, text) = serve(&["serve", "--book", &b, "--files-root", &other, "--json"]);
+            assert_eq!(exit, Some(2), "{text}");
+            assert!(
+                text.contains("may not be the book directory or inside it"),
+                "{text}"
+            );
+        }
+    }
+
+    // Controls: the same key file outside the root serves, and so does the
+    // book's own book.keys named explicitly with the book under the root.
+    let (exit, text) = serve(&[
+        "serve",
+        "--book",
+        &b,
+        "--keys",
+        &k,
+        "--files-root",
+        &elsewhere.display().to_string(),
+        "--json",
+    ]);
+    assert_eq!(exit, None, "{text}");
+    let own = book.join("book.keys").display().to_string();
+    let (exit, text) = serve(&[
+        "serve",
+        "--book",
+        &b,
+        "--keys",
+        &own,
+        "--files-root",
+        &root,
+        "--json",
+    ]);
+    assert_eq!(exit, None, "{text}");
+}
