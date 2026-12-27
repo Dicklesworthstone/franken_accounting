@@ -2275,8 +2275,12 @@ fn round_amounts_large_population_replays_the_calibrated_decision_branch() {
     assert_eq!(replayed.decision_card.chosen.parameter, 0);
 }
 
+/// A corrected book exports its procedures though no later entry refers to
+/// the correction (fa-trhi): the verifier names the Replacement by its signed
+/// target, as the book stores it. An earlier certificate still replays
+/// without the correction.
 #[test]
-fn round_amounts_refuses_unreferenced_replacements_but_preserves_earlier_certificates() {
+fn a_corrected_book_exports_its_procedures_without_a_later_reference() {
     let mut f = Fixture::new(116);
     let (source, _) = f.post(1, "3000", "1000", 100_000, false);
     let original = f.certify(&round_request(&f, 3, None)).certificate;
@@ -2324,26 +2328,23 @@ fn round_amounts_refuses_unreferenced_replacements_but_preserves_earlier_certifi
     let replayed = decode_run(&verified.output).unwrap();
     assert_eq!(replayed.findings.len(), 1);
     assert!(replayed.findings[0].cites.contains(&Cite::Entry(source)));
-    let before = f.head();
-    let refused = f
-        .runtime
-        .block_on(f.book.produce_procedure_report_bundle(
-            &cx,
-            PRINCIPAL,
-            &cap(&["read", "produce"]),
-            None,
-            &current,
-        ))
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(refused.code, fa_notary::code::SCOPE_UNSUPPORTED);
-    assert!(refused.message.contains("replacement"));
-    assert_eq!(f.head(), before);
-    let bundle = replace_certificate(&produced.bundle.bytes, &current);
+    // The current certificate exports, and its recipient finds the correction
+    // under the identity the book gives it.
+    let exported = produce(&mut f, &current);
+    let verified = verify(&exported, &current, key);
+    let replayed = decode_run(&verified.output).unwrap();
     assert!(
-        verify_report_expected(&bundle, &[key], None, None, Some(current.digest()),).is_err(),
-        "an outer pin cannot establish an unsupported replacement identity law"
+        replayed.findings.iter().any(|finding| finding
+            .cites
+            .contains(&Cite::Entry(corrected.entry_ref().vid))),
+        "the recipient's replay cites the correction"
     );
+    // The earlier certificate's bundle covers the correction as well, so an
+    // outer pin of the current certificate verifies against it.
+    let bundle = replace_certificate(&produced.bundle.bytes, &current);
+    let pinned = verify_report_expected(&bundle, &[key], None, None, Some(current.digest()))
+        .expect("the earlier bundle's prefix holds the whole current population");
+    assert_eq!(pinned.output, current.output());
 }
 
 #[test]
@@ -2414,29 +2415,29 @@ fn corrected_and_paid_procedures_resolve_identity_at_known_at_before_filtering_d
             expected.into_iter().collect()
         );
         if through == 29 {
-            // The signed later payment resolves the canonical VID while its
-            // day-30 monetary effects remain outside this inclusive cutoff.
+            // The later payment's day-30 monetary effects remain outside this
+            // inclusive cutoff; the correction is named by its target.
             assert_eq!(procedure.findings[0].entry, Some(corrected.0));
+            // A certificate taken before the payment exports as well, and its
+            // recipient names the correction the same way (fa-trhi).
             let historical = unresolved
                 .iter()
                 .find(|cert| cert.report.procedure == id)
                 .unwrap();
-            let before = f.head();
-            let cx = f.cx();
-            let refusal = f
-                .runtime
-                .block_on(f.book.produce_procedure_report_bundle(
-                    &cx,
-                    PRINCIPAL,
-                    &cap(&["read", "produce"]),
-                    None,
-                    historical,
-                ))
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
-            assert!(refusal.message.contains("no authenticated later reference"));
-            assert_eq!(f.head(), before);
+            let exported = produce(&mut f, historical);
+            let replayed = verify(&exported, historical, key);
+            assert_eq!(
+                replayed
+                    .procedure
+                    .as_ref()
+                    .unwrap()
+                    .findings
+                    .iter()
+                    .map(|finding| finding.entry)
+                    .collect::<Vec<_>>(),
+                [Some(corrected.0)],
+                "{id}"
+            );
             for repaired_output in [false, true] {
                 let mut forged = historical.clone();
                 if repaired_output {
@@ -2445,13 +2446,19 @@ fn corrected_and_paid_procedures_resolve_identity_at_known_at_before_filtering_d
                     reseal(&mut forged);
                 }
                 let bundle = replace_certificate(&produced.bundle.bytes, &forged);
-                let error =
-                    verify_report_expected(&bundle, &[key], None, None, Some(forged.digest()))
-                        .unwrap_err();
-                assert_eq!(
-                    error.predicate, "procedure_identity",
-                    "{id}, repaired={repaired_output}: {error}"
-                );
+                let checked =
+                    verify_report_expected(&bundle, &[key], None, None, Some(forged.digest()));
+                if repaired_output {
+                    // Findings the population does not give are still refused
+                    // by the verifier's own replay of the procedure.
+                    let error = checked.unwrap_err();
+                    assert_eq!(
+                        error.predicate, "procedure_recomputation",
+                        "{id}, repaired: {error}"
+                    );
+                } else {
+                    assert_eq!(checked.unwrap().output, forged.output(), "{id}");
+                }
             }
         }
     }

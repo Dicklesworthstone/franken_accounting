@@ -1036,8 +1036,9 @@ fn resolved_replacements_use_the_complete_prefix_before_effective_selection() {
         assert_eq!(legacy.findings, current.findings);
         assert_eq!(legacy.inputs_digest, current.inputs_digest);
     }
-    // The same witness cannot resolve a certificate whose recorded
-    // population ended before that payment, whatever its effective cutoff.
+    // A certificate whose recorded population ended before that payment
+    // replays as well: the payment refers to the replacement by the name its
+    // target gives it, and is no witness of that name (fa-trhi).
     for through in [None, Some(26), Some(29)] {
         assert_eq!(
             recompute_version(
@@ -1049,9 +1050,10 @@ fn resolved_replacements_use_the_complete_prefix_before_effective_selection() {
                 entries[..3].to_vec(),
                 &registry(),
             )
-            .unwrap_err()
-            .predicate,
-            "procedure_identity"
+            .unwrap()
+            .0
+            .population,
+            3
         );
     }
 }
@@ -1065,12 +1067,6 @@ fn replacement_identity_requires_signed_digest_time_namespace_and_paired_lineage
         ("target time", "procedure_lineage"),
         ("duplicate identity", "procedure_lineage"),
         ("legacy identity", "procedure_profile"),
-        ("missing witness", "procedure_identity"),
-        ("witness digest", "procedure_identity"),
-        ("witness time", "procedure_identity"),
-        ("pending witness", "procedure_identity"),
-        ("migration witness", "procedure_identity"),
-        ("control witness", "procedure_identity"),
     ] {
         let mut entries = replacement_population();
         match variant {
@@ -1082,14 +1078,6 @@ fn replacement_identity_requires_signed_digest_time_namespace_and_paired_lineage
             "target time" => entries[0].recorded_at = 2,
             "duplicate identity" => entries.push(entries[0].clone()),
             "legacy identity" => entries[2].identity ^= 1,
-            "missing witness" => {
-                entries.pop();
-            }
-            "witness digest" => entries[3].settlements[0].1[0] ^= 1,
-            "witness time" => entries[3].recorded_at = 2,
-            "pending witness" => entries[3].class = 2,
-            "migration witness" => entries[3].class = 12,
-            "control witness" => entries[3].legs.clear(),
             _ => unreachable!(),
         }
         for through in [None, Some(26), Some(29)] {
@@ -1110,6 +1098,134 @@ fn replacement_identity_requires_signed_digest_time_namespace_and_paired_lineage
             );
         }
     }
+    // The later payment is no witness of the replacement's name (fa-trhi).
+    // Without it, or with it changed, the population replays and the
+    // replacement keeps the name its signed target gives it.
+    let replacement = replacement_population()[2].identity;
+    for variant in [
+        "missing witness",
+        "witness digest",
+        "witness time",
+        "pending witness",
+        "migration witness",
+        "control witness",
+    ] {
+        let mut entries = replacement_population();
+        match variant {
+            "missing witness" => {
+                entries.pop();
+            }
+            "witness digest" => entries[3].settlements[0].1[0] ^= 1,
+            "witness time" => entries[3].recorded_at = 2,
+            "pending witness" => entries[3].class = 2,
+            "migration witness" => entries[3].class = 12,
+            "control witness" => entries[3].legs.clear(),
+            _ => unreachable!(),
+        }
+        for through in [None, Some(29)] {
+            let (verified, _) = recompute_version(
+                [1; 16],
+                3,
+                2,
+                through,
+                ROUND_THREE,
+                entries.clone(),
+                &registry(),
+            )
+            .unwrap_or_else(|error| panic!("{variant} at {through:?}: {error}"));
+            assert_eq!(
+                verified
+                    .findings
+                    .iter()
+                    .map(|finding| finding.entry)
+                    .collect::<Vec<_>>(),
+                [Some(replacement)],
+                "{variant} at {through:?}"
+            );
+        }
+    }
+}
+
+/// With no later entry referring to it, a replacement keeps the name its
+/// signed target gives it, the one a later reference would use (fa-trhi).
+#[test]
+fn an_unreferenced_replacement_has_the_identity_its_target_gives_it() {
+    let entries = replacement_population();
+    let replacement = entries[2].identity;
+    let unreferenced = entries[..3].to_vec();
+    for profile in [
+        ROUND_THREE,
+        VerifiedProcedureParameters::PeriodEndTiming { window_days: 3 },
+    ] {
+        for (through, live_entries) in [(26, 0), (27, 1), (28, 0), (29, 1), (30, 1)] {
+            let (verified, _) = recompute_version(
+                [1; 16],
+                2,
+                2,
+                Some(through),
+                profile,
+                unreferenced.clone(),
+                &registry(),
+            )
+            .unwrap();
+            assert_eq!(verified.population, 3);
+            assert_eq!(verified.live_entries, live_entries, "through {through}");
+            if through == 29 {
+                assert_eq!(verified.findings.len(), 1);
+                assert_eq!(verified.findings[0].entry, Some(replacement));
+            }
+        }
+    }
+    // Any other name is refused: the verifier never takes it from the producer.
+    let mut renamed = unreferenced;
+    renamed[2].identity ^= 1;
+    assert_eq!(
+        recompute_version([1; 16], 2, 2, Some(29), ROUND_THREE, renamed, &registry())
+            .unwrap_err()
+            .predicate,
+        "procedure_profile"
+    );
+}
+
+/// A book from before 2026-10-17 named a replacement by its caller's key.
+/// A signed reference to that name refuses the procedure (fa-trhi).
+#[test]
+fn a_reference_to_the_old_replacement_alias_is_refused() {
+    let entries = replacement_population();
+    let replacement = entries[2].identity;
+    // The caller's key name, which is no entry's identity.
+    let key_name: u128 = 0x6b65_795f_6e61_6d65;
+    let names = entries.iter().map(|entry| {
+        (
+            entry.identity,
+            (entry.identity == replacement).then_some(key_name),
+        )
+    });
+    let key_names = replacement_key_names(names);
+    assert_eq!(key_names, BTreeSet::from([key_name]));
+    assert!(
+        replacement_key_names([(1, Some(2)), (2, None)]).is_empty(),
+        "a key name that is also an entry's identity names that entry"
+    );
+    refuse_key_named_references(&entries, &key_names).unwrap();
+
+    let mut paid = entries.clone();
+    paid[3].settlements[0].0 = key_name;
+    let mut reversed = entries.clone();
+    let mut undo = entry(4, 4, entries[2].legs.clone());
+    undo.recorded_at = 3;
+    undo.supersession.push((key_name, entries[2].digest, 1));
+    reversed.push(undo);
+    for (reference, population) in [("settlement", &paid), ("reversal", &reversed)] {
+        let error = refuse_key_named_references(population, &key_names).unwrap_err();
+        assert_eq!(error.predicate, "procedure_identity", "{reference}");
+        assert!(
+            error.detail.contains(&format!("{key_name:032x}")),
+            "{reference}: {error}"
+        );
+    }
+    // Without that old name, the same population is not refused.
+    refuse_key_named_references(&paid, &BTreeSet::new()).unwrap();
 }
 
 #[test]

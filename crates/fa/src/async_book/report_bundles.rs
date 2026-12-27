@@ -1149,23 +1149,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "publish a newer checkpoint with `fa checkpoint create --grant witness`, then produce the bundle again without --state",
             )));
         }
-        // The verifier authenticates migration run bodies and activation links.
-        // The legacy replacement format still leaves its row alias ambiguous.
-        if matches!(report, ReportBundleCertificate::StatementTrace(_))
-            && journal.leaves.iter().any(|leaf| {
+        // The verifier names a Replacement by its signed target. One stored
+        // under its caller's key, as before 2026-10-17, would be named wrongly,
+        // whether it is traced or only referred to by a traced entry. The
+        // verifier cannot tell how a replacement was stored, and it checks
+        // references only inside the traced interval, so the producer fails
+        // closed: any such replacement at or before known-at, inside the
+        // interval or not, refuses the whole trace.
+        if matches!(report, ReportBundleCertificate::StatementTrace(_)) {
+            for leaf in journal.leaves.iter().filter(|leaf| {
                 leaf.envelope.is_entry()
-                    && leaf.envelope.commit_seq > history_start
                     && leaf.envelope.commit_seq <= certificate.known_at
                     && leaf.envelope.class == EntryClass::REPLACEMENT
-            })
-        {
-            return Ok(Err(fa_journal::Refusal::new(
-                fa_notary::code::SCOPE_UNSUPPORTED,
-                fa_journal::exit::REFUSAL,
-                "portable trace attribution does not yet support ambiguous legacy replacement identities",
-                "plan §8.3 / §13.3 (authenticate every publication and exact entry identity)",
-                "replay this trace in its original book, or export a supported native or functional interval; no partial trace is produced",
-            )));
+            }) {
+                let fa_notary::Record::Entry(entry) = leaf.record()? else {
+                    continue;
+                };
+                if !crate::procedure_certificate::named_by_its_target(leaf.vid, &entry.proposal) {
+                    return Ok(Err(fa_journal::Refusal::new(
+                        fa_notary::code::SCOPE_UNSUPPORTED,
+                        fa_journal::exit::REFUSAL,
+                        format!(
+                            "replacement {:032x} is not stored under the identity its signed target gives it, as books before 2026-10-17 stored it under its caller's key; portable trace attribution names a replacement by its target",
+                            leaf.vid.0
+                        ),
+                        "plan §8.3 / §13.3 (authenticate every publication and exact entry identity)",
+                        "replay this trace in its original book; no partial trace is produced",
+                    )));
+                }
+            }
         }
         if matches!(report, ReportBundleCertificate::Procedure(_))
             && let Err(refusal) = crate::procedure_certificate::check_offline_population(

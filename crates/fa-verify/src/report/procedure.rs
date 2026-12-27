@@ -314,11 +314,17 @@ fn in_window(entry: &Entry, effective_through: Option<i32>) -> bool {
         })
 }
 
-/// A replacement payload alone admits both the historical key identity and
-/// the current target-derived one. A later signed EntryRef fixes the original
-/// namespace without trusting the report's claimed input digest. Resolve every
-/// replacement in the complete recorded population, even when a date filter or
-/// a later reversal removes it from the finding stream.
+/// Since 2026-10-17 (commit 45d978b3) a Replacement is named
+/// `H("fa:vid:replacement:v1" || target)`; before that, by its caller's key,
+/// and the signed payload does not say which. The verifier names it by its
+/// signed target, never by the producer's output, and
+/// [`refuse_key_named_references`] refuses a signed reference to the old name.
+/// What that leaves unproven: a book holding an unreferenced replacement from
+/// before that date, exported by a producer that hides it, has the entry named
+/// by today's rule. Its amounts, digests, dates and lineage are authenticated
+/// either way. Check every replacement's lineage in the complete recorded
+/// population, even when a date filter or a later reversal removes it from the
+/// finding stream.
 fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
     if !entries
         .iter()
@@ -328,7 +334,6 @@ fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
     }
     let mut identities = BTreeMap::new();
     let mut reversals = BTreeMap::new();
-    let mut references = BTreeMap::new();
     for entry in entries {
         if identities.insert(entry.identity, entry).is_some() {
             return Err(failed("procedure_lineage", "duplicate entry identity"));
@@ -339,9 +344,9 @@ fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
                 "Replaces requires a Replacement entry",
             ));
         }
-        if matches!(entry.class, 4 | 5) {
+        if entry.class == 4 {
             for &(target, digest, kind) in &entry.supersession {
-                if (entry.class, kind) == (4, 1)
+                if kind == 1
                     && reversals
                         .insert(target, (digest, entry.recorded_at))
                         .is_some()
@@ -351,26 +356,6 @@ fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
                         "entry has more than one reversal",
                     ));
                 }
-                if matches!((entry.class, kind), (4, 1) | (5, 2)) {
-                    references
-                        .entry((target, digest))
-                        .and_modify(|at: &mut u64| {
-                            *at = (*at).max(entry.recorded_at);
-                        })
-                        .or_insert(entry.recorded_at);
-                }
-            }
-        }
-        // Staged migration rows are not identity witnesses. Ordinary source
-        // visibility remains governed by the existing migration interpreter.
-        if !entry.legs.is_empty() && !matches!(entry.class, 2 | 12) {
-            for &target in &entry.settlements {
-                references
-                    .entry(target)
-                    .and_modify(|at: &mut u64| {
-                        *at = (*at).max(entry.recorded_at);
-                    })
-                    .or_insert(entry.recorded_at);
             }
         }
     }
@@ -385,7 +370,7 @@ fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
         if entry.identity.to_le_bytes() != expected[..16] {
             return Err(failed(
                 "procedure_profile",
-                "legacy replacement identities remain unsupported",
+                "a replacement's identity is the one its signed target gives it",
             ));
         }
         let original = identities
@@ -403,17 +388,54 @@ fn replacement_history(entries: &[Entry]) -> Result<(), ReportError> {
                 "replacement requires its earlier posted target and same-commit paired reversal",
             ));
         }
-        if !references
-            .get(&(entry.identity, entry.digest))
-            .is_some_and(|at| *at > entry.recorded_at)
-        {
-            return Err(failed(
-                "procedure_identity",
-                "replacement has no authenticated later reference resolving its original identity",
-            ));
-        }
     }
     Ok(())
+}
+
+/// Each Replacement's name by its caller's key, the name such entries had
+/// before 2026-10-17, where it is no entry's identity in the prefix. `names`
+/// pairs every entry's identity with its key name (Replacements only).
+pub(super) fn replacement_key_names(
+    names: impl IntoIterator<Item = (u128, Option<u128>)> + Clone,
+) -> BTreeSet<u128> {
+    let identities: BTreeSet<u128> = names
+        .clone()
+        .into_iter()
+        .map(|(identity, _)| identity)
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|(_, key_name)| key_name)
+        .filter(|name| !identities.contains(name))
+        .collect()
+}
+
+/// Refuse a population in which a signed reference (a supersession target or
+/// a settlement) names a Replacement by its caller's key. `key_names` comes
+/// from [`replacement_key_names`] over the authenticated payloads. Such a book
+/// names its corrections by the old rule, and replaying it under the new one
+/// would cite entries the book does not know.
+pub(super) fn refuse_key_named_references(
+    entries: &[Entry],
+    key_names: &BTreeSet<u128>,
+) -> Result<(), ReportError> {
+    let named = entries.iter().find_map(|entry| {
+        entry
+            .supersession
+            .iter()
+            .map(|(target, _, _)| target)
+            .chain(entry.settlements.iter().map(|(target, _)| target))
+            .find(|target| key_names.contains(*target))
+    });
+    match named {
+        Some(target) => Err(failed(
+            "procedure_identity",
+            format!(
+                "a signed reference names replacement {target:032x} by its caller's key, as books did before 2026-10-17; portable procedure replay names a replacement by its target"
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Independent retained `FADC` v1 threshold law (historical certificates only).

@@ -199,10 +199,22 @@ fn offline_unsupported(message: impl Into<String>) -> Refusal {
     )
 }
 
-/// The signed payload of a historical Replacement does not identify its own
-/// native vertex namespace. Only a later authenticated EntryRef can resolve
-/// that ambiguity independently. Inspect the entire original recorded prefix,
-/// before an effective cutoff removes any of its monetary rows.
+/// Whether a Replacement is stored under the identity its signed target gives
+/// it, `rows::replacement_vid(target)`. Before 2026-10-17 (commit 45d978b3) a
+/// Replacement was stored under its caller's key instead, and the signed
+/// payload does not say which rule named it. The offline verifier names every
+/// Replacement by its target, so a portable report refuses one stored the old
+/// way rather than export it under a name the book does not use.
+pub(crate) fn named_by_its_target(vid: VId, proposal: &fa_model::EntryPayload) -> bool {
+    matches!(proposal.supersession.as_slice(), [supersession]
+        if supersession.kind == fa_model::SupersessionKind::Replaces
+            && vid == fa_journal::rows::replacement_vid(supersession.target.vid))
+}
+
+/// Every Replacement in the original recorded prefix must be named by its
+/// target and keep its lineage: an earlier posted target, reversed in the same
+/// commit. Inspect the entire prefix, before an effective cutoff removes any of
+/// its monetary rows.
 pub(crate) fn check_offline_population(
     journal: &fa_notary::Journal,
     known_at: CommitSeq,
@@ -215,7 +227,7 @@ pub(crate) fn check_offline_population(
             exit::REFUSAL,
             message,
             "plan §8.2/11.1/13.3 (every corrected procedure input must preserve its authenticated identity and paired lineage)",
-            "replay this retained procedure in its original book; portable replay requires an existing later authenticated reference to each canonical replacement within the certificate's original known-at prefix",
+            "replay this retained procedure in its original book; portable replay names each replacement by its target, and a book that stored one under its caller's key, as before 2026-10-17, cannot export it",
         )
     };
     if !journal.leaves.iter().any(|leaf| {
@@ -226,9 +238,8 @@ pub(crate) fn check_offline_population(
         return Ok(Ok(()));
     }
     let mut entries = BTreeMap::new();
-    let mut replacements = BTreeMap::new();
+    let mut replacements = Vec::new();
     let mut reversals = BTreeMap::new();
-    let mut references = BTreeMap::new();
     for leaf in journal
         .leaves
         .iter()
@@ -254,15 +265,17 @@ pub(crate) fn check_offline_population(
                     "replacement requires one authenticated Replaces target",
                 )));
             };
-            if supersession.kind != SupersessionKind::Replaces
-                || leaf.vid != fa_journal::rows::replacement_vid(supersession.target.vid)
-                || !posted
-            {
+            if supersession.kind != SupersessionKind::Replaces || !posted {
                 return Ok(Err(unsupported(
-                    "portable procedure replay does not support legacy or malformed replacement identities",
+                    "portable procedure replay does not support malformed replacements",
                 )));
             }
-            replacements.insert(leaf.vid, (entry.entry_digest, at, supersession.target));
+            if !named_by_its_target(leaf.vid, proposal) {
+                return Ok(Err(unsupported(
+                    "a replacement is stored under its caller's key, as before 2026-10-17; portable procedure replay names it by its target",
+                )));
+            }
+            replacements.push((at, supersession.target));
         }
         for supersession in &proposal.supersession {
             if proposal.class == EntryClass::REVERSAL
@@ -278,29 +291,9 @@ pub(crate) fn check_offline_population(
                     "procedure population has more than one reversal for an entry",
                 )));
             }
-            if matches!(
-                (proposal.class, supersession.kind),
-                (EntryClass::REVERSAL, SupersessionKind::Reverses)
-                    | (EntryClass::REPLACEMENT, SupersessionKind::Replaces)
-            ) {
-                references
-                    .entry((supersession.target.vid, supersession.target.entry_digest))
-                    .and_modify(|latest: &mut CommitSeq| *latest = (*latest).max(at))
-                    .or_insert(at);
-            }
-        }
-        // Unactivated migration rows cannot resolve another row's identity.
-        // Ordinary source visibility still follows the migration interpreter.
-        if posted && proposal.class != EntryClass::MIGRATION {
-            for settlement in proposal.legs.iter().flat_map(|leg| &leg.settles) {
-                references
-                    .entry((settlement.target.vid, settlement.target.entry_digest))
-                    .and_modify(|latest: &mut CommitSeq| *latest = (*latest).max(at))
-                    .or_insert(at);
-            }
         }
     }
-    for (identity, (digest, at, target)) in replacements {
+    for (at, target) in replacements {
         if !entries
             .get(&target.vid)
             .is_some_and(|(digest, target_at, posted)| {
@@ -310,14 +303,6 @@ pub(crate) fn check_offline_population(
         {
             return Ok(Err(unsupported(
                 "replacement requires its earlier posted target and same-commit paired reversal",
-            )));
-        }
-        if !references
-            .get(&(identity, digest))
-            .is_some_and(|latest| *latest > at)
-        {
-            return Ok(Err(unsupported(
-                "replacement has no authenticated later reference resolving its original identity",
             )));
         }
     }

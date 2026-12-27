@@ -129,15 +129,6 @@ state_description = "A retired principal signing key cannot be reactivated or si
 plan_section = "§14.2"
 
 [[known_dead_end]]
-id = "replaced_entry_keeps_a_procedure_in_the_book"
-task = "verify_trace_and_procedure_offline"
-accepted_state = "Entry corrected with fa replace, and no later entry that refers to the correction"
-shape = "replaced"
-owner_bead = "fa-trhi"
-expires_on = "2027-01-31"
-reproduction_summary = "fa replace, fa procedure run --certify, fa bundle produce -> refused until the correction is reversed, replaced or paid"
-
-[[known_dead_end]]
 id = "quantity_unit_registered_in_the_traced_range"
 task = "verify_trace_and_procedure_offline"
 accepted_state = "A new version of a quantity unit, registered between the two statements"

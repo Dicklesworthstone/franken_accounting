@@ -4922,3 +4922,53 @@ $<ix:nonFraction name="us-gaap:Revenues" contextRef="year" unitRef="usd" decimal
         );
     }
 }
+
+/// `fa replace` stores the correction under the identity its target gives
+/// it, and the offline verifier names it the same way. A procedure and a
+/// trace that hold the correction therefore leave the book, though no later
+/// entry refers to it (fa-trhi).
+#[test]
+fn a_replaced_entry_does_not_keep_a_procedure_or_a_trace_inside_the_book() {
+    let case = entry_kinds::Case::new();
+    let before = case.fixture.head();
+    let wrong = case.post("wrong-amount", "4000", "1999.00", &[]);
+    let replacement = case.replace(&wrong, "4000", "2000.00");
+    let trace = case.trace("trace", before, &[]);
+    let traced: Vec<String> = entry_kinds::entries(&trace)
+        .iter()
+        .filter(|entry| text(entry, "class") == "Replacement")
+        .map(|entry| text(entry, "vid").to_string())
+        .collect();
+    assert_eq!(
+        traced,
+        std::slice::from_ref(&replacement),
+        "{}",
+        trace.render()
+    );
+    let run = case.certify("procedure", &["procedure", "run", "jet.round_amounts"]);
+    let cited: std::collections::BTreeSet<&str> = get(&run, "findings")
+        .as_arr()
+        .unwrap()
+        .iter()
+        .flat_map(|finding| get(finding, "cites").as_arr().unwrap())
+        .filter_map(|cite| match cite.get("entry") {
+            Some(Json::Str(entry)) => Some(entry.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cited,
+        std::collections::BTreeSet::from([replacement.as_str()]),
+        "the round correction is the one finding: {}",
+        run.render()
+    );
+    let (state, key) = case.checkpointed();
+    for name in ["trace", "procedure"] {
+        let (exit, output) = case.verify_offline(name, &state, &key);
+        assert_eq!(exit, 0, "{name}: {output}");
+        assert!(
+            output.contains(r#""verdict":"verified""#),
+            "{name}: {output}"
+        );
+    }
+}

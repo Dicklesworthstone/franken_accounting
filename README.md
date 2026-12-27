@@ -2057,6 +2057,20 @@ commitment still includes the complete population at the chosen recorded
 sequence, including controls and entries beyond the cutoff. Explicit `@1`
 reproduces the original algorithm, which takes no effective cutoff.
 
+Corrections export like any other entry. The verifier names a Replacement
+by its signed target, the identity `fa replace` gives it, so no later entry
+has to refer to it. A signed reference that names a replacement by its
+caller's key, as books did before 2026-10-17, is refused, and the producer
+will not export a book that stored a replacement that way. What stays
+unproven: if such a book holds a replacement that no reversal,
+replacement or settlement names (traces also check resolutions; a lot
+disposal, revaluation, asset schedule or document claim that names it is
+not checked), and its
+producer hides how it was stored, the report names that entry by today's
+rule. Its
+amounts, digests, dates and lineage are authenticated either way. Statement
+traces follow the same rule.
+
 `jet.weekend` v1 exports the Saturday/Sunday screen for standalone replay.
 The verifier uses each live entry's original document date when present,
 otherwise its effective date, including document years outside the declared
@@ -2338,15 +2352,15 @@ fa procedure run graph.layering@3 --certificate-out layering.cert \
   --book acme.fabook --json
 ```
 
-Corrected books can be exported when every Replacement uses the current
-target-derived identity and a later authenticated reversal, replacement or
-ordinary settlement reference resolves that identity within the certificate's
-original recorded prefix. The verifier checks the paired reversal and target
-lineage before applying the date cutoff. A future-effective reference may
-resolve an identity without changing the earlier dated result; a reference
-recorded after the certificate's frontier cannot. Unreferenced replacements,
-legacy identity aliases and migration-only identity witnesses remain outside
-this portable profile and are refused. These restrictions leave native replay
+Corrected books can be exported. The verifier names every Replacement by
+the identity its signed target gives it, and checks the paired reversal and
+target lineage before applying the date cutoff. A future-effective reference
+may resolve an identity without changing the earlier dated result; a
+reference recorded after the certificate's frontier cannot. The producer
+exports no procedure of a book that stored a Replacement under its caller's
+key (books before 2026-10-17). Legacy identity aliases and migration-only
+identity witnesses remain outside this portable profile and are refused.
+These restrictions leave native replay
 available in the original book. Statistical findings remain observations with
 citations, without establishing fraud or the validity of approval admission.
 
@@ -4164,8 +4178,9 @@ Traces cover at most 256 publications and retain at most 64 MiB of certificate
 data; an insufficient limit refuses the whole request. Portable custom traces
 independently reconstruct every original layout, historical chart, presentation
 and valuation source before checking the complete publication chain. Migration
-publications and ambiguous legacy Replacement identities within the traced
-interval remain unsupported by offline attribution.
+publications within the traced interval remain unsupported by offline
+attribution. Corrections follow the rule given for certified procedures: a
+Replacement is named by its signed target.
 
 ### Comparing equity statements
 

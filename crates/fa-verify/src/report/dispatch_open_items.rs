@@ -440,6 +440,12 @@ fn prepare_and_replay_procedure(
             None => open_items.items.clone(),
         });
     }
+    let key_names = procedure::replacement_key_names(
+        infos
+            .values()
+            .map(|info| (info.identity, info.legacy_identity)),
+    );
+    procedure::refuse_key_named_references(&entries, &key_names)?;
     let calibration_receipts = || {
         procedure::calibration::ReceiptIndex::from_source(
             cert.book,

@@ -146,6 +146,28 @@ impl Case {
         self.submit(&self.intent(key, "", credit, amount), more)
     }
 
+    /// Correct `entry` with `fa replace`: cash against `credit`, `amount`
+    /// this time. Returns the Replacement's identity as the book gives it.
+    pub(super) fn replace(&self, entry: &str, credit: &str, amount: &str) -> String {
+        let corrected = self.file(
+            "corrected.json",
+            &format!(
+                r#"{{"legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"{credit}","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let corrected = self.ok(&[
+            "replace",
+            entry,
+            "--reason",
+            "WrongAmount",
+            "--intent",
+            &corrected,
+            "--evidence",
+            &self.evidence,
+        ]);
+        text(&corrected, "replacement").to_string()
+    }
+
     fn approve(&self, digest: &str, who: &str) -> String {
         let key = signing_key(&self.fixture.book, who);
         let approved = self.ok(&[
@@ -379,6 +401,11 @@ pub(super) const ENTRY_KINDS: &[Kind] = &[
     }),
     plain("scheduled reversal", |c| {
         c.adjusting();
+    }),
+    // No later entry refers to the correction (fa-trhi).
+    derived("replacement", "Replacement", 1, |c| {
+        let entry = c.post("wrong-amount", "4000", "1.00", &[]);
+        c.replace(&entry, "4000", "2.00");
     }),
     plain("reserved hold", |c| {
         let intent = c.intent("held", r#""class":"Pending","#, "4000", "1.00");

@@ -2,7 +2,7 @@
 //! The complete authenticated checkpoint prefix supplies all historical inputs;
 //! no intermediate statement or entry link is accepted from the claimed output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Certificate as NativeCertificate, MAX_REPORT_BUNDLE_BYTES, ReportError, Selection,
@@ -268,6 +268,12 @@ fn source(
     )
     .map_err(|error| failed("migration_visibility", error.to_string()))?;
     let inputs = super::historical_inputs(certificate, envelopes, records, &source_bodies)?;
+    let key_names = super::procedure::replacement_key_names(
+        inputs
+            .infos
+            .values()
+            .map(|info| (info.identity, info.legacy_identity)),
+    );
     if let Selection::CustomStatement(selection) = &certificate.selection {
         let valued = if let Some(valuation) = functional_inputs {
             let rates = functional::historical_rates(valuation.rates, records, &inputs.infos)?;
@@ -319,6 +325,7 @@ fn source(
             statement: ReplayedStatement::Custom(statement),
             output,
             migration_activations: inputs.migration_activations,
+            key_names,
         });
     }
     let Selection::Statement(selection) = &certificate.selection else {
@@ -371,6 +378,7 @@ fn source(
         statement: ReplayedStatement::BuiltIn(statement),
         output,
         migration_activations: inputs.migration_activations,
+        key_names,
     })
 }
 
@@ -379,6 +387,8 @@ struct ReplayedSource {
     output: Vec<u8>,
     /// Counting chunks mapped to the sequence of their authenticated Finalize.
     migration_activations: BTreeMap<u64, u64>,
+    /// Replacements' names by their callers' keys, as before 2026-10-17.
+    key_names: BTreeSet<u128>,
 }
 
 fn source_digest(custom: bool, functional: bool, output: &[u8]) -> Result<[u8; 32], ReportError> {
@@ -407,6 +417,7 @@ fn links(
     records: &[(usize, &[u8])],
     legs: &[Vec<Leg>],
     migration_activations: &BTreeMap<u64, u64>,
+    key_names: &BTreeSet<u128>,
 ) -> Result<Vec<VerifiedStatementEntryLink>, ReportError> {
     let mut links = BTreeMap::new();
     for (index, envelope) in envelopes.iter().enumerate() {
@@ -423,14 +434,8 @@ fn links(
         } else {
             continue;
         };
-        // The original replacement format does not distinguish its historical
-        // row alias. Never guess that identity from an untrusted output link.
-        if envelope.class == 5 {
-            return Err(failed(
-                "supported_report",
-                "portable trace attribution does not yet support ambiguous legacy replacement identities",
-            ));
-        }
+        // A Replacement is named by its signed target (`entry_info`), never by
+        // an untrusted output link; see `procedure::replacement_history`.
         let (len, payload) = records[index];
         let proposal = &payload[..len];
         let info = metadata::entry_info(proposal, envelope)?;
@@ -466,6 +471,14 @@ fn links(
             for settlement in leg.settlements {
                 insert(settlement.target, settlement.digest)?;
             }
+        }
+        if let Some(name) = references.keys().find(|id| key_names.contains(*id)) {
+            return Err(failed(
+                "supported_report",
+                format!(
+                    "a traced entry refers to replacement {name:032x} by its caller's key, as books did before 2026-10-17; portable trace attribution names a replacement by its target"
+                ),
+            ));
         }
         let link = VerifiedStatementEntryLink {
             event,
@@ -784,6 +797,7 @@ pub(super) fn replay(
             statement: next,
             output: next_bytes,
             migration_activations,
+            key_names,
         } = source(
             &next_certificate,
             envelopes,
@@ -808,6 +822,7 @@ pub(super) fn replay(
             records,
             legs,
             &migration_activations,
+            &key_names,
         )?;
         link_count = link_count
             .checked_add(entries.len())
