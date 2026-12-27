@@ -589,7 +589,7 @@ fn results_with_mismatched_log_digest_are_refused() {
     let valid_results = valid_lines.join("\n") + "\n";
     let ok_report = verify_campaign_record(Some(&root), &ledger, &valid_results, &artifact_text)
         .expect("matching log digests pass");
-    assert_eq!(ok_report.killed, 38);
+    assert_eq!(ok_report.killed, 39);
     assert!(ok_report.stale_rows.is_empty(), "{ok_report:?}");
 
     // Planted negative 1: flip one hex nibble in MUT-001's results log_digest -> refused.
@@ -705,8 +705,8 @@ fn committed_kernel_laws_mutation_record_verifies() {
         .expect("read kernel_laws.toml");
     let report = verify_campaign_record(Some(&root), &ledger, &results_text, &artifact_text)
         .expect("committed kernel_laws campaign record must parse and anchor cleanly");
-    assert_eq!(report.total, 38);
-    assert_eq!(report.killed, 38);
+    assert_eq!(report.total, 39);
+    assert_eq!(report.killed, 39);
     if report.commit == "b953dae5f3c52cf0090a40939000b5f6b2597a7b" {
         // Commit 3894ee8e added a second killed_by test to MUT-032 and MUT-033
         // after b953dae5's campaign artifact was captured, so the staleness

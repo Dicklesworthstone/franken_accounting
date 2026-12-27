@@ -389,3 +389,14 @@ replace = "    let state_scalar = db.vertex(pvid)?.and_then(|r| prop(&r, propert
 law = "FA-INV-03.witness-race"
 killed_by = ["fa-registers::tests/differential.rs::serial_equivalence_oracle", "fa-conformance::tests/substrate.rs::post_vs_close_conflicts_in_both_commit_orders_including_an_empty_period"]
 description = "Read the target period's state from the database outside the posting transaction instead of witnessing it via txn.vertex_scalar. Once pure-create posts commit through commit_append_only_rebased, the IN_PERIOD edge endpoint no longer masks the missing witness, so a post prepared in an Open period slips into a concurrently soft-closed/closed period when the transition commits first (fa-jogp)."
+
+# ---- 15. A reversal the book's clock has not reached (fa-r8zg.33) -----------
+
+[[mutant]]
+id = "MUT-039"
+file = "crates/fa-journal/src/schedule.rs"
+find = "        let in_opened_or_reached_book = period_state"
+replace = "        let in_opened_or_reached_book = false && period_state"
+law = "FA-REF-144"
+killed_by = ["fa-journal::tests/genesis_closing_drafts.rs::scheduled_admission_tests::a_scheduled_reversal_has_one_stated_status_for_every_clock_and_period_state", "fa-cli::tests/recurring.rs::period_open_and_triage_name_every_waiting_reversal_and_its_next_command"]
+description = "Report a scheduled reversal whose period is open, but which the book's clock records have not reached, as waiting for its period. Triage then counts nothing and names no `fa sweep now`, so the accrual silently stays in the open month (the behaviour before fa-r8zg.33)."
