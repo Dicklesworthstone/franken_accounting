@@ -144,7 +144,7 @@ accepted_state = "A new version of a quantity unit, registered between the two s
 shape = "hour_version_later"
 owner_bead = "fa-caud"
 expires_on = "2027-01-31"
-reproduction_summary = "fa unit version HOUR (or fa unit add), then fa statement trace --before an earlier sequence -> refused, units differ"
+reproduction_summary = "fa unit version HOUR (or fa unit add), then certify a statement trace or diff across it -> fa bundle produce refuses the export (FA-REF-126)"
 
 [[known_dead_end]]
 id = "currency_unit_registered_in_the_traced_range"
@@ -153,7 +153,7 @@ accepted_state = "A new version of a currency, registered between the two statem
 shape = "pound_version_later"
 owner_bead = "fa-caud"
 expires_on = "2027-01-31"
-reproduction_summary = "fa unit version GBP, then fa statement trace --before an earlier sequence -> refused, units differ"
+reproduction_summary = "fa unit version GBP, then certify a statement trace or diff across it -> fa bundle produce refuses the export (FA-REF-126)"
 
 [[known_dead_end]]
 id = "early_closed_month_reopen_workflow"

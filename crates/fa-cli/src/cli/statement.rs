@@ -628,7 +628,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     exit::REFUSAL,
                     "comparison needs before <= after <= observed book head",
                     "plan §8.3 / §12.5 (same statement question at two recorded frontiers)",
-                    "use the same book, branch, definition, periods, valuation basis and units on both sides, with before <= after; compare policy or presentation changes separately",
+                    "pass a --before sequence no later than --after, and neither beyond the book's head; omit --after to compare with the head",
                 )));
             }
             Ok(())

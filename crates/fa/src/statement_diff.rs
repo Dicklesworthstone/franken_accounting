@@ -1,7 +1,8 @@
 //! Exact statement bridges between two recorded frontiers (plan §8.3/§12.5).
 //!
 //! Both sides must ask the SAME accounting question: book, branch, definition,
-//! period columns and valuation basis. Only recorded time may differ.
+//! period columns and valuation basis. Only recorded time may differ, and
+//! with it the units registered in between, which are compared from zero.
 //! This is not a restatement-case approval or an assertion that either prefix
 //! was issued to anyone. The storage-facing API certifies/replays both sources.
 //! The pure comparison checks structure, not journal membership or source truth.
@@ -90,7 +91,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> Refusal {
         exit::REFUSAL,
         message,
         "plan §8.3 / §12.5 (same statement question at two recorded frontiers)",
-        "use the same book, branch, definition, periods, valuation basis and units on both sides, with before <= after; compare policy or presentation changes separately",
+        "use the same book, branch, definition, periods and valuation basis on both sides, with before <= after (a unit registered in between is compared from zero); compare policy or presentation changes separately",
     )
 }
 
@@ -320,10 +321,71 @@ fn validate_source(statement: &Statement) -> Result<Vec<u32>, Refusal> {
     Ok(units)
 }
 
+/// Refuse two statements that are not the same question at two recorded
+/// frontiers, naming what differs (fa-caud). Units are the exception: a unit
+/// registered between the two frontiers has rows only on the later statement,
+/// and units are never removed, so the earlier units must be among the later
+/// ones. A functional comparison checks its one base unit separately.
+fn compared(
+    before: &Statement,
+    after: &Statement,
+    before_units: &[u32],
+    after_units: &[u32],
+) -> Result<(), Refusal> {
+    if before.book_id != after.book_id {
+        return Err(invalid("the two statements belong to different books"));
+    }
+    if before.branch_id != after.branch_id {
+        return Err(invalid("the two statements are of different branches"));
+    }
+    if before.known_at > after.known_at {
+        return Err(invalid(format!(
+            "the earlier statement is known at sequence {}, after the later one at {}",
+            before.known_at, after.known_at
+        )));
+    }
+    if before.definition_bytes != after.definition_bytes {
+        return Err(invalid(
+            "the two statements use different definitions; compare a definition change separately",
+        ));
+    }
+    if before.columns.len() != after.columns.len() {
+        return Err(invalid(format!(
+            "the earlier statement has {} columns and the later one {}",
+            before.columns.len(),
+            after.columns.len()
+        )));
+    }
+    if let Some(column) = before
+        .columns
+        .iter()
+        .zip(&after.columns)
+        .find_map(|(old, new)| (old != new).then_some(old))
+    {
+        return Err(invalid(format!(
+            "column `{}` covers different periods or dates on the two statements",
+            column.label
+        )));
+    }
+    if let Some(unit) = before_units.iter().find(|unit| !after_units.contains(unit)) {
+        return Err(invalid(format!(
+            "unit {unit} is on the earlier statement but not on the later one, and a unit is never removed"
+        )));
+    }
+    if before.known_at == after.known_at && before != after {
+        return Err(invalid(format!(
+            "two different statements are known at the same sequence {}",
+            before.known_at
+        )));
+    }
+    Ok(())
+}
+
 impl StatementDiff {
     /// Compare already obtained reports. This is a pure arithmetic operation,
     /// NOT certificate verification. Use `AsyncBook::certify_statement_diff`
     /// and `replay_statement_diff` to bind it to retained journal history.
+    /// A unit registered between the two frontiers is compared from zero.
     pub fn between(before: Statement, after: Statement) -> Result<Self, Refusal> {
         Self::between_with_basis(before, after, false)
     }
@@ -343,20 +405,10 @@ impl StatementDiff {
     ) -> Result<Self, Refusal> {
         let before_units = validate_source(&before)?;
         let after_units = validate_source(&after)?;
-        if before.book_id != after.book_id
-            || before.branch_id != after.branch_id
-            || before.known_at > after.known_at
-            || before.definition_bytes != after.definition_bytes
-            || before.columns != after.columns
-            || before_units != after_units
-            || (before.known_at == after.known_at && before != after)
-        {
-            return Err(invalid(
-                "statement comparison changes more than the recorded frontier",
-            ));
-        }
+        // A functional pair has one base unit, which no registration adds
+        // to, so its unit rule is checked first and names that cause.
         let functional_unit = if functional {
-            if before_units.len() != 1 {
+            if before_units.len() != 1 || before_units != after_units {
                 return Err(invalid(
                     "functional statement comparison requires one identical base unit on both sides",
                 ));
@@ -365,6 +417,7 @@ impl StatementDiff {
         } else {
             None
         };
+        compared(&before, &after, &before_units, &after_units)?;
         let custom = before
             .definition_bytes
             .starts_with(CUSTOM_STATEMENT_DEF_FORMAT);
@@ -376,25 +429,46 @@ impl StatementDiff {
         };
         let before_digest = domain_digest(source_domain, &[&bounded_source(&before)?]);
         let after_digest = domain_digest(source_domain, &[&bounded_source(&after)?]);
-        let mut lines = Vec::with_capacity(before.lines.len());
-        for (old, new) in before.lines.iter().zip(&after.lines) {
-            let mut delta = Vec::with_capacity(old.amounts.len());
-            for (column, (old_amount, new_amount)) in
-                old.amounts.iter().zip(&new.amounts).enumerate()
-            {
-                delta.push(new_amount.checked_sub(*old_amount).ok_or_else(|| invalid(format!(
-                    "delta for line `{}`, column `{}`, unit {} exceeds i128; neither source is rounded or truncated",
-                    old.code, before.columns[column].label, old.unit_id,
-                )))?);
+        // Both tables list every definition line once per unit, in unit order,
+        // and every earlier unit is a later one (`compared`). A later unit that
+        // the earlier statement has no row for was registered in between and
+        // held nothing then, so its earlier amounts are exact zeros. Only the
+        // change rows carry those zeros: `before` stays the statement printed.
+        let zeros = vec![0; before.columns.len()];
+        let mut lines = Vec::with_capacity(after.lines.len());
+        for (old_row, new_row) in before
+            .lines
+            .chunks(before_units.len())
+            .zip(after.lines.chunks(after_units.len()))
+        {
+            let mut old_row = old_row.iter().peekable();
+            for new in new_row {
+                let old_amounts = old_row
+                    .next_if(|old| old.unit_id == new.unit_id)
+                    .map_or(&zeros, |old| &old.amounts);
+                let mut delta = Vec::with_capacity(new.amounts.len());
+                for (column, (old_amount, new_amount)) in
+                    old_amounts.iter().zip(&new.amounts).enumerate()
+                {
+                    delta.push(new_amount.checked_sub(*old_amount).ok_or_else(|| invalid(format!(
+                        "delta for line `{}`, column `{}`, unit {} exceeds i128; neither source is rounded or truncated",
+                        new.code, before.columns[column].label, new.unit_id,
+                    )))?);
+                }
+                lines.push(StatementLineChange {
+                    code: new.code.clone(),
+                    label: new.label.clone(),
+                    unit_id: new.unit_id,
+                    before: old_amounts.clone(),
+                    after: new.amounts.clone(),
+                    delta,
+                });
             }
-            lines.push(StatementLineChange {
-                code: old.code.clone(),
-                label: old.label.clone(),
-                unit_id: old.unit_id,
-                before: old.amounts.clone(),
-                after: new.amounts.clone(),
-                delta,
-            });
+            if old_row.next().is_some() {
+                return Err(invalid(
+                    "an earlier statement row has no row on the later statement",
+                ));
+            }
         }
         let old: BTreeMap<_, _> = before.mappings.iter().map(|m| (m.account.id, m)).collect();
         let new: BTreeMap<_, _> = after.mappings.iter().map(|m| (m.account.id, m)).collect();

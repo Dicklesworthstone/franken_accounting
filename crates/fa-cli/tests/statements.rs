@@ -4174,3 +4174,475 @@ fn a_range_names_the_periods_that_were_not_closed_when_it_was_read() {
     let month = fixture.income(&["--for", "FY2025-P11"]);
     assert_eq!(data(&month[0]).get("incomplete_periods"), Some(&Json::Null));
 }
+
+/// `key` in the last event's data, as `cli_support::doc` reads a command.
+fn last_text<'a>(events: &'a [Json], key: &str) -> &'a str {
+    text(data(events.last().expect("an event")), key)
+}
+
+/// The first string under `key` anywhere in the events, in printed order, as
+/// `cli_support::field` finds it in the text.
+fn first_text<'a>(events: &'a [Json], key: &str) -> &'a str {
+    fn find<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
+        match value {
+            Json::Obj(fields) => fields.iter().find_map(|(name, inner)| {
+                if name == key {
+                    inner.as_str()
+                } else {
+                    find(inner, key)
+                }
+            }),
+            Json::Arr(items) => items.iter().find_map(|inner| find(inner, key)),
+            _ => None,
+        }
+    }
+    events
+        .iter()
+        .find_map(|event| find(event, key))
+        .unwrap_or_else(|| panic!("{key}: {events:?}"))
+}
+
+/// Every row of `unit` on a statement comparison starts at zero: the unit was
+/// registered after the earlier frontier, so it held nothing there.
+fn registered_later(report: &Json, unit: &str) {
+    let rows: Vec<_> = array(report, "lines")
+        .iter()
+        .filter(|row| text(row, "unit") == unit)
+        .collect();
+    assert!(!rows.is_empty(), "no {unit} rows: {report:?}");
+    for row in rows {
+        for amount in array(row, "before") {
+            let figure = amount.as_str().and_then(|a| a.split(' ').next());
+            assert!(
+                figure.is_some_and(|f| f.chars().all(|c| c == '0' || c == '.')),
+                "{unit} before {amount:?}: {row:?}"
+            );
+        }
+    }
+}
+
+/// fa-caud: registering a unit between two frontiers used to stop every
+/// comparison across it (FA-REF-152 "statement comparison changes more than
+/// the recorded frontier"). The certified diff and trace now cross it, with
+/// the new unit's earlier amounts zero, and so do the comparisons a
+/// restatement case discloses between the first issuance and its Post.
+#[test]
+fn a_trace_and_a_restatement_disclosure_cross_the_registration_of_a_unit() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let known_at = |events: &[Json]| data(&events[0]).get("known_at").unwrap().render();
+    let approve = |digest: &str, who: &str| -> String {
+        let approved = ok(
+            book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(book, who),
+            ],
+        );
+        last_text(&approved, "approval_vid").to_string()
+    };
+
+    // A March entry the case corrects later.
+    let supplies = fixture.dir.join("mar-supplies.json");
+    std::fs::write(&supplies, r#"{"idempotency_key":"mar-supplies","effective_date":"2026-03-12","legs":[{"side":"debit","account":"6000","amount":"40.00 USD"},{"side":"credit","account":"1000","amount":"40.00 USD"}]}"#).unwrap();
+    let posted = ok(
+        book,
+        &[
+            "post",
+            "--intent",
+            supplies.to_str().unwrap(),
+            "--evidence",
+            &fixture.evidence,
+        ],
+    );
+    let target = first_text(&posted, "vid").to_string();
+
+    // March's income statement is certified and issued before XAU exists.
+    let certified = ok(
+        book,
+        &[
+            "statement",
+            "income-statement",
+            "--for",
+            "FY2026-P03",
+            "--certify",
+        ],
+    );
+    let before = known_at(&certified);
+    let certificate = certified
+        .iter()
+        .find(|event| text(event, "event") == "report_certificate")
+        .map(|event| format!("C:{}", text(data(event), "oid")))
+        .unwrap_or_else(|| panic!("{certified:?}"));
+    let planned = ok(
+        book,
+        &[
+            "statement",
+            "issue",
+            "--certificate",
+            &certificate,
+            "--for",
+            "FY2026-P03",
+            "--issued-to",
+            "auditor",
+            "--key",
+            "march-issue",
+            "--dry-run",
+        ],
+    );
+    let plan = fixture.dir.join("march-issue.plan");
+    std::fs::write(&plan, last_text(&planned, "bytes")).unwrap();
+    let approval = approve(last_text(&planned, "proposal_digest"), "controller");
+    ok(
+        book,
+        &[
+            "statement",
+            "issue",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--approval",
+            &approval,
+        ],
+    );
+
+    ok(
+        book,
+        &["unit", "add", "XAU", "--scale", "6", "--kind", "commodity"],
+    );
+    // The new unit carries real amounts on the later side, so its rows
+    // compare something other than zero with zero.
+    for (code, name, kind) in [("1500", "Gold", "Asset"), ("4500", "Gold sales", "Revenue")] {
+        let account = fixture.dir.join(format!("{code}.json"));
+        std::fs::write(
+            &account,
+            format!(r#"{{"code":"{code}","name":"{name}","type":"{kind}","unit":"XAU"}}"#),
+        )
+        .unwrap();
+        ok(
+            book,
+            &[
+                "chart",
+                "open",
+                account.to_str().unwrap(),
+                "--opened",
+                "2026-03-01",
+            ],
+        );
+    }
+    fixture.post(
+        "after-unit-gold",
+        "2026-03-13",
+        "1500",
+        "4500",
+        "1.250000 XAU",
+    );
+    fixture.post("after-unit-sale", "2026-03-14", "1000", "4000", "17.00 USD");
+    let after = known_at(&ok(
+        book,
+        &["statement", "income-statement", "--for", "FY2026-P03"],
+    ));
+
+    for mode in ["diff", "trace"] {
+        let out = fixture.dir.join(format!("{mode}.cert"));
+        let compared = ok(
+            book,
+            &[
+                "statement",
+                mode,
+                "--definition",
+                "income-statement",
+                "--for",
+                "FY2026-P03",
+                "--before",
+                &before,
+                "--after",
+                &after,
+                "--certify",
+                "--certificate-out",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(text(&compared[0], "event"), format!("statement_{mode}"));
+        registered_later(data(&compared[0]), "XAU");
+        let sales = array(data(&compared[0]), "lines")
+            .iter()
+            .find(|row| text(row, "code") == "revenue" && text(row, "unit") == "USD")
+            .unwrap_or_else(|| panic!("{compared:?}"));
+        assert_eq!(
+            array(sales, "delta")[0].as_str(),
+            Some("17.00 USD"),
+            "{mode}: {sales:?}"
+        );
+        let gold = array(data(&compared[0]), "lines")
+            .iter()
+            .find(|row| text(row, "code") == "revenue" && text(row, "unit") == "XAU")
+            .unwrap_or_else(|| panic!("{compared:?}"));
+        assert_eq!(
+            array(gold, "delta")[0].as_str(),
+            Some("1.250000 XAU"),
+            "{mode}: {gold:?}"
+        );
+    }
+
+    // The case corrects March after XAU was registered. Its disclosure
+    // compares the first issuance of March with the book after the Post.
+    ok(
+        book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--yes",
+        ],
+    );
+    ok(
+        book,
+        &[
+            "case",
+            "open",
+            "--kind",
+            "Revision",
+            "--periods",
+            "FY2026-P03",
+            "--determined-on",
+            "2026-04-02",
+            "--authority",
+            &fixture.evidence,
+        ],
+    );
+    ok(book, &["scenario", "fork", "revised", "--as", "analyst"]);
+    let revision = fixture.dir.join("revision.json");
+    std::fs::write(&revision, format!(r#"{{"class":"Revision","revises":"{target}","reason":"WrongAmount","idempotency_key":"rev","legs":[{{"side":"debit","account":"6000","amount":"4.00 USD"}},{{"side":"credit","account":"1000","amount":"4.00 USD"}}]}}"#)).unwrap();
+    ok(
+        book,
+        &[
+            "scenario",
+            "run",
+            "revised",
+            "--intent",
+            revision.to_str().unwrap(),
+            "--as",
+            "analyst",
+            "--grant",
+            "restate",
+        ],
+    );
+    let rehearsal = fixture.dir.join("rehearsal.cert");
+    ok(
+        book,
+        &[
+            "scenario",
+            "diff",
+            "revised",
+            "--period",
+            "FY2026-P03",
+            "--certificate-out",
+            rehearsal.to_str().unwrap(),
+        ],
+    );
+    ok(
+        book,
+        &[
+            "case",
+            "rehearse",
+            "1",
+            "--certificate",
+            rehearsal.to_str().unwrap(),
+        ],
+    );
+    let digest = last_text(&ok(book, &["case", "approve", "1", "--dry-run"]), "digest").to_string();
+    let (controller, auditor) = (approve(&digest, "controller"), approve(&digest, "auditor"));
+    ok(
+        book,
+        &[
+            "case",
+            "approve",
+            "1",
+            "--approval",
+            &controller,
+            "--approval",
+            &auditor,
+        ],
+    );
+    ok(book, &["case", "post", "1"]);
+
+    let disclosed = ok(book, &["case", "diff", "1", "--statements"]);
+    let bases: Vec<_> = disclosed
+        .iter()
+        .filter(|event| text(event, "event") == "case_statement_basis")
+        .collect();
+    assert!(!bases.is_empty(), "{disclosed:?}");
+    assert!(
+        bases
+            .iter()
+            .all(|basis| text(data(basis), "basis") == "first-issuance"),
+        "{disclosed:?}"
+    );
+    let diffs: Vec<_> = disclosed
+        .iter()
+        .filter(|event| text(event, "event") == "statement_diff")
+        .collect();
+    assert_eq!(diffs.len(), bases.len(), "{disclosed:?}");
+    let issued_at: i128 = before.parse().unwrap();
+    for diff in &diffs {
+        assert_eq!(
+            data(diff).get("before_known_at"),
+            Some(&Json::Int(issued_at)),
+            "the first issuance is the earlier side: {diff:?}"
+        );
+        registered_later(data(diff), "XAU");
+    }
+
+    // The rendered restatement exhibit crosses it as well: the new unit gets
+    // its own table, compared from zero, where it used to stop the render.
+    let rendered = ok(
+        book,
+        &["case", "diff", "1", "--statements", "--render", "md"],
+    );
+    let markdown: Vec<&str> = rendered
+        .iter()
+        .filter(|event| text(event, "event") == "rendered")
+        .map(|event| text(data(event), "markdown"))
+        .collect();
+    assert_eq!(markdown.len(), bases.len(), "{rendered:?}");
+    for md in markdown {
+        assert!(md.contains("XAU"), "{md}");
+    }
+
+    // Certified, each comparison replays from its certificate, and the case
+    // is disclosed with them and closed: the disclosure the registration used
+    // to make impossible.
+    let certified = ok(book, &["case", "diff", "1", "--statements", "--certify"]);
+    let certified: Vec<&Json> = certified
+        .iter()
+        .filter(|event| text(event, "event") == "statement_diff")
+        .collect();
+    assert_eq!(certified.len(), diffs.len(), "{certified:?}");
+    let mut digests = Vec::new();
+    for (line, plain) in certified.iter().zip(&diffs) {
+        assert_eq!(data(line), data(plain), "certified as compared");
+        let digest = text(line, "certificate").to_string();
+        assert_eq!(digest.len(), 64, "{line:?}");
+        let replayed = ok(book, &["replay", &format!("C:{digest}")]);
+        let replayed: Vec<&Json> = replayed
+            .iter()
+            .filter(|event| text(event, "event") == "statement_diff")
+            .collect();
+        assert_eq!(replayed.len(), 1, "C:{digest}: {replayed:?}");
+        assert_eq!(data(replayed[0]), data(line), "C:{digest} replays");
+        digests.push(digest);
+    }
+    digests.sort();
+    digests.dedup();
+    let note = fixture.dir.join("note.txt");
+    std::fs::write(&note, "Note 4: revision of the March 2026 supplies expense").unwrap();
+    let added = ok(
+        book,
+        &[
+            "document",
+            "add",
+            note.to_str().unwrap(),
+            "--kind",
+            "Disclosure",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let note_oid = text(data(&added[0]), "oid").to_string();
+    ok(
+        book,
+        &[
+            "document", "attest", "review", &note_oid, "--as", "reviewer",
+        ],
+    );
+    let mut disclose = vec!["case", "disclose", "1", "--document", &note_oid];
+    for digest in &digests {
+        disclose.extend(["--certificate", digest.as_str()]);
+    }
+    ok(book, &disclose);
+    ok(book, &["case", "close", "1"]);
+}
+
+/// fa-caud: `fa unit version` journals a new unit (`EUR@v0` to `EUR@v1`), so
+/// a statement diff or trace across it meets a unit the earlier side never
+/// had. Like a unit registered in between, its earlier amounts are zero; it
+/// used to be refused (FA-REF-152) as if a unit had been removed.
+#[test]
+fn a_diff_and_a_trace_cross_a_unit_version() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let known_at = |events: &[Json]| data(&events[0]).get("known_at").unwrap().render();
+    // EUR is one of the book's embedded units (registries/units.toml).
+    fixture.post("before-version", "2026-03-12", "6000", "1000", "40.00 USD");
+    let before = known_at(&ok(
+        book,
+        &["statement", "income-statement", "--for", "FY2026-P03"],
+    ));
+    let versioned = ok(
+        book,
+        &[
+            "unit",
+            "version",
+            "EUR",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+        ],
+    );
+    assert_eq!(text(&versioned[0], "event"), "unit_versioned");
+    fixture.post("after-version", "2026-03-14", "1000", "4000", "17.00 USD");
+    let after = known_at(&ok(
+        book,
+        &["statement", "income-statement", "--for", "FY2026-P03"],
+    ));
+    for mode in ["diff", "trace"] {
+        let compared = ok(
+            book,
+            &[
+                "statement",
+                mode,
+                "--definition",
+                "income-statement",
+                "--for",
+                "FY2026-P03",
+                "--before",
+                &before,
+                "--after",
+                &after,
+            ],
+        );
+        assert_eq!(text(&compared[0], "event"), format!("statement_{mode}"));
+        let report = data(&compared[0]);
+        let euro: Vec<_> = array(report, "lines")
+            .iter()
+            .filter(|row| text(row, "unit").starts_with("EUR"))
+            .collect();
+        assert!(!euro.is_empty(), "{mode}: no EUR rows: {report:?}");
+        for row in euro {
+            for amount in array(row, "before") {
+                let figure = amount.as_str().and_then(|a| a.split(' ').next());
+                assert!(
+                    figure.is_some_and(|f| f.chars().all(|c| c == '0' || c == '.')),
+                    "{mode}: EUR before {amount:?}: {row:?}"
+                );
+            }
+        }
+        let sales = array(report, "lines")
+            .iter()
+            .find(|row| text(row, "code") == "revenue" && text(row, "unit") == "USD")
+            .unwrap_or_else(|| panic!("{compared:?}"));
+        assert_eq!(
+            array(sales, "delta")[0].as_str(),
+            Some("17.00 USD"),
+            "{mode}: {sales:?}"
+        );
+    }
+}

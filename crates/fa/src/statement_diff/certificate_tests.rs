@@ -1372,3 +1372,82 @@ fn functional_comparison_rejects_mixed_basis_false_outputs_and_trace_conversion(
         fa_journal::refusal::code::CAPABILITY
     );
 }
+
+/// fa-caud: a unit registered between the two frontiers adds rows to a
+/// native comparison, compared from zero. A functional comparison keeps its
+/// one base unit, and both certify and replay across the registration.
+#[test]
+fn a_native_and_a_functional_comparison_cross_the_registration_of_a_unit() {
+    let mut h = Harness::new();
+    h.post(
+        "before-registration",
+        "2026-03-10",
+        h.usd,
+        ("cash", "sales"),
+        11_000,
+        false,
+    );
+    let before = h.head();
+    let cx = h.cx();
+    let xau = h
+        .runtime
+        .block_on(h.book.add_unit(
+            &cx,
+            &fa_journal::AddUnitRequest {
+                code: "XAU".into(),
+                scale: 6,
+                kind: fa_money::UnitKind::Commodity,
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"caud-add-xau",
+            None,
+            &cap(&["read", "schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    let xau = xau.spec.definition.id;
+    h.post(
+        "after-registration",
+        "2026-03-15",
+        h.usd,
+        ("cash", "sales"),
+        1_200,
+        false,
+    );
+    let request = h.request(before, "balance-sheet");
+
+    let native = h.certify(&request);
+    assert_eq!(delta(&native.report, "assets", h.usd), vec![1_200, 0]);
+    let gold: Vec<_> = native
+        .report
+        .lines()
+        .iter()
+        .filter(|line| line.unit_id == xau.0)
+        .collect();
+    assert!(!gold.is_empty(), "{:?}", native.report.lines());
+    for line in gold {
+        assert!(line.before.iter().all(|amount| *amount == 0), "{line:?}");
+    }
+    assert_eq!(h.replay(&native.certificate), native.report);
+
+    let authority = cap(&["read", "produce"]);
+    let functional = h
+        .runtime
+        .block_on(
+            h.book
+                .certify_functional_statement_diff(&cx, PRINCIPAL, &authority, &request),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(functional.report.functional_unit(), Some(h.usd));
+    assert!(
+        functional
+            .report
+            .lines()
+            .iter()
+            .all(|line| line.unit_id == h.usd.0)
+    );
+    assert_eq!(delta(&functional.report, "assets", h.usd), vec![1_200, 0]);
+    assert_eq!(h.replay(&functional.certificate), functional.report);
+}

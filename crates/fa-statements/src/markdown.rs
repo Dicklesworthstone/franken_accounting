@@ -1015,6 +1015,11 @@ pub fn render_restatement_diff_ir<'a>(
     }
 
     let lines = definition.lines();
+    // A unit registered after the original report has no line there: it was
+    // reported as nothing, so it is compared from zero, as `StatementDiff`
+    // compares it (fa-caud). A unit the original reported must have every
+    // line on both sides.
+    let zeros = vec![0_i128; columns.len()];
     let mut tables = Vec::with_capacity(distinct_units.len());
     for unit_id in distinct_units {
         let spec = unit_map.get(&unit_id).ok_or_else(|| {
@@ -1022,9 +1027,17 @@ pub fn render_restatement_diff_ir<'a>(
                 "statement uses unit_id {unit_id} missing from UnitFormatSpec list"
             ))
         })?;
+        let registered_later = !originally_reported
+            .lines
+            .iter()
+            .any(|line| line.unit_id == unit_id);
         let mut rows = Vec::with_capacity(lines.len() * columns.len());
         for &(code, label, footing) in &lines {
-            let before = statement_amounts(originally_reported, code, unit_id)?;
+            let before = if registered_later {
+                &zeros[..]
+            } else {
+                statement_amounts(originally_reported, code, unit_id)?
+            };
             let after = statement_amounts(currently_stated, code, unit_id)?;
             for ((column, &orig_amt), &curr_amt) in columns.iter().zip(before).zip(after) {
                 let delta =
@@ -2442,6 +2455,38 @@ mod tests {
             err.to_string()
                 .contains("statement missing line `assets` in unit 2"),
             "unexpected error: {err}"
+        );
+
+        // A unit only the current statement carries was registered after the
+        // original report, so its table compares it from zero (fa-caud); the
+        // other units' tables are as without it.
+        let (_, first) = sample_statement(10, 50_000, 10_000);
+        let mut later = restated.clone();
+        let later_eur: Vec<_> = restated
+            .lines
+            .iter()
+            .map(|line| {
+                let mut eur = line.clone();
+                eur.unit_id = 2;
+                eur
+            })
+            .collect();
+        later.lines.extend(later_eur);
+        let ir = render_restatement_diff_ir(&first, &later, &def, &units).unwrap();
+        let zero = format_scaled_i128(0, 2).unwrap();
+        let eur = ir.tables.iter().find(|t| t.unit_code == "EUR").unwrap();
+        assert!(!eur.rows.is_empty());
+        for row in &eur.rows {
+            let [.., before, after, delta] = row.cells.as_slice() else {
+                panic!("short row {row:?}");
+            };
+            assert_eq!(before, &zero, "{row:?}");
+            assert_eq!(after, delta, "{row:?}");
+        }
+        let usd_only = render_restatement_diff_ir(&first, &restated, &def, &units[..1]).unwrap();
+        assert_eq!(
+            ir.tables.iter().find(|t| t.unit_code == "USD"),
+            Some(&usd_only.tables[0])
         );
 
         // Residual presentation line codes (up to 64 + 1 + 64 = 129 bytes) must decode cleanly.

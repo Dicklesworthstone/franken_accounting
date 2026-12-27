@@ -680,9 +680,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Ok(Err(fa_journal::Refusal::new(
                     fa_notary::code::SCOPE_UNSUPPORTED,
                     fa_journal::exit::REFUSAL,
-                    "portable statement traces require one original registry closure at every publication",
+                    "portable statement traces require one original registry closure at every publication, and a registry change between them, such as registering or versioning a unit, starts a new one",
                     "plan §12.5 / §13.3 (complete independent historical statement reconstruction)",
-                    "export a trace within one retained registry epoch; replay cross-epoch traces in the original book",
+                    "export a trace whose publications all follow the last registry change; replay a trace across it in the original book (fa replay)",
                 )));
             }
             first.known_at
@@ -706,9 +706,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Ok(Err(fa_journal::Refusal::new(
                     fa_notary::code::SCOPE_UNSUPPORTED,
                     fa_journal::exit::REFUSAL,
-                    "portable statement comparisons require the same original registry closure on both sources",
+                    "portable statement comparisons require the same original registry closure on both sources, and a registry change between them, such as registering or versioning a unit, starts a new one",
                     "plan §8.3 / §12.5 / §13.3 (both sides must be independently recomputed from their authenticated inputs)",
-                    "export a native or functional statement diff certified against one historical registry epoch; replay cross-epoch comparisons in the retained book",
+                    "export a native or functional statement diff whose two sides both follow the last registry change; replay a comparison across it in the retained book (fa replay)",
                 )));
             }
             before.known_at
