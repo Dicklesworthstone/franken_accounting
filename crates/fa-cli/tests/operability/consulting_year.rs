@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use super::firm::{Firm, cents, day, field, last_day, leg, period, word};
+use super::firm::{Firm, cents, day, field, last_day, leg, period, share, word};
 
 /// The accounts this firm adds to the shipped chart.
 const OWN_ACCOUNTS: [&str; 13] = [
@@ -42,6 +42,7 @@ const PARTIES: [(&str, &str, &str); 9] = [
     ("EMP-IBE", "Employee", "Chidi Ibe"),
 ];
 
+/// Turns a time sheet into a fee and its hours.
 const TIMESHEET_RULE: &str = r#"rule timesheet v1 for event Sale {
   let fee = event.resource("fee", "USD")
   let hours = event.resource("hours", "HOUR")
@@ -54,17 +55,6 @@ const TIMESHEET_RULE: &str = r#"rule timesheet v1 for event Sale {
 
 const RETAINER: &str =
     r#"amount="6000.00 USD" tax_amount="495.00 USD" tax_account=2300 account=4100 item=retainer"#;
-
-/// `total * part / parts`, rounded half to even: what `part` of `parts` equal
-/// months have used of a policy.
-fn share(total: i64, part: i64, parts: i64) -> i64 {
-    let (floor, rest) = (total * part / parts, total * part % parts);
-    match (2 * rest).cmp(&parts) {
-        std::cmp::Ordering::Less => floor,
-        std::cmp::Ordering::Greater => floor + 1,
-        std::cmp::Ordering::Equal => floor + floor % 2,
-    }
-}
 
 /// What later months need from earlier ones.
 #[derive(Default)]
@@ -105,22 +95,6 @@ impl Consulting {
         firm.fa("subledger add AR --control 1200 --kind receivables --name 'Trade receivables'");
         firm.fa("subledger add AP --control 2000 --kind payables --name 'Trade payables'");
         firm.route_the_close(&["4700", "4710", "4910", "6850"], "4110");
-    }
-
-    /// The rule that turns a time sheet into a fee and its hours.
-    fn activate_the_timesheet_rule(&mut self) {
-        let firm = &mut self.0;
-        firm.month = "2025".to_string();
-        firm.file("timesheet.rule", TIMESHEET_RULE);
-        let rule = word(&firm.fa("rule propose timesheet.rule"), "ir_digest");
-        let planned = firm.fa(&format!("rule activate {rule} --from 2025-01-01 --dry-run"));
-        firm.file("rule.plan", &word(&planned, "bytes"));
-        firm.commit(
-            "rule activate",
-            "rule.plan",
-            &word(&planned, "proposal_digest"),
-            &["controller", "partner"],
-        );
     }
 
     // ---- 2025
@@ -314,7 +288,7 @@ impl Consulting {
             &format!("--receivable 1200 --applies {invoice}"),
         );
         firm.moves(&[("1010", 12_000_00), ("4100", -12_000_00)]);
-        firm.shows_hours(m, 80);
+        firm.shows_hours(m, 80_00);
         firm.met.insert("rules_that_post_from_events");
     }
 
@@ -541,16 +515,21 @@ pub(super) fn keep_the_books() {
     // Fees 12 x 30,000.00 + 100.00 x (1 + ... + 12) = 367,800.00, less costs
     // of 12 x 21,500.00 = 258,000.00, on top of the 20,000.00 brought in.
     assert_eq!(firm.balance("3200"), -129_800_00);
-    consulting.activate_the_timesheet_rule();
+    firm.activate_rule("timesheet", TIMESHEET_RULE);
     let mut year = Year::default();
     for month in 1..=12 {
         consulting.month(month, &mut year);
     }
     consulting.close_the_year();
     let mut firm = consulting.0;
-    firm.issue_to_the_lender("income-statement", &[("net_income", 76_025_40, 109_800_00)]);
-    let balance_sheet = firm.issue_to_the_lender(
+    firm.issue(
+        "income-statement",
+        "lender",
+        &[("net_income", 76_025_40, 109_800_00)],
+    );
+    let balance_sheet = firm.issue(
         "balance-sheet",
+        "lender",
         &[
             ("equity", 245_825_40, 169_800_00),
             ("unclosed_earnings", 0, 0),

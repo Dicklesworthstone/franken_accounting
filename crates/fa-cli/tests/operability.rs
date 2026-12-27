@@ -24,14 +24,22 @@
 //! 7. Every command that only prepares a change names the commands that record
 //!    it (`fa-qcb8`).
 
+#[path = "operability/bank_feed.rs"]
+mod bank_feed;
+#[path = "operability/charity_year.rs"]
+mod charity_year;
 #[path = "operability/consulting_year.rs"]
 mod consulting_year;
 #[path = "operability/dead_ends.rs"]
 mod dead_ends;
 #[path = "operability/firm.rs"]
 mod firm;
+#[path = "operability/group_year.rs"]
+mod group_year;
 #[path = "operability/manufacturer_year.rs"]
 mod manufacturer_year;
+#[path = "operability/shop_year.rs"]
+mod shop_year;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -94,6 +102,24 @@ fn consulting_firm_year_closes_ties_and_verifies_offline() {
 #[ignore = "fa-r8zg.50 company-years lane: about 500 commands; run with --ignored"]
 fn manufacturer_year_sells_a_machine_and_closes() {
     manufacturer_year::keep_the_books();
+}
+
+#[test]
+#[ignore = "fa-r8zg.50 company-years lane: about 750 commands; run with --ignored"]
+fn shop_year_reconciles_a_real_looking_bank_feed() {
+    shop_year::keep_the_books();
+}
+
+#[test]
+#[ignore = "fa-r8zg.50 company-years lane: about 800 commands; run with --ignored"]
+fn charity_year_preserves_funds_and_issues_statements() {
+    charity_year::keep_the_books();
+}
+
+#[test]
+#[ignore = "fa-r8zg.50 company-years lane: about 900 commands; run with --ignored"]
+fn group_year_consolidates_a_foreign_subsidiary() {
+    group_year::keep_the_books();
 }
 
 #[test]

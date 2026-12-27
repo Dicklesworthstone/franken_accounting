@@ -93,14 +93,26 @@ pub(super) fn leg(side: &str, account: &str, cents: i64) -> String {
     format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}"}}"#)
 }
 
-/// Dollar legs from signed cents: debits are positive.
-fn signed_legs(legs: &[(&str, i64)]) -> Vec<String> {
-    legs.iter()
-        .map(|(account, cents)| {
-            let side = if *cents < 0 { "credit" } else { "debit" };
-            leg(side, account, cents.abs())
-        })
-        .collect()
+/// A leg in anything but dollars, or one that names a person or a bank.
+pub(super) fn other_leg(side: &str, account: &str, amount: &str, party: Option<&str>) -> String {
+    let party = party.map_or(String::new(), |party| format!(r#","party":"{party}""#));
+    format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}"{party}}}"#)
+}
+
+/// `total * part / parts`, rounded half to even.
+pub(super) fn share(total: i64, part: i64, parts: i64) -> i64 {
+    let (floor, rest) = (total * part / parts, total * part % parts);
+    match (2 * rest).cmp(&parts) {
+        std::cmp::Ordering::Less => floor,
+        std::cmp::Ordering::Greater => floor + 1,
+        std::cmp::Ordering::Equal => floor + floor % 2,
+    }
+}
+
+/// The same leg with a memo.
+pub(super) fn said(leg: &str, memo: &str) -> String {
+    let open = leg.strip_suffix('}').expect("a leg");
+    format!(r#"{open},"memo":"{memo}"}}"#)
 }
 
 /// `key` in an event's data, or in an object itself.
@@ -142,12 +154,17 @@ pub(super) struct Firm {
     pub(super) month: String,
     steps: usize,
     started: Instant,
-    /// The legal entity whose papers come next; empty in a book of one.
-    pub(super) entity: &'static str,
-    /// Debits less credits per entity and account in dollar cents, from the
+    /// Whose papers come next, a legal entity or a fund; empty in a book of
+    /// one. An account written `WEST:1010` names its owner itself.
+    pub(super) owner: &'static str,
+    /// The owners are funds of one charity, not legal entities.
+    pub(super) by_fund: bool,
+    /// Debits less credits per owner and account in dollar cents, from the
     /// papers.
     pub(super) papers: BTreeMap<(String, String), i64>,
     pub(super) met: BTreeSet<&'static str>,
+    /// The months of 2025 whose bank statement two people have reconciled.
+    pub(super) reconciled: BTreeSet<usize>,
     /// What went wrong without stopping the year.
     wrong: Vec<String>,
 }
@@ -172,9 +189,11 @@ impl Firm {
             month: "setup".to_string(),
             steps: 0,
             started: Instant::now(),
-            entity: "",
+            owner: "",
+            by_fund: false,
             papers: BTreeMap::new(),
             met: BTreeSet::new(),
+            reconciled: BTreeSet::new(),
             wrong: Vec::new(),
         }
     }
@@ -272,9 +291,30 @@ impl Firm {
         field(&last, "refusal").clone()
     }
 
-    fn head(&mut self) -> String {
+    pub(super) fn head(&mut self) -> String {
         let info = self.fa("book info");
         field(field(&info, "coordinate"), "known_at").render()
+    }
+
+    /// Work in another of the firm's books, whose papers are not kept here.
+    pub(super) fn in_book<T>(&mut self, name: &str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let other = self.dir.join(name).display().to_string();
+        let home = std::mem::replace(&mut self.book, other);
+        let owner = std::mem::take(&mut self.owner);
+        let by_fund = std::mem::take(&mut self.by_fund);
+        let done = work(self);
+        self.book = home;
+        self.owner = owner;
+        self.by_fund = by_fund;
+        done
+    }
+
+    /// Work on the papers of another owner.
+    pub(super) fn of<T>(&mut self, owner: &'static str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let home = std::mem::replace(&mut self.owner, owner);
+        let done = work(self);
+        self.owner = home;
+        done
     }
 
     /// The command a refusal gives as its fix, without the leading `fa`.
@@ -326,16 +366,30 @@ impl Firm {
 
     // ---- what the papers say
 
-    pub(super) fn moves(&mut self, legs: &[(&str, i64)]) {
-        let sum: i64 = legs.iter().map(|(_, cents)| cents).sum();
-        assert_eq!(sum, 0, "{legs:?}");
-        for (account, cents) in legs {
-            let cell = (self.entity.to_string(), (*account).to_string());
-            *self.papers.entry(cell).or_default() += cents;
-        }
+    /// Whose account this is, and its code.
+    fn cell<'a>(&self, account: &'a str) -> (&'a str, &'a str) {
+        account.split_once(':').unwrap_or((self.owner, account))
     }
 
-    /// The balance of one account over all entities.
+    /// Note dollars, debits positive. Every owner's own legs balance.
+    pub(super) fn moves(&mut self, legs: &[(&str, i64)]) {
+        let mut sums: BTreeMap<&str, i64> = BTreeMap::new();
+        for (account, cents) in legs {
+            let (owner, code) = self.cell(account);
+            *sums.entry(owner).or_default() += cents;
+            let cell = (owner.to_string(), code.to_string());
+            *self.papers.entry(cell).or_default() += cents;
+        }
+        assert!(sums.values().all(|sum| *sum == 0), "{legs:?}");
+    }
+
+    /// The balance of one account of one owner.
+    pub(super) fn held(&self, owner: &str, account: &str) -> i64 {
+        let cell = (owner.to_string(), account.to_string());
+        self.papers.get(&cell).copied().unwrap_or_default()
+    }
+
+    /// The balance of one account over all owners.
     pub(super) fn balance(&self, account: &str) -> i64 {
         let cells = self.papers.iter().filter(|((_, code), _)| code == account);
         cells.map(|(_, cents)| cents).sum()
@@ -350,14 +404,28 @@ impl Firm {
         -nominal.map(|(_, cents)| cents).sum::<i64>()
     }
 
-    /// Every dollar balance of the book on `date` equals the papers.
+    /// Every dollar balance of the book on `date` equals the papers. A charity
+    /// shows them fund by fund.
     pub(super) fn ties(&mut self, date: &str) {
-        let printed = self.fa(&format!("tb --functional --as-of {date}"));
+        let printed = format!("tb --functional --as-of {date}");
         let mut shown: BTreeMap<(String, String), i64> = BTreeMap::new();
-        for row in list(&printed, "rows") {
-            let entity = field(row, "entity").as_str().unwrap_or_default();
-            let cell = (entity.to_string(), word(row, "account"));
-            *shown.entry(cell).or_default() += cents(&word(row, "net"));
+        let funds: BTreeSet<String> = self.papers.keys().map(|(fund, _)| fund.clone()).collect();
+        if self.by_fund {
+            for fund in funds {
+                for row in list(
+                    &self.fa(&format!("{printed} --dimension fund={fund}")),
+                    "rows",
+                ) {
+                    let cell = (fund.clone(), word(row, "account"));
+                    *shown.entry(cell).or_default() += cents(&word(row, "net"));
+                }
+            }
+        } else {
+            for row in list(&self.fa(&printed), "rows") {
+                let entity = field(row, "entity").as_str().unwrap_or_default();
+                let cell = (entity.to_string(), word(row, "account"));
+                *shown.entry(cell).or_default() += cents(&word(row, "net"));
+            }
         }
         eprintln!(
             "    {date}: cash {}, income {}",
@@ -372,9 +440,9 @@ impl Firm {
                 (cell, papers, shown.get(cell).copied().unwrap_or_default())
             })
             .filter(|(_, papers, book)| papers != book)
-            .map(|((entity, account), papers, book)| {
+            .map(|((owner, account), papers, book)| {
                 format!(
-                    "{entity} {account}: papers {}, book {}",
+                    "{owner} {account}: papers {}, book {}",
                     usd(papers),
                     usd(book)
                 )
@@ -388,21 +456,36 @@ impl Firm {
 
     // ---- daily work
 
-    /// A leg belongs to the entity whose papers these are, unless it names one.
-    fn placed(&self, leg: &str) -> String {
-        if self.entity.is_empty() || leg.contains(r#""entity":"#) {
+    /// The leg as `owner`'s, unless it names an owner itself.
+    pub(super) fn owned(&self, leg: &str, owner: &str) -> String {
+        if owner.is_empty() || leg.contains(r#""entity":"#) || leg.contains(r#""dimensions":"#) {
             return leg.to_string();
         }
         let open = leg.strip_suffix('}').expect("a leg");
-        format!(r#"{open},"entity":"{}"}}"#, self.entity)
+        if self.by_fund {
+            format!(r#"{open},"dimensions":{{"fund":"{owner}"}}}}"#)
+        } else {
+            format!(r#"{open},"entity":"{owner}"}}"#)
+        }
+    }
+
+    /// Dollar legs from signed cents: debits are positive.
+    pub(super) fn signed_legs(&self, legs: &[(&str, i64)]) -> Vec<String> {
+        legs.iter()
+            .map(|(account, cents)| {
+                let side = if *cents < 0 { "credit" } else { "debit" };
+                let (owner, code) = self.cell(account);
+                self.owned(&leg(side, code, cents.abs()), owner)
+            })
+            .collect()
     }
 
     /// The flag that says whose paper a typed command enters.
     pub(super) fn whose(&self) -> String {
-        if self.entity.is_empty() {
-            String::new()
-        } else {
-            format!(" --entity {}", self.entity)
+        match self.owner {
+            "" => String::new(),
+            fund if self.by_fund => format!(" --dimension fund={fund}"),
+            entity => format!(" --entity {entity}"),
         }
     }
 
@@ -416,7 +499,7 @@ impl Firm {
         kind: &str,
         more: &str,
     ) -> Json {
-        let legs: Vec<String> = legs.iter().map(|leg| self.placed(leg)).collect();
+        let legs: Vec<String> = legs.iter().map(|leg| self.owned(leg, self.owner)).collect();
         let legs = legs.join(",");
         let paper = self.doc(&format!("{name}.txt"), kind, &format!("{name}: {legs}\n"));
         self.file(
@@ -436,34 +519,16 @@ impl Firm {
         kind: &str,
         legs: &[(&str, i64)],
     ) -> String {
-        let posted = self.post(name, date, &signed_legs(legs), kind, "");
+        let posted = self.post(name, date, &self.signed_legs(legs), kind, "");
         self.moves(legs);
         word(&posted, "vid")
     }
 
-    /// Post one entry over several entities, whose own legs each balance.
-    pub(super) fn enter_between(
-        &mut self,
-        name: &str,
-        date: &str,
-        sides: &[(&'static str, &[(&str, i64)])],
-        more: &str,
-    ) {
-        let home = self.entity;
-        let mut legs = Vec::new();
-        for (entity, side) in sides {
-            self.entity = *entity;
-            legs.extend(signed_legs(side).iter().map(|leg| self.placed(leg)));
-            self.moves(side);
-        }
-        self.entity = home;
-        self.post(name, date, &legs, "Memo", more);
-    }
-
     /// The month's trial balance counts every hour since January on the hours
-    /// account, as it does the cash: `each_month` more per month.
+    /// account, as it does the cash: `each_month` hundredths more per month.
     pub(super) fn shows_hours(&mut self, month: usize, each_month: usize) {
-        let hours = format!("{}.00 HOUR", each_month * month);
+        let hundredths = each_month * month;
+        let hours = format!("{}.{:02} HOUR", hundredths / 100, hundredths % 100);
         let printed = self.fa(&format!("tb --period {}", period(month)));
         let shown = list(&printed, "rows")
             .iter()
@@ -501,18 +566,25 @@ impl Firm {
         word(&self.fa(&command), "vid")
     }
 
-    pub(super) fn pay(&mut self, vendor: &str, number: &str, date: &str, bill: &str, cents: i64) {
+    pub(super) fn pay(
+        &mut self,
+        vendor: &str,
+        number: &str,
+        date: &str,
+        bill: &str,
+        cents: i64,
+    ) -> String {
         let amount = usd(cents);
         let paper = self.doc(
             &format!("payment-{number}.txt"),
             "BankStatement",
             &format!("Payment {number} to {vendor} on {date}: {amount}\n"),
         );
-        self.fa(&format!(
+        entry(&self.fa(&format!(
             "payment --party {vendor} --number {number} --date {date} --cash 1010 \
              --payable 2000 --amount '{amount}' --applies {bill} --evidence {paper}{}",
             self.whose()
-        ));
+        )))
     }
 
     /// Enter an invoice; `more` holds its receivable and any other flags.
@@ -545,18 +617,18 @@ impl Firm {
         date: &str,
         cents: i64,
         more: &str,
-    ) {
+    ) -> String {
         let amount = usd(cents);
         let paper = self.doc(
             &format!("remittance-{number}.txt"),
             "BankStatement",
             &format!("{customer} paid {amount} on {date}\n"),
         );
-        self.fa(&format!(
+        entry(&self.fa(&format!(
             "receipt --party {customer} --number {number} --date {date} --cash 1010 \
              --amount '{amount}' --evidence {paper} {more}{}",
             self.whose()
-        ));
+        )))
     }
 
     /// Accrue dollars on the last day of `month`; the program is told to take
@@ -596,14 +668,18 @@ impl Firm {
     }
 
     /// Value the open euro invoices at the end of `month`; `change` is what
-    /// that adds to them.
+    /// that adds to them. Each of them keeps its own fund, so none is named.
     pub(super) fn revalue(&mut self, month: usize, hundredths: u32, change: i64) {
         let rate = self.rate("period_close", &last_day(month), hundredths);
+        let entity = if self.by_fund {
+            String::new()
+        } else {
+            self.whose()
+        };
         let review = self.fa(&format!(
             "fx revalue --period {} --account 1205 --rate {rate} --key revalue-{month:02} \
-             --allocate-open-items --review-only{}",
-            period(month),
-            self.whose()
+             --allocate-open-items --review-only{entity}",
+            period(month)
         ));
         self.fa(&format!(
             "fx revalue --review {} --digest {} --yes",
@@ -676,26 +752,48 @@ impl Firm {
         self.fa("fx routes set --route 1205:1206:4700 --effective-from 2025-01-01 --key fx-routes");
     }
 
+    /// A posting rule that two people approve, in force from January 2025.
+    pub(super) fn activate_rule(&mut self, name: &str, text: &str) {
+        self.month = "2025".to_string();
+        self.file(&format!("{name}.rule"), text);
+        let rule = word(&self.fa(&format!("rule propose {name}.rule")), "ir_digest");
+        let planned = self.fa(&format!("rule activate {rule} --from 2025-01-01 --dry-run"));
+        self.file("rule.plan", &word(&planned, "bytes"));
+        self.commit(
+            "rule activate",
+            "rule.plan",
+            &word(&planned, "proposal_digest"),
+            &["controller", "partner"],
+        );
+    }
+
     /// Opening balances from the old system, debits positive. Nobody tells the
     /// bookkeeper that they go into a locked period: the refusals lead there
     /// step by step.
     pub(super) fn migrate_opening_balances(&mut self, balances: &[(&str, &str, i64)]) {
         self.month = "opening".to_string();
         let mut export = "Account,Debit,Credit\n".to_string();
-        let mut lines = Vec::new();
+        // The old system's trial balance has one line per account.
+        let mut totals: BTreeMap<&str, i64> = BTreeMap::new();
         for (account, name, cents) in balances {
+            *totals.entry(self.cell(account).1).or_default() += cents;
             let amount = usd(cents.abs());
             let amount = amount.trim_end_matches(" USD");
-            let (side, row) = if *cents < 0 {
-                ("credit", format!("{name},,{amount}\n"))
+            export.push_str(&if *cents < 0 {
+                format!("{name},,{amount}\n")
             } else {
-                ("debit", format!("{name},{amount},\n"))
-            };
-            export.push_str(&row);
-            lines.push(format!(
-                r#"{{"account":"{account}","unit":"USD","{side}":"{amount}"}}"#
-            ));
+                format!("{name},{amount},\n")
+            });
         }
+        let lines: Vec<String> = totals
+            .iter()
+            .map(|(account, cents)| {
+                let side = if *cents < 0 { "credit" } else { "debit" };
+                let amount = usd(cents.abs());
+                let amount = amount.trim_end_matches(" USD");
+                format!(r#"{{"account":"{account}","unit":"USD","{side}":"{amount}"}}"#)
+            })
+            .collect();
         let old = self.doc("old-system-opening.csv", "Spreadsheet", &export);
         self.file(
             "opening.json",
@@ -706,10 +804,7 @@ impl Firm {
         );
         self.fa("migrate open --intent opening.json");
         let moved: Vec<(&str, i64)> = balances.iter().map(|(code, _, c)| (*code, *c)).collect();
-        let legs: Vec<String> = signed_legs(&moved)
-            .iter()
-            .map(|leg| self.placed(leg))
-            .collect();
+        let legs = self.signed_legs(&moved);
         self.file(
             "opening-chunk.json",
             &format!(
@@ -789,12 +884,12 @@ impl Firm {
     /// Income and expenses move to retained earnings, those of the `foreign`
     /// account to the conversion account.
     fn close_into_equity(&mut self, foreign: &str) {
-        for ((entity, account), cents) in self.papers.clone() {
+        for ((owner, account), cents) in self.papers.clone() {
             if is_nominal(&account) {
                 let equity = if account == foreign { "3900" } else { "3200" };
-                let cell = (entity.clone(), equity.to_string());
+                let cell = (owner.clone(), equity.to_string());
                 *self.papers.entry(cell).or_default() += cents;
-                self.papers.insert((entity, account), 0);
+                self.papers.insert((owner, account), 0);
             }
         }
     }
@@ -846,10 +941,7 @@ impl Firm {
              --authority {paper}"
         ));
         self.fa("scenario fork restate-february --as analyst");
-        let texts: Vec<String> = signed_legs(legs)
-            .iter()
-            .map(|leg| self.placed(leg))
-            .collect();
+        let texts = self.signed_legs(legs);
         self.file(
             "restate-february.json",
             &format!(
@@ -857,7 +949,12 @@ impl Firm {
                 texts.join(",")
             ),
         );
-        self.fa(
+        let attested = self.reconciled.contains(&2)
+            && legs
+                .iter()
+                .any(|(account, _)| self.cell(account).1 == "1010");
+        self.moving(
+            attested,
             "scenario run restate-february --as analyst --grant restate \
              --intent restate-february.json",
         );
@@ -870,10 +967,25 @@ impl Firm {
         self.fa(&format!(
             "case approve 1 --approval {first} --approval {second}"
         ));
-        let posted = self.fa("case post 1");
+        let posted = self.moving(attested, "case post 1");
         assert_eq!(word(field(&posted, "case"), "state"), "Posted");
         self.moves(legs);
         self.met.insert("closed_month_restatement");
+    }
+
+    /// A command that moves cash which two people have `attested` in a bank
+    /// reconciliation is refused, says which right it needs, and is then given
+    /// again with that right.
+    fn moving(&mut self, attested: bool, command: &str) -> Json {
+        if !attested {
+            return self.fa(command);
+        }
+        let refusal = self.refused(7, "FA-REF-011", command);
+        let right: Vec<&str> = list(field(&refusal, "fix"), "rerun_with")
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        self.fa(&format!("{command} {}", right.join(" ")))
     }
 
     // ---- after December
@@ -925,11 +1037,12 @@ impl Firm {
         income
     }
 
-    /// One annual statement with 2024 beside 2025, certified, issued to the
-    /// lender and replayed. Each line gives its code and both years' cents.
-    pub(super) fn issue_to_the_lender(
+    /// One annual statement with 2024 beside 2025, certified, issued to its
+    /// reader and replayed. Each line gives its code and both years' cents.
+    pub(super) fn issue(
         &mut self,
         name: &str,
+        reader: &str,
         papers: &[(&str, i64, i64)],
     ) -> Option<String> {
         let printed = self.attempt(&format!(
@@ -948,7 +1061,7 @@ impl Firm {
         }
         let certificate = format!("C:{}", word(printed.last()?, "oid"));
         let planned = self.attempt(&format!(
-            "statement issue --certificate {certificate} --for FY2025-P12 --issued-to lender \
+            "statement issue --certificate {certificate} --for FY2025-P12 --issued-to {reader} \
              --dry-run"
         ))?;
         let plan = format!("issue-{name}.plan");
@@ -957,8 +1070,57 @@ impl Firm {
         self.attempt(&format!(
             "statement issue --plan {plan} --approval {approval}"
         ))?;
-        self.attempt(&format!("replay {certificate}"))?;
+        self.replay(printed.last()?)?;
         Some(certificate)
+    }
+
+    /// Certify and replay what one fund holds when the year ends.
+    pub(super) fn report_of_fund(&mut self, fund: &str) -> Option<String> {
+        let printed = self.attempt(&format!(
+            "tb --functional --as-of 2025-12-31 --dimension fund={fund} --certify"
+        ))?;
+        self.replay(printed.last()?)?;
+        Some(format!("C:{}", word(printed.last()?, "oid")))
+    }
+
+    /// Replay a report with the command that its certificate line prints. A cash
+    /// flow replays only against the request it answered, which is in there.
+    pub(super) fn replay(&mut self, certified: &Json) -> Option<Vec<Json>> {
+        let printed = word(certified, "replay_command");
+        let command = printed
+            .trim_start_matches("fa ")
+            .replace(&format!(" --book '{}'", self.book), "")
+            .replace(" --json", "");
+        self.attempt(&command)
+    }
+
+    /// The lines of a consolidation, and what follows from them.
+    pub(super) fn group_shows(
+        &mut self,
+        command: &str,
+        [revenue, expense, assets, liabilities]: [i64; 4],
+    ) -> Option<Vec<Json>> {
+        let printed = self.attempt(command)?;
+        for (statement, code, papers) in [
+            ("income_statement", "revenue", revenue),
+            ("income_statement", "expense", expense),
+            ("income_statement", "net_income", revenue - expense),
+            ("balance_sheet", "assets", assets),
+            ("balance_sheet", "liabilities", liabilities),
+            ("balance_sheet", "total_equity", assets - liabilities),
+            ("balance_sheet", "balance_check", 0),
+        ] {
+            let shown = list(field(&printed[0], statement), "lines")
+                .iter()
+                .find(|row| word(row, "code") == code)
+                .map(|row| field(row, "amounts").clone());
+            let expected = Json::Arr(vec![Json::Str(usd(papers))]);
+            self.expect(
+                shown.as_ref() == Some(&expected),
+                format!("{command}, {code}: papers {}, group {shown:?}", usd(papers)),
+            );
+        }
+        Some(printed)
     }
 
     /// The standard procedures, each of which says what it tested.
@@ -1011,24 +1173,32 @@ impl Firm {
             if made.is_none() {
                 continue;
             }
-            let checked = Command::new(FA_VERIFY_BIN)
-                .args(["report", &bundle, "--key", &key])
-                .args(["--receipt", &receipt, "--json"])
-                .current_dir(&self.dir)
-                .output()
-                .expect("run fa-verify");
-            let said = format!(
-                "{} {}{}",
-                checked.status,
-                String::from_utf8_lossy(&checked.stdout).trim(),
-                String::from_utf8_lossy(&checked.stderr).trim()
-            );
-            eprintln!("    fa-verify {name}: {said}");
-            self.expect(
-                checked.status.success(),
-                format!("fa-verify refuses the bundle of the {name}: {said}"),
+            self.outsider(
+                name,
+                &["report", &bundle, "--key", &key, "--receipt", &receipt],
             );
         }
+    }
+
+    /// What `fa-verify`, which has only the file it is given, says about it.
+    pub(super) fn outsider(&mut self, name: &str, args: &[&str]) {
+        let checked = Command::new(FA_VERIFY_BIN)
+            .args(args)
+            .arg("--json")
+            .current_dir(&self.dir)
+            .output()
+            .expect("run fa-verify");
+        let said = format!(
+            "{} {}{}",
+            checked.status,
+            String::from_utf8_lossy(&checked.stdout).trim(),
+            String::from_utf8_lossy(&checked.stderr).trim()
+        );
+        eprintln!("    fa-verify {name}: {said}");
+        self.expect(
+            checked.status.success(),
+            format!("fa-verify refuses the {name}: {said}"),
+        );
     }
 
     /// The whole book verifies, nothing went wrong on the way, and the year

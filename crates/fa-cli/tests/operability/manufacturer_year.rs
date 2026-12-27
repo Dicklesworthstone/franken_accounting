@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use fa_cli::json::Json;
 
-use super::firm::{Firm, day, field, last_day, leg, list, period, usd, word};
+use super::firm::{Firm, day, field, last_day, leg, list, other_leg, period, word};
 
 /// The accounts this firm adds to the shipped chart.
 const OWN_ACCOUNTS: [&str; 16] = [
@@ -67,12 +67,6 @@ fn stools(pieces: u32, price: &str) -> String {
     )
 }
 
-/// A leg in anything but dollars, or one that names a person or a bank.
-fn other_leg(side: &str, account: &str, amount: &str, party: Option<&str>) -> String {
-    let party = party.map_or(String::new(), |party| format!(r#","party":"{party}""#));
-    format!(r#"{{"side":"{side}","account":"{account}","amount":"{amount}"{party}}}"#)
-}
-
 impl Manufacturer {
     fn set_up(&mut self) {
         let firm = &mut self.0;
@@ -94,7 +88,7 @@ impl Manufacturer {
              --key finished-goods",
         );
         firm.route_the_close(&["4700", "4710", "4800", "4910", "5800"], "4010");
-        firm.entity = "MILL";
+        firm.owner = "MILL";
     }
 
     fn month(&mut self, m: usize, year: &mut Year) {
@@ -172,7 +166,7 @@ impl Manufacturer {
             "Spreadsheet",
             "",
         );
-        firm.shows_hours(m, 120);
+        firm.shows_hours(m, 120_00);
 
         let code = period(m);
         let memo = firm.doc(
@@ -214,14 +208,16 @@ impl Manufacturer {
             "BankStatement",
             &[("1010", 200_000_00), ("3000", -200_000_00)],
         );
-        firm.enter_between(
+        firm.enter(
             "west-funding",
             &day(1, 3),
+            "Memo",
             &[
-                ("MILL", &[("1610", 20_000_00), ("1010", -20_000_00)]),
-                ("WEST", &[("1010", 20_000_00), ("3000", -20_000_00)]),
+                ("1610", 20_000_00),
+                ("1010", -20_000_00),
+                ("WEST:1010", 20_000_00),
+                ("WEST:3000", -20_000_00),
             ],
-            "",
         );
         firm.post(
             "loan-draw",
@@ -325,23 +321,26 @@ impl Manufacturer {
              --dimension legal_entity:MILL"
         ));
         firm.moves(&[("5000", 2_000_00), ("1310", -2_000_00)]);
-        firm.enter_between(
+        let stools = [
+            ("1700", 2_800_00),
+            ("4800", -2_800_00),
+            ("WEST:5800", 2_800_00),
+            ("WEST:2800", -2_800_00),
+        ];
+        firm.post(
             "group-sale-1",
             &day(1, 24),
-            &[
-                ("MILL", &[("1700", 2_800_00), ("4800", -2_800_00)]),
-                ("WEST", &[("5800", 2_800_00), ("2800", -2_800_00)]),
-            ],
+            &firm.signed_legs(&stools),
+            "Memo",
             r#","description":"Stools to the sales office","intercompany_pairs":[{"pair_key":"group-sale-1-balance","left_leg":0,"right_leg":3},{"pair_key":"group-sale-1-income","left_leg":1,"right_leg":2}]"#,
         );
-        firm.entity = "WEST";
+        firm.moves(&stools);
         firm.enter(
             "west-sales",
             &day(1, 30),
             "BankStatement",
-            &[("1010", 4_000_00), ("4000", -4_000_00)],
+            &[("WEST:1010", 4_000_00), ("WEST:4000", -4_000_00)],
         );
-        firm.entity = "MILL";
         firm.met.insert("intercompany");
     }
 
@@ -397,14 +396,16 @@ impl Manufacturer {
         // At 1.08 the 2,000.00 euro are worth 60.00 more.
         firm.revalue(2, 108, 60_00);
 
-        firm.enter_between(
+        firm.enter(
             "group-payment",
             &day(2, 20),
+            "Memo",
             &[
-                ("WEST", &[("2800", 2_800_00), ("1010", -2_800_00)]),
-                ("MILL", &[("1010", 2_800_00), ("1700", -2_800_00)]),
+                ("WEST:2800", 2_800_00),
+                ("WEST:1010", -2_800_00),
+                ("1010", 2_800_00),
+                ("1700", -2_800_00),
             ],
-            "",
         );
         year.misfiled_fee = firm.enter(
             "bank-fee-02",
@@ -512,39 +513,10 @@ impl Manufacturer {
         let expense = group(now, &['5', '6', '7']) - group(before, &['5', '6', '7']);
         let assets = group(now, &['1']);
         let liabilities = -group(now, &['2']);
-        self.group_shows(
+        self.0.group_shows(
             &format!("consolidate --period {} --functional", period(m)),
             [revenue, expense, assets, liabilities],
         );
-    }
-
-    /// The lines of a consolidation, and what follows from them.
-    fn group_shows(
-        &mut self,
-        command: &str,
-        [revenue, expense, assets, liabilities]: [i64; 4],
-    ) -> Option<Vec<Json>> {
-        let printed = self.0.attempt(command)?;
-        for (statement, code, papers) in [
-            ("income_statement", "revenue", revenue),
-            ("income_statement", "expense", expense),
-            ("income_statement", "net_income", revenue - expense),
-            ("balance_sheet", "assets", assets),
-            ("balance_sheet", "liabilities", liabilities),
-            ("balance_sheet", "total_equity", assets - liabilities),
-            ("balance_sheet", "balance_check", 0),
-        ] {
-            let shown = list(field(&printed[0], statement), "lines")
-                .iter()
-                .find(|row| word(row, "code") == code)
-                .map(|row| field(row, "amounts").clone());
-            let expected = Json::Arr(vec![Json::Str(usd(papers))]);
-            self.0.expect(
-                shown.as_ref() == Some(&expected),
-                format!("{command}, {code}: papers {}, group {shown:?}", usd(papers)),
-            );
-        }
-        Some(printed)
     }
 
     // ---- after December
@@ -589,13 +561,12 @@ impl Manufacturer {
         // December alone: 11,000.00 earned, 8,612.00 of wages and 1,050.00 of
         // charges. The group then holds 243,891.00 in cash, 8,075.00 due from
         // Pines and the saw at 38,400.00, and owes 240.00 and 900.00.
-        let printed = self.group_shows(
+        let printed = self.0.group_shows(
             "consolidate --period FY2025-P12 --functional --certify",
             [11_000_00, 9_662_00, 290_366_00, 1_140_00],
         );
         if let Some(certificate) = printed.as_ref().and_then(|lines| lines.last()) {
-            let certificate = word(certificate, "oid");
-            self.0.attempt(&format!("replay C:{certificate}"));
+            self.0.replay(certificate);
         }
     }
 }
@@ -625,10 +596,14 @@ pub(super) fn keep_the_books() {
     }
     mill.close_the_year();
     let mut firm = mill.0;
-    let income =
-        firm.issue_to_the_lender("income-statement", &[("net_income", 20_106_00, 39_120_00)]);
-    let balance_sheet = firm.issue_to_the_lender(
+    let income = firm.issue(
+        "income-statement",
+        "lender",
+        &[("net_income", 20_106_00, 39_120_00)],
+    );
+    let balance_sheet = firm.issue(
         "balance-sheet",
+        "lender",
         &[
             ("equity", 309_226_00, 69_120_00),
             ("unclosed_earnings", 0, 0),
