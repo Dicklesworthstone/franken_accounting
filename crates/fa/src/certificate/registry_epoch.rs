@@ -146,6 +146,21 @@ fn same_class_meanings(name: &str, archived: &Document, supported: &Document) ->
         && classes(supported).starts_with(&known)
 }
 
+/// The current fx_laws, or the one published before the exact Reversal of an
+/// item revaluation was admitted (fa-pen1). That profile admits only a
+/// Reversal no book held before it existed, and it changes no law's
+/// arithmetic, so an epoch without it keeps its meaning.
+fn supported_fx_laws(archived: &Document) -> Result<bool, Refusal> {
+    let mut current = document(
+        "fx_laws",
+        include_str!("../../../../registries/fx_laws.toml"),
+    )?;
+    if archived == &current {
+        return Ok(true);
+    }
+    Ok(current.tables.remove("item_revaluation_reversal").is_some() && archived == &current)
+}
+
 /// Additive statement-line, FX difference and dividend roles and new consumers
 /// preserve the older consolidation meanings. Accept only the exact published documents,
 /// reversing each known transition in order. Every retained role meaning,
@@ -378,14 +393,18 @@ impl Epoch {
                     "registry epoch account_roles differs from this interpreter's supported account-role semantics",
                 ));
             }
-            let exact = match name.as_str() {
-                "rounding_laws" => Some(include_str!("../../../../registries/rounding_laws.toml")),
-                "fx_laws" => Some(include_str!("../../../../registries/fx_laws.toml")),
-                _ => None,
+            let supported = match name.as_str() {
+                "rounding_laws" => {
+                    archived
+                        == document(
+                            name,
+                            include_str!("../../../../registries/rounding_laws.toml"),
+                        )?
+                }
+                "fx_laws" => supported_fx_laws(&archived)?,
+                _ => true,
             };
-            if let Some(text) = exact
-                && archived != document(name, text)?
-            {
+            if !supported {
                 return Err(unavailable(format!(
                     "registry epoch {name} differs from this interpreter's supported arithmetic or account-role semantics"
                 )));
@@ -1431,6 +1450,56 @@ mod tests {
                     code::CERTIFICATE_REGISTRY_UNAVAILABLE
                 );
             }
+        }
+    }
+
+    /// fx_laws.toml as published before the exact Reversal of an item
+    /// revaluation was admitted (fa-pen1): its profile table taken out.
+    fn pre_item_undo_fx_laws_source() -> String {
+        let current = include_str!("../../../../registries/fx_laws.toml");
+        let start = current.find("\n[item_revaluation_reversal]\n").unwrap() + 1;
+        let end = start + current[start..].find("\n\n").unwrap() + 2;
+        format!("{}{}", &current[..start], &current[end..])
+    }
+
+    #[test]
+    fn functional_epochs_accept_the_fx_laws_published_before_item_undos() {
+        let book = Id128([0xc9; 16]);
+        let units = fa_money::UnitRegistry::embedded().unwrap();
+        let selection = ReportSelection::FunctionalConsolidation {
+            period: "FY2026-P01".into(),
+        };
+        let current = Epoch::for_selection(book, &selection).unwrap();
+        let with_laws = |text: String| {
+            let mut sources = current.sources.clone();
+            let (_, laws) = sources
+                .iter_mut()
+                .find(|(name, _)| name == "fx_laws")
+                .unwrap();
+            *laws = text;
+            Epoch::new(book, sources).unwrap()
+        };
+        let previous_laws = pre_item_undo_fx_laws_source();
+        assert!(!previous_laws.contains("item_revaluation_reversal]"));
+        let previous = with_laws(previous_laws.clone());
+        assert_ne!(previous.closure, current.closure);
+        previous.admit_for(&selection, &units).unwrap();
+
+        // Planted: only that one published text is accepted. Any other
+        // difference, with or without the profile, stays unavailable.
+        let current_laws = include_str!("../../../../registries/fx_laws.toml");
+        for changed in [
+            previous_laws.replacen("version = 2", "version = 3", 1),
+            current_laws.replacen("restores = \"prior_valuation\"", "restores = \"none\"", 1),
+        ] {
+            assert_ne!(changed, previous_laws);
+            assert_eq!(
+                with_laws(changed)
+                    .admit_for(&selection, &units)
+                    .unwrap_err()
+                    .code,
+                code::CERTIFICATE_REGISTRY_UNAVAILABLE
+            );
         }
     }
 

@@ -951,6 +951,42 @@ fn add_component(net: &mut i128, side: Side, amount: i128) -> Result<(), Refusal
     Ok(())
 }
 
+/// The exact Reversal of a recognized item revaluation of this source
+/// (fa-pen1). Its legs mirror the target's, so the cumulative adjustment over
+/// the pair is zero and the next revaluation starts from the prior valuation.
+fn recognized_item_undo<V: Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    entry: &Entry,
+    source: VId,
+    route: &FxRevaluationRoute,
+    base_unit: UnitId,
+) -> Outcome<()> {
+    let [link] = entry.proposal.supersession.as_slice() else {
+        return Ok(Err(unsupported(
+            "an item revaluation's reversal names more than one target",
+        )));
+    };
+    let Some((target, recorded_at)) = crate::post::read_entry_at(db, link.target.vid, at)? else {
+        return Ok(Err(invalid(
+            "an item revaluation's reversal target is not in the book",
+        )));
+    };
+    if link.kind != fa_model::SupersessionKind::Reverses
+        || target.entry_digest != link.target.entry_digest
+        || target.proposal.class != EntryClass::REVALUATION
+        || !crate::post::exact_side_swap(&target.proposal, &entry.proposal)
+    {
+        return Ok(Err(unsupported(
+            "the dedicated valuation leaf contains a reversal that is not the exact undo of an item revaluation",
+        )));
+    }
+    if let Err(refusal) = recognized_adjustment(&target, recorded_at, source, route, base_unit) {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(()))
+}
+
 fn recognized_adjustment(
     entry: &Entry,
     recorded_at: CommitSeq,
@@ -1223,6 +1259,22 @@ fn observe_using<V: Vfs + Clone>(
                     &route,
                     spec.base_unit,
                     &mut release_recognition,
+                )? {
+                    return Ok(Err(refusal));
+                }
+                if entry.proposal.effective_date <= date {
+                    entries.push((recorded_at, vid, entry));
+                }
+                continue;
+            }
+            if is_item_reversal(&entry.proposal) {
+                if let Err(refusal) = recognized_item_undo(
+                    db,
+                    at,
+                    &entry,
+                    request.source_account,
+                    &route,
+                    spec.base_unit,
                 )? {
                     return Ok(Err(refusal));
                 }
@@ -1743,19 +1795,49 @@ pub(crate) fn missing_basis() -> Refusal {
     )
 }
 
+/// A new Revaluation computed from its source. An exact Reversal is not one:
+/// it inherits its target's valuation and computes nothing (fa-pen1).
 pub(crate) fn is_source_bound(proposal: &EntryPayload) -> bool {
+    proposal.class != EntryClass::REVERSAL
+        && (proposal
+            .base_totals
+            .as_ref()
+            .is_some_and(|totals| totals.fx_law_oid == FxLawId::PeriodEndRevaluation.oid())
+            || proposal
+                .base_totals
+                .as_ref()
+                .is_some_and(|totals| totals.fx_law_oid == FxLawId::PeriodEndItemRevaluation.oid())
+            || proposal
+                .extensions
+                .iter()
+                .any(|(tag, _)| *tag == FX_REVALUATION_EXTENSION))
+}
+
+/// The exact Reversal of a PeriodEndItemRevaluation (fa-pen1). It inherits
+/// its target's law, Rate evidence and item allocation; whether it is
+/// admissible depends on the current carrying value of every item it valued.
+pub(crate) fn is_item_reversal(proposal: &EntryPayload) -> bool {
+    proposal.class == EntryClass::REVERSAL && valued_by_item_law(proposal)
+}
+
+/// A PeriodEndItemRevaluation itself: the one Revaluation the Reverses
+/// admission lets through to the item checks (fa-pen1).
+pub(crate) fn is_item_revaluation(proposal: &EntryPayload) -> bool {
+    proposal.class == EntryClass::REVALUATION && valued_by_item_law(proposal)
+}
+
+fn valued_by_item_law(proposal: &EntryPayload) -> bool {
     proposal
         .base_totals
         .as_ref()
-        .is_some_and(|totals| totals.fx_law_oid == FxLawId::PeriodEndRevaluation.oid())
-        || proposal
-            .base_totals
-            .as_ref()
-            .is_some_and(|totals| totals.fx_law_oid == FxLawId::PeriodEndItemRevaluation.oid())
-        || proposal
-            .extensions
-            .iter()
-            .any(|(tag, _)| *tag == FX_REVALUATION_EXTENSION)
+        .is_some_and(|totals| totals.fx_law_oid == FxLawId::PeriodEndItemRevaluation.oid())
+}
+
+/// The exact undo of an item revaluation outside a single direct posting.
+pub(crate) fn unsupported_undo_batch() -> Refusal {
+    unsupported(
+        "the exact Reversal of an item revaluation reads every item it valued and posts on its own, outside a batch, draft or replacement pair; run `fa reverse <vid> --reason DataEntryError` by itself",
+    )
 }
 
 pub(crate) fn unsupported_batch() -> Refusal {

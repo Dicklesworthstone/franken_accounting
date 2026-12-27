@@ -681,3 +681,194 @@ fn allocated_receipt_releases_rounded_item_valuation_and_exact_undo_after_reopen
 fn allocated_payment_releases_rounded_item_valuation_and_exact_undo_after_reopen() {
     allocated_cash_workflow(true);
 }
+
+/// `fa fx revalue --allocate-open-items --yes` for the customer item at the
+/// end of `period`, using the closing rate `rate`.
+fn revalue_items(f: &AllocatedFixture, period: &str, rate: &str, key: &str) -> String {
+    let posted = ok(
+        &f.f.book,
+        &[
+            "fx",
+            "revalue",
+            "--period",
+            period,
+            "--account",
+            f.control(),
+            "--rate",
+            rate,
+            "--key",
+            key,
+            "--allocate-open-items",
+            "--evidence",
+            &f.f.evidence,
+            "--yes",
+        ],
+    );
+    text(data(&posted), "vid").to_string()
+}
+
+fn reverse_entry(f: &AllocatedFixture, vid: &str) -> (i32, Json) {
+    run(
+        &f.f.book,
+        &[
+            "reverse",
+            vid,
+            "--reason",
+            "DataEntryError",
+            "--evidence",
+            &f.f.evidence,
+            "--grant",
+            "read",
+            "--yes",
+        ],
+        None,
+    )
+}
+
+/// fa-pen1: the exact Reversal of an item revaluation returns the item to its
+/// recorded valuation from the revaluation's own Rate evidence, so the invoice
+/// it valued can then be reversed with no closing rate made up to zero it.
+#[test]
+fn a_revalued_invoice_is_undone_without_an_invented_rate() {
+    let f = AllocatedFixture::new(false);
+    let closing = f.f.closing_rate(12);
+    let rate = format!("D:{}", text(data(&closing), "oid"));
+    let revaluation = revalue_items(&f, PERIOD, &rate, "item-close");
+    let valued = f.stock("2026-01-31");
+    assert_eq!(net(&valued, "1200"), 11_000);
+    assert_eq!(net(&valued, "1290"), 1_000);
+    assert_eq!(net(&valued, "4700"), -1_000);
+
+    // The invoice cannot go while it carries the valuation.
+    let before = head(&f.f.book);
+    let (status, refused) = reverse_entry(&f, &f.target);
+    assert_ne!(status, 0, "{}", refused.render());
+    assert_eq!(head(&f.f.book), before);
+
+    let (status, undone) = reverse_entry(&f, &revaluation);
+    assert_eq!(status, 0, "{}", undone.render());
+    let undo_vid = text(data(&undone), "vid").to_string();
+    let undo = f.f.entry(&undo_vid);
+    let original = f.f.entry(&revaluation);
+    assert_eq!(undo.proposal.class, EntryClass::REVERSAL);
+    // Law 9 is read at schema minor 4 or later, by the kernel and by the
+    // independent verifier that `verify_atomic_fx_report` runs below.
+    assert!(
+        undo.proposal.schema_minor >= fa_model::entry::FX_ITEM_CARRYING_SCHEMA_MINOR,
+        "{}",
+        undo.proposal.schema_minor
+    );
+    assert!(
+        undo.proposal
+            .extensions
+            .iter()
+            .all(|(tag, _)| *tag != FX_REVALUATION_EXTENSION),
+        "the undo inherits its target's allocation instead of repeating it"
+    );
+    let (undo_totals, totals) = (
+        undo.proposal.base_totals.as_ref().unwrap(),
+        original.proposal.base_totals.as_ref().unwrap(),
+    );
+    assert_eq!(
+        undo_totals.fx_law_oid,
+        FxLawId::PeriodEndItemRevaluation.oid()
+    );
+    assert_eq!(
+        undo_totals.rate_doc_oids, totals.rate_doc_oids,
+        "the undo cites the revaluation's own closing rate"
+    );
+    assert_eq!(
+        undo.proposal.effective_date,
+        original.proposal.effective_date
+    );
+    for (restored, valued) in undo.proposal.legs.iter().zip(&original.proposal.legs) {
+        assert_eq!(restored.account_ref, valued.account_ref);
+        assert_eq!(restored.base_amount, valued.base_amount);
+        assert_eq!(restored.side, valued.side.flipped());
+    }
+    let restored = f.stock("2026-01-31");
+    assert_eq!(net(&restored, "1200"), 11_000);
+    assert_eq!(net(&restored, "1290"), 0);
+    assert_eq!(net(&restored, "4700"), 0);
+
+    // An undo is not undone again: the revaluation is posted afresh.
+    let before = head(&f.f.book);
+    let (status, refused) = reverse_entry(&f, &undo_vid);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(
+        text(data(&refused), "refusal_id"),
+        code::ITEM_REVALUATION_UNDO
+    );
+    assert_eq!(head(&f.f.book), before);
+
+    let (status, cleared) = reverse_entry(&f, &f.target);
+    assert_eq!(status, 0, "{}", cleared.render());
+    let cleared = f.stock("2026-01-31");
+    for account in ["1200", "1290", "4000", "4700"] {
+        assert_eq!(net(&cleared, account), 0, "{account}");
+    }
+    verify_atomic_fx_report(&f.f);
+}
+
+/// fa-pen1: once a receipt has changed the item, the revaluation is no longer
+/// undone exactly. The refusal names the receipt and offers the way that
+/// works: value the remaining item again at the next period end.
+#[test]
+fn a_receipt_after_an_item_revaluation_is_named_and_the_item_is_valued_again() {
+    let f = AllocatedFixture::new(false);
+    let closing = f.f.closing_rate(12);
+    let rate = format!("D:{}", text(data(&closing), "oid"));
+    let revaluation = revalue_items(&f, PERIOD, &rate, "item-close");
+    let receipt = f.cash(&f.cash_args(
+        "partial",
+        "33.33 EUR",
+        "43.33 USD",
+        "SettlementAllocatedCarrying",
+    ));
+    let receipt_vid = text(data(&receipt), "vid").to_string();
+
+    let before = head(&f.f.book);
+    let (status, refused) = reverse_entry(&f, &revaluation);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(head(&f.f.book), before);
+    let event = data(&refused);
+    assert_eq!(text(event, "refusal_id"), code::ITEM_REVALUATION_UNDO);
+    let refusal = event.get("refusal").unwrap();
+    assert!(
+        text(refusal, "what_failed").contains(&receipt_vid),
+        "{}",
+        refused.render()
+    );
+    let fix = refusal.get("fix").unwrap();
+    // The command needs a closing-rate document the operator chooses, so the
+    // fix names it as text with that slot open rather than as a runnable argv.
+    assert_eq!(fix.get("argv"), Some(&Json::Null), "{}", refused.render());
+    let advice = text(fix, "text");
+    assert!(
+        advice.contains("at a period end after FY2026-P01"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains(
+            "`fa fx revalue --period <later-period> --account 1200 \
+             --rate D:<closing-rate-oid> --key <key> --allocate-open-items --yes`"
+        ),
+        "{advice}"
+    );
+    assert!(
+        !advice.contains("fa reverse"),
+        "undoing the receipt would be a later effect too"
+    );
+
+    // Following the advice at February's end values the 66.67 EUR still open.
+    let february =
+        f.f.rate("closing-feb", "period_close", "2026-02-28", 13, "HalfEven");
+    revalue_items(
+        &f,
+        "FY2026-P02",
+        &format!("D:{}", text(data(&february), "oid")),
+        "item-close-feb",
+    );
+    let valued = f.stock("2026-02-28");
+    assert_eq!(net(&valued, "1200") + net(&valued, "1290"), 8_667);
+}

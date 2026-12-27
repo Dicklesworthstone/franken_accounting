@@ -1045,7 +1045,16 @@ pub(crate) fn admit_structure(
         .base_totals
         .as_ref()
         .is_some_and(|total| total.fx_law_oid == FxLawId::PeriodEndItemRevaluation.oid());
-    if item_basis != item_law {
+    // The exact Reversal of an item revaluation inherits its target's law and
+    // allocation (fa-pen1). The basis stays on the target and is never copied,
+    // so no reader takes the Reversal for a second revaluation.
+    if proposal.class == EntryClass::REVERSAL {
+        if item_basis {
+            return Err(fx_structure(
+                "a Reversal inherits its target's item-allocation basis and does not repeat it",
+            ));
+        }
+    } else if item_basis != item_law {
         return Err(fx_structure(
             "PeriodEndItemRevaluation and its immutable item-allocation basis are required together",
         ));
@@ -1099,9 +1108,20 @@ pub(crate) fn admit_structure(
         law,
         FxLawId::PeriodEndRevaluation | FxLawId::PeriodEndItemRevaluation
     ) && proposal.class != EntryClass::REVALUATION
+        && !(law == FxLawId::PeriodEndItemRevaluation && proposal.class == EntryClass::REVERSAL)
     {
         return Err(fx_structure(
             "FxLawId::PeriodEndRevaluation is only admissible on a Revaluation entry",
+        ));
+    }
+    // An item revaluation's law is read at schema minor 4 or later, as the
+    // independent verifier reads it; its exact Reversal keeps no extension
+    // that would raise the minor, so it is held to the same rule (fa-pen1).
+    if law == FxLawId::PeriodEndItemRevaluation
+        && proposal.schema_minor < fa_model::entry::FX_ITEM_CARRYING_SCHEMA_MINOR
+    {
+        return Err(fx_structure(
+            "PeriodEndItemRevaluation and its exact Reversal require schema minor 4 or later",
         ));
     }
     if law == FxLawId::YearEndCloseCarrying
@@ -1392,7 +1412,15 @@ fn verify_claim(
         ))));
     };
     let class = proposal.class.name().unwrap_or("unregistered");
-    if live && !law.admitted_classes.iter().any(|allowed| allowed == class) {
+    // The item law's row admits only Revaluation, and retained closures pin
+    // it. Its exact Reversal inherits the origin's row and is admitted only
+    // while fx_laws.toml carries the `[item_revaluation_reversal]` profile
+    // (fa-pen1), the same profile the independent verifier requires.
+    let item_undo = registry.item_revaluation_reversal
+        && claim.law == FxLawId::PeriodEndItemRevaluation
+        && proposal.class == EntryClass::REVERSAL
+        && inherited_origin.is_some();
+    if live && !item_undo && !law.admitted_classes.iter().any(|allowed| allowed == class) {
         return Ok(Err(fx_structure(format!(
             "FX law {} version {} does not admit entry class {class} for a new posting",
             claim.law.name(),
@@ -1609,7 +1637,11 @@ fn verify_claim(
                     "PeriodEndRevaluation entries carry no base_totals.residual",
                 )));
             }
-            if rate_docs.iter().any(|d| d.as_of != proposal.effective_date) {
+            // An exact Reversal keeps its origin's closing date and quote.
+            if rate_docs
+                .iter()
+                .any(|d| d.as_of != valuation.effective_date)
+            {
                 return Ok(Err(fx_structure(
                     "PeriodEndRevaluation requires rate document as_of == entry effective_date",
                 )));
@@ -1982,6 +2014,7 @@ fn verify_recorded<V: asupersync::fs::Vfs + Clone>(
                 | FxLawId::SettlementSpotCarrying
                 | FxLawId::YearEndCloseCarrying
                 | FxLawId::CarryingTransfer
+                | FxLawId::PeriodEndItemRevaluation
         )
     {
         let Some(target) = proposal

@@ -97,6 +97,7 @@ fn initial_item<V: Vfs + Clone>(
         valuation_routes_entry: None,
         valuation_routes_digest: None,
         latest_effective_date: entry.proposal.effective_date,
+        latest_effect: None,
     }))
 }
 

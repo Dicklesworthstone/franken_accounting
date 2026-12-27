@@ -336,6 +336,112 @@ pub fn remaining_revalued_carrying_relief(
     })
 }
 
+/// What one recorded effect on an open item is, for [`undo_item_revaluation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OracleItemEffectKind {
+    /// A PeriodEndItemRevaluation's share of the item.
+    Revaluation,
+    /// The exact undo of the item revaluation `undoes`.
+    RevaluationUndo { undoes: u128 },
+    /// Any other effect: an application, a release, or the undo of one.
+    Other,
+}
+
+/// One recorded effect on an open item: the entry that made it and the
+/// item's carrying value right after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OracleItemEffect {
+    pub entry: u128,
+    pub kind: OracleItemEffectKind,
+    pub after: OracleRevaluedCarrying,
+}
+
+/// Why the undo of an item revaluation is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OracleItemUndoRefusal {
+    /// The entry is itself an undo, and an undo is final.
+    UndoOfUndo,
+    /// The revaluation was undone already.
+    AlreadyUndone,
+    /// This entry is the latest effect on an item the revaluation valued.
+    LaterEffect(u128),
+    /// No item records the entry as an item revaluation.
+    NotAnItemRevaluation,
+}
+
+/// The exact undo of a PeriodEndItemRevaluation (law 9, fa-pen1).
+///
+/// `items` is each open item's booked state and its recorded effects, oldest
+/// first, in the revaluation's item order. A revaluation that was undone
+/// leaves an item's live history together with its undo, so the revaluation
+/// before it is the latest effect again; an application and its undo both
+/// stay. The undo of `target` is admitted only while `target` is the latest
+/// live effect on every item it valued. Otherwise the first such item's
+/// latest live effect is named. An admitted undo restores each item it valued
+/// to the state before it: the previous live effect's, or the booked state.
+/// Every other item keeps its state. Dates and period law are not judged
+/// here.
+///
+/// The result is each item's state after the undo, in the order given.
+pub fn undo_item_revaluation(
+    items: &[(OracleRevaluedCarrying, Vec<OracleItemEffect>)],
+    target: u128,
+) -> Result<Vec<OracleRevaluedCarrying>, OracleItemUndoRefusal> {
+    let undone_in = |effects: &[OracleItemEffect]| -> Vec<u128> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect.kind {
+                OracleItemEffectKind::RevaluationUndo { undoes } => Some(undoes),
+                _ => None,
+            })
+            .collect()
+    };
+    for (_, effects) in items {
+        if effects.iter().any(|effect| {
+            effect.entry == target
+                && matches!(effect.kind, OracleItemEffectKind::RevaluationUndo { .. })
+        }) {
+            return Err(OracleItemUndoRefusal::UndoOfUndo);
+        }
+        if undone_in(effects).contains(&target) {
+            return Err(OracleItemUndoRefusal::AlreadyUndone);
+        }
+    }
+    let mut valued = false;
+    let mut after = Vec::with_capacity(items.len());
+    for (booked, effects) in items {
+        let undone = undone_in(effects);
+        let live: Vec<&OracleItemEffect> = effects
+            .iter()
+            .filter(|effect| {
+                !matches!(effect.kind, OracleItemEffectKind::RevaluationUndo { .. })
+                    && !undone.contains(&effect.entry)
+            })
+            .collect();
+        let latest = live.last().map_or(*booked, |effect| effect.after);
+        let Some(at) = live.iter().position(|effect| effect.entry == target) else {
+            after.push(latest);
+            continue;
+        };
+        if live[at].kind != OracleItemEffectKind::Revaluation {
+            return Err(OracleItemUndoRefusal::NotAnItemRevaluation);
+        }
+        if let Some(later) = live.last().filter(|effect| effect.entry != target) {
+            return Err(OracleItemUndoRefusal::LaterEffect(later.entry));
+        }
+        valued = true;
+        after.push(match at.checked_sub(1) {
+            Some(before) => live[before].after,
+            None => *booked,
+        });
+    }
+    if valued {
+        Ok(after)
+    } else {
+        Err(OracleItemUndoRefusal::NotAnItemRevaluation)
+    }
+}
+
 /// Independently value an entry's legs per legal entity and foreign unit,
 /// checking native balance and absorbing any rounding residual within its
 /// entity and within the law's exact bound (`FA-INV-01.base`,
@@ -1244,6 +1350,66 @@ mod carrying_tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn an_item_revaluation_is_undone_newest_first_and_only_while_it_is_the_latest_effect() {
+        use OracleItemEffectKind::{Other, Revaluation, RevaluationUndo};
+        use OracleItemUndoRefusal::{AlreadyUndone, LaterEffect, NotAnItemRevaluation, UndoOfUndo};
+        let state = |native, historical_base, carrying_base| OracleRevaluedCarrying {
+            native,
+            historical_base,
+            carrying_base,
+        };
+        let effect = |entry, kind, after| OracleItemEffect { entry, kind, after };
+        let (booked, march, april) = (state(3, 10, 10), state(3, 10, 13), state(3, 10, 9));
+        let untouched = (state(5, 17, 17), vec![]);
+        let both = vec![effect(1, Revaluation, march), effect(2, Revaluation, april)];
+        let items = [(booked, both.clone()), untouched.clone()];
+
+        // March is no longer the latest effect: April is named.
+        assert_eq!(undo_item_revaluation(&items, 1), Err(LaterEffect(2)));
+        // April's undo restores March's state; the other item keeps its own.
+        assert_eq!(
+            undo_item_revaluation(&items, 2),
+            Ok(vec![march, untouched.0])
+        );
+
+        // Once April is undone (entry 3), March is the latest effect again and
+        // its undo restores the booked state. The undo itself is final, and
+        // April cannot be undone twice.
+        let mut undone = both;
+        undone.push(effect(3, RevaluationUndo { undoes: 2 }, march));
+        let items = [(booked, undone), untouched.clone()];
+        assert_eq!(
+            undo_item_revaluation(&items, 1),
+            Ok(vec![booked, untouched.0])
+        );
+        assert_eq!(undo_item_revaluation(&items, 3), Err(UndoOfUndo));
+        assert_eq!(undo_item_revaluation(&items, 2), Err(AlreadyUndone));
+
+        // A receipt and the receipt's own undo both stay effects on the item:
+        // the latest one is named.
+        let paid = vec![
+            effect(1, Revaluation, march),
+            effect(4, Other, state(2, 7, 9)),
+            effect(5, Other, march),
+        ];
+        assert_eq!(
+            undo_item_revaluation(&[(booked, paid)], 1),
+            Err(LaterEffect(5))
+        );
+
+        // Only an item revaluation is undone by this law.
+        let receipt = [(booked, vec![effect(4, Other, state(2, 7, 7))])];
+        assert_eq!(
+            undo_item_revaluation(&receipt, 4),
+            Err(NotAnItemRevaluation)
+        );
+        assert_eq!(
+            undo_item_revaluation(&[untouched], 1),
+            Err(NotAnItemRevaluation)
+        );
     }
 
     #[test]

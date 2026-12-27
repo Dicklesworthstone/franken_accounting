@@ -686,10 +686,13 @@ pub(super) fn verify_history(
             if claim.law == law_oid(9) {
                 let mut header = Reader::new(&records[index].1[..records[index].0]);
                 header.u16("entry.major")?;
-                if header.u16("entry.minor")? < 4 || envelope.class != 10 {
+                // Its exact Reversal is admitted only by the retained profile;
+                // the side-swap and item checks follow in the replay.
+                let undo = envelope.class == 4 && registry.item_revaluation_reversal;
+                if header.u16("entry.minor")? < 4 || envelope.class != 10 && !undo {
                     return Err(failed(
                         "functional_valuation",
-                        "PeriodEndItemRevaluation requires schema minor 4 and Revaluation class; corrections require a new source-bound cumulative adjustment",
+                        "PeriodEndItemRevaluation requires schema minor 4 and Revaluation class, or its exact Reversal under the retained item_revaluation_reversal profile; other corrections require a new source-bound cumulative adjustment",
                     ));
                 }
             }

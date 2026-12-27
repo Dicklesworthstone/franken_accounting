@@ -140,11 +140,17 @@ fn claims(journal: &Journal, known_at: CommitSeq) -> Outcome<RateClaims> {
                         "portable allocated settlement requires its complete immutable valuation-release basis",
                     )));
                 }
+                // The exact Reversal of an item revaluation inherits law 9
+                // without the basis (fa-pen1); the verifier replays it against
+                // the retained `[item_revaluation_reversal]` profile.
                 if FxLawId::from_oid(&base.fx_law_oid) == Some(FxLawId::PeriodEndItemRevaluation)
-                    && proposal.class != fa_model::EntryClass::REVALUATION
+                    && !matches!(
+                        proposal.class,
+                        fa_model::EntryClass::REVALUATION | fa_model::EntryClass::REVERSAL
+                    )
                 {
                     return Ok(Err(refused(
-                        "portable PeriodEndItemRevaluation admits only its source-bound Revaluation class",
+                        "portable PeriodEndItemRevaluation admits only its source-bound Revaluation and that Revaluation's exact Reversal",
                     )));
                 }
                 if matches!(
@@ -623,30 +629,37 @@ mod tests {
                     .is_err()
             );
         }
-        for class in [
-            EntryClass::REVALUATION,
-            EntryClass::ORIGINAL,
-            EntryClass::REVERSAL,
-        ] {
+        for class in [EntryClass::REVALUATION, EntryClass::ORIGINAL] {
             let mut proposal = proposal(true, FxLawId::PeriodEndItemRevaluation);
             proposal.extensions.clear();
             proposal.class = class;
-            if class == EntryClass::REVERSAL {
-                proposal.supersession.push(Supersession {
-                    target: EntryRef {
-                        vid: VId(10),
-                        entry_digest: [10; 32],
-                    },
-                    kind: SupersessionKind::Reverses,
-                    reason_code: 1,
-                });
-            }
             assert!(
                 rate_oids(&journal(proposal, true), CommitSeq(3))
                     .unwrap()
                     .is_err()
             );
         }
+        // The Reversal of an item revaluation inherits law 9 without the
+        // basis (fa-pen1), as the aggregate law's Reversal does. Whether it is
+        // the exact undo is the verifier's replay to judge (fa-verify
+        // `an_exact_reversal_of_the_latest_item_revaluation_verifies_and_a_forged_share_does_not`),
+        // not this export check.
+        let mut reversal = proposal(true, FxLawId::PeriodEndItemRevaluation);
+        reversal.extensions.clear();
+        reversal.class = EntryClass::REVERSAL;
+        reversal.supersession.push(Supersession {
+            target: EntryRef {
+                vid: VId(10),
+                entry_digest: [10; 32],
+            },
+            kind: SupersessionKind::Reverses,
+            reason_code: 1,
+        });
+        assert!(
+            rate_oids(&journal(reversal, true), CommitSeq(3))
+                .unwrap()
+                .is_ok()
+        );
         let mut settlement = proposal(false, FxLawId::SettlementAllocatedCarrying);
         settlement.extensions.clear();
         settlement.class = EntryClass::ORIGINAL;

@@ -66,6 +66,8 @@ pub(super) struct CheckedCarrying {
     allocations: BTreeSet<usize>,
     releases: BTreeMap<usize, Vec<ReleaseCoverage>>,
     carrying_transfers: BTreeMap<usize, CarryingTransferValuationCoverage>,
+    /// Checked exact undos of item revaluations, by their revaluation.
+    item_undos: BTreeMap<usize, usize>,
 }
 
 impl CheckedCarrying {
@@ -105,6 +107,17 @@ impl CheckedCarrying {
                 ));
             }
             return Ok(());
+        }
+        // An exact undo mirrors its revaluation's checked route pairs, so it
+        // covers the accounts that revaluation covered (fa-pen1).
+        if let Some(&revaluation) = self.item_undos.get(&index) {
+            return if self.allocations.contains(&revaluation) {
+                Ok(())
+            } else {
+                Err(invalid(
+                    "an item revaluation's undo has no checked revaluation",
+                ))
+            };
         }
         let releases = self.releases.get(&index).ok_or_else(|| {
             invalid("dedicated valuation history contains an unrelated or unchecked adjustment")
@@ -208,8 +221,24 @@ struct Carrying {
     base: i128,
     valuation: i128,
     allocated: Option<AllocationRoute>,
+    /// An item revaluation has valued the item, even one since undone. A
+    /// reversal of its source is then dated on or after its latest effect,
+    /// as the kernel requires of every item a revaluation allocated.
+    revalued: bool,
     source_hash: crate::blake3::Hasher,
     latest_effective: i32,
+    /// The entry that last changed the item, `None` while it stands as
+    /// recorded; an item revaluation is undone only while it is this entry.
+    latest_effect: Option<usize>,
+}
+/// An item's valuation before an item revaluation changed it, which that
+/// revaluation's exact Reversal restores (fa-pen1).
+#[derive(Clone, Copy)]
+struct PriorValuation {
+    valuation: i128,
+    allocated: Option<AllocationRoute>,
+    latest_effective: i32,
+    latest_effect: Option<usize>,
 }
 struct History<'a> {
     spec: &'a BookParameters,
@@ -416,12 +445,14 @@ impl History<'_> {
             base,
             valuation: 0,
             allocated: None,
+            revalued: false,
             source_hash: source_hasher(
                 infos[&source].identity,
                 self.envelopes[source].record_digest,
                 ordinal,
             ),
             latest_effective: effective(&self.envelopes[source])?,
+            latest_effect: None,
         })
     }
 
@@ -1016,6 +1047,8 @@ pub(super) fn verify(
         }
     }
     let mut effects: BTreeMap<usize, Vec<Effect>> = BTreeMap::new();
+    // Each item revaluation's closing date and the valuations it replaced.
+    let mut revalued: BTreeMap<usize, (i32, Vec<(Target, PriorValuation)>)> = BTreeMap::new();
     let mut live = BTreeSet::new();
     let mut postings = BTreeMap::<u128, BTreeSet<(u64, usize)>>::new();
     let mut routes = BTreeMap::<u128, (u128, u128)>::new();
@@ -1029,6 +1062,7 @@ pub(super) fn verify(
         let fresh = history.fresh_publication_targets(group, &components, &routes)?;
         let mut impacts: BTreeMap<Target, Vec<(usize, Effect)>> = BTreeMap::new();
         let mut allocations = Vec::new();
+        let mut item_undos = Vec::new();
         let mut release_coverage = BTreeMap::new();
         let mut ct_coverage = BTreeMap::new();
         let mut ct_dest_inits: Vec<(Target, Carrying)> = Vec::new();
@@ -1040,10 +1074,25 @@ pub(super) fn verify(
                 allocations.push((index, update));
             }
             let current = if let Some(&parent) = parents.get(&index) {
+                if revalued.contains_key(&parent) {
+                    if group.len() != 1 {
+                        return Err(invalid(
+                            "an item revaluation's reversal is published on its own",
+                        ));
+                    }
+                    item_undos.push((index, parent));
+                } else if envelopes[parent].class == 4
+                    && parsed[&parent]
+                        .base
+                        .as_ref()
+                        .is_some_and(|claim| claim.law == law_oid(9))
+                {
+                    return Err(invalid("an item revaluation's undo is not reversed again"));
+                }
                 // Reversing a source cannot leave valuation behind, even if
                 // this is the final record and no later report reprices it.
                 for (_, state) in targets.range((parent, 0)..=(parent, u16::MAX)) {
-                    if state.allocated.is_some()
+                    if (state.allocated.is_some() || state.revalued)
                         && (state.valuation != state.original_valuation
                             || effective(&envelopes[index])? < state.latest_effective)
                     {
@@ -1287,12 +1336,14 @@ pub(super) fn verify(
                     base: expected_hist,
                     valuation: expected_val,
                     allocated: dst_alloc_route,
+                    revalued: false,
                     source_hash: source_hasher(
                         infos[&index].identity,
                         envelopes[index].record_digest,
                         1,
                     ),
                     latest_effective: entry_day,
+                    latest_effect: None,
                 };
                 ct_dest_inits.push(((index, 1), dest_state));
                 vec![Effect {
@@ -1402,6 +1453,7 @@ pub(super) fn verify(
                 state.base = sub(state.base, effect.base)?;
                 state.valuation = sub(state.valuation, effect.valuation)?;
                 state.latest_effective = state.latest_effective.max(effective(&envelopes[index])?);
+                state.latest_effect = Some(index);
                 bind_effect(state, index, envelopes, infos);
             }
             check_state(state)?;
@@ -1414,14 +1466,65 @@ pub(super) fn verify(
                     slot.insert(history.initial(update.target, infos)?)
                 }
             };
+            let (_, priors) = revalued
+                .entry(index)
+                .or_insert_with(|| (update.date, Vec::new()));
+            priors.push((
+                update.target,
+                PriorValuation {
+                    valuation: state.valuation,
+                    allocated: state.allocated,
+                    latest_effective: state.latest_effective,
+                    latest_effect: state.latest_effect,
+                },
+            ));
             state.valuation = update.valuation;
             state.allocated = Some(update.route);
+            state.revalued = true;
             state.latest_effective = update.date;
+            state.latest_effect = Some(index);
             bind_effect(state, index, envelopes, infos);
             check_state(state)?;
             checked.record(update.target, seq, state);
             checked.allocations.insert(index);
             affected_sources.insert(update.target.0);
+        }
+        // The exact undo of an item revaluation returns each item it valued
+        // to the valuation, route and chronology it had before, and only
+        // while that revaluation is still the item's latest effect.
+        for (index, parent) in item_undos {
+            let (date, priors) = &revalued[&parent];
+            if effective(&envelopes[index])? < *date {
+                return Err(invalid(
+                    "an item revaluation's reversal precedes its closing date",
+                ));
+            }
+            for (target, prior) in priors {
+                let state = targets.get_mut(target).expect("allocated target");
+                if state.latest_effect != Some(parent) {
+                    return Err(invalid(
+                        "an item revaluation's reversal follows a later effect on the item",
+                    ));
+                }
+                state.valuation = prior.valuation;
+                state.allocated = prior.allocated;
+                // The floor is still the revaluation's own date. An undo on
+                // it returns the prior floor; one dated later leaves the
+                // valuation standing until its date, which becomes the floor,
+                // as the kernel requires.
+                let undone_on = effective(&envelopes[index])?;
+                state.latest_effective = if undone_on > state.latest_effective {
+                    undone_on
+                } else {
+                    prior.latest_effective
+                };
+                state.latest_effect = prior.latest_effect;
+                bind_effect(state, index, envelopes, infos);
+                check_state(state)?;
+                checked.record(*target, seq, state);
+                checked.item_undos.insert(index, parent);
+                affected_sources.insert(target.0);
+            }
         }
         for (dest_target, dest_state) in ct_dest_inits {
             checked.record(dest_target, seq, &dest_state);

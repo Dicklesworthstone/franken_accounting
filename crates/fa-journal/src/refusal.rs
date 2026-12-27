@@ -653,6 +653,10 @@ pub mod code {
     /// depreciation, or out-of-order lifecycle reversal (plan §6.3, §8.5;
     /// bead fa-r8zg.40).
     pub const ASSET_LIFECYCLE: &str = "FA-REF-219";
+    /// The exact Reversal of a PeriodEndItemRevaluation whose item a later
+    /// entry changed, a reversal of that undo, or an undo dated before the
+    /// revaluation (plan §5.2, §6.4; bead fa-pen1).
+    pub const ITEM_REVALUATION_UNDO: &str = "FA-REF-221";
     /// A leg in another currency carries no value in the book's own currency,
     /// so no functional report and no year-end close could read the entry
     /// (plan §5.2; bead fa-r8zg.32).

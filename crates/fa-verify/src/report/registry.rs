@@ -1211,6 +1211,9 @@ pub(super) struct FunctionalRegistry {
     /// The exact retained extension-42 profile, independently interpreted.
     /// Its absence preserves legacy carrying-settlement closures.
     pub settlement_terms: bool,
+    /// The exact retained `[item_revaluation_reversal]` profile (fa-pen1).
+    /// Its absence keeps law 9 Revaluation-only, as older closures retain it.
+    pub item_revaluation_reversal: bool,
 }
 
 /// Add an independently encoded additive row to the retained legacy fixture.
@@ -1423,10 +1426,30 @@ fn settlement_terms_profile(doc: &Document) -> Result<bool, ReportError> {
     Ok(true)
 }
 
+/// The exact Reversal of a PeriodEndItemRevaluation while it is still the
+/// latest effect on every item it valued, restoring each item's preceding
+/// valuation (fa-pen1). Any other content is unsupported, not reinterpreted.
+fn item_revaluation_reversal_profile(doc: &Document) -> Result<bool, ReportError> {
+    let Some(profile) = doc.tables.get("item_revaluation_reversal") else {
+        return Ok(false);
+    };
+    if profile.len() != 5
+        || integer(profile, "version")? != 1
+        || integer(profile, "law")? != 9
+        || string(profile, "class")? != "Reversal"
+        || string(profile, "scope")? != "latest_item_effect"
+        || string(profile, "restores")? != "prior_valuation"
+    {
+        return Err(invalid("unsupported item revaluation reversal profile"));
+    }
+    Ok(true)
+}
+
 fn functional_laws(doc: &Document) -> Result<(), ReportError> {
     let terms = settlement_terms_profile(doc)?;
+    let item_undo = item_revaluation_reversal_profile(doc)?;
     if doc.root.len() != 4
-        || doc.named_tables != usize::from(terms)
+        || doc.named_tables != usize::from(terms) + usize::from(item_undo)
         || doc.arrays.len() != 2
         || string(&doc.root, "ad_hoc_rate_admission")? != "forbidden"
         || string(&doc.root, "residual_bound_law")?
@@ -1693,6 +1716,12 @@ pub(super) fn verify_functional(
         .iter()
         .any(|row| matches!(row.get("id"), Some(Value::Int(12))));
     definitions.settlement_terms = settlement_terms_profile(&docs[4])?;
+    definitions.item_revaluation_reversal = item_revaluation_reversal_profile(&docs[4])?;
+    if definitions.item_revaluation_reversal && !definitions.item_revaluation {
+        return Err(invalid(
+            "the item revaluation reversal profile requires PeriodEndItemRevaluation",
+        ));
+    }
     Ok(definitions)
 }
 
@@ -1733,6 +1762,7 @@ fn functional_definitions(doc: &Document) -> Result<FunctionalRegistry, ReportEr
         allocated_carrying: false,
         carrying_transfer: false,
         settlement_terms: false,
+        item_revaluation_reversal: false,
     })
 }
 

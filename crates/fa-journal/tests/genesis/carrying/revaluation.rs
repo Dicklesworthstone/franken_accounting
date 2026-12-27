@@ -7,7 +7,8 @@ use fa_journal::chart::{
 };
 use fa_journal::revaluation::{FxRevaluationRequest, prepare_fx_revaluation};
 use fa_reference::fx::{
-    OracleRevaluedCarrying, allocate_revalued_carrying, remaining_revalued_carrying_relief,
+    OracleItemEffect, OracleItemEffectKind, OracleItemUndoRefusal, OracleRevaluedCarrying,
+    allocate_revalued_carrying, remaining_revalued_carrying_relief, undo_item_revaluation,
 };
 use fgdb_types::CommitSeq;
 
@@ -1962,4 +1963,309 @@ fn allocated_reapplication_rechecks_native_capacity_and_latest_effective_date() 
         assert_leg_projections(&f.f.h);
         f.f.verify();
     }
+}
+
+/// The exact Reversal of an item revaluation, as `fa reverse` builds it: the
+/// legs mirrored, the law and Rate evidence inherited, and the source basis
+/// left on the revaluation it undoes (fa-pen1).
+fn item_undo(f: &RevaluedFixture, revaluation: EntryRef, key: &[u8]) -> EntryPayload {
+    let (entry, _) = read_entry(&f.f.h.db, revaluation.vid).unwrap().unwrap();
+    let mut reversal = undo(&entry.proposal, revaluation, key);
+    reversal
+        .extensions
+        .retain(|(tag, _)| *tag != fa_model::entry::FX_REVALUATION_EXTENSION);
+    reversal
+}
+
+#[test]
+fn the_latest_allocated_revaluation_reverses_exactly_and_frees_its_items() {
+    let mut f = RevaluedFixture::new(Side::Debit, &[(3, 10), (5, 17)]);
+    let (first, second) = (f.targets[0], f.targets[1]);
+    let recorded = [f.position(first, None), f.position(second, None)];
+    let march = f.revaluation(13, 3, 3, true).unwrap();
+    let march = f
+        .post_revaluation(march, b"undo-march-valuation")
+        .entry_ref();
+    let after_march = [f.position(first, None), f.position(second, None)];
+    assert_ne!(after_march, recorded);
+    let april = f.revaluation(3, 1, 4, true).unwrap();
+    let april = f
+        .post_revaluation(april, b"undo-april-valuation")
+        .entry_ref();
+    let after_april = [f.position(first, None), f.position(second, None)];
+    // Worked by hand, not read back from the kernel: booked 10 and 17;
+    // March 13/3 values 3 and 5 EUR at 13 and 21.67, HalfEven(34.67) = 35
+    // with the remainder to the second; April 3/1 values them at 9 and 15.
+    let base = |positions: &[OracleRevaluedCarrying]| {
+        positions
+            .iter()
+            .map(|position| position.carrying_base)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(base(&recorded), [10, 17]);
+    assert_eq!(base(&after_march), [13, 22]);
+    assert_eq!(base(&after_april), [9, 15]);
+
+    // The reference model's undo law (fa-reference) judges the same recorded
+    // histories: each item as booked, then March's share, then April's.
+    let revalued = |i: usize| {
+        (
+            recorded[i],
+            vec![
+                OracleItemEffect {
+                    entry: march.vid.0,
+                    kind: OracleItemEffectKind::Revaluation,
+                    after: after_march[i],
+                },
+                OracleItemEffect {
+                    entry: april.vid.0,
+                    kind: OracleItemEffectKind::Revaluation,
+                    after: after_april[i],
+                },
+            ],
+        )
+    };
+    let mut items = [revalued(0), revalued(1)];
+    let undone_by = |items: &mut [(OracleRevaluedCarrying, Vec<OracleItemEffect>)],
+                     undo: EntryRef,
+                     undoes: EntryRef,
+                     now: [OracleRevaluedCarrying; 2]| {
+        for (item, after) in items.iter_mut().zip(now) {
+            item.1.push(OracleItemEffect {
+                entry: undo.vid.0,
+                kind: OracleItemEffectKind::RevaluationUndo {
+                    undoes: undoes.vid.0,
+                },
+                after,
+            });
+        }
+    };
+    assert_eq!(
+        undo_item_revaluation(&items, march.vid.0),
+        Err(OracleItemUndoRefusal::LaterEffect(april.vid.0))
+    );
+
+    // March is no longer the latest effect on its items: the refusal names
+    // April and the command that undoes it, and nothing is published.
+    let refusal =
+        f.f.h
+            .post(request(item_undo(&f, march, b"undo-march-early")))
+            .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-221", "{refusal:?}");
+    let named = format!("fa reverse {:032x} --reason DataEntryError", april.vid.0);
+    assert!(refusal.fix.contains(&named), "{refusal:?}");
+
+    // Undone newest first, each revaluation restores exactly the carrying
+    // values it found, with no Rate document of its own, as the reference
+    // law says.
+    let undo_april =
+        f.f.h
+            .post(request(item_undo(&f, april, b"undo-april")))
+            .unwrap()
+            .entry_ref();
+    let now = [f.position(first, None), f.position(second, None)];
+    assert_eq!(now, after_march);
+    assert_eq!(undo_item_revaluation(&items, april.vid.0), Ok(now.to_vec()));
+    undone_by(&mut items, undo_april, april, now);
+    let undone =
+        f.f.h
+            .post(request(item_undo(&f, march, b"undo-march")))
+            .unwrap()
+            .entry_ref();
+    let now = [f.position(first, None), f.position(second, None)];
+    assert_eq!(now, recorded);
+    assert_eq!(undo_item_revaluation(&items, march.vid.0), Ok(now.to_vec()));
+    undone_by(&mut items, undone, march, now);
+    assert_eq!(
+        undo_item_revaluation(&items, undone.vid.0),
+        Err(OracleItemUndoRefusal::UndoOfUndo)
+    );
+    for account in [f.valuation, f.unrealized] {
+        assert_eq!(f.functional_net(account), 0);
+    }
+
+    // An undo is final: reversing it is refused with the same code, and the
+    // way out is a new revaluation.
+    let (undo_entry, _) = read_entry(&f.f.h.db, undone.vid).unwrap().unwrap();
+    let refusal =
+        f.f.h
+            .post(request(undo(
+                &undo_entry.proposal,
+                undone,
+                b"undo-the-undo",
+            )))
+            .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-221", "{refusal:?}");
+    assert!(refusal.fix.contains("fa fx revalue"), "{refusal:?}");
+
+    // The items are free again: the first invoice reverses on its own date,
+    // and the source revalues from its recorded carrying values.
+    let (invoice, _) = read_entry(&f.f.h.db, first.vid).unwrap().unwrap();
+    f.f.h
+        .post(request(undo(
+            &invoice.proposal,
+            first,
+            b"undo-first-invoice",
+        )))
+        .unwrap();
+    let again = f.revaluation(7, 2, 3, true).unwrap();
+    assert_eq!(again.prior_adjustment_net().mantissa, 0);
+    f.post_revaluation(again, b"march-valuation-again");
+    f.f.verify();
+}
+
+/// An undo dated after the revaluation's closing date leaves the valuation
+/// standing until then, so an effect on the item dated before the undo would
+/// meet a valuation the journal says it no longer has. The undo's date is the
+/// item's floor; an undo on the closing date leaves no such day (above).
+#[test]
+fn a_late_item_revaluation_undo_dates_the_next_effect_on_the_item() {
+    let mut f = RevaluedFixture::new(Side::Debit, &[(3, 10)]);
+    let target = f.targets[0];
+    let booked = f.position(target, None);
+    let march = f.revaluation(13, 3, 3, true).unwrap();
+    let march = f.post_revaluation(march, b"late-undo-march").entry_ref();
+    let mut late = item_undo(&f, march, b"late-undo");
+    late.effective_date = day(4, 10);
+    late.effective_period = None;
+    f.f.h.post(request(late)).unwrap();
+    assert_eq!(f.position(target, None), booked);
+
+    // Planted: before this fix the undo returned the invoice's own date as
+    // the floor, and this reversal was admitted.
+    let (invoice, _) = read_entry(&f.f.h.db, target.vid).unwrap().unwrap();
+    let head = f.f.h.db.frontier().unwrap();
+    let early = undo(&invoice.proposal, target, b"late-undo-invoice-early");
+    assert_eq!(early.effective_date, day(3, 15));
+    let refusal = f.f.h.post(request(early)).unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-071", "{refusal:?}");
+    assert!(
+        refusal.message.contains("dated 2026-04-10") && refusal.message.contains("2026-03-15"),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.fix, "date the reversal on or after 2026-04-10");
+    assert_eq!(f.f.h.db.frontier().unwrap(), head);
+
+    let mut on_time = undo(&invoice.proposal, target, b"late-undo-invoice");
+    on_time.effective_date = day(4, 10);
+    on_time.effective_period = None;
+    f.f.h.post(request(on_time)).unwrap();
+    f.f.verify();
+}
+
+/// A revaluation that left one item unchanged still valued it: once that
+/// item's invoice is reversed, the reversal is a later effect, and the undo
+/// is refused with the item undo code, naming it.
+#[test]
+fn an_item_left_unchanged_and_then_reversed_blocks_the_undo_by_name() {
+    // 3 EUR at 10 USD and 5 EUR at 10 USD, revalued at 10/3: 10 (unchanged)
+    // and 17 (HalfEven 26.67 = 27, the remainder to the second item).
+    let mut f = RevaluedFixture::new(Side::Debit, &[(3, 10), (5, 10)]);
+    let (unchanged, changed) = (f.targets[0], f.targets[1]);
+    let march = f.revaluation(10, 3, 3, true).unwrap();
+    let march = f
+        .post_revaluation(march, b"unchanged-item-march")
+        .entry_ref();
+    assert_eq!(f.position(unchanged, None).carrying_base, 10);
+    assert_eq!(f.position(changed, None).carrying_base, 17);
+
+    let (invoice, _) = read_entry(&f.f.h.db, unchanged.vid).unwrap().unwrap();
+    let mut reversed = undo(&invoice.proposal, unchanged, b"unchanged-item-reversed");
+    reversed.effective_date = day(4, 1);
+    reversed.effective_period = None;
+    let reversed = f.f.h.post(request(reversed)).unwrap().entry_ref();
+
+    // Planted: before this fix the undo stopped at the reversed item with
+    // the generic FA-REF-071 "the target open item is reversed".
+    let head = f.f.h.db.frontier().unwrap();
+    let refusal =
+        f.f.h
+            .post(request(item_undo(&f, march, b"undo-after-item-reversed")))
+            .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-221", "{refusal:?}");
+    assert!(
+        refusal
+            .message
+            .contains(&format!("{:032x}", reversed.vid.0)),
+        "{refusal:?}"
+    );
+    assert!(refusal.fix.contains("fa fx revalue"), "{refusal:?}");
+    assert_eq!(f.f.h.db.frontier().unwrap(), head);
+    assert_eq!(f.position(changed, None).carrying_base, 17);
+    f.f.verify();
+}
+
+#[test]
+fn a_revaluation_with_a_later_item_effect_names_it_and_is_not_reversed() {
+    let mut f = RevaluedFixture::new(Side::Debit, &[(3, 10)]);
+    let target = f.targets[0];
+    let booked = f.position(target, None);
+    let march = f.revaluation(13, 3, 3, true).unwrap();
+    let march = f
+        .post_revaluation(march, b"settled-march-valuation")
+        .entry_ref();
+    let revalued = f.position(target, None);
+    let applied = f
+        .prepare(target, 1, day(4, 15), b"settled-after-valuation")
+        .unwrap()
+        .into_proposal();
+    let receipt = f.f.h.post(request(applied.clone())).unwrap().entry_ref();
+    let settled = f.position(target, None);
+    let effect = |entry: EntryRef, kind, after| OracleItemEffect {
+        entry: entry.vid.0,
+        kind,
+        after,
+    };
+    let mut history = vec![
+        effect(march, OracleItemEffectKind::Revaluation, revalued),
+        effect(receipt, OracleItemEffectKind::Other, settled),
+    ];
+    assert_eq!(
+        undo_item_revaluation(&[(booked, history.clone())], march.vid.0),
+        Err(OracleItemUndoRefusal::LaterEffect(receipt.vid.0))
+    );
+
+    // The receipt relieved part of the revalued carrying value, so undoing
+    // the revaluation would leave that relief computed from a valuation the
+    // item no longer has. The refusal names the receipt and nothing posts.
+    let attempt = item_undo(&f, march, b"undo-after-receipt");
+    let refusal = f.f.h.post(request(attempt.clone())).unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-221", "{refusal:?}");
+    assert!(
+        refusal.message.contains(&format!("{:032x}", receipt.vid.0)),
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.fix.contains("fa fx revalue") && !refusal.fix.contains("fa reverse"),
+        "{refusal:?}"
+    );
+    assert_eq!(f.position(target, None), settled);
+
+    // Undoing the receipt does not reopen the revaluation: the undo is an
+    // effect on the item too.
+    let mut undone = undo(&applied, receipt, b"settled-receipt-undo");
+    undone.effective_date = day(4, 16);
+    let undone = f.f.h.post(request(undone)).unwrap().entry_ref();
+    history.push(effect(
+        undone,
+        OracleItemEffectKind::Other,
+        f.position(target, None),
+    ));
+    assert_eq!(
+        undo_item_revaluation(&[(booked, history)], march.vid.0),
+        Err(OracleItemUndoRefusal::LaterEffect(undone.vid.0))
+    );
+    let refusal = f.f.h.post(request(attempt)).unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-221", "{refusal:?}");
+    assert!(
+        refusal.message.contains(&format!("{:032x}", undone.vid.0)),
+        "{refusal:?}"
+    );
+
+    // The way out the refusal names: value the item again at the next
+    // period end, from the journal (3 EUR at 3 USD).
+    let april = f.revaluation(3, 1, 4, true).unwrap();
+    f.post_revaluation(april, b"settled-april-valuation");
+    assert_eq!(f.position(target, None).carrying_base, 9);
+    f.f.verify();
 }

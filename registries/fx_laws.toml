@@ -25,6 +25,20 @@ layout = "cash_fx_differences_paired"
 receipt_equation = "quote=cash+discount+writeoff+bank_charge"
 payment_equation = "quote=cash+discount+writeoff-bank_charge"
 
+# Presence of this exact retained profile admits the exact Reversal of a
+# PeriodEndItemRevaluation (law 9) while it is still the latest effect on every
+# item it valued (fa-pen1). The Reversal inherits its target's law, Rate
+# evidence and item allocation, cites no new quote, and returns each item to
+# the valuation, route and chronology it had before. Law 9's own row stays
+# Revaluation-only, as closures without this profile retain it. The aggregate
+# PeriodEndRevaluation (law 2) has no such profile and is never reversed.
+[item_revaluation_reversal]
+version = 1
+law = 9
+class = "Reversal"
+scope = "latest_item_effect"
+restores = "prior_valuation"
+
 [[law]]
 id = 1
 version = 1

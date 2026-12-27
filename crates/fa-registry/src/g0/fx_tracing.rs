@@ -337,6 +337,11 @@ pub struct FxLaws {
     pub realized_fx_mode: String,
     pub laws: Vec<FxLawRow>,
     pub application_difference_kinds: Vec<ApplicationDifferenceKindRow>,
+    /// The `[item_revaluation_reversal]` profile is present: the exact
+    /// Reversal of a PeriodEndItemRevaluation is admitted while it is the
+    /// latest effect on every item it valued (fa-pen1). Law 9's own row stays
+    /// Revaluation-only.
+    pub item_revaluation_reversal: bool,
 }
 
 impl FxLaws {
@@ -709,12 +714,40 @@ impl FxLaws {
             ));
         }
 
+        // Only the exact profile is understood; any other content is
+        // refused, not reinterpreted, as the independent verifier refuses it.
+        let item_revaluation_reversal = match doc.tables.get("item_revaluation_reversal") {
+            None => false,
+            Some(profile) => {
+                if profile.len() != 5
+                    || req_int(R, profile, "version")? != 1
+                    || req_int(R, profile, "law")? != 9
+                    || req_str(R, profile, "class")? != "Reversal"
+                    || req_str(R, profile, "scope")? != "latest_item_effect"
+                    || req_str(R, profile, "restores")? != "prior_valuation"
+                {
+                    return Err(invalid(
+                        R,
+                        "unsupported [item_revaluation_reversal] profile",
+                    ));
+                }
+                if !laws.iter().any(|law| law.id == 9) {
+                    return Err(invalid(
+                        R,
+                        "[item_revaluation_reversal] requires law 9 (PeriodEndItemRevaluation)",
+                    ));
+                }
+                true
+            }
+        };
+
         Ok(Self {
             ad_hoc_rate_admission,
             residual_bound_law,
             realized_fx_mode,
             laws,
             application_difference_kinds,
+            item_revaluation_reversal,
         })
     }
 

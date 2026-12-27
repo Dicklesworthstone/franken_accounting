@@ -81,6 +81,22 @@ pub struct CarryingOpenItem {
     /// Latest contributing application or undo date; a new application
     /// must not precede it and thereby change historical relief ordering.
     pub latest_effective_date: DateDay,
+    /// The entry that last changed the item's carrying components, or `None`
+    /// while it stands as recorded. An item revaluation is undone exactly only
+    /// while it is still this entry for every item it valued (fa-pen1).
+    pub latest_effect: Option<VId>,
+}
+
+/// An item's valuation before an item revaluation changed it, which that
+/// revaluation's exact Reversal restores (fa-pen1).
+#[derive(Clone, Copy)]
+struct PriorValuation {
+    valuation: Amount,
+    route: Option<crate::chart::FxRevaluationRoute>,
+    routes_entry: Option<VId>,
+    routes_digest: Option<[u8; 32]>,
+    latest_effective_date: DateDay,
+    latest_effect: Option<VId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -931,6 +947,8 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
     source_hash.update(&target.entry_digest);
     source_hash.update(&ordinal.to_le_bytes());
     let mut latest_effective_date = original.proposal.effective_date;
+    let mut latest_effect = None;
+    let mut revalued: BTreeMap<VId, PriorValuation> = BTreeMap::new();
     let mut effects: BTreeMap<VId, (i128, i128, i128)> = BTreeMap::new();
     let mut previous_effect_seq = None;
     let mut previous_effect_is_undo = false;
@@ -1031,6 +1049,17 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
                         route
                     }
                 };
+                revalued.insert(
+                    vid,
+                    PriorValuation {
+                        valuation: valuation_open_base,
+                        route: valuation_route,
+                        routes_entry: valuation_routes_entry,
+                        routes_digest: valuation_routes_digest,
+                        latest_effective_date,
+                        latest_effect,
+                    },
+                );
                 valuation_open_base = item
                     .target_base
                     .checked_sub(historical_open_base)
@@ -1040,6 +1069,7 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
                 valuation_routes_entry = Some(basis.routes_entry);
                 valuation_routes_digest = Some(basis.routes_digest);
                 latest_effective_date = basis.closing_date;
+                latest_effect = Some(vid);
                 source_hash.update(&seq.0.to_le_bytes());
                 source_hash.update(&vid.0.to_le_bytes());
                 source_hash.update(&entry.entry_digest);
@@ -1053,6 +1083,40 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
         }
         if entry.proposal.class == EntryClass::REVERSAL {
             for link in &entry.proposal.supersession {
+                // The exact undo of an item revaluation returns the item to
+                // the valuation, route and latest effect it had before, as if
+                // the pair were not there. Admission proved nothing followed,
+                // so the floor is still the revaluation's own date. An undo on
+                // that date leaves no day on which the valuation stood, and
+                // the floor returns too. An undo dated later leaves the
+                // valuation standing until then, so a later effect dated
+                // before the undo would meet it: the floor is the undo's date.
+                if link.kind == SupersessionKind::Reverses
+                    && let Some(prior) = revalued.get(&link.target.vid).copied()
+                {
+                    if latest_effect != Some(link.target.vid) {
+                        return Ok(Err(invalid(
+                            "an item revaluation's reversal follows a later effect on the item",
+                        )));
+                    }
+                    valuation_open_base = prior.valuation;
+                    valuation_route = prior.route;
+                    valuation_routes_entry = prior.routes_entry;
+                    valuation_routes_digest = prior.routes_digest;
+                    latest_effective_date = if entry.proposal.effective_date > latest_effective_date
+                    {
+                        entry.proposal.effective_date
+                    } else {
+                        prior.latest_effective_date
+                    };
+                    latest_effect = prior.latest_effect;
+                    open_base = historical_open_base
+                        .checked_add(valuation_open_base)
+                        .map_err(|error| KernelError::Corrupt(error.to_string()))?;
+                    source_hash.update(&seq.0.to_le_bytes());
+                    source_hash.update(&vid.0.to_le_bytes());
+                    source_hash.update(&entry.entry_digest);
+                }
                 if link.kind == SupersessionKind::Reverses
                     && let Some((native, base, valuation)) = effects.get(&link.target.vid)
                 {
@@ -1290,6 +1354,7 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
                 )));
             }
             latest_effective_date = latest_effective_date.max(entry.proposal.effective_date);
+            latest_effect = Some(vid);
             effects.insert(vid, effect);
             source_hash.update(&seq.0.to_le_bytes());
             source_hash.update(&vid.0.to_le_bytes());
@@ -1322,6 +1387,7 @@ pub(crate) fn open_item_carrying_observed<V: Vfs + Clone>(
         valuation_routes_entry,
         valuation_routes_digest,
         latest_effective_date,
+        latest_effect,
     }))
 }
 
@@ -2666,6 +2732,9 @@ pub(crate) fn validate_reversal<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Outcome<()> {
     cx.query().with_restriction(|| {
+        if crate::revaluation::is_item_reversal(reversal) {
+            return item_revaluation_undo(db, cx, book, target, original, reversal, at);
+        }
         // The posting transaction resolves application ancestry and its sign
         // before validating a reversal of a reversal. A reversal's cleared
         // settles cannot stand in for the original application declaration.
@@ -2708,13 +2777,202 @@ pub(crate) fn validate_reversal<V: Vfs + Clone>(
         }
         for ordinal in allocated_ordinals {
             let item = match open_item_carrying_with_audits(db, cx, book, target, ordinal, at, Some(&mut audits))? { Ok(item) => item, Err(refusal) => return Ok(Err(refusal)) };
-            if item.valuation_open_base.mantissa != 0 || reversal.effective_date < item.latest_effective_date {
-                return Ok(Err(invalid("the original item retains allocated valuation or a later item effect; correct its valuation through a new allocated revaluation before reversing the original")));
+            if item.valuation_open_base.mantissa != 0 {
+                return Ok(Err(invalid("the original item retains allocated valuation; correct its valuation through a new allocated revaluation before reversing the original")));
+            }
+            if reversal.effective_date < item.latest_effective_date {
+                let floor = item.latest_effective_date.render();
+                let mut refusal = invalid(format!(
+                    "item {:032x}:{ordinal} has an effect dated {floor}, after this reversal's {}",
+                    target.vid.0,
+                    reversal.effective_date.render()
+                ));
+                refusal.fix = format!("date the reversal on or after {floor}");
+                return Ok(Err(refusal
+                    .at("entry", format!("{:032x}", target.vid.0))
+                    .or_field_change("effective", vec![floor])));
             }
         }
         audits.verify_entry_prefix(db, cx, book, at)?;
         Ok(Ok(()))
     })
+}
+
+/// The exact Reversal of a PeriodEndItemRevaluation (fa-pen1). It restores
+/// each item's preceding valuation, so every item it valued must still stand
+/// where the revaluation left it: a later effect was computed from it.
+fn item_revaluation_undo<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    target: EntryRef,
+    original: &EntryPayload,
+    reversal: &EntryPayload,
+    at: CommitSeq,
+) -> Outcome<()> {
+    if original.class == EntryClass::REVERSAL {
+        return Ok(Err(item_undo_refusal(
+            format!(
+                "entry {:032x} already undoes an item revaluation; an undo is not reversed again",
+                target.vid.0
+            ),
+            "value the items again at a later period end with `fa fx revalue --period <later-period> --account <source-account> --rate D:<closing-rate-oid> --key <key> --allocate-open-items --yes`, which sets every open item from the journal".to_string(),
+        )
+        .at("entry", format!("{:032x}", target.vid.0))));
+    }
+    let Some(basis) = original
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == FX_REVALUATION_EXTENSION)
+        .map(|(_, raw)| FxRevaluationBasis::decode(raw))
+        .transpose()
+        .map_err(|error| KernelError::Corrupt(error.to_string()))?
+    else {
+        return Err(KernelError::Corrupt(
+            "an item revaluation has no retained source basis".into(),
+        ));
+    };
+    let Some(allocation) = &basis.item_allocation else {
+        return Err(KernelError::Corrupt(
+            "an item revaluation has no retained item allocation".into(),
+        ));
+    };
+    // The fix names the revaluation's own account and the period the next
+    // one must follow; the closing rate, the key and the later period are
+    // the operator's to choose. The chart is read only for a refusal.
+    let revalue = || -> Result<String, KernelError> {
+        let chart = crate::chart::read_at(db, book, at)?;
+        let account = chart
+            .accounts()
+            .get(&basis.source_account)
+            .map_or_else(|| "<source-account>".to_string(), |row| row.code.clone());
+        Ok(format!(
+            "value the items again at a period end after {} with `fa fx revalue --period <later-period> --account {account} --rate D:<closing-rate-oid> --key <key> --allocate-open-items --yes`, which sets every open item from the journal",
+            basis.period
+        ))
+    };
+    if reversal.effective_date < basis.closing_date {
+        return Ok(Err(item_undo_refusal(
+            format!(
+                "the reversal is dated {} but revaluation {:032x} values the items at {}",
+                reversal.effective_date.render(),
+                target.vid.0,
+                basis.closing_date.render()
+            ),
+            format!(
+                "date the reversal on or after {}, for example `fa reverse {:032x} --reason DataEntryError`, which takes the revaluation's date",
+                basis.closing_date.render(),
+                target.vid.0
+            ),
+        )
+        .at("entry", format!("{:032x}", target.vid.0))
+        .or_field_change("effective", vec![basis.closing_date.render()])));
+    }
+    // An item the revaluation left unchanged may have had its source reversed
+    // since: that reversal is a later effect on the item as well.
+    let mut reversals = BTreeMap::new();
+    for row in crate::op_witness::vertices_at(db, at)? {
+        cx.query()
+            .checkpoint()
+            .map_err(fgdb::WriteTxnError::Interrupted)?;
+        if !row.labels.contains(&label::ENTRY) {
+            continue;
+        }
+        let Some((entry, _)) = crate::post::read_entry_at(db, row.vid, at)? else {
+            continue;
+        };
+        if entry.proposal.book_id != book.book_id
+            || entry.proposal.branch_id != Id128::TRUNK
+            || entry.proposal.class != EntryClass::REVERSAL
+        {
+            continue;
+        }
+        for link in &entry.proposal.supersession {
+            if link.kind == SupersessionKind::Reverses {
+                reversals.insert(link.target.vid, row.vid);
+            }
+        }
+    }
+    let mut audits = SuccessfulHistoryAudits::default();
+    for item in &allocation.items {
+        if !live(item.target.vid, &reversals)? {
+            let mut later = item.target.vid;
+            while let Some(next) = reversals.get(&later) {
+                later = *next;
+            }
+            return Ok(Err(item_undo_refusal(
+                format!(
+                    "revaluation {:032x} valued item {:032x}:{}, whose entry {:032x} has since reversed",
+                    target.vid.0, item.target.vid.0, item.ordinal, later.0
+                ),
+                format!("keep revaluation {:032x} and {}", target.vid.0, revalue()?),
+            )
+            .at("entry", format!("{:032x}", target.vid.0))
+            .at("later_entry", format!("{:032x}", later.0))));
+        }
+        let carrying = match open_item_carrying_with_audits(
+            db,
+            cx,
+            book,
+            item.target,
+            item.ordinal,
+            at,
+            Some(&mut audits),
+        )? {
+            Ok(carrying) => carrying,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if carrying.latest_effect == Some(target.vid) {
+            continue;
+        }
+        let Some(later) = carrying.latest_effect else {
+            return Err(KernelError::Corrupt(
+                "an item revaluation is absent from the history of an item it values".into(),
+            ));
+        };
+        // Only a later item revaluation is undone back to this one: its own
+        // exact Reversal restores this revaluation as the latest effect. An
+        // application and its undo both stay effects on the item.
+        let later_revaluation =
+            crate::post::read_entry_at(db, later, at)?.is_some_and(|(entry, _)| {
+                entry.proposal.class == EntryClass::REVALUATION
+                    && entry
+                        .proposal
+                        .extensions
+                        .iter()
+                        .any(|(tag, _)| *tag == FX_REVALUATION_EXTENSION)
+            });
+        let fix = if later_revaluation {
+            format!(
+                "reverse the later revaluation first with `fa reverse {:032x} --reason DataEntryError`, then this one; or keep both and {}",
+                later.0,
+                revalue()?
+            )
+        } else {
+            format!("keep revaluation {:032x} and {}", target.vid.0, revalue()?)
+        };
+        return Ok(Err(item_undo_refusal(
+            format!(
+                "revaluation {:032x} is no longer the latest effect on item {:032x}:{}; entry {:032x} changed it later",
+                target.vid.0, item.target.vid.0, item.ordinal, later.0
+            ),
+            fix,
+        )
+        .at("entry", format!("{:032x}", target.vid.0))
+        .at("later_entry", format!("{:032x}", later.0))));
+    }
+    audits.verify_entry_prefix(db, cx, book, at)?;
+    Ok(Ok(()))
+}
+
+fn item_undo_refusal(detail: String, fix: String) -> Refusal {
+    Refusal::new(
+        code::ITEM_REVALUATION_UNDO,
+        exit::REFUSAL,
+        detail,
+        "plan §5.2, §6.4 (an exact Reversal restores each item's preceding valuation; fa-pen1)",
+        fix,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -447,6 +447,10 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
         "FA-REF-220",
         "its fix is three commands (record the clock, sign a checkpoint, repeat with it), outside this single-step loop; production.rs an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step refuses, runs them and verifies the bundle",
     ),
+    (
+        "FA-REF-221",
+        "needs a revalued invoice that a receipt changed afterwards; fx_revaluation.rs a_receipt_after_an_item_revaluation_is_named_and_the_item_is_valued_again refuses and runs the fix's fx revalue at the next period end, and a_revalued_invoice_is_undone_without_an_invented_rate refuses undoing the undo",
+    ),
 ];
 
 #[test]

@@ -325,7 +325,10 @@ impl std::error::Error for PalimpsestError {}
 /// Check whether `target` is reversible under `supersession_kinds.toml`.
 ///
 /// The kernel's Reverses admission and lineage validation both judge here,
-/// so the table has one reading (fa-s3wz).
+/// so the table has one reading (fa-s3wz). The admission's one exception is
+/// the exact Reversal of a PeriodEndItemRevaluation, which fa-journal judges
+/// against the items it valued instead (fa-pen1); replacing or reclassifying
+/// that Revaluation still reads the table here.
 pub fn check_target_reversible(target: &EntryPayload) -> Result<(), PalimpsestError> {
     static TABLE: std::sync::OnceLock<Result<SupersessionKinds, String>> =
         std::sync::OnceLock::new();

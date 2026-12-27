@@ -183,6 +183,7 @@ impl CarryingIndex {
         let mut adjustments_by_source: BTreeMap<(VId, Option<VId>), Vec<usize>> = BTreeMap::new();
         let mut reversals = BTreeMap::new();
         let mut first_duplicate_reversal = None;
+        let mut revalued = BTreeSet::new();
         for (index, (seq, vid, entry)) in entries.iter().enumerate() {
             cx.query()
                 .checkpoint()
@@ -209,10 +210,13 @@ impl CarryingIndex {
                     .entry((basis.source_account, basis.entity))
                     .or_default()
                     .push(index);
+                revalued.extend(items.keys().copied());
                 adjustments.insert(index, Adjustment { basis, items });
             }
 
-            let mut targets = BTreeSet::new();
+            // An item revaluation affects the items it values, so its exact
+            // Reversal reaches each item's events as an application undo does.
+            let mut targets = std::mem::take(&mut revalued);
             if entry.proposal.class == EntryClass::REVERSAL {
                 for link in &entry.proposal.supersession {
                     if link.kind == SupersessionKind::Reverses {

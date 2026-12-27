@@ -131,6 +131,10 @@ reversible = "yes"
 why = "posted allocation legs"
 corrective_route = "reverse with Reversal"
 
+# One exception, in the Reverses admission (fa-journal post.rs): an entry under
+# PeriodEndItemRevaluation (fx law 9) reverses exactly, by itself, while each
+# item it valued still stands where it left it (fa-pen1). Replacement pairs and
+# reclassifications of it still read this row.
 [[target_class]]
 class = "Revaluation"
 reversible = "no"

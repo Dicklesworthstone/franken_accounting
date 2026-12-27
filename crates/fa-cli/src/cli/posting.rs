@@ -2243,6 +2243,17 @@ pub(super) fn build_post_request_with_prior(
         proposal.schema_minor = proposal.schema_minor.max(minor);
         proposal.extensions.push(extension);
     }
+    // An item revaluation's law is carried at schema minor 4 or later, on its
+    // exact Reversal as on the revaluation, which keeps no extension of it
+    // (fa-pen1).
+    if proposal.base_totals.as_ref().is_some_and(|totals| {
+        fa_journal::fx::FxLawId::from_oid(&totals.fx_law_oid)
+            == Some(fa_journal::fx::FxLawId::PeriodEndItemRevaluation)
+    }) {
+        proposal.schema_minor = proposal
+            .schema_minor
+            .max(fa_model::entry::FX_ITEM_CARRYING_SCHEMA_MINOR);
+    }
     proposal.extensions.sort_by_key(|(tag, _)| *tag);
     if let Some(claim) = put_back {
         proposal

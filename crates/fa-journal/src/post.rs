@@ -352,6 +352,7 @@ pub(crate) fn requires_aggregate_basis(proposal: &EntryPayload) -> Result<bool, 
         .map_err(|e| KernelError::Corrupt(e.to_string()))?;
     Ok(dependency == fa_registry::DependencyClass::Aggregate
         || crate::revaluation::is_source_bound(proposal)
+        || crate::revaluation::is_item_reversal(proposal)
         || crate::carrying::is_source_bound(proposal)
         || crate::carrying::has_allocated_basis(proposal)
         || crate::disposal::has_basis(proposal)
@@ -1087,6 +1088,22 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             ) && carrying_reversal_draft.is_none())
         {
             return Ok(Err(crate::carrying::unsupported_batch()));
+        }
+    }
+    // The exact undo of an item revaluation reads every item it valued, with
+    // the revaluation's whole-book authority, and posts on its own (fa-pen1).
+    if crate::revaluation::is_item_reversal(proposal) {
+        if let Err(refusal) = crate::revaluation::authorize(db, book, &req.capability)? {
+            return Ok(Err(refusal));
+        }
+        if carried.is_some()
+            || replacement_basis.is_some()
+            || !matches!(
+                admission,
+                Admission::Commit | Admission::VerifiedPlan(_) | Admission::Plan
+            )
+        {
+            return Ok(Err(crate::revaluation::unsupported_undo_batch()));
         }
     }
     // Allocation is admitted only by recomputing its exact, evidence-bound
@@ -2760,6 +2777,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     | crate::fx::FxLawId::SettlementSpotCarrying
                     | crate::fx::FxLawId::YearEndCloseCarrying
                     | crate::fx::FxLawId::CarryingTransfer
+                    | crate::fx::FxLawId::PeriodEndItemRevaluation
             ) =>
         {
             match reversal_fx_origin(&txn, db, ctx, book, proposal, target)? {
@@ -3369,7 +3387,16 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         // Only a class the registered target table admits is reversible
         // (plan §8.2, supersession_kinds.toml): it admits or refuses every
         // class explicitly, and Palimpsest's check is its one reading.
-        match fa_palimpsest::check_target_reversible(&original.proposal) {
+        // A PeriodEndItemRevaluation is the one Revaluation that reverses
+        // (fa-pen1): its exact Reversal undoes the latest allocated valuation of
+        // each item, judged below against the items' current state. Every other
+        // Revaluation, and replacing or reclassifying this one, stays refused.
+        let reversible = if crate::revaluation::is_item_revaluation(&original.proposal) {
+            Ok(())
+        } else {
+            fa_palimpsest::check_target_reversible(&original.proposal)
+        };
+        match reversible {
             Ok(()) => {}
             Err(fa_palimpsest::PalimpsestError::TargetClassNotReversible {
                 class,

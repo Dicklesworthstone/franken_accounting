@@ -153,12 +153,3 @@ accepted_state = "Month closed prematurely requiring restatement-case reopen"
 owner_bead = "fa-75j4"
 expires_on = "2027-01-31"
 reproduction_summary = "Closed month -> end-to-end RestatementCase reopen path pending completion"
-
-[[known_dead_end]]
-id = "revalued_invoice_cannot_be_reversed"
-task = "correct_entry"
-accepted_state = "Foreign-currency invoice whose open item carries a period-end revaluation"
-shape = "euro_revalued"
-owner_bead = "fa-pen1"
-expires_on = "2027-01-31"
-reproduction_summary = "EUR invoice, fa fx revalue, fa reverse <invoice> -> refused until its valuation is zero, which takes an invented closing rate"

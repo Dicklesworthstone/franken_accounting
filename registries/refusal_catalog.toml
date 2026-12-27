@@ -1475,3 +1475,12 @@ owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §6.3, §8.5 (fixed-asset disposal, impairment, and depreciation lifecycle)"
 fix = "inspect the schedule with `fa verify assets --json`; catch up prior periods with `fa depreciate --schedule <name> --period <period>`, or reverse the blocking disposal, impairment, or later charge with `fa reverse <vid> --reason DataEntryError`"
+
+# ---- Undoing a per-item FX revaluation (fa-pen1, 221) -----------------------
+[[refusal]]
+code = "FA-REF-221"
+name = "ITEM_REVALUATION_UNDO"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §5.2, §6.4 (an exact Reversal of a PeriodEndItemRevaluation restores each item's preceding valuation, so nothing may have changed the item since)"
+fix = "when the later entry the refusal names is another revaluation, reverse it first with `fa reverse <vid> --reason DataEntryError`; when an application or any other entry changed the item, keep the revaluation and value the items again at a later period end with `fa fx revalue --period <period> --account <source-account> --rate D:<closing-rate-oid> --key <key> --allocate-open-items --yes`"

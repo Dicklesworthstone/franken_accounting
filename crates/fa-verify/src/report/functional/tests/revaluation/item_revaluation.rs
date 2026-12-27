@@ -928,3 +928,255 @@ fn later_settlement_of_a_future_effective_unallocated_item_remains_supported() {
         );
     }
 }
+
+/// The exact Reversal of an item revaluation as the kernel records it
+/// (fa-pen1): schema minor 4, the revaluation's period, each item's pair
+/// mirrored in order, and no extension of its own.
+fn item_undo(seq: u64, key: &[u8], deltas: &[i128], rate: &RateFixture, target: &Record) -> Record {
+    item_undo_on(seq, (30, b"P1"), key, deltas, rate, target)
+}
+
+/// [`item_undo`] dated `on`: a day and the period that contains it.
+fn item_undo_on(
+    seq: u64,
+    on: (i32, &[u8]),
+    key: &[u8],
+    deltas: &[i128],
+    rate: &RateFixture,
+    target: &Record,
+) -> Record {
+    let legs: Vec<_> = deltas
+        .iter()
+        .copied()
+        .filter(|delta| *delta != 0)
+        .flat_map(|delta| {
+            ["1290", "4700"]
+                .into_iter()
+                .enumerate()
+                .map(move |(ordinal, code)| TestLeg {
+                    code,
+                    // A debit source's increase debits the valuation leaf;
+                    // its undo credits it.
+                    debit: (ordinal == 1) == (delta > 0),
+                    unit: 0,
+                    native: delta.abs(),
+                    base: Some(delta.abs()),
+                    entity: None,
+                })
+        })
+        .collect();
+    let original = entry(
+        seq,
+        4,
+        on.0,
+        key,
+        &legs,
+        Some((9, rate, None)),
+        Some(target),
+        None,
+    );
+    let mut header = prefix(4, on.0);
+    let header_len = header.buf.len();
+    header.buf[2..4].copy_from_slice(&4u16.to_le_bytes());
+    *header.buf.last_mut().unwrap() = 1;
+    header
+        .bytes(b"cy")
+        .bytes(on.1)
+        .fixed(&original.bytes[header_len..original.len])
+        .count(0);
+    finish(header, seq)
+}
+
+/// An undo dated after the revaluation's closing day leaves the valuation
+/// standing until then; a reversal of the item's source dated before the
+/// undo would meet it, and is refused as the kernel refuses it. Dated on the
+/// undo's day it verifies.
+#[test]
+fn a_source_reversal_follows_a_late_item_revaluation_undo() {
+    let (mut records, rates, mut items) = initial(&[2], true, (3, 2));
+    items[0].target = 3;
+    append_first(&mut records, &rates, &items, true);
+    let first = records.last().unwrap().clone();
+    let mut definitions = item_definitions();
+    definitions.item_revaluation_reversal = true;
+    let replay = |records: &[Record]| {
+        replay_registry_fixture(
+            records,
+            Selection::AsOf(40),
+            records.last().unwrap().envelope.commit_seq,
+            &book(&[]),
+            &rates,
+            &[],
+            &definitions,
+        )
+    };
+    let seq = first.envelope.commit_seq + 1;
+    records.push(item_undo_on(
+        seq,
+        (35, b"P2"),
+        b"late-item-undo",
+        &[1],
+        &rates[1],
+        &first,
+    ));
+    replay(&records).unwrap();
+
+    let mut legs = pair(2, 2);
+    for leg in &mut legs {
+        leg.debit = !leg.debit;
+    }
+    let source_undo = |day: i32| {
+        entry(
+            seq + 1,
+            4,
+            day,
+            b"source-after-late-undo",
+            &legs,
+            Some((1, &rates[0], None)),
+            Some(&items[0].source),
+            None,
+        )
+    };
+    // Planted: before this fix the undo returned the source's own day, and
+    // an undone item was no longer checked at all.
+    records.push(source_undo(32));
+    let error = replay(&records).unwrap_err();
+    assert_eq!(error.predicate, "functional_carrying", "{error:?}");
+    assert!(
+        error.detail.contains("predates its carrying history"),
+        "{error:?}"
+    );
+    records.pop();
+    records.push(source_undo(35));
+    let (report, _) = replay(&records).unwrap();
+    assert_eq!(net(&report, "1290"), 0);
+    assert_eq!(net(&report, "4700"), 0);
+}
+
+#[test]
+fn an_exact_reversal_of_the_latest_item_revaluation_verifies_and_a_forged_share_does_not() {
+    let (mut records, mut rates, mut items) = initial(&[2, 4], true, (3, 2));
+    for item in &mut items {
+        item.target = item.native * 3 / 2;
+    }
+    append_first(&mut records, &rates, &items, true);
+    let first = records.last().unwrap().clone();
+    let deltas: Vec<i128> = items
+        .iter()
+        .map(|item| item.target - item.historical)
+        .collect();
+    let mut definitions = item_definitions();
+    definitions.item_revaluation_reversal = true;
+    let replay = |records: &[Record], rates: &[RateFixture]| {
+        replay_registry_fixture(
+            records,
+            Selection::AsOf(30),
+            records.last().unwrap().envelope.commit_seq,
+            &book(&[]),
+            rates,
+            &[],
+            &definitions,
+        )
+    };
+    let seq = first.envelope.commit_seq + 1;
+
+    // The undo returns both items to their recorded carrying values, and
+    // only under the retained profile.
+    records.push(item_undo(
+        seq,
+        b"undo-item-close",
+        &deltas,
+        &rates[1],
+        &first,
+    ));
+    let (report, _) = replay(&records, &rates).unwrap();
+    assert_eq!(net(&report, "1000"), 6);
+    assert_eq!(net(&report, "1290"), 0);
+    assert_eq!(net(&report, "4700"), 0);
+    // Without the profile law 9 admits only Revaluation.
+    let error = replay_items(&records, &rates).unwrap_err();
+    assert_eq!(error.predicate, "functional_valuation", "{error:?}");
+    assert!(
+        error.detail.contains("item_revaluation_reversal profile"),
+        "{error:?}"
+    );
+
+    // The same total with the items' shares exchanged is not an exact undo.
+    records.pop();
+    let forged: Vec<_> = deltas.iter().rev().copied().collect();
+    records.push(item_undo(
+        seq,
+        b"forged-item-undo",
+        &forged,
+        &rates[1],
+        &first,
+    ));
+    assert_eq!(
+        replay(&records, &rates).unwrap_err().predicate,
+        "functional_reversal"
+    );
+    records.pop();
+
+    // A later revaluation is the items' latest effect: the first one is
+    // undone only after the later one is.
+    let next = close_rate(5, 3);
+    records.push(intake(&next, seq));
+    let mut contributions: Vec<_> = items.iter().map(|item| (&item.source, 0)).collect();
+    contributions.extend([(&first, 0), (&first, 2)]);
+    let mut next_items = items.clone();
+    for item in &mut next_items {
+        item.prior = item.target - item.historical;
+        // HalfEven(6 * 5/3) = 10; LargestRemainder gives 3.33 -> 3, 6.67 -> 7.
+        item.target = match item.native {
+            2 => 3,
+            4 => 7,
+            _ => unreachable!(),
+        };
+    }
+    records.push(item_adjustment(
+        seq + 1,
+        seq,
+        b"item-reclose",
+        true,
+        &records[3],
+        &next,
+        &contributions,
+        &next_items,
+    ));
+    let second = records.last().unwrap().clone();
+    rates.push(next);
+    replay(&records, &rates).unwrap();
+    records.push(item_undo(
+        seq + 2,
+        b"undo-first-early",
+        &deltas,
+        &rates[1],
+        &first,
+    ));
+    assert_eq!(
+        replay(&records, &rates).unwrap_err().predicate,
+        "functional_carrying"
+    );
+    records.pop();
+    let next_deltas: Vec<i128> = next_items
+        .iter()
+        .map(|item| item.target - item.historical - item.prior)
+        .collect();
+    records.push(item_undo(
+        seq + 2,
+        b"undo-second",
+        &next_deltas,
+        &rates[2],
+        &second,
+    ));
+    records.push(item_undo(
+        seq + 3,
+        b"undo-first",
+        &deltas,
+        &rates[1],
+        &first,
+    ));
+    let (report, _) = replay(&records, &rates).unwrap();
+    assert_eq!(net(&report, "1290"), 0);
+    assert_eq!(net(&report, "4700"), 0);
+}
