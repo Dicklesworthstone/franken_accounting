@@ -164,8 +164,21 @@ pub enum BenchError {
         expected: u32,
         actual: u32,
     },
+    /// Every registered witness count the live measurement did not
+    /// reproduce, across all rows, in registry and field order (fa-v7hi).
+    WitnessDrifts(Vec<WitnessMismatch>),
     UnknownBenchmark(String),
     Execution(String),
+}
+
+/// One registered kernel operation witness count that a live measurement
+/// did not reproduce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessMismatch {
+    pub op_id: String,
+    pub field: &'static str,
+    pub expected: u32,
+    pub actual: u32,
 }
 
 impl fmt::Display for BenchError {
@@ -207,6 +220,22 @@ impl fmt::Display for BenchError {
                 f,
                 "operation_costs.toml witness drift on `{op_id}.{field}`: expected {expected}, counted {actual}"
             ),
+            Self::WitnessDrifts(drifts) => {
+                write!(
+                    f,
+                    "operation_costs.toml witness drift in {} count(s):",
+                    drifts.len()
+                )?;
+                for (i, d) in drifts.iter().enumerate() {
+                    let sep = if i == 0 { " " } else { "; " };
+                    write!(
+                        f,
+                        "{sep}`{}.{}` expected {}, counted {}",
+                        d.op_id, d.field, d.expected, d.actual
+                    )?;
+                }
+                Ok(())
+            }
             Self::UnknownBenchmark(name) => write!(f, "unknown §17 benchmark `{name}`"),
             Self::Execution(m) => write!(f, "benchmark execution error: {m}"),
         }
@@ -581,16 +610,38 @@ pub struct OpCount {
 }
 
 /// Verify an observed `OpCount` against its row in `registries/operation_costs.toml`.
+/// The first drifted field is the error.
 pub fn verify_kernel_op_witness(
     op_id: &str,
     actual: &OpCount,
     op_costs: &OperationCosts,
 ) -> Result<(), BenchError> {
+    match witness_mismatches(op_id, actual, op_costs)?
+        .into_iter()
+        .next()
+    {
+        Some(m) => Err(BenchError::WitnessDrift {
+            op_id: m.op_id,
+            field: m.field,
+            expected: m.expected,
+            actual: m.actual,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Every field of `op_id`'s registered witness that `actual` does not match.
+fn witness_mismatches(
+    op_id: &str,
+    actual: &OpCount,
+    op_costs: &OperationCosts,
+) -> Result<Vec<WitnessMismatch>, BenchError> {
     let Some(expected) = op_costs.witness(op_id) else {
         return Err(BenchError::Execution(format!(
             "unknown kernel_op_witness `{op_id}`"
         )));
     };
+    let mut mismatches = Vec::new();
     for (field, exp, act) in [
         ("point_reads", expected.point_reads, actual.point_reads),
         ("witnesses", expected.witnesses, actual.witnesses),
@@ -608,7 +659,7 @@ pub fn verify_kernel_op_witness(
         ("transactions", expected.transactions, actual.transactions),
     ] {
         if exp != act {
-            return Err(BenchError::WitnessDrift {
+            mismatches.push(WitnessMismatch {
                 op_id: op_id.to_string(),
                 field,
                 expected: exp,
@@ -616,7 +667,7 @@ pub fn verify_kernel_op_witness(
             });
         }
     }
-    Ok(())
+    Ok(mismatches)
 }
 
 fn op_count_from_live_witness(raw: (u32, u32, u32, u32, u32, u32)) -> OpCount {
@@ -1106,13 +1157,45 @@ pub fn measure_kernel_op_witness(op_id: &str) -> Result<OpCount, BenchError> {
 pub fn verify_all_kernel_op_witnesses() -> Result<Vec<(String, OpCount)>, BenchError> {
     let op_costs =
         OperationCosts::embedded().map_err(|e| BenchError::ManifestParse(e.to_string()))?;
+    verify_kernel_op_witnesses(&op_costs)
+}
+
+/// Measure every kernel operation witness `op_costs` registers and compare
+/// each with its registered counts (fa-v7hi). One drifted row does not hide
+/// another: every mismatch, across all rows, comes back in one
+/// `WitnessDrifts`. A measurement that fails stops the run and names its row,
+/// and the drifts found before it.
+pub fn verify_kernel_op_witnesses(
+    op_costs: &OperationCosts,
+) -> Result<Vec<(String, OpCount)>, BenchError> {
     let mut results = Vec::with_capacity(op_costs.kernel_op_witnesses.len());
+    let mut drifts = Vec::new();
     for row in &op_costs.kernel_op_witnesses {
-        let actual = measure_kernel_op_witness(&row.id)?;
-        verify_kernel_op_witness(&row.id, &actual, &op_costs)?;
+        let actual = match measure_kernel_op_witness(&row.id) {
+            Ok(actual) => actual,
+            Err(BenchError::Execution(m)) if drifts.is_empty() => {
+                return Err(BenchError::Execution(format!(
+                    "kernel_op_witness `{}`: {m}",
+                    row.id
+                )));
+            }
+            Err(BenchError::Execution(m)) => {
+                return Err(BenchError::Execution(format!(
+                    "kernel_op_witness `{}`: {m}; before it, {}",
+                    row.id,
+                    BenchError::WitnessDrifts(drifts)
+                )));
+            }
+            Err(other) => return Err(other),
+        };
+        drifts.extend(witness_mismatches(&row.id, &actual, op_costs)?);
         results.push((row.id.clone(), actual));
     }
-    Ok(results)
+    if drifts.is_empty() {
+        Ok(results)
+    } else {
+        Err(BenchError::WitnessDrifts(drifts))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,6 +1499,105 @@ mod tests {
         let verified =
             verify_all_kernel_op_witnesses().expect("all 9 kernel op witnesses match code");
         assert_eq!(verified.len(), 9);
+    }
+
+    /// fa-v7hi: two rows planted with wrong counts in a copy of the registry
+    /// are both named in the one error, beside whatever the registry itself
+    /// already drifts in, and no correct row is named.
+    #[test]
+    fn every_kernel_op_witness_mismatch_is_reported_not_only_the_first() {
+        let registered = OperationCosts::embedded().expect("operation_costs.toml");
+        let already = match verify_kernel_op_witnesses(&registered) {
+            Ok(rows) => {
+                assert_eq!(rows.len(), registered.kernel_op_witnesses.len());
+                Vec::new()
+            }
+            Err(BenchError::WitnessDrifts(drifts)) => drifts,
+            Err(other) => panic!("measuring the registered witnesses: {other}"),
+        };
+        let correct: Vec<usize> = registered
+            .kernel_op_witnesses
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| already.iter().all(|d| d.op_id != row.id))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(correct.len() >= 2, "two correct rows to plant: {already:?}");
+        let (first, last) = (correct[0], correct[correct.len() - 1]);
+
+        let mut planted = registered.clone();
+        planted.kernel_op_witnesses[first].point_reads += 1;
+        planted.kernel_op_witnesses[last].transactions += 2;
+        let first_row = &registered.kernel_op_witnesses[first];
+        let last_row = &registered.kernel_op_witnesses[last];
+        let first_drift = WitnessMismatch {
+            op_id: first_row.id.clone(),
+            field: "point_reads",
+            expected: first_row.point_reads + 1,
+            actual: first_row.point_reads,
+        };
+        let last_drift = WitnessMismatch {
+            op_id: last_row.id.clone(),
+            field: "transactions",
+            expected: last_row.transactions + 2,
+            actual: last_row.transactions,
+        };
+
+        let err = verify_kernel_op_witnesses(&planted).expect_err("two planted rows drift");
+        let BenchError::WitnessDrifts(drifts) = &err else {
+            panic!("one error for every drift, not {err}");
+        };
+        let mut expected: Vec<&WitnessMismatch> = already.iter().collect();
+        expected.extend([&first_drift, &last_drift]);
+        let order = |m: &WitnessMismatch| {
+            registered
+                .kernel_op_witnesses
+                .iter()
+                .position(|row| row.id == m.op_id)
+        };
+        expected.sort_by_key(|m| order(m));
+        assert_eq!(drifts.iter().collect::<Vec<_>>(), expected, "{err}");
+        let rendered = err.to_string();
+        for (row, field) in [(first_row, "point_reads"), (last_row, "transactions")] {
+            assert!(
+                rendered.contains(&format!("`{}.{field}`", row.id)),
+                "{rendered}"
+            );
+        }
+        for &i in &correct[1..correct.len() - 1] {
+            let id = &registered.kernel_op_witnesses[i].id;
+            assert!(drifts.iter().all(|d| &d.op_id != id), "{id}: {err}");
+        }
+    }
+
+    /// fa-v7hi: a measurement that fails after a drifted row still names
+    /// that drift beside its own failure. Planted: the first row expects a
+    /// count no run reaches, and a row after it names no witness.
+    #[test]
+    fn a_failed_measurement_keeps_the_drifts_found_before_it() {
+        let registered = OperationCosts::embedded().expect("operation_costs.toml");
+        let mut drifted = registered.kernel_op_witnesses[0].clone();
+        drifted.point_reads = u32::MAX;
+        let mut unknown = drifted.clone();
+        unknown.id = "no_such_witness".into();
+        let mut planted = registered.clone();
+        planted.kernel_op_witnesses = vec![drifted.clone(), unknown];
+        let err = verify_kernel_op_witnesses(&planted).expect_err("an unknown row fails");
+        let BenchError::Execution(message) = &err else {
+            panic!("the failed measurement, not {err}");
+        };
+        assert!(
+            message.contains("kernel_op_witness `no_such_witness`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "`{}.point_reads` expected {}",
+                drifted.id,
+                u32::MAX
+            )),
+            "{message}"
+        );
     }
 
     #[test]
