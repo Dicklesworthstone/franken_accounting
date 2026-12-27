@@ -1395,6 +1395,32 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
         err_out.contains("stdin with -"),
         "must name stdin (-): {err_out}"
     );
+    // A short hex review name is a file the reader would open in fad's
+    // directory, so it is refused like any other review path; only the
+    // review's complete bytes in hex are not a path.
+    for review in ["review.json", "cafe"] {
+        let (code, err_out, _) = fa(&[
+            "post",
+            "--review",
+            review,
+            "--digest",
+            &"0".repeat(64),
+            "--approval",
+            &"1".repeat(32),
+            "--via",
+            "fad",
+            "--book",
+            &b,
+            "--json",
+        ]);
+        assert_eq!(code, 2, "{review}: {err_out}");
+        assert!(
+            err_out.contains(&format!(
+                "--review cannot name a host filesystem path (`{review}`)"
+            )),
+            "{review}: {err_out}"
+        );
+    }
 
     // Non-file commands (and stdin `-`) still succeed without `--files-root`.
     let (code, tb_out, _) = fa(&[

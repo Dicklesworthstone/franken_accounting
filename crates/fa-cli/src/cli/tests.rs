@@ -235,6 +235,41 @@ fn every_declared_file_argument_is_confined_or_exempt() {
     assert!(checked > 250, "only {checked} file arguments found");
 }
 
+/// A `--review` value is left out of the host-path checks only when the
+/// reader decodes it as inline bytes; one it opens as a file, like a short
+/// hex name such as `cafe`, is a host path both routes confine.
+#[test]
+fn a_review_the_reader_opens_as_a_file_is_a_confined_host_path() {
+    let reg = verbs::registry().expect("verbs.toml");
+    let (value_flags, switches) = (reg.value_flags(), reg.switches());
+    let confined = |value: &str| {
+        let argv = ["post".to_string(), format!("--review={value}")];
+        let args = crate::args::parse(&argv, &value_flags, &switches)
+            .unwrap_or_else(|error| panic!("{argv:?}: {}", error.message));
+        host_path_arguments("post", &args)
+            .iter()
+            .any(|(flag, path, _)| *flag == "--review" && path == value)
+    };
+    let short = "ab".repeat(13);
+    let inline = "ab".repeat(14);
+    let odd = format!("{inline}a");
+    for (value, path) in [
+        ("cafe", true),
+        (short.as_str(), true),
+        (odd.as_str(), true),
+        ("review.json", true),
+        (inline.as_str(), false),
+        ("-", false),
+    ] {
+        assert_eq!(confined(value), path, "--review={value}");
+        assert_eq!(
+            super::plan_commit::inline_review_hex(value),
+            !path && value != "-",
+            "the reader decodes --review={value} as bytes"
+        );
+    }
+}
+
 /// A subcommand takes the flags its usage lines name, so a flag no line names
 /// can be given to no command, and one help never mentions is found by nobody
 /// (fa-mlpa).

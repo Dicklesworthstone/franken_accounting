@@ -1706,12 +1706,17 @@ impl RetainedReview for fa::SchemaControlReview {
     }
 }
 
+/// Whether a `--review` value is the review's bytes in hex rather than a
+/// path: the one rule for the reader and for the host-path checks, so a value
+/// the reader opens as a file is never let through them as inline bytes.
+pub(crate) fn inline_review_hex(value: &str) -> bool {
+    value.len() >= 28
+        && value.len().is_multiple_of(2)
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn read_review_bytes(files: &Files, path: &str, bound: bool) -> Result<Vec<u8>, Fail> {
-    let is_inline_hex = path != "-"
-        && path.len() >= 28
-        && path.len().is_multiple_of(2)
-        && path.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_inline_hex {
+    if inline_review_hex(path) {
         return decode_hex_bytes(path, "review");
     }
     if bound && path != "-" {

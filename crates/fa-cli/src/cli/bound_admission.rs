@@ -813,10 +813,7 @@ pub(super) fn host_path_arguments<'a>(
         }
     }
     for value in args.flag_all("--review") {
-        let is_hex = !value.is_empty()
-            && value.len() % 2 == 0
-            && value.bytes().all(|b| b.is_ascii_hexdigit());
-        if value != "-" && !is_hex {
+        if value != "-" && !super::plan_commit::inline_review_hex(value) {
             paths.push(("--review", value.into(), HostPath::Review));
         }
     }
