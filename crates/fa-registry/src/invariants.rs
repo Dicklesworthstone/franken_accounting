@@ -252,9 +252,17 @@ fn is_ident(s: &str) -> bool {
         && !s.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// A bead id as br issues it: `fa-`, an alphanumeric base, then any child
+/// numbers (`fa-l3c`, `fa-r8zg.55`).
 fn is_bead(s: &str) -> bool {
-    s.strip_prefix("fa-")
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+    let Some(rest) = s.strip_prefix("fa-") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    parts
+        .next()
+        .is_some_and(|base| !base.is_empty() && base.chars().all(|c| c.is_ascii_alphanumeric()))
+        && parts.all(|child| !child.is_empty() && child.chars().all(|c| c.is_ascii_digit()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -912,6 +920,27 @@ mod tests {
         );
         assert_eq!(unresolved.len(), 1, "{unresolved:?}");
         assert!(unresolved[0].1.ends_with("_renamed_by_test"));
+    }
+
+    /// An owner or activating bead may be a child bead, as br numbers them;
+    /// anything else that only looks like one is still refused.
+    #[test]
+    fn a_child_bead_is_a_bead_id_and_near_misses_are_not() {
+        for id in ["fa-l3c", "fa-r8zg.55", "fa-r8zg.5.2"] {
+            assert!(is_bead(id), "{id}");
+        }
+        for id in [
+            "fa-",
+            "fa-.55",
+            "fa-r8zg.",
+            "fa-r8zg..5",
+            "fa-r8zg.x",
+            "fa-r8zg.5a",
+            "fa-r8 zg",
+            "r8zg.55",
+        ] {
+            assert!(!is_bead(id), "{id}");
+        }
     }
 
     #[test]
