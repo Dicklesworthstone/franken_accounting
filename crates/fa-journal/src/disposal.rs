@@ -86,12 +86,15 @@ impl PreparedLotDisposal {
     }
 }
 
+const LOT_CITE: &str =
+    "plan §6.5 (journal-derived lot relief under the account's retained lot policy)";
+
 fn invalid(detail: impl core::fmt::Display) -> Refusal {
     Refusal::new(
         code::SETTLE_SHAPE,
         exit::REFUSAL,
         detail.to_string(),
-        "plan §6.5 (journal-derived lot relief under the account's retained lot policy)",
+        LOT_CITE,
         "inspect `fa gl lots --account <code>` and prepare `fa dispose` under the journaled policy; never supply a cost plug or edit the derived applications",
     )
 }
@@ -953,14 +956,33 @@ fn derive<V: Vfs + Clone>(
         )));
     };
     let source = crate::rows::AccountRow::decode(&source_row)?;
-    if !source.is_leaf
-        || source.account_type != AccountType::ASSET.0
-        || source.normal_balance != 0
-        || source.unit_policy != crate::genesis::UnitPolicy::AnyUnit
-    {
-        return Ok(Err(invalid(
-            "the governed lot account is no longer a debit-normal AnyUnit Asset posting leaf",
-        )));
+    if !source.is_leaf {
+        return Ok(Err(summary_lot_account(db, cx, book, basis, &source)?));
+    }
+    let changed = if source.account_type != AccountType::ASSET.0 {
+        Some("is no longer an Asset account")
+    } else if source.normal_balance != 0 {
+        Some("is no longer debit-normal")
+    } else if source.unit_policy != crate::genesis::UnitPolicy::AnyUnit {
+        Some("no longer takes every unit")
+    } else {
+        None
+    };
+    if let Some(changed) = changed {
+        return Ok(Err(Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "the governed lot {} {changed}; a lot policy relieves only a debit-normal Asset posting account that takes every unit, since it holds the goods and their cost together",
+                source.shown()
+            ),
+            LOT_CITE,
+            format!(
+                "`fa gl lots --account {}` shows the lots it holds; no `fa dispose` can relieve them from it while it {changed}",
+                source.code
+            ),
+        )
+        .at("account", source.locus())));
     }
     if !matching_policy(basis, policy) {
         return Ok(Err(invalid(
@@ -1180,16 +1202,245 @@ impl LaterEffect {
 }
 
 const LATER_ENTRY: &str = "later_entry";
+/// The reversals whose undo disposes of a summary's reopened lots again.
+const REOPENED_BY: &str = "reopened_by";
+/// The entries whose lots stay open on a summary after those undos.
+const HELD_BY: &str = "held_by";
+/// Marks every refusal of a disposal from a summary, so that a confined
+/// draft is told only that the account is one.
+const SUMMARY: &str = "summary_account";
+
+/// A summary takes no new disposal (fa-wqkg). A lot account becomes one only
+/// with no lot open on it (fa-udh9). After that only an exact Reversal or a
+/// hold's Resolution reaches it (post/accounts.rs), so a lot open on it now
+/// was reopened by reversing a disposal, revived by reversing the reversal of
+/// its acquisition, or opened by a Resolution. Undoing the reversal of a
+/// disposal disposes of its lots again: name each such reversal. Name the
+/// entries whose lots stay open with no command: undoing an acquisition is
+/// not a disposal, and a refusal does not invent the event (chart.rs).
+fn summary_lot_account<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    basis: &LotDisposalBasis,
+    source: &crate::rows::AccountRow,
+) -> Result<Refusal, KernelError> {
+    let promoted = crate::chart::read_at(db, book, basis.known_at)?
+        .account_effectivity(basis.account)
+        .and_then(|dates| dates.promoted_on)
+        .map_or_else(String::new, |day| format!(" on {}", day.render()));
+    let (entries, reversals) = lot_entries(db, cx, book, basis.known_at)?;
+    let reopened = reopening_reversals(&entries, &reversals, basis.account)?;
+    let listed = |vids: &[VId]| -> Vec<String> {
+        vids.iter().map(|vid| format!("{:032x}", vid.0)).collect()
+    };
+    let held = listed(&reopened.held_by);
+    let shows = held
+        .iter()
+        .map(|vid| format!("`fa entry show {vid}`"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let shown = format!("`fa gl lots --account {}` shows its lots", source.code);
+    let refusal = if reopened.undo.is_empty() && held.is_empty() {
+        Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "{} became a summary account{promoted} and takes no new disposal, and no lot is open on it",
+                source.shown()
+            ),
+            LOT_CITE,
+            format!("{shown}; record the disposal on the posting account that holds the goods"),
+        )
+    } else if reopened.undo.is_empty() {
+        Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "{} became a summary account{promoted} and takes no new disposal; lots are open on it, and no reversed disposal from it can be undone to take them back",
+                source.shown()
+            ),
+            LOT_CITE,
+            format!("{shown}; each entry that holds them shows how they reached it: {shows}"),
+        )
+    } else {
+        let vids = listed(&reopened.undo);
+        let commands = vids
+            .iter()
+            .map(|vid| format!("`fa reverse {vid} --reason <code>`"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let rest = if held.is_empty() {
+            String::new()
+        } else {
+            format!("; the lots of other entries stay open after that: {shows}")
+        };
+        Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            format!(
+                "{} became a summary account{promoted} and takes no new disposal; lots open on it were reopened when their disposals were reversed",
+                source.shown()
+            ),
+            LOT_CITE,
+            format!(
+                "undo the reversal that reopened them, which disposes of those lots again: {commands}{rest}; {shown}"
+            ),
+        )
+        .at(REOPENED_BY, vids.join(","))
+    };
+    let refusal = if held.is_empty() {
+        refusal
+    } else {
+        refusal.at(HELD_BY, held.join(","))
+    };
+    Ok(refusal
+        .at("account", source.locus())
+        .at(SUMMARY, source.locus()))
+}
+
+/// What the lots open on a summary allow.
+struct Reopened {
+    /// The head of each reversal chain that undid a disposal from the
+    /// account, newest first, kept only while the lots open now can take
+    /// that disposal's reliefs again: reversing the head brings the disposal
+    /// back, and with it every relief it applied.
+    undo: Vec<VId>,
+    /// The entries with a lot still open after those undos, by id.
+    held_by: Vec<VId>,
+}
+
+fn reopening_reversals(
+    entries: &BTreeMap<VId, (Entry, CommitSeq)>,
+    reversals: &BTreeMap<VId, VId>,
+    account: VId,
+) -> Result<Reopened, KernelError> {
+    // The reliefs `entry` applies to legs on `account`, by target leg.
+    fn reliefs(
+        entries: &BTreeMap<VId, (Entry, CommitSeq)>,
+        entry: &Entry,
+        account: VId,
+    ) -> Result<BTreeMap<(VId, u16), i128>, KernelError> {
+        let mut taken: BTreeMap<(VId, u16), i128> = BTreeMap::new();
+        for application in entry.proposal.legs.iter().flat_map(|leg| &leg.settles) {
+            let on_account = entries
+                .get(&application.target.vid)
+                .and_then(|(target, _)| target.proposal.legs.get(usize::from(application.ordinal)))
+                .is_some_and(|leg| leg.account_ref == account);
+            if on_account {
+                let total = taken
+                    .entry((application.target.vid, application.ordinal))
+                    .or_default();
+                *total = total
+                    .checked_add(application.amount.mantissa)
+                    .ok_or_else(|| KernelError::Corrupt("lot applications overflow".into()))?;
+            }
+        }
+        Ok(taken)
+    }
+    let live = liveness(entries, reversals)?;
+    let carries = |vid: &VId, entry: &Entry| live[vid] && entry.proposal.class.carries_open_items();
+    // What is open on each lot leg now, as the lot fold counts it.
+    let mut open: BTreeMap<(VId, u16), i128> = BTreeMap::new();
+    for (vid, (entry, _)) in entries {
+        if !carries(vid, entry) {
+            continue;
+        }
+        for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
+            if leg.account_ref == account && leg.side == Side::Debit && leg.settles.is_empty() {
+                let ordinal = u16::try_from(ordinal)
+                    .map_err(|_| KernelError::Corrupt("a lot entry has too many legs".into()))?;
+                open.insert((*vid, ordinal), leg.amount.mantissa);
+            }
+        }
+    }
+    for (vid, (entry, _)) in entries {
+        if !carries(vid, entry) {
+            continue;
+        }
+        for (lot, taken) in reliefs(entries, entry, account)? {
+            if let Some(left) = open.get_mut(&lot) {
+                // Live reliefs beyond the lot are corrupt, as the fold says.
+                *left = left
+                    .checked_sub(taken)
+                    .filter(|value| *value >= 0)
+                    .ok_or_else(|| KernelError::Corrupt("lot application underflow".into()))?;
+            }
+        }
+    }
+    let mut undone = Vec::new();
+    for (vid, (entry, _)) in entries {
+        if live[vid] || !entry.proposal.class.carries_open_items() {
+            continue;
+        }
+        let taken = reliefs(entries, entry, account)?;
+        if taken.is_empty() {
+            continue;
+        }
+        let mut head = *vid;
+        while let Some(next) = reversals.get(&head) {
+            head = *next;
+        }
+        let Some((_, seq)) = entries.get(&head) else {
+            continue;
+        };
+        undone.push((*seq, head, taken));
+    }
+    undone.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut named = Vec::new();
+    for (_, head, taken) in undone {
+        let fits = taken
+            .iter()
+            .all(|(lot, amount)| open.get(lot).is_some_and(|left| left >= amount));
+        if fits {
+            for (lot, amount) in taken {
+                if let Some(left) = open.get_mut(&lot) {
+                    *left = left
+                        .checked_sub(amount)
+                        .ok_or_else(|| KernelError::Corrupt("lot application underflow".into()))?;
+                }
+            }
+            named.push(head);
+        }
+    }
+    let held_by: BTreeSet<VId> = open
+        .iter()
+        .filter(|(_, left)| **left > 0)
+        .map(|((vid, _), _)| *vid)
+        .collect();
+    Ok(Reopened {
+        undo: named,
+        held_by: held_by.into_iter().collect(),
+    })
+}
 
 /// Preparing a disposal in a confined draft grants no right to read entries
 /// (`DraftSourceAdmission`), so its refusal names neither the entry in the way
-/// nor that entry's date.
+/// nor that entry's date. Of a summary it says only that the account is one:
+/// whether lots are open on it, and which entries keep them, come from
+/// entries too.
 fn without_later_entry(refusal: Refusal, effective: DateDay) -> Refusal {
-    if !refusal
+    let summary = refusal
         .location()
         .iter()
-        .any(|(key, _)| *key == LATER_ENTRY)
-    {
+        .find(|(key, _)| *key == SUMMARY)
+        .map(|(_, account)| account.clone());
+    if let Some(account) = summary {
+        let said = match &account {
+            crate::refusal::Locus::Object { code, .. } => format!("account {code}"),
+            _ => "the lot account".to_string(),
+        };
+        return Refusal::new(
+            refusal.code,
+            refusal.exit,
+            format!("{said} became a summary account and takes no new disposal"),
+            refusal.cite,
+            "ask someone who may read this book to prepare the disposal; the refusal then names what keeps lots open on it, if anything does",
+        )
+        .at("account", account);
+    }
+    let names = |name: &str| refusal.location().iter().any(|(key, _)| *key == name);
+    if !names(LATER_ENTRY) {
         return refusal;
     }
     let on = effective.render();
@@ -1260,44 +1511,7 @@ fn read_lots<V: Vfs + Clone>(
     base: UnitId,
     effective: DateDay,
 ) -> Outcome<LotHistory> {
-    let mut entries = BTreeMap::new();
-    let mut reversals = BTreeMap::new();
-    let mut runs = BTreeMap::new();
-    for row in crate::op_witness::vertices_at(db, basis.known_at)? {
-        cx.query()
-            .checkpoint()
-            .map_err(WriteTxnError::Interrupted)?;
-        if !row.labels.contains(&label::ENTRY) {
-            continue;
-        }
-        let Some((entry, seq)) = crate::post::read_entry_at(db, row.vid, basis.known_at)? else {
-            continue;
-        };
-        if entry.proposal.book_id != book.book_id
-            || entry.proposal.branch_id != Id128::TRUNK
-            || !crate::migration::visible_at(db, &entry, basis.known_at, &mut runs)?
-        {
-            continue;
-        }
-        if entry.proposal.class == EntryClass::REVERSAL {
-            for link in &entry.proposal.supersession {
-                if link.kind == SupersessionKind::Reverses
-                    && reversals.insert(link.target.vid, row.vid).is_some()
-                {
-                    return Err(KernelError::Corrupt(
-                        "a lot application has multiple reversal successors".into(),
-                    ));
-                }
-            }
-        }
-        // Retain controls only when they contribute lineage. Monetary
-        // entries on unrelated accounts can still apply to a corrupt target;
-        // the application fold below checks the target's account and unit.
-        if entry.proposal.class.carries_open_items() || entry.proposal.class == EntryClass::REVERSAL
-        {
-            entries.insert(row.vid, (entry, seq));
-        }
-    }
+    let (entries, reversals) = lot_entries(db, cx, book, basis.known_at)?;
     let history = match fold_lots(&entries, &reversals, basis, base, effective)? {
         Ok(history) => history,
         Err(refusal) => return Ok(Err(refusal)),
@@ -1338,6 +1552,57 @@ fn read_lots<V: Vfs + Clone>(
         }
     }
     Ok(Ok(history))
+}
+
+/// Every visible trunk entry of this book at `known_at` that can carry an
+/// open item or undo one, and each reversed entry's reversal.
+type LotEntries = (BTreeMap<VId, (Entry, CommitSeq)>, BTreeMap<VId, VId>);
+
+fn lot_entries<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    known_at: CommitSeq,
+) -> Result<LotEntries, KernelError> {
+    let mut entries = BTreeMap::new();
+    let mut reversals = BTreeMap::new();
+    let mut runs = BTreeMap::new();
+    for row in crate::op_witness::vertices_at(db, known_at)? {
+        cx.query()
+            .checkpoint()
+            .map_err(WriteTxnError::Interrupted)?;
+        if !row.labels.contains(&label::ENTRY) {
+            continue;
+        }
+        let Some((entry, seq)) = crate::post::read_entry_at(db, row.vid, known_at)? else {
+            continue;
+        };
+        if entry.proposal.book_id != book.book_id
+            || entry.proposal.branch_id != Id128::TRUNK
+            || !crate::migration::visible_at(db, &entry, known_at, &mut runs)?
+        {
+            continue;
+        }
+        if entry.proposal.class == EntryClass::REVERSAL {
+            for link in &entry.proposal.supersession {
+                if link.kind == SupersessionKind::Reverses
+                    && reversals.insert(link.target.vid, row.vid).is_some()
+                {
+                    return Err(KernelError::Corrupt(
+                        "a lot application has multiple reversal successors".into(),
+                    ));
+                }
+            }
+        }
+        // Retain controls only when they contribute lineage. Monetary
+        // entries on unrelated accounts can still apply to a corrupt target;
+        // the application fold checks the target's account and unit.
+        if entry.proposal.class.carries_open_items() || entry.proposal.class == EntryClass::REVERSAL
+        {
+            entries.insert(row.vid, (entry, seq));
+        }
+    }
+    Ok((entries, reversals))
 }
 
 fn fold_lots(

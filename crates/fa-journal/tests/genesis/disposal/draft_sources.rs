@@ -236,6 +236,81 @@ fn a_confined_draft_is_not_told_which_later_entry_stops_its_disposal() {
     assert!(denied.message.contains("2026-03-15"), "{}", denied.message);
 }
 
+/// fa-wqkg: of a lot account that became a summary, a confined preparer is
+/// told only that it is one. Which reversal reopened lots on it, and when it
+/// became one, are what a reader of the book is told.
+#[test]
+fn a_confined_draft_is_told_only_that_its_lot_account_became_a_summary() {
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let (sold, sale) = f.sell_on(march(20), 20, b"sell-every-share");
+    f.h.try_promote("1400", "2026-03-31")
+        .expect("no lot is open on it");
+    let reversal =
+        f.h.post(posting(undo(&sold, sale, b"reopen-on-the-summary")))
+            .unwrap()
+            .entry_ref();
+    let head = f.h.db.frontier().unwrap();
+
+    // A reader of the book is told which reversal to undo, and when.
+    let told = f.prepare(1, b"sale-by-a-reader").unwrap_err();
+    assert_eq!(told.code, code::SETTLE_SHAPE);
+    let undo_it = format!("{:032x}", reversal.vid.0);
+    assert!(
+        told.fix
+            .contains(&format!("`fa reverse {undo_it} --reason <code>`")),
+        "{}",
+        told.fix
+    );
+    assert!(told.message.contains("on 2026-03-31"), "{}", told.message);
+    let keys = |refusal: &Refusal| {
+        refusal
+            .location()
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>()
+    };
+    assert!(keys(&told).contains(&"reopened_by"), "{told:?}");
+    assert_eq!(
+        f.h.db.frontier().unwrap(),
+        head,
+        "the refusal writes nothing"
+    );
+
+    let name = "sale-from-a-summary";
+    let planner = f.confined_disposal_planner(name, 6, 60);
+    f.h.open_draft(planner.clone(), name).unwrap();
+    let source = f.draft_disposal_source(&planner, name);
+    let head_with_draft = f.h.db.frontier().unwrap();
+    let denied = f
+        .prepare_confined_disposal(&source, &f.request(1), b"sale-in-a-draft")
+        .unwrap_err();
+    assert_eq!(denied.code, code::SETTLE_SHAPE);
+    assert_eq!(
+        denied.message,
+        "account 1400 became a summary account and takes no new disposal"
+    );
+    let shown = format!("{denied:?}");
+    let sold_in = format!("{:032x}", sale.vid.0);
+    for hidden in [
+        undo_it.as_str(),
+        sold_in.as_str(),
+        "2026-03-31",
+        "reopened",
+        "held_by",
+        "summary_account",
+        "fa reverse",
+        "fa entry show",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+    assert_eq!(keys(&denied), ["account"]);
+    assert_eq!(
+        f.h.db.frontier().unwrap(),
+        head_with_draft,
+        "the refusal writes nothing"
+    );
+}
+
 #[test]
 fn post_only_draft_disposal_resolves_only_usable_quantity_targets_after_authority() {
     let mut f = Fixture::new(LotLaw::SpecificId);

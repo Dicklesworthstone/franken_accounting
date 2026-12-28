@@ -588,11 +588,180 @@ fn a_disposal_reversed_after_its_account_became_a_summary_can_be_reversed_again(
 
     // No disposal can reach the reopened lots: the account takes no postings.
     // The lot planner refuses it before anything posts, since the account is
-    // no longer a posting leaf (FA-REF-071, ahead of the kernel's FA-REF-002).
+    // no longer a posting leaf (FA-REF-071, ahead of the kernel's FA-REF-002),
+    // and names the one way out: undo the reversal that reopened them
+    // (fa-wqkg). The disposal it did not undo is not named.
+    let stranded = |key: &str| {
+        run(
+            &book,
+            "dispose of shares held on a summary account",
+            &[
+                "dispose",
+                "--account",
+                "1400",
+                "--quantity",
+                "10.000000 SHARE",
+                "--quantity-offset",
+                "1499",
+                "--cost-offset",
+                "5100",
+                "--date",
+                "2026-03-31",
+                "--key",
+                key,
+                "--evidence",
+                &evidence,
+                "--json",
+            ],
+        )
+    };
+    let held = frontier(&book);
+    let (code, out, err) = stranded("summary-stranded-disposal");
+    assert_eq!(code, 3, "{out}\n{err}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{out}");
+    let message = text(&refused, "message");
+    assert!(
+        message.contains("became a summary account on 2026-03-31 and takes no new disposal")
+            && message.contains("reopened when their disposals were reversed"),
+        "{out}"
+    );
+    let fix = text(&refused, "fix");
+    assert!(
+        fix.contains(&format!("`fa reverse {reversal} --reason <code>`"))
+            && fix.contains("`fa gl lots --account 1400`")
+            && !fix.contains("fa dispose")
+            && !fix.contains(&last),
+        "{out}"
+    );
+    let place = refused.get("refusal").unwrap().get("where").unwrap();
+    assert_eq!(text(place, "reopened_by"), reversal, "{out}");
+    assert_eq!(text(place, "account"), "1400", "{out}");
+    assert_eq!(text(place, "summary_account"), "1400", "{out}");
+    // Undoing that reversal takes back every lot open on the summary.
+    assert!(place.get("held_by").is_none(), "{out}");
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
+
+    // Reversing the reversal disposes of them again.
+    let restored = doc(&ok(
+        &book,
+        "reverse the reversal",
+        &[
+            "reverse",
+            &reversal,
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-03-31",
+            "--json",
+        ],
+    ));
+    let restored = text(&restored, "vid").to_string();
+    // Its disposal stands again: nothing is open, and no reversal is named.
+    let (code, out, err) = stranded("summary-emptied-disposal");
+    assert_eq!(code, 3, "{out}\n{err}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{out}");
+    assert!(
+        text(&refused, "message").contains("and no lot is open on it")
+            && !text(&refused, "fix").contains("fa reverse"),
+        "{out}"
+    );
+    let place = refused.get("refusal").unwrap().get("where").unwrap();
+    assert!(place.get("reopened_by").is_none(), "{out}");
+    assert!(place.get("held_by").is_none(), "{out}");
+    let emptied_at = frontier(&book).render();
+    let emptied = certify(&book, &dir, "emptied-again", None, &emptied_at)?;
+    assert_pool(&emptied.report, false);
+    replay(&book, &dir, "reopened-on-summary", &reopened)?;
+    replay(&book, &dir, "emptied-again", &emptied)?;
+
+    // A third reversal undoes the disposal once more. The refusal names the
+    // newest reversal of the chain, whose undo brings the disposal back; the
+    // two before it are reversed already.
+    let third = doc(&ok(
+        &book,
+        "reverse the reinstating reversal",
+        &[
+            "reverse",
+            &restored,
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-03-31",
+            "--json",
+        ],
+    ));
+    let third = text(&third, "vid").to_string();
+    let held = frontier(&book);
+    let (code, out, err) = stranded("summary-thrice-reversed-disposal");
+    assert_eq!(code, 3, "{out}\n{err}");
+    let refused = doc(&out);
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{out}");
+    let fix = text(&refused, "fix");
+    assert!(
+        fix.contains(&format!("`fa reverse {third} --reason <code>`"))
+            && !fix.contains(&reversal)
+            && !fix.contains(&restored),
+        "{out}"
+    );
+    let place = refused.get("refusal").unwrap().get("where").unwrap();
+    assert_eq!(text(place, "reopened_by"), third, "{out}");
+    assert!(place.get("held_by").is_none(), "{out}");
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
+    Ok(())
+}
+
+/// fa-wqkg: reversing the reversal of an acquisition also reaches a summary,
+/// and revives that acquisition's lots on it. No reversed disposal takes them
+/// back, so the refusal names the acquisition and no command: undoing it is not
+/// a disposal, and the goods are not on a posting account either.
+#[test]
+fn a_summary_names_the_acquisition_a_reversal_revived_on_it_and_no_command() -> std::io::Result<()>
+{
+    let (_dir, book, evidence) = setup("FIFO")?;
+    let lots = doc(&ok(
+        &book,
+        "the acquisitions",
+        &["gl", "lots", "--account", "1400", "--json"],
+    ));
+    let entry = |cost: &str| {
+        let lot = arr(&lots, "lots")
+            .iter()
+            .find(|lot| text(lot, "original_cost") == cost)
+            .unwrap();
+        text(lot, "entry").to_string()
+    };
+    let (first, second) = (entry("100.00 USD"), entry("20.00 USD"));
+    let reverse = |vid: &str, step: &str| {
+        let out = ok(
+            &book,
+            step,
+            &[
+                "reverse",
+                vid,
+                "--reason",
+                "WrongAmount",
+                "--effective",
+                "2026-03-31",
+                "--json",
+            ],
+        );
+        text(&doc(&out), "vid").to_string()
+    };
+    let undone = reverse(&first, "reverse the first acquisition");
+    reverse(&second, "reverse the second acquisition");
+    ok(
+        &book,
+        "turn the emptied lot account into a summary",
+        &["chart", "promote", "1400", "--on", "2026-03-31", "--json"],
+    );
+    reverse(&undone, "revive the first acquisition on the summary");
+
     let held = frontier(&book);
     let (code, out, err) = run(
         &book,
-        "dispose of shares held on a summary account",
+        "dispose of shares a revived acquisition holds on a summary",
         &[
             "dispose",
             "--account",
@@ -606,7 +775,7 @@ fn a_disposal_reversed_after_its_account_became_a_summary_can_be_reversed_again(
             "--date",
             "2026-03-31",
             "--key",
-            "summary-stranded-disposal",
+            "summary-revived-disposal",
             "--evidence",
             &evidence,
             "--json",
@@ -616,30 +785,24 @@ fn a_disposal_reversed_after_its_account_became_a_summary_can_be_reversed_again(
     let refused = doc(&out);
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-071", "{out}");
     assert!(
-        text(&refused, "message").contains("no longer a debit-normal AnyUnit Asset posting leaf"),
+        text(&refused, "message")
+            .contains("lots are open on it, and no reversed disposal from it can be undone"),
         "{out}"
     );
-    assert_eq!(frontier(&book), held, "the refusal writes nothing");
-
-    // Reversing the reversal disposes of them again.
-    ok(
-        &book,
-        "reverse the reversal",
-        &[
-            "reverse",
-            &reversal,
-            "--reason",
-            "WrongAmount",
-            "--effective",
-            "2026-03-31",
-            "--json",
-        ],
+    let fix = text(&refused, "fix");
+    assert!(
+        fix.contains(&format!("`fa entry show {first}`"))
+            && !fix.contains(&second)
+            && !fix.contains("fa reverse")
+            && !fix.contains("fa dispose")
+            && !fix.contains("posting account that holds the goods"),
+        "{out}"
     );
-    let emptied_at = frontier(&book).render();
-    let emptied = certify(&book, &dir, "emptied-again", None, &emptied_at)?;
-    assert_pool(&emptied.report, false);
-    replay(&book, &dir, "reopened-on-summary", &reopened)?;
-    replay(&book, &dir, "emptied-again", &emptied)?;
+    let place = refused.get("refusal").unwrap().get("where").unwrap();
+    assert_eq!(text(place, "held_by"), first, "{out}");
+    assert!(place.get("reopened_by").is_none(), "{out}");
+    assert_eq!(text(place, "summary_account"), "1400", "{out}");
+    assert_eq!(frontier(&book), held, "the refusal writes nothing");
     Ok(())
 }
 
