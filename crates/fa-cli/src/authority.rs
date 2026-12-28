@@ -1322,18 +1322,43 @@ mod tests {
         }
     }
 
-    /// fad's launch checks ask whether one path is a directory or inside it
-    /// under any spelling (fa-91on): a name that only resembles it is not.
-    #[test]
-    fn lies_within_compares_identity_as_well_as_bytes() {
-        let base = std::env::temp_dir().join(format!(
-            "fa-authority-within-{}-{}",
+    /// A fresh directory name for one test under `parent`.
+    fn fresh_under(parent: &Path, label: &str) -> PathBuf {
+        parent.join(format!(
+            "fa-authority-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
-        ));
+        ))
+    }
+
+    /// Where a test that needs a case-folding volume runs a second time
+    /// when the temporary directory does not fold case. rch points TMPDIR at
+    /// a case-sensitive build volume, so on mac-mini-max the case branches
+    /// below never ran (fa-91on, 2026-12-25). macOS's boot volume folds case
+    /// unless it was formatted otherwise, and /private/tmp is on it.
+    const FOLDING_FALLBACK: Option<&str> = if cfg!(target_os = "macos") {
+        Some("/private/tmp")
+    } else {
+        None
+    };
+
+    /// fad's launch checks ask whether one path is a directory or inside it
+    /// under any spelling (fa-91on): a name that only resembles it is not.
+    #[test]
+    fn lies_within_compares_identity_as_well_as_bytes() {
+        let folds = lies_within_holds_under(&fresh_under(&std::env::temp_dir(), "within"));
+        if let (false, Some(parent)) = (folds, FOLDING_FALLBACK) {
+            lies_within_holds_under(&fresh_under(Path::new(parent), "within"));
+        }
+    }
+
+    /// The checks of `lies_within_compares_identity_as_well_as_bytes` in a
+    /// layout under `base`. Says whether `base` folds case, that is, whether
+    /// the case branch ran.
+    fn lies_within_holds_under(base: &Path) -> bool {
         let book = base.join("books").join("myco");
         std::fs::create_dir_all(&book).expect("create book");
         std::fs::create_dir_all(base.join("books").join("myco2")).expect("create neighbour");
@@ -1344,24 +1369,29 @@ mod tests {
             lies_within(&book.join("new.plan"), &book),
             "a file not made yet"
         );
-        assert!(lies_within(&book, &base));
-        assert!(!lies_within(&base, &book));
+        assert!(lies_within(&book, base));
+        assert!(!lies_within(base, &book));
         assert!(
             !lies_within(&base.join("books").join("myco2"), &book),
             "a name that only begins like the book's"
         );
         assert!(!lies_within(&base.join("books").join("MYCO-copy"), &book));
+        #[cfg(not(unix))]
+        let folds = false;
         #[cfg(unix)]
-        {
-            let folds = std::fs::metadata(base.join("BOOKS")).is_ok();
-            eprintln!("lies_within_compares_identity_as_well_as_bytes: volume folds case: {folds}");
-            if folds {
-                assert!(lies_within(&base.join("BOOKS").join("MYCO"), &book));
-                assert!(lies_within(&base.join("Books/Myco/book.keys"), &book));
-                assert!(lies_within(&book.join("book.keys"), &base.join("BOOKS")));
-                assert!(!lies_within(&base.join("BOOKS").join("MYCO2"), &book));
-            }
+        let folds = std::fs::metadata(base.join("BOOKS")).is_ok();
+        // Which branch ran is evidence: a case-sensitive volume skips one.
+        eprintln!(
+            "lies_within_compares_identity_as_well_as_bytes: {}: volume folds case: {folds}",
+            base.display()
+        );
+        if folds {
+            assert!(lies_within(&base.join("BOOKS").join("MYCO"), &book));
+            assert!(lies_within(&base.join("Books/Myco/book.keys"), &book));
+            assert!(lies_within(&book.join("book.keys"), &base.join("BOOKS")));
+            assert!(!lies_within(&base.join("BOOKS").join("MYCO2"), &book));
         }
+        folds
     }
 
     /// fa-smz9: a root named at launch (`fa-mcp --files`) travels to fad, which
@@ -1399,14 +1429,16 @@ mod tests {
     /// reach of every caller path, or `document add` could import the key.
     #[test]
     fn files_root_never_reaches_the_book_or_its_key_file() {
-        let base = std::env::temp_dir().join(format!(
-            "fa-authority-book-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let folds = files_root_guards_hold_under(&fresh_under(&std::env::temp_dir(), "book"));
+        if let (false, Some(parent)) = (folds, FOLDING_FALLBACK) {
+            files_root_guards_hold_under(&fresh_under(Path::new(parent), "book"));
+        }
+    }
+
+    /// The checks of `files_root_never_reaches_the_book_or_its_key_file` in
+    /// the registry's layout under `base`. Says whether `base` folds case,
+    /// that is, whether the case branches ran.
+    fn files_root_guards_hold_under(base: &Path) -> bool {
         let book = base.join("books").join("myco");
         std::fs::create_dir_all(&book).expect("create book");
         std::fs::write(book.join("book.keys"), b"secret").expect("write default keys");
@@ -1431,7 +1463,7 @@ mod tests {
             &[],
         )
         .unwrap()
-        .with_files(Some(base.clone()))
+        .with_files(Some(base.to_path_buf()))
         .expect("a root that contains the book is allowed");
         // Positive: an ordinary document beside the book.
         assert!(
@@ -1451,12 +1483,15 @@ mod tests {
         // Another name for one of them is refused like the name itself: a
         // hard link to either key file and, on a volume that folds case,
         // the same path in another case, including a new file in the book.
+        #[cfg(not(unix))]
+        let folds = false;
         #[cfg(unix)]
-        {
+        let folds = {
             let folds = std::fs::metadata(base.join("BOOKS")).is_ok();
             // Which branch ran is evidence: a case-sensitive volume skips one.
             eprintln!(
-                "files_root_never_reaches_the_book_or_its_key_file: volume folds case: {folds}"
+                "files_root_never_reaches_the_book_or_its_key_file: {}: volume folds case: {folds}",
+                base.display()
             );
             let mut names = vec![("docs/default.txt", false), ("docs/explicit.txt", false)];
             let mut in_book = vec![("docs/default.txt", false)];
@@ -1482,13 +1517,14 @@ mod tests {
             }
             // The daemon's root knows the book directory and its default keys.
             for (raw, missing) in in_book {
-                let refused = resolve_in_daemon_files_root(&base, &book, raw, missing).unwrap_err();
+                let refused = resolve_in_daemon_files_root(base, &book, raw, missing).unwrap_err();
                 assert!(
                     refused.contains("inside book directory"),
                     "{raw}: {refused}"
                 );
             }
-        }
+            folds
+        };
         // A root inside the book directory is refused at launch.
         let inside = LaunchAuthority::new(book.clone(), None, "agent-7", LaunchProfile::Agent, &[])
             .unwrap()
@@ -1496,6 +1532,7 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(inside.contains("inside the book directory"), "{inside}");
+        folds
     }
 
     /// A fresh directory for one test, under the system temporary directory.
