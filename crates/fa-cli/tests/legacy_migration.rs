@@ -178,6 +178,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A new, retained directory for one fixture's book and files.
+fn fixture_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = std::env::temp_dir().join(format!(
+            "fa-legacy-migration-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("create retained fixture {}: {error}", path.display()),
+        }
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     book: PathBuf,
@@ -204,19 +221,7 @@ impl Fixture {
         go_live: &str,
         entities: &[&str],
     ) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = loop {
-            let path = std::env::temp_dir().join(format!(
-                "fa-legacy-migration-cli-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => break path,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("create retained fixture {}: {error}", path.display()),
-            }
-        };
+        let dir = fixture_dir();
         let book = dir.join("book");
         let mut create = vec![
             "book",
@@ -4091,4 +4096,165 @@ fn a_wrong_opening_balance_is_corrected_by_following_the_refusals() {
     assert_eq!(fixture.cash_at("FY2026-P07", None), "115.50 USD");
     ok(book, &["registers", "advance", "--period", "FY2026-P07"]);
     ok(book, &["verify", "registers", "--period", "FY2026-P07"]);
+}
+
+/// A book whose equity account carries two currencies, and the trial balance
+/// document its run declares (fa-4kch). USD is the base unit, so the book
+/// registers it before EUR, while EUR sorts before USD by code.
+struct TwoCurrencyBook {
+    dir: PathBuf,
+    book: PathBuf,
+    trial_balance: String,
+    intents: std::cell::Cell<u32>,
+}
+
+impl TwoCurrencyBook {
+    fn new() -> Self {
+        let dir = fixture_dir();
+        let book = dir.join("book");
+        ok(
+            &book,
+            &[
+                "book",
+                "create",
+                "--name",
+                "Two-currency opening",
+                "--base-unit",
+                "USD",
+                "--opening-date",
+                "2026-07-01",
+            ],
+        );
+        let file = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            path.display().to_string()
+        };
+        let chart = file(
+            "chart.json",
+            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Clients abroad","type":"Asset","unit":"EUR"},{"code":"3000","name":"Opening equity","type":"Equity","unit":"any-currency"}]}"#,
+        );
+        ok(&book, &["chart", "import", &chart]);
+        ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+        let balance = file(
+            "two-currency-trial-balance.csv",
+            "account,unit,debit,credit\n1000,USD,40.00,\n1200,EUR,500.00,\n3000,USD,,40.00\n3000,EUR,,500.00\n",
+        );
+        let added = ok(
+            &book,
+            &[
+                "document",
+                "add",
+                &balance,
+                "--kind",
+                "Spreadsheet",
+                "--mime",
+                "text/csv",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let trial_balance = text(data(&added), "oid").to_string();
+        Self {
+            dir,
+            book,
+            trial_balance,
+            intents: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `fa migrate open` of the run `two-currency`, declaring `lines` as
+    /// (account, unit, side, amount) in the order given.
+    fn open(&self, lines: &[(&str, &str, &str, &str)]) -> (i32, Json) {
+        let lines: Vec<Json> = lines
+            .iter()
+            .map(|&(account, unit, side, amount)| {
+                obj(vec![
+                    ("account", s(account)),
+                    ("unit", s(unit)),
+                    (side, s(amount)),
+                ])
+            })
+            .collect();
+        let intent = obj(vec![
+            ("run_key", s("two-currency")),
+            ("source_system", s("legacy-csv")),
+            ("mode", s("OpeningOnly")),
+            ("trial_balance", s(&self.trial_balance)),
+            ("opening_date", s("2026-01-01")),
+            ("lines", Json::Arr(lines)),
+        ]);
+        let n = self.intents.get();
+        self.intents.set(n + 1);
+        let path = self.dir.join(format!("run-{n}.json"));
+        std::fs::write(&path, intent.render()).unwrap();
+        run(
+            &self.book,
+            &["migrate", "open", "--intent", &path.display().to_string()],
+        )
+    }
+}
+
+/// fa-4kch: the person writing a run gives its lines in any order (here
+/// accounts out of order and, on 3000, EUR before USD as unit codes sort);
+/// `fa migrate open` stores them in the book's order, so the run declared in
+/// another order is the same run. Opening it again is already recorded, where
+/// a different body under the same key is refused (FA-REF-032).
+#[test]
+fn a_run_whose_lines_are_given_in_any_order_opens_the_same_run() {
+    let book = TwoCurrencyBook::new();
+    let (status, first) = book.open(&[
+        ("3000", "EUR", "credit", "500.00"),
+        ("1200", "EUR", "debit", "500.00"),
+        ("3000", "USD", "credit", "40.00"),
+        ("1000", "USD", "debit", "40.00"),
+    ]);
+    assert_eq!(status, 0, "{}", first.render());
+    let (status, again) = book.open(&[
+        ("1000", "USD", "debit", "40.00"),
+        ("1200", "EUR", "debit", "500.00"),
+        ("3000", "USD", "credit", "40.00"),
+        ("3000", "EUR", "credit", "500.00"),
+    ]);
+    assert_eq!(status, 0, "{}", again.render());
+    let (first, again) = (data(&first), data(&again));
+    assert_eq!(first.get("already_recorded"), Some(&Json::Bool(false)));
+    assert_eq!(again.get("already_recorded"), Some(&Json::Bool(true)));
+    for field in ["run_vid", "control_entry", "recorded_at"] {
+        assert_eq!(first.get(field), again.get(field), "{field}");
+    }
+
+    let (status, changed) = book.open(&[
+        ("1000", "USD", "debit", "41.00"),
+        ("1200", "EUR", "debit", "500.00"),
+        ("3000", "USD", "credit", "41.00"),
+        ("3000", "EUR", "credit", "500.00"),
+    ]);
+    assert_eq!(status, 6, "{}", changed.render());
+    assert_eq!(text(data(&changed), "refusal_id"), "FA-REF-032");
+}
+
+/// fa-4kch: a repeated (account, unit) line stays a refusal. It names the
+/// account and unit by code and both lines by the positions the person gave,
+/// and nothing is written.
+#[test]
+fn a_repeated_declared_line_is_refused_naming_its_account_unit_and_both_lines() {
+    let book = TwoCurrencyBook::new();
+    let before = head(&book.book);
+    let (status, refused) = book.open(&[
+        ("3000", "USD", "credit", "20.00"),
+        ("1000", "USD", "debit", "40.00"),
+        ("3000", "USD", "credit", "20.00"),
+    ]);
+    let rendered = refused.render();
+    assert_eq!(status, 2, "{rendered}");
+    assert!(
+        rendered.contains("lines[2] repeats lines[0]: both declare `3000` in USD"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("declare `3000` in USD once"),
+        "{rendered}"
+    );
+    assert_eq!(head(&book.book), before);
 }

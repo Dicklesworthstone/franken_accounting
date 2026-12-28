@@ -216,13 +216,40 @@ fn parse_migration_tb_lines(
                 ));
             }
         };
-        out.push(fa_journal::TrialBalanceLine {
-            account_code: account.clone(),
-            unit: line_unit,
-            mantissa,
-        });
+        out.push((
+            idx,
+            fa_journal::TrialBalanceLine {
+                account_code: account.clone(),
+                unit: line_unit,
+                mantissa,
+            },
+        ));
     }
-    Ok(out)
+    // The body stores its lines by account code, then by the unit's place in
+    // the book's registry, which the person writing the run never sees: the
+    // order they give carries no meaning, so the lines take the stored order
+    // here (fa-4kch). The sort is stable, so a repeated line is named after
+    // the line it repeats, by the positions the person gave.
+    out.sort_by(|(_, a), (_, b)| {
+        (a.account_code.as_str(), a.unit).cmp(&(b.account_code.as_str(), b.unit))
+    });
+    if let Some(pair) = out
+        .windows(2)
+        .find(|w| (&w[0].1.account_code, w[0].1.unit) == (&w[1].1.account_code, w[1].1.unit))
+    {
+        let ((first, line), (second, _)) = (&pair[0], &pair[1]);
+        let unit = registered_unit_spelling(line.unit, &ctx.units)?;
+        let account = &line.account_code;
+        return Err(usage(
+            format!(
+                "{what}[{second}] repeats {what}[{first}]: both declare `{account}` in {unit}, and a trial balance has one line for each account and unit"
+            ),
+            format!(
+                "declare `{account}` in {unit} once, at the balance the legacy trial balance states"
+            ),
+        ));
+    }
+    Ok(out.into_iter().map(|(_, line)| line).collect())
 }
 
 /// A run file is the declaration the finished migration is tied out against,

@@ -1394,8 +1394,10 @@ impl OldBooks {
             );
             text(data(&added), "oid").to_string()
         };
-        // A run declares its lines in ascending account order: the shares held
-        // stand after 1200 and the share capital after 3000.
+        // The run's lines in account order, as the balance document gives them:
+        // the shares held after 1200 and the share capital after 3000.
+        // (`migrate open` stores declared lines in the book's order whatever
+        // order they come in, fa-4kch.)
         let (handed_over, held, shares_held, share_capital) = if shares {
             (
                 "clients,2025-12-31,Shares held,10,,SHARE,Shares handed over,2025-12-31T12:00:00Z,old-books\n\

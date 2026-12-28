@@ -413,10 +413,56 @@ fn check_lines(
             )));
         }
     }
-    if !fa_model::canon::strictly_ascending(lines, |l| (l.account_code.clone(), l.unit)) {
-        return Err(structure(
-            "lines must be strictly ascending by (account_code, unit)".into(),
-        ));
+    // The stored order: account code, then the unit's place in this book's
+    // registry, which a person writing the run never sees. `fa migrate open`
+    // puts declared lines in this order itself (fa-4kch); this answers a body
+    // built any other way, naming the lines by the codes people type.
+    fn key(l: &TrialBalanceLine) -> (&str, UnitId) {
+        (l.account_code.as_str(), l.unit)
+    }
+    if let Some(i) = lines.windows(2).position(|w| key(&w[0]) >= key(&w[1])) {
+        let (earlier, later) = (&lines[i], &lines[i + 1]);
+        let named = |n: usize, l: &TrialBalanceLine| {
+            format!(
+                "line {n} (`{}` {})",
+                l.account_code,
+                unit_name(book, l.unit)
+            )
+        };
+        let (why, fix) = if key(earlier) == key(later) {
+            (
+                format!(
+                    "{} repeats {}: an account declares one line in each unit",
+                    named(i + 1, later),
+                    named(i, earlier)
+                ),
+                format!(
+                    "declare `{}` in {} once, at the balance the legacy trial balance states",
+                    later.account_code,
+                    unit_name(book, later.unit)
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "{} stands after {}: lines are in ascending order of account code, then of the unit's registration in this book",
+                    named(i + 1, later),
+                    named(i, earlier)
+                ),
+                format!(
+                    "put line {} before line {i}, or declare the lines through `fa migrate open`, which orders them",
+                    i + 1
+                ),
+            )
+        };
+        return Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("{what}: {why}"),
+            "plan §8.6, Appendix A MigrationRun",
+            fix,
+        )
+        .at("line", i + 1));
     }
     let mut per_unit: BTreeMap<UnitId, i128> = BTreeMap::new();
     for l in lines {
@@ -2445,6 +2491,7 @@ fn recorded_or_conflict<V: asupersync::fs::Vfs + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::refusal::Locus;
 
     fn body() -> RunBody {
         RunBody {
@@ -2470,6 +2517,81 @@ mod tests {
             detail_base: Vec::new(),
             sole_opening_source: false,
         }
+    }
+
+    /// fa-4kch: a body whose lines are out of the stored order is refused
+    /// naming the first pair out of order by line, account code and unit
+    /// code, never by the registry index; `where` carries the later line. A
+    /// repeated line is named with the line it repeats.
+    #[test]
+    fn check_lines_names_the_first_pair_out_of_order_by_account_and_unit_code() {
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let eur = units.lookup("EUR").expect("EUR");
+        assert!(usd < eur, "the defaults register USD before EUR");
+        let book = BookContext {
+            book_id: Id128([1; 16]),
+            calendar: fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("calendar"),
+            units,
+            seal_key: fa_model::SealKey([0x65; 32]),
+            symbols: fa_model::SymbolTable::compiled(),
+        };
+        let line = |account_code: &str, unit: UnitId, mantissa: i128| TrialBalanceLine {
+            account_code: account_code.into(),
+            unit,
+            mantissa,
+        };
+        let at = |refusal: &Refusal| refusal.detail.as_ref().map(|d| d.at.clone());
+        let mut b = body();
+        // In unit-code order, as a person sorts them: EUR before USD on 3000.
+        b.lines = vec![
+            line("1000", usd, 4_000),
+            line("1200", eur, 50_000),
+            line("3000", eur, -50_000),
+            line("3000", usd, -4_000),
+        ];
+        let refused = b.check(&book).expect_err("EUR before USD on one account");
+        assert_eq!((refused.code, refused.exit), (code::STRUCTURE, exit::USAGE));
+        assert!(
+            refused
+                .message
+                .contains("line 3 (`3000` USD) stands after line 2 (`3000` EUR)"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused.fix.contains("put line 3 before line 2"),
+            "{}",
+            refused.fix
+        );
+        assert_eq!(at(&refused), Some(vec![("line", Locus::Index(3))]));
+
+        // The stored order is admitted.
+        b.lines.swap(2, 3);
+        b.check(&book).expect("lines in the stored order");
+
+        // A repeated line names both lines; the first pair out of order is
+        // the one named, not a later one.
+        b.lines = vec![
+            line("1000", usd, 4_000),
+            line("3000", usd, -2_000),
+            line("3000", usd, -2_000),
+            line("2000", usd, 1),
+        ];
+        let repeated = b.check(&book).expect_err("a repeated line");
+        assert!(
+            repeated
+                .message
+                .contains("line 2 (`3000` USD) repeats line 1 (`3000` USD)"),
+            "{}",
+            repeated.message
+        );
+        assert!(
+            repeated.fix.contains("declare `3000` in USD once"),
+            "{}",
+            repeated.fix
+        );
+        assert_eq!(at(&repeated), Some(vec![("line", Locus::Index(2))]));
     }
 
     #[test]
