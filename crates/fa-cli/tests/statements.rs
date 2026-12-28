@@ -4221,6 +4221,88 @@ fn registered_later(report: &Json, unit: &str) {
     }
 }
 
+/// fa-caud: the certified comparison or trace `oid` verifies offline from its
+/// bundle alone, through the fa-verify command and its library. `registered`
+/// units were registered between its sources, so the bundle carries the
+/// earlier units documents and the earlier statement lists exactly that many
+/// units fewer. Answers the comparison fa-verify recomputed. Needs a witnessed
+/// checkpoint.
+fn verified_offline(
+    fixture: &Fixture,
+    mode: &str,
+    oid: &str,
+    registered: usize,
+) -> fa_verify::report::VerifiedStatementDiff {
+    let bundle = fixture.dir.join(format!("{mode}-{oid}.fab"));
+    let receipt = fixture.dir.join(format!("{mode}-{oid}.receipt"));
+    let produced = ok(
+        &fixture.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &format!("C:{oid}"),
+            "--out",
+            bundle.to_str().unwrap(),
+            "--receipt-out",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    let produced = custom::event(&produced, "bundle_produced");
+    let key = text(produced, "checkpoint_public_key");
+    // The digest the recipient pins, as the producer's verify command names it.
+    let verify = text(produced, "verify");
+    let expected = verify
+        .split_once("--expect ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{mode}: no --expect in {verify}"));
+    let argv = [
+        "report",
+        bundle.to_str().unwrap(),
+        "--key",
+        key,
+        "--receipt",
+        receipt.to_str().unwrap(),
+        "--expect",
+        expected,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(
+        offline.exit, 0,
+        "{mode}: {}{}",
+        offline.stdout, offline.stderr
+    );
+    let verified = fa_verify::report::verify_report_expected(
+        &std::fs::read(&bundle).unwrap(),
+        &[unhex(key).try_into().unwrap()],
+        None,
+        Some(&std::fs::read(&receipt).unwrap()),
+        Some(&unhex(expected).try_into().unwrap()),
+    )
+    .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
+    let comparison = match mode {
+        "diff" => verified.statement_diff.unwrap(),
+        _ => verified.statement_trace.unwrap().summary,
+    };
+    assert_eq!(
+        comparison.before.units.len() + registered,
+        comparison.after.units.len(),
+        "{mode}"
+    );
+    comparison
+}
+
+/// The bundle `verified_offline` produced for `mode` and `oid`, and its minor
+/// version: the u16 after the length-framed format and the major.
+fn produced_bundle(fixture: &Fixture, mode: &str, oid: &str) -> (Vec<u8>, u16) {
+    let bundle = std::fs::read(fixture.dir.join(format!("{mode}-{oid}.fab"))).unwrap();
+    let format = u32::from_le_bytes(bundle[..4].try_into().unwrap()) as usize;
+    let minor = u16::from_le_bytes(bundle[4 + format + 2..4 + format + 4].try_into().unwrap());
+    (bundle, minor)
+}
+
 /// fa-caud: registering a unit between two frontiers used to stop every
 /// comparison across it (FA-REF-152 "statement comparison changes more than
 /// the recorded frontier"). The certified diff and trace now cross it, with
@@ -4347,6 +4429,7 @@ fn a_trace_and_a_restatement_disclosure_cross_the_registration_of_a_unit() {
         &["statement", "income-statement", "--for", "FY2026-P03"],
     ));
 
+    let mut certified = Vec::new();
     for mode in ["diff", "trace"] {
         let out = fixture.dir.join(format!("{mode}.cert"));
         let compared = ok(
@@ -4368,6 +4451,8 @@ fn a_trace_and_a_restatement_disclosure_cross_the_registration_of_a_unit() {
             ],
         );
         assert_eq!(text(&compared[0], "event"), format!("statement_{mode}"));
+        assert_eq!(compared.len(), 2, "{compared:?}");
+        certified.push((mode, text(data(&compared[1]), "oid").to_string()));
         registered_later(data(&compared[0]), "XAU");
         let sales = array(data(&compared[0]), "lines")
             .iter()
@@ -4386,6 +4471,31 @@ fn a_trace_and_a_restatement_disclosure_cross_the_registration_of_a_unit() {
             array(gold, "delta")[0].as_str(),
             Some("1.250000 XAU"),
             "{mode}: {gold:?}"
+        );
+    }
+
+    // A recipient without the book verifies both across the registration
+    // (fa-caud).
+    ok(book, &["checkpoint", "create", "--grant", "witness"]);
+    for (mode, oid) in &certified {
+        let comparison = verified_offline(&fixture, mode, oid, 1);
+        // XAU's rows start at zero (1.250000 XAU and 17.00 USD in the first
+        // column).
+        assert!(
+            comparison.lines.iter().any(|line| {
+                line.before.iter().all(|amount| *amount == 0)
+                    && line.delta.first() == Some(&1_250_000)
+            }),
+            "{mode}: {:?}",
+            comparison.lines
+        );
+        assert!(
+            comparison
+                .lines
+                .iter()
+                .any(|line| line.delta.first() == Some(&1_700)),
+            "{mode}: {:?}",
+            comparison.lines
         );
     }
 
@@ -4603,6 +4713,7 @@ fn a_diff_and_a_trace_cross_a_unit_version() {
         book,
         &["statement", "income-statement", "--for", "FY2026-P03"],
     ));
+    let mut certified = Vec::new();
     for mode in ["diff", "trace"] {
         let compared = ok(
             book,
@@ -4617,9 +4728,12 @@ fn a_diff_and_a_trace_cross_a_unit_version() {
                 &before,
                 "--after",
                 &after,
+                "--certify",
             ],
         );
         assert_eq!(text(&compared[0], "event"), format!("statement_{mode}"));
+        assert_eq!(compared.len(), 2, "{compared:?}");
+        certified.push((mode, text(data(&compared[1]), "oid").to_string()));
         let report = data(&compared[0]);
         let euro: Vec<_> = array(report, "lines")
             .iter()
@@ -4645,4 +4759,218 @@ fn a_diff_and_a_trace_cross_a_unit_version() {
             "{mode}: {sales:?}"
         );
     }
+    // Offline, EUR@v1 is the one unit the earlier statement does not list.
+    ok(book, &["checkpoint", "create", "--grant", "witness"]);
+    for (mode, oid) in &certified {
+        let comparison = verified_offline(&fixture, mode, oid, 1);
+        assert!(
+            comparison
+                .lines
+                .iter()
+                .any(|line| line.delta.first() == Some(&1_700)),
+            "{mode}: {:?}",
+            comparison.lines
+        );
+    }
+}
+
+/// fa-caud: a trace across two unit registrations has sources under three
+/// registry closures: before XAU, between XAU and XAG, and the report's own.
+/// Its bundle sets minor bit 2 and carries one units document for each of the
+/// two earlier closures, in source order, and a recipient without the book
+/// verifies every publication, the gold sale's under the middle closure.
+#[test]
+fn a_trace_across_two_unit_registrations_carries_a_units_document_for_each() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let known_at = |events: &[Json]| data(&events[0]).get("known_at").unwrap().render();
+    fixture.post("before-units", "2026-03-12", "6000", "1000", "40.00 USD");
+    let before = known_at(&ok(
+        book,
+        &["statement", "income-statement", "--for", "FY2026-P03"],
+    ));
+    for (unit, scale, asset, sales, amount) in [
+        ("XAU", "6", "1500", "4500", "1.250000 XAU"),
+        ("XAG", "4", "1510", "4510", "2.5000 XAG"),
+    ] {
+        ok(
+            book,
+            &["unit", "add", unit, "--scale", scale, "--kind", "commodity"],
+        );
+        for (code, kind) in [(asset, "Asset"), (sales, "Revenue")] {
+            let account = fixture.dir.join(format!("{code}.json"));
+            std::fs::write(
+                &account,
+                format!(
+                    r#"{{"code":"{code}","name":"{unit} {kind}","type":"{kind}","unit":"{unit}"}}"#
+                ),
+            )
+            .unwrap();
+            ok(
+                book,
+                &[
+                    "chart",
+                    "open",
+                    account.to_str().unwrap(),
+                    "--opened",
+                    "2026-03-01",
+                ],
+            );
+        }
+        fixture.post(&format!("{unit}-sale"), "2026-03-13", asset, sales, amount);
+    }
+    let after = known_at(&ok(
+        book,
+        &["statement", "income-statement", "--for", "FY2026-P03"],
+    ));
+    let traced = ok(
+        book,
+        &[
+            "statement",
+            "trace",
+            "--definition",
+            "income-statement",
+            "--for",
+            "FY2026-P03",
+            "--before",
+            &before,
+            "--after",
+            &after,
+            "--certify",
+        ],
+    );
+    assert_eq!(text(&traced[0], "event"), "statement_trace");
+    assert_eq!(traced.len(), 2, "{traced:?}");
+    let report = data(&traced[0]);
+    for unit in ["XAU", "XAG"] {
+        registered_later(report, unit);
+    }
+    // The gold sale is published after XAU's registration and before XAG's,
+    // so its source has neither the earliest closure nor the report's.
+    let changes = |publication: &Json, unit: &str| {
+        array(publication, "changes")
+            .iter()
+            .any(|row| text(row, "unit") == unit)
+    };
+    assert!(
+        array(report, "publications")
+            .iter()
+            .any(|publication| changes(publication, "XAU") && !changes(publication, "XAG")),
+        "{report:?}"
+    );
+    let oid = text(data(&traced[1]), "oid").to_string();
+
+    ok(book, &["checkpoint", "create", "--grant", "witness"]);
+    let summary = verified_offline(&fixture, "trace", &oid, 2);
+    let (bundle, minor) = produced_bundle(&fixture, "trace", &oid);
+    assert_eq!(minor & 2, 2, "minor {minor}");
+    // Units documents (fa:registry-document:v1) with each unit's row: XAU's
+    // in the middle closure's and the report's, XAG's in the report's only.
+    // With the middle sources under the report's closure there would be one
+    // XAU row, and with the earliest document alone none outside the report.
+    let rows = |code: &str| {
+        let mut field = 4u64.to_le_bytes().to_vec();
+        field.extend_from_slice(b"code");
+        field.push(1);
+        field.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        field.extend_from_slice(code.as_bytes());
+        bundle
+            .windows(field.len())
+            .filter(|bytes| *bytes == field.as_slice())
+            .count()
+    };
+    assert_eq!((rows("XAU"), rows("XAG")), (2, 1));
+    // Both units' rows start at zero: 1.250000 XAU and 2.5000 XAG of sales.
+    for delta in [1_250_000, 25_000] {
+        assert!(
+            summary.lines.iter().any(|line| {
+                line.before.iter().all(|amount| *amount == 0) && line.delta.first() == Some(&delta)
+            }),
+            "{delta}: {:?}",
+            summary.lines
+        );
+    }
+}
+
+/// fa-caud: a functional comparison across the registration of a currency
+/// verifies offline. A functional statement lists only its base unit, so the
+/// two sources differ in their registry closure and not in their units: the
+/// bundle still carries the earlier units document, and fa-verify checks the
+/// earlier source against it on the functional path.
+#[test]
+fn a_functional_diff_across_a_registered_currency_verifies_offline() {
+    let fixture = Fixture::new();
+    let book = &fixture.book;
+    let known_at = |events: &[Json]| data(&events[0]).get("known_at").unwrap().render();
+    let statement = [
+        "statement",
+        "balance-sheet",
+        "--functional",
+        "--for",
+        "FY2026-P03",
+    ];
+    fixture.post("before-sgd", "2026-03-12", "6000", "1000", "40.00 USD");
+    let before = known_at(&ok(book, &statement));
+    ok(
+        book,
+        &[
+            "unit",
+            "add",
+            "SGD",
+            "--scale",
+            "2",
+            "--kind",
+            "currency",
+            "--iso-code",
+            "702",
+        ],
+    );
+    fixture.post("after-sgd", "2026-03-14", "1000", "4000", "17.00 USD");
+    let after = known_at(&ok(book, &statement));
+    let compared = ok(
+        book,
+        &[
+            "statement",
+            "diff",
+            "--functional",
+            "--definition",
+            "balance-sheet",
+            "--for",
+            "FY2026-P03",
+            "--before",
+            &before,
+            "--after",
+            &after,
+            "--certify",
+        ],
+    );
+    assert_eq!(text(&compared[0], "event"), "statement_diff");
+    assert_eq!(
+        data(&compared[0]).get("functional"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(compared.len(), 2, "{compared:?}");
+    let oid = text(data(&compared[1]), "oid").to_string();
+
+    ok(book, &["checkpoint", "create", "--grant", "witness"]);
+    let comparison = verified_offline(&fixture, "diff", &oid, 0);
+    assert!(
+        matches!(
+            comparison.valuation,
+            fa_verify::report::StatementDiffValuation::Functional { .. }
+        ),
+        "{:?}",
+        comparison.valuation
+    );
+    let (_, minor) = produced_bundle(&fixture, "diff", &oid);
+    assert_eq!(minor & 2, 2, "minor {minor}");
+    // The 17.00 USD sale after the registration.
+    assert!(
+        comparison
+            .lines
+            .iter()
+            .any(|line| line.delta.first() == Some(&1_700)),
+        "{:?}",
+        comparison.lines
+    );
 }

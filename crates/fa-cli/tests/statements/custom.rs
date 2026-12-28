@@ -1074,3 +1074,78 @@ fn pinned_custom_statement_reads_at_prefix_and_refuses_head_scope_and_certify_pr
         "refused custom statement reads and certifications must publish no AccessEvent"
     );
 }
+
+/// fa-caud: a comparison of two certified company statements across the
+/// registration of a currency verifies offline on the custom path. The
+/// bundle carries the earlier statement's units document, and the earlier
+/// company statement lists one unit fewer.
+#[test]
+fn a_company_statement_diff_across_a_registered_currency_verifies_offline() {
+    let fixture = Fixture::new();
+    let (plan, a, b) = approved_review(&fixture, &layout(&fixture, 1), "2026-01-01", "company-sgd");
+    activate(&fixture, &plan, &a, &b);
+    let certify = || {
+        let events = ok(
+            &fixture.book,
+            &[
+                "statement",
+                "custom",
+                "--definition",
+                "company-income",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+            ],
+        );
+        format!("C:{}", text(event(&events, "report_certificate"), "oid"))
+    };
+    fixture.post("before-sgd", "2026-03-12", "6000", "1000", "40.00 USD");
+    let before = certify();
+    ok(
+        &fixture.book,
+        &[
+            "unit",
+            "add",
+            "SGD",
+            "--scale",
+            "2",
+            "--kind",
+            "currency",
+            "--iso-code",
+            "702",
+        ],
+    );
+    fixture.post("after-sgd", "2026-03-14", "1000", "4000", "17.00 USD");
+    let after = certify();
+    let compared = ok(
+        &fixture.book,
+        &[
+            "statement",
+            "diff",
+            "--before-certificate",
+            &before,
+            "--after-certificate",
+            &after,
+            "--certify",
+        ],
+    );
+    let oid = text(event(&compared, "report_certificate"), "oid").to_string();
+
+    ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
+    let comparison = verified_offline(&fixture, "diff", &oid, 1);
+    assert!(comparison.custom.is_some(), "{comparison:?}");
+    let (_, minor) = produced_bundle(&fixture, "diff", &oid);
+    assert_eq!(minor & 2, 2, "minor {minor}");
+    // The 17.00 USD sale after the registration.
+    assert!(
+        comparison
+            .lines
+            .iter()
+            .any(|line| line.delta.first() == Some(&1_700)),
+        "{:?}",
+        comparison.lines
+    );
+}

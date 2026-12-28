@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::metadata::EvolvedUnit;
 use super::{
     Certificate as NativeCertificate, MAX_REPORT_BUNDLE_BYTES, ReportError, Selection,
     StatementMapping, VerifiedCustomActivation, VerifiedCustomStatement,
@@ -185,6 +186,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
     })
 }
 
+/// The two sources ask the same sequence-selected trunk statement, valuation
+/// measure and frontier order. Their registry closures are checked apart: the
+/// report's, or an earlier one the bundle carries a units document for
+/// (`SourceUnits::units_at`, fa-caud).
 pub(super) fn bind(
     before: &NativeCertificate<'_>,
     after: &NativeCertificate<'_>,
@@ -209,13 +214,94 @@ pub(super) fn bind(
             "comparison sources must ask the same sequence-selected trunk statement and valuation measure at ordered frontiers",
         ));
     }
-    if before.registry_digest != after.registry_digest {
-        return Err(failed(
-            "registry_closure",
-            "comparison sources require the same authenticated registry closure; cross-epoch comparison is unsupported",
-        ));
-    }
     Ok(())
+}
+
+/// The unit universe of each source of a statement comparison or trace
+/// (fa-caud). A source with the report's registry closure has the report's
+/// authenticated units. An earlier source whose closure differs has the units
+/// of the earlier document the bundle carries for that closure
+/// (`registry::earlier_units`), which must list exactly the units the journal
+/// had registered by that source's frontier.
+pub(super) struct SourceUnits<'a> {
+    closure: [u8; 32],
+    units: Vec<u32>,
+    journaled: BTreeMap<u32, EvolvedUnit>,
+    earlier: Vec<([u8; 32], Vec<u32>, &'a [u8])>,
+}
+
+impl<'a> SourceUnits<'a> {
+    /// `closure`, `units` and `journaled` are the report's own: its
+    /// authenticated closure and units, and the units the journal registered
+    /// by its frontier. `earlier` holds each carried units document with the
+    /// closure and units it gives.
+    pub(super) fn new(
+        closure: [u8; 32],
+        units: Vec<u32>,
+        journaled: BTreeMap<u32, EvolvedUnit>,
+        earlier: Vec<([u8; 32], Vec<u32>, &'a [u8])>,
+    ) -> Self {
+        Self {
+            closure,
+            units,
+            journaled,
+            earlier,
+        }
+    }
+
+    /// The units of a source whose journal, replayed through its frontier,
+    /// registered `journaled`. Whatever its closure, a source lists no unit
+    /// the journal registered after its frontier.
+    pub(super) fn units_at(
+        &self,
+        certificate: &NativeCertificate<'_>,
+        journaled: &BTreeMap<u32, EvolvedUnit>,
+    ) -> Result<&[u32], ReportError> {
+        let units = if certificate.registry_digest == self.closure {
+            // The report's document already lists every unit the journal
+            // registered by the report's later or equal frontier.
+            self.units.as_slice()
+        } else {
+            let Some((_, units, document)) = self
+                .earlier
+                .iter()
+                .find(|(closure, ..)| *closure == certificate.registry_digest)
+            else {
+                return Err(failed(
+                    "registry_closure",
+                    "a comparison or trace source has neither the report's registry closure nor an earlier one the bundle carries",
+                ));
+            };
+            // Every unit the journal had registered by the source's frontier
+            // is listed as registered.
+            super::registry::verify_evolved_units(document, journaled)?;
+            units.as_slice()
+        };
+        let later = |unit: &u32| self.journaled.contains_key(unit) && !journaled.contains_key(unit);
+        if let Some(unit) = units.iter().find(|unit| later(unit)) {
+            return Err(failed(
+                "registry_closure",
+                format!(
+                    "the units of the source known at {} list unit {unit}, which the journal registered after it",
+                    certificate.known_at
+                ),
+            ));
+        }
+        if let Some(unit) = self
+            .units
+            .iter()
+            .find(|unit| units.binary_search(unit).is_err() && !later(unit))
+        {
+            return Err(failed(
+                "registry_closure",
+                format!(
+                    "the units of the source known at {} leave off unit {unit}, which the journal did not register after it",
+                    certificate.known_at
+                ),
+            ));
+        }
+        Ok(units)
+    }
 }
 
 /// Each source report and its exact bytes have already been independently
@@ -349,6 +435,8 @@ pub(super) fn derive(
     after: VerifiedStatement,
     after_bytes: &[u8],
 ) -> Result<(VerifiedStatementDiff, Vec<u8>), ReportError> {
+    // Each source's registry closure is checked where its units are resolved
+    // (`SourceUnits::units_at`); this checks they ask the same question.
     bind(before_certificate, after_certificate)?;
     let custom = matches!(before_certificate.selection, Selection::CustomStatement(_));
     if functional != before_certificate.functional {
@@ -361,49 +449,80 @@ pub(super) fn derive(
         || before.definition_name != after.definition_name
         || before.definition_version != after.definition_version
         || before.kind != after.kind
-        || before.units != after.units
         || before.columns != after.columns
-        || before.lines.len() != after.lines.len()
     {
         return Err(failed(
             "statement_diff_selection",
-            "historical statements differ in their definition, columns or complete unit universe",
+            "historical statements differ in their definition or columns",
         ));
     }
-    let mut lines = Vec::with_capacity(before.lines.len());
-    for (old, new) in before.lines.iter().zip(&after.lines) {
-        if old.code != new.code
-            || old.label != new.label
-            || old.unit != new.unit
-            || old.amounts.len() != new.amounts.len()
-            || old.amounts.len() != before.columns.len()
-        {
+    // Units are append-only (fa-caud): the earlier statement's units are the
+    // first of the later one's, and each statement lists every definition line
+    // once per unit, in unit order. A functional pair has one base unit.
+    if before.units.is_empty()
+        || !after.units.starts_with(&before.units)
+        || (functional && before.units != after.units)
+        || !before.lines.len().is_multiple_of(before.units.len())
+        || !after.lines.len().is_multiple_of(after.units.len())
+        || before.lines.len() / before.units.len() != after.lines.len() / after.units.len()
+    {
+        return Err(failed(
+            "statement_diff_selection",
+            "historical statements differ in their unit universe: an earlier unit is not among the later ones, or a functional pair changes its base unit",
+        ));
+    }
+    // A unit registered between the two frontiers held nothing at the earlier
+    // one, so its earlier amounts are exact zeros. Only the change rows carry
+    // those zeros; `before` stays the statement as it was reported.
+    let zeros = vec![0; before.columns.len()];
+    let mut lines = Vec::with_capacity(after.lines.len());
+    for (old_row, new_row) in before
+        .lines
+        .chunks(before.units.len())
+        .zip(after.lines.chunks(after.units.len()))
+    {
+        let line = &old_row[0];
+        let mut old_row = old_row.iter().peekable();
+        for new in new_row {
+            let old = old_row.next_if(|old| old.unit == new.unit);
+            if new.code != line.code
+                || new.label != line.label
+                || new.amounts.len() != before.columns.len()
+                || old.is_some_and(|old| old.amounts.len() != before.columns.len())
+            {
+                return Err(failed(
+                    "statement_diff_selection",
+                    "historical statements have different line identities or amount columns",
+                ));
+            }
+            let old_amounts = old.map_or(&zeros, |old| &old.amounts);
+            let delta = old_amounts
+                .iter()
+                .zip(&new.amounts)
+                .map(|(old, new)| {
+                    new.checked_sub(*old).ok_or_else(|| {
+                        failed(
+                            "exact_arithmetic",
+                            "statement comparison delta exceeds i128",
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            lines.push(StatementLineChange {
+                code: new.code.clone(),
+                label: new.label.clone(),
+                unit: new.unit,
+                before: old_amounts.clone(),
+                after: new.amounts.clone(),
+                delta,
+            });
+        }
+        if old_row.next().is_some() {
             return Err(failed(
                 "statement_diff_selection",
-                "historical statements have different line identities or amount columns",
+                "an earlier statement row has no row on the later statement",
             ));
         }
-        let delta = old
-            .amounts
-            .iter()
-            .zip(&new.amounts)
-            .map(|(old, new)| {
-                new.checked_sub(*old).ok_or_else(|| {
-                    failed(
-                        "exact_arithmetic",
-                        "statement comparison delta exceeds i128",
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        lines.push(StatementLineChange {
-            code: old.code.clone(),
-            label: old.label.clone(),
-            unit: old.unit,
-            before: old.amounts.clone(),
-            after: new.amounts.clone(),
-            delta,
-        });
     }
     let old: BTreeMap<_, _> = before.mappings.iter().map(|m| (m.account, m)).collect();
     let new: BTreeMap<_, _> = after.mappings.iter().map(|m| (m.account, m)).collect();

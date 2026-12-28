@@ -904,8 +904,11 @@ fn verify_report_with_subledger_inputs(
         ));
     }
     let major = r.u16("report_bundle.major")?;
+    // Minor bits: 1, migration source manifests; 2, the units documents of a
+    // statement comparison's or trace's earlier sources (fa-caud). Each bit
+    // canonically denotes a nonempty section.
     let minor = r.u16("report_bundle.minor")?;
-    if !matches!(major, 1..=3) || minor > 1 {
+    if !matches!(major, 1..=3) || minor > 3 {
         return Err(failed(
             "supported_report",
             "unsupported report bundle format",
@@ -1145,8 +1148,37 @@ fn verify_report_with_subledger_inputs(
         .as_ref()
         .map(|comparison| certificate(comparison.before))
         .transpose()?;
+    // The registry closures of a comparison's or trace's earlier sources that
+    // differ from the report's, each once, in source order (fa-caud). The
+    // bundle carries one earlier units document for each, in this order.
+    let earlier_closures: Vec<[u8; 32]> = {
+        let mut closures = Vec::new();
+        let sources = match (&before_statement, &statement_trace) {
+            (Some(before), _) => vec![before.registry_digest],
+            (None, Some(trace)) => trace
+                .sources
+                .iter()
+                .map(|raw| certificate(raw).map(|source| source.registry_digest))
+                .collect::<Result<_, _>>()?,
+            (None, None) => Vec::new(),
+        };
+        for closure in sources {
+            if closure != cert.registry_digest && !closures.contains(&closure) {
+                closures.push(closure);
+            }
+        }
+        closures
+    };
     if let Some(before) = &before_statement {
         statement_diff::bind(before, &cert)?;
+    }
+    // Without minor bit 2 no earlier units travel, so every source must have
+    // the report's registry closure, as before fa-caud.
+    if minor & 2 == 0 && !earlier_closures.is_empty() {
+        return Err(failed(
+            "registry_closure",
+            "comparison and trace sources require the report's authenticated registry closure unless the bundle carries their earlier units documents",
+        ));
     }
     if (aging.is_some() || due_date.is_some())
         && (!matches!(cert.selection, Selection::OpenItems(_)) || cert.time_selection.is_some())
@@ -1351,15 +1383,15 @@ fn verify_report_with_subledger_inputs(
         ));
     }
     let mut manifests = Vec::new();
-    if minor == 1 {
+    if minor & 1 == 1 {
         let n = r.count(records.len(), 12, "report_bundle.source_manifests")?;
-        // Minor 1 canonically denotes a nonempty source-manifest closure.
+        // Minor bit 1 canonically denotes a nonempty source-manifest closure.
         // The checkpoint and certificate authenticate the accounting inputs,
         // but do not authorize an alternate encoding of the transport itself.
         if n == 0 {
             return Err(failed(
                 "supported_report",
-                "report bundle minor 1 requires migration source manifests; use minor 0 when no source witness is needed",
+                "report bundle minor 1 requires migration source manifests; leave that bit clear when no source witness is needed",
             ));
         }
         for _ in 0..n {
@@ -1380,6 +1412,13 @@ fn verify_report_with_subledger_inputs(
     let mut lot_units = None;
     let mut procedure_registry = None;
     let mut units_registry_bytes = None;
+    let mut earlier_units = Vec::new();
+    if minor & 2 == 2 && (major < 2 || earlier_closures.is_empty()) {
+        return Err(failed(
+            "supported_report",
+            "report bundle minor 2 is for a statement comparison or trace with authenticated registries whose earlier sources have another registry closure",
+        ));
+    }
     let (units, supersession_reasons) = if major >= 2 {
         let n = r.count(
             if external_feed.is_some() {
@@ -1469,6 +1508,29 @@ fn verify_report_with_subledger_inputs(
             .iter()
             .find(|(name, _)| *name == "units")
             .map(|(_, bytes)| *bytes);
+        // Minor bit 2 (fa-caud): after the report's registries, one units
+        // document for each earlier source closure, in source order. With the
+        // report's other documents each must give exactly that closure.
+        if minor & 2 == 2 {
+            let n = r.count(earlier_closures.len(), 4, "report_bundle.earlier_units")?;
+            if n == 0 || n != earlier_closures.len() {
+                return Err(failed(
+                    "supported_report",
+                    "report bundle minor 2 carries one units document for each earlier registry closure of a statement comparison's or trace's sources, and needs at least one",
+                ));
+            }
+            for expected in &earlier_closures {
+                let document = r.bytes(1024 * 1024, "earlier_units.canonical")?;
+                let (closure, ids) = registry::earlier_units(&inputs, document)?;
+                if closure != *expected {
+                    return Err(failed(
+                        "registry_closure",
+                        "an earlier units document does not give its source the registry closure the source certificate binds",
+                    ));
+                }
+                earlier_units.push((closure, ids, document));
+            }
+        }
         let class_limit = registry::entry_class_limit(&inputs)?;
         // A checkpoint may extend beyond this report's historical cut. Its
         // later records still undergo full envelope derivation, but a newly
@@ -1549,6 +1611,12 @@ fn verify_report_with_subledger_inputs(
                 .selection(&cert.book, selection, functional_book)
         })
         .transpose()?;
+    let source_units = statement_diff::SourceUnits::new(
+        cert.registry_digest,
+        units.clone(),
+        historical.schema.evolved_units.clone(),
+        earlier_units,
+    );
     let ctx = ReplayCtx {
         major,
         digest,
@@ -1572,6 +1640,7 @@ fn verify_report_with_subledger_inputs(
         statement_trace: statement_trace.as_ref(),
         statement_diff: statement_diff.as_ref(),
         before_statement: before_statement.as_ref(),
+        source_units: &source_units,
     };
     if matches!(
         ctx.cert.selection,

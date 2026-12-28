@@ -115,7 +115,7 @@ pub fn assemble(
         certificate,
         known_at,
         bodies,
-        &[],
+        Supplements::NONE,
         None,
     )
 }
@@ -181,6 +181,11 @@ pub fn assemble(
 /// native graph mirrors and historical authority admission remain unjudged.
 /// V2 appends a list of (registry name, canonical registry document) frames;
 /// existing v1 trial-balance bytes remain unchanged.
+///
+/// `earlier_units` is empty unless a statement comparison or trace has a
+/// source from before a unit registration. Then it holds, in source order, the
+/// units document of each such source's registry closure, and minor bit 2 is
+/// set (fa-caud).
 pub fn assemble_with_registries(
     journal: &Journal,
     checkpoint: &StoredCheckpoint,
@@ -188,6 +193,7 @@ pub fn assemble_with_registries(
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
     registries: &[(String, Vec<u8>)],
+    earlier_units: &[Vec<u8>],
 ) -> Outcome<Bundle> {
     let explanation = explanation_certificate(certificate);
     let custom = custom_statement_certificate(certificate)
@@ -279,13 +285,26 @@ pub fn assemble_with_registries(
             "native reports require their exact canonical registry profile in closure order: four documents for built-in statements, regulatory schedules, dimension-filtered and summary trial balances, open items, lots, aging, reconciliation, roll-forwards and direct cash flow, five including reason_codes for balance explanations, five including rounding_laws for custom statements, six including procedures and sod_policy for JET round-amount/period-end v1/v2, post-closing or weekend v1, suspense aging v3 (optional effective cutoff), expense capitalization v2, unusual-accounts v2, exact duplicates v1, round-amount density v1, Benford digit profiles v2 or one-account LIBR/FIFO/LIFO/pro-rata v2, six including control_payload and symbols for native subledger reconciliation, or eight including external_subledger, attestation, evidence_policy and redaction_contracts for external-feed reconciliation",
         )));
     }
+    if !earlier_units.is_empty()
+        && !(statement_diff_certificate(certificate)
+            || statement_trace_certificate(certificate)
+            || custom_statement_diff_certificate(certificate)
+            || custom_statement_trace_certificate(certificate))
+    {
+        return Ok(Err(refused(
+            "earlier units documents travel only with a statement comparison or trace",
+        )));
+    }
     assemble_inner(
         journal,
         checkpoint,
         certificate,
         known_at,
         bodies,
-        registries,
+        Supplements {
+            registries,
+            earlier_units,
+        },
         None,
     )
 }
@@ -305,6 +324,8 @@ pub fn assemble_with_registries(
 /// bytes(BookSpec), then list(fixed32 Rate OID, bytes(inline DocumentRecord)).
 /// BookSpec is a declared report basis bound by the expected certificate and
 /// signed bundle; it does not assert separate checkpoint membership at genesis.
+/// `earlier_units` is as for [`assemble_with_registries`]: a comparison or
+/// trace only.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_functional_with_registries(
     journal: &Journal,
@@ -313,6 +334,7 @@ pub fn assemble_functional_with_registries(
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
     registries: &[(String, Vec<u8>)],
+    earlier_units: &[Vec<u8>],
     book_spec: &[u8],
     rates: &[(Oid, Vec<u8>)],
 ) -> Outcome<Bundle> {
@@ -339,6 +361,14 @@ pub fn assemble_functional_with_registries(
             "functional report requires its exact six-registry closure and supported native source",
         )));
     }
+    if !earlier_units.is_empty()
+        && !(functional::comparison_certificate(certificate, journal, known_at)
+            || functional::trace_certificate(certificate, journal, known_at))
+    {
+        return Ok(Err(refused(
+            "earlier units documents travel only with a statement comparison or trace",
+        )));
+    }
     if let Err(refusal) = functional::validate(journal, known_at, book_spec, rates)? {
         return Ok(Err(refusal));
     }
@@ -348,7 +378,10 @@ pub fn assemble_functional_with_registries(
         certificate,
         known_at,
         bodies,
-        registries,
+        Supplements {
+            registries,
+            earlier_units,
+        },
         Some(BookClosure { book_spec, rates }),
     )
 }
@@ -356,6 +389,21 @@ pub fn assemble_functional_with_registries(
 struct BookClosure<'a> {
     book_spec: &'a [u8],
     rates: &'a [(Oid, Vec<u8>)],
+}
+
+/// What a bundle carries beside its prefix and bodies: the registry files the
+/// report was built with, and the earlier units documents of a comparison or
+/// trace across a unit registration (fa-caud). Both empty for a v1 bundle.
+struct Supplements<'a> {
+    registries: &'a [(String, Vec<u8>)],
+    earlier_units: &'a [Vec<u8>],
+}
+
+impl Supplements<'_> {
+    const NONE: Self = Self {
+        registries: &[],
+        earlier_units: &[],
+    };
 }
 
 /// Package an already replayed aging-to-control reconciliation with the exact
@@ -388,6 +436,7 @@ pub fn assemble_reconciliation_with_registries(
         known_at,
         bodies,
         registries,
+        &[],
     )
 }
 
@@ -1155,9 +1204,13 @@ fn assemble_inner(
     certificate: &[u8],
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
-    registries: &[(String, Vec<u8>)],
+    supplements: Supplements<'_>,
     functional: Option<BookClosure<'_>>,
 ) -> Outcome<Bundle> {
+    let Supplements {
+        registries,
+        earlier_units,
+    } = supplements;
     let inputs = bodies;
     let bodies = inputs.bodies();
     let major = if functional.is_some() {
@@ -1224,6 +1277,17 @@ fn assemble_inner(
                 .saturating_add(8)
                 .saturating_add(name.len())
                 .saturating_add(canonical.len());
+        }
+    }
+    if !earlier_units.is_empty() {
+        if major < 2 || earlier_units.iter().any(|bytes| bytes.len() > 1024 * 1024) {
+            return Ok(Err(refused(
+                "earlier units documents need the report's registries and are each at most 1 MiB",
+            )));
+        }
+        budget = budget.saturating_add(4);
+        for bytes in earlier_units {
+            budget = budget.saturating_add(4).saturating_add(bytes.len());
         }
     }
     if let Some(closure) = &functional {
@@ -1310,8 +1374,10 @@ fn assemble_inner(
         Ok(witnesses) => witnesses,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let minor = u16::from(!source_witnesses.is_empty());
-    if minor == 1 {
+    // Minor is a set of flags, each naming a nonempty section: bit 1 source
+    // manifests, bit 2 earlier units documents (fa-caud).
+    let minor = u16::from(!source_witnesses.is_empty()) | u16::from(!earlier_units.is_empty()) << 1;
+    if minor & 1 == 1 {
         budget = budget.saturating_add(4);
         for (_, bytes) in &source_witnesses {
             budget = budget.saturating_add(12).saturating_add(bytes.len());
@@ -1342,7 +1408,7 @@ fn assemble_inner(
         .list(&ordered, |w, (index, bytes)| {
             w.u64(*index).bytes(bytes);
         });
-    if minor == 1 {
+    if minor & 1 == 1 {
         w.list(&source_witnesses, |w, (index, bytes)| {
             w.u64(*index as u64).bytes(bytes);
         });
@@ -1350,6 +1416,11 @@ fn assemble_inner(
     if major >= 2 {
         w.list(registries, |w, (name, canonical)| {
             w.str(name).bytes(canonical);
+        });
+    }
+    if minor & 2 == 2 {
+        w.list(earlier_units, |w, bytes| {
+            w.bytes(bytes);
         });
     }
     if let Some(closure) = functional {

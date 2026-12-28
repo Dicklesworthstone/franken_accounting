@@ -689,22 +689,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "certify fa tb --functional, fa statement --functional or fa consolidate on trunk; use a fixed recorded sequence for custom or regulatory statements",
             )));
         }
+        // A statement comparison or trace may cross a unit registration: the
+        // bundle then carries each earlier source's units document (fa-caud).
         let history_start = if let ReportBundleCertificate::StatementTrace(trace) = report {
-            let first = &trace.sources()[0];
-            if trace
-                .sources()
-                .iter()
-                .any(|source| source.registry_digest != first.registry_digest)
-            {
-                return Ok(Err(fa_journal::Refusal::new(
-                    fa_notary::code::SCOPE_UNSUPPORTED,
-                    fa_journal::exit::REFUSAL,
-                    "portable statement traces require one original registry closure at every publication, and a registry change between them, such as registering or versioning a unit, starts a new one",
-                    "plan §12.5 / §13.3 (complete independent historical statement reconstruction)",
-                    "export a trace whose publications all follow the last registry change; replay a trace across it in the original book (fa replay)",
-                )));
-            }
-            first.known_at
+            trace.sources()[0].known_at
         } else if let ReportBundleCertificate::EquityRollForwardDiff { certificate, .. } = report {
             let (before, after) = certificate.sources();
             let before = before.source_certificate().source_certificate();
@@ -720,17 +708,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             before.known_at
         } else if let ReportBundleCertificate::StatementDiff(comparison) = report {
-            let (before, after) = comparison.sources();
-            if before.registry_digest != after.registry_digest {
-                return Ok(Err(fa_journal::Refusal::new(
-                    fa_notary::code::SCOPE_UNSUPPORTED,
-                    fa_journal::exit::REFUSAL,
-                    "portable statement comparisons require the same original registry closure on both sources, and a registry change between them, such as registering or versioning a unit, starts a new one",
-                    "plan §8.3 / §12.5 / §13.3 (both sides must be independently recomputed from their authenticated inputs)",
-                    "export a native or functional statement diff whose two sides both follow the last registry change; replay a comparison across it in the retained book (fa replay)",
-                )));
-            }
-            before.known_at
+            comparison.sources().0.known_at
         } else {
             certificate.known_at
         };
@@ -1119,6 +1097,61 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             _ => registries,
         };
+        // Each earlier source whose closure differs from the report's carries
+        // its own units document, in source order (fa-caud). Units are
+        // append-only, so a unit registration is the only registry change a
+        // comparison or trace may cross; the verifier checks the rows.
+        let earlier_sources: Vec<&crate::ReportCertificate> = match report {
+            ReportBundleCertificate::StatementDiff(comparison) => vec![comparison.sources().0],
+            ReportBundleCertificate::StatementTrace(trace) => trace.sources().iter().collect(),
+            _ => Vec::new(),
+        };
+        let mut earlier_closures = Vec::new();
+        let mut earlier_units = Vec::new();
+        for source in earlier_sources {
+            if source.registry_digest == certificate.registry_digest
+                || earlier_closures.contains(&source.registry_digest)
+            {
+                continue;
+            }
+            let Some(later) = registries.as_deref() else {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_notary::code::SCOPE_UNSUPPORTED,
+                    fa_journal::exit::REFUSAL,
+                    "a portable statement comparison or trace across a unit registration needs the later statement's complete original registry closure",
+                    "plan §12.5 / §13.3 (each source is recomputed with its own authenticated units)",
+                    "retain the later statement certificate with its original registry sources before exporting it; replay the comparison in the book (fa replay)",
+                )));
+            };
+            let earlier = match crate::certificate::offline_report_registries_at(
+                &self.db,
+                &cx.query(),
+                &self.context,
+                source,
+            )? {
+                Ok(earlier) => earlier,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let only_units_differ = earlier.len() == later.len()
+                && earlier
+                    .iter()
+                    .zip(later)
+                    .all(|((name, bytes), (later_name, later_bytes))| {
+                        name == later_name && (name == "units" || bytes == later_bytes)
+                    });
+            let units = earlier.iter().find(|(name, _)| name == "units");
+            let (true, Some((_, units))) = (only_units_differ, units) else {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_notary::code::SCOPE_UNSUPPORTED,
+                    fa_journal::exit::REFUSAL,
+                    "a portable statement comparison or trace may cross only unit registrations: another registry changed between its sources",
+                    "plan §12.5 / §13.3 (each source is recomputed from its own authenticated registry closure)",
+                    "export a comparison or trace whose sources all follow that registry change; replay one across it in the book (fa replay)",
+                )));
+            };
+            earlier_closures.push(source.registry_digest);
+            earlier_units.push(units.clone());
+        }
         if let Some(crate::ReportOutput::ExplainBalance(explanation)) = &replayed
             && let Err(refusal) = crate::certificate::check_explanation_reasons_at(
                 &self.db,
@@ -1487,6 +1520,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     certificate.known_at,
                     &bodies,
                     registries,
+                    &earlier_units,
                     book_spec,
                     rates,
                 )
@@ -1525,6 +1559,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     closure_frontier,
                     &bodies,
                     registries,
+                    &earlier_units,
                 ),
                 (_, None) => fa_notary::report::assemble(
                     &journal,

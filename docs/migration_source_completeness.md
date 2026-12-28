@@ -135,6 +135,21 @@ cannot be smuggled through a legacy Open-body field. Historical comparisons
 select both immutable witnesses when their earlier frontier contains staged
 chunks from a bound run; a frontier before staging needs neither witness.
 
+The report bundle minor is a set of flags, and minor 1 is its first. Flag 2
+(fa-caud) is for a statement comparison or trace, built-in or custom, native
+or functional, whose earlier sources were certified before a unit was
+registered or versioned. Their registry closure differs from the report's
+only in the units document. After the report's registries, the bundle lists
+one units document for each such closure, in source order. Each document is
+an exact prefix of the later units rows, and the other documents are
+unchanged. The reader recomputes each closure and refuses a document whose
+closure the source certificate does not bind. It refuses an earlier source
+that lists a unit its journal registered after it, or leaves off one it
+registered before. The earlier statement is recomputed in its own units; a
+unit registered between the two sources starts from zero. Without flag 2,
+every source must have the report's closure. A reader that predates the flag
+refuses a minor above 1.
+
 Legacy unbound balances retain v1/v2/v3 encoding, and legacy report bundles
 retain minor 0. An explicit legacy producer refuses a selected source-bound
 population rather than silently omitting its manifest. Automatically produced

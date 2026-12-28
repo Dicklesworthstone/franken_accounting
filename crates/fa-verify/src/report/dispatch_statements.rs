@@ -18,6 +18,8 @@ pub(super) struct StatementDispatchInputs<'a> {
     pub(super) statement_trace: Option<&'a statement_trace::Certificate<'a>>,
     pub(super) statement_diff: Option<&'a statement_diff::Certificate<'a>>,
     pub(super) before_statement: Option<&'a Certificate<'a>>,
+    /// The units of each source of a comparison or trace (fa-caud).
+    pub(super) source_units: &'a statement_diff::SourceUnits<'a>,
 }
 
 pub(super) fn replay_consolidation(
@@ -307,7 +309,7 @@ pub(super) fn replay_custom_statement(
             &ctx.records,
             &ctx.bodies,
             &ctx.legs,
-            &ctx.units,
+            inputs.source_units,
             functional_inputs,
         )?;
         let output_digest = hash_parts(b"fa:report-output:v1", &[&output]);
@@ -334,6 +336,9 @@ pub(super) fn replay_custom_statement(
             &ctx.records,
             &before_bodies,
         )?;
+        let earlier_units = inputs
+            .source_units
+            .units_at(before_certificate, &before_inputs.schema.evolved_units)?;
         let before_valued = if ctx.cert.functional {
             // The later source above checked the complete Rate closure.
             // Project from original historical proposals, then check
@@ -369,7 +374,7 @@ pub(super) fn replay_custom_statement(
                 valued.legs.as_slice(),
                 Some(&valued.unvalued),
             ),
-            None => (ctx.units.as_slice(), ctx.legs.as_slice(), None),
+            None => (earlier_units, ctx.legs.as_slice(), None),
         };
         let (before, before_output) = custom_statement::replay(
             before_selection,
@@ -506,7 +511,7 @@ pub(super) fn replay_functional(
                 &ctx.records,
                 &ctx.bodies,
                 &ctx.legs,
-                &ctx.units,
+                inputs.source_units,
                 Some(statement_trace::FunctionalInputs {
                     registry: definitions,
                     book,
@@ -537,6 +542,11 @@ pub(super) fn replay_functional(
                 &ctx.records,
                 &before_bodies,
             )?;
+            // A functional statement lists only its base unit, but the
+            // earlier source's registry closure is still checked (fa-caud).
+            inputs
+                .source_units
+                .units_at(before_certificate, &before_inputs.schema.evolved_units)?;
             let before_rates = functional::historical_rates(
                 inputs.functional_rates,
                 &ctx.records,
@@ -658,7 +668,7 @@ pub(super) fn replay_native_statement(
             &ctx.records,
             &ctx.bodies,
             &ctx.legs,
-            &ctx.units,
+            inputs.source_units,
             None,
         )?;
         let output_digest = hash_parts(b"fa:report-output:v1", &[&output]);
@@ -685,12 +695,17 @@ pub(super) fn replay_native_statement(
             &ctx.records,
             &before_bodies,
         )?;
+        // A unit registered after the earlier frontier has no rows on the
+        // earlier statement (fa-caud).
+        let earlier_units = inputs
+            .source_units
+            .units_at(before_certificate, &before_inputs.schema.evolved_units)?;
         let (before, before_output) = statement::replay(
             before_selection,
             &before_certificate.book,
             &before_certificate.branch,
             before_certificate.known_at,
-            &ctx.units,
+            earlier_units,
             &before_inputs.schema,
             &ctx.envelopes,
             &before_inputs.infos,

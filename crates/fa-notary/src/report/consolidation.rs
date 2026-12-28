@@ -18,7 +18,9 @@ use fgdb_types::CommitSeq;
 
 use crate::{Bundle, Journal, StoredCheckpoint};
 
-use super::{BookClosure, MAX_FUNCTIONAL_BOOK_BYTES, assemble_inner, functional, refused};
+use super::{
+    BookClosure, MAX_FUNCTIONAL_BOOK_BYTES, Supplements, assemble_inner, functional, refused,
+};
 
 const NATIVE_REGISTRIES: [&str; 6] = [
     "account_types",
@@ -226,7 +228,10 @@ pub fn assemble(
         certificate,
         known_at,
         bodies,
-        registries,
+        Supplements {
+            registries,
+            earlier_units: &[],
+        },
         Some(BookClosure { book_spec, rates }),
     )
 }

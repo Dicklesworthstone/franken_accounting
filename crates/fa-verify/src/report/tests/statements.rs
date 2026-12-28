@@ -67,6 +67,18 @@ fn make(
     amounts: &[(&str, bool, i128)],
     reverses: Option<&Record>,
 ) -> Record {
+    make_in(0, class, seq, day, key, amounts, reverses)
+}
+/// An entry whose legs are all in `unit`.
+fn make_in(
+    unit: u32,
+    class: u16,
+    seq: u64,
+    day: i32,
+    key: &[u8],
+    amounts: &[(&str, bool, i128)],
+    reverses: Option<&Record>,
+) -> Record {
     let mut w = Writer::default();
     w.u16(1)
         .u16(0)
@@ -80,7 +92,7 @@ fn make(
     for (code, debit, amount) in amounts {
         w.u8(u8::from(!debit))
             .u128(account_id(code))
-            .u32(0)
+            .u32(unit)
             .i128(*amount)
             .u8(0)
             .count(0)

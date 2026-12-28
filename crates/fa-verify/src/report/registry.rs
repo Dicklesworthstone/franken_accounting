@@ -32,7 +32,7 @@ pub struct Reason {
 const MAGIC: &[u8] = b"fa:registry-document:v1";
 const MAX_DOCUMENT: usize = 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Value {
     Text(String),
     Int(i128),
@@ -683,6 +683,55 @@ pub(super) fn verify_evolved_units(
         }
     }
     Ok(())
+}
+
+/// The units document of an earlier source of a statement comparison or trace,
+/// with the closure it gives that source and the units it lists (fa-caud).
+///
+/// Units are append-only: registering or versioning a unit adds a row with a
+/// higher id, and no row is ever changed or removed. So an earlier source's
+/// closure can differ from the report's only by the rows registered after the
+/// source's frontier. The earlier document must be the report's `units` with
+/// one or more of its last rows left off, unchanged otherwise; with the
+/// report's other documents it gives the closure returned here, which the
+/// caller compares with the one the source certificate binds. Whether the rows
+/// left off are exactly the ones journaled after that frontier is the caller's
+/// check (`statement_diff::SourceUnits::units_at`), since the journal at the
+/// source's frontier is replayed there.
+pub(super) fn earlier_units(
+    later: &[(&str, &[u8])],
+    earlier: &[u8],
+) -> Result<([u8; 32], Vec<u32>), ReportError> {
+    let Some((_, later_units)) = later.iter().find(|(name, _)| *name == "units") else {
+        return Err(invalid(
+            "an earlier units document needs the report's units document",
+        ));
+    };
+    let later_doc = document(later_units)?;
+    let earlier_doc = document(earlier)?;
+    units(&later_doc)?;
+    let ids = units(&earlier_doc)?;
+    let later_rows = rows(&later_doc, "unit")?;
+    let earlier_rows = rows(&earlier_doc, "unit")?;
+    if earlier_doc.root != later_doc.root
+        || earlier_rows.len() >= later_rows.len()
+        || earlier_rows != &later_rows[..earlier_rows.len()]
+    {
+        return Err(invalid(
+            "an earlier source's units document is not the report's with only its last rows left off",
+        ));
+    }
+    let mut transcript = Vec::new();
+    for (name, bytes) in later {
+        let bytes = if *name == "units" { earlier } else { bytes };
+        transcript.extend_from_slice(name.as_bytes());
+        transcript.push(0);
+        transcript.extend_from_slice(&hash_parts(b"fa:registry-canonical-digest:v1", &[bytes]));
+    }
+    Ok((
+        hash_parts(b"fa:report-registry-closure:v2", &[&transcript]),
+        ids,
+    ))
 }
 
 fn reasons(doc: &Document) -> Result<BTreeMap<u16, Reason>, ReportError> {

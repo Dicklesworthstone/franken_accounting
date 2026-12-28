@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::statement_diff::SourceUnits;
 use super::{
     Certificate as NativeCertificate, MAX_REPORT_BUNDLE_BYTES, ReportError, Selection,
     StatementLineChange, StatementMappingChange, VerifiedCustomStatement, VerifiedStatement,
@@ -173,6 +174,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
             "statement trace body digest differs",
         ));
     }
+    // Each source's registry closure is checked when the source is replayed
+    // (`SourceUnits::units_at`): the report's, or an earlier one that leaves
+    // off the units registered after it (fa-caud).
     let first = super::certificate(sources[0])?;
     for (offset, source) in sources.iter().enumerate() {
         let next = super::certificate(source)?;
@@ -182,7 +186,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         {
             return Err(failed(
                 "statement_trace_sources",
-                "trace must retain every consecutive statement at the same selection, valuation measure and registry epoch",
+                "trace must retain every consecutive statement at the same selection and valuation measure",
             ));
         }
     }
@@ -257,7 +261,7 @@ fn source(
     records: &[(usize, &[u8])],
     bodies: &[(u64, &[u8])],
     legs: &[Vec<Leg>],
-    units: &[u32],
+    source_units: &SourceUnits<'_>,
     functional_inputs: Option<&FunctionalInputs<'_>>,
 ) -> Result<ReplayedSource, ReportError> {
     let source_bodies = crate::migration_balance::report_bodies_at(
@@ -268,6 +272,9 @@ fn source(
     )
     .map_err(|error| failed("migration_visibility", error.to_string()))?;
     let inputs = super::historical_inputs(certificate, envelopes, records, &source_bodies)?;
+    // A source before a unit registration lists fewer units (fa-caud); a
+    // functional source lists its base unit, but its closure is still checked.
+    let units = source_units.units_at(certificate, &inputs.schema.evolved_units)?;
     let key_names = super::procedure::replacement_key_names(
         inputs
             .infos
@@ -760,7 +767,7 @@ pub(super) fn replay(
     records: &[(usize, &[u8])],
     bodies: &[(u64, &[u8])],
     legs: &[Vec<Leg>],
-    units: &[u32],
+    units: &SourceUnits<'_>,
     functional_inputs: Option<FunctionalInputs<'_>>,
 ) -> Result<(VerifiedStatementTrace, Vec<u8>), ReportError> {
     if request.functional != functional_inputs.is_some() {

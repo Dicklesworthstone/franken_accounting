@@ -312,6 +312,7 @@ fn forged_rate_receiver(
             certificate.known_at,
             &std::collections::BTreeMap::new(),
             &registries,
+            &[],
             book_spec,
             rates,
         )
