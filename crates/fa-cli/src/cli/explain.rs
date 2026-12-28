@@ -10,6 +10,7 @@ use fa_time::PeriodState;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
+use crate::diff::entry_date;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
@@ -177,7 +178,14 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "pass a contributions[].entry from `fa explain balance` at the same book, branch and sequence",
         )
     })?;
-    let period = fa_registers::entry_period(book.context(), &entry).ok();
+    // Only a posting takes its period from its date. A control has the one it
+    // names, or none (plan §7.1), as in `fa diff`.
+    let period = if entry.proposal.class.is_control() {
+        let named = entry.proposal.effective_period.as_ref();
+        named.map(|period| period.code.clone())
+    } else {
+        fa_registers::entry_period(book.context(), &entry).ok()
+    };
     if let Some(p) = &period {
         out.effective(format!("period:{p}"));
     }
@@ -273,9 +281,12 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let class_name = entry.proposal.class.name().unwrap_or("?");
     let human = format!(
-        "entry {:032x} · {class_name} effective {} ({}) · recorded at {} · {} leg(s) · {} approval(s)",
+        "entry {:032x} · {class_name} {} ({}) · recorded at {} · {} leg(s) · {} approval(s)",
         vid.0,
-        entry.proposal.effective_date.render(),
+        entry_date(entry.proposal.class, entry.proposal.effective_date).map_or_else(
+            || "without a date".to_owned(),
+            |date| format!("effective {date}")
+        ),
         period.as_deref().unwrap_or("book-scoped"),
         recorded_at.0,
         entry.proposal.legs.len(),
@@ -403,7 +414,33 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ])
         })
         .collect();
+    let mut listed: Vec<String> = report
+        .entries
+        .iter()
+        .map(|st| {
+            let mut line = format!(
+                "  {:032x}  seq {:>6}  {:<14} {:<10}  {}",
+                st.vid.0,
+                st.recorded_at.0,
+                st.class.name().unwrap_or("?"),
+                entry_date(st.class, st.effective_date).unwrap_or_else(|| "no date".to_owned()),
+                // Only reversals are followed here. A hold may be resolved
+                // and a period reopened without one.
+                if st.live { "not reversed" } else { "reversed" },
+            );
+            for sup in &st.supersedes {
+                line.push_str(&format!("  {:?} {:032x}", sup.kind, sup.target_vid.0));
+                if let Some(reason) = reasons.get("supersession", sup.reason_code) {
+                    line.push_str(&format!(" ({})", reason.name));
+                }
+            }
+            line
+        })
+        .collect();
     let mut net_effect = Vec::with_capacity(report.net_positions.len());
+    // A position is one account, unit and set of dimensions. The text names no
+    // dimension, so it gives each account's sum, in the order of the codes.
+    let mut net_by_account = std::collections::BTreeMap::new();
     for pos in &report.net_positions {
         let (acc_code, acc_name) = match accounts.get(&pos.account_ref) {
             Some(row) => (row.code.as_str(), row.name.as_str()),
@@ -413,6 +450,12 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let debits_str = render_amount(Amount::new(pos.unit, pos.debits), units)?;
         let credits_str = render_amount(Amount::new(pos.unit, pos.credits), units)?;
         let net_str = render_amount(Amount::new(pos.unit, pos.net_debit), units)?;
+        let (_, net) = net_by_account
+            .entry((acc_code, pos.unit))
+            .or_insert((acc_name, 0_i128));
+        *net = net.checked_add(pos.net_debit).ok_or_else(|| {
+            Fail::Internal(format!("the net of account {acc_code} exceeds 128 bits"))
+        })?;
         net_effect.push(obj(vec![
             ("account", s(acc_code)),
             ("account_vid", s(format!("{:032x}", pos.account_ref.0))),
@@ -422,6 +465,10 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("credits", s(credits_str)),
             ("net", s(net_str)),
         ]));
+    }
+    for ((code, unit), (name, net)) in net_by_account {
+        let net = render_amount(Amount::new(unit, net), units)?;
+        listed.push(format!("  net {code} {name}: {net}"));
     }
     let rendering = render_req
         .as_ref()
@@ -443,7 +490,8 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 nodes.push(fa::LineageDiagramNode {
                     entry_vid_hex: vid_hex.clone(),
                     entry_class: st.class.name().unwrap_or("?").to_string(),
-                    effective_date: st.effective_date.render(),
+                    effective_date: entry_date(st.class, st.effective_date)
+                        .unwrap_or_else(|| "no date".to_owned()),
                     recorded_at: st.recorded_at.0,
                     live: st.live,
                     amount_summary,
@@ -496,13 +544,14 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .transpose()?;
     let human = format!(
-        "lineage of entry {:032x} (root {:032x}) at {} · {} step(s) · fully_reversed={} · {} net cell(s)",
+        "lineage of entry {:032x} (root {:032x}) at {} · {} step(s) · fully_reversed={} · {} net cell(s)\n{}",
         vid.0,
         report.root_vid.0,
         seq.0,
         report.entries.len(),
         report.fully_reversed,
-        net_effect.len()
+        net_effect.len(),
+        listed.join("\n")
     );
     let mut actions = Vec::new();
     if !matches!(&book, BookRef::Replay { .. }) {

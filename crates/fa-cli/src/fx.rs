@@ -1081,12 +1081,14 @@ fn functional_presentation(
                       cells: &[fa::FunctionalTrialBalanceCell]|
      -> Result<(Json, Json, bool), Fail> {
         let mut rows = Vec::with_capacity(cells.len());
+        let mut lines = Vec::with_capacity(cells.len());
         let (mut debits, mut credits) = (0i128, 0i128);
         for cell in cells {
             if cell.unit_id != report.base_unit.0 {
                 return Err(corrupt());
             }
-            let account = &report.accounts.get(&cell.account).ok_or_else(corrupt)?.code;
+            let row = report.accounts.get(&cell.account).ok_or_else(corrupt)?;
+            let account = &row.code;
             let net = cell.debits.checked_sub(cell.credits).ok_or_else(corrupt)?;
             debits = debits.checked_add(cell.debits).ok_or_else(corrupt)?;
             credits = credits.checked_add(cell.credits).ok_or_else(corrupt)?;
@@ -1099,16 +1101,22 @@ fn functional_presentation(
                 ("net", s(render(net)?)),
                 ("entry_count", Json::Int(i128::from(cell.entry_count))),
             ]));
-            human.push(format!(
-                "{label} {account}{}  debit {}  credit {}  net {}",
+            let line = format!(
+                "{label} {account}{} {}  debit {}  credit {}  net {}",
                 cell.entity
                     .as_ref()
                     .map_or(String::new(), |entity| format!(" [{entity}]")),
+                row.name,
                 render(cell.debits)?,
                 render(cell.credits)?,
                 render(net)?
-            ));
+            );
+            lines.push((account, &cell.entity, line));
         }
+        // The cells stand in the order of account identities, which means
+        // nothing to a reader.
+        lines.sort();
+        human.extend(lines.into_iter().map(|(_, _, line)| line));
         let totals = obj(vec![
             ("debits", s(render(debits)?)),
             ("credits", s(render(credits)?)),

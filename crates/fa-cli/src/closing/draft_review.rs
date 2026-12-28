@@ -376,10 +376,17 @@ fn render_assets(
     period: &str,
     report: &fa::PeriodAssetCharges,
 ) -> Result<(), Fail> {
-    let mut human = vec![format!(
-        "Asset charges due for {period} at sequence {}. Review each charge with its evidence.",
-        report.known_at.0
-    )];
+    let mut human = vec![if report.charges.is_empty() {
+        format!(
+            "No asset charges are due for {period} at sequence {}.",
+            report.known_at.0
+        )
+    } else {
+        format!(
+            "Asset charges due for {period} at sequence {}. Review each charge with its evidence.",
+            report.known_at.0
+        )
+    }];
     let mut charges = Vec::with_capacity(report.charges.len());
     for charge in &report.charges {
         let schedule = charge.schedule();

@@ -4803,6 +4803,36 @@ fn exact_matches_reopen_with_bound_account_and_parser_and_never_confirm_or_post_
         assert_eq!(text(row, "decision_card_digest").len(), 64);
         assert!(!text(row, "decision_card").is_empty());
     }
+    // A person reads the command that confirms each proposal, and none for the
+    // unmatched line.
+    let (status, printed, _) = cli_support::fa(
+        Some(&f.book),
+        &[
+            "bank",
+            "match",
+            "--import",
+            manifest,
+            "--grant",
+            "privileged",
+        ],
+    );
+    assert_eq!(status, 0, "{printed}");
+    let command =
+        |index: usize| text(&proposals[index], "confirmation_command").trim_end_matches(" --json");
+    let shown: Vec<_> = printed
+        .lines()
+        .filter(|line| line.contains("fa bank confirm "))
+        .map(str::trim_start)
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            format!("line 1, 2026-03-05, inflow 150.00 USD: {}", command(0)),
+            format!("line 2, 2026-03-06, outflow 50.00 USD: {}", command(1)),
+        ],
+        "{printed}"
+    );
+    assert!(!printed.contains("Without a command"), "{printed}");
     assert_eq!(head(&f.book), before);
     let replay = ok_privileged(&f.book, &["bank", "match", "--import", manifest]);
     assert_eq!(
@@ -4829,6 +4859,52 @@ fn exact_matches_reopen_with_bound_account_and_parser_and_never_confirm_or_post_
     let current = ok_privileged(&f.book, &["bank", "match", "--import", manifest]);
     assert_eq!(integer(data(&current), "proposed_count"), 3);
     assert_eq!(integer(data(&current), "unmatched_count"), 0);
+}
+
+/// `--grant` is refused beside a token, so the command must not carry it there
+/// (fa-cd41). Only a line that one entry fits has a command, and the text says so.
+#[test]
+fn a_token_session_gets_a_confirmation_command_that_its_token_may_run() {
+    let f = Fixture::new();
+    f.post("sale", "2026-03-05", "debit", "40.00", "SALE-1");
+    f.post("same-one", "2026-03-05", "debit", "100.00", "ONE");
+    f.post("same-two", "2026-03-05", "debit", "100.00", "TWO");
+    let line = "1,BANK-123,USD,2026-03-31,0.00,140.00,2026-03-05,2026-03-05,CRDT";
+    let raw = format!("{CSV_HEADER}{line},40.00,,\n{line},100.00,,\n");
+    let imported = f.import("march.csv", "csv", &raw);
+    let manifest = text(data(&imported), "manifest_oid");
+    let token = f.dir.join("clerk.token").display().to_string();
+    let mut issue = vec!["capability", "issue", "--holder", "clerk"];
+    issue.extend(["--profile", "human", "--out", &token]);
+    issue.extend(["--grant", "issue_capability"]);
+    for op in ["read", "reconcile", "privileged"] {
+        issue.extend(["--op", op, "--grant", op]);
+    }
+    ok(&f.book, &issue);
+
+    // A token's read is journaled, so the head moves between the two calls.
+    let at = head(&f.book).to_string();
+    let mut session = vec!["--token", &token, "bank", "match"];
+    session.extend(["--import", manifest, "--as-known-at", &at]);
+    let matched = ok(&f.book, &session);
+    let report = data(&matched);
+    assert_eq!(integer(report, "proposed_count"), 2);
+    let commands: Vec<_> = rows(report, "proposals")
+        .iter()
+        .filter_map(|row| row.get("confirmation_command")?.as_str())
+        .collect();
+    assert_eq!(commands.len(), 1, "{}", matched.render());
+    let (status, printed, _) = cli_support::fa(Some(&f.book), &session);
+    assert_eq!(status, 0, "{printed}");
+    let typed = commands[0].trim_end_matches(" --json");
+    assert!(printed.contains(typed), "{printed}");
+    assert!(printed.contains("to run with the same token"), "{printed}");
+    assert!(printed.contains("Without a command: 1."), "{printed}");
+
+    let mut confirm = vec!["--token", &token];
+    confirm.extend(typed.split_whitespace().skip(1));
+    let confirmed = ok(&f.book, &confirm);
+    assert_eq!(text(&confirmed, "event"), "bank_match_confirmed");
 }
 
 #[test]

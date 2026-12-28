@@ -1518,6 +1518,62 @@ fn statement_mapping_changes_json(
         .collect()
 }
 
+/// One text line for each changed amount and each changed account placement.
+/// Lines that did not move are only in the JSON.
+fn statement_diff_text(
+    diff: &fa::StatementDiff,
+    units: &fa_money::UnitRegistry,
+) -> Result<Vec<String>, Fail> {
+    let mut text = Vec::new();
+    for line in diff.lines() {
+        let unit = fa_money::UnitId(line.unit_id);
+        let money = |mantissa| render_amount(Amount::new(unit, mantissa), units);
+        let amounts = line.before.iter().zip(&line.after).zip(&line.delta);
+        for (column, ((before, after), delta)) in diff.after().columns.iter().zip(amounts) {
+            if *delta != 0 {
+                text.push(format!(
+                    "  {} to {}  {} {}: {} -> {} (change {})",
+                    column.label,
+                    column.effective_through.render(),
+                    line.code,
+                    line.label,
+                    money(*before)?,
+                    money(*after)?,
+                    money(*delta)?,
+                ));
+            }
+        }
+    }
+    for change in diff.mapping_changes() {
+        let placed = |mapping: &fa::AccountMapping, how: String| {
+            format!(
+                "  account {} {}: {how}",
+                mapping.account.code, mapping.account.name
+            )
+        };
+        text.extend(match (&change.before, &change.after) {
+            (Some(before), Some(after)) if before.line_code != after.line_code => Some(placed(
+                after,
+                format!(
+                    "moved from line {} to {}",
+                    before.line_code, after.line_code
+                ),
+            )),
+            (Some(_), Some(after)) => Some(placed(
+                after,
+                format!("changed in the chart, still on line {}", after.line_code),
+            )),
+            (None, Some(after)) => Some(placed(after, format!("new on line {}", after.line_code))),
+            (Some(before), None) => Some(placed(
+                before,
+                format!("no longer on line {}", before.line_code),
+            )),
+            (None, None) => None,
+        });
+    }
+    Ok(text)
+}
+
 pub(crate) fn render_statement_diff(
     out: &Out,
     book: &Book,
@@ -1553,12 +1609,17 @@ pub(crate) fn render_statement_diff(
         ("lines", Json::Arr(lines)),
         ("mapping_changes", Json::Arr(mapping_changes)),
     ];
+    let changes = statement_diff_text(diff, units)?;
     let mut human = format!(
-        "{} diff · {} -> {} · unchanged={}",
+        "{} diff · {} -> {} · {}",
         after.definition_name,
         before.known_at,
         after.known_at,
-        diff.is_unchanged()
+        if changes.is_empty() {
+            "nothing changed"
+        } else {
+            "changed"
+        }
     );
     // The event declares all three fields (nullable), so a native diff
     // carries them too, as the statement event does.
@@ -1576,6 +1637,10 @@ pub(crate) fn render_statement_diff(
             ("base_unit", Json::Null),
             ("valuation_basis", s("native-amounts")),
         ]);
+    }
+    for change in changes {
+        human.push('\n');
+        human.push_str(&change);
     }
     out.event_with_certificate("statement_diff", fields, &human, certificate);
     Ok(())

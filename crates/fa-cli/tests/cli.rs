@@ -6682,6 +6682,252 @@ fn ledger_reports_print_rows_amounts_and_totals_without_json() -> std::io::Resul
     Ok(())
 }
 
+/// What a person reads without `--json`: accounts in order and by name, what changed, each step,
+/// "no date" where there is none, and no heading over nothing (fa-cd41).
+#[test]
+fn human_reports_name_and_order_what_they_list() -> std::io::Result<()> {
+    let (dir, book, invoice) = receivables_book("human-reports")?;
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    let head = || -> String {
+        let line = robot_line(&ok(&["book", "info", "--json"]));
+        line.get("coordinate")
+            .and_then(|c| int(c, "known_at"))
+            .expect("known_at")
+            .to_string()
+    };
+    let evidence = source_doc(&dir, &book);
+    let receipt = write(
+        &dir,
+        "receipt-2.json",
+        &format!(
+            r#"{{"idempotency_key":"receipt-2","effective_date":"2026-03-25","legs":[{{"side":"debit","account":"1000","amount":"250.00 USD"}},{{"side":"credit","account":"1200","amount":"250.00 USD","settles":[{{"entry":"{invoice}","ordinal":0,"amount":"250.00 USD"}}]}}]}}"#
+        ),
+    );
+    ok(&["post", "--intent", &receipt, "--evidence", &evidence]);
+
+    let trial = ok(&["tb", "--functional", "--period", "FY2026-P03"]);
+    assert_eq!(
+        table_lines(&trial)[1..],
+        [
+            "posted 1000 Cash debit 400.00 USD credit 0.00 USD net 400.00 USD",
+            "posted 1200 Accounts Receivable debit 460.00 USD credit 400.00 USD net 60.00 USD",
+            "posted 4000 Sales debit 0.00 USD credit 460.00 USD net -460.00 USD",
+        ]
+    );
+
+    // The first invoice and both receipts are used up. Only the second invoice is open.
+    let open = ["open-items", "--account", "1200"];
+    let printed = ok(&open);
+    assert_eq!(
+        printed.lines().last(),
+        Some("1 open item(s), 3 settled"),
+        "{printed}"
+    );
+    let robot = doc(&ok(&[&open[..], &["--json"]].concat()));
+    assert_eq!(int(&robot, "count"), Some(4));
+    let second = arr(&robot, "items")
+        .iter()
+        .find(|item| text(item, "open") == "60.00 USD")
+        .map(|item| text(item, "entry").to_string())
+        .expect("the second invoice");
+
+    let before = head();
+    let diff = |from: &str, extra: &[&str]| {
+        let args = [
+            "statement",
+            "diff",
+            "--definition",
+            "balance-sheet",
+            "--for",
+            "FY2026-P03",
+            "--before",
+            from,
+        ];
+        ok(&[&args[..], extra].concat())
+    };
+    let same = diff(&before, &[]);
+    assert_eq!(same.lines().count(), 1, "{same}");
+    assert!(same.trim_end().ends_with("nothing changed"), "{same}");
+
+    ok(&[
+        "reverse",
+        &second,
+        "--reason",
+        "WrongAmount",
+        "--evidence",
+        &evidence,
+    ]);
+
+    // Each amount that moved is a line, and no other.
+    let printed = table_lines(&diff(&before, &[]));
+    assert!(
+        printed.iter().any(|line| line
+            == "current to 2026-03-31 assets Assets: 460.00 USD -> 400.00 USD (change -60.00 USD)"),
+        "{printed:#?}"
+    );
+    assert!(printed[0].ends_with(" · changed"), "{printed:#?}");
+    let robot = doc(&diff(&before, &["--json"]));
+    let moved = arr(&robot, "lines")
+        .iter()
+        .filter(|line| arr(line, "before") != arr(line, "after"))
+        .count();
+    assert_eq!(printed.len() - 1, moved, "{printed:#?}");
+
+    // Every step of a correction, and what is left of it.
+    let lineage = ["explain", "lineage", &second];
+    let robot = doc(&ok(&[&lineage[..], &["--json"]].concat()));
+    let steps = arr(&robot, "steps");
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    let (original, reversal) = (&steps[0], &steps[1]);
+    let recorded = |step: &Json| int(step, "recorded_at").expect("recorded_at");
+    let printed = table_lines(&ok(&lineage));
+    assert_eq!(
+        printed[1..3],
+        [
+            format!(
+                "{second} seq {} Original 2026-03-20 reversed",
+                recorded(original)
+            ),
+            format!(
+                "{} seq {} Reversal 2026-03-20 not reversed Reverses {second} (WrongAmount)",
+                text(reversal, "entry"),
+                recorded(reversal)
+            ),
+        ]
+    );
+    assert_eq!(
+        printed[3..5],
+        [
+            "net 1200 Accounts Receivable: 0.00 USD",
+            "net 4000 Sales: 0.00 USD",
+        ]
+    );
+
+    // A chart import has no date. The JSON keeps the stored day zero.
+    let ledger = ["diff", "--from", "1", "--period", "FY2026-P03"];
+    let printed = ok(&ledger);
+    assert!(!printed.contains("1970-01-01"), "{printed}");
+    let printed = table_lines(&printed);
+    assert!(
+        printed
+            .iter()
+            .any(|line| line.ends_with("SchemaControl no date -")),
+        "{printed:#?}"
+    );
+    let robot = doc(&ok(&[&ledger[..], &["--json"]].concat()));
+    let undated = arr(&robot, "entries")
+        .iter()
+        .find(|entry| text(entry, "class") == "SchemaControl")
+        .expect("the chart import");
+    assert_eq!(text(undated, "effective_date"), "1970-01-01");
+    // Nor does it belong to a period of 1970, in the text or the JSON.
+    let diagram = dir.join("chart-import.md").display().to_string();
+    let lineage = ["explain", "lineage", text(undated, "vid")];
+    ok(&[&lineage[..], &["--render", "md", "--out", &diagram]].concat());
+    let diagram = std::fs::read_to_string(&diagram)?;
+    assert!(diagram.contains("no date"), "{diagram}");
+    for printed in [
+        ok(&["explain", "entry", text(undated, "vid")]),
+        ok(&lineage),
+        diagram,
+    ] {
+        assert!(!printed.contains("1970-"), "{printed}");
+        assert!(!printed.contains("FY1970"), "{printed}");
+    }
+    let robot = ok(&["explain", "entry", text(undated, "vid"), "--json"]);
+    assert_eq!(doc(&robot).get("period"), Some(&Json::Null), "{robot}");
+    assert!(!robot.contains("FY1970"), "{robot}");
+
+    let due = ok(&["close", "dry-run", "--period", "FY2026-P03"]);
+    assert_eq!(
+        due.trim_end(),
+        format!(
+            "No asset charges are due for FY2026-P03 at sequence {}.",
+            head()
+        )
+    );
+    Ok(())
+}
+
+/// Help prints as a command only what can be typed as one; what explains stands under "notes"
+/// (fa-cd41). The search finds a word that only a usage line names.
+#[test]
+fn help_pages_print_only_commands_as_commands() {
+    let reg = registry().unwrap();
+    let mut notes = 0;
+    for verb in &reg.verbs {
+        let (code, help, err) = fa(None, &["help", &verb.name]);
+        assert_eq!(code, 0, "{help}\n{err}");
+        let section = |heading: &str| -> Vec<&str> {
+            help.lines()
+                .skip_while(|line| *line != heading)
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .map(str::trim_start)
+                .collect()
+        };
+        let commands = section("usage");
+        assert!(!commands.is_empty(), "{help}");
+        for line in &commands {
+            let words: Vec<String> = line
+                .split_whitespace()
+                .take(3)
+                .map(|word| word.split('|').next().unwrap_or(word).to_string())
+                .collect();
+            assert_eq!(words[0], "fa", "{line}");
+            let words = reg.expand_alias(&words[1..]);
+            assert_eq!(words[0], verb.name, "{line}");
+            if !verb.subcommands.is_empty() {
+                assert!(
+                    words
+                        .get(1)
+                        .is_some_and(|sub| verb.subcommands.contains(sub)),
+                    "{}: {line}",
+                    verb.name
+                );
+            }
+        }
+        let explained = section("notes");
+        assert_eq!(commands.len() + explained.len(), verb.usage.len(), "{help}");
+        assert!(
+            explained.iter().all(|line| !line.starts_with("fa ")),
+            "{help}"
+        );
+        notes += explained.len();
+    }
+    assert!(notes > 0, "no verb has a note, so nothing was told apart");
+
+    let (code, out, _) = fa(None, &["robot-docs", "commands", "manual", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("document: has subcommand attest manual"),
+        "{out}"
+    );
+    let found = robot_line(&out);
+    let command = arr(&found, "next_actions")
+        .iter()
+        .map(|action| text(action, "command"))
+        .find(|command| command.starts_with("fa help document"))
+        .expect("the help page of the verb that takes the word");
+    let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let (code, out, _) = fa(None, &words);
+    assert_eq!(code, 0, "{command}\n{out}");
+    assert!(out.contains("fa document attest manual"), "{out}");
+
+    // Two subcommands of one verb take the same word.
+    let (code, out, _) = fa(None, &["robot-docs", "commands", "create", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("schedule: has subcommand recurring create, asset create"),
+        "{out}"
+    );
+    assert!(out.contains("fa help schedule --json"), "{out}");
+}
+
 #[test]
 fn report_usage_errors_name_the_typed_command_and_only_its_flags() -> std::io::Result<()> {
     for (typed, own, others) in [

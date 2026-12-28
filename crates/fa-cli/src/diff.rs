@@ -30,6 +30,13 @@ const EXAMPLE: &str =
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 
+/// An entry's date as text, or `None` for a control of the whole book: it has
+/// no date of its own and stores day zero, which would read as 1970-01-01.
+pub(crate) fn entry_date(class: fa_model::EntryClass, date: DateDay) -> Option<String> {
+    let undated = class.is_book_scoped_control() && date == DateDay(0);
+    (!undated).then(|| date.render())
+}
+
 /// A `--from`/`--to` value: `HEAD` (`None`), a commit sequence, or an
 /// RFC3339 instant resolved through the book's retained time evidence,
 /// returned with that evidence so a read coordinate can carry it.
@@ -252,11 +259,11 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
     for entry in shown {
         human.push(format!(
-            "  {:032x}  seq {:>6}  {:<14} {}  {}",
+            "  {:032x}  seq {:>6}  {:<14} {:<10}  {}",
             entry.vid.0,
             entry.recorded_at.0,
             entry.class.name().unwrap_or("?"),
-            entry.effective_date.render(),
+            entry_date(entry.class, entry.effective_date).unwrap_or_else(|| "no date".to_owned()),
             entry.period.as_deref().unwrap_or("-"),
         ));
     }

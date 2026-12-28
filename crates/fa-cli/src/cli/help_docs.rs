@@ -109,6 +109,18 @@ pub(super) fn triage_text() -> String {
     )
 }
 
+/// Whether a usage line is a command someone can type: it starts with the
+/// verb, or with an alias that leads to it (`import qbo` for `bank`). Every
+/// other line explains.
+fn is_command(reg: &Registry, verb: &Verb, line: &str) -> bool {
+    let first = line.split_whitespace().next();
+    first == Some(verb.name.as_str())
+        || reg.aliases.iter().any(|alias| {
+            alias.expands.first() == Some(&verb.name)
+                && alias.name.split_whitespace().next() == first
+        })
+}
+
 /// The command list (`verb` = None) or one verb's usage, from verbs.toml.
 fn help_text(reg: &Registry, verb: Option<&Verb>, exhaustive: bool) -> String {
     let mut text = String::new();
@@ -136,8 +148,16 @@ fn help_text(reg: &Registry, verb: Option<&Verb>, exhaustive: bool) -> String {
         }
         Some(v) => {
             text.push_str(&format!("fa {} — {}\n\nusage\n", v.name, v.summary));
-            for line in &v.usage {
+            let (commands, notes): (Vec<_>, Vec<_>) =
+                v.usage.iter().partition(|line| is_command(reg, v, line));
+            for line in commands {
                 text.push_str(&format!("  fa {line}\n"));
+            }
+            if !notes.is_empty() {
+                text.push_str("\nnotes\n");
+                for line in notes {
+                    text.push_str(&format!("  {line}\n"));
+                }
             }
             if !v.flags.is_empty() || !v.switches.is_empty() {
                 text.push_str(&format!(
@@ -727,6 +747,22 @@ fn command_suggestion(reg: &Registry, term: &str) -> String {
     )
 }
 
+/// The subcommands whose own next word is `word`, as `document attest` takes
+/// `manual`. Only their usage lines name such a word. A placeholder or an
+/// optional word is not one, nor is an example's period code.
+fn parents_of<'a>(verb: &'a Verb, word: &str) -> Vec<&'a str> {
+    let literal = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.|".contains(c);
+    let takes_word = |sub: &&str| {
+        verb.usage_of(sub).any(|line| {
+            line.split_whitespace().nth(2).is_some_and(|third| {
+                third.chars().all(literal) && third.split('|').any(|name| name == word)
+            })
+        })
+    };
+    let subcommands = verb.subcommands.iter().map(String::as_str);
+    subcommands.filter(takes_word).collect()
+}
+
 /// Resolve exact names against the same registry used by dispatch. Return
 /// executable help actions, with no request text spliced into a command.
 fn command_index(
@@ -789,6 +825,7 @@ fn command_index(
         .into_iter()
         .chain(reg.verbs.iter().filter(|v| v.name != command))
     {
+        let mut topic = v.name.clone();
         let why = if v.name == command {
             lookup.command = Some(command_doc(reg, v));
             format!(
@@ -803,12 +840,20 @@ fn command_index(
         } else if v.subcommands.iter().any(|s| s == term) {
             format!("has subcommand {term}")
         } else {
-            continue;
+            let parents = parents_of(v, term);
+            let Some(first) = parents.first() else {
+                continue;
+            };
+            if parents.len() == 1 {
+                topic = format!("{} {first}", v.name);
+            }
+            let found: Vec<_> = parents.iter().map(|sub| format!("{sub} {term}")).collect();
+            format!("has subcommand {}", found.join(", "))
         };
         lookup.matches.push(s(&v.name));
         lines.push(format!("{}: {why}", v.name));
         if actions.len() < 8 {
-            actions.push((format!("fa help {} --json", v.name), why));
+            actions.push((format!("fa help {topic} --json"), why));
         }
     }
     if lines.is_empty() {

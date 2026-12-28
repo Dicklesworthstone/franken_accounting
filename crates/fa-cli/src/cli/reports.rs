@@ -2039,7 +2039,12 @@ pub(crate) fn render_open_items(
                 render(i.unit_id, i.open)?
             ));
         }
-        out.line(format!("{} open item(s)", items.len()));
+        // A settled item stays in the list with nothing left on it.
+        let open = items.iter().filter(|item| item.open != 0).count();
+        out.line(format!(
+            "{open} open item(s), {} settled",
+            items.len() - open
+        ));
     }
     Ok(())
 }

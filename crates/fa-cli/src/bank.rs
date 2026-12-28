@@ -927,6 +927,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut occupied_count = 0_usize;
     let mut unmatched_count = 0_usize;
     let mut rows = Vec::with_capacity(report.lines.len());
+    let mut to_confirm = Vec::new();
     for (index, (line, proposal)) in report.lines.iter().zip(&report.proposals).enumerate() {
         let eligible = eligibility[index];
         let recorded = confirmed_by_line.get(&line.line_ordinal).copied();
@@ -988,14 +989,32 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         // Of a reversed entry the suggestions say how a person matches it.
         let confirmable = selected.is_some_and(|candidate| candidate.reversed_by.is_none());
+        let direction = if line.side == Side::Credit {
+            "inflow"
+        } else {
+            "outflow"
+        };
         let confirmation_command = if review.is_none() && confirmable && eligible.is_unique() {
-            s(format!(
-                "fa bank confirm --import {} --line-ordinal {} --proposal-digest {proposal_digest} --source-known-at {} --date-window {} --proposer {proposer} --grant privileged --json",
+            // A token fixes the operations and refuses `--grant`.
+            let grant = if ctx.out.is_bound() {
+                ""
+            } else {
+                " --grant privileged"
+            };
+            let command = format!(
+                "fa bank confirm --import {} --line-ordinal {} --proposal-digest {proposal_digest} --source-known-at {} --date-window {} --proposer {proposer}{grant}",
                 hex(&report.manifest_oid.0),
                 line.line_ordinal,
                 report.known_at.0,
                 report.date_window_days,
-            ))
+            );
+            to_confirm.push(format!(
+                "  line {}, {}, {direction} {}: {command}",
+                line.line_ordinal,
+                line.booking_date.render(),
+                render_amount(line.amount.mantissa, line.amount.unit, &book)?,
+            ));
+            s(format!("{command} --json"))
         } else {
             Json::Null
         };
@@ -1041,14 +1060,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             ("booking_date", s(line.booking_date.render())),
             ("value_date", s(line.value_date.render())),
-            (
-                "direction",
-                s(if line.side == Side::Credit {
-                    "inflow"
-                } else {
-                    "outflow"
-                }),
-            ),
+            ("direction", s(direction)),
             (
                 "amount",
                 money(line.amount.mantissa, line.amount.unit, &book)?,
@@ -1416,8 +1428,29 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ), &actions);
         return Ok(());
     }
+    let mut confirm = String::new();
+    if matched > 0 {
+        confirm.push_str("\nAn exact proposal claims nothing until a person confirms it.");
+    }
+    if !to_confirm.is_empty() {
+        let token = if ctx.out.is_bound() {
+            ", to run with the same token"
+        } else {
+            ""
+        };
+        confirm.push_str(&format!(
+            " The command for each line that one entry fits{token}:\n{}",
+            to_confirm.join("\n")
+        ));
+    }
+    if to_confirm.len() < matched {
+        confirm.push_str(&format!(
+            "\nWithout a command: {}. There several entries or bank lines fit, or the entry was reversed.",
+            matched - to_confirm.len()
+        ));
+    }
     ctx.out.event_with_actions("bank_matches_proposed", fields, &format!(
-        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; {suggested_count} open lines have cash that might explain them, which a person selects with `fa bank propose`; {} recorded proposals wait for a second person; candidate search: {candidate_window}; {close_words}",
+        "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; {suggested_count} open lines have cash that might explain them, which a person selects with `fa bank propose`; {} recorded proposals wait for a second person; candidate search: {candidate_window}; {close_words}{confirm}",
         report.account_code, report.known_at.0, report.open_proposals.len(),
     ), &actions);
     Ok(())
