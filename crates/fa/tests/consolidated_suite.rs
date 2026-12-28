@@ -35,3 +35,12 @@ mod outcome_recovery;
 mod settlement_posting;
 #[path = "upload.rs"]
 mod upload;
+
+// `cargo test` builds an example without running the tests in it, so the two
+// examples that hold tests are compiled here too. Only their `main` is unused.
+#[allow(dead_code)]
+#[path = "../examples/statement_diff.rs"]
+mod statement_diff;
+#[allow(dead_code)]
+#[path = "../examples/statement_trace.rs"]
+mod statement_trace;

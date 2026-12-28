@@ -73,7 +73,6 @@ fn wide_scale_up_can_fit_after_division() {
     );
 }
 
-#[cfg(feature = "alloc")]
 #[test]
 fn allocation_uses_the_full_weight_sum_and_preserves_negative_totals() {
     let amount = Amount::new(UnitId(9), -5);

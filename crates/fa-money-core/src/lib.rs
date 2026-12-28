@@ -24,11 +24,12 @@
 use core::fmt;
 use core::num::NonZeroU128;
 
-#[cfg(feature = "alloc")]
+// `test` too: the gate tests this crate alone, without the feature its users enable.
+#[cfg(any(test, feature = "alloc"))]
 extern crate alloc;
-#[cfg(feature = "alloc")]
+#[cfg(any(test, feature = "alloc"))]
 mod allocation;
-#[cfg(feature = "alloc")]
+#[cfg(any(test, feature = "alloc"))]
 pub use allocation::largest_remainder;
 
 pub mod consumption;
