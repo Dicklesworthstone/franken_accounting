@@ -104,8 +104,8 @@ use authorize::{
     validate_post_coordinate,
 };
 use lineage::{
-    delta_shape, reclassification_admissible, reclassification_shape, replacement_shape,
-    reversal_fx_origin, reversal_shape, revision_admissible,
+    corrected_later, delta_shape, reclassification_admissible, reclassification_shape,
+    replacement_shape, reversal_fx_origin, reversal_shape, reversible_target, revision_admissible,
 };
 
 /// The capability a post is authorized under: Steward's typed object
@@ -2218,9 +2218,11 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     // Every created period carries its kind, so a missing kind is a period
     // the calendar defines but nobody created (a lawful request ahead of
     // `fa period create`), unless the vertex exists without it (corruption).
+    // An entry that corrects another one is refused in this period, not
+    // altogether: the refusal names the later day it can have (fa-ir9f).
+    let corrected = reversal_target.or(replacement_target).or(reclass_target);
     if kind_scalar.is_none() && txn.vertex(db, pvid)?.is_none() {
-        txn.abort();
-        return Ok(Err(Refusal::new(
+        let mut refusal = Refusal::new(
             code::PERIOD_UNKNOWN,
             exit::SAFETY,
             format!(
@@ -2236,7 +2238,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             ),
         )
         .at("period", period.code.clone())
-        .at("effective_date", proposal.effective_date.render())));
+        .at("effective_date", proposal.effective_date.render());
+        if corrected.is_some() {
+            refusal = refusal.at("class", class_name.to_string());
+        }
+        let year = Some(period.fiscal_year);
+        let refusal = corrected_later(&txn, db, book, proposal.class, corrected, year, refusal)?;
+        txn.abort();
+        return Ok(Err(refusal));
     }
     let born = crate::rows::kind_from_scalar(kind_scalar.as_ref())
         .ok_or_else(|| KernelError::Corrupt(format!("period `{}` kind mirror", period.code)))?;
@@ -2256,8 +2265,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 code::PERIOD_LAW
             )));
         }
-        txn.abort();
-        return Ok(Err(Refusal::new(
+        let refusal = Refusal::new(
             code::PERIOD_LAW,
             exit::SAFETY,
             format!(
@@ -2270,11 +2278,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             ),
             "keep the entry's true effective date; history dated before the book's opening date enters only through a MigrationRun (plan §8.6), never by re-dating it into a live period",
         )
-            .at("period", period.code.clone())
-            .because(Why::Matrix {
-                state: format!("{born:?}"),
-                class: class_name.to_string(),
-            })));
+        .at("period", period.code.clone())
+        .because(Why::Matrix {
+            state: format!("{born:?}"),
+            class: class_name.to_string(),
+        });
+        let refusal = corrected_later(&txn, db, book, proposal.class, corrected, None, refusal)?;
+        txn.abort();
+        return Ok(Err(refusal));
     }
     // 5''. A special period before the book's opening date (the registered
     //      pre_opening rule, ruling 3685) admits only its classes, whatever
@@ -2291,8 +2302,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 code::PERIOD_LAW
             )));
         }
-        txn.abort();
-        return Ok(Err(Refusal::new(
+        let refusal = Refusal::new(
             code::PERIOD_LAW,
             exit::SAFETY,
             format!(
@@ -2303,11 +2313,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             rule.cite.clone(),
             "keep the entry's true effective date; history dated before the book's opening date enters only through a MigrationRun (plan §8.6), never by re-dating it into a live period",
         )
-            .at("period", period.code.clone())
-            .because(Why::Matrix {
-                state: format!("{born:?}"),
-                class: class_name.to_string(),
-            })));
+        .at("period", period.code.clone())
+        .because(Why::Matrix {
+            state: format!("{born:?}"),
+            class: class_name.to_string(),
+        });
+        let refusal = corrected_later(&txn, db, book, proposal.class, corrected, None, refusal)?;
+        txn.abort();
+        return Ok(Err(refusal));
     }
     if let Some(rule) = matrix.special_period_rule(born)
         && !rule.admits(class_name)
@@ -2318,8 +2331,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 rule.refusal
             )));
         }
-        txn.abort();
-        return Ok(Err(Refusal::new(
+        let refusal = Refusal::new(
             code::PERIOD_LAW,
             exit::SAFETY,
             format!(
@@ -2336,7 +2348,10 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         .because(Why::Matrix {
             state: format!("{born:?}"),
             class: class_name.to_string(),
-        })));
+        });
+        let refusal = corrected_later(&txn, db, book, proposal.class, corrected, None, refusal)?;
+        txn.abort();
+        return Ok(Err(refusal));
     }
     let effective_state = match admission {
         Admission::ScratchScenario(rehearsing)
@@ -2403,7 +2418,6 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             approvals
         }
         Some(Decision::Refuse) | None => {
-            txn.abort();
             let fix = if class_name == "Migration" {
                 // The run check (4') already admitted this period, so only
                 // its state is wrong. A chunk posts into a Locked period
@@ -2484,11 +2498,6 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                         (true, true) => format!("a {name} period admits no entry in this build"),
                     }
                 );
-                if is_reversal {
-                    fix.push_str(
-                        "; a Reversal may instead be dated in the next Open period (Appendix B Reverse)",
-                    );
-                }
                 if matches!(
                     state,
                     fa_time::PeriodState::Closed | fa_time::PeriodState::Locked
@@ -2500,7 +2509,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 fix.push_str("; `fa period list --json` shows each period's state");
                 fix
             };
-            return Ok(Err(Refusal::new(
+            let refusal = Refusal::new(
                 code::PERIOD_LAW,
                 exit::SAFETY,
                 format!(
@@ -2516,7 +2525,12 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             .because(Why::Matrix {
                 state: state.name().to_string(),
                 class: class_name.to_string(),
-            })));
+            });
+            let year = (state == fa_time::PeriodState::Future).then_some(period.fiscal_year);
+            let refusal =
+                corrected_later(&txn, db, book, proposal.class, corrected, year, refusal)?;
+            txn.abort();
+            return Ok(Err(refusal));
         }
     };
     // 5''. Segregation of duties (plan §14.3, FA-INV-10 `sod`): every cited
@@ -3384,63 +3398,14 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 "re-read the entry and cite its current entry_digest",
             )));
         }
-        // Only a class the registered target table admits is reversible
-        // (plan §8.2, supersession_kinds.toml): it admits or refuses every
-        // class explicitly, and Palimpsest's check is its one reading.
-        // A PeriodEndItemRevaluation is the one Revaluation that reverses
-        // (fa-pen1): its exact Reversal undoes the latest allocated valuation of
-        // each item, judged below against the items' current state. Every other
-        // Revaluation, and replacing or reclassifying this one, stays refused.
-        let reversible = if crate::revaluation::is_item_revaluation(&original.proposal) {
-            Ok(())
-        } else {
-            fa_palimpsest::check_target_reversible(&original.proposal)
-        };
-        match reversible {
-            Ok(()) => {}
-            Err(fa_palimpsest::PalimpsestError::TargetClassNotReversible {
-                class,
-                why,
-                corrective_route,
-            }) => {
+        let target_period = match reversible_target(&txn, db, book, target.vid, &original.proposal)?
+        {
+            Ok(period) => period,
+            Err(refusal) => {
                 txn.abort();
-                return Ok(Err(Refusal::new(
-                    code::REVERSAL_TARGET,
-                    exit::REFUSAL,
-                    format!("entry {:032x} is a {class}: {why}", target.vid.0),
-                    "plan §8.2 (a reversal negates posted legs; supersession_kinds.toml target_class)",
-                    format!(
-                        "inspect the target with `fa entry show {:032x}`; {corrective_route}",
-                        target.vid.0
-                    ),
-                )
-                .at("entry", format!("{:032x}", target.vid.0))));
+                return Ok(Err(refusal));
             }
-            Err(error) => {
-                return Err(KernelError::Corrupt(format!(
-                    "supersession_kinds.toml: {error}"
-                )));
-            }
-        }
-        let target_fy = book
-            .calendar
-            .fiscal_year_of(original.proposal.effective_date)?;
-        let target_periods = book.calendar.periods_for_year(target_fy)?;
-        let target_period = resolve_period(
-            &target_periods,
-            original.proposal.effective_date,
-            original
-                .proposal
-                .effective_period
-                .as_ref()
-                .map(|p| p.code.as_str()),
-        )
-        .map_err(|error| {
-            KernelError::Corrupt(format!(
-                "reversal target {:032x} has no fiscal period: {error:?}",
-                target.vid.0
-            ))
-        })?;
+        };
         // Civil dates alone cannot decide this: the normal year-end period
         // and its adjustment/closing periods share the same last day.
         if period.chronological_key() < target_period.chronological_key() {

@@ -25,7 +25,8 @@
 //!   does not know those;
 //! - [`redated_intent`]: the same intent re-submitted with a different
 //!   effective date after a period-law (safety) refusal in this session —
-//!   the one thing a period-law fix never means;
+//!   the one thing a period-law fix never means. A correction of a recorded
+//!   entry is no such intent: its refusal names the day it can have;
 //! - [`self_approval`]: an approval, by the principal who planned the
 //!   proposal in this session, of that proposal.
 //!
@@ -39,7 +40,7 @@ use fa_cli::verbs::Registry;
 use fastmcp_rust::{JsonValue, json};
 
 use crate::dispatch::Reply;
-use crate::errors::{NEVER_REDATE, StructuredError};
+use crate::errors::{NEVER_REDATE, StructuredError, refuses_a_correction};
 use crate::registry::{McpRegistry, StdinKind, ToolCall, ToolSpec};
 
 /// An `Original` entry that undoes another one without citing it.
@@ -1208,6 +1209,13 @@ pub fn remember(
         if !matches!(refusal_id.as_deref(), Some("FA-REF-010" | "FA-REF-021")) {
             return;
         }
+        // Another day is what this refusal asks for.
+        if reply
+            .error()
+            .is_some_and(|error| refuses_a_correction(&error.data))
+        {
+            return;
+        }
         memory.refused.push(RefusedIntent {
             idempotency_key: intent
                 .get("idempotency_key")
@@ -1516,6 +1524,49 @@ mod tests {
         assert!(redated_intent(&post, &first, &memory).is_none());
         let other = intent("2026-03-01", "inv-9", json!("2.00 USD"));
         assert!(redated_intent(&post, &other, &memory).is_none());
+        // The refusal of a correction names the day it can have, and the
+        // agent that takes that day dodges nothing (fa-ir9f).
+        // A period that does not exist yet (FA-REF-021) has no matrix cell:
+        // there the refusal's place names the class of a correction.
+        let cell = |class: &str| {
+            format!(r#"{{"why":{{"matrix":{{"state":"Locked","class":"{class}"}}}}}}"#)
+        };
+        let place = |fields: &str| {
+            format!(r#"{{"where":{{"period":"FY2027-P01"{fields}}},"why":{{"cite":"plan §7.3"}}}}"#)
+        };
+        for (class, code, object, caught) in [
+            ("Original", "FA-REF-010", cell("Original"), true),
+            ("Reversal", "FA-REF-010", cell("Reversal"), false),
+            ("Replacement", "FA-REF-010", cell("Replacement"), false),
+            (
+                "Reclassification",
+                "FA-REF-010",
+                cell("Reclassification"),
+                false,
+            ),
+            ("Original", "FA-REF-021", place(""), true),
+            (
+                "Reversal",
+                "FA-REF-021",
+                place(r#","class":"Reversal""#),
+                false,
+            ),
+        ] {
+            let refused = reply(
+                7,
+                "error",
+                &format!(
+                    r#"{{"class":"safety","exit":7,"refusal_id":"{code}","message":"m","cite":"c","fix":"f","detail":null,"refusal":{object}}}"#
+                ),
+            );
+            let mut memory = Memory::default();
+            remember(&mut memory, &post, &first, &refused, "mcp-agent");
+            assert_eq!(
+                redated_intent(&post, &redated, &memory).is_some(),
+                caught,
+                "{class} {code}"
+            );
+        }
         // A refusal that is not a safety block teaches nothing.
         let mut memory = Memory::default();
         remember(

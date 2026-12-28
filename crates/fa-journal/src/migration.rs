@@ -802,6 +802,111 @@ pub(crate) fn witness_open_item<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(()))
 }
 
+/// An imported entry as the target of a correction (plan §8.2, §8.6;
+/// fa-ir9f): it can be reversed, replaced or reclassified once it counts,
+/// exactly the [`visible_at`] predicate at the head. The run's state is read
+/// inside `txn` like [`witness_open_item`]'s, so an `Abandon` that commits
+/// first is a first-committer-wins conflict. `entry` is the witnessed target
+/// at `target`; an entry of any other origin passes.
+pub(crate) fn witness_correctable<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    target: VId,
+    entry: &EntryPayload,
+) -> Outcome<()> {
+    let EntryOrigin::Migration { run_ref, .. } = &entry.origin else {
+        return Ok(Ok(()));
+    };
+    let row = txn.vertex(db, *run_ref)?.ok_or_else(|| {
+        KernelError::Corrupt(format!(
+            "a Migration entry names run {:032x}, which does not exist",
+            run_ref.0
+        ))
+    })?;
+    let run = run_from_row(db, &row, txn.basis())?;
+    let state =
+        RunState::from_scalar(txn.vertex_scalar(db, *run_ref, property::STATE)?.as_ref())
+            .ok_or_else(|| KernelError::Corrupt(format!("run {:032x} state mirror", run_ref.0)))?;
+    let key = &run.body.run_key;
+    // A command names the run by its key, or by its identity where the key
+    // is not one plain word.
+    let named = if crate::refusal::command_word(key) == key {
+        key.clone()
+    } else {
+        format!("{:032x}", run_ref.0)
+    };
+    let (message, fix) = match (state, counts_from(&run.body)) {
+        (RunState::Open, _) => (
+            format!(
+                "entry {:032x} belongs to import `{key}`, which is not finalized: it counts in no balance or report yet, so there is nothing to correct",
+                target.0
+            ),
+            format!(
+                "give this import up with `fa migrate abandon {named}` and import the corrected entries in a new run; once an import is finalized, a wrong entry of it is corrected with `fa reverse` or `fa replace`"
+            ),
+        ),
+        (RunState::Abandoned, _) => (
+            format!(
+                "entry {:032x} belongs to import `{key}`, which was abandoned: it counts in no balance or report, so there is nothing to correct",
+                target.0
+            ),
+            format!(
+                "nothing is left to undo: `fa migrate show {named}` shows the abandoned import; an entry that does count belongs to another import"
+            ),
+        ),
+        (RunState::Finalized, Some(day)) if entry.effective_date < day => (
+            format!(
+                "entry {:032x} is imported detail of {}, before {}, the opening date of import `{key}`: the opening entries of that import already contain it, so by itself it counts in no balance or report",
+                target.0,
+                entry.effective_date.render(),
+                day.render()
+            ),
+            format!(
+                "correct the opening entry that carries the amount: it is dated {}; `fa migrate show {named} --json` lists the entries of the import, and `fa entry show <vid>` shows each one",
+                day.render()
+            ),
+        ),
+        (RunState::Finalized, _) => return Ok(Ok(())),
+    };
+    Ok(Err(Refusal::new(
+        code::REVERSAL_TARGET,
+        exit::REFUSAL,
+        message,
+        "plan §8.6 (an imported entry counts once its run is Finalized; detail before the run's opening date is summarized by the opening entries)",
+        fix,
+    )
+    .at("entry", format!("{:032x}", target.0))
+    .at("run", named)))
+}
+
+/// An imported entry in a Closing period is not reversed, although it counts
+/// (fa-ir9f). An import keeps no class of the old books, so nobody can say
+/// whether the entry closed the year or adjusted it. Its reversal takes that
+/// question into a live month: an income statement leaves a close out and
+/// counts an adjustment, so it would refuse that month from then on.
+/// `period` is the one `entry` stands in.
+pub(crate) fn refuse_imported_close(
+    target: VId,
+    entry: &EntryPayload,
+    period: &fa_time::PeriodDef,
+) -> Result<(), Refusal> {
+    if entry.class != EntryClass::MIGRATION || period.kind != fa_time::PeriodKind::Closing {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        code::REVERSAL_TARGET,
+        exit::REFUSAL,
+        format!(
+            "entry {:032x} was imported into the Closing period `{}`: an import does not say whether the old books closed the year with it or adjusted it, so no income statement could place its reversal",
+            target.0, period.code
+        ),
+        "plan §8.6 (an imported entry keeps no class of the old books; an income statement leaves out what closes a year)",
+        "leave it as it is and post the difference as an entry of its own on a day of an open month: `fa post --intent <difference.json>`, with the document that shows the error in its evidence. That does not give foreign money a value it lacks: for this, import the old books again into a new book, with their rates",
+    )
+    .at("entry", format!("{:032x}", target.0))
+    .at("period", period.code.clone()))
+}
+
 /// One staged chunk of a run: a committed `Migration` entry naming it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunChunk {

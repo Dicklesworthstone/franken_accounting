@@ -329,6 +329,10 @@ impl std::error::Error for PalimpsestError {}
 /// the exact Reversal of a PeriodEndItemRevaluation, which fa-journal judges
 /// against the items it valued instead (fa-pen1); replacing or reclassifying
 /// that Revaluation still reads the table here.
+///
+/// A `finalized_run` target (an imported entry) passes here: whether its run
+/// makes it count is no property of the entry, so fa-journal reads the run
+/// at admission (fa-ir9f).
 pub fn check_target_reversible(target: &EntryPayload) -> Result<(), PalimpsestError> {
     static TABLE: std::sync::OnceLock<Result<SupersessionKinds, String>> =
         std::sync::OnceLock::new();
@@ -348,7 +352,7 @@ pub fn check_target_reversible(target: &EntryPayload) -> Result<(), PalimpsestEr
         });
     };
     match row.reversible.as_str() {
-        "yes" => Ok(()),
+        "yes" | "finalized_run" => Ok(()),
         "posts_only" => {
             if matches!(
                 target.pending,

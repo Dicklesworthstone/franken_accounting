@@ -764,6 +764,17 @@ fn unknown_codes_are_quoted_back_with_near_matches() {
             "{line}"
         );
     }
+    // The caller wrote a day, not a period's code: FY2026-P03 is one edit away
+    // from the period that day falls in, and still not what they meant.
+    let rent = legs(r#""account":"6000""#);
+    let (code, data) = refused_post(&dir, &book, &ev, "next-year", "2027-03-10", &rent);
+    assert_eq!(code, 7);
+    assert_eq!(text(&data, &["refusal_id"]), "FA-REF-021");
+    let refusal = data.get("refusal").expect("refusal");
+    assert_eq!(
+        text(refusal, &["fix", "text"]),
+        "fa period create --fiscal-year 2027, then fa period open FY2027-P03"
+    );
 }
 
 /// fa-r8zg.48: a code the book has now but not at the sequence a read selected

@@ -620,3 +620,72 @@ fn carried_migration_capacity_does_not_trust_a_corrupt_run_body() {
     assert_eq!(h.db.frontier().unwrap(), frontier);
     assert!(!history.capacity().unwrap().admitted_from_summary());
 }
+
+/// fa-ir9f: a wrong amount in a finalized import is replaced in the first
+/// open month. The opening period is locked, so the refusal of either half
+/// names that day in the field it takes; the pair is recorded whole or not at
+/// all, and the balance limit judges its result.
+#[test]
+fn a_wrong_imported_amount_is_replaced_in_the_first_open_month() {
+    let mut h = limited(LimitScope::Lifetime);
+    let run = open(&mut h, "typo", &[("1000", 700), ("4000", -700)]);
+    let imported = chunk(&h, run, cash_legs(&h, 700), b"typo-chunk");
+    let own_day = (imported.effective_date, imported.effective_period.clone());
+    let wrong = stage(&mut h, imported).unwrap().entry_ref();
+    let finalize = control(&mut h, run, migration::kind::FINALIZE, b"finalize-typo");
+    transition(&mut h, finalize).unwrap();
+    let opening_entry = read_entry(&h.db, wrong.vid).unwrap();
+    let (before, frontier) = (cell(&h, None), h.db.frontier().unwrap());
+
+    let first_open_day = (DateDay::from_ymd(2026, 3, 1).unwrap(), None);
+    let pair = |h: &Harness, undone: &(DateDay, _), corrected: &(DateDay, _)| {
+        let mut reversal = h.reversal_of_entry(wrong, b"undo-typo");
+        (reversal.effective_date, reversal.effective_period) = undone.clone();
+        let right = h.proposal(cash_legs(h, 70), b"right-amount", EntryClass::ORIGINAL);
+        let mut replacement = replacement_proposal(wrong, right);
+        (replacement.effective_date, replacement.effective_period) = corrected.clone();
+        (
+            h.request(reversal, &["post"]),
+            h.request(replacement, &["post"]),
+        )
+    };
+    for (undone, corrected, field, advice) in [
+        (
+            &own_day,
+            &own_day,
+            "effective",
+            "`--effective 2026-03-01`, and with `fa replace` the same `effective_date` in the corrected entry",
+        ),
+        (
+            &first_open_day,
+            &own_day,
+            "effective_date",
+            "set it as `effective_date` in the corrected entry",
+        ),
+    ] {
+        let (reversal, replacement) = pair(&h, undone, corrected);
+        let refused = h.post_pair(reversal, replacement).unwrap_err();
+        assert_eq!((refused.code, refused.exit), ("FA-REF-010", exit::SAFETY));
+        let day = format!("the first open day is 2026-03-01 in `{}`: ", h.march);
+        assert!(
+            refused.fix.contains(&day) && refused.fix.contains(advice),
+            "{refused}"
+        );
+        let change = refused.field_change().expect("a field to change");
+        assert_eq!(change.field, field);
+        assert_eq!(change.one_of, ["2026-03-01"]);
+        assert_eq!(h.db.frontier().unwrap(), frontier);
+        assert_eq!(cell(&h, None), before, "neither half is recorded");
+    }
+
+    let (reversal, replacement) = pair(&h, &first_open_day, &first_open_day);
+    h.post_pair(reversal, replacement).unwrap();
+    let after = cell(&h, None);
+    assert_eq!((after.debits_posted, after.credits_posted), (770, 700));
+    assert_eq!(
+        read_entry(&h.db, wrong.vid).unwrap(),
+        opening_entry,
+        "the imported entry stays as it was"
+    );
+    assert_leg_projections(&h);
+}

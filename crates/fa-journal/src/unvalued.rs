@@ -56,17 +56,24 @@ fn is_exact_leg_negation(orig: &[LegPayload], rev: &[LegPayload]) -> bool {
         })
 }
 
+/// Whether the leg is in another currency than the book's without its value.
+pub(crate) fn lacks_value(spec: &BookSpec, units: &UnitRegistry, leg: &LegPayload) -> bool {
+    leg.base_amount.is_none()
+        && leg.amount.unit != spec.base_unit
+        && units
+            .get(leg.amount.unit)
+            .is_some_and(|u| unit_functional_role(u.kind) == FunctionalUnitRole::Monetary)
+}
+
 /// Whether the entry has a leg in another currency than the book's without its
 /// value.
 #[must_use]
 pub fn has_unvalued_foreign_money(spec: &BookSpec, units: &UnitRegistry, entry: &Entry) -> bool {
-    entry.proposal.legs.iter().any(|leg| {
-        leg.base_amount.is_none()
-            && leg.amount.unit != spec.base_unit
-            && units
-                .get(leg.amount.unit)
-                .is_some_and(|u| unit_functional_role(u.kind) == FunctionalUnitRole::Monetary)
-    })
+    entry
+        .proposal
+        .legs
+        .iter()
+        .any(|leg| lacks_value(spec, units, leg))
 }
 
 /// The entry among `entries` that `reversal` takes back leg for leg.
@@ -254,10 +261,10 @@ pub fn unvalued_refusal(
         _ if entry.proposal.class == EntryClass::PENDING => format!(
             "void the hold with `fa resolve --intent <resolution.json> --yes`, {RATE}, then enter the hold again with {FX} in its intent; `fa entry show {vid}` shows its amounts"
         ),
-        // Its period is Locked for good, and the reversal law admits no
-        // migrated target.
+        // Its own period is Locked for good, and every month of an imported
+        // year before the opening date with it.
         _ if entry.proposal.class == EntryClass::MIGRATION => format!(
-            "a finished import cannot be changed: import the old books again into a new book, with {FX} in the intent of `fa migrate stage` or `fa migrate import` (`fa migrate --help` shows both); in this book `fa tb` without --functional reports the entry in {foreign}"
+            "an imported entry is corrected on a later day, in an open month: retain the rate of that day with `fa fx rate add --from-json <rate.json>`, then `fa replace {vid} --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>` with {FX} and the same `effective_date` in the corrected entry; `fa entry show {vid}` shows its amounts. An entry with income or expense takes only a day of its own fiscal year. Where no month of that year is open, and for an entry in a Closing period, which is never taken back, import the old books again into a new book, with {FX} in the intent of `fa migrate stage` or `fa migrate import`"
         ),
         _ => format!(
             "{RATE}, then record the entry again with it: `fa replace {vid} --reason <name> --intent <corrected.json>` with {FX} in the corrected entry; `fa entry show {vid}` shows its amounts. If its month is Locked, date both halves on one day of a later open month (of the same fiscal year if the entry has income or expense), with `--effective <YYYY-MM-DD>` and the same `effective_date` in the corrected entry, and take the rate of that day"

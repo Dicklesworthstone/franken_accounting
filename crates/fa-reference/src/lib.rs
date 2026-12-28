@@ -2663,16 +2663,24 @@ impl Oracle {
         verdict
     }
 
+    /// Only a posted entry is corrected (plan §8.2): a hold and a release
+    /// posted nothing; a Resolution(Posts) did. An imported entry is posted
+    /// where its run makes it count (plan §8.6).
+    fn correctable(&self, original: &Entry) -> bool {
+        match original.class.as_str() {
+            "Original" | "Adjusting" | "Reversal" | "Reclassification" => true,
+            "Resolution" => !original.legs.is_empty(),
+            "Migration" => self.visible(original, self.known()),
+            _ => false,
+        }
+    }
+
     /// Whether `intent` fits the Reclassifies law against `target`.
     fn reclassification_fits(&self, intent: &Intent, target: usize) -> bool {
         let Some(original) = self.journal.get(target) else {
             return false;
         };
-        let reclassifiable = matches!(
-            original.class.as_str(),
-            "Original" | "Adjusting" | "Reversal" | "Reclassification"
-        ) || (original.class == "Resolution" && !original.legs.is_empty());
-        if !reclassifiable || !self.is_live(target) {
+        if !self.correctable(original) || !self.is_live(target) {
             return false;
         }
         let opposite = |side: Side| match side {
@@ -3405,18 +3413,19 @@ impl Oracle {
                     code: code::REVERSAL_TARGET,
                 };
             };
-            // Only a posted entry is reversible (plan §8.2): a hold and a
-            // release posted nothing; a Resolution(Posts) did.
-            let reversible = matches!(
-                original.class.as_str(),
-                "Original" | "Adjusting" | "Reversal" | "Reclassification"
-            ) || (original.class == "Resolution" && !original.legs.is_empty());
-            if !reversible {
+            if !self.correctable(original) {
                 return Verdict::Refused {
                     code: code::REVERSAL_TARGET,
                 };
             }
             let target_period = &self.periods[&original.period].0;
+            // An import keeps no class of the old books, so no income
+            // statement could place the reversal of one in a Closing period.
+            if original.class == "Migration" && target_period.kind == PeriodKind::Closing {
+                return Verdict::Refused {
+                    code: code::REVERSAL_TARGET,
+                };
+            }
             let current_period = &self.periods[&period].0;
             // Independent of production's chronological_key: definition
             // enumeration appends Opening, while chronological order puts

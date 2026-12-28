@@ -1070,6 +1070,20 @@ fn reversal_targets_are_posted_entries_and_non_entries_are_typed_refusals() {
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-050", exit::REFUSAL));
     assert!(r.fix.contains("Voids"), "{}", r.fix);
+    // No day takes it back, so a month that is not open yet or not created
+    // sends nobody to open or create one first (fa-ir9f).
+    for (year, month, code) in [(2026, 12, "FA-REF-010"), (2027, 1, "FA-REF-021")] {
+        let mut later = h.reversal_of(hold, 900, b"rev-hold");
+        later.effective_date = DateDay::from_ymd(year, month, 15).unwrap();
+        let r = h.post(h.request(later, &["post"])).unwrap_err();
+        assert_eq!((r.code, r.exit), (code, exit::SAFETY), "{r}");
+        assert!(
+            r.fix.starts_with("no other day helps: ")
+                && r.fix.contains("Voids")
+                && !r.fix.contains("fa period "),
+            "{r}"
+        );
+    }
     // An account vertex is not an entry: typed refusal, never a corruption
     // error, for both laws.
     let not_an_entry = EntryRef {

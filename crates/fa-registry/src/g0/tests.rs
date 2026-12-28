@@ -496,6 +496,7 @@ fn reversal_target_table_is_exhaustive() {
         ]
     );
     assert_eq!(admitted("posts_only"), ["Resolution"]);
+    assert_eq!(admitted("finalized_run"), ["Migration"]);
 
     // Planted negative: a new entry class without a row is refused.
     let probe = format!(

@@ -23,7 +23,7 @@ use super::{
 use crate::genesis::BookContext;
 use crate::migration;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, ScalarReads, prop, state_from_scalar};
+use crate::rows::{AccountRow, ScalarReads, kind_from_scalar, prop, state_from_scalar};
 
 /// Plan §7.3: a post whose commit lost first-committer-wins because its
 /// period's state moved after `basis` (a close, lock or reopen won) is
@@ -239,6 +239,350 @@ pub(super) fn reversal_shape(target: VId) -> Refusal {
         "plan §4.4, §8.2 (a reversal preserves the original valuation, never reprices it)",
         "post the same accounts, native amounts and retained functional valuations in the same order with debit and credit exchanged; preserve the original typed application terms, FX law, Rate evidence commitments and residual; a different correction is a Replacement",
     )
+}
+
+/// Where an entry is corrected whose own period takes no correction (plan
+/// §8.1 Reversal: same or later period, Appendix B Reverse).
+enum LaterPeriod {
+    /// The first Normal period from the corrected entry's on that is Open:
+    /// the first day a correction can have in it, and its code.
+    Open { day: String, code: String },
+    /// None is Open, nor can one be opened; this one is closed but not Locked,
+    /// and the matrix still admits a correction there (plan Appendix C).
+    Closed { day: String, code: String },
+    /// None is Open. The command that opens or creates the next one, unless
+    /// the book's calendar declares no further year.
+    NoneOpen { next: Option<String> },
+    /// Its own fiscal year has none that is not Locked, and the correction
+    /// must not leave that year: see [`has_unvalued_result`].
+    NoneInYear { fiscal_year: i32, entry: VId },
+}
+
+impl LaterPeriod {
+    /// The day a correction of `class` takes, as a refusal's advice.
+    fn advice(&self, class: EntryClass) -> String {
+        let dated = |day: &str| -> String {
+            match class {
+                EntryClass::REPLACEMENT => {
+                    "set it as `effective_date` in the corrected entry".into()
+                }
+                EntryClass::REVERSAL => format!(
+                    "`--effective {day}`, and with `fa replace` the same `effective_date` in the corrected entry"
+                ),
+                _ => format!("`--effective {day}`"),
+            }
+        };
+        let when = match self {
+            Self::Open { day, code } => {
+                format!("the first open day is {day} in `{code}`: {}", dated(day))
+            }
+            Self::Closed { day, code } => format!(
+                "none is open, but `{code}` is closed, not locked, and still takes a correction on {day}: {}",
+                dated(day)
+            ),
+            Self::NoneOpen { next: Some(next) } => {
+                format!("no later period is open yet: `{next}` first, then date it there")
+            }
+            Self::NoneOpen { next: None } => {
+                "no later period is open, and the book's calendar declares no further year".into()
+            }
+            Self::NoneInYear { fiscal_year, entry } => {
+                return format!(
+                    "no other day helps: the entry it corrects has income or expense in foreign money without its value, so a correction in another fiscal year would keep that year from closing, and FY{fiscal_year} has no later month that is not locked; `fa entry show {:032x}` shows its amounts: enter them in a new book, with the rates of their days",
+                    entry.0
+                );
+            }
+        };
+        format!(
+            "the entry it corrects keeps its own date; the correction is dated in a later open period: {when}"
+        )
+    }
+
+    /// `refusal` with the day the correction can have as the value to change.
+    fn offered(&self, class: EntryClass, refusal: Refusal) -> Refusal {
+        let field = if class == EntryClass::REPLACEMENT {
+            "effective_date"
+        } else {
+            "effective"
+        };
+        match self {
+            Self::Open { day, .. } | Self::Closed { day, .. } => {
+                refusal.or_field_change(field, vec![day.clone()])
+            }
+            Self::NoneOpen { .. } | Self::NoneInYear { .. } => refusal,
+        }
+    }
+}
+
+/// Whether the entry has income or expense in foreign money without its value.
+/// The close of a year cannot read such a leg (`FA-REF-222`) unless the entry
+/// and its exact opposite stand in that same year, so a correction in another
+/// year would keep that one from closing too.
+fn has_unvalued_result<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    entry: &EntryPayload,
+) -> Result<bool, KernelError> {
+    let spec = crate::genesis::read_book_spec(db)?
+        .ok_or_else(|| KernelError::Corrupt("no book spec on the root".into()))?;
+    for leg in &entry.legs {
+        if !crate::unvalued::lacks_value(&spec, &book.units, leg) {
+            continue;
+        }
+        let row = txn.vertex(db, leg.account_ref)?.ok_or_else(|| {
+            KernelError::Corrupt(format!(
+                "a recorded leg names account {:032x}, which does not exist",
+                leg.account_ref.0
+            ))
+        })?;
+        if fa_model::AccountType(AccountRow::decode(&row)?.account_type).is_flow() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The fiscal period the recorded `entry` stands in.
+fn period_of(
+    book: &BookContext,
+    vid: VId,
+    entry: &EntryPayload,
+) -> Result<fa_time::PeriodDef, KernelError> {
+    let fiscal_year = book.calendar.fiscal_year_of(entry.effective_date)?;
+    let periods = book.calendar.periods_for_year(fiscal_year)?;
+    let code = entry
+        .effective_period
+        .as_ref()
+        .map(|period| period.code.as_str());
+    match resolve_period(&periods, entry.effective_date, code) {
+        Ok(period) => Ok(period.clone()),
+        Err(error) => Err(KernelError::Corrupt(format!(
+            "corrected entry {:032x} has no fiscal period: {error:?}",
+            vid.0
+        ))),
+    }
+}
+
+/// The period of the recorded entry `target`, or the refusal its Reversal
+/// gets on every day. The reversal law judges by it, and so does the advice
+/// of a refusing period, which names no day for an entry that has none.
+pub(super) fn reversible_target<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    target: VId,
+    entry: &EntryPayload,
+) -> Outcome<fa_time::PeriodDef> {
+    // Only a class the registered target table admits is reversible
+    // (plan §8.2, supersession_kinds.toml): it admits or refuses every
+    // class explicitly, and Palimpsest's check is its one reading.
+    // A PeriodEndItemRevaluation is the one Revaluation that reverses
+    // (fa-pen1): its exact Reversal undoes the latest allocated valuation of
+    // each item, which the reversal law judges against the items' current
+    // state. Every other Revaluation, and replacing or reclassifying this
+    // one, stays refused.
+    if !crate::revaluation::is_item_revaluation(entry) {
+        match fa_palimpsest::check_target_reversible(entry) {
+            Ok(()) => {}
+            Err(fa_palimpsest::PalimpsestError::TargetClassNotReversible {
+                class,
+                why,
+                corrective_route,
+            }) => {
+                return Ok(Err(Refusal::new(
+                    code::REVERSAL_TARGET,
+                    exit::REFUSAL,
+                    format!("entry {:032x} is a {class}: {why}", target.0),
+                    "plan §8.2 (a reversal negates posted legs; supersession_kinds.toml target_class)",
+                    format!(
+                        "inspect the target with `fa entry show {:032x}`; {corrective_route}",
+                        target.0
+                    ),
+                )
+                .at("entry", format!("{:032x}", target.0))));
+            }
+            Err(error) => {
+                return Err(KernelError::Corrupt(format!(
+                    "supersession_kinds.toml: {error}"
+                )));
+            }
+        }
+    }
+    // The table's `finalized_run`: only the run shows whether an imported
+    // entry counts (fa-ir9f).
+    if let Err(refusal) = migration::witness_correctable(txn, db, target, entry)? {
+        return Ok(Err(refusal));
+    }
+    let period = period_of(book, target, entry)?;
+    Ok(migration::refuse_imported_close(target, entry, &period).map(|()| period))
+}
+
+/// What decides on which days a recorded entry can be corrected.
+struct Corrected {
+    vid: VId,
+    day: fa_time::DateDay,
+    period: fa_time::PeriodDef,
+    /// Its correction stays in its fiscal year: see [`has_unvalued_result`].
+    own_year_only: bool,
+}
+
+/// `target`, for a correction of `class`. An entry that takes none has no
+/// day for it: the refusal it would get on any day is returned instead.
+/// `None`: `target` is no entry of this book, which the laws after the
+/// period law say.
+fn corrected_entry<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    class: EntryClass,
+    target: EntryRef,
+) -> Outcome<Option<Corrected>> {
+    let Some(row) = txn.vertex(db, target.vid)? else {
+        return Ok(Ok(None));
+    };
+    if !row.labels.contains(&label::ENTRY) {
+        return Ok(Ok(None));
+    }
+    let (corrected, _) = checked_entry_staged(txn, db, &row)?;
+    let corrected = corrected.proposal;
+    // The law of a Reclassification judged its target before the period law.
+    // A Replacement goes with the Reversal of the same entry.
+    let period = if class == EntryClass::RECLASSIFICATION {
+        period_of(book, target.vid, &corrected)?
+    } else {
+        match reversible_target(txn, db, book, target.vid, &corrected)? {
+            Ok(period) => period,
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    };
+    // A Replacement carries the value the entry lacked, so it needs no
+    // opposite in its year.
+    let own_year_only =
+        class != EntryClass::REPLACEMENT && has_unvalued_result(txn, db, book, &corrected)?;
+    Ok(Ok(Some(Corrected {
+        vid: target.vid,
+        day: corrected.effective_date,
+        period,
+        own_year_only,
+    })))
+}
+
+/// The later period in which `corrected` can be corrected.
+fn later_period<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    corrected: &Corrected,
+) -> Result<LaterPeriod, KernelError> {
+    let own = &corrected.period;
+    let mut fiscal_year = own.fiscal_year;
+    let mut unopened = None;
+    // A soft-closed month takes a correction as it is, a closed one with a
+    // right the next refusal names.
+    let (mut soft_closed, mut closed) = (None, None);
+    // Each created year is read once. The first year without a created
+    // period, or past the calendar's last one, ends the search.
+    while let Ok(mut periods) = book.calendar.periods_for_year(fiscal_year) {
+        periods.retain(|period| {
+            period.kind == fa_time::PeriodKind::Normal
+                && period.chronological_key() >= own.chronological_key()
+        });
+        periods.sort_by_key(fa_time::PeriodDef::chronological_key);
+        let mut created = false;
+        for period in &periods {
+            let vid = fa_model::period_vid(&book.calendar.id, &period.code);
+            let born = txn.vertex_scalar(db, vid, property::PERIOD_KIND)?;
+            if born.is_none() {
+                continue;
+            }
+            created = true;
+            // A month before the book's opening date was born Historical: it
+            // takes imports alone, whatever its state.
+            if kind_from_scalar(born.as_ref()) != Some(fa_time::PeriodKind::Normal) {
+                continue;
+            }
+            let day = period.start.max(corrected.day).render();
+            let code = period.code.clone();
+            match state_from_scalar(txn.vertex_scalar(db, vid, property::STATE)?.as_ref()) {
+                Some(fa_time::PeriodState::Open) => {
+                    return Ok(LaterPeriod::Open { day, code });
+                }
+                Some(fa_time::PeriodState::Future) if unopened.is_none() => {
+                    unopened = Some(format!("fa period open {code}"));
+                }
+                Some(fa_time::PeriodState::SoftClosed) if soft_closed.is_none() => {
+                    soft_closed = Some(LaterPeriod::Closed { day, code });
+                }
+                Some(fa_time::PeriodState::Closed) if closed.is_none() => {
+                    closed = Some(LaterPeriod::Closed { day, code });
+                }
+                _ => {}
+            }
+        }
+        if corrected.own_year_only {
+            break;
+        }
+        // An entry in its year's last special periods has no Normal period
+        // of that year behind it; the search goes on with the next year.
+        if !created && !periods.is_empty() {
+            unopened =
+                unopened.or_else(|| Some(format!("fa period create --fiscal-year {fiscal_year}")));
+            break;
+        }
+        let Some(next_year) = fiscal_year.checked_add(1) else {
+            break;
+        };
+        fiscal_year = next_year;
+    }
+    Ok(match (unopened, soft_closed.or(closed)) {
+        (Some(next), _) => LaterPeriod::NoneOpen { next: Some(next) },
+        (None, Some(still)) => still,
+        (None, None) if corrected.own_year_only => LaterPeriod::NoneInYear {
+            fiscal_year,
+            entry: corrected.vid,
+        },
+        (None, None) => LaterPeriod::NoneOpen { next: None },
+    })
+}
+
+/// A period's refusal of an entry that corrects another one: that entry
+/// keeps its period, and its correction takes a later day, unless there is
+/// nothing to correct on any day (fa-ir9f). Any other refused entry keeps
+/// the advice it has. `unopened`: the fiscal year of a refusing period that is
+/// not open or not created yet. It takes the correction once it is, so its own
+/// advice stands, unless the correction must stay in another year.
+pub(super) fn corrected_later<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    class: EntryClass,
+    target: Option<EntryRef>,
+    unopened: Option<i32>,
+    mut refusal: Refusal,
+) -> Result<Refusal, KernelError> {
+    let Some(target) = target else {
+        return Ok(refusal);
+    };
+    Ok(match corrected_entry(txn, db, book, class, target)? {
+        Ok(Some(corrected))
+            if unopened.is_some_and(|year| {
+                !corrected.own_year_only || year == corrected.period.fiscal_year
+            }) =>
+        {
+            refusal
+        }
+        Ok(Some(corrected)) => {
+            let later = later_period(txn, db, book, &corrected)?;
+            refusal.fix = later.advice(class);
+            later.offered(class, refusal)
+        }
+        Ok(None) => refusal,
+        Err(nothing) => {
+            refusal.fix = format!("no other day helps: {}; {}", nothing.message, nothing.fix);
+            refusal
+        }
+    })
 }
 
 /// An inherited FX valuation is priced at its original source coordinate,
@@ -647,6 +991,12 @@ pub(super) fn reclassification_admissible<V: asupersync::fs::Vfs + Clone>(
             "the Reclassification's target {:032x} does not carry the cited digest on this book and branch; cite the committed entry's EntryRef",
             target.vid.0
         ))));
+    }
+    if let Err(mut refusal) =
+        migration::witness_correctable(txn, db, target.vid, &original.proposal)?
+    {
+        refusal.code = code::RECLASSIFICATION_SHAPE;
+        return Ok(Err(refusal));
     }
     if let Err(reversed_vid) = unreversed_ancestry_stands(txn, db, target.vid)? {
         let detail = if reversed_vid == target.vid {

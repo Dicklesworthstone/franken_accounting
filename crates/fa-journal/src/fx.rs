@@ -2524,9 +2524,10 @@ mod tests {
     }
 
     /// The way out names what the kernel takes for this entry, so that nobody
-    /// is sent on to the next refusal: a hold is not replaced, an import and an
-    /// entry that was already taken back cannot be. Shares in the entry change
-    /// nothing: the rate values its money, and they carry no value (fa-grdf).
+    /// is sent on to the next refusal: a hold is not replaced, an imported
+    /// entry is on a later day (fa-ir9f), and an entry that was already taken
+    /// back cannot be. Shares in the entry change nothing: the rate values its
+    /// money, and they carry no value (fa-grdf).
     #[test]
     fn the_way_out_of_an_unvalued_entry_is_one_the_kernel_takes() {
         use crate::unvalued::{UnvaluedReading, unvalued_refusal};
@@ -2566,7 +2567,7 @@ mod tests {
             for (class, way) in [
                 (EntryClass::ORIGINAL, REPLACE),
                 (EntryClass::PENDING, "`fa resolve --intent "),
-                (EntryClass::MIGRATION, "into a new book"),
+                (EntryClass::MIGRATION, REPLACE),
             ] {
                 let alone = fix(class, &money, None);
                 assert!(alone.contains(way), "{alone}");
@@ -2575,6 +2576,12 @@ mod tests {
                 let mixed = fix(class, &with_shares, None);
                 assert_eq!(mixed, alone, "shares change nothing: {mixed}");
             }
+            // The month of an imported entry never opens again.
+            let imported = fix(EntryClass::MIGRATION, &money, None);
+            assert!(
+                imported.contains(" --reason <name> --effective <YYYY-MM-DD> --intent "),
+                "{imported}"
+            );
             // Its one reversal is recorded, and the reading does not cover it.
             let split = fix(EntryClass::ORIGINAL, &money, Some(VId(4)));
             let way = match reading {

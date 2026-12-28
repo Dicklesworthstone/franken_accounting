@@ -529,6 +529,34 @@ fn post_receipt(
     (kernel, model)
 }
 
+/// The kernel's open items of the entries in `refs`: the oracle's leg for
+/// leg, with every applied mirror verified.
+fn agreed_open_items(
+    k: &Kernel,
+    oracle: &Oracle,
+    refs: &BTreeMap<usize, EntryRef>,
+) -> Vec<fa_registers::OpenItem> {
+    let by_vid: BTreeMap<VId, usize> = refs.iter().map(|(i, r)| (r.vid, *i)).collect();
+    let items = fa_registers::open_items(&k.db, &k.book, None, None).expect("open items");
+    let kernel_items: BTreeMap<(usize, usize), (i128, i128, i128)> = items
+        .iter()
+        .map(|it| {
+            let index = *by_vid.get(&it.entry).expect("a posted entry");
+            (
+                (index, usize::from(it.ordinal)),
+                (it.original, it.applied, it.applied_out),
+            )
+        })
+        .collect();
+    assert_eq!(kernel_items, oracle.open_items());
+    assert!(
+        fa_registers::verify_open_items(&k.db, &k.book, None)
+            .expect("verify")
+            .is_green()
+    );
+    items
+}
+
 /// Ruling 3733, kernel against oracle: open-item migration. A migrated leg
 /// is an open item iff its run is Finalized and its chunk counts (the
 /// migration predicate, the run state a point witness), and a chunk carries
@@ -732,19 +760,7 @@ fn migrated_legs_are_open_items_once_their_run_finalizes_and_their_chunk_counts(
     // The open items, leg for leg: the Opening legs (A cleared, 50 of B
     // open) and the receipts; neither the summarized detail nor the
     // abandoned chunk.
-    let by_vid: BTreeMap<VId, usize> = refs.iter().map(|(i, r)| (r.vid, *i)).collect();
-    let items = fa_registers::open_items(&k.db, &k.book, None, None).expect("open items");
-    let kernel_items: BTreeMap<(usize, usize), (i128, i128, i128)> = items
-        .iter()
-        .map(|it| {
-            let index = *by_vid.get(&it.entry).expect("a posted entry");
-            (
-                (index, usize::from(it.ordinal)),
-                (it.original, it.applied, it.applied_out),
-            )
-        })
-        .collect();
-    assert_eq!(kernel_items, oracle.open_items());
+    let items = agreed_open_items(&k, &oracle, &refs);
     let vid_of = |i: usize| refs.get(&i).expect("posted").vid;
     let b = items
         .iter()
@@ -757,9 +773,393 @@ fn migrated_legs_are_open_items_once_their_run_finalizes_and_their_chunk_counts(
             .all(|it| it.entry != vid_of(legacy_invoice) && it.entry != vid_of(abandoned_chunk)),
         "summarized detail and abandoned chunks carry no open item"
     );
-    assert!(
-        fa_registers::verify_open_items(&k.db, &k.book, None)
-            .expect("verify")
-            .is_green()
+}
+
+/// The exact Reversal of an entry with `legs`, dated `date`.
+fn undo(key: &str, date: DateDay, legs: &[Leg]) -> Intent {
+    let swapped = legs.iter().map(|l| Leg {
+        side: l.side.flipped(),
+        ..l.clone()
+    });
+    Intent {
+        class: "Reversal".into(),
+        date,
+        ..trunk_intent(key, swapped.collect())
+    }
+}
+
+/// Correct journal entry `target` with the Reversal or Reclassification
+/// `intent` on both sides, which must give the same verdict. A posted
+/// correction joins `refs`; its index is the answer.
+fn correct(
+    k: &mut Kernel,
+    oracle: &mut Oracle,
+    refs: &mut BTreeMap<usize, EntryRef>,
+    intent: &Intent,
+    target: usize,
+) -> Result<usize, Refusal> {
+    let mut proposal = chunk_payload(k, VId(0), intent, Shape::NoRun, None);
+    let (kind, model) = if intent.class == "Reversal" {
+        let model = oracle.post(&Intent {
+            reverses: Some(target),
+            ..intent.clone()
+        });
+        (fa_model::SupersessionKind::Reverses, model)
+    } else {
+        let model = oracle.reclassify(intent, target);
+        (fa_model::SupersessionKind::Reclassifies, model)
+    };
+    proposal.supersession = vec![fa_model::Supersession {
+        target: *refs.get(&target).expect("a posted target"),
+        kind,
+        reason_code: intent.supersession_reason,
+    }];
+    let kernel = kernel_post(k, proposal, &["post"], false);
+    assert_eq!(code_of(&kernel), verdict_code(&model), "{intent:?}");
+    let posted = kernel?;
+    let index = posted_index(&model).expect("the model posts it for the first time");
+    refs.insert(index, posted.entry_ref());
+    Ok(index)
+}
+
+/// fa-ir9f, kernel against oracle: an imported entry is corrected like any
+/// other entry once it counts (plan §8.2, §8.6). Its own period is locked, so
+/// the refusal there names the first day that takes the correction. An entry
+/// of an unfinished or abandoned import, and detail the opening balances
+/// summarize, count nowhere: nothing can be corrected on any day.
+#[test]
+fn an_imported_entry_is_corrected_where_it_counts_and_nowhere_else() {
+    let ops = vec!["post".to_string(), "migrate".to_string()];
+    let (dr, cr) = (fa_reference::Side::Debit, fa_reference::Side::Credit);
+    let day = |y: i32, m: u8, d: u8| DateDay::from_ymd(y, m, d).unwrap();
+    let january = day(2026, 1, 15);
+    let (mut k, mut oracle) = setup_with(Some((opening_date(), P01)));
+    create_year(&mut k, &mut oracle, 2025);
+    let mut refs: BTreeMap<usize, EntryRef> = BTreeMap::new();
+    let refused = |r: &Refusal, code: &str, message: &str, fix: &str| {
+        assert_eq!((r.code, r.exit), (code, exit::REFUSAL), "{r}");
+        assert!(r.message.contains(message) && r.fix.contains(fix), "{r}");
+    };
+    let own_day = |intent: Intent| Intent {
+        date: opening_date(),
+        discriminator: Some(OPENING.into()),
+        ..intent
+    };
+
+    // An import that is given up.
+    let given_up = RunSpec {
+        key: "given-up".into(),
+        opening_date: opening_date(),
+        lines: usd_lines(&[("1200", 50), ("3000", -50)]),
+        periods: Vec::new(),
+        full_detail: None,
+    };
+    let run = kernel_open(&mut k, &given_up, "open-given-up", &["post", "migrate"])
+        .expect("opens")
+        .run;
+    let o = oracle
+        .open_run(&given_up, b"open-given-up", &ops)
+        .expect("oracle opens");
+    let fifty = vec![leg(dr, "1200", 50), leg(cr, "3000", 50)];
+    let (r, staged) = stage_ref(
+        &mut k,
+        &mut oracle,
+        (run, o),
+        &chunk_intent("fifty", fifty.clone()),
     );
+    refs.insert(staged, r);
+    let early = undo("undo-staged", january, &fifty);
+    let r = correct(&mut k, &mut oracle, &mut refs, &early, staged)
+        .expect_err("an unfinished import counts nowhere");
+    refused(
+        &r,
+        "FA-REF-050",
+        "which is not finalized",
+        "`fa migrate abandon given-up`",
+    );
+    let plan = kernel_plan(&k, run, kind::ABANDON, "give-up").expect("plans");
+    kernel_transition(&mut k, plan, false).expect("abandons");
+    oracle
+        .abandon_run(o, 1, b"give-up", &ops)
+        .expect("oracle abandons");
+    let r = correct(&mut k, &mut oracle, &mut refs, &early, staged)
+        .expect_err("an abandoned import counts nowhere");
+    refused(
+        &r,
+        "FA-REF-050",
+        "which was abandoned",
+        "`fa migrate show given-up`",
+    );
+    let r = correct(&mut k, &mut oracle, &mut refs, &own_day(early), staged)
+        .expect_err("the opening period is locked");
+    assert_eq!((r.code, r.exit), ("FA-REF-010", exit::SAFETY), "{r}");
+    assert!(
+        r.fix.starts_with("no other day helps: ") && r.fix.contains("which was abandoned"),
+        "{r}"
+    );
+
+    // A year in full detail: an invoice of 300 and a loan of 40 in June, the
+    // close, and one opening entry for each.
+    let periods: Vec<(String, TrialBalance)> = (1..=12)
+        .map(|m| {
+            let cumulative: &[(&str, i128)] = if m < 6 {
+                &[]
+            } else {
+                &[("1000", 40), ("1200", 300), ("2000", -40), ("4000", -300)]
+            };
+            (format!("FY2025-P{m:02}"), usd_lines(cumulative))
+        })
+        .collect();
+    let spec = full_detail(
+        "old-books",
+        usd_lines(&[("1000", 40), ("1200", 300), ("2000", -40), ("3000", -300)]),
+        periods,
+        Vec::new(),
+        false,
+    );
+    let run = kernel_open(&mut k, &spec, "open-old-books", &["post", "migrate"])
+        .expect("opens")
+        .run;
+    let o = oracle
+        .open_run(&spec, b"open-old-books", &ops)
+        .expect("oracle opens");
+    let detail_legs = vec![
+        leg(dr, "1000", 40),
+        leg(dr, "1200", 300),
+        leg(cr, "2000", 40),
+        leg(cr, "4000", 300),
+    ];
+    let invoice_legs = vec![leg(dr, "1200", 300), leg(cr, "3000", 300)];
+    let mut chunks = Vec::new();
+    for chunk in [
+        period_chunk(
+            "june",
+            Some("FY2025-P06"),
+            day(2025, 6, 10),
+            detail_legs.clone(),
+        ),
+        period_chunk(
+            "close",
+            Some("FY2025-CLOSE"),
+            day(2025, 12, 31),
+            vec![leg(dr, "4000", 300), leg(cr, "3000", 300)],
+        ),
+        chunk_intent("open-invoice", invoice_legs.clone()),
+        chunk_intent("open-loan", vec![leg(dr, "1000", 40), leg(cr, "2000", 40)]),
+    ] {
+        let (r, index) = stage_ref(&mut k, &mut oracle, (run, o), &chunk);
+        refs.insert(index, r);
+        chunks.push(index);
+    }
+    let [june, _, invoice, loan] = chunks[..] else {
+        unreachable!("four chunks were staged")
+    };
+    // The loan of 40 was a gift of the owner: a credit moves to 3000.
+    let moved = Intent {
+        class: "Reclassification".into(),
+        ..trunk_intent(
+            "loan-to-equity",
+            vec![leg(dr, "2000", 40), leg(cr, "3000", 40)],
+        )
+    };
+    let r = correct(&mut k, &mut oracle, &mut refs, &moved, loan)
+        .expect_err("an unfinished import counts nowhere");
+    refused(
+        &r,
+        "FA-REF-185",
+        "which is not finalized",
+        "`fa migrate abandon old-books`",
+    );
+    finalize_both(&mut k, &mut oracle, (run, o), 4, "finalize-old-books");
+
+    // June is summarized: correcting it would change a second amount.
+    let r = correct(
+        &mut k,
+        &mut oracle,
+        &mut refs,
+        &undo("undo-june", january, &detail_legs),
+        june,
+    )
+    .expect_err("summarized detail counts nowhere");
+    refused(
+        &r,
+        "FA-REF-050",
+        "the opening entries of that import already contain it",
+        "it is dated 2026-01-01",
+    );
+
+    // The opening invoice: not on its own day, but on the first open one.
+    let r = correct(
+        &mut k,
+        &mut oracle,
+        &mut refs,
+        &own_day(undo("undo-invoice", january, &invoice_legs)),
+        invoice,
+    )
+    .expect_err("the opening period is locked");
+    assert_eq!((r.code, r.exit), ("FA-REF-010", exit::SAFETY), "{r}");
+    assert!(
+        r.fix
+            .contains("the first open day is 2026-01-01 in `FY2026-P01`: `--effective 2026-01-01`"),
+        "{r}"
+    );
+    let first_open_day = undo("undo-invoice", opening_date(), &invoice_legs);
+
+    // A payment of it goes first, as for any other open item.
+    let paid = receipt("paid", invoice, 0, 100);
+    let (kernel, model) = post_receipt(&mut k, &mut oracle, &paid, &mut refs);
+    kernel.expect("the imported invoice is an open item");
+    let payment = posted_index(&model).expect("the oracle agrees");
+    let r = correct(&mut k, &mut oracle, &mut refs, &first_open_day, invoice)
+        .expect_err("a payment rests on it");
+    refused(
+        &r,
+        "FA-REF-073",
+        "applied against it",
+        "reverse the applying entries first",
+    );
+    correct(
+        &mut k,
+        &mut oracle,
+        &mut refs,
+        &undo("undo-paid", january, &paid.legs),
+        payment,
+    )
+    .expect("the payment is taken back");
+    correct(&mut k, &mut oracle, &mut refs, &first_open_day, invoice)
+        .expect("the imported invoice is reversed");
+    let r = correct(
+        &mut k,
+        &mut oracle,
+        &mut refs,
+        &undo("undo-again", january, &invoice_legs),
+        invoice,
+    )
+    .expect_err("it is reversed once");
+    assert_eq!(r.code, "FA-REF-052", "{r}");
+    correct(&mut k, &mut oracle, &mut refs, &moved, loan).expect("the loan becomes equity");
+
+    let head = k.db.frontier().unwrap();
+    for period in [OPENING, P01, "FY2025-P06"] {
+        assert_fold(&k, &oracle, period, head, oracle.known(), 5);
+    }
+    let left: Vec<(usize, i128)> = agreed_open_items(&k, &oracle, &refs)
+        .iter()
+        .filter(|it| it.account == account_vid(k.book.book_id, "1200"))
+        .map(|it| (usize::from(it.ordinal), it.open))
+        .collect();
+    assert!(left.is_empty(), "nothing is receivable: {left:?}");
+}
+
+/// fa-ir9f, kernel against oracle: where an import is the only source of the
+/// opening balances, the whole past year counts. A sale of that year is
+/// reversed in the first open month, and the income statement of that month
+/// shows it. An entry of the year's Closing period is reversed on no day: its
+/// reversal would leave the month without an income statement.
+#[test]
+fn an_imported_sale_is_reversed_and_an_imported_close_is_not() {
+    let ops = vec!["post".to_string(), "migrate".to_string()];
+    let (dr, cr) = (fa_reference::Side::Debit, fa_reference::Side::Credit);
+    let day = |y: i32, m: u8, d: u8| DateDay::from_ymd(y, m, d).unwrap();
+    let january = day(2026, 1, 15);
+    let closing = "FY2025-CLOSE";
+    let (mut k, mut oracle) = setup_with(Some((opening_date(), P01)));
+    create_year(&mut k, &mut oracle, 2025);
+    let periods: Vec<(String, TrialBalance)> = (1..=12)
+        .map(|m| {
+            let cumulative: &[(&str, i128)] = if m < 6 {
+                &[]
+            } else {
+                &[("1200", 300), ("4000", -300)]
+            };
+            (format!("FY2025-P{m:02}"), usd_lines(cumulative))
+        })
+        .collect();
+    let spec = full_detail("inception", Vec::new(), periods, Vec::new(), true);
+    let run = kernel_open(&mut k, &spec, "open-inception", &["post", "migrate"])
+        .expect("opens")
+        .run;
+    let o = oracle
+        .open_run(&spec, b"open-inception", &ops)
+        .expect("oracle opens");
+    let sale_legs = vec![leg(dr, "1200", 300), leg(cr, "4000", 300)];
+    let close_legs = vec![leg(dr, "4000", 300), leg(cr, "3000", 300)];
+    let mut refs: BTreeMap<usize, EntryRef> = BTreeMap::new();
+    let [sale, close] = [
+        ("sale", "FY2025-P06", day(2025, 6, 10), &sale_legs),
+        ("close", closing, day(2025, 12, 31), &close_legs),
+    ]
+    .map(|(key, period, date, legs)| {
+        let chunk = period_chunk(key, Some(period), date, legs.clone());
+        let (r, index) = stage_ref(&mut k, &mut oracle, (run, o), &chunk);
+        refs.insert(index, r);
+        index
+    });
+    finalize_both(&mut k, &mut oracle, (run, o), 2, "finalize-inception");
+
+    let undo_close = undo("undo-close", january, &close_legs);
+    let r = correct(&mut k, &mut oracle, &mut refs, &undo_close, close)
+        .expect_err("a close of the old books stays");
+    assert_eq!((r.code, r.exit), ("FA-REF-050", exit::REFUSAL), "{r}");
+    let why = "no income statement could place its reversal";
+    assert!(
+        r.message.contains(why)
+            && r.fix.contains("`fa post --intent <difference.json>`")
+            && r.fix.contains("import the old books again into a new book"),
+        "{r}"
+    );
+    // Its own day is locked for good, December 2026 not open yet and 2027 not
+    // created: opening or creating one would lead to the refusal above.
+    for (date, period, code) in [
+        (day(2025, 12, 31), Some(closing), "FA-REF-010"),
+        (day(2026, 12, 15), None, "FA-REF-010"),
+        (day(2027, 1, 15), None, "FA-REF-021"),
+    ] {
+        let elsewhere = Intent {
+            date,
+            discriminator: period.map(Into::into),
+            ..undo_close.clone()
+        };
+        let r = correct(&mut k, &mut oracle, &mut refs, &elsewhere, close)
+            .expect_err("no day takes it back");
+        assert_eq!((r.code, r.exit), (code, exit::SAFETY), "{r}");
+        assert!(
+            r.fix.starts_with("no other day helps: ")
+                && r.fix.contains(why)
+                && !r.fix.contains("fa period "),
+            "{r}"
+        );
+    }
+
+    let on_its_day = undo("undo-sale", day(2025, 6, 10), &sale_legs);
+    let r = correct(&mut k, &mut oracle, &mut refs, &on_its_day, sale)
+        .expect_err("a month before the opening date takes imports alone");
+    assert_eq!((r.code, r.exit), ("FA-REF-010", exit::SAFETY), "{r}");
+    assert!(
+        r.fix
+            .contains("the first open day is 2026-01-01 in `FY2026-P01`: `--effective 2026-01-01`"),
+        "{r}"
+    );
+    let undo_sale = undo("undo-sale", january, &sale_legs);
+    correct(&mut k, &mut oracle, &mut refs, &undo_sale, sale).expect("the sale is reversed");
+
+    let income = fa_registers::period_activity_excluding_classes(
+        &k.db,
+        &k.book,
+        &[P01.to_string()],
+        None,
+        &[fa_model::EntryClass::CLOSING],
+    )
+    .expect("January has an income statement");
+    let sales: Vec<(i128, i128)> = income
+        .rows
+        .iter()
+        .filter(|row| row.code == "4000")
+        .map(|row| (row.debits, row.credits))
+        .collect();
+    assert_eq!(sales, [(300, 0)]);
+    let head = k.db.frontier().unwrap();
+    for period in [P01, "FY2025-P06", closing] {
+        assert_fold(&k, &oracle, period, head, oracle.known(), 5);
+    }
 }

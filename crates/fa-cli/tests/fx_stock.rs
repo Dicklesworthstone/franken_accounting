@@ -292,6 +292,25 @@ impl Fixture {
         )
     }
 
+    /// Close a soft-closed period and lock it for good.
+    fn lock(&self, period: &str) {
+        let book = &self.book;
+        let reason = ["--reason", "Scheduled"];
+        ok(
+            book,
+            &[&["period", "close", period, "--yes"][..], &reason].concat(),
+        );
+        let plan = self.dir.join(format!("{period}.plan"));
+        let plan = plan.to_str().unwrap();
+        let lock = ["period", "lock", period];
+        let planned = ok(book, &[&lock[..], &reason, &["--plan-out", plan]].concat());
+        let approval = self.approve(text(data(&planned), "proposal_digest"), "controller");
+        ok(
+            book,
+            &[&lock[..], &["--plan", plan, "--approval", &approval]].concat(),
+        );
+    }
+
     /// `who` approves the proposal; answers the approval's id.
     fn approve(&self, digest: &str, who: &str) -> String {
         let approved = ok(
@@ -1355,46 +1374,10 @@ impl OldBooks {
             r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"any-currency"},{"code":"1300","name":"Shares held","type":"Asset","unit":"any"},{"code":"3100","name":"Share capital","type":"Equity","unit":"any"}]}"#,
         );
         ok(book, &["chart", "import", &chart]);
-        for step in [
-            &["period", "open", "FY2026-OPEN"][..],
-            &["period", "soft-close", "FY2026-OPEN"],
-            &[
-                "period",
-                "close",
-                "FY2026-OPEN",
-                "--reason",
-                "Scheduled",
-                "--yes",
-            ],
-        ] {
-            ok(book, step);
+        for step in ["open", "soft-close"] {
+            ok(book, &["period", step, "FY2026-OPEN"]);
         }
-        let lock = fixture.dir.join("lock.plan").display().to_string();
-        let planned = ok(
-            book,
-            &[
-                "period",
-                "lock",
-                "FY2026-OPEN",
-                "--reason",
-                "Scheduled",
-                "--plan-out",
-                &lock,
-            ],
-        );
-        let approval = fixture.approve(text(data(&planned), "proposal_digest"), "controller");
-        ok(
-            book,
-            &[
-                "period",
-                "lock",
-                "FY2026-OPEN",
-                "--plan",
-                &lock,
-                "--approval",
-                &approval,
-            ],
-        );
+        fixture.lock("FY2026-OPEN");
         let paper = |name: &str, content: &str| {
             let path = fixture.file(name, content);
             let added = ok(
@@ -1683,16 +1666,17 @@ fn imported_history_without_rates_still_imports_and_is_listed() {
     let refused = data(&refused);
     assert_eq!(text(refused, "refusal_id"), "FA-REF-222");
     assert!(text(refused, "message").contains(entry));
-    // Its period is locked for good, so the refusal sends nobody to a
-    // correction the kernel would refuse.
+    // Its own period is locked for good, so the correction takes a later day.
     let fix = text(refused, "fix");
+    let replace = format!(
+        "`fa replace {entry} --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>`"
+    );
     assert!(
-        fix.starts_with(
-            "a finished import cannot be changed: import the old books again into a new book, with "
-        ),
+        fix.starts_with("an imported entry is corrected on a later day, in an open month: ")
+            && fix.contains(&replace)
+            && fix.contains(hint),
         "{fix}"
     );
-    assert!(!fix.contains("fa replace"), "{fix}");
     // The survey gives the same answer.
     let survey = ok(book, &["triage"]);
     let why = rows(&survey, "next_actions")
@@ -1701,9 +1685,204 @@ fn imported_history_without_rates_still_imports_and_is_listed() {
         .find(|why| why.contains("in foreign money"))
         .expect("a step about the unvalued entry");
     assert!(
-        why.contains("an imported entry") && !why.contains("fa replace"),
+        why.contains("an imported entry: `fa replace` records it again on a day of an open month"),
         "{why}"
     );
+}
+
+/// fa-ir9f: an opening balance imported in euros without a rate is recorded
+/// again with one, as the refused report says. From then on the reports are in
+/// dollars, and the opening period alone names the entry that completes it.
+#[test]
+fn an_unvalued_opening_balance_gets_its_rate_and_the_year_reports_in_dollars() {
+    let old = OldBooks::new();
+    let book = &old.fixture.book;
+    let (status, prepared) = old.prepare(&[]);
+    assert_eq!(status, 0, "{}", prepared.render());
+    old.finish(&prepared);
+    let entry = text(&rows(data(&prepared), "chunks")[0], "entry_vid");
+    assert_eq!(unvalued(book), (1, Some(entry.to_string())));
+
+    let day = "2026-01-02";
+    let rate = old.fixture.rate("go-live", day, 11);
+    let corrected = old.fixture.file(
+        "corrected.json",
+        &format!(
+            r#"{{"effective_date":"{day}","legs":[{{"side":"debit","account":"1200","amount":"500.00 EUR"}},{{"side":"credit","account":"3000","amount":"500.00 EUR"}}],"evidence":["{}"],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#,
+            old.source
+        ),
+    );
+    let corrected = ok(
+        book,
+        &[
+            "replace",
+            entry,
+            "--reason",
+            "DataEntryError",
+            "--effective",
+            day,
+            "--intent",
+            &corrected,
+        ],
+    );
+    let reversal = text(data(&corrected), "reversal");
+    assert_eq!(unvalued(book), (0, None));
+    for range in [["--as-of", "2026-01-31"], ["--period", "FY2026-P02"]] {
+        let report = ok(book, &[&["tb", "--functional"][..], &range].concat());
+        assert_eq!(
+            total_debits(&report),
+            "590.00 USD",
+            "500.00 EUR at 1.10 and 40.00 USD: {range:?}"
+        );
+    }
+
+    let (status, refused) = run(book, &["tb", "--functional", "--period", "FY2026-OPEN"]);
+    assert_eq!(status, 3, "{}", refused.render());
+    let refused = data(&refused);
+    assert_eq!(text(refused, "refusal_id"), "FA-REF-222");
+    assert!(
+        text(refused, "message").contains(&format!("entry {reversal} is its exact opposite"))
+            && text(refused, "fix").starts_with("choose a range that covers both"),
+        "{}",
+        refused.render()
+    );
+
+    // An outsider computes the same from the import, its reversal and the
+    // entry that replaces it.
+    let reports: Vec<_> = [
+        &["tb", "--period", "FY2026-P01"][..],
+        &["tb", "--functional", "--as-of", "2026-01-31"],
+        &[
+            "statement",
+            "balance-sheet",
+            "--functional",
+            "--for",
+            "FY2026-P01",
+        ],
+        &["open-items", "--account", "1200"],
+    ]
+    .iter()
+    .enumerate()
+    .map(|(n, command)| {
+        let file = old.fixture.dir.join(format!("corrected-{n}.cert"));
+        let certified = [command, &["--certificate-out", file.to_str().unwrap()][..]].concat();
+        let events = ok_many(book, &certified);
+        let certificate = data(events.last().unwrap());
+        (file, text(certificate, "oid").to_string())
+    })
+    .collect();
+    old.fixture.verify_offline(&reports);
+}
+
+/// fa-ir9f: a year closes on income in euros without a value only together
+/// with its exact opposite. A reversal in the next year would keep that year
+/// from closing too. So the refusal names December while it is only
+/// soft-closed, and that day works; once December is locked it names no day.
+/// A sale with its value is reversed in January.
+#[test]
+fn a_sale_without_a_value_is_not_sent_into_the_next_year() {
+    let f = Fixture::new();
+    let book = &f.book;
+    for period in ["FY2026-P11", "FY2026-P12"] {
+        ok(book, &["period", "open", period]);
+    }
+    let undone = f.post_unvalued("undone-sale", "2026-11-14", "20.00");
+    let sale = f.post_unvalued("old-sale", "2026-11-15", "30.00");
+    let valued = f.post("november-sale", "2026-11-16", "10.00", 11);
+    let valued = text(data(&valued), "vid");
+    for period in ["FY2026-P11", "FY2026-P12"] {
+        ok(book, &["period", "soft-close", period]);
+    }
+    f.lock("FY2026-P11");
+    ok(book, &["period", "create", "--fiscal-year", "2027"]);
+    ok(book, &["period", "open", "FY2027-P01"]);
+
+    let refused = |entry: &str, day: &[&str]| -> (String, Option<String>) {
+        let undo = ["reverse", entry, "--reason", "DataEntryError"];
+        let (status, event) = run(book, &[&undo[..], day].concat());
+        assert_eq!(status, 7, "{}", event.render());
+        let error = data(&event);
+        let offered = error
+            .get("refusal")
+            .and_then(|refusal| refusal.get("fix"))
+            .and_then(|fix| fix.get("or_field_change"))
+            .filter(|change| **change != Json::Null)
+            .map(|change| rows(change, "one_of")[0].as_str().unwrap().to_string());
+        (text(error, "fix").to_string(), offered)
+    };
+    let (told, offered) = refused(&undone, &[]);
+    assert!(
+        told.contains("`FY2026-P12` is closed, not locked, and still takes a correction"),
+        "{told}"
+    );
+    let day = offered.expect("December still takes it");
+    assert_eq!(day, "2026-12-01", "{told}");
+    ok(
+        book,
+        &[
+            "reverse",
+            &undone,
+            "--reason",
+            "DataEntryError",
+            "--effective",
+            &day,
+        ],
+    );
+
+    // A sale that belongs in the next year is recorded there with the rate of
+    // its day. Only its reversal has to stay in 2026, so the refusal says to
+    // open February 2027 and does not move the sale into December.
+    let rate = f.rate("next-year", "2027-02-15", 12);
+    let moved = f.file(
+        "next-year.json",
+        &format!(
+            r#"{{"effective_date":"2027-02-15","legs":[{{"side":"debit","account":"1200","amount":"30.00 EUR"}},{{"side":"credit","account":"4000","amount":"30.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#
+        ),
+    );
+    let replace = ["replace", &sale, "--reason", "WrongPeriod"];
+    let halves = ["--effective", &day, "--intent", &moved];
+    let evidence = ["--evidence", &f.evidence];
+    let (status, event) = run(book, &[&replace[..], &halves, &evidence].concat());
+    assert_eq!(status, 7, "{}", event.render());
+    let told = text(data(&event), "fix");
+    assert!(
+        told.contains("fa period open FY2027-P02") && !told.contains("the first open day"),
+        "{told}"
+    );
+
+    f.lock("FY2026-P12");
+    // February 2027 is not open yet and 2028 not created. Neither helps, so
+    // nobody is told to open or create it.
+    for day in [None, Some("2027-02-15"), Some("2028-01-15")] {
+        let day: Vec<&str> = day.map_or(vec![], |day| vec!["--effective", day]);
+        let (told, offered) = refused(&sale, &day);
+        assert!(
+            told.starts_with("no other day helps: ")
+                && told.contains("FY2026 has no later month that is not locked")
+                && told.contains(&format!("`fa entry show {sale}` shows its amounts")),
+            "{day:?}: {told}"
+        );
+        assert_eq!(offered, None, "{day:?}: {told}");
+    }
+    let (told, offered) = refused(valued, &[]);
+    assert_eq!(offered.as_deref(), Some("2027-01-01"), "{told}");
+    for (day, next) in [
+        ("2027-02-15", "fa period open FY2027-P02"),
+        ("2028-01-15", "fa period create --fiscal-year 2028"),
+    ] {
+        let (told, _) = refused(valued, &["--effective", day]);
+        assert!(told.contains(next), "{day}: {told}");
+    }
+    // The MCP server tells by the class that a correction was refused, also
+    // where no period exists whose state could refuse it.
+    let ahead = ["--reason", "DataEntryError", "--effective", "2028-01-15"];
+    let (_, event) = run(book, &[&["reverse", valued][..], &ahead].concat());
+    let place = data(&event)
+        .get("refusal")
+        .and_then(|refusal| refusal.get("where"))
+        .expect("the refusal says where");
+    assert_eq!(text(data(&event), "refusal_id"), "FA-REF-021");
+    assert_eq!(text(place, "class"), "Reversal");
 }
 
 /// fa-r8zg.32: a hold in euros carries the value of the day it was entered, so

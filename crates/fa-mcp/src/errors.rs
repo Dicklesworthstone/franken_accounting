@@ -43,6 +43,23 @@ fn is_period_law(refusal_id: Option<&str>, cite: Option<&str>) -> bool {
         || cite.is_some_and(|c| c.contains("admissibility"))
 }
 
+/// Whether the period law turned away a correction: the class of the matrix
+/// cell, or of the place where a period does not exist yet. The date of a
+/// correction is no fact about an event: the entry it corrects keeps that one,
+/// and the refusal names the day the correction can have (plan §8.1).
+pub(crate) fn refuses_a_correction(data: &Json) -> bool {
+    let Some(refusal) = data.get("refusal") else {
+        return false;
+    };
+    refusal
+        .get("why")
+        .and_then(|why| why.get("matrix"))
+        .or_else(|| refusal.get("where"))
+        .and_then(|place| place.get("class"))
+        .and_then(Json::as_str)
+        .is_some_and(|class| matches!(class, "Reversal" | "Replacement" | "Reclassification"))
+}
+
 /// What a period-law refusal never means.
 pub const NEVER_REDATE: &str = "re-date the entry: its effective date is a fact; the admissible path is the class or capability the cited cell admits, or leaving it unposted";
 
@@ -101,8 +118,9 @@ impl StructuredError {
                 }
             }
         }
-        let never =
-            is_period_law(refusal_id.as_deref(), cite.as_deref()).then(|| NEVER_REDATE.to_string());
+        let never = (is_period_law(refusal_id.as_deref(), cite.as_deref())
+            && !refuses_a_correction(data))
+        .then(|| NEVER_REDATE.to_string());
         Self {
             kind,
             message: text("message").unwrap_or_default(),
@@ -454,6 +472,20 @@ mod tests {
             json!({"fiscal_year": "<FY>"})
         );
         assert!(e.never.is_some());
+        // The refusal of a correction names the day it can have (fa-ir9f).
+        let Json::Obj(mut correction) = planted(
+            "safety",
+            7,
+            Some("FA-REF-010"),
+            Some("admissibility.toml (Reversal, Locked)"),
+            Some("the first open day is 2026-03-01 in `FY2026-P03`: `--effective 2026-03-01`"),
+        ) else {
+            unreachable!("an event's data is an object")
+        };
+        let object = r#"{"why":{"matrix":{"state":"Locked","class":"Reversal"}}}"#;
+        correction.push(("refusal".into(), fa_cli::json::parse(object).unwrap()));
+        let e = StructuredError::from_error_event(&mcp, reg, &Json::Obj(correction));
+        assert_eq!(e.never, None);
         for code in ["FA-REF-011", "FA-REF-013"] {
             let e = StructuredError::from_error_event(
                 &mcp,

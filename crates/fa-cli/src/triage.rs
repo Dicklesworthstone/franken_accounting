@@ -1267,10 +1267,10 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
                 "This is the first, a hold: `fa resolve` voids it, and the hold is entered again with the rate of its day in the intent's \"fx\" block"
             }
             EntryClass::MIGRATION => {
-                "This is the first, an imported entry: a finished import cannot be changed, so only an import into a new book with the rates in its intent's \"fx\" block gives it one"
+                "This is the first, an imported entry: `fa replace` records it again on a day of an open month (of its own fiscal year if it has income or expense) with the rate of that day (`--effective`, and the intent's \"effective_date\" and \"fx\" block). Where no such month is open, and for an entry in a Closing period, the old books are imported again into a new book, with their rates"
             }
             _ => {
-                "This is the first: `fa replace` records it again with the rate of its day in the intent's \"fx\" block. If its month is Locked, both halves take a day of a later open month and its rate (`--effective`, and the intent's \"effective_date\")"
+                "This is the first: `fa replace` records it again with the rate of its day in the intent's \"fx\" block. If its month is Locked, both halves take a day of a later open month (of the same fiscal year if it has income or expense) and its rate (`--effective`, and the intent's \"effective_date\")"
             }
         };
         let own = book

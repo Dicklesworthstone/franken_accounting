@@ -542,7 +542,10 @@ impl SupersessionKinds {
             if !seen_targets.insert(class.clone()) {
                 return Err(invalid(R, format!("duplicate [[target_class]] `{class}`")));
             }
-            if !matches!(reversible.as_str(), "yes" | "posts_only" | "no") {
+            if !matches!(
+                reversible.as_str(),
+                "yes" | "posts_only" | "finalized_run" | "no"
+            ) {
                 return Err(invalid(
                     R,
                     format!("`{class}`: invalid reversible value `{reversible}`"),

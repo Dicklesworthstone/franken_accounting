@@ -3999,3 +3999,96 @@ fn sage_export_trial_balance_ties_account_by_account() {
         ok(&book, &["verify", "registers", "--period", OPENING]);
     }
 }
+
+/// fa-ir9f: an opening balance that was imported wrong is corrected by doing
+/// what each refusal says. The imported entry and its locked period stay as
+/// they are; the correction is dated in the first month that is open.
+#[test]
+fn a_wrong_opening_balance_is_corrected_by_following_the_refusals() {
+    let fixture = Fixture::quickbooks();
+    let book = &fixture.book;
+    fixture.complete();
+    let prepared = fixture.prepare();
+    let deposit = &rows(data(&prepared), "chunks")[0];
+    assert_eq!(text(&rows(deposit, "legs")[0], "amount"), "100.00 USD");
+    let wrong = text(deposit, "entry_vid");
+    assert_eq!(fixture.cash(None), "125.50 USD");
+    let refused = |args: &[&str]| -> (String, Json) {
+        let before = head(book);
+        let (status, event) = run(book, args);
+        assert_eq!(status, 7, "{}", event.render());
+        assert_eq!(head(book), before, "a refusal records nothing");
+        let error = data(&event);
+        assert_eq!(text(error, "refusal_id"), "FA-REF-010");
+        let fix = error.get("refusal").and_then(|r| r.get("fix")).unwrap();
+        (text(error, "fix").to_string(), fix.clone())
+    };
+    let undo = ["reverse", wrong, "--reason", "WrongAmount"];
+
+    // No month of the new book is open yet: the refusal's command opens one.
+    let (told, fix) = refused(&undo);
+    assert!(
+        told.starts_with("the entry it corrects keeps its own date")
+            && told.contains("no later period is open yet: `fa period open FY2026-P07` first"),
+        "{told}"
+    );
+    let argv: Vec<&str> = rows(&fix, "argv")
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect();
+    assert_eq!(argv, ["period", "open", "FY2026-P07"]);
+    ok(book, &argv);
+
+    // Now it names the day, for either half of the correction.
+    let change = |fix: &Json| -> (String, String) {
+        let change = fix.get("or_field_change").unwrap();
+        let [day] = rows(change, "one_of") else {
+            panic!("one day is offered: {}", change.render());
+        };
+        (
+            text(change, "field").to_string(),
+            day.as_str().unwrap().to_string(),
+        )
+    };
+    let (told, fix) = refused(&undo);
+    let (field, day) = change(&fix);
+    assert_eq!((field.as_str(), day.as_str()), ("effective", "2026-07-01"));
+    assert!(told.contains("`--effective 2026-07-01`"), "{told}");
+    let corrected = |date: &str| {
+        fixture.file(
+            "corrected.json",
+            &format!(
+                r#"{{{date}"legs":[{{"side":"debit","account":"1000","amount":"90.00 USD"}},{{"side":"credit","account":"3000","amount":"90.00 USD"}}],"evidence":["{}"]}}"#,
+                fixture.source
+            ),
+        )
+    };
+    let replace = |intent: &str| {
+        [
+            "replace",
+            wrong,
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            day.as_str(),
+            "--intent",
+            intent,
+        ]
+        .map(str::to_string)
+    };
+    let undated = replace(&corrected(""));
+    let (told, fix) = refused(&undated.each_ref().map(String::as_str));
+    let (field, again) = change(&fix);
+    assert_eq!((field.as_str(), &again), ("effective_date", &day));
+    assert!(told.contains("in the corrected entry"), "{told}");
+
+    let dated = replace(&corrected(&format!(r#""{field}":"{day}","#)));
+    let done = ok(book, &dated.each_ref().map(String::as_str));
+    assert_eq!(text(&done, "event"), "corrected");
+    assert_eq!(text(data(&done), "target"), wrong);
+    assert_eq!(fixture.cash(None), "125.50 USD", "imported, and locked");
+    assert_eq!(fixture.cash_activity("FY2026-P07"), "-10.00 USD");
+    assert_eq!(fixture.cash_at("FY2026-P07", None), "115.50 USD");
+    ok(book, &["registers", "advance", "--period", "FY2026-P07"]);
+    ok(book, &["verify", "registers", "--period", "FY2026-P07"]);
+}

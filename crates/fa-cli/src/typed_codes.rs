@@ -116,17 +116,19 @@ fn concerns_a_code(refusal: &Refusal) -> bool {
 }
 
 /// The period `refusal` says the book lacks: periods are refused by code.
+/// None when the kernel found it from an effective date: the caller wrote a
+/// day, so no other period's code is what they meant.
 fn missing_period(refusal: &Refusal) -> Option<&str> {
-    if refusal.code != code::PERIOD_UNKNOWN {
+    let location = refusal.location();
+    if refusal.code != code::PERIOD_UNKNOWN
+        || location.iter().any(|(key, _)| *key == "effective_date")
+    {
         return None;
     }
-    refusal
-        .location()
-        .iter()
-        .find_map(|(key, value)| match value {
-            Locus::Text(period) if *key == "period" => Some(period.as_str()),
-            _ => None,
-        })
+    location.iter().find_map(|(key, value)| match value {
+        Locus::Text(period) if *key == "period" => Some(period.as_str()),
+        _ => None,
+    })
 }
 
 struct Known<'a> {
