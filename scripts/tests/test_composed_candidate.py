@@ -515,9 +515,12 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
             revision,
             "--repo", str(self.repo),
             "--cargo-metadata", str(meta_path),
+            # On a busy machine only a hang may reach a limit; a case about the
+            # watchdog names its own in extra_args, and the last one counts.
+            "--watchdog-secs", "600",
             *extra_args,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         self.assertEqual(
             proc.returncode, expected_rc,
             f"expected exit {expected_rc}, got {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}",

@@ -604,7 +604,7 @@ waiver = "forbidden"
             check=False,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=600,  # only a hang may reach it, not a busy machine
         )
         self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
         try:

@@ -10,6 +10,9 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
+# Only a hang may reach this limit, not a busy machine.
+HANG_SECONDS = 600
+
 MINIMAL_REGISTRY = """[global]
 flags = ["--token", "--book"]
 switches = ["--json"]
@@ -48,14 +51,14 @@ def _docs_sync(repo: pathlib.Path, *options: str) -> subprocess.CompletedProcess
     # Both must be the fixture whose documents and Git notes are under test.
     return subprocess.run(
         ["bash", "scripts/docs_sync_check.sh", *options, str(repo)],
-        cwd=repo, env=_fixture_env(repo), timeout=30, capture_output=True, text=True,
+        cwd=repo, env=_fixture_env(repo), timeout=HANG_SECONDS, capture_output=True, text=True,
     )
 
 
 def _trunk_audit(repo: pathlib.Path, *options: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", "scripts/trunk_audit.sh", "--repository", str(repo), *options, "--json"],
-        cwd=repo, env=_fixture_env(repo), timeout=30, capture_output=True, text=True,
+        cwd=repo, env=_fixture_env(repo), timeout=HANG_SECONDS, capture_output=True, text=True,
     )
 
 

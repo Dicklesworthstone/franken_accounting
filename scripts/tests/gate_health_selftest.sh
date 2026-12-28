@@ -357,9 +357,13 @@ root = Path(directory)
 healthy = json.loads((root / "healthy.json").read_text())
 failures = []
 
-def check(name, argv, expected, marker, timeout=5, stdout_only=False, env=None):
+# Only a hang may reach this limit. A call took up to 8 s on a gate host at a
+# load of 7 per core, and a failed step cannot be repeated on the same commit.
+HANG_SECONDS = 120
+
+def check(name, argv, expected, marker, stdout_only=False, env=None):
     try:
-        result = subprocess.run(["bash", helper, *argv], capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(["bash", helper, *argv], capture_output=True, text=True, timeout=HANG_SECONDS, env=env)
     except subprocess.TimeoutExpired:
         print(f"CONTROL {name}: timed out")
         failures.append(name)
@@ -399,7 +403,7 @@ for option, value in (("--min-free-gb", "NaN"), ("--min-free-gb", "Infinity"),
                       ("--min-admissible-slots", "1.5")):
     check(f"threshold-{option}-{value}", [*base, option, value], 2, "UNRUN ")
 for option in ("--status-json", "--repo", "--workers", "--min-free-gb", "--min-free-pct", "--min-admissible-slots"):
-    check(f"missing-{option}", [*base, option], 2, "FAIL gate-health-usage:", timeout=2, stdout_only=True)
+    check(f"missing-{option}", [*base, option], 2, "FAIL gate-health-usage:", stdout_only=True)
 check("next-option-is-not-a-value", [*base, "--workers", "--janitor-plan"], 2,
       "FAIL gate-health-usage:", stdout_only=True)
 check("empty-value", [*base, "--workers", ""], 2, "FAIL gate-health-usage:", stdout_only=True)
@@ -430,7 +434,7 @@ check("explicit-repo-ignores-inherited-git-context", base, 0,
 large = json.loads((root / "large_history.expected.json").read_text())
 check("large-note-history", ["--status-json", str(root / "healthy.json"),
                             "--repo", str(root / "large_history")], 0,
-      "last_tier0={last_tier0_commit}@{last_tier0_utc}".format(**large), timeout=15)
+      "last_tier0={last_tier0_commit}@{last_tier0_utc}".format(**large))
 
 pressure_status = copy.deepcopy(healthy)
 pressure_worker = pressure_status["data"]["daemon"]["workers"][0]
@@ -443,7 +447,7 @@ pressure_path = root / "critical-pressure-ample-disk.json"
 pressure_path.write_text(json.dumps(pressure_status))
 pressure_res = subprocess.run(
     ["bash", helper, "--status-json", str(pressure_path), "--repo", str(root / "history_chronology")],
-    capture_output=True, text=True, timeout=5
+    capture_output=True, text=True, timeout=HANG_SECONDS
 )
 pressure_transcript = pressure_res.stdout + pressure_res.stderr
 print(f"CONTROL critical-pressure-ample-disk: exit={pressure_res.returncode}, expected=1")

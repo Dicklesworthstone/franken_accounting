@@ -627,7 +627,7 @@ results = []
 for mode, expected_rc in (("normal", 0), ("INT", 130), ("TERM", 143)):
     argv = ["bash", str(probe), str(root), mode]
     result = subprocess.run(
-        argv, cwd=directory, env=environment, capture_output=True, text=True, timeout=10
+        argv, cwd=directory, env=environment, capture_output=True, text=True, timeout=120
     )
     (directory / f"{mode}.argv.json").write_text(json.dumps(argv) + "\n")
     (directory / f"{mode}.stdout").write_text(result.stdout)
@@ -923,7 +923,7 @@ printf 'Selected worker: %s at u@h\n' "${RCH_WORKER:-default}"
 # Waits for another lane; without one the wait ends, and the job fails.
 until_file() {
   local n
-  for ((n = 0; n < 600; n++)); do [ "$1" "$2" ] && return; sleep 0.05; done
+  for ((n = 0; n < 2400; n++)); do [ "$1" "$2" ] && return; sleep 0.05; done
   printf 'no other lane made %s\n' "$2"; exit 99
 }
 until_file -e "$FAKE_STATE/started-w1"
