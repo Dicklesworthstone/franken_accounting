@@ -970,6 +970,22 @@ impl Book {
         )))
     }
 
+    /// Plan or certify a range of consecutive certified months under one
+    /// more independent Human approval (fa-bfrg). Each month's certificate
+    /// is regenerated from the journals the range replayed.
+    pub fn certify_member_book_range(
+        &mut self,
+        capability: &fa_policy::Capability,
+        label: &str,
+        months: &[crate::consolidation::native_multi_book::GroupRangeMonth<'_>],
+        approval: Option<VId>,
+    ) -> Outcome<crate::consolidation::native_multi_book::GroupRangeCertification> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_member_book_range(
+            &purposes, capability, label, months, approval,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.

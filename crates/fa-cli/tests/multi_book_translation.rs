@@ -660,6 +660,97 @@ impl Fixture {
         data(&output)
     }
 
+    /// Certify one month as fa-y8ou's next steps take it: retain its
+    /// Workpaper (as operator), have reviewer review it, save and replay the
+    /// review, and have controller approve its proposal. The group
+    /// certificate is saved as `name`.cert; returns its group_certificate.
+    fn certify_month(&self, name: &str, current: &Snapshot, history: &[Snapshot]) -> Json {
+        let input = self.file(
+            &format!("{name}.json"),
+            &manifest(current, history).render(),
+        );
+        let at = current.group_at.to_string();
+        let run = |extra: &[&str]| {
+            let mut args = vec![
+                "consolidate",
+                "--period",
+                current.period,
+                "--as-known-at",
+                &at,
+                "--input",
+                &input,
+            ];
+            args.extend_from_slice(extra);
+            self.ok(&self.group, &args)
+        };
+        let retained = run(&["--eliminations", "retain"]);
+        let document = text(retained.get("elimination_journal").unwrap(), "document");
+        self.ok(
+            &self.group,
+            &["attest", "review", document, "--as", "reviewer"],
+        );
+        let review_file = format!("{name}.review");
+        let review = run(&[
+            "--eliminations",
+            &format!("D:{document}"),
+            "--review-out",
+            &review_file,
+        ]);
+        let digest = text(&review, "review_digest");
+        let locations = Json::Obj(
+            rows(&review, "member_sources")
+                .iter()
+                .map(|source| {
+                    let path = match text(source, "entity") {
+                        "P" => "./parent",
+                        "S" => "./subsidiary",
+                        other => panic!("unexpected member {other}"),
+                    };
+                    (text(source, "book_id").into(), Json::Str(path.into()))
+                })
+                .collect(),
+        );
+        let locations = self.file(&format!("{name}-locations.json"), &locations.render());
+        let certify = |extra: &[&str]| {
+            let mut args = vec![
+                "consolidate",
+                "--period",
+                current.period,
+                "--input",
+                &locations,
+                "--review",
+                &review_file,
+                "--digest",
+                digest,
+                "--certify",
+            ];
+            args.extend_from_slice(extra);
+            self.ok(&self.group, &args)
+        };
+        let plan = certify(&["--dry-run"]);
+        let proposal = text(plan.get("group_certificate").unwrap(), "proposal_digest");
+        let approved = self.ok(
+            &self.group,
+            &[
+                "approve",
+                "--proposal",
+                proposal,
+                "--as",
+                "controller",
+                "--sign-key",
+                &signing_key(&self.group, "controller"),
+            ],
+        );
+        let certificate = format!("{name}.cert");
+        let certified = certify(&[
+            "--approval",
+            text(&approved, "approval_vid"),
+            "--certificate-out",
+            &certificate,
+        ]);
+        certified.get("group_certificate").unwrap().clone()
+    }
+
     fn reprice(&self, manifest: &str, current: &Snapshot, original: &Json) -> Vec<u8> {
         let file = format!("{manifest}.evidence");
         let exported = self.ok(
@@ -3902,13 +3993,14 @@ fn a_range_with_a_missing_month_names_it() {
         output.contains("fa consolidate --for FY2026-Q2 --input members.json"),
         "{output}"
     );
-    // A range is read-only: a journal, review, export or certificate is
-    // each one month's.
+    // A range is read-only: a journal, review, export or run pin is each
+    // one month's. A range certificate is made from its months' certificates
+    // (a_member_book_range_without_a_month_certificate_names_the_month).
     for extra in [
         &["--eliminations", "preview"][..],
         &["--review-out", "range.review"],
         &["--output", "range.bin"],
-        &["--certify"],
+        &["--expect-run", "00"],
     ] {
         let mut args = vec![
             "consolidate",
@@ -3927,6 +4019,352 @@ fn a_range_with_a_missing_month_names_it() {
             )),
             "{extra:?}: {output}"
         );
+    }
+    assert_eq!(f.heads(), before, "refusals write nothing");
+}
+
+/// `fa consolidate --for <range> --input --month-certificates <file>` over
+/// `listing`, with `extra`, at April's group sequence (fa-bfrg).
+fn range_certificate_command(
+    f: &Fixture,
+    april: &Snapshot,
+    listing: &Json,
+    extra: &[&str],
+) -> (i32, String) {
+    let input = f.file(
+        "range-members.json",
+        &manifest(april, std::slice::from_ref(&f.march)).render(),
+    );
+    let listing = f.file("months.json", &listing.render());
+    let at = april.group_at.to_string();
+    let mut args = vec![
+        "consolidate",
+        "--for",
+        "FY2026-P03..FY2026-P04",
+        "--as-known-at",
+        &at,
+        "--input",
+        &input,
+        "--month-certificates",
+        &listing,
+    ];
+    args.extend_from_slice(extra);
+    f.run(&f.group, &args)
+}
+
+/// A --month-certificates listing: each (period, certificate file).
+fn month_listing(months: &[(&str, &str)]) -> Json {
+    Json::Arr(
+        months
+            .iter()
+            .map(|(period, file)| {
+                Json::Obj(vec![
+                    ("period".into(), Json::Str((*period).into())),
+                    ("certificate".into(), Json::Str((*file).into())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// fa-bfrg: March and April, each certified on its own, are certified as
+/// one range. The range replays both months and regenerates each month's
+/// certificate from that replay, so a range certificate names exactly the
+/// certificates its months were given. One more Human, who prepared none of
+/// the Workpapers, approves the range after both month approvals.
+#[test]
+fn a_range_of_certified_months_is_certified_by_one_more_independent_approval() {
+    let f = Fixture::new();
+    let april = f.april();
+    let history = std::slice::from_ref(&f.march);
+    let march_certificate = f.certify_month("march", &f.march, &[]);
+    let april_certificate = f.certify_month("april", &april, history);
+    let listing = month_listing(&[("FY2026-P03", "march.cert"), ("FY2026-P04", "april.cert")]);
+    let range = |extra: &[&str]| range_certificate_command(&f, &april, &listing, extra);
+
+    let head = f.heads();
+    let (exit, output) = range(&["--certify", "--dry-run"]);
+    assert_eq!(exit, 0, "{output}");
+    let plan = data(&output);
+    let planned = plan.get("range_certificate").unwrap();
+    assert_eq!(text(planned, "range"), "FY2026-P03..FY2026-P04");
+    let proposal = text(planned, "proposal_digest");
+    assert_eq!(proposal.len(), 64);
+    for field in ["approval_vid", "certificate_digest", "bytes", "verified"] {
+        assert_eq!(planned.get(field), Some(&Json::Null), "{field}");
+    }
+    // Each month is the certificate its own month gave, over the run the
+    // range itself reads for it.
+    let months = rows(planned, "months");
+    let runs = rows(&plan, "month_runs");
+    assert_eq!(months.len(), 2);
+    for ((month, run), certificate) in months
+        .iter()
+        .zip(runs)
+        .zip([&march_certificate, &april_certificate])
+    {
+        assert_eq!(text(month, "period"), text(run, "period"));
+        assert_eq!(month.get("run_digest"), run.get("run_digest"));
+        for field in [
+            "certificate_digest",
+            "approval_vid",
+            "approver",
+            "approved_at",
+        ] {
+            assert_eq!(month.get(field), certificate.get(field), "{field}");
+        }
+        assert_eq!(
+            text(month, "uploader"),
+            format!("{:032x}", fa_model::principal_vid("operator").0)
+        );
+    }
+    assert_eq!(f.heads(), head, "a plan writes nothing");
+
+    let approve = |principal: &str, target: &str| {
+        f.ok(
+            &f.group,
+            &[
+                "approve",
+                "--proposal",
+                target,
+                "--as",
+                principal,
+                "--sign-key",
+                &signing_key(&f.group, principal),
+            ],
+        )
+    };
+    // The one who stored both Workpapers cannot approve the range.
+    let uploader = approve("operator", proposal);
+    let head = f.heads();
+    let (exit, output) = range(&[
+        "--certify",
+        "--approval",
+        text(&uploader, "approval_vid"),
+        "--certificate-out",
+        "refused-range.cert",
+    ]);
+    assert!(matches!(exit, 3 | 7 | 8), "{output}");
+    assert!(
+        !output.contains(r#""event":"consolidation_run""#),
+        "{output}"
+    );
+    assert!(!f.dir.join("refused-range.cert").exists());
+    assert_eq!(f.heads(), head);
+
+    let approved = approve("controller", proposal);
+    let approval = text(&approved, "approval_vid");
+    let head = f.heads();
+    let (exit, output) = range(&[
+        "--certify",
+        "--approval",
+        approval,
+        "--certificate-out",
+        "range.cert",
+    ]);
+    assert_eq!(exit, 0, "{output}");
+    let certified = data(&output);
+    let certificate = certified.get("range_certificate").unwrap();
+    assert_eq!(text(certificate, "proposal_digest"), proposal);
+    assert_eq!(text(certificate, "approval_vid"), approval);
+    assert_eq!(
+        text(certificate, "approver"),
+        format!("{:032x}", fa_model::principal_vid("controller").0)
+    );
+    assert_eq!(certificate.get("approved_at"), approved.get("recorded_at"));
+    assert_eq!(text(certificate, "certificate_digest").len(), 64);
+    assert_eq!(certificate.get("verified"), Some(&Json::Bool(false)));
+    assert_eq!(certificate.get("months"), planned.get("months"));
+    let bytes = std::fs::read(f.dir.join("range.cert")).unwrap();
+    assert_eq!(
+        text(certificate, "bytes"),
+        fa_journal::evidence::hex(&bytes)
+    );
+    // The range certificate embeds both month certificates.
+    for file in ["march.cert", "april.cert"] {
+        let month = std::fs::read(f.dir.join(file)).unwrap();
+        assert!(
+            bytes.windows(month.len()).any(|window| window == month),
+            "{file} is in the range certificate"
+        );
+    }
+    // The same approval gives the same bytes; a saved file is never replaced.
+    let (exit, output) = range(&["--certify", "--approval", approval]);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output).get("range_certificate"), Some(certificate));
+    let (exit, output) = range(&[
+        "--certify",
+        "--approval",
+        approval,
+        "--certificate-out",
+        "range.cert",
+    ]);
+    assert_eq!(exit, 2, "{output}");
+    assert_eq!(std::fs::read(f.dir.join("range.cert")).unwrap(), bytes);
+
+    let (exit, output) = range(&["--certificate", "range.cert"]);
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    let verified = verified.get("range_certificate").unwrap();
+    assert_eq!(verified.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(
+        verified.get("certificate_digest"),
+        certificate.get("certificate_digest")
+    );
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    for (file, malformed) in [
+        ("tampered-range.cert", tampered),
+        ("truncated-range.cert", bytes[..bytes.len() - 1].to_vec()),
+    ] {
+        std::fs::write(f.dir.join(file), malformed).unwrap();
+        let (exit, output) = range(&["--certificate", file]);
+        assert_eq!(exit, 8, "{output}");
+        assert!(
+            output.contains("group range certificate differs"),
+            "{output}"
+        );
+        assert!(
+            !output.contains(r#""event":"consolidation_run""#),
+            "{output}"
+        );
+    }
+
+    // A month's file must be the certificate of that month's run.
+    let swapped = month_listing(&[("FY2026-P03", "april.cert"), ("FY2026-P04", "april.cert")]);
+    let (exit, output) =
+        range_certificate_command(&f, &april, &swapped, &["--certify", "--dry-run"]);
+    assert_eq!(exit, 8, "{output}");
+    assert!(
+        output.contains(
+            "the certificate of FY2026-P03 certifies another run than the one this range replays for it"
+        ),
+        "{output}"
+    );
+    let mut altered = std::fs::read(f.dir.join("march.cert")).unwrap();
+    *altered.last_mut().unwrap() ^= 1;
+    std::fs::write(f.dir.join("altered-march.cert"), altered).unwrap();
+    let altered = month_listing(&[
+        ("FY2026-P03", "altered-march.cert"),
+        ("FY2026-P04", "april.cert"),
+    ]);
+    let (exit, output) =
+        range_certificate_command(&f, &april, &altered, &["--certify", "--dry-run"]);
+    assert_eq!(exit, 8, "{output}");
+    assert!(
+        output.contains(
+            "the certificate file of FY2026-P03 differs from the certificate its approval gives"
+        ),
+        "{output}"
+    );
+    // Certifying and checking leave every book and its ledger alone.
+    assert_eq!(f.heads(), head);
+}
+
+/// fa-bfrg: what a range certificate needs is named before any month is
+/// read: each month's certificate, a range of two or more months, and the
+/// listing with --for and a certificate operation.
+#[test]
+fn a_member_book_range_without_a_month_certificate_names_the_month() {
+    let f = Fixture::new();
+    let april = f.april();
+    let before = f.heads();
+    let refused = |listing: &Json, extra: &[&str]| {
+        let (exit, output) = range_certificate_command(&f, &april, listing, extra);
+        assert_eq!(exit, 2, "{output}");
+        output
+    };
+    let plan = ["--certify", "--dry-run"];
+    let output = refused(&month_listing(&[("FY2026-P04", "april.cert")]), &plan);
+    assert!(
+        output.contains(
+            "FY2026-P03..FY2026-P04 needs the certificate of FY2026-P03, and --month-certificates names none for FY2026-P03"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("fa consolidate --period FY2026-P03 --input locations.json --review <file> --digest <review_digest> --certify --approval <vid> --certificate-out <file>"),
+        "{output}"
+    );
+    let output = refused(
+        &month_listing(&[
+            ("FY2026-P03", "march.cert"),
+            ("FY2026-P04", "april.cert"),
+            ("FY2026-P05", "may.cert"),
+        ]),
+        &plan,
+    );
+    assert!(
+        output.contains(
+            "--month-certificates names FY2026-P05, which is not a month of FY2026-P03..FY2026-P04"
+        ),
+        "{output}"
+    );
+    let output = refused(
+        &month_listing(&[("FY2026-P04", "april.cert"), ("FY2026-P04", "april.cert")]),
+        &plan,
+    );
+    assert!(
+        output.contains("--month-certificates names FY2026-P04 twice"),
+        "{output}"
+    );
+    // The listing goes with a certificate operation, and the operation with
+    // the listing.
+    let listing = month_listing(&[("FY2026-P03", "march.cert"), ("FY2026-P04", "april.cert")]);
+    let output = refused(&listing, &[]);
+    assert!(
+        output.contains("--month-certificates goes with a range certificate operation"),
+        "{output}"
+    );
+    let input = f.file(
+        "certify-range.json",
+        &manifest(&april, std::slice::from_ref(&f.march)).render(),
+    );
+    let listing_file = f.file("listed.json", &listing.render());
+    for (args, message) in [
+        (
+            vec!["--for", "FY2026-P03..FY2026-P04", "--certify", "--dry-run"],
+            "--certify with --for certifies the range from the certificates of its months, and --month-certificates names none",
+        ),
+        (
+            vec![
+                "--period",
+                "FY2026-P04",
+                "--month-certificates",
+                &listing_file,
+            ],
+            "--month-certificates lists the certificates of a range's months and goes with --for",
+        ),
+        (
+            vec![
+                "--for",
+                "FY2026-P04",
+                "--month-certificates",
+                &listing_file,
+                "--certify",
+                "--dry-run",
+            ],
+            "a range certificate binds two or more months, and FY2026-P04 is one",
+        ),
+        (
+            vec![
+                "--for",
+                "FY2026-P04",
+                "--compare",
+                "FY2026-P03",
+                "--month-certificates",
+                &listing_file,
+                "--certify",
+                "--dry-run",
+            ],
+            "a range certificate covers one range, and --compare adds a column",
+        ),
+    ] {
+        let mut command = vec!["consolidate", "--input", &input];
+        command.extend(args.iter().copied());
+        let (exit, output) = f.run(&f.group, &command);
+        assert_eq!(exit, 2, "{args:?}: {output}");
+        assert!(output.contains(message), "{args:?}: {output}");
     }
     assert_eq!(f.heads(), before, "refusals write nothing");
 }

@@ -31,7 +31,10 @@ use crate::lease::{Lease, LeaseError};
 mod certification;
 mod review;
 
-const HELP: &str = "fa consolidate --period FY2026-P03 | --for FY2026-P01..FY2026-P12 [--compare FY2025-P01..FY2025-P12] --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; a range (--for) reads the sum of its months, each the run of its history period or of the current period, and takes none of the review, journal, export or certificate options; book paths resolve against the command working directory";
+use certification::RangeMonthJournals;
+
+const HELP: &str = "fa consolidate --period FY2026-P03 | --for FY2026-P01..FY2026-P12 [--compare FY2025-P01..FY2025-P12] --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; a range (--for) reads the sum of its months, each the run of its history period or of the current period, and takes none of the review, journal or export options; a range of two or more months is certified from its months' certificates with --month-certificates <months.json> and the same certificate options; book paths resolve against the command working directory";
+const RANGE_CERTIFY_HELP: &str = "fa consolidate --for <first>..<last> --input members.json --month-certificates months.json [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; months.json is [{\"period\":\"<month>\",\"certificate\":\"<file>\"}, ...] with the certificate of every month of the range (fa consolidate --period <month> ... --certify --approval <vid> --certificate-out <file>)";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -316,32 +319,25 @@ fn options(args: &Args) -> Result<(), Fail> {
     if args.flag("--compare").is_some() && args.flag("--for").is_none() {
         return Err(usage("--compare goes with --for", HELP));
     }
-    // fa-zynl: a range reads the sum of its months; reviews, journals,
-    // exports and certificates are each one month's.
-    if args.flag("--for").is_some() {
+    // fa-zynl: a range reads the sum of its months; reviews, journals and
+    // exports are each one month's. fa-bfrg: a range is certified from the
+    // certificates of its months, which --month-certificates lists.
+    if let Some(range) = args.flag("--for") {
         let flag = [
             "--output",
             "--review-out",
             "--review",
             "--digest",
             "--eliminations",
-            "--certificate",
-            "--certificate-out",
-            "--approval",
             "--expect-run",
             "--expect-input",
         ]
         .into_iter()
         .find(|flag| args.flag(flag).is_some())
         .or_else(|| {
-            [
-                "--certify",
-                "--dry-run",
-                "--include-plan",
-                "--include-sources",
-            ]
-            .into_iter()
-            .find(|switch| args.switch(switch))
+            ["--include-plan", "--include-sources"]
+                .into_iter()
+                .find(|switch| args.switch(switch))
         });
         if let Some(flag) = flag {
             return Err(usage(
@@ -351,6 +347,46 @@ fn options(args: &Args) -> Result<(), Fail> {
                 ),
             ));
         }
+        let certifying = ["--certificate", "--certificate-out", "--approval"]
+            .into_iter()
+            .find(|flag| args.flag(flag).is_some())
+            .or_else(|| {
+                ["--certify", "--dry-run"]
+                    .into_iter()
+                    .find(|switch| args.switch(switch))
+            });
+        match (certifying, args.flag("--month-certificates")) {
+            (Some(flag), None) => {
+                return Err(usage(
+                    format!(
+                        "{flag} with --for certifies the range from the certificates of its months, and --month-certificates names none"
+                    ),
+                    format!(
+                        "fa consolidate --for {range} --input members.json --month-certificates <months.json> --certify --dry-run --book <group-dir> --json, where months.json is [{{\"period\":\"<month>\",\"certificate\":\"<file>\"}}, ...] with every month of the range"
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(usage(
+                    "--month-certificates goes with a range certificate operation",
+                    RANGE_CERTIFY_HELP,
+                ));
+            }
+            (Some(_), Some(_)) if args.flag("--compare").is_some() => {
+                return Err(usage(
+                    "a range certificate covers one range, and --compare adds a column",
+                    format!(
+                        "certify each range on its own: fa consolidate --for {range} --input members.json --month-certificates <months.json> --certify --dry-run --book <group-dir> --json"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    } else if args.flag("--month-certificates").is_some() {
+        return Err(usage(
+            "--month-certificates lists the certificates of a range's months and goes with --for",
+            RANGE_CERTIFY_HELP,
+        ));
     }
     if args.switch("--include-sources") && args.flag("--output").is_none() {
         return Err(usage(
@@ -392,6 +428,7 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--certificate",
             "--certificate-out",
             "--approval",
+            "--month-certificates",
             "--period",
             "--for",
             "--compare",
@@ -1418,6 +1455,16 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let period = period.as_str();
     let range = requested.filter(|range| !range.is_month());
+    // fa-bfrg: a range certificate binds two or more certified months.
+    let certifying_range = range.is_some() && certification.is_some();
+    if certification.is_some() && args.flag("--for").is_some() && range.is_none() {
+        return Err(usage(
+            format!("a range certificate binds two or more months, and {period} is one"),
+            format!(
+                "certify {period} on its own: fa consolidate --period {period} --input locations.json --review <file> --digest <review_digest> --certify --dry-run --book <group-dir> --json"
+            ),
+        ));
+    }
     let mut review = mode.open(&ctx.files, group_id)?;
     let (input, known_at, group_time) =
         if let Some(bytes) = review.as_ref().and_then(review::Review::original) {
@@ -1460,6 +1507,14 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if let Some(range) = &range {
         range.check(&input.history)?;
+    }
+    if certifying_range && input.supersedes.is_some() {
+        return Err(usage(
+            "a corrected month (supersedes) is certified on its own, not in a range certificate",
+            format!(
+                "certify the correction with fa consolidate --period {period} --input locations.json --review <file> --digest <review_digest> --certify --dry-run, then list its certificate in --month-certificates without supersedes in the range's manifest"
+            ),
+        ));
     }
     let historical_frontiers = input
         .history
@@ -1547,6 +1602,8 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut previous = None;
     // fa-zynl: the months of a range, each its own run, as they replay.
     let mut current_months = Vec::new();
+    // fa-bfrg: and, for a range certificate, each month's movement journals.
+    let mut range_journals = Vec::new();
     let mut comparative_months = Vec::new();
     let mut comparative_last = None;
     for ((prior, directories), (frontier, time)) in input
@@ -1582,6 +1639,9 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if let Some(range) = &range {
             if range.current.months.contains(&prior.period) {
                 current_months.push(MonthRun::of(&report));
+                if certifying_range {
+                    range_journals.push(RangeMonthJournals::of(&report, previous.as_ref())?);
+                }
             }
             if let Some(comparative) = &range.comparative
                 && comparative.months.contains(&prior.period)
@@ -1649,6 +1709,35 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if let Some(range) = &range {
         current_months.push(MonthRun::of(&report));
+        let certified = match certification {
+            Some(request) => {
+                range_journals.push(RangeMonthJournals::of(&report, previous.as_ref())?);
+                let listing = args.require("--month-certificates", RANGE_CERTIFY_HELP)?;
+                let (certificate, human) = request.execute_range(
+                    &mut book,
+                    &capability,
+                    &range.current.label,
+                    &range_journals,
+                    listing,
+                    &ctx.files,
+                )?;
+                let proposal = certificate
+                    .get("proposal_digest")
+                    .and_then(Json::as_str)
+                    .map(str::to_string);
+                Some(super::RangeCertified {
+                    certificate,
+                    human,
+                    next: range_next_steps(
+                        args,
+                        &range.current.label,
+                        report.group.known_at,
+                        proposal.as_deref(),
+                    ),
+                })
+            }
+            None => None,
+        };
         let comparative = match (&range.comparative, &comparative_last) {
             (Some(comparative), Some((report, member_times))) => Some(RangeColumn {
                 label: &comparative.label,
@@ -1673,6 +1762,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 months: &current_months,
             },
             comparative,
+            certified,
         );
     }
     let journal = action
@@ -1800,6 +1890,106 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// Where the member books are: only the person running the commands knows.
 const LOCATIONS: &str = "<locations.json>";
 const CERTIFICATE_FILE: &str = "<certificate-file>";
+const RANGE_CERTIFICATE_FILE: &str = "<range-certificate-file>";
+
+/// `value` as one shell word: as it is when it is plainly safe, else quoted.
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:+@".contains(&byte))
+    {
+        value.to_string()
+    } else {
+        crate::cli::quoted_argument(value)
+    }
+}
+
+/// Who runs the command and what they were granted, as given.
+fn author_flags(args: &Args) -> String {
+    let mut author = args
+        .flag("--as")
+        .map_or_else(String::new, |who| format!(" --as {}", shell_word(who)));
+    for grant in args.flag_all("--grant") {
+        author.push_str(&format!(" --grant {}", shell_word(grant)));
+    }
+    author
+}
+
+/// The commands that take a range of certified months on to its range
+/// certificate (fa-bfrg): approve the plan, certify, then check the file.
+/// Each repeats the group sequence `known_at` of the range's last month,
+/// whose run its certificate binds.
+fn range_next_steps(
+    args: &Args,
+    label: &str,
+    known_at: CommitSeq,
+    proposal: Option<&str>,
+) -> Vec<(String, String)> {
+    let author = author_flags(args);
+    let cutoff = match args
+        .flag("--as-known-at")
+        .or_else(|| args.flag("--known-at"))
+    {
+        Some(given) if given != "HEAD" => shell_word(given),
+        _ => known_at.0.to_string(),
+    };
+    let functional = if args.switch("--functional") {
+        " --functional"
+    } else {
+        ""
+    };
+    let input = args.flag("--input").map(shell_word).unwrap_or_default();
+    let listing = args
+        .flag("--month-certificates")
+        .map(shell_word)
+        .unwrap_or_default();
+    let label = shell_word(label);
+    let run = |rest: &str| {
+        format!(
+            "fa consolidate --for {label} --as-known-at {cutoff} --input {input}{functional} --month-certificates {listing}{rest}{author} --json"
+        )
+    };
+    let check = |path: &str| {
+        (
+            run(&format!(" --certificate {path}")),
+            "check every byte of the range certificate against the member books, the months' certificates and the approval policy in force".to_string(),
+        )
+    };
+    if args.flag("--certificate").is_some() {
+        return Vec::new();
+    }
+    if let Some(approval) = args.flag("--approval") {
+        return match args.flag("--certificate-out") {
+            Some(path) => vec![check(&shell_word(path))],
+            None => vec![
+                (
+                    run(&format!(
+                        " --certify --approval {} --certificate-out {RANGE_CERTIFICATE_FILE}",
+                        shell_word(approval)
+                    )),
+                    "save the range certificate in a new file; the same approval gives the same bytes".to_string(),
+                ),
+                check(RANGE_CERTIFICATE_FILE),
+            ],
+        };
+    }
+    let Some(proposal) = proposal else {
+        return Vec::new();
+    };
+    vec![
+        (
+            format!("fa approve --proposal {proposal} --as <approver> --sign-key <key-file> --json"),
+            "a Human who prepared none of the months' Workpapers approves the range; the approval_vid it prints goes into the next command".to_string(),
+        ),
+        (
+            run(&format!(
+                " --certify --approval <approval_vid> --certificate-out {RANGE_CERTIFICATE_FILE}"
+            )),
+            "produce the range certificate from that approval".to_string(),
+        ),
+    ]
+}
 
 /// The commands that take a group report on to its certificate, the next
 /// first (fa-y8ou). What this run knows is filled in: the period, the group
@@ -1815,24 +2005,8 @@ fn next_steps(
     review: Option<&(String, bool)>,
     proposal: Option<&str>,
 ) -> Vec<(String, String)> {
-    let word = |value: &str| {
-        if !value.is_empty()
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:+@".contains(&byte))
-        {
-            value.to_string()
-        } else {
-            crate::cli::quoted_argument(value)
-        }
-    };
-    // Who runs the command and what they were granted, as given.
-    let mut author = args
-        .flag("--as")
-        .map_or_else(String::new, |who| format!(" --as {}", word(who)));
-    for grant in args.flag_all("--grant") {
-        author.push_str(&format!(" --grant {}", word(grant)));
-    }
+    let word = shell_word;
+    let author = author_flags(args);
     let functional = if args.switch("--functional") {
         " --functional"
     } else {

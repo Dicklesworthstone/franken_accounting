@@ -3,7 +3,10 @@
 //! independent review necessarily occur later, so verify them at current head.
 
 mod certification;
-pub use certification::{GroupCertificate, GroupCertification};
+pub use certification::{
+    GroupCertificate, GroupCertificateSelectors, GroupCertification, GroupRangeCertificate,
+    GroupRangeCertification, GroupRangeMonth,
+};
 
 use asupersync::fs::Vfs;
 use fa_journal::attestation::{Subject, review_vid};

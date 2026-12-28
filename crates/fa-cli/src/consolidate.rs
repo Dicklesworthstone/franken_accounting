@@ -447,6 +447,9 @@ struct ConsolidationView {
     periods: Json,
     month_runs: Json,
     comparative: Json,
+    // fa-bfrg: a range of member books certified from its months'
+    // certificates, null otherwise.
+    range_certificate: Json,
     // fa-y8ou: the commands that take a group report on to its certificate,
     // the next first, as `next_actions` and below the human text.
     next: Vec<(String, String)>,
@@ -503,6 +506,7 @@ impl ConsolidationView {
             ("periods", self.periods),
             ("month_runs", self.month_runs),
             ("comparative", self.comparative),
+            ("range_certificate", self.range_certificate),
             (
                 "review_digest",
                 review.map_or(Json::Null, |(digest, _)| s(digest)),
@@ -590,13 +594,23 @@ fn native_range_view(
     Ok(view)
 }
 
+/// A range of member books' certificate operation (fa-bfrg): the
+/// `range_certificate` object, its human lines and the commands after it.
+struct RangeCertified {
+    certificate: Json,
+    human: Vec<String>,
+    next: Vec<(String, String)>,
+}
+
 /// `fa consolidate --for <months> [--compare <months>] --input` (fa-zynl):
-/// each column is the sum of its months, read beside the other.
+/// each column is the sum of its months, read beside the other. With
+/// `--month-certificates`, `certified` is the range's certificate (fa-bfrg).
 fn render_member_range(
     out: &Out,
     book: &Book,
     current: multi_book::RangeColumn<'_>,
     comparative: Option<multi_book::RangeColumn<'_>>,
+    certified: Option<RangeCertified>,
 ) -> Result<(), Fail> {
     let at = current.report.group.known_at;
     let mut view = native_range_view(
@@ -617,6 +631,11 @@ fn render_member_range(
                 column.months,
             )?,
         );
+    }
+    if let Some(certified) = certified {
+        view.range_certificate = certified.certificate;
+        view.human.extend(certified.human);
+        view.next = certified.next;
     }
     view.emit(out, book, at, None, None);
     Ok(())
@@ -1228,6 +1247,7 @@ fn consolidation_view(
         periods,
         month_runs: Json::Null,
         comparative: Json::Null,
+        range_certificate: Json::Null,
         next: Vec::new(),
     })
 }

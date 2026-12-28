@@ -38,7 +38,10 @@ pub use reporting::NativeReportingJournal;
 pub use translation::{
     NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
 };
-pub use workpaper::{EliminationReview, GroupCertificate, GroupCertification};
+pub use workpaper::{
+    EliminationReview, GroupCertificate, GroupCertificateSelectors, GroupCertification,
+    GroupRangeCertificate, GroupRangeCertification, GroupRangeMonth,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
