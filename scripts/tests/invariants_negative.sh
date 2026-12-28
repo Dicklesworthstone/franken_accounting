@@ -11,7 +11,9 @@
 #   0. positive control: the real registry passes;
 #   1. a scratch copy whose first live checker is renamed must fail, with a
 #      FAIL line naming the renamed checker (a checker that no longer exists);
-#   2. a missing transcript must be UNRUN, never PASS (the third state).
+#   2. a missing transcript must be UNRUN, never PASS (the third state);
+#   3. a scratch copy with a dormant clause under a shipped capability must fail;
+#   4. in the same copy --gate g2 must name that clause as a blocker.
 # Scratch copies and their transcripts stay in <workdir> for inspection.
 # =============================================================================
 set -u
@@ -75,17 +77,24 @@ else
   gate_fail "invariants-negative — a missing transcript gave exit $RC; see $OUT"
 fi
 
-# 3. Planted dormant clause under a shipped capability (fa-j6ue).
-sed 's/^replay = \["FA-INV-11.core"\]$/replay = ["FA-INV-11.report-replay"]/' "$REGISTRY" >"$WORK/shipped-dormant.toml"
-run_case shipped-dormant "$WORK/shipped-dormant.toml" "$TRANSCRIPT"
-shipped_line="$(grep '^FAIL clause=FA-INV-11\.report-replay shipped_by=replay' "$OUT" | head -n 1)"
+# 3. Planted dormant clause under a shipped capability (fa-j6ue). The clause is
+# made dormant here: one that is dormant in the registry goes live some day.
+awk '
+  /^invariant = / { inv = $0 }
+  /^id = / { core = (inv == "invariant = \"FA-INV-11\"" && $0 == "id = \"core\"") }
+  core && /^status = / { $0 = "status = \"dormant\"" }
+  core && /^first_gate = / { $0 = "first_gate = \"G2\"" }
+  { print }
+' "$REGISTRY" >"$WORK/dormant.toml"
+run_case shipped-dormant "$WORK/dormant.toml" "$TRANSCRIPT"
+shipped_line="$(grep '^FAIL clause=FA-INV-11\.core shipped_by=replay' "$OUT" | head -n 1)"
 if [ "$RC" -eq 1 ] && [ -n "$shipped_line" ]; then
   gate_pass "invariants-negative — planted dormant shipped capability is caught: ${shipped_line#FAIL }"
 else
   gate_fail "invariants-negative — planted dormant shipped capability was not caught (exit $RC); see $OUT"
 fi
 
-# 4. --gate g2 mode fails when G2 clauses are still dormant, while --gate g1 passes when G1 is all live (fa-j6ue).
+# 4. --gate g2 names the G2 clause made dormant above, while --gate g1 passes when G1 is all live (fa-j6ue).
 OUT="$WORK/gate-g1.transcript"
 bash "$CHECK" --gate g1 "$REGISTRY" "$TRANSCRIPT" >"$OUT" 2>"$WORK/gate-g1.stderr"
 RC=$?
@@ -96,9 +105,9 @@ else
 fi
 
 OUT="$WORK/gate-g2.transcript"
-bash "$CHECK" --gate g2 "$REGISTRY" "$TRANSCRIPT" >"$OUT" 2>"$WORK/gate-g2.stderr"
+bash "$CHECK" --gate g2 "$WORK/dormant.toml" "$TRANSCRIPT" >"$OUT" 2>"$WORK/gate-g2.stderr"
 RC=$?
-g2_line="$(grep '^FAIL gate G2 blocked by ' "$OUT" | head -n 1)"
+g2_line="$(grep '^FAIL gate G2 blocked by FA-INV-11\.core ' "$OUT" | head -n 1)"
 if [ "$RC" -eq 1 ] && [ -n "$g2_line" ]; then
   gate_pass "invariants-negative — --gate g2 catches dormant G2 blockers: ${g2_line#FAIL }"
 else
