@@ -6,6 +6,8 @@
 //!          ‖ manifest ‖ bytes(TransparencyCheckpoint) ‖ completeness proof
 //!          ‖ list(entry) ‖ list(balance)
 //!          ‖ [format 1.1/1.2: list(bytes(approval record)) ‖ list(key leaf)]
+//!          ‖ [format 1.6: 1.5's sections, then list(withheld document_oid [32]),
+//!             strictly ascending ‖ list(recording leaf)]
 //!          ‖ bytes(manifest_md)
 //! manifest = book_id [16] ‖ branch_id [16] ‖ through_seq u64 ‖ leaf_count u64
 //!          ‖ checkpoint_oid [32]
@@ -24,6 +26,9 @@
 //! stub     = doc_commit [32] ‖ kind u8 ‖ length u64 ‖ chunk_root [32]
 //!            ‖ opt(bytes(document)), strictly ascending by doc_commit
 //! balance  = bytes(fold_domain) ‖ fold_version u16 ‖ bytes(BalanceProof)
+//! recording leaf = leaf_index u64 ‖ bytes(LeafEnvelope) ‖ list([32] accumulator path)
+//!            ‖ proposal_len u32 ‖ bytes(record), strictly ascending by
+//!            leaf_index, never a leaf that is also an entry of the bundle
 //!
 //! bundle_digest  = BLAKE3("fa:bundle:v1" ‖ bundle)     computed, never read from the file
 //!
@@ -41,7 +46,7 @@
 //! detached receipt, which signs the body's digest.
 //!
 //! `format_major.format_minor` is the fa-verify format the bundle targets;
-//! this verifier implements 1.0, 1.1 and 1.2 and refuses any other version
+//! this verifier implements 1.0 to 1.6 and refuses any other version
 //! before it reads further ([`BundleError::Version`]). A producer writes
 //! 1.2 exactly when an Account or Entries bundle carries a balance: its
 //! manifest declares that the balance proofs disclose ALL checkpoint
@@ -95,6 +100,11 @@
 //! findings. A receipt can bind the checkpoint prefix's retained TimeEvidence;
 //! this does not attest the physical UTC time of production. `scope_label` and `bundle_digest` are
 //! derived, not stored, so neither can disagree with what it labels.
+//!
+//! Version 1.6 adds the clock, principal, assertion and custody records an
+//! FRE 902(11) certification of the entries states facts from, and names the
+//! cited documents withheld in full. The `recording` module says what they
+//! prove and what they cannot.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,6 +115,7 @@ use crate::codec::{DecodeError, Reader, Reason};
 use crate::document::{chunk_root, commit_of};
 use crate::ed25519::{self, SignatureError};
 use crate::envelope::{KIND_ENTRY, LeafEnvelope, check_record, cited_documents};
+use crate::production::RecordingFacts;
 use crate::proof::{
     MAX_ENVELOPE_BYTES, SCOPE_SEQ_RANGE_COMPLETE, VerifyError, read_path, verify_prefix, within,
 };
@@ -117,10 +128,13 @@ pub const BUNDLE_DIGEST_DOMAIN: &[u8] = b"fa:bundle:v1";
 /// The fa-verify formats this verifier implements: 1.0, 1.1 (cited
 /// approvals), 1.2 (scoped balances' whole-prefix payload disclosure, with
 /// approval/key sections whether or not the selected entries cite any), 1.3
-/// (per-entry `fa:closure:v1` provenance closures; bead `fa-ge0y`), and 1.4
+/// (per-entry `fa:closure:v1` provenance closures; bead `fa-ge0y`), 1.4
 /// (signed connector transcript proofs on document stubs + WitnessPolicy
-/// inclusion leaves; bead `fa-r8zg.25`), and 1.5 (1.4 plus the signature a
-/// document signer made on a `ThirdPartySigned` document; bead `fa-r8zg.22`).
+/// inclusion leaves; bead `fa-r8zg.25`), 1.5 (1.4 plus the signature a
+/// document signer made on a `ThirdPartySigned` document; bead `fa-r8zg.22`),
+/// and 1.6 (1.5's sections, any of them possibly empty, plus the documents
+/// withheld in full and the recording leaves behind an FRE 902(11)
+/// certification; bead `fa-r8zg.46`).
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MINOR: u16 = 0;
 pub const FORMAT_MINOR_APPROVALS: u16 = 1;
@@ -128,6 +142,7 @@ pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
 pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
 pub const FORMAT_MINOR_CONNECTOR_PROOFS: u16 = 4;
 pub const FORMAT_MINOR_SIGNER_PROOFS: u16 = 5;
+pub const FORMAT_MINOR_RECORDING_FACTS: u16 = 6;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -232,10 +247,22 @@ pub struct Summary {
     /// Format 1.3/1.4's provenance-closure section (`fa:closure:v1`); `None` in 1.0–1.2.
     pub closures: Option<ClosureSummary>,
     /// Format 1.4's signed connector provenance section (`fa:connector-attestation:v1`);
-    /// in 1.5 only when a stub carries one.
+    /// in 1.5 and 1.6 only when a stub carries one.
     pub connector_proofs: Option<ConnectorProofSummary>,
-    /// Format 1.5's document signer section (`fa:document-signature-record:v1`).
+    /// Format 1.5's document signer section (`fa:document-signature-record:v1`);
+    /// in 1.6 only when a stub carries one.
     pub signer_proofs: Option<SignerProofSummary>,
+    /// Format 1.6's recording section; `None` in every other format.
+    pub recording_records: Option<RecordingSummary>,
+}
+
+/// What a 1.6 bundle carries for an FRE 902(11) certification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordingSummary {
+    /// The clock, principal, assertion and custody records.
+    pub records: u64,
+    /// The cited documents it names as withheld in full.
+    pub withheld_documents: u64,
 }
 
 /// What a 1.1/1.2/1.3/1.4 bundle carries for its cited approvals.
@@ -328,7 +355,10 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
     let disclosure = if summary.format.1 == FORMAT_MINOR_DISCLOSURE
         || (matches!(
             summary.format.1,
-            FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+            FORMAT_MINOR_PROVENANCE
+                | FORMAT_MINOR_CONNECTOR_PROOFS
+                | FORMAT_MINOR_SIGNER_PROOFS
+                | FORMAT_MINOR_RECORDING_FACTS
         ) && scoped_balances)
     {
         format!(
@@ -356,6 +386,12 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
             s.stubs, s.policy_records
         )
     });
+    let recording_records = summary.recording_records.map_or_else(String::new, |r| {
+        format!(
+            "- Recording records: {} clock, principal, assertion and custody records behind an FRE 902(11) certification of the entries; {} cited documents named as withheld in full\n",
+            r.records, r.withheld_documents
+        )
+    });
     format!(
         "# FrankenAccounting evidence bundle\n\
          \n\
@@ -374,6 +410,7 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
          {provenance}\
          {connector_proofs}\
          {signer_proofs}\
+         {recording_records}\
          \n\
          Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
          \n\
@@ -426,7 +463,7 @@ impl fmt::Display for BundleError {
             Self::Format => write!(f, "not an `fa:bundle:v1` evidence bundle"),
             Self::Version { major, minor } => write!(
                 f,
-                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS}, {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE}, {FORMAT_MAJOR}.{FORMAT_MINOR_PROVENANCE}, {FORMAT_MAJOR}.{FORMAT_MINOR_CONNECTOR_PROOFS} and {FORMAT_MAJOR}.{FORMAT_MINOR_SIGNER_PROOFS} only — use a verifier that implements {major}.{minor}"
+                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS}, {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE}, {FORMAT_MAJOR}.{FORMAT_MINOR_PROVENANCE}, {FORMAT_MAJOR}.{FORMAT_MINOR_CONNECTOR_PROOFS}, {FORMAT_MAJOR}.{FORMAT_MINOR_SIGNER_PROOFS} and {FORMAT_MAJOR}.{FORMAT_MINOR_RECORDING_FACTS} only — use a verifier that implements {major}.{minor}"
             ),
             Self::Decode(e) => write!(f, "{e}"),
             Self::TrustedKey {
@@ -484,6 +521,10 @@ pub struct BundleReport {
     pub checks: Vec<BundleCheck>,
     /// Present when a receipt was supplied and verified.
     pub receipt: Option<ReceiptFacts>,
+    /// What a 1.6 bundle's records say about the recording of its entries,
+    /// present when they verified. An FRE 902(11) certification is judged
+    /// against them ([`crate::production::verify_fre_902_11_certification`]).
+    pub recording: Option<RecordingFacts>,
 }
 
 impl BundleReport {
@@ -539,8 +580,10 @@ struct Parsed<'a> {
     key_leaves: Vec<approvals::KeyLeaf<'a>>,
     /// Format 1.3/1.4: per-entry provenance closures (`fa:closure:v1`).
     closures: Vec<closures::ClosureItem>,
-    /// Format 1.4/1.5: checkpoint-included WitnessPolicy leaves (`TrustAnchorSet`).
+    /// Format 1.4 and later: checkpoint-included WitnessPolicy leaves (`TrustAnchorSet`).
     witness_policy_leaves: Vec<connector::WitnessPolicyLeaf<'a>>,
+    /// Format 1.6: what an FRE 902(11) certification states facts from.
+    recording: Option<recording::RecordingSection<'a>>,
     manifest_md: &'a [u8],
 }
 
@@ -593,7 +636,7 @@ fn read_manifest(r: &mut Reader<'_>) -> Result<Manifest, DecodeError> {
 fn read_stubs<'a>(r: &mut Reader<'a>, minor: u16) -> Result<Vec<Stub<'a>>, DecodeError> {
     let proof_fields = match minor {
         FORMAT_MINOR_CONNECTOR_PROOFS => 1,
-        FORMAT_MINOR_SIGNER_PROOFS => 2,
+        FORMAT_MINOR_SIGNER_PROOFS | FORMAT_MINOR_RECORDING_FACTS => 2,
         _ => 0,
     };
     let min_stub = 32 + 1 + 8 + 32 + 1 + proof_fields;
@@ -654,6 +697,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
                 | FORMAT_MINOR_PROVENANCE
                 | FORMAT_MINOR_CONNECTOR_PROOFS
                 | FORMAT_MINOR_SIGNER_PROOFS
+                | FORMAT_MINOR_RECORDING_FACTS
         )
     {
         return Err(BundleError::Version { major, minor });
@@ -709,7 +753,10 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
     };
     let closures = if matches!(
         minor,
-        FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+        FORMAT_MINOR_PROVENANCE
+            | FORMAT_MINOR_CONNECTOR_PROOFS
+            | FORMAT_MINOR_SIGNER_PROOFS
+            | FORMAT_MINOR_RECORDING_FACTS
     ) {
         closures::read_closures(&mut r)?
     } else {
@@ -717,11 +764,16 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
     };
     let witness_policy_leaves = if matches!(
         minor,
-        FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+        FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS | FORMAT_MINOR_RECORDING_FACTS
     ) {
         connector::read_witness_policy_leaves(&mut r)?
     } else {
         Vec::new()
+    };
+    let recording = if minor == FORMAT_MINOR_RECORDING_FACTS {
+        Some(recording::RecordingSection::read(&mut r)?)
+    } else {
+        None
     };
     let manifest_md = r.bytes(MAX_MANIFEST_MD_BYTES, "bundle.manifest_md")?;
     r.finish("bundle")?;
@@ -736,6 +788,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
         key_leaves,
         closures,
         witness_policy_leaves,
+        recording,
         manifest_md,
     })
 }
@@ -796,27 +849,32 @@ fn manifest_grade(p: &Parsed<'_>, signed: &SignedCheckpoint, summary: &Summary) 
     Grade::Pass
 }
 
-/// The in-scope leaves and their authenticated envelopes.
-fn in_scope(
-    p: &Parsed<'_>,
-    signed: &SignedCheckpoint,
-) -> Result<BTreeMap<u64, LeafEnvelope>, VerifyError> {
+/// The in-scope leaves and their authenticated envelopes; for a whole prefix
+/// also how many assertion and custody records its other leaves are.
+type InScope = (
+    BTreeMap<u64, LeafEnvelope>,
+    Option<recording::PrefixRecords>,
+);
+
+fn in_scope(p: &Parsed<'_>, signed: &SignedCheckpoint) -> Result<InScope, VerifyError> {
     let cp = &signed.checkpoint;
     match (&p.proof, &p.manifest.scope) {
         // A bundle's entries are its journal entries (kind 1): evidence
         // records are bound by their envelopes and carry no entry.
-        (ProofSection::Prefix(proof), BundleScope::Prefix) => Ok(verify_prefix(proof, cp)?
-            .envelopes
-            .into_iter()
-            .zip(0u64..)
-            .filter(|(e, _)| e.kind == KIND_ENTRY)
-            .map(|(e, i)| (i, e))
-            .collect()),
-        (ProofSection::Scope(proof), BundleScope::Account(claim)) => {
-            Ok(verify_scope(proof, signed, claim, None)?
-                .leaves
+        (ProofSection::Prefix(proof), BundleScope::Prefix) => {
+            let envelopes = verify_prefix(proof, cp)?.envelopes;
+            let records = recording::PrefixRecords::count(&envelopes);
+            let entries = envelopes
                 .into_iter()
-                .collect())
+                .zip(0u64..)
+                .filter(|(e, _)| e.kind == KIND_ENTRY)
+                .map(|(e, i)| (i, e))
+                .collect();
+            Ok((entries, Some(records)))
+        }
+        (ProofSection::Scope(proof), BundleScope::Account(claim)) => {
+            let leaves = verify_scope(proof, signed, claim, None)?.leaves;
+            Ok((leaves.into_iter().collect(), None))
         }
         (ProofSection::Members(members), BundleScope::Entries(leaves)) => {
             if members.len() != leaves.len() {
@@ -836,7 +894,7 @@ fn in_scope(
                 }
                 out.insert(*index, envelope);
             }
-            Ok(out)
+            Ok((out, None))
         }
         // The section is read by the scope's tag, so the two always agree.
         _ => Err(VerifyError::ScopeClaim),
@@ -1056,15 +1114,22 @@ pub(crate) fn verify_bundle_observing(
     }
     let p = parse(bundle)?;
     let digest = bundle_digest(bundle);
-    // 1.4 and 1.5 carry stub proofs, the witness policy and a closure section.
-    let proof_format = matches!(
-        p.format.1,
-        FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
-    );
-    let signer_format = p.format.1 == FORMAT_MINOR_SIGNER_PROOFS;
+    // 1.4 and later carry stub proofs, the witness policy and a closure section.
+    let recording_format = p.recording.is_some();
+    let proof_format = recording_format
+        || matches!(
+            p.format.1,
+            FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+        );
     let stubs = || p.entries.iter().flat_map(|e| &e.stubs);
     let connector_stubs = stubs().filter(|s| s.connector_proof.is_some()).count() as u64;
     let signer_stubs = stubs().filter(|s| s.signer_proof.is_some()).count() as u64;
+    // 1.4 must carry a connector proof and 1.5 a document signature. A later
+    // section of either format is judged only when a stub carries its proof.
+    let judge_connectors =
+        p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS || (proof_format && connector_stubs > 0);
+    let judge_signers =
+        p.format.1 == FORMAT_MINOR_SIGNER_PROOFS || (recording_format && signer_stubs > 0);
     let summary = Summary {
         format: p.format,
         entries: u64::try_from(p.entries.len()).unwrap_or(u64::MAX),
@@ -1105,15 +1170,17 @@ pub(crate) fn verify_bundle_observing(
                 .filter(|m| m.kind == closures::KIND_SUPPLEMENT)
                 .count() as u64,
         }),
-        connector_proofs: (p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS
-            || (p.format.1 == FORMAT_MINOR_SIGNER_PROOFS && connector_stubs > 0))
-            .then_some(ConnectorProofSummary {
-                stubs: connector_stubs,
-                policy_records: p.witness_policy_leaves.len() as u64,
-            }),
-        signer_proofs: (p.format.1 == FORMAT_MINOR_SIGNER_PROOFS).then_some(SignerProofSummary {
+        connector_proofs: judge_connectors.then_some(ConnectorProofSummary {
+            stubs: connector_stubs,
+            policy_records: p.witness_policy_leaves.len() as u64,
+        }),
+        signer_proofs: judge_signers.then_some(SignerProofSummary {
             stubs: signer_stubs,
             policy_records: p.witness_policy_leaves.len() as u64,
+        }),
+        recording_records: p.recording.as_ref().map(|r| RecordingSummary {
+            records: r.leaves.len() as u64,
+            withheld_documents: r.withheld.len() as u64,
         }),
     };
     let mut checks = Vec::new();
@@ -1163,7 +1230,10 @@ pub(crate) fn verify_bundle_observing(
             Some(r) => graded(r),
         },
     ));
-    let scoped = scoped.and_then(Result::ok);
+    let (scoped, prefix_records) = match scoped {
+        Some(Ok((leaves, records))) => (Some(leaves), records),
+        _ => (None, None),
+    };
 
     let entry_set = scoped.as_ref().map_or_else(
         || Grade::Unrun(SCOPE_UNRUN.to_string()),
@@ -1313,7 +1383,10 @@ pub(crate) fn verify_bundle_observing(
     if p.format.1 == FORMAT_MINOR_DISCLOSURE
         || (matches!(
             p.format.1,
-            FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+            FORMAT_MINOR_PROVENANCE
+                | FORMAT_MINOR_CONNECTOR_PROOFS
+                | FORMAT_MINOR_SIGNER_PROOFS
+                | FORMAT_MINOR_RECORDING_FACTS
         ) && scoped_balances)
     {
         let grade = if !manifest_authenticated {
@@ -1365,6 +1438,15 @@ pub(crate) fn verify_bundle_observing(
                     ""
                 },
             ))
+        } else if proof_format
+            && !(judge_connectors || judge_signers)
+            && !p.witness_policy_leaves.is_empty()
+        {
+            // Nothing else reads them, so nothing would judge them.
+            Some(format!(
+                "{} witness policy records are carried, and no document proof they are for",
+                p.witness_policy_leaves.len()
+            ))
         } else {
             None
         };
@@ -1400,9 +1482,7 @@ pub(crate) fn verify_bundle_observing(
         ));
     }
 
-    // 1.4 must carry a connector proof; 1.5 a document signature, and a
-    // connector proof only when one of its documents came from a connector.
-    if p.format.1 == FORMAT_MINOR_CONNECTOR_PROOFS || (signer_format && connector_stubs > 0) {
+    if judge_connectors {
         checks.extend(connector::connector_checks(
             &p.manifest.book_id,
             signed.as_ref(),
@@ -1411,7 +1491,7 @@ pub(crate) fn verify_bundle_observing(
             &p.witness_policy_leaves,
         ));
     }
-    if signer_format {
+    if judge_signers {
         checks.extend(signer::signer_checks(
             &p.manifest.book_id,
             signed.as_ref(),
@@ -1420,6 +1500,20 @@ pub(crate) fn verify_bundle_observing(
             &p.witness_policy_leaves,
         ));
     }
+    let recording = if let Some(section) = &p.recording {
+        let (graded, facts) = recording::recording_check(
+            signed.as_ref(),
+            scoped.as_ref(),
+            prefix_records,
+            &p.entries,
+            &record_passed,
+            section,
+        );
+        checks.push(graded);
+        facts
+    } else {
+        None
+    };
 
     let receipt = receipt.map(|bytes| receipt_grade(bytes, &digest, trusted_keys));
     if let Some(r) = &receipt {
@@ -1440,6 +1534,7 @@ pub(crate) fn verify_bundle_observing(
         summary,
         checks,
         receipt: receipt.and_then(Result::ok),
+        recording,
     })
 }
 
@@ -1489,16 +1584,16 @@ mod tests {
         assert_eq!(e, BundleError::Version { major: 2, minor: 0 });
         assert!(
             e.to_string()
-                .contains("implements 1.0, 1.1, 1.2, 1.3, 1.4 and 1.5 only"),
+                .contains("implements 1.0, 1.1, 1.2, 1.3, 1.4, 1.5 and 1.6 only"),
             "{e}"
         );
-        let mut v1_6 = v2.clone();
-        v1_6.truncate(v1_6.len() - 4);
-        v1_6.extend_from_slice(&1u16.to_le_bytes());
-        v1_6.extend_from_slice(&6u16.to_le_bytes());
+        let mut v1_7 = v2.clone();
+        v1_7.truncate(v1_7.len() - 4);
+        v1_7.extend_from_slice(&1u16.to_le_bytes());
+        v1_7.extend_from_slice(&7u16.to_le_bytes());
         assert_eq!(
-            verify_bundle(&v1_6, &[], None).unwrap_err(),
-            BundleError::Version { major: 1, minor: 6 }
+            verify_bundle(&v1_7, &[], None).unwrap_err(),
+            BundleError::Version { major: 1, minor: 7 }
         );
     }
 
@@ -1727,9 +1822,12 @@ fn connector_grade_is_checked_offline() {
 
     // Helper: build an Original entry leaf citing 1 or 2 bank statements,
     // sign a 2-leaf checkpoint over [wp_leaf, entry_leaf], and assemble a
-    // canonical format 1.4 bundle.
-    type DocCite<'a> = ([u8; 32], [u8; 32], u8, &'a [u8], Vec<u8>);
-    let build_v14_bundle = |docs: &[(&[u8], u8, Vec<u8>)]| -> Vec<u8> {
+    // canonical bundle of format 1.4, or of 1.6 with no recording records.
+    type DocCite<'a> = ([u8; 32], [u8; 32], u8, &'a [u8], Option<Vec<u8>>);
+    type DocSpec<'a> = (&'a [u8], u8, Option<Vec<u8>>);
+    let build_bundle = |minor: u16, docs: &[DocSpec<'_>]| -> Vec<u8> {
+        let recording = minor == FORMAT_MINOR_RECORDING_FACTS;
+        let proven = docs.iter().filter(|(.., proof)| proof.is_some()).count() as u64;
         // Build citations sorted by (oid, commit, role).
         let mut cites: Vec<DocCite<'_>> = docs
             .iter()
@@ -1835,7 +1933,7 @@ fn connector_grade_is_checked_offline() {
             completeness: Completeness::FilterAttested,
         };
         let summary = Summary {
-            format: (FORMAT_MAJOR, FORMAT_MINOR_CONNECTOR_PROOFS),
+            format: (FORMAT_MAJOR, minor),
             entries: 1,
             documents: stubs_sorted.len() as u64,
             inline: stubs_sorted.len() as u64,
@@ -1846,17 +1944,21 @@ fn connector_grade_is_checked_offline() {
                 key_records: 0,
             }),
             closures: None,
-            connector_proofs: Some(ConnectorProofSummary {
-                stubs: stubs_sorted.len() as u64,
+            connector_proofs: (proven > 0).then_some(ConnectorProofSummary {
+                stubs: proven,
                 policy_records: 1,
             }),
             signer_proofs: None,
+            recording_records: recording.then_some(RecordingSummary {
+                records: 0,
+                withheld_documents: 0,
+            }),
         };
 
         let mut b = Writer::default();
         b.bytes(BUNDLE_FORMAT)
             .u16(FORMAT_MAJOR)
-            .u16(FORMAT_MINOR_CONNECTOR_PROOFS)
+            .u16(minor)
             .fixed(&book_id)
             .fixed(&branch_id)
             .u64(2)
@@ -1878,16 +1980,21 @@ fn connector_grade_is_checked_offline() {
             .u32(u32::try_from(entry_prop_len).unwrap())
             .bytes(&entry_record)
             .count(stubs_sorted.len());
-        for (_, commit, kind, raw_doc, proof_bytes) in &stubs_sorted {
+        for (_, commit, kind, raw_doc, proof) in &stubs_sorted {
             let root = chunk_root(raw_doc);
             b.fixed(commit)
                 .u8(*kind)
                 .u64(raw_doc.len() as u64)
                 .fixed(&root)
                 .u8(1)
-                .bytes(raw_doc)
-                .u8(1)
-                .bytes(proof_bytes);
+                .bytes(raw_doc);
+            match proof {
+                Some(proof) => b.u8(1).bytes(proof),
+                None => b.u8(0),
+            };
+            if recording {
+                b.u8(0); // signer_proof = None
+            }
         }
         b.count(0) // balances = []
             .count(0) // approvals = []
@@ -1900,9 +2007,20 @@ fn connector_grade_is_checked_offline() {
             .count(1)
             .fixed(&h1)
             .u32(u32::try_from(wp_prop_len).unwrap())
-            .bytes(&wp_record)
-            .bytes(manifest_md(&manifest, &summary).as_bytes());
+            .bytes(&wp_record);
+        if recording {
+            b.count(0) // withheld documents = []
+                .count(0); // recording_leaves = []
+        }
+        b.bytes(manifest_md(&manifest, &summary).as_bytes());
         b.buf
+    };
+    let build_v14_bundle = |docs: &[(&[u8], u8, Vec<u8>)]| -> Vec<u8> {
+        let docs: Vec<DocSpec<'_>> = docs
+            .iter()
+            .map(|(bytes, kind, proof)| (*bytes, *kind, Some(proof.clone())))
+            .collect();
+        build_bundle(FORMAT_MINOR_CONNECTOR_PROOFS, &docs)
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -1988,6 +2106,32 @@ fn connector_grade_is_checked_offline() {
             .iter()
             .any(|c| c.check == "connector_provenance" && matches!(c.grade, Grade::Pass))
     );
+
+    // Format 1.6 judges the same proof the same way. Without a proof, nothing
+    // would judge the policy it carries, so it may carry none.
+    let recorded = |proof: Option<Vec<u8>>| {
+        let bundle = build_bundle(
+            FORMAT_MINOR_RECORDING_FACTS,
+            &[(doc_a, doc_kind_bank, proof)],
+        );
+        verify_bundle(&bundle, &[pub_pk], None).expect("parse 1.6 bundle")
+    };
+    let report = recorded(Some(ok_att.clone()));
+    assert!(report.verified(), "{:?}", report.checks);
+    assert!(report.recording.is_some());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.check == "connector_provenance" && matches!(c.grade, Grade::Pass))
+    );
+    let failed: Vec<&str> = recorded(None)
+        .checks
+        .iter()
+        .filter(|c| c.grade != Grade::Pass)
+        .map(|c| c.check)
+        .collect();
+    assert_eq!(failed, ["format"]);
 
     // Negative 1: wrong key (rogue key not in WitnessPolicy).
     let rogue_att = make_att(
@@ -2185,6 +2329,7 @@ fn connector_grade_is_checked_offline() {
 pub(crate) mod approvals;
 pub(crate) mod closures;
 pub(crate) mod connector;
+mod recording;
 pub(crate) mod signer;
 
 #[cfg(test)]

@@ -6,6 +6,8 @@
 //!          ‖ manifest ‖ bytes(TransparencyCheckpoint) ‖ completeness proof
 //!          ‖ list(entry) ‖ list(balance)
 //!          ‖ [format 1.1/1.2: list(bytes(approval record)) ‖ list(key leaf)]
+//!          ‖ [format 1.6: 1.5's sections, then list(withheld document_oid [32]),
+//!             strictly ascending ‖ list(recording leaf)]
 //!          ‖ bytes(manifest_md)
 //! manifest = book_id [16] ‖ branch_id [16] ‖ through_seq u64 ‖ leaf_count u64
 //!          ‖ checkpoint_oid [32]
@@ -26,6 +28,9 @@
 //! stub     = doc_commit [32] ‖ kind u8 ‖ length u64 ‖ chunk_root [32]
 //!            ‖ opt(bytes(document)), strictly ascending by doc_commit
 //! balance  = bytes(fold_domain) ‖ fold_version u16 ‖ bytes(BalanceProof)
+//! recording leaf = leaf_index u64 ‖ bytes(LeafEnvelope) ‖ list([32] accumulator path)
+//!            ‖ proposal_len u32 ‖ bytes(record), strictly ascending by
+//!            leaf_index, never a leaf that is also an entry of the bundle
 //!
 //! bundle_digest  = BLAKE3("fa:bundle:v1" ‖ bundle)
 //!
@@ -82,6 +87,19 @@
 //! inclusion path, ascending by leaf. In 1.2 the approval/key lists are empty
 //! when the selected entries cite no approval. Bundles with neither scoped
 //! balances nor cited approvals stay 1.0, byte for byte.
+//!
+//! Version 1.6 adds the records behind an FRE 902(11) certification of the
+//! in-scope entries: the corroborated clock records just before and just after
+//! each entry, the newest registration of each principal that posted one,
+//! every manual assertion on one, and every custody event of the documents
+//! they cite whose import receipt is a leaf. An entry of the bundle is not
+//! carried twice. The cited documents withheld in full are named, so a
+//! certification cannot leave out an entry the bundle does not say cites one,
+//! and nothing is carried for an entry that does. A bundle proves that each
+//! record it carries is in the journal. That the journal holds no nearer clock
+//! record, newer registration, further assertion or further custody event
+//! rests on the producer's signed receipt.
+//!
 //! The facade's detached receipt carries the checkpoint's authenticated
 //! TimeEvidence reference, when present. It names the observation within the
 //! covered prefix, not a newly asserted physical production timestamp; later
@@ -98,6 +116,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::checkpoint::{SignError, signer_key_id};
 use crate::journal::Journal;
+use crate::production::RecordingFacts;
 use crate::scope::{ScopeIndex, ScopeRequest};
 use crate::sign::CheckpointSigner;
 use crate::sign::ed25519::check_public_key;
@@ -123,6 +142,12 @@ pub const FORMAT_MINOR_CONNECTOR_PROOFS: u16 = 4;
 /// `ThirdPartySigned` document (`fa:document-signature-record:v1`, bead
 /// `fa-r8zg.22`). Emitted only when a stub carries one.
 pub const FORMAT_MINOR_SIGNER_PROOFS: u16 = 5;
+/// 1.5 plus, directly before `manifest_md`, the documents withheld in full
+/// and the journal records an FRE 902(11) certification of the in-scope
+/// entries states facts from (bead `fa-r8zg.46`). Emitted only when asked for:
+/// a principal's registration names its program and model, and a manual
+/// assertion carries its reason in words.
+pub const FORMAT_MINOR_RECORDING_FACTS: u16 = 6;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -185,6 +210,23 @@ pub struct BundleRequest {
 pub struct Bundle {
     pub bytes: Vec<u8>,
     pub digest: Digest,
+}
+
+impl Bundle {
+    /// Whether the bundle carries the records an FRE 902(11) certification of
+    /// its entries states facts from (format 1.6), read from its own header.
+    #[must_use]
+    pub fn carries_recording_facts(&self) -> bool {
+        let mut r = Reader::new(&self.bytes);
+        let header = (|| {
+            Ok::<_, DecodeError>((
+                r.bytes(BUNDLE_FORMAT.len(), "bundle.format")? == BUNDLE_FORMAT,
+                r.u16("bundle.format_major")?,
+                r.u16("bundle.format_minor")?,
+            ))
+        })();
+        header.is_ok_and(|header| header == (true, FORMAT_MAJOR, FORMAT_MINOR_RECORDING_FACTS))
+    }
 }
 
 /// A cited document as a bundle lists it.
@@ -279,7 +321,8 @@ impl Manifest<'_> {
     /// `approvals` is version 1.1/1.2/1.3/1.4's (records, signed records, key records).
     /// `closures` is version 1.3/1.4's (entries, total members, supplements).
     /// `connector_proofs` is version 1.4/1.5's and `signer_proofs` 1.5's (stub
-    /// proof count, witness policy leaf count).
+    /// proof count, witness policy leaf count). Version 1.6 states each of the
+    /// three only when the bundle carries it, and `recording` always.
     #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
@@ -292,6 +335,7 @@ impl Manifest<'_> {
         closures: Option<(usize, usize, usize)>,
         connector_proofs: Option<(usize, usize)>,
         signer_proofs: Option<(usize, usize)>,
+        recording: Option<&RecordingSection>,
     ) -> String {
         let (scope, label, meaning) = match self.scope {
             Scope::Prefix => (
@@ -341,6 +385,7 @@ impl Manifest<'_> {
                 FORMAT_MINOR_PROVENANCE
                     | FORMAT_MINOR_CONNECTOR_PROOFS
                     | FORMAT_MINOR_SIGNER_PROOFS
+                    | FORMAT_MINOR_RECORDING_FACTS
             ) && scoped_balances)
         {
             format!(
@@ -374,6 +419,13 @@ impl Manifest<'_> {
                 )
             }
         };
+        let recording_section = recording.map_or_else(String::new, |r| {
+            format!(
+                "- Recording records: {} clock, principal, assertion and custody records behind an FRE 902(11) certification of the entries; {} cited documents named as withheld in full\n",
+                r.leaves.len(),
+                r.withheld.len()
+            )
+        });
         format!(
             "# FrankenAccounting evidence bundle\n\
              \n\
@@ -392,6 +444,7 @@ impl Manifest<'_> {
              {provenance}\
              {connector_section}\
              {signer_section}\
+             {recording_section}\
              \n\
              Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
              \n\
@@ -909,6 +962,7 @@ pub fn assemble_with_connector_proofs(
         closures,
         connector_proofs,
         &BTreeMap::new(),
+        None,
     )
 }
 
@@ -917,6 +971,13 @@ pub fn assemble_with_connector_proofs(
 /// (`fa:document-signature-record:v1`, format 1.5, bead `fa-r8zg.22`), keyed
 /// by document commitment like `connector_proofs`. When no stub matches
 /// `signer_proofs`, formats 1.0–1.4 are emitted byte-for-byte identically.
+///
+/// With `recording_facts` the bundle is format 1.6 and also carries the
+/// records an FRE 902(11) certification of its accounting entries states
+/// facts from (bead `fa-r8zg.46`). The set holds the documents withheld in
+/// full; the bundle names those its entries cite. The certification leaves out
+/// an entry that cites one, so no record is carried for that entry. With
+/// `None`, no byte changes.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_with_provenance_proofs(
     journal: &Journal,
@@ -928,6 +989,7 @@ pub fn assemble_with_provenance_proofs(
     closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
     connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
     signer_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
+    recording_facts: Option<&BTreeSet<Oid>>,
 ) -> Outcome<Bundle> {
     let statement = journal.statement();
     if checkpoint.checkpoint.body.statement != statement {
@@ -1056,7 +1118,13 @@ pub fn assemble_with_provenance_proofs(
         (connector_stub_count > 0).then_some((connector_stub_count, wp_leaves.len()));
     let signer_counts = (signer_stub_count > 0).then_some((signer_stub_count, wp_leaves.len()));
 
-    let minor = if signer_counts.is_some() {
+    let recording = recording_facts
+        .map(|withheld| RecordingSection::of(journal, &indices, withheld))
+        .transpose()?;
+
+    let minor = if recording.is_some() {
+        FORMAT_MINOR_RECORDING_FACTS
+    } else if signer_counts.is_some() {
         FORMAT_MINOR_SIGNER_PROOFS
     } else if connector_counts.is_some() {
         FORMAT_MINOR_CONNECTOR_PROOFS
@@ -1104,14 +1172,17 @@ pub fn assemble_with_provenance_proofs(
         inline,
         balances.len(),
         approval_counts,
-        closure_counts,
+        // 1.6 always has the section, and states it only when it holds one.
+        closure_counts.filter(|(n, ..)| *n > 0 || recording.is_none()),
         connector_counts,
         signer_counts,
+        recording.as_ref(),
     );
-    let proof_format = matches!(
+    let signer_format = matches!(
         minor,
-        FORMAT_MINOR_CONNECTOR_PROOFS | FORMAT_MINOR_SIGNER_PROOFS
+        FORMAT_MINOR_SIGNER_PROOFS | FORMAT_MINOR_RECORDING_FACTS
     );
+    let proof_format = signer_format || minor == FORMAT_MINOR_CONNECTOR_PROOFS;
 
     let mut w = Writer::with_capacity(
         4096 + proof.len()
@@ -1147,7 +1218,7 @@ pub fn assemble_with_provenance_proofs(
                         w.bytes(bytes);
                     });
                 }
-                if minor == FORMAT_MINOR_SIGNER_PROOFS {
+                if signer_format {
                     w.opt(s.signer_proof.as_ref(), |w, bytes| {
                         w.bytes(bytes);
                     });
@@ -1163,25 +1234,7 @@ pub fn assemble_with_provenance_proofs(
         w.list(&records, |w, record| {
             w.bytes(record);
         });
-        let mut leaves = Vec::with_capacity(keys.len());
-        for (i, path) in &keys {
-            let leaf = journal
-                .leaves
-                .get(*i)
-                .ok_or_else(|| corrupt("a key leaf outside the prefix"))?;
-            let proposal_len = u32::try_from(leaf.proposal_len)
-                .map_err(|_| corrupt("proposal longer than u32::MAX bytes"))?;
-            leaves.push((*i as u64, leaf, path.as_slice(), proposal_len));
-        }
-        w.list(&leaves, |w, (index, leaf, path, proposal_len)| {
-            w.u64(*index)
-                .bytes(&leaf.envelope_bytes)
-                .list(path, |w, d| {
-                    w.fixed(d);
-                })
-                .u32(*proposal_len)
-                .bytes(&leaf.payload);
-        });
+        write_leaves(&mut w, journal, &keys)?;
     }
     if closure_counts.is_some() || proof_format {
         w.list(&encoded_closures, |w, (leaf_index, vid, closure)| {
@@ -1207,25 +1260,13 @@ pub fn assemble_with_provenance_proofs(
         });
     }
     if proof_format {
-        let mut leaves = Vec::with_capacity(wp_leaves.len());
-        for (i, path) in &wp_leaves {
-            let leaf = journal
-                .leaves
-                .get(*i)
-                .ok_or_else(|| corrupt("a witness policy leaf outside the prefix"))?;
-            let proposal_len = u32::try_from(leaf.proposal_len)
-                .map_err(|_| corrupt("proposal longer than u32::MAX bytes"))?;
-            leaves.push((*i as u64, leaf, path.as_slice(), proposal_len));
-        }
-        w.list(&leaves, |w, (index, leaf, path, proposal_len)| {
-            w.u64(*index)
-                .bytes(&leaf.envelope_bytes)
-                .list(path, |w, d| {
-                    w.fixed(d);
-                })
-                .u32(*proposal_len)
-                .bytes(&leaf.payload);
+        write_leaves(&mut w, journal, &wp_leaves)?;
+    }
+    if let Some(recording) = &recording {
+        w.list(&recording.withheld, |w, document| {
+            w.fixed(&document.0);
         });
+        write_leaves(&mut w, journal, &recording.leaves)?;
     }
     w.str(&markdown);
     let bytes = w.finish().map_err(encode_failed)?;
@@ -1233,6 +1274,68 @@ pub fn assemble_with_provenance_proofs(
         digest: bundle_digest(&bytes),
         bytes,
     }))
+}
+
+/// Write journal leaves the bundle carries beside its entries, each with its
+/// envelope, inclusion path and record: `leaf_index u64 ‖ bytes(LeafEnvelope)
+/// ‖ list([32] accumulator path) ‖ proposal_len u32 ‖ bytes(record)`.
+fn write_leaves(
+    w: &mut Writer,
+    journal: &Journal,
+    leaves: &[(usize, Vec<Digest>)],
+) -> Result<(), KernelError> {
+    let mut rows = Vec::with_capacity(leaves.len());
+    for (i, path) in leaves {
+        let leaf = journal
+            .leaves
+            .get(*i)
+            .ok_or_else(|| corrupt("a carried leaf outside the prefix"))?;
+        let proposal_len = u32::try_from(leaf.proposal_len)
+            .map_err(|_| corrupt("proposal longer than u32::MAX bytes"))?;
+        rows.push((*i as u64, leaf, path.as_slice(), proposal_len));
+    }
+    w.list(&rows, |w, (index, leaf, path, proposal_len)| {
+        w.u64(*index)
+            .bytes(&leaf.envelope_bytes)
+            .list(path, |w, d| {
+                w.fixed(d);
+            })
+            .u32(*proposal_len)
+            .bytes(&leaf.payload);
+    });
+    Ok(())
+}
+
+/// What format 1.6 adds to 1.5's sections (bead `fa-r8zg.46`).
+struct RecordingSection {
+    /// The documents withheld in full that the in-scope accounting entries
+    /// cite, ascending.
+    withheld: Vec<Oid>,
+    /// The leaves an FRE 902(11) certification of those entries rests on,
+    /// ascending by leaf index, with their inclusion paths.
+    leaves: Vec<(usize, Vec<Digest>)>,
+}
+
+impl RecordingSection {
+    fn of(
+        journal: &Journal,
+        in_scope: &[usize],
+        withheld: &BTreeSet<Oid>,
+    ) -> Result<Self, KernelError> {
+        let (withheld, leaves) = RecordingFacts::behind(journal, in_scope, withheld)?;
+        Ok(Self {
+            withheld: withheld.into_iter().collect(),
+            leaves: leaves
+                .into_iter()
+                .map(|i| {
+                    let path = journal
+                        .leaf_path(i)
+                        .ok_or_else(|| corrupt("inclusion path outside the tree"))?;
+                    Ok((i, path))
+                })
+                .collect::<Result<_, KernelError>>()?,
+        })
+    }
 }
 
 /// Every `WitnessPolicy` (`TrustAnchorSet`) leaf `journal` holds for `book`,

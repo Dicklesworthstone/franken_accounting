@@ -977,6 +977,7 @@ impl Book {
             connector_proofs_omitted: 0,
             signer_proofs_omitted: 0,
             signer_proofs_unretained: 0,
+            certification: None,
         };
         let signed = match self.finish_scenario_package(
             principal,

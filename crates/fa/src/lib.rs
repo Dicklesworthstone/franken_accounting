@@ -204,8 +204,8 @@ pub use bank::{
     BankStatusRequest, BankUnmatchRecorded, BankUnmatchRequest,
 };
 pub use book::{
-    ApprovalSigningRequest, Book, BookError, BookKeys, BundleExtras, DocumentStanding, Entropy,
-    Outcome, PLAN_BINDINGS, ProducedBundle, ReadScope, Replanned,
+    ApprovalSigningRequest, Book, BookError, BookKeys, BundleExtras, CertificationRequest,
+    DocumentStanding, Entropy, Outcome, PLAN_BINDINGS, ProducedBundle, ReadScope, Replanned,
 };
 pub use case_statements::{
     CaseEquityComparisonSelection, CaseEquityDisclosureComparison, CaseStatementBasis,
@@ -332,8 +332,9 @@ pub use fa_notary::checkpoint::signer_key_id;
 pub use fa_notary::code as notary_code;
 pub use fa_notary::sign::ed25519::check_public_key as check_ed25519_public_key;
 pub use fa_notary::{
-    AccumulatorVerification, BalanceRequest, BundleRequest, BundleScope, Checkpointed, LeafKinds,
-    ScopeRequest, SigningKey, Statement as AccumulatorStatement,
+    AccumulatorVerification, BalanceRequest, BundleRequest, BundleScope, Checkpointed,
+    CounselReview, Fre90211Certification, LeafKinds, ScopeRequest, SigningKey,
+    Statement as AccumulatorStatement,
 };
 pub use fa_policy::{
     BenefitInterval, Capability, DECISION_CARD_DOMAIN, DecisionCandidate, DecisionCard,

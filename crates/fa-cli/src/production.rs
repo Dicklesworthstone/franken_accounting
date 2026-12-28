@@ -23,7 +23,7 @@ use crate::json::{Json, obj, s};
 const OPEN_EXAMPLE: &str = "fa production open <matter> --bates-prefix <PREFIX> [--start <n>] [--load-file dat] [--protective-order <oid>] --json";
 const EXHIBIT_EXAMPLE: &str = "fa exhibit mark <document> --label <label> --matter <matter> --json";
 const PRODUCE_EXAMPLE: &str = "fa produce --matter <matter> --document <oid>[:pages[:designation]]... --out <new-dir> [--withhold <oid>]... [--privilege <claims.json>] [--volume VOL001] --json";
-const BUNDLE_PRODUCE_EXAMPLE: &str = "fa produce --matter <matter> --bundle [--state <oid>|latest] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] --out <new-dir> --json";
+const BUNDLE_PRODUCE_EXAMPLE: &str = "fa produce --matter <matter> --bundle [--state <oid>|latest] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] [--with-recording-facts] [--counsel <name> --reviewed-on YYYY-MM-DD] --out <new-dir> --json";
 const PRIVILEGE_EXAMPLE: &str = "--privilege claims.json: [{\"document\": \"<oid>\", \"date\": \"YYYY-MM-DD\", \"author\": \"...\", \"recipients\": [\"...\"], \"description\": \"...\", \"basis\": \"Attorney-client privilege\"}]";
 /// The designation names `--document` accepts, by tag (Appendix A).
 const DESIGNATIONS: [&str; 4] = ["none", "confidential", "aeo", "highly-confidential"];
@@ -571,6 +571,47 @@ fn parse_claims(files: &crate::cli::Files, args: &Args) -> Result<fa::PrivilegeC
     Ok(claims)
 }
 
+/// `--counsel <name> --reviewed-on <day>`: counsel's review of the FRE
+/// 902(11) certification's wording. Without it the certification says that
+/// counsel has not reviewed it.
+fn parse_counsel_review(args: &Args) -> Result<Option<fa::CounselReview>, Fail> {
+    let (reviewer, day) = match (
+        one_flag(args, "--counsel", BUNDLE_PRODUCE_EXAMPLE)?,
+        one_flag(args, "--reviewed-on", BUNDLE_PRODUCE_EXAMPLE)?,
+    ) {
+        (None, None) => return Ok(None),
+        (Some(reviewer), Some(day)) => (reviewer.trim(), day),
+        _ => {
+            return Err(usage(
+                "--counsel and --reviewed-on name one review: give both or neither",
+                BUNDLE_PRODUCE_EXAMPLE,
+            ));
+        }
+    };
+    if reviewer.is_empty()
+        || reviewer.chars().count() > 128
+        || reviewer.chars().any(char::is_control)
+    {
+        return Err(usage(
+            "--counsel is the reviewer's name, 1 to 128 characters on one line",
+            BUNDLE_PRODUCE_EXAMPLE,
+        ));
+    }
+    let reviewed_on = fa_time::DateDay::parse(day)
+        .map_err(|e| usage(format!("--reviewed-on: {e}"), BUNDLE_PRODUCE_EXAMPLE))?;
+    Ok(Some(fa::CounselReview {
+        reviewer: reviewer.to_string(),
+        reviewed_on,
+    }))
+}
+
+fn needs_bundle(flag: &str) -> Fail {
+    usage(
+        format!("{flag} is about a bundle: add --bundle"),
+        BUNDLE_PRODUCE_EXAMPLE,
+    )
+}
+
 /// `fa produce`: journal the Bates numbers, then write the volume into a
 /// new directory. The directory is refused before anything is journaled.
 /// With `--document`, the default key is the request itself; with
@@ -612,19 +653,17 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--to",
             "--entry",
             "--balance",
+            "--counsel",
+            "--reviewed-on",
         ] {
             if args.flag(flag).is_some() {
-                return Err(usage(
-                    format!("{flag} scopes a bundle: add --bundle"),
-                    BUNDLE_PRODUCE_EXAMPLE,
-                ));
+                return Err(needs_bundle(flag));
             }
         }
-        if args.switch("--inline-documents") {
-            return Err(usage(
-                "--inline-documents scopes a bundle: add --bundle",
-                BUNDLE_PRODUCE_EXAMPLE,
-            ));
+        for switch in ["--inline-documents", "--with-recording-facts"] {
+            if args.switch(switch) {
+                return Err(needs_bundle(switch));
+            }
         }
         if named.is_empty() {
             return Err(usage(
@@ -649,6 +688,7 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .unwrap_or(fa::DEFAULT_PRODUCTION_VOLUME)
         .to_string();
     let explicit_key = one_flag(args, "--key", PRODUCE_EXAMPLE)?.map(str::to_string);
+    let counsel_review = parse_counsel_review(args)?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "produce"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -708,6 +748,8 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &request,
                 &claims,
                 &volume,
+                args.switch("--with-recording-facts"),
+                counsel_review,
                 date,
                 explicit_key.as_deref().map(str::as_bytes),
             )??
@@ -732,6 +774,37 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     write_volume(
         &ctx.out, &ctx.files, &book, out, &target, &produced, &volume,
     )
+}
+
+/// The unsigned FRE 902(11) certification in the volume of a bundle that
+/// carries the records behind it.
+const CERTIFICATION_FILE: &str = "FRE902_11_CERTIFICATION.md";
+
+/// What the certification counted, and who reviewed its wording.
+fn certification_json(certification: &fa::Fre90211Certification) -> Json {
+    let c = &certification.counts;
+    let n = |count: u64| Json::Int(i128::from(count));
+    let review = certification.counsel_review.as_ref();
+    obj(vec![
+        ("file", s(CERTIFICATION_FILE)),
+        ("counsel", review.map_or(Json::Null, |r| s(&r.reviewer))),
+        (
+            "reviewed_on",
+            review.map_or(Json::Null, |r| s(r.reviewed_on.render())),
+        ),
+        ("entries", n(c.total_entries)),
+        ("withheld", n(c.privileged_withheld_entries)),
+        ("before_effective_date", n(c.delay_before_effective_date)),
+        ("within_1_day", n(c.delay_within_1_day)),
+        ("within_7_days", n(c.delay_2_to_7_days)),
+        ("within_30_days", n(c.delay_8_to_30_days)),
+        ("late", n(c.weak_late_entries)),
+        ("no_clock_evidence", n(c.no_clock_evidence)),
+        ("unknown_principal", n(c.principal_unknown_kind)),
+        ("agent_made", n(c.weak_agent_made_entries)),
+        ("asserted", n(c.weak_manual_assertion_entries)),
+        ("migrated", n(c.weak_migrated_entries)),
+    ])
 }
 
 /// Write the volume's files into the new directory `target` and emit
@@ -780,6 +853,12 @@ fn write_volume(
             "FRE902_NOTICE.md".to_string(),
             fre902.adverse_party_notice_template_md.clone().into_bytes(),
         ));
+        if let Some(certification) = &delivery.bundle.certification {
+            files.push((
+                CERTIFICATION_FILE.to_string(),
+                certification.template_md.clone().into_bytes(),
+            ));
+        }
     }
     if !volume.natives.is_empty() {
         std::fs::create_dir(target.join("NATIVES")).map_err(|e| {
@@ -854,15 +933,20 @@ fn write_volume(
         .collect();
     let bundle = volume.bundle.as_ref().map_or(Json::Null, |delivery| {
         let key = hex(&delivery.checkpoint_public_key);
+        let certification = delivery.bundle.certification.as_ref();
+        let mut verify =
+            format!("fa-verify bundle {out}/{name}.fab --key {key} --receipt {out}/{name}.receipt");
+        if certification.is_some() {
+            verify.push_str(&format!(" --certification {out}/{CERTIFICATION_FILE}"));
+        }
         obj(vec![
             ("digest", s(hex(&delivery.bundle.bundle.digest))),
             ("checkpoint", s(hex(&delivery.bundle.checkpoint.oid.0))),
             ("checkpoint_public_key", s(&key)),
+            ("verify", s(verify)),
             (
-                "verify",
-                s(format!(
-                    "fa-verify bundle {out}/{name}.fab --key {key} --receipt {out}/{name}.receipt"
-                )),
+                "certification",
+                certification.map_or(Json::Null, certification_json),
             ),
         ])
     });

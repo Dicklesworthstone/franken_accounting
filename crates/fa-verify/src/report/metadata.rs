@@ -7,6 +7,7 @@ mod cash_policy;
 mod cutoff_tests;
 pub(super) mod intercompany;
 mod stored_identity;
+pub(crate) use stored_identity::principal_metadata;
 #[cfg(test)]
 mod tests;
 
@@ -534,7 +535,7 @@ fn entry_info_with_shape<'a>(
         None
     };
     let principal_metadata_slot = principal_metadata_raw
-        .map(|body| stored_identity::principal_metadata(envelope, body, origin_source))
+        .map(|body| principal_metadata(envelope, body, origin_source).map(|g| g.slot))
         .transpose()?;
     skip_origin(&mut r)?;
     let principal = r.u128("entry.principal")?;

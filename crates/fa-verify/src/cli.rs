@@ -17,7 +17,8 @@
 //!   doc-commit   <document> --kind N [--expect H]
 //!                                                a document's public commitment from its bytes
 //!   bundle       <bundle> --key K... [--receipt R] [--account A --from D --to D]
-//!                                                an evidence bundle and optional recipient interval
+//!                [--certification C]             an evidence bundle, optional recipient interval
+//!                                                and FRE 902(11) certification
 //!   scenario     <bundle> --key K... --scenario-request Q [--receipt R] [--expect H]
 //!                                                conditional additive scenario mathematics;
 //!                                                historical admission and native markers unjudged
@@ -74,8 +75,8 @@ use aging_open_items::{
     open_items_checks, portfolio_checks, reconciliation_checks,
 };
 use bundle_ads::{
-    ExtractSelection, attestation_signatures_check, bundle_checks, extract_units, extract_verdict,
-    recipient_bundle_checkpoint, recipient_bundle_scope,
+    ExtractSelection, attestation_signatures_check, bundle_checks, certification_checks,
+    extract_units, extract_verdict, recipient_bundle_checkpoint, recipient_bundle_scope,
 };
 use procedure_checks::procedure_checks;
 use report_checks::{account_check, explanation_checks, summary_checks};
@@ -89,10 +90,11 @@ use statement_checks::{
 
 use crate::ads::{AdsFiles, AdsReport, ExtractOptions, UnitDefinitions, verify_ads_with_options};
 use crate::blake3::hex;
-use crate::bundle::{BundleReport, BundleScope, Completeness, Grade, verify_bundle};
+use crate::bundle::{BundleCheck, BundleReport, BundleScope, Completeness, Grade, verify_bundle};
 use crate::checkpoint::{CheckpointError, SignedCheckpoint, verify_checkpoint};
 use crate::document::doc_commit;
 use crate::envelope::LeafEnvelope;
+use crate::production::verify_fre_902_11_certification;
 use crate::proof::production::derivation::{PREFIX_FORMAT_V2, verify_prefix_with_status};
 use crate::proof::{Checkpoint, RecordCheck, VerifyError, verify_consistency, verify_inclusion};
 use crate::scope::{IndexDerivation, ScopeClaim, verify_scope};
@@ -147,7 +149,7 @@ commands:
                                                 the claimed checkpoint extends the trusted one
   doc-commit   <document> --kind N [--expect H] a document's public commitment from its bytes
   bundle       <bundle> --key K... [--receipt R] [--account A --from D --to D]
-               [--balance ACCOUNT:UNIT:YYYY-MM-DD] [--expect-checkpoint HEX64]
+               [--balance ACCOUNT:UNIT:YYYY-MM-DD] [--expect-checkpoint HEX64] [--certification C]
                                                 an evidence bundle (.fab) or totals-only bundle
                                                 (`fa:totals-bundle:v1`), every predicate graded;
                                                 optional account and days require an exact match
@@ -274,6 +276,11 @@ options:
                  omitting --account requests the whole chart.
   --from D --to D  an inclusive effective-day interval (days since 1970-01-01)
   --receipt R    a bundle's detached production receipt
+  --certification C  bundle: the FRE 902(11) certification that came with it. Its counts, schedule,
+                 custody table and list of weaknesses must be the ones the bundle's records give.
+                 Not judged: the matter, the wording and other text around those sections, the
+                 documents' grades, a privilege claim, the ID of an entry whose record does not
+                 determine it, and whether the journal holds further such records.
   --population-manifest FILE  external feed: compare authenticated child Workpapers, row count
                  and gross cells with the recipient's source-extract declaration.
   --reviewed-population-manifest FILE  also require the binary declaration's original intake
@@ -352,7 +359,7 @@ const COMMANDS: [&str; 17] = [
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 51] = [
+pub const VALUE_FLAGS: [&str; 52] = [
     "--state",
     "--book",
     "--branch",
@@ -404,6 +411,7 @@ pub const VALUE_FLAGS: [&str; 51] = [
     "--pin-credit",
     "--balance",
     "--filing",
+    "--certification",
 ];
 const SWITCHES: [&str; 7] = [
     "--json",
@@ -467,6 +475,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--to",
             "--expect-checkpoint",
             "--balance",
+            "--certification",
         ],
         "ads" => &[
             "--expect-turnover",
@@ -1809,7 +1818,24 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => Some(load(read, p, args.hex)?),
                 None => None,
             };
+            let certification = args
+                .one("--certification")
+                .map(|path| {
+                    String::from_utf8(load(read, path, args.hex)?).map_err(|_| {
+                        usage(
+                            format!("`{path}` is not a certification: it is not text"),
+                            "pass the FRE902_11_CERTIFICATION.md that came with the bundle",
+                        )
+                    })
+                })
+                .transpose()?;
             if is_totals_bundle(&bytes) || args.one("--balance").is_some() {
+                if certification.is_some() {
+                    return Err(usage(
+                        "a totals-only bundle holds no entries, so no certification of entries can be checked against it",
+                        "drop --certification, or name the bundle the certification came with",
+                    ));
+                }
                 if interval.is_some() {
                     return Err(usage(
                         "a totals-only bundle takes --balance <account>:<UNIT>:<YYYY-MM-DD>, not --account/--from/--to",
@@ -1955,6 +1981,9 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                     verified.as_ref().ok(),
                     expected,
                 ));
+            }
+            if let Some(certification) = &certification {
+                checks.extend(certification_checks(verified.as_ref().ok(), certification));
             }
             Ok(checks)
         }

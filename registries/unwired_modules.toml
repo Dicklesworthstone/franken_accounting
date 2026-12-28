@@ -465,66 +465,6 @@ reason = "Counted no-totals-key convenience wrapper around verify_accumulator_wi
 # ---- In-progress library halves awaiting CLI/surface wiring under their open/in_progress beads ----
 
 [[unwired_item]]
-path = "fa_notary::production::ClockBound"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) clock-bound fact struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::CounselReview"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) counsel-review metadata struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::CustodyReceiptFact"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) custody-receipt fact struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::Fre90211Certification"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) business-records certification template generator awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::Fre90211Counts"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) delay and principal counts struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::Fre90211EntryFact"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) per-entry fact struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::Fre90211WeakItem"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) weak-item finding struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::RecordedPrincipalKind"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) recorded principal kind enum awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::SourceDocumentFact"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) source-document fact struct awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
-path = "fa_notary::production::WeakItemReason"
-owner_bead = "fa-r8zg.46"
-reason = "FRE 902(11) weak-item reason enum awaiting MatterProductionPackage / fa production surface wiring."
-expires = "2027-01-21"
-
-[[unwired_item]]
 path = "fa_lantern::sample::collect_understatements"
 owner_bead = "fa-r8zg.54"
 reason = "Sequential sampling understatement collector; no command calls it: the recorded sequential evaluation lists understatements from its own result (fa-r8zg.54)."

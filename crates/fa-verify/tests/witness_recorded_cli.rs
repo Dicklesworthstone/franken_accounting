@@ -424,6 +424,7 @@ fn empty_bundle(new: &Artifact) -> Vec<u8> {
         closures: None,
         connector_proofs: None,
         signer_proofs: None,
+        recording_records: None,
     };
     let mut w = Wire::default();
     w.bytes(BUNDLE_FORMAT)

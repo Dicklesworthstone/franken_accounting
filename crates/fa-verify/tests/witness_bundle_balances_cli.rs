@@ -79,6 +79,7 @@ fn bundle(cells: &[BalanceScope]) -> Vec<u8> {
         closures: None,
         connector_proofs: None,
         signer_proofs: None,
+        recording_records: None,
     };
     let mut prefix = Vec::new();
     bytes(&mut prefix, fa_verify::proof::PREFIX_FORMAT);

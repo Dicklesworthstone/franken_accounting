@@ -375,14 +375,15 @@ pub(super) fn bundle_checks(report: &BundleReport) -> Vec<Check> {
             ("closure_supplements", n(c.supplements)),
         ]);
     }
+    if let Some(r) = report.summary.recording_records {
+        header_detail.extend([
+            ("recording_records", n(r.records)),
+            ("withheld_documents", n(r.withheld_documents)),
+        ]);
+    }
     let mut checks = vec![Check::pass("bundle", "format", header_detail)];
     for c in &report.checks {
-        let (verdict, reason) = match &c.grade {
-            Grade::Pass => (Verdict::Pass, None),
-            Grade::Fail(why) => (Verdict::Fail, Some(why.clone())),
-            Grade::Unrun(why) => (Verdict::Unrun, Some(why.clone())),
-        };
-        let mut detail = vec![("subject", s(&c.subject))];
+        let mut detail = Vec::new();
         if c.check == "payload_disclosure" {
             // These are the disclosure predicate's facts, with its own
             // pass/fail/unrun grade, not a trusted claim from the header.
@@ -412,13 +413,57 @@ pub(super) fn bundle_checks(report: &BundleReport) -> Vec<Check> {
                 ("signed_by", h(&r.signed_by)),
             ]);
         }
-        checks.push(Check {
-            name: c.check,
-            scope: c.scope,
-            verdict,
-            detail,
-            reason,
-        });
+        checks.push(graded_check(c, detail));
     }
     checks
+}
+
+/// The report line of one graded predicate: its subject, then `detail`.
+fn graded_check(c: &BundleCheck, detail: Vec<(&'static str, Json)>) -> Check {
+    let (verdict, reason) = match &c.grade {
+        Grade::Pass => (Verdict::Pass, None),
+        Grade::Fail(why) => (Verdict::Fail, Some(why.clone())),
+        Grade::Unrun(why) => (Verdict::Unrun, Some(why.clone())),
+    };
+    let mut lines = vec![("subject", s(&c.subject))];
+    lines.extend(detail);
+    Check {
+        name: c.check,
+        scope: c.scope,
+        verdict,
+        detail: lines,
+        reason,
+    }
+}
+
+/// Judge the FRE 902(11) certification that came with a bundle against the
+/// bundle's own records.
+pub(super) fn certification_checks(
+    report: Option<&BundleReport>,
+    certification: &str,
+) -> Vec<Check> {
+    let unrun = |why: &str| {
+        vec![Check {
+            name: "certification",
+            scope: "fre_902_11",
+            verdict: Verdict::Unrun,
+            detail: Vec::new(),
+            reason: Some(why.to_string()),
+        }]
+    };
+    let Some(report) = report else {
+        return unrun("the bundle has not verified");
+    };
+    if report.summary.recording_records.is_none() {
+        return unrun(
+            "the bundle does not carry the records the certification states facts from; ask the producer for one made with `--with-recording-facts`",
+        );
+    }
+    let Some(facts) = &report.recording else {
+        return unrun("the bundle's recording records have not verified");
+    };
+    verify_fre_902_11_certification(certification, &report.manifest, &report.digest, facts)
+        .iter()
+        .map(|c| graded_check(c, Vec::new()))
+        .collect()
 }

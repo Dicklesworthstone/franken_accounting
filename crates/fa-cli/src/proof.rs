@@ -1414,6 +1414,7 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             closures: args.switch("--with-closures"),
             connector_proofs: args.switch("--with-connector-proofs"),
             signer_proofs: args.switch("--with-signer-proofs"),
+            ..fa::BundleExtras::default()
         };
         book.produce_bundle_with(principal, &capability, state, &request, extras)??
     };

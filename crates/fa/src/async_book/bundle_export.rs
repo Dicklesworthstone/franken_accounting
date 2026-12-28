@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_journal::KernelError;
@@ -15,8 +15,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         fork_at: CommitSeq,
         selected_plans: &[fa_journal::PlannedIntent],
     ) -> Outcome<fa_notary::scenario::ScenarioDimensionHistory> {
-        use std::collections::BTreeSet;
-
         cx.query().checkpoint().map_err(BookError::Context)?;
         self.query(cx, |db, book| {
             let book_id = book.book_id;
@@ -508,6 +506,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
+        if let Some(Err(refusal)) = extras.certification.as_ref().map(|wanted| wanted.admit()) {
+            return Ok(Err(refusal));
+        }
         // A bundle discloses its scope's entries (every leaf of a Prefix
         // scope), so producing one also needs whole-book read authority, as
         // a proof export does: `produce` alone never discloses the journal.
@@ -680,6 +681,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             closures.as_ref(),
             &connector_proofs,
             &signer_proofs,
+            extras.certification.as_ref().map(|wanted| &wanted.withheld),
         )? {
             Ok(bundle) => bundle,
             Err(refusal) => return Ok(Err(refusal)),
@@ -694,9 +696,33 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             },
             &self.signer,
         )
-        .map_err(|e| KernelError::Corrupt(e.to_string()))?
-        .canonical_bytes()
-        .map_err(|e| KernelError::Model(e.into()))?;
+        .map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        let certification = match extras.certification {
+            None => None,
+            Some(wanted) => {
+                let entries = match fa_notary::bundle::in_scope_entry_vids(&journal, request)? {
+                    Ok(vids) => vids.into_iter().collect(),
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                Some(
+                    fa_notary::Fre90211Certification::generate(
+                        wanted.matter,
+                        &journal,
+                        Some(&entries),
+                        &bundle,
+                        &checkpoint,
+                        &receipt,
+                        &documents,
+                        &wanted.withheld,
+                        wanted.counsel_review,
+                    )
+                    .map_err(|e| KernelError::Corrupt(format!("FRE 902(11) certification: {e}")))?,
+                )
+            }
+        };
+        let receipt = receipt
+            .canonical_bytes()
+            .map_err(|e| KernelError::Model(e.into()))?;
         Ok(Ok(Some(ProducedBundle {
             bundle,
             receipt,
@@ -705,6 +731,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             connector_proofs_omitted,
             signer_proofs_omitted,
             signer_proofs_unretained,
+            certification,
         })))
     }
 
@@ -804,6 +831,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             connector_proofs_omitted: 0,
             signer_proofs_omitted: 0,
             signer_proofs_unretained: 0,
+            certification: None,
         })))
     }
 

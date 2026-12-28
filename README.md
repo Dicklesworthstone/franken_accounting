@@ -3040,16 +3040,60 @@ adds three things. First, `<VOLUME>.fab` and its signed `<VOLUME>.receipt`,
 which `fa-verify bundle` checks offline. Second, EDRM XML (`<VOLUME>.xml`)
 when the matter was opened with `--load-file edrm|both`; it binds the
 bundle's digest. Third, the FRE 902(13)/(14) declaration, verification
-procedure and notice templates over the journaled ranges.
+procedure and notice templates over the journaled ranges. With
+`--with-recording-facts` it also adds `FRE902_11_CERTIFICATION.md`, described
+below.
 
 ```bash
 fa checkpoint create --grant witness --book ./books/acme --json
 fa production open Doe-v-Acme --bates-prefix DOE --load-file both --book ./books/acme --json
-fa produce --matter Doe-v-Acme --bundle --account 1000 --from 2026-03-01 --to 2026-03-31 --out ./prod-002 --book ./books/acme --json
+fa produce --matter Doe-v-Acme --bundle --account 1000 --from 2026-03-01 --to 2026-03-31 --with-recording-facts --out ./prod-002 --book ./books/acme --json
 ```
 
-The FRE 902 package states technical predicates; admissibility is counsel's
-call. `fa exhibit mark <document> --label <label> --matter <matter>` journals
+`FRE902_11_CERTIFICATION.md` is the business-records certification of FRE
+902(11), unsigned. For each accounting entry in scope it states when the entry
+was recorded and between which clock records, how long after its effective
+date, by which kind of principal, from which documents, and with which custody
+events. It counts the entries that are late, agent-made, asserted without a
+document, migrated, or without clock evidence, and lists the weak ones. The
+three statements the rule asks of a records custodian are left blank: the tool
+makes none of them and signs nothing. An entry that cites a `--withhold`
+document is counted, not described.
+
+The page comes only with a bundle that carries the journal records behind it.
+`--with-recording-facts` puts them into the bundle (format 1.6), and a recipient
+recomputes the facts without the book:
+
+```bash
+fa-verify bundle VOL001.fab --key <checkpoint_public_key> --receipt VOL001.receipt \
+  --certification FRE902_11_CERTIFICATION.md
+```
+
+Those records name principals and the devices and e-mail messages the
+documents came from, so a production includes them only when asked. For a
+withheld document the bundle carries none of them, and names the document as
+withheld.
+
+Withholding covers the document's text, not its existence. Like every bundle,
+this one still holds each in-scope entry, with its accounts and amounts, and the
+kind, length and commitment of each document an entry cites. A bundle over the
+whole journal, made without `--account` or `--entry`, also holds the entry of
+each import run, which names the source the run's documents came from.
+
+`fa-verify` fails when a count, schedule row, custody event or listed weakness
+differs from what the records give. It does not judge the matter, the wording,
+the documents' grades, a privilege claim, or the ID of an entry whose own record
+does not determine it. The bundle proves that every record
+it carries is in the journal. It cannot prove that the journal holds no nearer
+clock record, newer registration, further assertion or further custody event;
+that rests on the producer's signed receipt.
+
+Until a lawyer has reviewed the wording, the page says "wording not reviewed by
+counsel". `--counsel <name> --reviewed-on <date>` states who reviewed it and
+when.
+
+The FRE 902 files state technical predicates and recorded facts; admissibility
+is counsel's call. `fa exhibit mark <document> --label <label> --matter <matter>` journals
 an `ExhibitMarked` attestation binding an exhibit label to a document in the
 open matter.
 

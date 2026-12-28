@@ -1156,6 +1156,280 @@ fn a_bundle_production_numbers_the_cited_documents_and_delivers_the_bundle_edrm_
     assert_eq!(head(&f.book), after);
 }
 
+/// This host's UTC day, as `fa sweep now` reads it.
+fn today() -> fa_time::DateDay {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970");
+    fa_time::DateDay(i32::try_from(since.as_secs() / 86_400).expect("a day"))
+}
+
+/// The number `row` states in the certification's table of counts, if the
+/// table has the row.
+fn count(certification: &str, row: &str) -> Option<u64> {
+    let start = format!("| {row} | ");
+    certification
+        .lines()
+        .find_map(|line| line.strip_prefix(&start))?
+        .trim_end_matches(" |")
+        .parse()
+        .ok()
+}
+
+/// fa-r8zg.46: a volume holds the unsigned FRE 902(11) certification, and an
+/// outsider with the volume alone recomputes it: `fa-verify` runs the printed
+/// command in a folder without the book. One changed count does not pass. A
+/// production without the records has no such page.
+#[test]
+fn a_bundle_production_certifies_when_its_records_were_made_and_an_outsider_recomputes_it() {
+    let f = Fixture::new();
+    let chart = f.dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"},{"code":"6100","name":"Fees","type":"Expense","unit":"USD"}]}"#,
+    )
+    .expect("chart");
+    ok(
+        &f.book,
+        &["chart", "import", chart.to_str().expect("utf-8")],
+    );
+    let today = today();
+    ok(&f.book, &["period", "create", "--fiscal-year", "2026"]);
+    if today.year() != 2026 {
+        let year = today.year().to_string();
+        ok(&f.book, &["period", "create", "--fiscal-year", &year]);
+    }
+    let month = format!("FY{}-P{:02}", today.year(), today.month());
+    for period in ["FY2026-P03", month.as_str()] {
+        ok(&f.book, &["period", "open", period]);
+    }
+    ok(
+        &f.book,
+        &[
+            "principal",
+            "register",
+            "--name",
+            "bot",
+            "--kind",
+            "agent",
+            "--program",
+            "fa-bot",
+            "--model-family",
+            "claude-4",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    let lease = f.document("lease.txt", "OFFICE LEASE, MARCH RENT", "Invoice");
+    let fee = f.document("fee.txt", "BANK FEE ADVICE", "Invoice");
+    let memo = f.document("memo.txt", "COUNSEL ON THE FEE DISPUTE", "Invoice");
+    let post = |key: &str, date: &str, account: &str, amount: &str, document: &str, by: &[&str]| {
+        let intent = f.dir.join(format!("{key}.json"));
+        std::fs::write(
+            &intent,
+            format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{account}","amount":"{amount}"}},{{"side":"credit","account":"1000","amount":"{amount}"}}]}}"#
+            ),
+        )
+        .expect("intent");
+        let mut args = vec![
+            "post",
+            "--intent",
+            intent.to_str().expect("utf-8"),
+            "--evidence",
+            document,
+        ];
+        args.extend(by);
+        text(data(&ok(&f.book, &args)), "vid").to_string()
+    };
+    let day = today.render();
+    let late = post("rent", "2026-03-15", "6000", "100.00 USD", &lease, &[]);
+    let by_agent = post("fee", &day, "6100", "7.00 USD", &fee, &["--as", "bot"]);
+    let privileged = post("advice", &day, "6100", "900.00 USD", &memo, &[]);
+    // The host's clock, recorded after the three entries.
+    ok(&f.book, &["sweep", "now"]);
+    ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    ok(
+        &f.book,
+        &["production", "open", "M-C", "--bates-prefix", "MC"],
+    );
+    let claims = f.dir.join("claims.json");
+    std::fs::write(
+        &claims,
+        format!(
+            r#"[{{"document": "{memo}", "date": "2026-12-01", "author": "Outside Counsel", "description": "Legal advice", "basis": "Attorney-client privilege"}}]"#
+        ),
+    )
+    .expect("claims");
+    let claims = claims.display().to_string();
+    let produce = |out: &str, more: &[&str]| {
+        let mut args = vec![
+            "produce",
+            "--matter",
+            "M-C",
+            "--bundle",
+            "--withhold",
+            &memo,
+            "--privilege",
+            &claims,
+            "--out",
+            out,
+        ];
+        args.extend(more);
+        run(&f.book, &args)
+    };
+
+    // A review is a person and a day, it is about a certification, and that
+    // is made with a bundle. A `<` in the page could hide the facts below it.
+    let before = head(&f.book);
+    for more in [
+        vec!["--counsel", "R. Alvarez"],
+        vec!["--reviewed-on", "2026-12-01"],
+        vec!["--counsel", "R. Alvarez", "--reviewed-on", "last week"],
+        vec!["--counsel", " ", "--reviewed-on", "2026-12-01"],
+        vec!["--counsel", "<!-- R", "--reviewed-on", "2026-12-01"],
+    ] {
+        let mut args = vec!["--with-recording-facts"];
+        args.extend(more);
+        let (status, output) = produce(&f.path("refused"), &args);
+        assert_eq!(status, 2, "{args:?}: {}", output.render());
+    }
+    let (status, output) = produce(
+        &f.path("refused"),
+        &["--counsel", "R. Alvarez", "--reviewed-on", "2026-12-01"],
+    );
+    assert_eq!(status, 2, "{}", output.render());
+    assert!(
+        output.render().contains("add --with-recording-facts"),
+        "{}",
+        output.render()
+    );
+    for more in [
+        vec!["--with-recording-facts"],
+        vec!["--counsel", "R. Alvarez", "--reviewed-on", "2026-12-01"],
+    ] {
+        let refused = f.path("refused");
+        let mut args = vec!["produce", "--matter", "M-C", "--document", &lease];
+        args.extend(["--out", refused.as_str()]);
+        args.extend(more);
+        let (status, output) = run(&f.book, &args);
+        assert_eq!(status, 2, "{}", output.render());
+        assert!(output.render().contains("--bundle"), "{}", output.render());
+    }
+    assert_eq!(head(&f.book), before, "no refused production journaled");
+    assert!(!Path::new(&f.path("refused")).exists());
+
+    let out = f.path("certified");
+    let (status, produced) = produce(
+        &out,
+        &[
+            "--with-recording-facts",
+            "--counsel",
+            "R. Alvarez",
+            "--reviewed-on",
+            "2026-12-01",
+        ],
+    );
+    assert_eq!(status, 0, "{}", produced.render());
+    let bundle = data(&produced).get("bundle").expect("bundle");
+    let stated = bundle.get("certification").expect("certification");
+    assert_eq!(text(stated, "file"), "FRE902_11_CERTIFICATION.md");
+    assert_eq!(text(stated, "counsel"), "R. Alvarez");
+    assert_eq!(text(stated, "reviewed_on"), "2026-12-01");
+    let certification =
+        std::fs::read_to_string(format!("{out}/FRE902_11_CERTIFICATION.md")).expect("template");
+    for (field, row, expected) in [
+        ("entries", "Total in-scope entries", 3),
+        ("withheld", "Privileged entries withheld", 1),
+        ("before_effective_date", "Recorded before effective date", 0),
+        ("within_1_day", "Recorded within 1 day of effective date", 1),
+        ("late", "Recorded more than 30 days after effective date", 1),
+        ("no_clock_evidence", "No clock evidence (delay unknown)", 0),
+        ("unknown_principal", "Principal kind: unknown kind", 1),
+        ("agent_made", "Weak items: agent-made", 1),
+        ("asserted", "Weak items: manual assertion", 0),
+    ] {
+        assert_eq!(
+            stated.get(field),
+            Some(&Json::Int(i128::from(expected))),
+            "{field}: {}",
+            stated.render()
+        );
+        assert_eq!(
+            count(&certification, row),
+            Some(expected),
+            "{row}:\n{certification}"
+        );
+    }
+    assert!(certification.contains("reviewed by R. Alvarez on 2026-12-01"));
+    assert!(certification.contains("Signature: `____"), "never signed");
+    assert!(certification.contains(&late) && certification.contains(&by_agent));
+    assert!(
+        !certification.contains(&privileged),
+        "an entry that cites a withheld document is counted, not described"
+    );
+
+    // The recipient: three files in a folder of their own, and the command
+    // the production printed.
+    let outside = f.dir.join("outside");
+    std::fs::create_dir(&outside).expect("the recipient's folder");
+    for name in ["VOL001.fab", "VOL001.receipt", "FRE902_11_CERTIFICATION.md"] {
+        std::fs::copy(format!("{out}/{name}"), outside.join(name)).expect("deliver");
+    }
+    let printed = text(bundle, "verify").replace(&format!("{out}/"), "");
+    let words: Vec<&str> = printed.split_whitespace().collect();
+    assert_eq!(words[0], "fa-verify");
+    assert_eq!(
+        words[words.len() - 2..],
+        ["--certification", "FRE902_11_CERTIFICATION.md"]
+    );
+    let check = |args: &[&str], expected: i32| {
+        let result = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+            .current_dir(&outside)
+            .env_clear()
+            .args(args)
+            .arg("--json")
+            .output()
+            .expect("run fa-verify");
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+        String::from_utf8(result.stdout).expect("utf-8")
+    };
+    let verified = check(&words[1..], 0);
+    for name in ["identity", "withheld", "counts", "schedule", "custody"] {
+        let name = format!("certification_{name}");
+        assert!(verified.contains(&name), "{name}: {verified}");
+    }
+    let altered = certification.replace(
+        "| Weak items: agent-made | 1 |",
+        "| Weak items: agent-made | 0 |",
+    );
+    assert_ne!(altered, certification);
+    std::fs::write(outside.join("altered.md"), &altered).expect("alter");
+    let mut against_altered = words[1..].to_vec();
+    *against_altered.last_mut().expect("the certification") = "altered.md";
+    check(&against_altered, 8);
+
+    // Without the switch there is no certification, and fa-verify passes none
+    // against a bundle that lacks the records.
+    let plain_out = f.path("plain");
+    let (status, plain) = produce(&plain_out, &[]);
+    assert_eq!(status, 0, "{}", plain.render());
+    let bundle = data(&plain).get("bundle").expect("bundle");
+    assert_eq!(bundle.get("certification"), Some(&Json::Null));
+    assert!(!text(bundle, "verify").contains("--certification"));
+    assert!(!Path::new(&format!("{plain_out}/FRE902_11_CERTIFICATION.md")).exists());
+    std::fs::copy(format!("{plain_out}/VOL001.fab"), outside.join("plain.fab")).expect("deliver");
+    let key = text(bundle, "checkpoint_public_key");
+    let without = ["bundle", "plain.fab", "--key", key];
+    check(&without, 0);
+    let mut asked = without.to_vec();
+    asked.extend(["--certification", "FRE902_11_CERTIFICATION.md"]);
+    let unjudged = check(&asked, 8);
+    assert!(unjudged.contains("--with-recording-facts"), "{unjudged}");
+}
+
 #[test]
 fn exhibit_mark_journals_attestation() {
     let f = Fixture::new();

@@ -95,13 +95,23 @@ pub(super) fn bank_self_confirmation(book: &[u8; 16], body: &[u8]) -> Result<u12
     ))
 }
 
-/// The slot of a principal-metadata generation (`SchemaChange` kind 29), from
-/// its canonical `fa:principal:v1` body.
-pub(super) fn principal_metadata(
+/// One journaled generation of a principal's metadata.
+pub(crate) struct PrincipalGeneration {
+    pub principal: u128,
+    /// 1 human, 2 service, 3 agent.
+    pub kind: u8,
+    pub generation: u32,
+    /// The vertex that stores the control entry.
+    pub(super) slot: u128,
+}
+
+/// A principal-metadata generation (`SchemaChange` kind 29), from its
+/// canonical `fa:principal:v1` body.
+pub(crate) fn principal_metadata(
     envelope: &LeafEnvelope,
     body: &[u8],
     origin: &[u8],
-) -> Result<u128, ReportError> {
+) -> Result<PrincipalGeneration, ReportError> {
     let malformed = |why: &str| {
         failed(
             "schema_history",
@@ -117,7 +127,8 @@ pub(super) fn principal_metadata(
     }
     let book = r.fixed::<16>("principal.book_id")?;
     let principal = r.u128("principal.vid")?;
-    if !(1..=3).contains(&r.u8("principal.kind")?) {
+    let kind = r.u8("principal.kind")?;
+    if !(1..=3).contains(&kind) {
         return Err(malformed("unknown principal kind"));
     }
     text(&mut r, 256, "principal.display_name")?;
@@ -143,10 +154,15 @@ pub(super) fn principal_metadata(
     {
         return Err(malformed("unrelated book or control origin"));
     }
-    Ok(slot(
-        b"fa:vid:principal-gen:v1",
-        &[&book, &principal.to_le_bytes(), &generation.to_le_bytes()],
-    ))
+    Ok(PrincipalGeneration {
+        principal,
+        kind,
+        generation,
+        slot: slot(
+            b"fa:vid:principal-gen:v1",
+            &[&book, &principal.to_le_bytes(), &generation.to_le_bytes()],
+        ),
+    })
 }
 
 /// The derived identity of a control entry, or `None` for one stored at its

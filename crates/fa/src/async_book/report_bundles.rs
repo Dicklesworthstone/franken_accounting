@@ -1562,6 +1562,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             connector_proofs_omitted: 0,
             signer_proofs_omitted: 0,
             signer_proofs_unretained: 0,
+            certification: None,
         })))
     }
 }

@@ -536,7 +536,7 @@ pub(crate) mod test_support {
         assert!(orig_report.verified(), "base v1.1 fixture must verify");
         let p = parse(original).unwrap();
         let signed = verify_checkpoint(p.checkpoint, &[key]).unwrap();
-        let scoped = super::super::in_scope(&p, &signed).unwrap();
+        let (scoped, _) = super::super::in_scope(&p, &signed).unwrap();
 
         let mut approval_map: BTreeMap<u128, ApprovalRecord> = BTreeMap::new();
         for raw in &p.approvals {

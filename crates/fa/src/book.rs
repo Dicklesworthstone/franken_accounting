@@ -9,6 +9,7 @@
 //! plus the key file the operator keeps: three 64-hex lines, mode 0600.
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asupersync::fs::{OpenOptions, UnixVfs, Vfs};
@@ -939,11 +940,27 @@ pub struct ProducedBundle {
     /// book kept (graded before it retained them, fa-r8zg.22). No bundle can
     /// prove who signed these, whatever extras are asked for.
     pub signer_proofs_unretained: usize,
+    /// The unsigned FRE 902(11) certification of its entries, when
+    /// [`BundleExtras::certification`] asked for one.
+    pub certification: Option<fa_notary::Fre90211Certification>,
+}
+
+/// The FRE 902(11) certification to make with a bundle (plan §13.4, bead
+/// `fa-r8zg.46`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificationRequest {
+    pub matter: String,
+    /// The documents withheld in full. An entry that cites one is counted
+    /// and left out of the certification's schedule.
+    pub withheld: BTreeSet<fa_model::Oid>,
+    /// Counsel's review of the certification's wording. Without one it says
+    /// that counsel has not reviewed it.
+    pub counsel_review: Option<fa_notary::CounselReview>,
 }
 
 /// What an evidence bundle carries only when asked, because its recipient
-/// would learn more than the bundle's scope says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// would learn more than the bundle's scope says, and what is made with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleExtras {
     /// Each in-scope entry's `ProvenanceClosure` as known at the
     /// checkpoint's `through_seq` (`fa:closure:v1`, format 1.3; plan §9.2,
@@ -960,6 +977,14 @@ pub struct BundleExtras {
     /// witness policy it is checked against names every enrolled signer's
     /// and connector's.
     pub signer_proofs: bool,
+    /// An FRE 902(11) certification of the in-scope entries, returned beside
+    /// the bundle. The bundle then carries the clock, principal, assertion and
+    /// custody records it states facts from (format 1.6, bead `fa-r8zg.46`),
+    /// so that `fa-verify` can recompute it. They name principals, and the
+    /// devices and messages the cited documents came from. None is carried
+    /// for an entry that cites a document [`CertificationRequest::withheld`]
+    /// names; the bundle names that document.
+    pub certification: Option<CertificationRequest>,
 }
 
 /// A stale plan's intent rehearsed again at the current head

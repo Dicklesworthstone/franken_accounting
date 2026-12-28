@@ -13,7 +13,8 @@ use fa_journal::attestation::{AttestationClaim, Subject};
 use fa_journal::custody::CustodyBody;
 use fa_journal::{DocumentRead, KernelError, Produced, ProductionView, RedactedView};
 use fa_model::{
-    ControlPayload, DecodeError, EncodeError, EntryClass, EntryOrigin, Oid, Reader, Writer,
+    ControlPayload, DecodeError, EncodeError, Entry, EntryClass, EntryOrigin, IntakeSource, Oid,
+    Reader, Writer,
 };
 use fa_time::DateDay;
 use fgdb_crypto::Hasher;
@@ -294,9 +295,12 @@ pub struct PrivilegeLog {
 }
 
 /// A Markdown table cell: a `|` would end the cell and a line break the row,
-/// shifting every later column of the log under another header.
+/// shifting every later column of the log under another header, and a `<`
+/// could open an element that hides the rest of the page.
 fn table_cell(text: &str) -> String {
-    text.replace('|', "/").replace(['\n', '\r'], " ")
+    text.replace('|', "/")
+        .replace(['\n', '\r'], " ")
+        .replace('<', "&lt;")
 }
 
 impl PrivilegeLog {
@@ -607,14 +611,14 @@ impl Fre902Package {
         let verification_procedure_md = format!(
             "# Independent Offline Hash-Verification Procedure (`fa-verify`)\n\
              \n\
-             Any party or examiner can verify the produced `.fab` bundle and `.far` receipt offline\n\
+             Any party or examiner can verify the produced `.fab` bundle and `.receipt` file offline\n\
              using the dependency-free `fa-verify` binary without access to the originating database:\n\
              \n\
-             1. **Verify the `.fab` bundle and `.far` production receipt:**\n\
+             1. **Verify the `.fab` bundle and its `.receipt` (the production receipt):**\n\
                 ```sh\n\
                 fa-verify bundle <bundle.fab> \\\n\
                   --key {signer_public_key_hex} \\\n\
-                  --receipt <receipt.far> \\\n\
+                  --receipt <bundle.receipt> \\\n\
                   --json\n\
                 ```\n\
              2. **Expected Technical Predicates Checked by `fa-verify`:**\n\
@@ -630,7 +634,11 @@ impl Fre902Package {
                 ```sh\n\
                 fa-verify doc-commit <native file> --kind <kind> --expect <BLAKE3 commitment> --json\n\
                 ```\n\
-                A file that does not match exits `8`.\n"
+                A file that does not match exits `8`.\n\
+             4. **The business-records certification template** (`FRE902_11_CERTIFICATION.md`), when the\n\
+                volume has one, is checked by adding `--certification` and its path to the command in step 1.\n\
+                `fa-verify` then recomputes its counts, schedule, custody events and list of weaknesses from the\n\
+                bundle, and exits `8` when one differs. The template names what that check does not cover.\n"
         );
 
         let adverse_party_notice_template_md = format!(
@@ -645,8 +653,8 @@ impl Fre902Package {
              \n\
              Please take notice that `[PRODUCING PARTY]` intends to offer the electronic accounting\n\
              records contained in evidence bundle `{bundle_digest_hex}` (and the accompanying technical\n\
-             declaration) into evidence. Copies of the `.fab` bundle, the detached `.far` production\n\
-             receipt, the discovery load files, and the standalone `fa-verify` verification procedure\n\
+             declaration) into evidence. Copies of the `.fab` bundle, its detached production\n\
+             `.receipt`, the discovery load files, and the standalone `fa-verify` verification procedure\n\
              are provided herewith for inspection and independent cryptographic verification.\n"
         );
 
@@ -708,14 +716,14 @@ pub struct CounselReview {
     pub reviewed_on: DateDay,
 }
 
-/// A journaled `TimeTick` bounding when an entry was recorded.
+/// A journaled `TimeTick`, corroborated by its source's monotonic clock, that
+/// bounds when an entry was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockBound {
     pub tick_vid: VId,
     pub commit_seq: CommitSeq,
     pub observed_utc_ns: u64,
     pub observed_day: DateDay,
-    pub monotonic_ok: bool,
 }
 
 /// A custody receipt or transfer record associated with a cited document.
@@ -773,10 +781,12 @@ impl WeakItemReason {
                 claimed_recorded_at_ns,
             } => match claimed_recorded_at_ns {
                 Some(ns) => format!(
-                    "migrated from `{source_system}` (original recording time {ns} ns is claimed only)"
+                    "migrated from `{}` (original recording time {ns} ns is claimed only)",
+                    table_cell(source_system)
                 ),
                 None => format!(
-                    "migrated from `{source_system}` (original recording time not supplied; claimed migration provenance only)"
+                    "migrated from `{}` (original recording time not supplied; claimed migration provenance only)",
+                    table_cell(source_system)
                 ),
             },
         }
@@ -795,6 +805,9 @@ pub struct Fre90211WeakItem {
 /// Recorded facts extracted from the journal for one disclosed entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fre90211EntryFact {
+    /// The entry's leaf in the journal prefix, by which `fa-verify` finds it
+    /// in the bundle.
+    pub leaf_index: u64,
     pub entry_vid: VId,
     pub entry_class: EntryClass,
     pub effective_date: Option<DateDay>,
@@ -1007,6 +1020,219 @@ fn utc_ns_to_date_day(observed_utc_ns: u64) -> Option<DateDay> {
     i32::try_from(days).ok().map(DateDay)
 }
 
+/// A clock record with its leaf index.
+type ClockLeaf = (usize, ClockBound);
+
+/// The journal records an FRE 902(11) certification states facts from (bead
+/// `fa-r8zg.46`), each with its leaf index. The certification and the format
+/// 1.6 bundle section both select through this one index, so the bundle
+/// carries exactly the records the certification rests on.
+pub(crate) struct RecordingFacts {
+    /// Every corroborated `TimeTick`, in leaf order. The book's own clock
+    /// certificates take no other either.
+    ticks: Vec<ClockLeaf>,
+    /// Each registered principal's newest generation.
+    principals: BTreeMap<VId, (usize, u32, RecordedPrincipalKind)>,
+    /// The `ManualAssertion` attestations on each proposal, in leaf order.
+    assertions: BTreeMap<[u8; 32], Vec<(usize, u16)>>,
+    /// The custody events of each document, in leaf order, its import receipt
+    /// first. A document received before the book accumulated evidence records
+    /// has no receipt here, so its later events could not be chained to one,
+    /// and it is left out.
+    custody: BTreeMap<Oid, Vec<(usize, CustodyReceiptFact)>>,
+    /// The principals that reviewed each document, ascending.
+    reviewers: BTreeMap<Oid, BTreeSet<VId>>,
+}
+
+impl RecordingFacts {
+    /// Index `journal`, and return its entries beside it so a caller decodes
+    /// each leaf once.
+    fn of(journal: &Journal) -> Result<(Self, Vec<(usize, Entry)>), KernelError> {
+        let mut facts = Self {
+            ticks: Vec::new(),
+            principals: BTreeMap::new(),
+            assertions: BTreeMap::new(),
+            custody: BTreeMap::new(),
+            reviewers: BTreeMap::new(),
+        };
+        let mut entries = Vec::new();
+        let mut received: BTreeSet<Oid> = BTreeSet::new();
+        for (index, leaf) in journal.leaves.iter().enumerate() {
+            match leaf.record()? {
+                Record::Entry(entry) => {
+                    if let Some(ControlPayload::TimeTick {
+                        observed_utc_ns,
+                        monotonic_ok: true,
+                        ..
+                    }) = &entry.proposal.control
+                        && let Some(observed_day) = utc_ns_to_date_day(*observed_utc_ns)
+                    {
+                        facts.ticks.push((
+                            index,
+                            ClockBound {
+                                tick_vid: leaf.vid,
+                                commit_seq: leaf.envelope.commit_seq,
+                                observed_utc_ns: *observed_utc_ns,
+                                observed_day,
+                            },
+                        ));
+                    }
+                    if let Some(record) = fa_journal::principal::record_of(&entry.proposal)
+                        && facts
+                            .principals
+                            .get(&record.principal)
+                            .is_none_or(|(_, newest, _)| record.generation >= *newest)
+                    {
+                        let kind =
+                            RecordedPrincipalKind::from_policy_kind_str(record.kind.as_str());
+                        facts
+                            .principals
+                            .insert(record.principal, (index, record.generation, kind));
+                    }
+                    entries.push((index, *entry));
+                }
+                Record::Attestation(stored) => {
+                    match (&stored.attestation.claim, stored.attestation.subject) {
+                        (
+                            AttestationClaim::ManualAssertion { reason_code, .. },
+                            Subject::Proposal(digest),
+                        ) => facts
+                            .assertions
+                            .entry(digest)
+                            .or_default()
+                            .push((index, *reason_code)),
+                        (AttestationClaim::Reviewed { .. }, Subject::Document(document)) => {
+                            facts
+                                .reviewers
+                                .entry(document)
+                                .or_default()
+                                .insert(stored.attestation.principal);
+                        }
+                        _ => {}
+                    }
+                }
+                Record::Custody(event) => {
+                    if event.index == 0 {
+                        received.insert(event.document_oid);
+                    }
+                    let (kind, detail) = custody_text(&event.body);
+                    facts.custody.entry(event.document_oid).or_default().push((
+                        index,
+                        CustodyReceiptFact {
+                            event_vid: leaf.vid,
+                            document_oid: event.document_oid,
+                            commit_seq: leaf.envelope.commit_seq,
+                            kind: kind.to_string(),
+                            detail,
+                        },
+                    ));
+                }
+                Record::Supplement(_) | Record::Access(_) => {}
+            }
+        }
+        facts
+            .custody
+            .retain(|document, _| received.contains(document));
+        Ok((facts, entries))
+    }
+
+    /// The last clock record at or before `recorded`, and the first at or
+    /// after it. Leaves ascend by commit sequence, so both are found by
+    /// bisection.
+    fn clock_bounds(&self, recorded: CommitSeq) -> (Option<&ClockLeaf>, Option<&ClockLeaf>) {
+        let after = self
+            .ticks
+            .partition_point(|(_, t)| t.commit_seq <= recorded);
+        let upper = self.ticks.partition_point(|(_, t)| t.commit_seq < recorded);
+        (
+            after.checked_sub(1).and_then(|i| self.ticks.get(i)),
+            self.ticks.get(upper),
+        )
+    }
+
+    /// What a certification of the accounting entries among `in_scope` (leaf
+    /// indices) rests on: which of the `withheld` documents they cite, and the
+    /// leaves, ascending, less those already in scope. A control entry, and an
+    /// entry that cites a withheld document, are not certified and need no
+    /// leaf: no custody event of a withheld document is ever among them.
+    pub(crate) fn behind(
+        journal: &Journal,
+        in_scope: &[usize],
+        withheld: &BTreeSet<Oid>,
+    ) -> Result<(BTreeSet<Oid>, BTreeSet<usize>), KernelError> {
+        let (facts, entries) = Self::of(journal)?;
+        let in_scope: BTreeSet<usize> = in_scope.iter().copied().collect();
+        let mut withheld_cited = BTreeSet::new();
+        let mut leaves = BTreeSet::new();
+        for (index, entry) in &entries {
+            if !in_scope.contains(index) || entry.proposal.control.is_some() {
+                continue;
+            }
+            let evidence = &entry.proposal.evidence;
+            let mut cites_withheld = false;
+            for cited in evidence {
+                if withheld.contains(&cited.document_oid) {
+                    withheld_cited.insert(cited.document_oid);
+                    cites_withheld = true;
+                }
+            }
+            if cites_withheld {
+                continue;
+            }
+            let Some(leaf) = journal.leaves.get(*index) else {
+                continue;
+            };
+            let (lower, upper) = facts.clock_bounds(leaf.envelope.commit_seq);
+            leaves.extend(lower.iter().chain(&upper).map(|(i, _)| *i));
+            if let Some((i, _, _)) = facts.principals.get(&entry.proposal.principal_ref) {
+                leaves.insert(*i);
+            }
+            if let Some(assertions) = facts.assertions.get(&entry.proposal_digest) {
+                leaves.extend(assertions.iter().map(|(i, _)| *i));
+            }
+            for cited in evidence {
+                if let Some(events) = facts.custody.get(&cited.document_oid) {
+                    leaves.extend(events.iter().map(|(i, _)| *i));
+                }
+            }
+        }
+        Ok((
+            withheld_cited,
+            leaves.difference(&in_scope).copied().collect(),
+        ))
+    }
+}
+
+/// A custody event as the certification states it: its kind, and its parties.
+fn custody_text(body: &CustodyBody) -> (&'static str, String) {
+    match body {
+        CustodyBody::Receipt {
+            source,
+            received_by,
+            ..
+        } => {
+            let from = match source {
+                IntakeSource::Upload { principal } => {
+                    format!("uploaded by {:032x}", principal.0)
+                }
+                IntakeSource::Connector { name, version } => {
+                    format!("fetched by connector {name} {version}")
+                }
+                IntakeSource::Email { message_id } => format!("from e-mail message {message_id}"),
+                IntakeSource::Scan { device } => format!("scanned on {device}"),
+            };
+            (
+                "ImportReceipt",
+                format!("{from}, received by {:032x}", received_by.0),
+            )
+        }
+        CustodyBody::Transfer { from, to } => (
+            "CustodyTransfer",
+            format!("from {:032x} to {:032x}", from.0, to.0),
+        ),
+    }
+}
+
 /// FRE 902(11) / Rule 803(6) business-records certification template generated
 /// directly from journaled facts (plan §13.4, bead `fa-r8zg.46`).
 ///
@@ -1034,10 +1260,15 @@ pub struct Fre90211Certification {
 impl Fre90211Certification {
     /// Build an unsigned FRE 902(11) business-records certification template
     /// from the authenticated `journal` prefix, the produced `bundle`,
-    /// `checkpoint`, `receipt`, capability-filtered `reads`, optional explicit
-    /// `in_scope_entries` (when `None`, every non-control accounting entry in
-    /// `journal` is included), `privileged_entries` (whose content is withheld
-    /// from the template), and optional `counsel_review`.
+    /// `checkpoint`, `receipt` and capability-filtered `reads`.
+    ///
+    /// It covers the accounting entries among `in_scope_entries`, or every
+    /// accounting entry of `journal` when `None`. A control entry records what
+    /// happened to the book, not a transaction, and is never covered. An entry
+    /// that cites one of `withheld_documents` (withheld in full as privileged)
+    /// is counted and left out of the schedule. `bundle` must carry the records
+    /// the facts rest on (format 1.6): a page nobody can recompute is not
+    /// written.
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         matter_id: impl Into<String>,
@@ -1047,146 +1278,73 @@ impl Fre90211Certification {
         checkpoint: &StoredCheckpoint,
         receipt: &ProductionReceipt,
         reads: &BTreeMap<Oid, DocumentRead>,
-        privileged_entries: &BTreeSet<VId>,
+        withheld_documents: &BTreeSet<Oid>,
         counsel_review: Option<CounselReview>,
     ) -> Result<Self, ProductionError> {
         let matter_id = matter_id.into();
-        if matter_id.trim().is_empty() {
+        // The page is judged as text and read as Markdown: a `<` could open
+        // an element or comment that hides the facts below it, so the
+        // verifier takes none, and none is written.
+        if matter_id.trim().is_empty() || matter_id.contains('<') {
             return Err(ProductionError::InvalidField("matter_id"));
+        }
+        if counsel_review
+            .as_ref()
+            .is_some_and(|review| review.reviewer.contains('<'))
+        {
+            return Err(ProductionError::InvalidField("counsel_review.reviewer"));
         }
         if receipt.body.bundle_digest != bundle.digest {
             return Err(ProductionError::InvalidField(
                 "receipt bundle_digest does not match bundle",
             ));
         }
-
-        let mut clock_ticks: Vec<ClockBound> = Vec::new();
-        let mut principal_kinds: BTreeMap<VId, (u32, RecordedPrincipalKind)> = BTreeMap::new();
-        let mut manual_assertions: BTreeMap<[u8; 32], u16> = BTreeMap::new();
-        let mut document_reviewers: BTreeMap<Oid, Vec<VId>> = BTreeMap::new();
-        let mut custody_by_doc: BTreeMap<Oid, Vec<CustodyReceiptFact>> = BTreeMap::new();
-        let mut decoded_entries: Vec<(VId, CommitSeq, Option<i32>, fa_model::Entry)> = Vec::new();
-
-        for leaf in &journal.leaves {
-            let record = leaf
-                .record()
-                .map_err(|_| ProductionError::InvalidField("journal leaf decode"))?;
-            match record {
-                Record::Entry(entry) => {
-                    if let Some(ControlPayload::TimeTick {
-                        observed_utc_ns,
-                        monotonic_ok,
-                        ..
-                    }) = &entry.proposal.control
-                        && let Some(observed_day) = utc_ns_to_date_day(*observed_utc_ns)
-                    {
-                        clock_ticks.push(ClockBound {
-                            tick_vid: leaf.vid,
-                            commit_seq: leaf.envelope.commit_seq,
-                            observed_utc_ns: *observed_utc_ns,
-                            observed_day,
-                            monotonic_ok: *monotonic_ok,
-                        });
-                    }
-                    if let Some(principal_rec) = fa_journal::principal::record_of(&entry.proposal) {
-                        let kind = RecordedPrincipalKind::from_policy_kind_str(
-                            principal_rec.kind.as_str(),
-                        );
-                        let replace = principal_kinds.get(&principal_rec.principal).is_none_or(
-                            |(existing_gen, _)| principal_rec.generation >= *existing_gen,
-                        );
-                        if replace {
-                            principal_kinds
-                                .insert(principal_rec.principal, (principal_rec.generation, kind));
-                        }
-                    }
-                    decoded_entries.push((
-                        leaf.vid,
-                        leaf.envelope.commit_seq,
-                        leaf.envelope.effective_day,
-                        *entry,
-                    ));
-                }
-                Record::Attestation(stored) => {
-                    match (&stored.attestation.claim, stored.attestation.subject) {
-                        (
-                            AttestationClaim::ManualAssertion { reason_code, .. },
-                            Subject::Proposal(digest),
-                        ) => {
-                            manual_assertions.insert(digest, *reason_code);
-                        }
-                        (AttestationClaim::Reviewed { .. }, Subject::Document(doc_oid)) => {
-                            let list = document_reviewers.entry(doc_oid).or_default();
-                            if !list.contains(&stored.attestation.principal) {
-                                list.push(stored.attestation.principal);
-                                list.sort();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Record::Custody(ev) => {
-                    let (kind, detail) = match &ev.body {
-                        CustodyBody::Receipt {
-                            source,
-                            received_by,
-                            ..
-                        } => (
-                            "ImportReceipt".to_string(),
-                            format!("source={source:?} received_by={:032x}", received_by.0),
-                        ),
-                        CustodyBody::Transfer { from, to } => (
-                            "CustodyTransfer".to_string(),
-                            format!("from={:032x} to={:032x}", from.0, to.0),
-                        ),
-                    };
-                    custody_by_doc
-                        .entry(ev.document_oid)
-                        .or_default()
-                        .push(CustodyReceiptFact {
-                            event_vid: leaf.vid,
-                            document_oid: ev.document_oid,
-                            commit_seq: leaf.envelope.commit_seq,
-                            kind,
-                            detail,
-                        });
-                }
-                Record::Supplement(_) | Record::Access(_) => {}
-            }
+        if !bundle.carries_recording_facts() {
+            return Err(ProductionError::InvalidField(
+                "bundle without the records an FRE 902(11) certification rests on",
+            ));
         }
-        clock_ticks.sort_by_key(|t| (t.commit_seq, t.tick_vid));
+
+        let (facts, journal_entries) = RecordingFacts::of(journal)
+            .map_err(|_| ProductionError::InvalidField("journal leaf decode"))?;
 
         let mut counts = Fre90211Counts::default();
         let mut entries = Vec::new();
         let mut weak_items = Vec::new();
-        let mut custody_seen: BTreeSet<VId> = BTreeSet::new();
-        let mut custody_receipts = Vec::new();
+        let mut withheld_cited: BTreeSet<Oid> = BTreeSet::new();
+        let mut custody_seen: BTreeSet<Oid> = BTreeSet::new();
+        let mut custody_receipts: Vec<(usize, CustodyReceiptFact)> = Vec::new();
 
-        for (entry_vid, recorded_seq, env_day, entry) in decoded_entries {
-            let selected = match in_scope_entries {
-                Some(set) => set.contains(&entry_vid),
-                None => entry.proposal.control.is_none(),
-            };
-            if !selected {
+        for (leaf_index, entry) in journal_entries {
+            let leaf = journal
+                .leaves
+                .get(leaf_index)
+                .ok_or(ProductionError::InvalidField("journal leaf index"))?;
+            let (entry_vid, recorded_seq) = (leaf.vid, leaf.envelope.commit_seq);
+            if entry.proposal.control.is_some()
+                || in_scope_entries.is_some_and(|scope| !scope.contains(&entry_vid))
+            {
                 continue;
             }
             counts.total_entries += 1;
-            if privileged_entries.contains(&entry_vid) {
+            let withheld: Vec<Oid> = entry
+                .proposal
+                .evidence
+                .iter()
+                .map(|cited| cited.document_oid)
+                .filter(|document| withheld_documents.contains(document))
+                .collect();
+            if !withheld.is_empty() {
                 counts.privileged_withheld_entries += 1;
+                withheld_cited.extend(withheld);
                 continue;
             }
             counts.disclosed_entries += 1;
 
-            let effective_date = entry.posting_date().or_else(|| env_day.map(DateDay));
-            let lower_clock_bound = clock_ticks
-                .iter()
-                .rev()
-                .find(|t| t.commit_seq <= recorded_seq)
-                .copied();
-            let upper_clock_bound = clock_ticks
-                .iter()
-                .find(|t| t.commit_seq >= recorded_seq)
-                .copied();
+            let effective_date = leaf.envelope.effective_day.map(DateDay);
+            let (lower, upper) = facts.clock_bounds(recorded_seq);
+            let lower_clock_bound = lower.map(|(_, tick)| *tick);
+            let upper_clock_bound = upper.map(|(_, tick)| *tick);
 
             let mut weak_reasons = Vec::new();
             let delay_days = match effective_date {
@@ -1240,9 +1398,10 @@ impl Fre90211Certification {
             };
 
             let principal = entry.proposal.principal_ref;
-            let principal_kind = principal_kinds
+            let principal_kind = facts
+                .principals
                 .get(&principal)
-                .map_or(RecordedPrincipalKind::Unknown, |(_, kind)| *kind);
+                .map_or(RecordedPrincipalKind::Unknown, |(_, _, kind)| *kind);
             match principal_kind {
                 RecordedPrincipalKind::Person => counts.principal_person += 1,
                 RecordedPrincipalKind::System => counts.principal_system += 1,
@@ -1254,9 +1413,13 @@ impl Fre90211Certification {
                 RecordedPrincipalKind::Unknown => counts.principal_unknown_kind += 1,
             }
 
-            if let Some(&reason_code) = manual_assertions.get(&entry.proposal_digest) {
+            if let Some(assertions) = facts.assertions.get(&entry.proposal_digest) {
                 counts.weak_manual_assertion_entries += 1;
-                weak_reasons.push(WeakItemReason::ManualAssertion { reason_code });
+                weak_reasons.extend(assertions.iter().map(|(_, reason_code)| {
+                    WeakItemReason::ManualAssertion {
+                        reason_code: *reason_code,
+                    }
+                }));
             }
 
             if let EntryOrigin::Migration {
@@ -1280,14 +1443,13 @@ impl Fre90211Certification {
                         provenance_grade_label(doc.grade).to_string(),
                         Some(doc.retrieved_by),
                     ),
-                    Some(DocumentRead::Redacted(_)) => {
-                        (None, "RedactedView (grade withheld)".to_string(), None)
-                    }
+                    Some(DocumentRead::Redacted(_)) => (None, "RedactedView".to_string(), None),
                     None => (None, "Unproduced/Withheld".to_string(), None),
                 };
-                let reviewed_by = document_reviewers
+                let reviewed_by = facts
+                    .reviewers
                     .get(&ev_ref.document_oid)
-                    .cloned()
+                    .map(|reviewers| reviewers.iter().copied().collect())
                     .unwrap_or_default();
                 source_documents.push(SourceDocumentFact {
                     document_oid: ev_ref.document_oid,
@@ -1297,12 +1459,10 @@ impl Fre90211Certification {
                     retrieved_by,
                     reviewed_by,
                 });
-                if let Some(doc_custody) = custody_by_doc.get(&ev_ref.document_oid) {
-                    for item in doc_custody {
-                        if custody_seen.insert(item.event_vid) {
-                            custody_receipts.push(item.clone());
-                        }
-                    }
+                if let Some(events) = facts.custody.get(&ev_ref.document_oid)
+                    && custody_seen.insert(ev_ref.document_oid)
+                {
+                    custody_receipts.extend(events.iter().cloned());
                 }
             }
 
@@ -1316,6 +1476,7 @@ impl Fre90211Certification {
             }
 
             entries.push(Fre90211EntryFact {
+                leaf_index: leaf_index as u64,
                 entry_vid,
                 entry_class: entry.proposal.class,
                 effective_date,
@@ -1330,7 +1491,9 @@ impl Fre90211Certification {
                 weak_reasons,
             });
         }
-        custody_receipts.sort_by_key(|c| (c.commit_seq, c.event_vid));
+        custody_receipts.sort_by_key(|(leaf_index, _)| *leaf_index);
+        let custody_receipts: Vec<CustodyReceiptFact> =
+            custody_receipts.into_iter().map(|(_, fact)| fact).collect();
         counts.custody_receipt_count = custody_receipts.len() as u64;
 
         let stmt = &checkpoint.checkpoint.body.statement;
@@ -1356,7 +1519,7 @@ impl Fre90211Certification {
         let mut entries_table = String::new();
         if entries.is_empty() {
             entries_table.push_str(
-                "| *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* |\n",
+                "| *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* |\n",
             );
         } else {
             for e in &entries {
@@ -1388,7 +1551,8 @@ impl Fre90211Certification {
                         .join("; ")
                 };
                 entries_table.push_str(&format!(
-                    "| `{:032x}` | {} | `{}` | {} | {} | `{:032x}` ({}) | `{}` | {} |\n",
+                    "| `{}` | `{:032x}` | {} | `{}` | {} | {} | `{:032x}` ({}) | `{}` | {} |\n",
+                    e.leaf_index,
                     e.entry_vid.0,
                     eff,
                     e.recorded_seq.0,
@@ -1440,14 +1604,21 @@ impl Fre90211Certification {
         }
 
         let privileged_note = if counts.privileged_withheld_entries > 0 {
+            let documents: Vec<String> = withheld_cited
+                .iter()
+                .map(|document| format!("`{}`", hex(&document.0)))
+                .collect();
             format!(
-                "\n> **Privileged Records Withheld:** `{}` privileged entries are excluded from the schedule above; see the Privilege Log.\n",
-                counts.privileged_withheld_entries
+                "\n> **Privileged Records Withheld:** `{}` entries cite a document withheld in full and are left out of the schedule above. The Privilege Log lists each such document: {}.\n",
+                counts.privileged_withheld_entries,
+                documents.join(", "),
             )
         } else {
             String::new()
         };
 
+        // `fa-verify` compares sections 2 to 4 line by line, so they hold
+        // nothing but facts, and what a reader must know stands before them.
         let template_md = format!(
             "# Business-Records Certification Template (FRE 902(11) / Rule 803(6))\n\
              \n\
@@ -1467,7 +1638,23 @@ impl Fre90211Certification {
              - **Evidence Bundle Digest (`fa:bundle:v1`):** `{bundle_digest_hex}`\n\
              - **FRE 902(11) Counts Digest (`fa:fre-902-11-counts:v1`):** `{counts_digest_hex}`\n\
              \n\
+             `fa-verify bundle`, given the evidence bundle and this file as its `--certification`, recomputes\n\
+             sections 2, 3 and 4 from the bundle alone. Only a clock record that its source's monotonic clock\n\
+             corroborated counts as clock evidence. A custody event or a manual assertion that was recorded\n\
+             before the book accumulated evidence records is not seen: a document received then shows no\n\
+             custody event, not even a later one, and an entry whose manual assertion was recorded then is not\n\
+             counted as asserted. The check does not cover the matter, the wording, the documents' grades, the\n\
+             VID of an entry whose own record does not determine it, or whether a privilege covers a withheld\n\
+             document. Text outside sections 2 to 4 is not checked and\n\
+             may contradict them. That the journal holds no nearer clock record, newer principal registration,\n\
+             further manual assertion or further custody event than the bundle carries rests on the signed\n\
+             production receipt.\n\
+             \n\
+             Text added to this page may hold no angle bracket and no code block, since either could hide\n\
+             facts: write an e-mail address without brackets. `fa-verify` refuses a page that holds one.\n\
+             \n\
              ## 2. Recorded Fact Counts (Recomputable Offline)\n\
+             \n\
              | Metric | Count |\n\
              | :--- | ---: |\n\
              | Total in-scope entries | {} |\n\
@@ -1487,14 +1674,14 @@ impl Fre90211Certification {
              | Weak items: agent-made | {} |\n\
              | Weak items: manual assertion | {} |\n\
              | Weak items: migrated (original recording time claimed only) | {} |\n\
-             | Custody receipts covering cited documents | {} |\n\
+             | Custody events of cited documents | {} |\n\
              \n\
              ## 3. Journaled Facts Supporting Rule 803(6)\n\
              ### 3(A). Per-Entry Recording, Clock Bounds, Principal, Session, and Information Sources\n\
-             | Entry VID | Effective Date | Recorded Seq | Bounding Clock Evidence | Delay | Principal (Kind) | Session | Source Documents & Grades |\n\
-             | :--- | :--- | ---: | :--- | ---: | :--- | :--- | :--- |\n\
+             | Leaf | Entry VID | Effective Date | Recorded Seq | Bounding Clock Evidence | Delay | Principal (Kind) | Session | Source Documents & Grades |\n\
+             | ---: | :--- | :--- | ---: | :--- | ---: | :--- | :--- | :--- |\n\
              {entries_table}{privileged_note}\n\
-             ### 3(B). Custody Receipts\n\
+             ### 3(B). Custody Events\n\
              | Event VID | Document OID | Commit Seq | Event |\n\
              | :--- | :--- | ---: | :--- |\n\
              {custody_table}\n\

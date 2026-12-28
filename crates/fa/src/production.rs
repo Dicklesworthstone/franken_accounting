@@ -28,8 +28,10 @@
 //! an evidence bundle first (Appendix B `Produce`: "bundle with Bates
 //! ranges") and numbers the documents its in-scope entries cite, in journal
 //! order; its volume adds the `.fab` bundle, its signed `ProductionReceipt`,
-//! EDRM XML when the profile names it, and the FRE 902(13)/(14) package
-//! (fa-notary `Fre902Package`) over the journaled ranges.
+//! EDRM XML when the profile names it, the FRE 902(13)/(14) package
+//! (fa-notary `Fre902Package`) over the journaled ranges, and, when asked
+//! for, the unsigned FRE 902(11) certification of its entries
+//! (`Fre90211Certification`), whose facts the bundle then carries.
 //!
 //! The volume is a pure function of the journaled ranges, the documents'
 //! verified bytes, the claims and (in bundle mode) the bundle: rendering it
@@ -59,7 +61,7 @@ use fa_registry::redaction_contracts::RedactionContracts;
 use fa_time::DateDay;
 use fgdb_types::VId;
 
-use crate::{Book, BookError, Outcome, ProducedBundle};
+use crate::{Book, BookError, BundleExtras, CertificationRequest, Outcome, ProducedBundle};
 
 /// The default Opticon volume label.
 pub const DEFAULT_VOLUME: &str = "VOL001";
@@ -174,6 +176,41 @@ fn volume_label(volume: &str) -> Result<(), Refusal> {
         ));
     }
     Ok(())
+}
+
+const CERTIFICATION_LAW: &str =
+    "plan §13.4 (the FRE 902(11) certification is recomputed from its own bundle)";
+
+impl CertificationRequest {
+    /// Judge the names the page prints, from the request alone. The page is
+    /// read as Markdown and `fa-verify` takes none whose own text holds a
+    /// `<`: it could open a comment that hides the facts.
+    pub(crate) fn admit(&self) -> Result<(), Refusal> {
+        let printable = |name: &str| {
+            !name.trim().is_empty() && !name.contains('<') && !name.chars().any(char::is_control)
+        };
+        if !printable(&self.matter) {
+            return Err(usage(
+                format!(
+                    "the FRE 902(11) certification cannot name matter `{}`: the name must be one line of text without `<`",
+                    self.matter.escape_debug()
+                ),
+                CERTIFICATION_LAW,
+                "produce without --with-recording-facts, or open the matter under another name with `fa production open <matter> --bates-prefix <PREFIX>`",
+            ));
+        }
+        match &self.counsel_review {
+            Some(review) if !printable(&review.reviewer) => Err(usage(
+                format!(
+                    "the FRE 902(11) certification cannot name the reviewer `{}`: the name must be one line of text without `<`",
+                    review.reviewer.escape_debug()
+                ),
+                CERTIFICATION_LAW,
+                "give --counsel a name on one line, without `<`",
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A Bates prefix becomes part of each native file's single filename.
@@ -488,6 +525,11 @@ impl Book {
     /// default key (`None`) is the bundle's digest, a pure function of the
     /// scope and its checkpoint, so the identical production retries
     /// exactly. `Ok(None)`: the book has no such recorded state.
+    ///
+    /// With `recording_facts` the bundle comes with an unsigned FRE 902(11)
+    /// certification of its entries and carries the records that page states
+    /// facts from, which changes its digest. `counsel_review` is counsel's
+    /// review of the page's wording, and refused without the page.
     #[allow(clippy::too_many_arguments)]
     pub fn produce_bundle_volume(
         &mut self,
@@ -498,6 +540,8 @@ impl Book {
         request: &fa_notary::BundleRequest,
         claims: &PrivilegeClaims,
         volume: &str,
+        recording_facts: bool,
+        counsel_review: Option<fa_notary::CounselReview>,
         effective_date: DateDay,
         idempotency_key: Option<&[u8]>,
     ) -> Outcome<Option<(Produced, ProductionVolume)>> {
@@ -510,13 +554,30 @@ impl Book {
         if let Err(refusal) = volume_label(volume) {
             return Ok(Err(refusal));
         }
-        let Some(bundle) = (match self.produce_bundle(principal, capability, state, request)? {
-            Ok(bundle) => bundle,
-            Err(refusal) => return Ok(Err(refusal)),
-        }) else {
+        let withheld: BTreeSet<Oid> = claims.withheld.iter().copied().collect();
+        if counsel_review.is_some() && !recording_facts {
+            return Ok(Err(usage(
+                "counsel's review is about the FRE 902(11) certification, and this production makes none".into(),
+                CERTIFICATION_LAW,
+                "add --with-recording-facts to make the certification, or leave out --counsel and --reviewed-on",
+            )));
+        }
+        let extras = BundleExtras {
+            certification: recording_facts.then(|| CertificationRequest {
+                matter: matter.to_string(),
+                withheld: withheld.clone(),
+                counsel_review,
+            }),
+            ..BundleExtras::default()
+        };
+        let Some(bundle) =
+            (match self.produce_bundle_with(principal, capability, state, request, extras)? {
+                Ok(bundle) => bundle,
+                Err(refusal) => return Ok(Err(refusal)),
+            })
+        else {
             return Ok(Ok(None));
         };
-        let withheld: BTreeSet<Oid> = claims.withheld.iter().copied().collect();
         if request.inline_documents && bundle.documents.iter().any(|d| withheld.contains(d)) {
             return Ok(Err(claim_refusal(
                 "--inline-documents would put a withheld document's bytes in the bundle".into(),

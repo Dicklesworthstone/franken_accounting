@@ -860,6 +860,33 @@ pub(crate) fn witness_policy_control(
     }))
 }
 
+/// The two parts of an entry's proposal that say how it came to be recorded,
+/// each from its tag on (format 1.6, bead `fa-r8zg.46`). Read after
+/// [`check_record`] authenticated the payload.
+pub(crate) struct RecordingSource<'a> {
+    /// The control payload; `None` for an accounting entry.
+    pub control: Option<&'a [u8]>,
+    /// The entry's origin.
+    pub origin: &'a [u8],
+}
+
+pub(crate) fn recording_source(proposal: &[u8]) -> Result<RecordingSource<'_>, DecodeError> {
+    let mut r = Reader::new(proposal);
+    read_proposal_prefix(&mut r)?;
+    let control = if r.present("entry.control")? {
+        let control = &proposal[proposal.len() - r.remaining()..];
+        skip_control(&mut r)?;
+        Some(control)
+    } else {
+        None
+    };
+    skip_totals(&mut r)?;
+    r.bytes(MAX_FIELD_BYTES, "entry.idempotency_key")?;
+    let origin = &proposal[proposal.len() - r.remaining()..];
+    skip_origin(&mut r)?;
+    Ok(RecordingSource { control, origin })
+}
+
 /// The approvals an entry's envelope cites: `(approval vid, approved
 /// digest)`, in order.
 pub(crate) type CitedApprovals = Vec<(u128, [u8; 32])>;

@@ -2132,6 +2132,8 @@ fn production_volumes_judge_scope_and_current_authority_before_matter_reads() {
                         &prefix,
                         &claims,
                         volume,
+                        false,
+                        None,
                         day,
                         Some(b"denied-bundle-volume"),
                     )

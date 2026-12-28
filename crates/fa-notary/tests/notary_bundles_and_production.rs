@@ -2,6 +2,8 @@
 //! litigation production packages, and supplemented production tests
 //! (split from `tests/notary.rs`).
 
+use std::collections::BTreeSet;
+
 #[path = "notary/harness.rs"]
 mod harness;
 #[allow(unused_imports)]
@@ -830,7 +832,7 @@ fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
             idempotency_key: b"imp-90211".to_vec(),
             effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
             description: seal_text(&h, "import vendor invoice"),
-            documents: vec![imported_doc.clone()],
+            documents: vec![imported_doc],
         };
         let (db, book) = (&mut h.db, &h.book);
         h.runtime
@@ -842,6 +844,7 @@ fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
     let rent = h.rent;
     let utilities = h.utilities;
     let evidence = h.evidence.clone();
+    let withheld = BTreeSet::from([evidence[0].document_oid]);
     let (timely_vid, _) = post_as(
         &mut h,
         alice_id,
@@ -871,45 +874,11 @@ fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
     )
     .unwrap()
     .unwrap();
-    let bundle = h
-        .bundle(
-            &c.stored,
-            &BundleRequest {
-                scope: BundleScope::Prefix,
-                balances: Vec::new(),
-                inline_documents: false,
-            },
-        )
-        .expect("bundle");
-    let receipt = ProductionReceipt::sign(
-        ReceiptBody {
-            bundle_digest: bundle.digest,
-            producer_principal: PRINCIPAL,
-            produced_at_seq: h.db.frontier().unwrap(),
-            capability_commitment: [0x22; 32],
-            time_evidence_oid: None,
-        },
-        &h.signer,
-    )
-    .unwrap();
-
-    let mut reads = std::collections::BTreeMap::new();
-    reads.insert(imported_oid, DocumentRead::Full(imported_doc));
-    let mut privileged = std::collections::BTreeSet::new();
-    privileged.insert(privileged_vid);
-
-    let cert = fa_notary::Fre90211Certification::generate(
-        "MATTER-90211",
-        &journal,
-        None,
-        &bundle,
-        &c.checkpoint,
-        &receipt,
-        &reads,
-        &privileged,
-        None,
-    )
-    .expect("902(11) certification");
+    let (bundle, cert) = certified(&h, &journal, &c.checkpoint, BundleScope::Prefix, &withheld);
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
 
     assert_eq!(cert.counts.total_entries, 2);
     assert_eq!(cert.counts.disclosed_entries, 1);
@@ -959,6 +928,137 @@ fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
     let mut tampered = cert.counts;
     tampered.delay_within_1_day += 1;
     assert!(!cert.counts.diff(&tampered).is_empty());
+}
+
+/// A checkpoint the book's key signs over `journal`, as the notary would.
+fn signed_over(h: &Harness, journal: &Journal) -> fa_notary::StoredCheckpoint {
+    let state = AccumulatorState::of_journal(journal, None);
+    let state_oid = state_oid(&state.canonical_bytes().unwrap());
+    let checkpoint = fa_notary::TransparencyCheckpoint::sign(
+        fa_notary::checkpoint::CheckpointBody {
+            statement: journal.statement(),
+            state_oid,
+            scope_index_root: fa_notary::ScopeIndex::of(journal).root(),
+            substrate_chain_commitment: [0x5a; 32],
+            witness_policy_oid: None,
+            time_evidence_oid: None,
+            totals_index_root: None,
+        },
+        &[&h.signer],
+    )
+    .unwrap();
+    let bytes = checkpoint.canonical_bytes().unwrap();
+    fa_notary::StoredCheckpoint {
+        oid: fa_notary::checkpoint::checkpoint_oid(&bytes),
+        vid: checkpoint_vid(&state_oid),
+        checkpoint,
+        bytes,
+    }
+}
+
+/// A bundle of `scope` that carries its recording facts (format 1.6), and
+/// the FRE 902(11) certification made with it.
+fn certified(
+    h: &Harness,
+    journal: &Journal,
+    checkpoint: &fa_notary::StoredCheckpoint,
+    scope: BundleScope,
+    withheld: &BTreeSet<Oid>,
+) -> (fa_notary::Bundle, fa_notary::Fre90211Certification) {
+    certified_with_closures(h, journal, checkpoint, scope, None, withheld)
+}
+
+/// [`certified`], with each entry's provenance closure when `closures`.
+fn certified_with_closures(
+    h: &Harness,
+    journal: &Journal,
+    checkpoint: &fa_notary::StoredCheckpoint,
+    scope: BundleScope,
+    closures: Option<&std::collections::BTreeMap<VId, evidence::ProvenanceClosure>>,
+    withheld: &BTreeSet<Oid>,
+) -> (fa_notary::Bundle, fa_notary::Fre90211Certification) {
+    let request = BundleRequest {
+        scope,
+        balances: Vec::new(),
+        inline_documents: false,
+    };
+    let mut reads = std::collections::BTreeMap::new();
+    for oid in fa_notary::bundle::cited_documents(journal, &request)
+        .unwrap()
+        .unwrap()
+    {
+        let document = read_document(&h.db, &oid)
+            .unwrap()
+            .unwrap()
+            .expect("a cited document is held");
+        reads.insert(oid, DocumentRead::Full(document));
+    }
+    let bundle = fa_notary::bundle::assemble_with_provenance_proofs(
+        journal,
+        checkpoint,
+        &request,
+        &reads,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        closures,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        Some(withheld),
+    )
+    .expect("kernel")
+    .expect("bundle");
+    let receipt = ProductionReceipt::sign(
+        ReceiptBody {
+            bundle_digest: bundle.digest,
+            producer_principal: PRINCIPAL,
+            produced_at_seq: CommitSeq(journal.through_seq.0 + 1),
+            capability_commitment: [0x33; 32],
+            time_evidence_oid: None,
+        },
+        &h.signer,
+    )
+    .unwrap();
+    let entries = fa_notary::bundle::in_scope_entry_vids(journal, &request)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .collect();
+    let certification = fa_notary::Fre90211Certification::generate(
+        "MATTER-90211",
+        journal,
+        Some(&entries),
+        &bundle,
+        checkpoint,
+        &receipt,
+        &reads,
+        withheld,
+        None,
+    )
+    .expect("902(11) certification");
+    (bundle, certification)
+}
+
+/// The checks of the certification `text` against `bundle` that did not
+/// pass, for an outsider who holds only the two and the book's key.
+fn certification_failures(
+    h: &Harness,
+    bundle: &fa_notary::Bundle,
+    text: &str,
+) -> Vec<&'static str> {
+    let report =
+        fa_verify::verify_bundle(&bundle.bytes, &[h.signer.public_key()], None).expect("readable");
+    assert!(report.verified(), "{:#?}", not_passed(&report));
+    let facts = report.recording.as_ref().expect("a 1.6 bundle's facts");
+    fa_verify::production::verify_fre_902_11_certification(
+        text,
+        &report.manifest,
+        &report.digest,
+        facts,
+    )
+    .into_iter()
+    .filter(|check| check.grade != fa_verify::Grade::Pass)
+    .map(|check| check.check)
+    .collect()
 }
 
 #[test]
@@ -1106,7 +1206,7 @@ fn late_agent_made_asserted_and_migrated_entries_are_listed() {
         .map(|l| (l.vid, l.record().unwrap(), l.envelope.commit_seq))
         .collect();
     let next_seq = c.stored.state.through_seq.0 + 1;
-    let agent_vid = VId(0xA6E7_0001);
+    let agent_vid = fa_model::entry_vid(h.book.book_id, &agent_id.0.to_le_bytes(), b"w-agent");
     let agent_legs = vec![
         LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 2_200)),
         LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 2_200)),
@@ -1146,7 +1246,7 @@ fn late_agent_made_asserted_and_migrated_entries_are_listed() {
         CommitSeq(next_seq),
     ));
 
-    let migrated_vid = VId(0xB168_0002);
+    let migrated_vid = fa_model::migration_entry_vid(h.book.book_id, VId(777), b"w-migrated");
     let mig_legs = vec![
         LegPayload::simple(Side::Debit, h.utilities, Amount::new(h.usd, 8_800)),
         LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 8_800)),
@@ -1198,34 +1298,14 @@ fn late_agent_made_asserted_and_migrated_entries_are_listed() {
         records,
     )
     .unwrap();
-    let bundle = fa_notary::Bundle {
-        bytes: b"combined-90211-bundle".to_vec(),
-        digest: [0x55; 32],
-    };
-    let receipt = ProductionReceipt::sign(
-        ReceiptBody {
-            bundle_digest: bundle.digest,
-            producer_principal: PRINCIPAL,
-            produced_at_seq: CommitSeq(next_seq + 2),
-            capability_commitment: [0x33; 32],
-            time_evidence_oid: None,
-        },
-        &h.signer,
-    )
-    .unwrap();
-
-    let cert = fa_notary::Fre90211Certification::generate(
-        "MATTER-WEAK",
+    let checkpoint = signed_over(&h, &combined);
+    let (bundle, cert) = certified(
+        &h,
         &combined,
-        None,
-        &bundle,
-        &c.checkpoint,
-        &receipt,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeSet::new(),
-        None,
-    )
-    .expect("902(11) certification with weak items");
+        &checkpoint,
+        BundleScope::Prefix,
+        &BTreeSet::new(),
+    );
 
     assert_eq!(cert.counts.total_entries, 5);
     assert_eq!(cert.counts.delay_within_1_day, 1);
@@ -1268,14 +1348,299 @@ fn late_agent_made_asserted_and_migrated_entries_are_listed() {
     assert!(cert.template_md.contains("ManualAssertion"));
     assert!(cert.template_md.contains("legacy-erp"));
     assert!(cert.template_md.contains("claimed only"));
+
+    // The bundle carries the records behind each of these facts, so an
+    // outsider recomputes them; one changed count does not pass.
+    assert!(cert.template_md.contains("Recomputable Offline"));
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
+    let altered = cert.template_md.replace(
+        "| Weak items: agent-made | 1 |",
+        "| Weak items: agent-made | 0 |",
+    );
+    assert_ne!(altered, cert.template_md);
+    assert_eq!(
+        certification_failures(&h, &bundle, &altered),
+        ["certification_counts"]
+    );
+}
+
+/// A document reaches the book through `source`, received by `clerk`.
+fn import(h: &mut Harness, clerk: VId, source: fa_model::IntakeSource, text: &str) -> EvidenceRef {
+    let document = Document {
+        book_id: h.book.book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: clerk,
+        bytes: text.as_bytes().to_vec(),
+    };
+    let citation = document.evidence_ref(1);
+    let ctx = h.ctx();
+    let cap = Capability::embedded(clerk, &["post"]).unwrap();
+    let req = ImportRequest {
+        principal: clerk,
+        source,
+        idempotency_key: text.as_bytes().to_vec(),
+        effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+        description: seal_text(h, "import"),
+        documents: vec![document],
+    };
+    let (db, book) = (&mut h.db, &h.book);
+    h.runtime
+        .block_on(async move { import_run(db, &ctx, book, &cap, req).await })
+        .expect("kernel")
+        .expect("imported");
+    citation
+}
+
+/// An invoice that reached the book by e-mail and that `clerk` then handed to
+/// [`PRINCIPAL`].
+fn handed_over_invoice(h: &mut Harness, clerk: VId) -> EvidenceRef {
+    let invoice = import(
+        h,
+        clerk,
+        fa_model::IntakeSource::Email {
+            message_id: "<invoice-17@vendor.example>".into(),
+        },
+        "INVOICE 17",
+    );
+    let ctx = h.ctx();
+    let cap = Capability::embedded(clerk, &["post"]).unwrap();
+    let (db, book) = (&mut h.db, &h.book);
+    h.runtime
+        .block_on(async move {
+            transfer_custody(db, &ctx, book, &cap, invoice.document_oid, clerk, PRINCIPAL).await
+        })
+        .expect("kernel")
+        .expect("handed over");
+    invoice
+}
+
+#[test]
+fn a_902_11_bundle_carries_no_custody_of_a_withheld_document() {
+    let mut h = harness();
+    let clerk = VId(0xC1E2);
+    let invoice = handed_over_invoice(&mut h, clerk);
+    let memo = import(
+        &mut h,
+        clerk,
+        fa_model::IntakeSource::Email {
+            message_id: "memo-to-counsel@firm.example".into(),
+        },
+        "MEMO TO COUNSEL",
+    );
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let (rent, utilities) = (h.rent, h.utilities);
+    let (invoice_vid, _) = post_as(
+        &mut h,
+        clerk,
+        rent,
+        1_700,
+        b"cites-invoice",
+        day,
+        vec![invoice],
+    );
+    let (memo_vid, _) = post_as(
+        &mut h,
+        clerk,
+        utilities,
+        900,
+        b"cites-memo",
+        day,
+        vec![memo],
+    );
+    h.tick(utc_day_ns(2026, 3, 16), true);
+
+    let c = h.checkpointed();
+    let (journal, checkpoint) = bundle_basis(&h.db, &h.ctx(), &h.book, &c.stored, &h.signer)
+        .expect("kernel")
+        .expect("the prefix reads");
+    let withheld = BTreeSet::from([memo.document_oid]);
+    // The two entries alone: a whole prefix also holds each import run's own
+    // control entry, which names its source and is not about one document.
+    let both = BundleScope::Entries(vec![invoice_vid, memo_vid]);
+    let (bundle, cert) = certified(&h, &journal, &checkpoint, both.clone(), &withheld);
+    assert_eq!(cert.counts.privileged_withheld_entries, 1);
+    // The receipt and the hand-over of the invoice.
+    assert_eq!(cert.counts.custody_receipt_count, 2);
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
+
+    let holds = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(holds(&bundle.bytes, "invoice-17@vendor.example"));
+    assert!(!holds(&bundle.bytes, "memo-to-counsel@firm.example"));
+    // A message id comes in angle brackets, which open no element on the page.
+    assert!(cert.template_md.contains("&lt;invoice-17@vendor.example>"));
+    assert!(!cert.template_md.contains("<invoice"));
+    assert!(!cert.template_md.contains("memo-to-counsel@firm.example"));
+    assert!(!cert.template_md.contains(&format!("{:032x}", memo_vid.0)));
+    // With nothing withheld, the message is there to be found.
+    let (open, _) = certified(&h, &journal, &checkpoint, both, &BTreeSet::new());
+    assert!(holds(&open.bytes, "memo-to-counsel@firm.example"));
+
+    // Naming a document no entry cites withholds nothing.
+    let hidden = cert.template_md.replace(
+        &fa_verify::blake3::hex(&memo.document_oid.0),
+        &fa_verify::blake3::hex(&[0x11; 32]),
+    );
+    assert_ne!(hidden, cert.template_md);
+    assert!(certification_failures(&h, &bundle, &hidden).contains(&"certification_withheld"));
+
+    // The bundle itself says what is withheld: no other document can take the
+    // memo's place, neither one that nothing cites nor one whose custody it
+    // carries. The memo's id stands last where the bundle withholds it.
+    let withheld_at = bundle
+        .bytes
+        .windows(32)
+        .rposition(|w| w == memo.document_oid.0)
+        .expect("the withheld document");
+    for (other, why) in [
+        ([0x11; 32], "none of its accounting entries cites it"),
+        (invoice.document_oid.0, "carries its custody events"),
+    ] {
+        let mut forged = bundle.bytes.clone();
+        forged[withheld_at..withheld_at + 32].copy_from_slice(&other);
+        let report =
+            fa_verify::verify_bundle(&forged, &[h.signer.public_key()], None).expect("reads");
+        let failed = not_passed(&report);
+        assert_eq!(names(&failed), ["recording_records"]);
+        assert!(failed[0].2.contains(why), "{failed:?}");
+        assert!(report.recording.is_none());
+    }
+
+    // A changed custody record is no longer the leaf the checkpoint covers,
+    // and then no certification is judged against it.
+    let mut forged = bundle.bytes.clone();
+    let at = forged
+        .windows(10)
+        .position(|w| w == b"invoice-17")
+        .expect("the message identity");
+    forged[at + 9] = b'8';
+    let report = fa_verify::verify_bundle(&forged, &[h.signer.public_key()], None).expect("reads");
+    assert_eq!(names(&not_passed(&report)), ["recording_records"]);
+    assert!(report.recording.is_none());
+}
+
+/// A book checkpointed before the accumulator covered evidence records: its
+/// later states leave out the records of its entries-only history, and a
+/// hand-over without the receipt it follows cannot be checked.
+#[test]
+fn a_902_11_certification_states_no_custody_whose_receipt_the_prefix_lacks() {
+    let mut h = harness();
+    let clerk = VId(0xC1E2);
+    let invoice = handed_over_invoice(&mut h, clerk);
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let rent = h.rent;
+    let (vid, _) = post_as(
+        &mut h,
+        clerk,
+        rent,
+        1_700,
+        b"cites-invoice",
+        day,
+        vec![invoice],
+    );
+    h.tick(utc_day_ns(2026, 3, 16), true);
+    let c = h.checkpointed();
+    let (journal, checkpoint) = bundle_basis(&h.db, &h.ctx(), &h.book, &c.stored, &h.signer)
+        .expect("kernel")
+        .expect("the prefix reads");
+    let entry = BundleScope::Entries(vec![vid]);
+    let (bundle, cert) = certified(&h, &journal, &checkpoint, entry.clone(), &BTreeSet::new());
+    assert_eq!(cert.counts.custody_receipt_count, 2);
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
+
+    let records: Vec<(VId, fa_notary::Record, CommitSeq)> = journal
+        .leaves
+        .iter()
+        .map(|l| (l.vid, l.record().unwrap(), l.envelope.commit_seq))
+        .collect();
+    let received = records
+        .iter()
+        .find_map(|(_, record, seq)| match record {
+            fa_notary::Record::Custody(event)
+                if event.document_oid == invoice.document_oid && event.index == 0 =>
+            {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("the receipt");
+    let upgraded = Journal::from_records_with_evidence(
+        h.book.book_id,
+        journal.through_seq,
+        Some(received),
+        records
+            .into_iter()
+            .filter(|(_, record, seq)| {
+                matches!(record, fa_notary::Record::Entry(_)) || *seq > received
+            })
+            .collect(),
+    )
+    .unwrap();
+    let checkpoint = signed_over(&h, &upgraded);
+    let (bundle, cert) = certified(&h, &upgraded, &checkpoint, entry, &BTreeSet::new());
+    assert_eq!(cert.counts.custody_receipt_count, 0);
+    assert!(!cert.template_md.contains("invoice-17@vendor.example"));
+    assert!(!cert.template_md.contains("CustodyTransfer"));
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn a_902_11_bundle_can_also_carry_provenance_closures() {
+    let mut h = harness();
+    let vid = h.post_on(h.rent, 15_000, b"closed-over", 10, EntryClass::ORIGINAL);
+    h.tick(utc_day_ns(2026, 3, 11), true);
+    let c = h.checkpointed();
+    let (journal, checkpoint) = bundle_basis(&h.db, &h.ctx(), &h.book, &c.stored, &h.signer)
+        .expect("kernel")
+        .expect("the prefix reads");
+    let closure = evidence::provenance_closure_at(&h.db, &h.book, vid, journal.through_seq)
+        .expect("kernel")
+        .expect("the entry's closure");
+    let closures = std::collections::BTreeMap::from([(vid, closure)]);
+    let (bundle, cert) = certified_with_closures(
+        &h,
+        &journal,
+        &checkpoint,
+        BundleScope::Entries(vec![vid]),
+        Some(&closures),
+        &BTreeSet::new(),
+    );
+    assert!(bundle.carries_recording_facts());
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
+    let report =
+        fa_verify::verify_bundle(&bundle.bytes, &[h.signer.public_key()], None).expect("reads");
+    assert_eq!(
+        report.summary.closures.as_ref().map(|c| c.entries),
+        Some(1),
+        "{:#?}",
+        report.checks
+    );
 }
 
 #[test]
 fn entries_without_clock_evidence_or_a_registered_principal_are_counted_as_unknown() {
-    // Fresh harness has ZERO TimeTicks and ZERO PrincipalRecord registrations.
+    // The one clock record is not corroborated by its source's monotonic
+    // clock, so it dates nothing, and no principal is registered.
     let mut h = harness();
     h.post_on(h.rent, 15_000, b"unclocked-1", 10, EntryClass::ORIGINAL);
     h.post_on(h.utilities, 8_000, b"unclocked-2", 20, EntryClass::ORIGINAL);
+    h.tick(utc_day_ns(2026, 3, 21), false);
 
     let c = h.checkpointed();
     let journal = Journal::read(
@@ -1286,40 +1651,17 @@ fn entries_without_clock_evidence_or_a_registered_principal_are_counted_as_unkno
     )
     .unwrap()
     .unwrap();
-    let bundle = h
-        .bundle(
-            &c.stored,
-            &BundleRequest {
-                scope: BundleScope::Prefix,
-                balances: Vec::new(),
-                inline_documents: false,
-            },
-        )
-        .expect("bundle");
-    let receipt = ProductionReceipt::sign(
-        ReceiptBody {
-            bundle_digest: bundle.digest,
-            producer_principal: PRINCIPAL,
-            produced_at_seq: h.db.frontier().unwrap(),
-            capability_commitment: [0x66; 32],
-            time_evidence_oid: None,
-        },
-        &h.signer,
-    )
-    .unwrap();
-
-    let cert = fa_notary::Fre90211Certification::generate(
-        "MATTER-UNKNOWN",
+    let (bundle, cert) = certified(
+        &h,
         &journal,
-        None,
-        &bundle,
         &c.checkpoint,
-        &receipt,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeSet::new(),
-        None,
-    )
-    .expect("902(11) certification without clocks or principal registrations");
+        BundleScope::Prefix,
+        &BTreeSet::new(),
+    );
+    assert_eq!(
+        certification_failures(&h, &bundle, &cert.template_md),
+        Vec::<&str>::new()
+    );
 
     assert_eq!(cert.counts.total_entries, 2);
     assert_eq!(cert.counts.disclosed_entries, 2);
@@ -1340,6 +1682,79 @@ fn entries_without_clock_evidence_or_a_registered_principal_are_counted_as_unkno
     );
     assert!(cert.template_md.contains("unknown kind"));
     assert!(cert.template_md.contains("no clock evidence"));
+}
+
+/// No page is written that `fa-verify` could not judge: not for a bundle
+/// without the records, and not with text that could hide the facts.
+#[test]
+fn a_902_11_certification_nobody_could_check_is_refused() {
+    let mut h = harness();
+    h.post_on(h.rent, 15_000, b"refused-page", 10, EntryClass::ORIGINAL);
+    let c = h.checkpointed();
+    let (journal, checkpoint) = bundle_basis(&h.db, &h.ctx(), &h.book, &c.stored, &h.signer)
+        .expect("kernel")
+        .expect("the prefix reads");
+    let plain = h
+        .bundle(
+            &c.stored,
+            &BundleRequest {
+                scope: BundleScope::Prefix,
+                balances: Vec::new(),
+                inline_documents: false,
+            },
+        )
+        .expect("bundle");
+    let (recorded, _) = certified(
+        &h,
+        &journal,
+        &checkpoint,
+        BundleScope::Prefix,
+        &BTreeSet::new(),
+    );
+    assert!(!plain.carries_recording_facts() && recorded.carries_recording_facts());
+
+    let page = |matter: &str, reviewer: &str, bundle: &fa_notary::Bundle| {
+        let receipt = ProductionReceipt::sign(
+            ReceiptBody {
+                bundle_digest: bundle.digest,
+                producer_principal: PRINCIPAL,
+                produced_at_seq: h.db.frontier().unwrap(),
+                capability_commitment: [0x66; 32],
+                time_evidence_oid: None,
+            },
+            &h.signer,
+        )
+        .unwrap();
+        fa_notary::Fre90211Certification::generate(
+            matter,
+            &journal,
+            None,
+            bundle,
+            &checkpoint,
+            &receipt,
+            &std::collections::BTreeMap::new(),
+            &BTreeSet::new(),
+            Some(fa_notary::CounselReview {
+                reviewer: reviewer.to_string(),
+                reviewed_on: DateDay::from_ymd(2026, 3, 20).unwrap(),
+            }),
+        )
+        .map(|_| ())
+    };
+    let refused = |field| Err(fa_notary::ProductionError::InvalidField(field));
+    assert_eq!(page("M-1", "R. Alvarez", &recorded), Ok(()));
+    assert_eq!(
+        page("M-1", "R. Alvarez", &plain),
+        refused("bundle without the records an FRE 902(11) certification rests on")
+    );
+    assert_eq!(
+        page("M-1 <!--", "R. Alvarez", &recorded),
+        refused("matter_id")
+    );
+    assert_eq!(
+        page("M-1", "<details>", &recorded),
+        refused("counsel_review.reviewer")
+    );
 }
 
 #[path = "notary/supplemented_production.rs"]
