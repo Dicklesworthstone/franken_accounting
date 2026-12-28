@@ -1203,15 +1203,62 @@ PY
 }
 
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures() {
-  # These are classifier/argv fixtures, never native conformance evidence.
+  # These are classifier/argv fixtures, never native conformance evidence. The
+  # runner is the real one; only the offloader and the test binary are stand-ins.
   local scenario dir rc expected prefix
   local scenarios=(positive empty-profile hidden-failure wrong-failure
-    missing-test ignored-test baseline-red baseline-unrun vacuous unrun truncated delivery
-    empty-list bad-list duplicate-list duplicate-execution)
+    missing-test ignored-test baseline-red baseline-silent vacuous silent killed
+    duplicate-execution unrun build-red unmarked truncated skipped-run
+    misplaced-result delivery unsettled empty-list bad-list duplicate-list)
   for scenario in "${scenarios[@]}"; do
     dir="$base/conformance-$scenario"
     mkdir -p "$dir/bin" "$dir/state"
     cat >"$dir/bin/rch" <<'PY'
+#!/usr/bin/env python3
+import os
+import pathlib
+import subprocess
+import sys
+
+scenario = os.environ["FAKE_SCENARIO"]
+config = [] if scenario == "empty-profile" else [
+    "--config", "profile.dev.debug=false", "--config", "profile.test.debug=false",
+]
+runner = "scripts/lib/invert_each_test.sh"
+assert sys.argv[1:] == [
+    "exec", "--", "cargo", "test", "-j", "1",
+    "--config", f"target.x86_64-unknown-linux-gnu.runner='{runner}'", *config,
+    "--locked", "-p", "fa-conformance", "--test", "substrate", "--no-fail-fast",
+], sys.argv
+assert os.environ["RCH_REQUIRE_REMOTE"] == "1"
+assert os.environ["RCH_QUEUE_WHEN_BUSY"] == "1"
+with (pathlib.Path(os.environ["FAKE_STATE"]) / "jobs.txt").open("a") as output:
+    output.write("job\n")
+
+if scenario == "unrun":
+    print("[RCH] remote required; refusing local fallback")
+    raise SystemExit(103)
+binary = str(pathlib.Path(sys.argv[0]).with_name("suite"))
+starter = [] if scenario == "unmarked" else [f"{os.environ['FAKE_SOURCE_ROOT']}/{runner}"]
+run = subprocess.run([*starter, binary], stdout=subprocess.PIPE, text=True)
+text, remote = run.stdout, run.returncode
+if scenario == "build-red":
+    text, remote = "error: could not compile `fa-conformance`\n", 101
+elif scenario == "truncated":
+    text = text[:text.rindex("==== inverted ")]
+elif scenario == "skipped-run":
+    text = text[:text.rindex("\n==== inverted ", 0, text.rindex("==== inverted "))]
+elif scenario == "misplaced-result":
+    text += "test alpha ... ok\n"
+print(text)
+if scenario == "killed":
+    raise SystemExit(137)
+print(f"Remote command finished: exit={remote} in 1ms")
+if scenario == "unsettled":
+    print("RCH_SCOPED_COMPLETION_UNCONFIRMED")
+raise SystemExit(102 if scenario == "delivery" else remote)
+PY
+    cat >"$dir/bin/suite" <<'PY'
 #!/usr/bin/env python3
 import json
 import os
@@ -1219,49 +1266,26 @@ import pathlib
 import sys
 
 scenario = os.environ["FAKE_SCENARIO"]
-args = sys.argv[1:]
-inverse = os.environ.get("FA_CONFORMANCE_INVERT")
+inverse = os.environ.get("FA_CONFORMANCE_INVERT", "")
 names = [
     "alpha",
     "forensic_semantics::retained_versions_preserve_declared_method",
     "register_capacity::every_activation_path_preserves_representable_cells",
 ]
-listing = args[-2:] == ["--", "--list"]
-config = [] if scenario == "empty-profile" else [
-    "--config", "profile.dev.debug=false", "--config", "profile.test.debug=false",
-]
-expected = ["exec", "--", "cargo", "test", "-j", "1", *config,
-            "--locked", "-p", "fa-conformance", "--test", "substrate", "--no-fail-fast"]
-assert args == expected + (["--", "--list"] if listing else []), args
+assert sys.argv[1:] in ([], ["--list"]), sys.argv
 assert inverse in ["", *names], inverse
-assert os.environ["RCH_REQUIRE_REMOTE"] == "1"
-assert os.environ["RCH_QUEUE_WHEN_BUSY"] == "1"
-assert {"CARGO_TERM_COLOR", "FA_CONFORMANCE_INVERT"} <= set(
-    os.environ["RCH_ENV_ALLOWLIST"].split(",")
-)
 with (pathlib.Path(os.environ["FAKE_STATE"]) / "calls.jsonl").open("a") as output:
-    output.write(json.dumps({"args": args, "inverse": inverse}) + "\n")
+    output.write(json.dumps({"args": sys.argv[1:], "inverse": inverse}) + "\n")
 
-def finish(remote, delivery=None):
-    print(f"Remote command finished: exit={remote} in 1ms")
-    raise SystemExit(remote if delivery is None else delivery)
-
-if listing:
-    if scenario == "unrun":
-        print("[RCH] remote required; refusing local fallback")
-        raise SystemExit(103)
+if sys.argv[1:]:
     listed = [] if scenario == "empty-list" else names[:]
     if scenario == "duplicate-list":
         listed.append(names[0])
     for name in listed:
         print(f"{name}: test")
     count = 2 if scenario == "bad-list" else len(listed)
-    print(f"{count} tests, 0 benchmarks")
-    finish(0)
-
-if scenario == "baseline-unrun" and not inverse:
-    print("[RCH] remote required; refusing local fallback")
-    raise SystemExit(103)
+    print(f"\n{count} tests, 0 benchmarks")
+    raise SystemExit(0)
 
 failed = {inverse} if inverse else set()
 ignored = set()
@@ -1284,36 +1308,36 @@ for name in executed:
     print(f"test {name} ... {status}")
 if scenario == "duplicate-execution" and inverse == "alpha":
     print(f"test {names[1]} ... ok")
-remote = 101 if failed else 0
-if scenario == "truncated" and inverse == "alpha":
-    finish(remote)
-passed = len(executed) - len(failed) - len(ignored)
-kind = "FAILED" if failed else "ok"
-print(f"test result: {kind}. {passed} passed; {len(failed)} failed; "
-      f"{len(ignored)} ignored; 0 measured; 0 filtered out; finished in 0.01s")
-finish(remote, 102 if scenario == "delivery" and inverse == "alpha" else None)
+if (scenario, inverse) not in (("silent", "alpha"), ("baseline-silent", "")):
+    passed = len(executed) - len(failed) - len(ignored)
+    kind = "FAILED" if failed else "ok"
+    print(f"\ntest result: {kind}. {passed} passed; {len(failed)} failed; "
+          f"{len(ignored)} ignored; 0 measured; 0 filtered out; finished in 0.01s")
+raise SystemExit(101 if failed else 0)
 PY
     cat >"$dir/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 printf 'classifier fixture refuses an unexpected direct Cargo invocation\n' >&2
 exit 107
 SH
-    chmod +x "$dir/bin/rch" "$dir/bin/cargo"
+    chmod +x "$dir/bin/rch" "$dir/bin/suite" "$dir/bin/cargo"
     (
       export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
-      export CHECK_JOBS=1 RCH_ENV_ALLOWLIST=CARGO_TERM_COLOR
-      unset CHECK_TEST_CONFIG
+      export CHECK_JOBS=1 FAKE_SOURCE_ROOT="$SOURCE_ROOT"
+      unset CHECK_TEST_CONFIG CHECK_JOB_RECEIPTS_DIR
       [ "$scenario" = empty-profile ] && export CHECK_TEST_CONFIG=""
       bash "$SOURCE_ROOT/scripts/conformance_mutation.sh"
     ) >"$dir/stdout.log" 2>&1
     rc=$?
     case "$scenario" in
       positive|empty-profile) expected=0; prefix=PASS ;;
-      unrun|baseline-unrun|truncated|delivery|empty-list|bad-list|duplicate-list) expected=2; prefix=UNRUN ;;
+      unrun|build-red|unmarked|truncated|skipped-run|misplaced-result|delivery|unsettled \
+        |empty-list|bad-list|duplicate-list) expected=2; prefix=UNRUN ;;
       *) expected=1; prefix=FAIL ;;
     esac
-    if [ "$rc" -ne "$expected" ] || ! grep -q "^$prefix " "$dir/stdout.log"; then
-      gate_fail "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures — $scenario expected$expected actual$rc; log $dir/stdout.log"
+    if [ "$rc" -ne "$expected" ] || ! grep -q "^$prefix " "$dir/stdout.log" \
+      || [ "$(cat "$dir/state/jobs.txt")" != job ]; then
+      gate_fail "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures — $scenario expected$expected actual$rc, from one job; log $dir/stdout.log"
       return 1
     fi
     if [ "$expected" -eq 0 ]; then
@@ -1328,10 +1352,8 @@ expected = [
     "forensic_semantics::retained_versions_preserve_declared_method",
     "register_capacity::every_activation_path_preserves_representable_cells",
 ]
-assert len(calls) == 5, calls
-assert calls[0]["args"][-2:] == ["--", "--list"]
-assert calls[0]["inverse"] == calls[1]["inverse"] == ""
-assert [call["inverse"] for call in calls[2:]] == expected
+assert [call["args"] for call in calls] == [["--list"], [], [], [], []], calls
+assert [call["inverse"] for call in calls] == ["", "", *expected], calls
 output = pathlib.Path(sys.argv[2]).read_text()
 for name in expected:
     assert f"PASS {name} — inverted, and exactly it failed" in output, output
@@ -1341,17 +1363,14 @@ PY
         gate_fail "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures — incomplete qualified inventory or runtime switch; $scenario"
         return 1
       fi
-    elif [ "$scenario" = baseline-red ] || [ "$scenario" = baseline-unrun ]; then
+    elif [ "$scenario" = baseline-red ]; then
       python3 - "$dir/state/calls.jsonl" <<'PY'
 import json
 import pathlib
 import sys
 
 calls = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
-assert len(calls) == 2, calls
-assert calls[0]["args"][-2:] == ["--", "--list"]
-assert calls[1]["args"][-2:] != ["--", "--list"]
-assert all(call["inverse"] == "" for call in calls), calls
+assert calls == [{"args": ["--list"], "inverse": ""}, {"args": [], "inverse": ""}], calls
 PY
       rc=$?
       if [ "$rc" -ne 0 ]; then

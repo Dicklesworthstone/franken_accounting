@@ -576,6 +576,26 @@ def _make_job_log(
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _make_inversions_log(names: list[str], failing: dict[str, list[str]] | None = None) -> bytes:
+    """What scripts/lib/invert_each_test.sh prints. `failing` overrides what fails when a test
+    is inverted; the name "" stands for the run without an inversion."""
+    text = "Selected worker: w1 at u@h\n\n==== list begins\n"
+    text += "".join(f"{name}: test\n" for name in names)
+    text += f"\n{len(names)} tests, 0 benchmarks\n==== list ends (exit 0)\n"
+    for inverted in ["", *names]:
+        failed = (failing or {}).get(inverted, [inverted] if inverted else [])
+        what = f"inverted {inverted}" if inverted else "baseline"
+        text += f"\n==== {what} begins\nrunning {len(names)} tests\n"
+        text += "".join(f"test {name} ... {'FAILED' if name in failed else 'ok'}\n" for name in names)
+        text += (
+            f"\ntest result: {'FAILED' if failed else 'ok'}. {len(names) - len(failed)} passed; "
+            f"{len(failed)} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+        text += f"==== {what} ends (exit {101 if failed else 0})\n"
+    wrong = 101 if failing else 0
+    return f"{text}Remote command finished: exit={wrong} in 9ms\n".encode()
+
+
 def _extract_check_harness(dest: Path) -> Path:
     """Extract the real check.sh job-receipts helpers + cargo_test_jobs into a runnable shell harness."""
     source = (ROOT / "scripts" / "check.sh").read_text(encoding="utf-8")
@@ -1286,7 +1306,7 @@ class JobReceiptsTest(unittest.TestCase):
                     marked, plain = (
                         tsp._check_pass_witness(
                             facts, step=step, job_label="a", exit_code=0,
-                            command=["cargo", "test", *option, "-p", "a"], rch_env={"RCH_REQUIRE_REMOTE": "1"},
+                            command=["cargo", "test", *option, "-p", "a"],
                         )
                         for option in (["--config", "target.x.runner='scripts/lib/mark_test_binary.sh'"], [])
                     )
@@ -1847,42 +1867,16 @@ class JobReceiptsTest(unittest.TestCase):
                     store, "alpha", "FAIL", test_names=[], exit_code=1, raw_log=unsettled_no_exit,
                 )
 
-            # 2. Correct inverse mutation run with unsettled wrapper leaves NO receipt (not FAIL!);
-            #    wrong inverse result with unsettled wrapper leaves FAIL; 137 leaves KILLED.
-            mut_cmd = ["rch", "exec", "--", "cargo", "test", "-p", "fa-conformance", "--test", "substrate"]
-            mut_env = {"FA_CONFORMANCE_INVERT": "case_x", "RCH_ENV_ALLOWLIST": "FA_CONFORMANCE_INVERT"}
-            unsettled_good_inv = (
-                "Selected worker: w1 at u@h\n"
-                "test case_x ... FAILED\n"
-                "test case_y ... ok\n"
-                "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
-                "Remote command finished: exit=101 in 9ms\n"
-                "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held\n"
-            ).encode("utf-8")
-            with self.assertRaises(ValueError):
-                tsp.build_job_receipt(
-                    step="conformance-mutation", job_label="mutation.case_x", status="FAIL",
-                    commit=self.COMMIT, tree=self.TREE, command=mut_cmd, rch_env=mut_env,
-                    check_script_blob=self.CHECK_BLOB, toolchain=self.TOOLCHAIN, target_triple=self.TRIPLE,
-                    started="2026-12-22T08:00:00Z", finished="2026-12-22T08:00:10Z",
-                    duration_secs=10, exit_code=101, log_bytes=unsettled_good_inv, worker="w1",
-                )
-            unsettled_wrong_inv = (
-                "Selected worker: w1 at u@h\n"
-                "test case_x ... ok\n"
-                "test case_y ... FAILED\n"
-                "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
-                "Remote command finished: exit=101 in 9ms\n"
-                "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held\n"
-            ).encode("utf-8")
-            rec_wrong_inv = tsp.build_job_receipt(
-                step="conformance-mutation", job_label="mutation.case_x", status="FAIL",
-                commit=self.COMMIT, tree=self.TREE, command=mut_cmd, rch_env=mut_env,
-                check_script_blob=self.CHECK_BLOB, toolchain=self.TOOLCHAIN, target_triple=self.TRIPLE,
-                started="2026-12-22T08:00:00Z", finished="2026-12-22T08:00:10Z",
-                duration_secs=10, exit_code=101, log_bytes=unsettled_wrong_inv, worker="w1",
+            # 2. Inverted runs that are as expected leave NO receipt with an unsettled wrapper
+            #    (neither PASS nor FAIL); a wrong one leaves FAIL.
+            unsettled = b"RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held\n"
+            for status in ("PASS", "FAIL"):
+                with self.assertRaises(ValueError):
+                    self._inversions_receipt(status, _make_inversions_log(["case_x", "case_y"]) + unsettled)
+            wrong = _make_inversions_log(["case_x", "case_y"], failing={"case_x": ["case_y"]})
+            self.assertEqual(
+                self._inversions_receipt("FAIL", wrong + unsettled, exit_code=101)["status"], "FAIL"
             )
-            self.assertEqual(rec_wrong_inv["status"], "FAIL")
 
             # 3. A `.doc` job with 0 tests passes, and a `test` step with 0 passed tests in all does NOT!
             zero_doc_log = (
@@ -2183,123 +2177,141 @@ class JobReceiptsTest(unittest.TestCase):
             _, viols = run_model(fault=fault, max_depth=7)
             self.assertTrue(viols, f"planted fault `{fault}` escaped the receipt event model!")
 
-    def test_inverse_mutation_runs_have_their_own_receipts(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="fa-r8zg52-mut-") as td:
+    INVERSIONS_COMMAND = [
+        "rch", "exec", "--base", COMMIT, "--clean-overlay", "--no-overlay", "--", "cargo", "test", "-j", "2",
+        "--config", "target.x86_64-unknown-linux-gnu.runner='scripts/lib/invert_each_test.sh'",
+        "--locked", "-p", "fa-conformance", "--test", "substrate", "--no-fail-fast",
+    ]
+
+    def _inversions_receipt(self, status: str, log: bytes, exit_code: int = 0) -> dict:
+        return tsp.build_job_receipt(
+            step="conformance-mutation", job_label="inversions", status=status,
+            commit=self.COMMIT, tree=self.TREE, command=self.INVERSIONS_COMMAND, rch_env={},
+            check_script_blob=self.CHECK_BLOB, toolchain=self.TOOLCHAIN, target_triple=self.TRIPLE,
+            started="2026-12-22T08:00:00Z", finished="2026-12-22T08:00:10Z",
+            duration_secs=10, exit_code=exit_code, log_bytes=log, worker="w1",
+        )
+
+    def test_the_one_receipt_of_the_inversions_needs_every_run_complete_and_right(self) -> None:
+        names = ["alpha", "nested::beta", "nested::gamma"]
+        good = _make_inversions_log(names)
+        with tempfile.TemporaryDirectory(prefix="fa-yuc4-") as td:
             store = Path(td) / "store"
-            shared_cmd = [
-                "rch", "exec", "--base", self.COMMIT, "--clean-overlay", "--no-overlay", "--",
-                "cargo", "test", "-j", "2", "--locked", "-p", "fa-conformance", "--test", "substrate", "--no-fail-fast",
-            ]
-            env_a = {
-                "FA_CONFORMANCE_INVERT": "test_a",
-                "RCH_ENV_ALLOWLIST": "CARGO_TERM_COLOR,FA_CONFORMANCE_INVERT",
-                "RCH_QUEUE_WHEN_BUSY": "1",
-                "RCH_REQUIRE_REMOTE": "1",
-            }
-            env_b = dict(env_a, FA_CONFORMANCE_INVERT="test_b")
-
-            # Identical command line, differing ONLY in FA_CONFORMANCE_INVERT -> distinct fingerprints!
-            fp_a = tsp.job_command_fingerprint("conformance-mutation", "mutation.test_a", shared_cmd, env_a)
-            fp_b = tsp.job_command_fingerprint("conformance-mutation", "mutation.test_b", shared_cmd, env_b)
-            fp_same_label_b = tsp.job_command_fingerprint("conformance-mutation", "mutation.test_a", shared_cmd, env_b)
-            self.assertNotEqual(fp_a, fp_b)
-            self.assertNotEqual(fp_a, fp_same_label_b)
-
-            log_a = _make_job_log(["test_b"], failed_names=["test_a"], worker="w1", exit_code=101)
-            log_b = _make_job_log(["test_a"], failed_names=["test_b"], worker="w1", exit_code=101)
-            rec_a = tsp.build_job_receipt(
-                step="conformance-mutation",
-                job_label="mutation.test_a",
-                status="PASS",
-                commit=self.COMMIT,
-                tree=self.TREE,
-                command=shared_cmd,
-                rch_env=env_a,
-                check_script_blob=self.CHECK_BLOB,
-                toolchain=self.TOOLCHAIN,
-                target_triple=self.TRIPLE,
-                started="2026-12-22T08:00:00Z",
-                finished="2026-12-22T08:00:10Z",
-                duration_secs=10,
-                exit_code=101,
-                log_bytes=log_a,
-                worker="w1",
-            )
-            tsp.write_job_receipt(store, rec_a, log_a)
-
-            # With only rec_a present, mutation.test_b is STILL MISSING — never shares rec_a's receipt!
-            logs_dir = tsp.receipts_store_root(store) / "logs"
-            now = tsp.parse_utc_iso("2026-12-22T08:30:00Z")
-            partial = tsp.merge_job_receipts(
-                [rec_a],
-                logs_dir=logs_dir,
-                expected_jobs=[("mutation.test_a", fp_a), ("mutation.test_b", fp_b)],
+            receipt = self._inversions_receipt("PASS", good)
+            tsp.write_job_receipt(store, receipt, good)
+            merged = tsp.merge_job_receipts(
+                [receipt],
+                logs_dir=tsp.receipts_store_root(store) / "logs",
+                expected_jobs=[("inversions", receipt["command_fingerprint"])],
                 expected_commit=self.COMMIT,
                 expected_tree=self.TREE,
                 expected_toolchain=self.TOOLCHAIN,
                 expected_target_triple=self.TRIPLE,
                 expected_check_blob=self.CHECK_BLOB,
                 step="conformance-mutation",
-                now=now,
+                now=tsp.parse_utc_iso("2026-12-22T08:30:00Z"),
             )
-            self.assertEqual(partial["status"], "UNRUN")
-            self.assertEqual(partial["passed_jobs"], ["mutation.test_a"])
-            self.assertEqual(partial["missing_jobs"], ["mutation.test_b"])
+            self.assertEqual(merged["status"], "PASS", merged)
 
-            # A receipt for `mutation.test_a` whose env actually had FA_CONFORMANCE_INVERT=test_b is REFUSED!
-            with self.assertRaises(ValueError):
-                tsp.build_job_receipt(
-                    step="conformance-mutation",
-                    job_label="mutation.test_a",
-                    status="PASS",
-                    commit=self.COMMIT,
-                    tree=self.TREE,
-                    command=shared_cmd,
-                    rch_env=env_b,
-                    check_script_blob=self.CHECK_BLOB,
-                    toolchain=self.TOOLCHAIN,
-                    target_triple=self.TRIPLE,
-                    started="2026-12-22T08:00:00Z",
-                    finished="2026-12-22T08:00:10Z",
-                    duration_secs=10,
-                    exit_code=101,
-                    log_bytes=log_a,
-                    worker="w1",
+        # Not one line of the log can go missing, or come twice, without the PASS going too.
+        lines = good.decode().splitlines(keepends=True)
+        for at, line in enumerate(lines):
+            if line.startswith(("Selected worker", "running ")) or not line.strip():
+                continue
+            for changed in (lines[:at] + lines[at + 1:], lines[:at] + [line] + lines[at:]):
+                with self.subTest(line=line, copies=len(changed) - len(lines)), self.assertRaises(ValueError):
+                    self._inversions_receipt("PASS", "".join(changed).encode())
+
+        for wrong in (
+            {"alpha": []},  # the inverted test still passes
+            {"alpha": ["nested::beta"]},  # another one fails in its place
+            {"alpha": ["alpha", "nested::beta"]},  # or beside it
+            {"": ["nested::beta"]},  # the suite is not green as it is
+        ):
+            log = _make_inversions_log(names, failing=wrong)
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self._inversions_receipt("PASS", log)
+            verdicts = {subject: verdict for verdict, subject, _ in tsp.judge_inversions(log.decode())}
+            self.assertEqual([s for s, v in verdicts.items() if v == "FAIL"], [next(iter(wrong)) or "baseline"])
+        with self.assertRaises(ValueError):
+            self._inversions_receipt("PASS", good.replace(b"finished: exit=0", b"finished: exit=101"), 101)
+        with self.assertRaises(ValueError):
+            self._inversions_receipt("PASS", _make_job_log(names))  # started without the runner
+
+    def test_the_conformance_step_keeps_reuses_and_repeats_its_receipt_by_the_rules(self) -> None:
+        good = _make_inversions_log(["alpha", "beta"])
+        wrong = _make_inversions_log(["alpha", "beta"], failing={"alpha": []})
+        with tempfile.TemporaryDirectory(prefix="fa-yuc4-step-") as td:
+            base = Path(td)
+            repo, answers = base / "repo", base / "answers"
+            for rel in ("conformance_mutation.sh", "test_shard_plan.py", "lib/gate_verdict.sh"):
+                (repo / "scripts" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / "scripts" / rel).write_bytes((ROOT / "scripts" / rel).read_bytes())
+            (repo / "crates/fa-conformance/tests").mkdir(parents=True)
+            (repo / "crates/fa-conformance/tests/substrate.rs").write_text("// read by the stand-in only\n")
+            for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *command],
+                    cwd=repo, check=True, capture_output=True,
                 )
+            (base / "bin").mkdir()
+            rch = base / "bin/rch"
+            rch.write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{base}/calls"\n'
+                f'cat "{answers}/log"; exit "$(cat "{answers}/exit")"\n'
+            )
+            rch.chmod(0o755)
+            answers.mkdir()
 
-            # Adding rec_b completes both inverse runs cleanly -> PASS!
-            rec_b = tsp.build_job_receipt(
-                step="conformance-mutation",
-                job_label="mutation.test_b",
-                status="PASS",
-                commit=self.COMMIT,
-                tree=self.TREE,
-                command=shared_cmd,
-                rch_env=env_b,
-                check_script_blob=self.CHECK_BLOB,
-                toolchain=self.TOOLCHAIN,
-                target_triple=self.TRIPLE,
-                started="2026-12-22T08:00:20Z",
-                finished="2026-12-22T08:00:30Z",
-                duration_secs=10,
-                exit_code=101,
-                log_bytes=log_b,
-                worker="w1",
-            )
-            tsp.write_job_receipt(store, rec_b, log_b)
-            complete = tsp.merge_job_receipts(
-                [rec_a, rec_b],
-                logs_dir=logs_dir,
-                expected_jobs=[("mutation.test_a", fp_a), ("mutation.test_b", fp_b)],
-                expected_commit=self.COMMIT,
-                expected_tree=self.TREE,
-                expected_toolchain=self.TOOLCHAIN,
-                expected_target_triple=self.TRIPLE,
-                expected_check_blob=self.CHECK_BLOB,
-                step="conformance-mutation",
-                now=now,
-            )
-            self.assertEqual(complete["status"], "PASS", complete)
+            def visit(store: str, log: bytes, exit_code: int, want: tuple[int, int], **env: str) -> str:
+                """One gate visit; `want` is the step's exit code and how often it asks rch."""
+                (answers / "log").write_bytes(log)
+                (answers / "exit").write_text(str(exit_code))
+                (base / "calls").write_text("")
+                done = subprocess.run(
+                    ["bash", str(repo / "scripts/conformance_mutation.sh")],
+                    cwd=repo, capture_output=True, text=True,
+                    env=dict(
+                        {k: v for k, v in os.environ.items() if not k.startswith(("CHECK_", "RCH_"))},
+                        PATH=f"{base / 'bin'}:{os.environ['PATH']}", CHECK_JOB_RECEIPTS_DIR=str(base / store),
+                        CHECK_TOOLCHAIN=self.TOOLCHAIN, CHECK_TARGET_TRIPLE=self.TRIPLE,
+                        CHECK_SCRIPT_BLOB=self.CHECK_BLOB, **env,
+                    ),
+                )
+                asked = len((base / "calls").read_text().splitlines())
+                self.assertEqual((done.returncode, asked), want, done.stdout + done.stderr)
+                return done.stdout
+
+            # A judge that crashes exits 1, like one that found a kept failure. It is no verdict.
+            said = visit("a", good, 0, (2, 0))
+            self.assertIn("the kept receipts could not be read", said)
+            (repo / "scripts/crate_verdicts.py").write_bytes((ROOT / "scripts/crate_verdicts.py").read_bytes())
+
+            # A refusal is asked again, three times. A pass is kept.
+            visit("a", b"[RCH] remote required; refusing local fallback\n", 103, (2, 3))
+            visit("a", good, 0, (0, 1))
+            self.assertIn("--clean-overlay --no-overlay -- cargo test", (base / "calls").read_text())
+            said = visit("a", wrong, 101, (0, 0))
+            self.assertIn("PASS beta — inverted, and exactly it failed; all other tests passed (reused job receipt)", said)
+
+            # A failure is never repeated, not even by name.
+            repeat = {"CHECK_RERUN_KILLED_JOB": "inversions", "CHECK_RERUN_KILLED_REASON": "the worker was restarted"}
+            visit("b", wrong, 101, (1, 1))
+            visit("b", good, 0, (1, 0))
+            visit("b", good, 0, (1, 0), **repeat)
+
+            # A kill is repeated only by name, and the repeat answers it.
+            visit("c", good, 137, (1, 1))
+            visit("c", good, 0, (1, 0))
+            visit("c", good, 0, (0, 1), **repeat)
+            visit("c", wrong, 101, (0, 0))
+
+            # Nothing passes before rch confirms the completion, but a failure counts at once.
+            unsettled = b"RCH_SCOPED_COMPLETION_UNCONFIRMED\n"
+            visit("d", good + unsettled, 0, (2, 1))
+            visit("d", wrong + unsettled, 101, (1, 1))
+            visit("d", good, 0, (1, 0))
 
     def test_a_run_over_several_visits_agrees_with_a_cold_run_job_by_job(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg52-spells-") as td:

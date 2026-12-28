@@ -809,6 +809,16 @@ BINARY_BEGINS_RE = re.compile(r"^==== test binary begins: (.+)$")
 BINARY_ENDS_RE = re.compile(r"^==== test binary ends: (.+) \(exit \d+\)$")
 RUSTDOC_BINARY_RE = re.compile(r"/rustdoctest[^/]*/")
 BINARY_REPORT_RE = re.compile(r"^(?:test result: (?:ok|FAILED)\.|\d+ tests?, \d+ benchmarks?$)")
+# What scripts/lib/invert_each_test.sh prints around each run of the one binary, and
+# what one complete run of a test binary says.
+INVERSION_RUN_RE = re.compile(r"^==== (list|baseline|inverted \S+) (?:begins|ends \(exit (\d+)\))$")
+HARNESS_RESULT_RE = re.compile(
+    r"^test ([\w:]+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:(?<=ignored), .*)?$"
+)
+HARNESS_SUMMARY_RE = re.compile(
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+    r"(\d+) measured; (\d+) filtered out;"
+)
 LOCAL_PROOF_LISTED_RE = re.compile(r"^\s*(.+): test$", re.M)
 LOCAL_PROOF_EXECUTED_RE = re.compile(
     r"^test (.+?)(?: - should panic)? \.\.\. (?:ok|ignored(?:, [^\n]*)?)$", re.M
@@ -1235,6 +1245,82 @@ def order_test_log(text: str) -> tuple[str, list[str], list[str]]:
     return "".join(ordered), unmatched, silent
 
 
+def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
+    """Judge the log of scripts/lib/invert_each_test.sh: (verdict, test, why) per run.
+
+    A test counts only if the suite passes as it is and, with this one test inverted,
+    exactly this test fails while every other listed test runs and passes. FAIL is a run
+    that came back complete and shows something else. A log that does not hold every run
+    from beginning to end is UNRUN. The step passes only if every verdict is PASS.
+    """
+    whole = "conformance-mutation"
+    exits = REMOTE_EXIT_ANY_RE.findall(plain)
+    if len(exits) != 1:
+        return [("UNRUN", whole, "the log shows no single remote completion")]
+    runs: list[tuple[str, int, list[str]]] = []
+    current: tuple[str, list[str]] | None = None
+    for line in plain.splitlines():
+        mark = INVERSION_RUN_RE.match(line)
+        if mark is None:
+            if current is not None:
+                current[1].append(line)
+            elif HARNESS_RESULT_RE.match(line) or BINARY_REPORT_RE.match(line):
+                return [("UNRUN", whole, "a test result stands outside every marked run")]
+        elif mark.group(2) is None and current is None:
+            current = (mark.group(1), [])
+        elif mark.group(2) is not None and current is not None and current[0] == mark.group(1):
+            runs.append((current[0], int(mark.group(2)), current[1]))
+            current = None
+        else:
+            return [("UNRUN", whole, f"the marks do not pair up at `{line}`")]
+    if current is not None or not runs or runs[0][0] != "list":
+        return [("UNRUN", whole, "the marked runs are missing or cut off")]
+
+    _, list_exit, listed = runs[0]
+    names = [m.group(1) for line in listed if (m := re.match(r"^([\w:]+): test$", line))]
+    counts = [line for line in listed if BINARY_REPORT_RE.match(line)]
+    if (
+        list_exit != 0
+        or not names
+        or len(set(names)) != len(names)
+        or counts != [f"{len(names)} test{'' if len(names) == 1 else 's'}, 0 benchmarks"]
+    ):
+        return [("UNRUN", whole, "the list of compiled tests is empty, duplicated or incomplete")]
+
+    def complaint(run_exit: int, lines: list[str], inverted: list[str]) -> str | None:
+        results = [m.groups() for line in lines if (m := HARNESS_RESULT_RE.match(line))]
+        summaries = [m.groups() for line in lines if (m := HARNESS_SUMMARY_RE.match(line))]
+        if len(summaries) != 1:
+            return f"the run ended (exit {run_exit}) without one complete result"
+        if sorted(name for name, _ in results) != sorted(names):
+            return "the tests that ran are not the listed ones"
+        failed = sorted(name for name, result in results if result == "FAILED")
+        numbers = (str(len(names) - len(inverted)), str(len(inverted)), "0", "0", "0")
+        expected = (101, ("FAILED", *numbers)) if inverted else (0, ("ok", *numbers))
+        if failed != inverted or (run_exit, summaries[0]) != expected:
+            return f"expected failures {inverted}, observed {failed}; exit {run_exit}, summary {summaries[0]}"
+        return None
+
+    if len(runs) < 2 or runs[1][0] != "baseline":
+        return [("UNRUN", "baseline", "the suite did not run as it is")]
+    why = complaint(runs[1][1], runs[1][2], [])
+    if why is not None:
+        return [("FAIL", "baseline", f"the suite is not green as it is: {why}")]
+    verdicts = [("PASS", "baseline", f"all {len(names)} compiled tests passed")]
+    if [what for what, _, _ in runs[2:]] != [f"inverted {name}" for name in names]:
+        return [*verdicts, ("UNRUN", whole, "the inverted runs are not one per listed test")]
+    for name, (_, run_exit, lines) in zip(names, runs[2:]):
+        why = complaint(run_exit, lines, [name])
+        verdicts.append(
+            ("FAIL", name, f"inverted, but not exactly it failed: {why}")
+            if why is not None
+            else ("PASS", name, "inverted, and exactly it failed; all other tests passed")
+        )
+    if exits != ["0"] and all(verdict == "PASS" for verdict, _, _ in verdicts):
+        verdicts.append(("UNRUN", whole, f"every run is as expected, but the job ended with exit {exits[0]}"))
+    return verdicts
+
+
 def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[str, Any]:
     """Recompute every completion and test count fact directly from raw log bytes."""
     text = log_bytes.decode("utf-8", errors="replace").replace("\r", "")
@@ -1286,6 +1372,7 @@ def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[
         "has_running_zero_tests": bool(RUNNING_ZERO_RE.search(plain)),
         "has_running_positive_tests": bool(RUNNING_POS_RE.search(plain)),
         "is_isolated": ".isolated." in job_label,
+        "inversions": judge_inversions(plain) if step == "conformance-mutation" else [],
         "step": step,
         "job_label": job_label,
     }
@@ -1298,7 +1385,6 @@ def _check_pass_witness(
     job_label: str,
     exit_code: int,
     command: list[str],
-    rch_env: dict[str, str],
 ) -> str | None:
     if facts["unsettled"]:
         return "unsettled RCH completion marker in log"
@@ -1308,48 +1394,14 @@ def _check_pass_witness(
         if exit_code != 0:
             return f"local PASS receipt has nonzero exit_code={exit_code}"
         return None
-    if step == "conformance-mutation":
-        if not facts["remote_exits"] or facts["remote_exits"][-1] != exit_code:
-            return f"missing matching remote completion exit={exit_code}"
-        if job_label == "list":
-            if exit_code != 0 or not facts["has_listed_tests"]:
-                return "conformance-mutation list did not produce compiled tests"
-            return None
-        if job_label == "baseline":
-            if (
-                exit_code != 0
-                or not facts["has_ok_summary"]
-                or facts["failed"] != 0
-                or facts["ignored"] != 0
-                or facts["passed"] <= 0
-            ):
-                return "conformance-mutation baseline is not a complete green run"
-            return None
-        if job_label.startswith("mutation."):
-            expected_inverse = job_label.removeprefix("mutation.")
-            actual_inverse = rch_env.get("FA_CONFORMANCE_INVERT", "")
-            if actual_inverse != expected_inverse or not expected_inverse:
-                return (
-                    f"conformance-mutation inverse env FA_CONFORMANCE_INVERT={actual_inverse!r} "
-                    f"does not match job `{job_label}`"
-                )
-            if (
-                exit_code != 101
-                or not facts["has_failed_summary"]
-                or facts["failed"] != 1
-                or facts["ignored"] != 0
-                or facts["failed_test_names"] != [expected_inverse]
-            ):
-                return (
-                    f"conformance-mutation inverse run did not fail exactly `{expected_inverse}` "
-                    f"(exit={exit_code}, failed={facts['failed_test_names']})"
-                )
-            return None
-        return None
     if exit_code != 0:
         return f"PASS receipt has nonzero exit_code={exit_code}"
     if not facts["has_remote_exit_0"]:
         return "missing 'Remote command finished: exit=0' marker"
+    if step == "conformance-mutation":
+        # Its failed tests are the inverted ones, so the judge of the marked runs decides.
+        wrong = [f"{subject}: {why}" for verdict, subject, why in facts["inversions"] if verdict != "PASS"]
+        return "; ".join(wrong) if wrong else None
     if facts["has_remote_exit_nonzero"] or facts["has_failed_summary"] or facts["has_failed_line"]:
         return "contradictory failed execution in log"
     if step in ("test", "test-list") and any("mark_test_binary.sh" in word for word in command):
@@ -1421,22 +1473,9 @@ def build_job_receipt(
             raise ValueError(
                 f"job {job_label}: unsettled RCH completion without a finished nonzero exit leaves no receipt"
             )
-        if step == "conformance-mutation" and job_label.startswith("mutation.") and status == "FAIL":
-            # A correct inverse mutation run exits 101; if unsettled it leaves NO receipt (not FAIL!).
-            expected_inv = job_label.removeprefix("mutation.")
-            if (
-                int(exit_code) == 101
-                and facts["has_failed_summary"]
-                and facts["failed"] == 1
-                and facts["ignored"] == 0
-                and facts["failed_test_names"] == [expected_inv]
-            ):
-                raise ValueError(
-                    f"job {job_label}: accepted inverse mutation run with unsettled wrapper leaves no receipt"
-                )
     if status == "PASS":
         why = _check_pass_witness(
-            facts, step=step, job_label=job_label, exit_code=exit_code, command=command, rch_env=env_clean
+            facts, step=step, job_label=job_label, exit_code=exit_code, command=command
         )
         if why is not None:
             raise ValueError(f"job {job_label}: cannot record PASS receipt ({why})")
@@ -1872,7 +1911,6 @@ def validate_job_receipt(
             job_label=job_label,
             exit_code=int(receipt["exit_code"]),
             command=receipt["command"],
-            rch_env=receipt["rch_env"],
         )
         if why is not None:
             return {
@@ -2374,6 +2412,30 @@ def cmd_order_log(args: argparse.Namespace) -> int:
     return 4 if unmatched else 3 if silent else 0
 
 
+def cmd_judge_inversions(args: argparse.Namespace) -> int:
+    """Print one tab-separated `verdict test why` line per run of a conformance-mutation log.
+
+    KILLED stands for the whole job. UNSETTLED comes first when rch has not confirmed the
+    completion: then nothing passes, but a failure or a kill still counts.
+    """
+    whole = "conformance-mutation"
+    log_bytes = Path(args.log).read_bytes()
+    facts = recompute_log_facts(log_bytes, step=whole, job_label="")
+    verdicts = facts["inversions"]
+    if is_killed_run(args.exit_code, log_bytes):
+        verdicts = [("KILLED", whole, f"stopped (exit {args.exit_code}) or out of disk space")]
+    elif facts["remote_exits"] and facts["remote_exits"] != [args.exit_code]:
+        why = f"the command ended with exit {args.exit_code}, the remote one with {facts['remote_exits']}"
+        verdicts = [("UNRUN", whole, why)]
+    if facts["unsettled"]:
+        verdicts = [("UNSETTLED", whole, "recover the existing rch wrapper before another run")] + [
+            verdict for verdict in verdicts if verdict[0] in ("FAIL", "KILLED")
+        ]
+    for verdict in verdicts:
+        print(*verdict, sep="\t")
+    return 0
+
+
 def cmd_receipt_killed(args: argparse.Namespace) -> int:
     """Exit 0 when a job of this label was killed on the commit, 1 when none was.
 
@@ -2667,6 +2729,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ol = sub.add_parser("order-log", help="Put cargo's names in front of their binaries' results")
     p_ol.add_argument("--log", required=True)
 
+    p_ji = sub.add_parser("judge-inversions", help="Judge the marked runs of a conformance-mutation log")
+    p_ji.add_argument("--log", required=True)
+    p_ji.add_argument("--exit-code", type=int, required=True)
+
     p_rk = sub.add_parser("receipt-killed", help="Whether a job of this label was killed")
     p_rk.add_argument("--store-dir", required=True)
     p_rk.add_argument("--tree", required=True)
@@ -2719,6 +2785,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_receipt_write(args)
     if args.cmd == "order-log":
         return cmd_order_log(args)
+    if args.cmd == "judge-inversions":
+        return cmd_judge_inversions(args)
     if args.cmd == "receipt-killed":
         return cmd_receipt_killed(args)
     if args.cmd == "receipt-status":
