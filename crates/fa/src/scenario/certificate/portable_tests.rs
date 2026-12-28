@@ -2,7 +2,6 @@
 //! conditional mathematics. The verifier never opens the producer's book.
 
 use super::*;
-use crate::foreign_money::ValuedAtPar;
 use crate::signed_approval::ApproveWithKey;
 use crate::{BookKeys, Entropy, ProducedBundle, scenario_math_request};
 use fa_journal::scenario::ScenarioPeriodRule;
@@ -26,6 +25,18 @@ fn day(month: u8, date: u8) -> DateDay {
 fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
+/// The fixture book's parameters in `base_unit`.
+fn spec(base_unit: UnitId) -> BookSpec {
+    BookSpec {
+        book_id: BOOK,
+        name: "Conditional scenario mathematics".into(),
+        base_unit,
+        calendar: FiscalCalendar::monthly("scenario-math", 1, 0).unwrap(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    }
+}
 
 struct Fixture {
     book: Book,
@@ -43,15 +54,7 @@ impl Fixture {
         let share = units.lookup("SHARE").unwrap();
         let mut book = Book::create_memory(
             BookKeys::for_development(0x6a),
-            BookSpec {
-                book_id: BOOK,
-                name: "Conditional scenario mathematics".into(),
-                base_unit: usd,
-                calendar: FiscalCalendar::monthly("scenario-math", 1, 0).unwrap(),
-                time_zone_policy: None,
-                entities: Vec::new(),
-                opening_date: None,
-            },
+            spec(usd),
             Entropy::deterministic(106),
         )
         .unwrap();
@@ -624,17 +627,255 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
     );
 }
 
+/// A scenario bundle with values in the book's currency, taken apart.
+struct ValuedParts {
+    certificate: Vec<u8>,
+    trunk: Vec<u8>,
+    map: Vec<u8>,
+    documents: Vec<ScenarioDocument>,
+    registries: Vec<(String, Vec<u8>)>,
+    book_spec: Vec<u8>,
+}
+fn valued_parts(bundle: &[u8]) -> ValuedParts {
+    let mut r = Reader::new(bundle);
+    assert_eq!(
+        r.bytes(64, "format").unwrap(),
+        fa_notary::scenario::SCENARIO_MATH_BUNDLE_FORMAT
+    );
+    assert_eq!(
+        r.str(64, "method").unwrap(),
+        fa_notary::scenario::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD
+    );
+    let certificate = r.bytes(64 * 1024 * 1024, "certificate").unwrap().to_vec();
+    let trunk = r.bytes(64 * 1024 * 1024, "trunk").unwrap().to_vec();
+    let map = r.bytes(64 * 1024 * 1024, "map").unwrap().to_vec();
+    let documents = r
+        .list(65_536, "documents", |r| {
+            Ok(ScenarioDocument {
+                oid: Oid(r.fixed("oid")?),
+                kind: r.u8("kind")?,
+                bytes: r.bytes(64 * 1024 * 1024, "bytes")?.to_vec(),
+            })
+        })
+        .unwrap();
+    let registries = r
+        .list(8, "registries", |r| {
+            Ok((
+                r.str(64, "registry.name")?.to_owned(),
+                r.bytes(1024 * 1024, "registry.canonical")?.to_vec(),
+            ))
+        })
+        .unwrap();
+    let book_spec = r.bytes(64 * 1024, "book_spec").unwrap().to_vec();
+    r.finish().unwrap();
+    ValuedParts {
+        certificate,
+        trunk,
+        map,
+        documents,
+        registries,
+        book_spec,
+    }
+}
+impl ValuedParts {
+    fn bundle(&self) -> Vec<u8> {
+        fa_notary::scenario::assemble_valued(
+            &self.certificate,
+            &self.trunk,
+            &self.map,
+            &self.documents,
+            &self.registries,
+            &self.book_spec,
+        )
+        .unwrap()
+        .bytes
+    }
+}
+
+/// A Rate of 1.1 dollars per euro for `date`, retained in the book.
+fn retain_rate(f: &mut Fixture, date: DateDay) -> Oid {
+    let rate = crate::FxRateDocument::new(
+        crate::FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: f.eur,
+            rate_num: 11,
+            rate_den: 10,
+            rounding: fa_money::RoundingLaw::HalfEven,
+        },
+        date,
+        1_767_571_200_000_000_000,
+        crate::FxRatePurpose::SpotClose,
+        "fixture quote at 1.1 USD per EUR",
+    )
+    .unwrap();
+    f.book
+        .upload_fx_rate(&cap(&["read", "post"]), &rate)
+        .unwrap()
+        .unwrap()
+        .oid
+}
+
+/// fa-9wvf: a but-for sale of 60.00 euros, valued at 66.00 dollars from a
+/// Rate the book received before the fork, is verified without the book.
+/// Each value is recomputed from the Rate the bundle carries; the diff stays
+/// per native unit. A value one cent off, a Rate received after the fork and
+/// a Rate of another day cannot be signed by an honest book; those are
+/// planted directly in `fa-verify`
+/// (`a_wrong_or_missing_rate_of_an_assumed_entry_is_refused`).
 #[test]
-fn a_scenario_that_assumes_foreign_money_says_why_it_cannot_be_bundled() {
+fn a_scenario_with_foreign_money_verifies_offline_with_its_rate() {
     let mut f = Fixture::new();
-    // The scenario reads the book as of its fork, so the euro's rate is
-    // retained before that.
-    let assumed = f.proposal("assumed-eur", day(1, 17), "1000", "4000", f.eur, 60);
-    let assumed = f.book.at_par(assumed);
+    let rate = retain_rate(&mut f, day(1, 17));
+    let sale = f.proposal("assumed-eur", day(1, 17), "1000", "4000", f.eur, 6000);
+    let sale = f
+        .book
+        .value_fx_proposal(
+            &cap(&["read", "post"]),
+            sale,
+            crate::FxLawId::SpotClose,
+            &[rate],
+        )
+        .unwrap()
+        .unwrap();
+    let base = sale.base_totals.clone().unwrap();
+    assert_eq!((base.debits, base.credits), (6600, 6600));
     f.open();
-    f.plan("assumed-sale", day(1, 15), "1000", "4000", f.usd, 500);
-    f.assume(assumed);
+    f.plan("assumed-usd", day(1, 15), "1000", "4000", f.usd, 500);
+    f.assume(sale);
     let certified = f.certify(false);
+    let request = f
+        .book
+        .scenario_math_request_for_diff(&cap(&["read"]), &certified.report)
+        .unwrap()
+        .unwrap();
+    let expected = ScenarioExpectation::decode(&request).unwrap();
+    assert_eq!(expected.encode().unwrap(), request);
+    assert_eq!(
+        expected.method,
+        crate::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD
+    );
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    let (usd, eur) = (f.usd, f.eur);
+    drop(f);
+    let pin = certified.certificate.digest();
+
+    let replay = verify(&produced, key, &expected, pin);
+    assert_eq!(replay.output, certified.certificate.output());
+    assert_eq!(replay.checked_intents, 2);
+    // The evidence, the assumption and the Rate.
+    assert_eq!(replay.checked_documents, 3);
+    let valuation = replay.valuation.as_ref().unwrap();
+    assert_eq!(valuation.base_unit, usd.0);
+    assert_eq!(valuation.entries.len(), 1);
+    let value = &valuation.entries[0];
+    assert_eq!(
+        (value.ordinal, value.law, value.debits, value.credits),
+        (1, "SpotClose", 6600, 6600)
+    );
+    assert_eq!(value.rates, [rate.0]);
+    assert_eq!(value.plan_record, certified.certificate.intents()[1].0);
+    let euros = replay
+        .rows
+        .iter()
+        .find(|row| row.code == "1000" && row.unit == eur.0)
+        .unwrap();
+    assert_eq!(
+        (euros.trunk_debits, euros.scenario_debits, euros.delta),
+        (0, 6000, 6000)
+    );
+    let parts = valued_parts(&produced.bundle.bytes);
+    assert_eq!(parts.book_spec, spec(usd).canonical_bytes().unwrap());
+    assert_eq!(parts.bundle(), produced.bundle.bytes);
+    assert!(
+        parts
+            .documents
+            .iter()
+            .any(|document| document.oid == rate && document.kind == 11)
+    );
+
+    let refused = |bundle: &[u8], question: &ScenarioExpectation| {
+        verify_scenario_math_expected(bundle, &[key], None, None, question, Some(pin))
+            .unwrap_err()
+            .predicate
+    };
+    // The question of a scenario without values.
+    let mut plain = expected.clone();
+    plain.method = crate::NATIVE_ORIGINAL_ADDITIVE_METHOD.into();
+    assert_eq!(refused(&produced.bundle.bytes, &plain), "scenario_profile");
+    // Without the Rate, or with another Rate's bytes in its place.
+    let mut without = valued_parts(&produced.bundle.bytes);
+    without.documents.retain(|document| document.oid != rate);
+    assert_eq!(refused(&without.bundle(), &expected), "scenario_documents");
+    let mut swapped = valued_parts(&produced.bundle.bytes);
+    let at = swapped
+        .documents
+        .iter()
+        .position(|document| document.oid == rate)
+        .unwrap();
+    let last = swapped.documents[at].bytes.len() - 1;
+    swapped.documents[at].bytes[last] ^= 1;
+    assert_eq!(refused(&swapped.bundle(), &expected), "scenario_documents");
+    // The euro as the book's currency, or another scale for the euro.
+    let mut forged = valued_parts(&produced.bundle.bytes);
+    forged.book_spec = spec(eur).canonical_bytes().unwrap();
+    assert_eq!(refused(&forged.bundle(), &expected), "functional_valuation");
+    let mut forged = valued_parts(&produced.bundle.bytes);
+    let units = forged
+        .registries
+        .iter()
+        .position(|(name, _)| name == "units")
+        .unwrap();
+    forged.registries[units].1.push(b'\n');
+    assert_eq!(refused(&forged.bundle(), &expected), "registry_closure");
+}
+
+/// Foreign money and dimension tags together are not bundled yet (fa-9wvf);
+/// the refusal names native replay and the scenario an outsider can check.
+#[test]
+fn a_foreign_scenario_with_dimension_tags_says_why_it_cannot_be_bundled() {
+    let mut f = Fixture::new();
+    let ops = f
+        .book
+        .create_dimension_value(
+            &crate::dimension::DimensionValueSpec {
+                dimension: "cost_center".into(),
+                code: "OPS".into(),
+                name: "Operations".into(),
+                parent: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            PRINCIPAL,
+            b"dim-ops",
+            &cap(&["schema_change"]),
+        )
+        .unwrap()
+        .unwrap()
+        .value
+        .vid;
+    let rate = retain_rate(&mut f, day(1, 17));
+    let mut sale = f.proposal("assumed-eur", day(1, 17), "1000", "4000", f.eur, 6000);
+    sale.legs[0].dimension_set = vec![(2, ops)];
+    let sale = f
+        .book
+        .value_fx_proposal(
+            &cap(&["read", "post"]),
+            sale,
+            crate::FxLawId::SpotClose,
+            &[rate],
+        )
+        .unwrap()
+        .unwrap();
+    f.open();
+    f.assume(sale);
+    let certified = f.certify(false);
+    let request = f
+        .book
+        .scenario_math_request_for_diff(&cap(&["read"]), &certified.report)
+        .unwrap()
+        .unwrap_err();
+    assert!(request.message.contains("not both together"), "{request:?}");
     f.book
         .checkpoint(PRINCIPAL, &cap(&["read", "produce", "witness"]))
         .unwrap()
@@ -653,11 +894,11 @@ fn a_scenario_that_assumes_foreign_money_says_why_it_cannot_be_bundled() {
     assert!(
         refusal
             .message
-            .contains("assumes an entry in another currency"),
+            .contains("assumes an entry in another currency and tags legs with dimensions"),
         "{refusal:?}"
     );
     let replay = format!(
-        "fa replay C:{}",
+        "fa replay C:{} --json",
         crate::certificate::hex(certified.certificate.digest())
     );
     assert!(refusal.fix.contains(&replay), "{refusal:?}");
@@ -668,6 +909,47 @@ fn a_scenario_that_assumes_foreign_money_says_why_it_cannot_be_bundled() {
             .unwrap(),
         certified.report
     );
+}
+
+/// fa-9wvf: a scenario without foreign money keeps the method, the question
+/// and the bytes of `native-original-additive:v1`. The layout is written here
+/// on its own, not with the producer's encoder.
+#[test]
+fn a_scenario_without_foreign_money_keeps_its_bundle_bytes() {
+    let mut f = Fixture::new();
+    f.open();
+    f.plan("assumed-sale", day(1, 15), "1000", "4000", f.usd, 500);
+    f.plan("assumed-shares", day(1, 17), "1000", "4000", f.share, 60);
+    let certified = f.certify(false);
+    let request = f
+        .book
+        .scenario_math_request_for_diff(&cap(&["read"]), &certified.report)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request,
+        scenario_math_request(BOOK, &certified.report).unwrap()
+    );
+    let expected = question(&certified.report);
+    assert_eq!(expected.method, crate::NATIVE_ORIGINAL_ADDITIVE_METHOD);
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    drop(f);
+    let replay = verify(&produced, key, &expected, certified.certificate.digest());
+    assert!(replay.valuation.is_none());
+    let parts = parts(&produced.bundle.bytes);
+    let mut w = Writer::new();
+    w.bytes(fa_notary::scenario::SCENARIO_MATH_BUNDLE_FORMAT)
+        .str(fa_notary::scenario::NATIVE_ORIGINAL_ADDITIVE_METHOD)
+        .bytes(&parts.certificate)
+        .bytes(&parts.trunk)
+        .bytes(&parts.map)
+        .list(&parts.documents, |w, document| {
+            w.fixed(&document.oid.0)
+                .u8(document.kind)
+                .bytes(&document.bytes);
+        });
+    assert_eq!(w.finish().unwrap(), produced.bundle.bytes);
 }
 
 #[test]

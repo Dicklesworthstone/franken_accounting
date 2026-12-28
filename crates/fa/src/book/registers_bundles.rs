@@ -462,6 +462,14 @@ impl Book {
         ))
     }
 
+    pub(crate) fn scenario_valuation_closure(
+        &self,
+        trunk: &crate::ReportCertificate,
+    ) -> Outcome<crate::scenario::portable::ValuationClosure> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.scenario_valuation_closure(&purposes, trunk))
+    }
+
     pub(crate) fn finish_scenario_math_bundle(
         &mut self,
         principal: VId,

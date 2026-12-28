@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use arithmetic::convert_magnitude;
 pub(super) use unvalued::Unvalued;
-pub(super) use valuation::{MAX_RATE_BYTES, MAX_RATES};
+pub(super) use valuation::{AssumedInput, MAX_RATE_BYTES, MAX_RATES, verify_assumed};
 pub(crate) use valuation::{RateTerms, law_oid, rate_terms};
 pub(super) const MAX_BOOK_BYTES: usize = 1024 * 1024;
 pub(super) const OUTPUT_FORMAT: &[u8] = b"fa:functional-trial-balance:v1";

@@ -832,6 +832,23 @@ pub(super) fn verify(
     ))
 }
 
+/// The four registries a native report certificate binds, checked against its
+/// closure, and the units they define: scale, and whether each is a currency.
+/// A scenario that assumes foreign money values it with these (fa-9wvf). They
+/// register no FX law profile; the scenario admits only SpotClose and
+/// PeriodAverage, which need none.
+pub(super) fn verify_native_units(
+    inputs: &[(&str, &[u8])],
+    expected: &[u8; 32],
+) -> Result<FunctionalRegistry, ReportError> {
+    verify(inputs, expected, false)?;
+    let (_, units) = inputs
+        .iter()
+        .find(|(name, _)| *name == "units")
+        .ok_or_else(|| invalid("the native registry closure has no units document"))?;
+    functional_definitions(&document(units)?)
+}
+
 /// Procedure certificates close over the native source, their original procedure
 /// registry, and the policy identifier used by the deterministic decision
 /// card. Policy admission and journaled activation remain outside this proof.

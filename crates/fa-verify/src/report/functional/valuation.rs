@@ -165,6 +165,26 @@ fn rate(
             "Rate bytes differ from their content address",
         ));
     }
+    rate_content(
+        commitment,
+        received_by,
+        content,
+        canonical_mime,
+        base,
+        registry,
+    )
+}
+/// A Rate's canonical terms, in the book's base and a registered currency.
+/// A scenario bundle carries the content without its DocumentRecord, and its
+/// intake receipt names who received it (fa-9wvf).
+fn rate_content(
+    commitment: [u8; 32],
+    received_by: u128,
+    content: &[u8],
+    canonical_mime: bool,
+    base: u32,
+    registry: &registry::FunctionalRegistry,
+) -> Result<Rate, ReportError> {
     let terms = rate_terms(content)?;
     if terms.base != base
         || !registry
@@ -243,6 +263,27 @@ pub(crate) fn rate_terms(content: &[u8]) -> Result<RateTerms, ReportError> {
         date,
         purpose,
     })
+}
+
+/// The entry cites the Rate it is valued with as rate evidence, by its exact
+/// commitment.
+fn cites(info: &metadata::EntryInfo<'_>, oid: &[u8; 32], rate: &Rate) -> Result<(), ReportError> {
+    let citations: Vec<_> = info
+        .evidence
+        .iter()
+        .filter(|(document, _, role)| document == oid && *role == 3)
+        .collect();
+    if citations.is_empty()
+        || citations
+            .iter()
+            .any(|(_, commitment, _)| *commitment != rate.commitment)
+    {
+        return Err(failed(
+            "functional_rates",
+            "Rate citation is absent or has another commitment",
+        ));
+    }
+    Ok(())
 }
 
 /// The envelope decoder has already authenticated the complete custody body.
@@ -767,21 +808,7 @@ pub(super) fn verify_history(
                 let rate = rates
                     .get(oid)
                     .ok_or_else(|| failed("functional_rates", "incomplete Rate closure"))?;
-                let citations: Vec<_> = info
-                    .evidence
-                    .iter()
-                    .filter(|(document, _, role)| document == oid && *role == 3)
-                    .collect();
-                if citations.is_empty()
-                    || citations
-                        .iter()
-                        .any(|(_, commitment, _)| *commitment != rate.commitment)
-                {
-                    return Err(failed(
-                        "functional_rates",
-                        "Rate citation is absent or has another commitment",
-                    ));
-                }
+                cites(info, oid, rate)?;
                 first_use
                     .entry(*oid)
                     .and_modify(|at| *at = (*at).min(envelope.commit_seq))
@@ -998,4 +1025,135 @@ pub(super) fn verify_history(
         })
         .collect();
     Ok((checked, unvalued))
+}
+
+/// An entry a scenario assumes, as its authenticated Plan states it.
+pub(in crate::report) struct AssumedInput<'a> {
+    pub proposal: &'a [u8],
+    pub legs: &'a [Leg],
+    pub info: &'a metadata::EntryInfo<'a>,
+    pub day: i32,
+    pub period: &'a str,
+}
+
+/// An assumed entry's value in the book's currency, recomputed from the
+/// Rates it cites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::report) struct AssumedValue {
+    /// The law's registered id: 1 SpotClose or 3 PeriodAverage.
+    pub law: u16,
+    pub rates: Vec<[u8; 32]>,
+    pub debits: i128,
+    pub credits: i128,
+}
+
+/// Recompute the value of every assumed entry that states one (fa-9wvf), as
+/// [`verify_history`] does for a journal entry: the law, each Rate's terms,
+/// date and purpose, each leg's conversion and rounding, the designated
+/// residual, and base debits equal to base credits in every legal entity.
+/// A Rate counts only when the signed prefix received it at or before
+/// `fork_at`: the scenario reads the book as it stood then. `documents` is
+/// the scenario's document closure, already matched to the entries'
+/// citations. An entry that states no value gives `None` and stays additive
+/// per native unit, as under `native-original-additive:v1`, whatever its
+/// units; settlements and revaluations are not assumed.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::report) fn verify_assumed(
+    fork_at: u64,
+    spec: &BookParameters,
+    registry: &registry::FunctionalRegistry,
+    documents: &[([u8; 32], u8, &[u8])],
+    schema: &metadata::Schema,
+    envelopes: &[LeafEnvelope],
+    records: &[(usize, &[u8])],
+    assumed: &[AssumedInput<'_>],
+) -> Result<Vec<Option<AssumedValue>>, ReportError> {
+    // A scenario assumes only Original entries.
+    const ORIGINAL: u16 = 1;
+    let mut parsed = Vec::with_capacity(assumed.len());
+    let mut cited = BTreeSet::new();
+    for entry in assumed {
+        let checked = parsed_entry(entry.proposal, entry.legs, ORIGINAL, spec, registry, schema)?;
+        if let Some(claim) = &checked.base {
+            if ![law_oid(1), law_oid(3)].contains(&claim.law) || claim.rates.is_empty() {
+                return Err(failed(
+                    "scenario_valuation",
+                    "an assumed entry is valued only under SpotClose or PeriodAverage, from the Rates it cites",
+                ));
+            }
+            cited.extend(claim.rates.iter().copied());
+        }
+        parsed.push(checked);
+    }
+    let mut received = BTreeMap::new();
+    for (envelope, &(len, payload)) in envelopes.iter().zip(records) {
+        if envelope.kind != KIND_IMPORT_RECEIPT || envelope.commit_seq > fork_at {
+            continue;
+        }
+        let (oid, commitment, received_by) = receipt(payload, len)?;
+        if cited.contains(&oid)
+            && (envelope.book_id != spec.book
+                || received.insert(oid, (commitment, received_by)).is_some())
+        {
+            return Err(failed(
+                "functional_rate_visibility",
+                "a Rate's intake receipt is repeated or belongs to another book",
+            ));
+        }
+    }
+    let mut rates = BTreeMap::new();
+    for oid in &cited {
+        let name = crate::blake3::hex(oid);
+        let Some(&(_, kind, content)) = documents.iter().find(|(document, _, _)| document == oid)
+        else {
+            return Err(failed(
+                "scenario_valuation",
+                format!("the bundle lacks Rate {name}, which an assumed entry is valued with"),
+            ));
+        };
+        let Some(&(commitment, received_by)) = received.get(oid) else {
+            return Err(failed(
+                "functional_rate_visibility",
+                format!("Rate {name} was not received at or before the scenario's fork"),
+            ));
+        };
+        if kind != 11
+            || content.len() > MAX_RATE_BYTES
+            || crate::document::doc_commit(11, content) != commitment
+        {
+            return Err(failed(
+                "functional_rates",
+                format!("Rate {name} differs from its intake receipt"),
+            ));
+        }
+        // Only a revaluation reads the media type, and no assumed entry revalues.
+        rates.insert(
+            *oid,
+            rate_content(commitment, received_by, content, false, spec.base, registry)?,
+        );
+    }
+    let mut values = Vec::with_capacity(assumed.len());
+    for (entry, checked) in assumed.iter().zip(&parsed) {
+        let Some(claim) = &checked.base else {
+            values.push(None);
+            continue;
+        };
+        for oid in &claim.rates {
+            let rate = rates
+                .get(oid)
+                .ok_or_else(|| failed("functional_rates", "missing cited Rate"))?;
+            cites(entry.info, oid, rate)?;
+        }
+        let (_, period_end) = schema.bounds(&[entry.period.to_owned()])?;
+        compute(
+            entry.legs, checked, &rates, entry.day, period_end, spec.base, registry,
+        )?;
+        values.push(Some(AssumedValue {
+            law: if claim.law == law_oid(1) { 1 } else { 3 },
+            rates: claim.rates.clone(),
+            debits: claim.debits,
+            credits: claim.credits,
+        }));
+    }
+    Ok(values)
 }

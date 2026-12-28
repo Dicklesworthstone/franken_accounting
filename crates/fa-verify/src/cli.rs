@@ -299,8 +299,10 @@ options:
   --expect-request H  scenario: optional 64-hex pin over the canonical --package-request digest.
   --scenario-request Q  scenario: independently retained canonical scenario question.
                  Fixes book, scenario, fork, exact Plan prefix, start date, periods, activity,
-                 assumptions, method (native-original-additive:v1 or
-                 native-original-additive-dimensioned:v1) and period rule: whether closed
+                 assumptions, method (native-original-additive:v1,
+                 native-original-additive-dimensioned:v1, or native-original-additive-valued:v1
+                 for foreign money, whose every assumed value is recomputed from the Rates its
+                 entry cites, received at or before the fork) and period rule: whether closed
                  periods were treated as open, which the answer then states with each period's
                  recorded state. Requires a trusted --key plus
                  either a signed outer --receipt or independent --expect certificate pin.

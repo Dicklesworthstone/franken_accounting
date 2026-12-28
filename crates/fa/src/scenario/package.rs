@@ -231,6 +231,14 @@ pub fn validate_scenario_package_spec(
     }
 
     if let Some(explicit_method) = spec.method.as_deref() {
+        if explicit_method == super::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD {
+            return Err(refused(
+                format!(
+                    "scenario method `{explicit_method}` proves conversions from the Rates and parameters it carries whole; a privilege-safe package cannot carry it"
+                ),
+                "give the recipient the full scenario bundle from `fa bundle produce <certificate>`, or package a scenario without entries in another currency",
+            ));
+        }
         let known = explicit_method == NATIVE_ORIGINAL_ADDITIVE_METHOD
             || explicit_method == NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
         if !known {
@@ -366,6 +374,12 @@ impl Book {
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in &view.intents {
             let p = planned.intent.proposal();
+            if p.base_totals.is_some() {
+                return Ok(Err(refused(
+                    "a scenario Plan assumes an entry in another currency, and a privilege-safe package cannot prove its conversion",
+                    "give the recipient the full scenario bundle from `fa bundle produce <certificate>`, whose method native-original-additive-valued:v1 recomputes each value from its Rates, or package a scenario without the entries in another currency and say which it leaves out",
+                )));
+            }
             if p.class != EntryClass::ORIGINAL
                 || p.schema_minor > 1
                 || !matches!(p.origin, EntryOrigin::Intent { intent_kind: 1, .. })

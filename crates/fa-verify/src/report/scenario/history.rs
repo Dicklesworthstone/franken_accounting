@@ -13,6 +13,8 @@ use crate::report::{ReportError, metadata, text};
 
 pub(super) struct AssumedEntry<'a> {
     pub plan_record: u128,
+    /// The entry's proposal bytes, which state its value when it has one.
+    pub proposal: &'a [u8],
     pub info: metadata::EntryInfo<'a>,
     pub day: i32,
     pub period: String,
@@ -280,6 +282,7 @@ pub(super) fn plans<'a>(
     fork_states: &BTreeMap<String, u8>,
     declarations: &mut Vec<super::ScenarioPlannerDeclaration>,
     allow_dimensions: bool,
+    valued: bool,
 ) -> Result<Vec<AssumedEntry<'a>>, ReportError> {
     let expected_id = identity(
         b"fa:vid:scenario:v1",
@@ -426,6 +429,7 @@ pub(super) fn plans<'a>(
                         expected,
                         owner,
                         allow_dimensions,
+                        valued,
                         fork_schema,
                     )?;
                     if !member_keys.insert(assumption.key) {
@@ -529,6 +533,7 @@ fn assumed_entry<'a>(
     expected: &ScenarioExpectation,
     owner: u128,
     allow_dimensions: bool,
+    valued: bool,
     fork_schema: &metadata::Schema,
 ) -> Result<AssumedEntry<'a>, ReportError> {
     let mut intent = Reader::new(bytes);
@@ -588,10 +593,27 @@ fn assumed_entry<'a>(
         );
     }
     if r.present("assumption.base_totals")? {
-        return Err(failed(
-            "scenario_profile",
-            "base valuation is outside additive native mathematics",
-        ));
+        if !valued {
+            return Err(failed(
+                "scenario_profile",
+                "base valuation is outside additive native mathematics",
+            ));
+        }
+        // The valued method recomputes the value from the entry's Rates
+        // (fa-9wvf); here it is only read past.
+        r.u32("assumption.base_unit")?;
+        r.i128("assumption.base_debits")?;
+        r.i128("assumption.base_credits")?;
+        r.fixed::<32>("assumption.fx_law")?;
+        let n = r.count(4096, 32, "assumption.rates")?;
+        for _ in 0..n {
+            r.fixed::<32>("assumption.rate")?;
+        }
+        if r.present("assumption.residual")? {
+            r.u16("assumption.residual_ordinal")?;
+            r.u32("assumption.residual_unit")?;
+            r.i128("assumption.residual_amount")?;
+        }
     }
     let key = r.bytes(64, "assumption.key")?;
     if key.is_empty() || r.u8("assumption.origin")? != 0 {
@@ -693,14 +715,16 @@ fn assumed_entry<'a>(
     if legs.len() < 2
         || details.len() != legs.len()
         || details.iter().any(|leg| {
-            leg.base_amount.is_some()
+            (!valued && leg.base_amount.is_some())
                 || (!allow_dimensions && !leg.dimensions.is_empty())
                 || !leg.settlements.is_empty()
         })
     {
         return Err(failed(
             "scenario_profile",
-            if allow_dimensions {
+            if valued {
+                "assumed Original requires at least two dimensionless legs without settlements"
+            } else if allow_dimensions {
                 "assumed Original requires at least two native legs without base valuation or settlements"
             } else {
                 "assumed Original requires at least two native, dimensionless legs without settlements"
@@ -729,6 +753,7 @@ fn assumed_entry<'a>(
     let period = fork_schema.entry_period(&info, day)?;
     Ok(AssumedEntry {
         plan_record,
+        proposal,
         info,
         day,
         period,

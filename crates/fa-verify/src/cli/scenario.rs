@@ -176,6 +176,39 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             n(report.plan_dimensions.len() as u64),
         ));
     }
+    if let Some(valuation) = &report.valuation {
+        // The rows stay gross differences per unit. In the book's currency
+        // each assumed entry's value was proved, not a difference (fa-9wvf).
+        summary.push(("difference", s("gross_per_unit")));
+        summary.push(("book_currency_difference", s("not_stated")));
+        summary.push(("base_unit", n(u64::from(valuation.base_unit))));
+        summary.push((
+            "book_parameters_source",
+            s(valuation.book_parameters_source),
+        ));
+        summary.push((
+            "assumed_values",
+            Json::List(
+                valuation
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        Json::Obj(vec![
+                            ("ordinal", n(entry.ordinal as u64)),
+                            ("plan_record", s(format!("{:032x}", entry.plan_record))),
+                            ("law", s(entry.law)),
+                            (
+                                "rates",
+                                Json::List(entry.rates.iter().map(|oid| h(oid)).collect()),
+                            ),
+                            ("base_debits", amount(entry.debits)),
+                            ("base_credits", amount(entry.credits)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     checks.push(Check::pass("scenario_math", report.scope, summary));
     for planner in &report.planner_declarations {
         checks.push(Check::pass(

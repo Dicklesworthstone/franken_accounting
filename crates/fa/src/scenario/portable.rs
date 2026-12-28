@@ -9,13 +9,18 @@ use fa_journal::{DocumentRead, Refusal, exit};
 use fa_model::{EntryClass, EntryOrigin, Oid};
 use fa_notary::scenario::{
     MAX_SCENARIO_DOCUMENTS, MAX_SCENARIO_MATH_BYTES, ScenarioDocument, assemble,
-    assemble_dimensioned,
+    assemble_dimensioned, assemble_valued,
 };
 use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId};
 
 use super::{SCENARIO_DIFF_CERTIFICATE_FORMAT, ScenarioDiffCertificate, certificate};
 use crate::{Book, BookError, Outcome, ProducedBundle};
+
+/// What lets an outsider recompute a scenario's values in another currency
+/// (fa-9wvf): the trunk certificate's registry closure as (name, canonical
+/// bytes), then the book's version-2 parameters.
+pub(crate) type ValuationClosure = (Vec<(String, Vec<u8>)>, Vec<u8>);
 
 /// Export the recipient's question alongside a native diff, before delivery of
 /// its proof, using `native-original-additive:v1`. This is not a claim that the
@@ -29,15 +34,17 @@ pub fn scenario_math_request(
 }
 
 /// Export the recipient's question alongside a native diff for an explicit
-/// supported scenario mathematical profile (`native-original-additive:v1` or
-/// `native-original-additive-dimensioned:v1`).
+/// supported scenario mathematical profile (`native-original-additive:v1`,
+/// `native-original-additive-dimensioned:v1` or
+/// `native-original-additive-valued:v1`).
 pub fn scenario_math_request_for_method(
     book_id: fa_model::Id128,
     diff: &super::ScenarioDiff,
     method: &str,
 ) -> Result<Vec<u8>, Refusal> {
     let supported = method == super::NATIVE_ORIGINAL_ADDITIVE_METHOD
-        || method == super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
+        || method == super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+        || method == super::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD;
     if !supported
         || diff.name.is_empty()
         || diff.name.len() > 128
@@ -93,7 +100,7 @@ pub(crate) fn refused(message: impl Into<String>) -> Refusal {
         exit::REFUSAL,
         message,
         "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
-        "use a v2 scenario certificate with native Original PostEntry assumptions (dimensionless for v1, or registered/party dimensions at the fork for native-original-additive-dimensioned:v1); retain complete evidence and a checkpoint covering its Open and selected Plans; use native replay for other scenarios",
+        "use a v2 scenario certificate with native Original PostEntry assumptions (dimensionless for v1, registered/party dimensions at the fork for native-original-additive-dimensioned:v1, or dimensionless entries in another currency valued under SpotClose or PeriodAverage from Rates received by the fork for native-original-additive-valued:v1); retain complete evidence and a checkpoint covering its Open and selected Plans; use native replay for other scenarios",
     )
 }
 
@@ -111,20 +118,40 @@ fn closes_a_year(scenario: &str) -> Refusal {
     )
 }
 
-/// An entry in another currency carries its value in the book's (FA-REF-222),
-/// and the additive method recomputes no conversion.
-fn assumes_foreign_money(source: &ScenarioDiffCertificate) -> Refusal {
+/// The method the selected Plans need. An entry in another currency carries
+/// its value in the book's (FA-REF-222), which the valued method recomputes
+/// from the entry's Rates (fa-9wvf); a dimension tag needs the dimensioned
+/// method. `None`: both at once, which no method proves yet.
+fn method_for(selected: &[fa_journal::PlannedIntent]) -> Option<&'static str> {
+    let proposals = || selected.iter().map(|planned| planned.intent.proposal());
+    let dimensioned = proposals().any(|p| p.legs.iter().any(|leg| !leg.dimension_set.is_empty()));
+    let valued = proposals().any(|p| p.base_totals.is_some());
+    match (dimensioned, valued) {
+        (true, true) => None,
+        (true, false) => Some(super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD),
+        (false, true) => Some(super::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD),
+        (false, false) => Some(super::NATIVE_ORIGINAL_ADDITIVE_METHOD),
+    }
+}
+
+/// A scenario whose Plans assume foreign money and tag legs with dimensions.
+fn assumes_foreign_money_with_dimensions(
+    scenario: &str,
+    certificate: Option<&[u8; 32]>,
+) -> Refusal {
+    let replay = certificate.map_or_else(
+        || "fa replay C:<certificate> --json".to_string(),
+        |digest| format!("fa replay C:{} --json", crate::certificate::hex(digest)),
+    );
     Refusal::new(
         fa_notary::code::SCOPE_UNSUPPORTED,
         exit::REFUSAL,
         format!(
-            "scenario `{}` assumes an entry in another currency, and a bundle for an outsider cannot prove its conversion yet",
-            source.name()
+            "scenario `{scenario}` assumes an entry in another currency and tags legs with dimensions, and a bundle for an outsider proves either one, not both together yet"
         ),
         "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
         format!(
-            "check the whole scenario inside the book with `fa replay C:{} --json`; for an outsider, fork a second scenario without the entries in another currency, certify and bundle that one, and tell the recipient which entries it leaves out",
-            crate::certificate::hex(source.digest())
+            "check the whole scenario inside the book with `{replay}`; for an outsider, fork a second scenario whose entries carry no dimension tags, certify and bundle that one, and tell the recipient what it leaves out"
         ),
     )
 }
@@ -163,8 +190,11 @@ impl PreparedScenarioMath {
 impl Book {
     /// Export the recipient's canonical question for a certified diff,
     /// selecting `native-original-additive:v1` when all selected Plans are
-    /// dimensionless and `native-original-additive-dimensioned:v1` when any
-    /// selected Plan leg carries a dimension tag.
+    /// dimensionless and in the book's currency or other units,
+    /// `native-original-additive-dimensioned:v1` when any selected Plan leg
+    /// carries a dimension tag, and `native-original-additive-valued:v1` when
+    /// a dimensionless Plan assumes an entry valued from another currency.
+    /// Plans with both are refused.
     pub fn scenario_math_request_for_diff(
         &self,
         capability: &Capability,
@@ -177,18 +207,8 @@ impl Book {
         if view.intents.len() < diff.intents {
             return Ok(Err(refused("selected scenario Plan prefix is unavailable")));
         }
-        let dimensioned = view.intents.iter().take(diff.intents).any(|planned| {
-            planned
-                .intent
-                .proposal()
-                .legs
-                .iter()
-                .any(|leg| !leg.dimension_set.is_empty())
-        });
-        let method = if dimensioned {
-            super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
-        } else {
-            super::NATIVE_ORIGINAL_ADDITIVE_METHOD
+        let Some(method) = method_for(&view.intents[..diff.intents]) else {
+            return Ok(Err(assumes_foreign_money_with_dimensions(&diff.name, None)));
         };
         Ok(scenario_math_request_for_method(
             self.context().book_id,
@@ -206,7 +226,14 @@ impl Book {
     /// effects, never trunk members. Historical planner admission and native
     /// SeqMap marker membership remain explicitly unjudged.
     ///
-    /// Dimensionless scenarios emit `native-original-additive:v1` unchanged.
+    /// A dimensionless scenario that assumes foreign money emits
+    /// `native-original-additive-valued:v1` (fa-9wvf): the trunk certificate's
+    /// registry closure and the book's version-2 parameters travel beside the
+    /// Rates its entries cite, and the verifier recomputes each value under
+    /// SpotClose or PeriodAverage. Other laws, and foreign money with
+    /// dimension tags, are refused.
+    /// Dimensionless scenarios without foreign money emit
+    /// `native-original-additive:v1` unchanged.
     /// Scenarios whose selected Plans carry registered (`2..=9`) or party
     /// (`12`) dimensions emit `native-original-additive-dimensioned:v1` with
     /// the complete canonical fork dimension definitions and prefix/plan
@@ -249,34 +276,34 @@ impl Book {
                 "selected scenario prefix splits an atomic Plan record",
             )));
         }
-        let dimensioned = view.intents.iter().take(through).any(|planned| {
-            planned
-                .intent
-                .proposal()
-                .legs
-                .iter()
-                .any(|leg| !leg.dimension_set.is_empty())
-        });
-        let method_name = if dimensioned {
-            super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
-        } else {
-            super::NATIVE_ORIGINAL_ADDITIVE_METHOD
+        let Some(method_name) = method_for(&view.intents[..through]) else {
+            return Ok(Err(assumes_foreign_money_with_dimensions(
+                source.name(),
+                Some(source.digest()),
+            )));
         };
+        let dimensioned = method_name == super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
+        let valued = method_name == super::NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD;
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in view.intents.iter().take(through) {
             let p = planned.intent.proposal();
             if p.class == EntryClass::CLOSING && view.body.period_rule.opens_periods() {
                 return Ok(Err(closes_a_year(source.name())));
             }
-            if p.class == EntryClass::ORIGINAL && p.base_totals.is_some() {
-                return Ok(Err(assumes_foreign_money(source)));
-            }
+            // Offline, a value is recomputed only under the direct laws;
+            // settlements and revaluations are not ordinary additive entries.
+            let direct = p.base_totals.as_ref().is_none_or(|base| {
+                matches!(
+                    crate::FxLawId::from_oid(&base.fx_law_oid),
+                    Some(crate::FxLawId::SpotClose | crate::FxLawId::PeriodAverage)
+                )
+            });
             if p.class != EntryClass::ORIGINAL
                 || p.schema_minor > 1
                 || !matches!(p.origin, EntryOrigin::Intent { intent_kind: 1, .. })
                 || !planned.intent.approvals().is_empty()
                 || p.control.is_some()
-                || p.base_totals.is_some()
+                || !direct
                 || p.pending.is_some()
                 || !p.supersession.is_empty()
                 || p.has_effect_extension()
@@ -285,7 +312,7 @@ impl Book {
                     .iter()
                     .any(|total| total.debits != total.credits)
                 || p.legs.iter().any(|leg| {
-                    leg.base_amount.is_some()
+                    (p.base_totals.is_none() && leg.base_amount.is_some())
                         || (!dimensioned && !leg.dimension_set.is_empty())
                         || !leg.settles.is_empty()
                 })
@@ -396,21 +423,53 @@ impl Book {
                 Err(refusal) => return Ok(Err(refusal)),
             }
         }
-        produced.bundle = match dimension_history.as_deref() {
-            Some(history_bytes) => match assemble_dimensioned(
+        // The Rates of the assumed values are their entries' evidence, so they
+        // are among the documents already; their units' scales and the book's
+        // currency travel beside them (fa-9wvf).
+        let valuation_closure = if valued {
+            match self.scenario_valuation_closure(source.trunk())? {
+                Ok(closure) => Some(closure),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            None
+        };
+        if let Some((registries, book_spec)) = &valuation_closure {
+            content_bytes = registries.iter().fold(
+                content_bytes
+                    .saturating_add(book_spec.len())
+                    .saturating_add(64),
+                |sum, (name, bytes)| {
+                    sum.saturating_add(name.len())
+                        .saturating_add(bytes.len())
+                        .saturating_add(8)
+                },
+            );
+            if content_bytes > MAX_SCENARIO_MATH_BYTES {
+                return Ok(Err(refused("scenario mathematical closure exceeds 64 MiB")));
+            }
+        }
+        let assembled = match (dimension_history.as_deref(), &valuation_closure) {
+            (Some(history_bytes), _) => assemble_dimensioned(
                 &raw,
                 &produced.bundle.bytes,
                 &map,
                 &documents,
                 history_bytes,
-            ) {
-                Ok(bundle) => bundle,
-                Err(refusal) => return Ok(Err(refusal)),
-            },
-            None => match assemble(&raw, &produced.bundle.bytes, &map, &documents) {
-                Ok(bundle) => bundle,
-                Err(refusal) => return Ok(Err(refusal)),
-            },
+            ),
+            (None, Some((registries, book_spec))) => assemble_valued(
+                &raw,
+                &produced.bundle.bytes,
+                &map,
+                &documents,
+                registries,
+                book_spec,
+            ),
+            (None, None) => assemble(&raw, &produced.bundle.bytes, &map, &documents),
+        };
+        produced.bundle = match assembled {
+            Ok(bundle) => bundle,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         produced.documents = document_oids.into_iter().collect();
         self.finish_scenario_math_bundle(principal, capability, PreparedScenarioMath { produced })

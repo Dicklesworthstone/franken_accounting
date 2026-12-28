@@ -819,6 +819,7 @@ mod tests {
     ) -> AssumedEntry<'static> {
         AssumedEntry {
             plan_record: 99,
+            proposal: &[],
             info: posting_entry_info(999),
             day,
             period: "FY2026-P01".into(),

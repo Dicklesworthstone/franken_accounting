@@ -1424,6 +1424,217 @@ fn rate_closure_rejects_missing_extra_tampered_and_late_or_missing_intake() {
     late[2] = intake(&rate, 4);
     replay_fixture(&late, Selection::AsOf(20), 5, &book(&[]), &[rate]).unwrap();
 }
+/// The Rate's own bytes, which a scenario bundle carries beside kind 11.
+fn scenario_rate_bytes(rate: &RateFixture) -> &[u8] {
+    let mut r = Reader::new(&rate.document);
+    r.u16("document.version").unwrap();
+    r.fixed::<16>("document.book").unwrap();
+    r.u8("document.kind").unwrap();
+    r.bytes(64, "document.mime").unwrap();
+    let len = usize::try_from(r.u64("document.size").unwrap()).unwrap();
+    let content = &rate.document[rate.document.len() - len..];
+    assert_eq!(crate::document::doc_commit(11, content), rate.commitment);
+    content
+}
+/// Value entries a scenario assumes, which are not in the signed prefix,
+/// against the Rates that prefix received at or before `fork_at`.
+fn value_assumed(
+    prefix: &[Record],
+    fork_at: u64,
+    documents: &[([u8; 32], u8, &[u8])],
+    assumed: &[&Record],
+) -> Result<Vec<Option<valuation::AssumedValue>>, ReportError> {
+    let spec = BookParameters::read(&book(&[]), &BOOK)?;
+    let mut schema = metadata::Schema::default();
+    for record in prefix {
+        if record.envelope.kind != KIND_ENTRY {
+            continue;
+        }
+        let info = metadata::entry_info(&record.bytes[..record.len], &record.envelope)?;
+        if let Some((kind, bytes)) = info.schema {
+            schema.apply(kind, bytes, &BOOK, record.envelope.commit_seq)?;
+        }
+    }
+    let envelopes: Vec<_> = prefix
+        .iter()
+        .map(|record| record.envelope.clone())
+        .collect();
+    let raw: Vec<_> = prefix
+        .iter()
+        .map(|record| (record.len, record.bytes.as_slice()))
+        .collect();
+    let legs: Vec<_> = assumed
+        .iter()
+        .map(|record| check_record(&record.envelope, &record.bytes, record.len).unwrap())
+        .collect();
+    let infos = assumed
+        .iter()
+        .map(|record| metadata::entry_info(&record.bytes[..record.len], &record.envelope))
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs: Vec<_> = assumed
+        .iter()
+        .zip(&legs)
+        .zip(&infos)
+        .map(|((record, legs), info)| valuation::AssumedInput {
+            proposal: &record.bytes[..record.len],
+            legs,
+            info,
+            day: 10,
+            period: "P1",
+        })
+        .collect();
+    valuation::verify_assumed(
+        fork_at,
+        &spec,
+        &definitions(),
+        documents,
+        &schema,
+        &envelopes,
+        &raw,
+        &inputs,
+    )
+}
+/// A scenario's entry, which the signed prefix does not hold.
+fn assume(legs: &[TestLeg], claim: Option<ValuationClaim<'_>>) -> Record {
+    entry(9, 1, 10, b"assumed", legs, claim, None, None)
+}
+/// The Rate of 1/3 that the book received at sequence 3, before a fork at 3.
+fn received_rate() -> (RateFixture, Vec<Record>) {
+    let rate = rate_fixture(1, 3, 1, 10);
+    let mut prefix = schema();
+    prefix.push(intake(&rate, 3));
+    (rate, prefix)
+}
+/// fa-9wvf: a but-for entry in another currency is valued again from the Rate
+/// it cites, as a journal entry is.
+#[test]
+fn an_assumed_conversion_is_recomputed_from_its_rate_document() {
+    let (rate, prefix) = received_rate();
+    let documents = [(rate.oid, 11, scenario_rate_bytes(&rate))];
+    let valued = assume(&pair(3, 1), Some((1, &rate, None)));
+    // Foreign money that states no value stays additive per native unit, as
+    // under the method without values.
+    let unvalued = assume(&without_value("1000", "3000", 3), None);
+    assert_eq!(
+        value_assumed(&prefix, 3, &documents, &[&valued, &unvalued]).unwrap(),
+        [
+            Some(valuation::AssumedValue {
+                law: 1,
+                rates: vec![rate.oid],
+                debits: 1,
+                credits: 1,
+            }),
+            None,
+        ]
+    );
+    // A later intake outside the fork changes nothing.
+    let mut later = prefix.clone();
+    later.push(intake(&rate_fixture(2, 3, 1, 10), 7));
+    assert_eq!(
+        value_assumed(&later, 3, &documents, &[&valued]).unwrap(),
+        [Some(valuation::AssumedValue {
+            law: 1,
+            rates: vec![rate.oid],
+            debits: 1,
+            credits: 1,
+        })]
+    );
+}
+/// fa-9wvf: the Rate counts only when the book had received it by the fork,
+/// once, with these bytes and this day, and only the direct laws are
+/// recomputed.
+#[test]
+fn a_wrong_or_missing_rate_of_an_assumed_entry_is_refused() {
+    fn refused(
+        prefix: &[Record],
+        fork_at: u64,
+        documents: &[([u8; 32], u8, &[u8])],
+        assumed: &Record,
+    ) -> &'static str {
+        value_assumed(prefix, fork_at, documents, &[assumed])
+            .unwrap_err()
+            .predicate
+    }
+    let (rate, prefix) = received_rate();
+    let documents = [(rate.oid, 11, scenario_rate_bytes(&rate))];
+    let valued = assume(&pair(3, 1), Some((1, &rate, None)));
+    // A wrong Rate with a value that matches it: the book never received it
+    // by the fork.
+    let wrong = rate_fixture(2, 3, 1, 10);
+    let mut after = prefix.clone();
+    after.push(intake(&wrong, 5));
+    assert_eq!(
+        refused(
+            &after,
+            3,
+            &[(wrong.oid, 11, scenario_rate_bytes(&wrong))],
+            &assume(&pair(3, 2), Some((1, &wrong, None)))
+        ),
+        "functional_rate_visibility"
+    );
+    // One smallest unit off its conversion.
+    let off = assume(&pair(3, 2), Some((1, &rate, None)));
+    assert_eq!(
+        refused(&prefix, 3, &documents, &off),
+        "functional_valuation"
+    );
+    // Received after the fork, then received twice.
+    let mut late = prefix.clone();
+    late[2] = intake(&rate, 5);
+    assert_eq!(
+        refused(&late, 4, &documents, &valued),
+        "functional_rate_visibility"
+    );
+    let mut twice = prefix.clone();
+    twice.push(intake(&rate, 4));
+    assert_eq!(
+        refused(&twice, 4, &documents, &valued),
+        "functional_rate_visibility"
+    );
+    // Absent from the bundle, or another Rate's bytes in its place.
+    assert_eq!(refused(&prefix, 3, &[], &valued), "scenario_valuation");
+    let other = rate_fixture(2, 3, 1, 10);
+    assert_eq!(
+        refused(
+            &prefix,
+            3,
+            &[(rate.oid, 11, scenario_rate_bytes(&other))],
+            &valued
+        ),
+        "functional_rates"
+    );
+    assert_eq!(
+        refused(
+            &prefix,
+            3,
+            &[(rate.oid, 1, scenario_rate_bytes(&rate))],
+            &valued
+        ),
+        "functional_rates"
+    );
+    // A Rate of another day, and a law the method does not recompute.
+    let next_day = rate_fixture(1, 3, 1, 11);
+    let mut dated = schema();
+    dated.push(intake(&next_day, 3));
+    assert_eq!(
+        refused(
+            &dated,
+            3,
+            &[(next_day.oid, 11, scenario_rate_bytes(&next_day))],
+            &assume(&pair(3, 1), Some((1, &next_day, None)))
+        ),
+        "functional_valuation"
+    );
+    assert_eq!(
+        refused(
+            &prefix,
+            3,
+            &documents,
+            &assume(&pair(3, 1), Some((2, &rate, None)))
+        ),
+        "scenario_valuation"
+    );
+}
 #[test]
 fn unsupported_laws_missing_revaluation_basis_and_wrong_date_are_refused() {
     let (mut records, rate) = basic();

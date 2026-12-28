@@ -467,14 +467,14 @@ pub use roll_forward::{
 pub use scenario::{
     CertifiedScenarioDiff, LEGACY_SCENARIO_DIFF_CERTIFICATE_FORMAT,
     NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
-    ProducedScenarioPackage, SCENARIO_CLAIM_CONDITIONAL_ARITHMETIC,
-    SCENARIO_DIFF_CERTIFICATE_FORMAT, SCENARIO_DIFF_OUTPUT_FORMAT,
-    SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT, SCENARIO_PACKAGE_FORMAT,
-    SCENARIO_PACKAGE_REQUEST_FORMAT, SCENARIO_PRIVILEGE_MANIFEST_FORMAT, ScenarioBatchRun,
-    ScenarioBook, ScenarioDiff, ScenarioDiffCertificate, ScenarioDiffRow, ScenarioPackageRequest,
-    ScenarioPackageSpec, ScenarioPrivilegeManifest, ScenarioRun, WithheldFieldPin,
-    disclosure_policy_digest, scenario_math_request, scenario_math_request_for_method,
-    validate_scenario_package_spec,
+    NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD, ProducedScenarioPackage,
+    SCENARIO_CLAIM_CONDITIONAL_ARITHMETIC, SCENARIO_DIFF_CERTIFICATE_FORMAT,
+    SCENARIO_DIFF_OUTPUT_FORMAT, SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT,
+    SCENARIO_PACKAGE_FORMAT, SCENARIO_PACKAGE_REQUEST_FORMAT, SCENARIO_PRIVILEGE_MANIFEST_FORMAT,
+    ScenarioBatchRun, ScenarioBook, ScenarioDiff, ScenarioDiffCertificate, ScenarioDiffRow,
+    ScenarioPackageRequest, ScenarioPackageSpec, ScenarioPrivilegeManifest, ScenarioRun,
+    WithheldFieldPin, disclosure_policy_digest, scenario_math_request,
+    scenario_math_request_for_method, validate_scenario_package_spec,
 };
 pub use search::{SearchResults, SearchVerification, document_search_text};
 pub use settlement::{PreparedSettlement, SettlementPostPlan, SettlementPostRequest};

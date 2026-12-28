@@ -14,6 +14,8 @@ pub const SCENARIO_MATH_BUNDLE_FORMAT: &[u8] = b"fa:scenario-math-bundle:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_METHOD: &str = "native-original-additive:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD: &str =
     "native-original-additive-dimensioned:v1";
+/// A dimensionless scenario that assumes foreign money (fa-9wvf).
+pub const NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD: &str = "native-original-additive-valued:v1";
 pub const SCENARIO_DIMENSION_HISTORY_FORMAT: &[u8] = b"fa:scenario-dimension-history:v1";
 pub const MAX_SCENARIO_MATH_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCENARIO_DOCUMENTS: usize = 65_536;
@@ -288,6 +290,85 @@ pub fn assemble(
     seq_map: &[u8],
     documents: &[ScenarioDocument],
 ) -> Result<Bundle, Refusal> {
+    encode(
+        NATIVE_ORIGINAL_ADDITIVE_METHOD,
+        certificate,
+        trunk_bundle,
+        seq_map,
+        documents,
+        128,
+        |_| {},
+    )
+}
+
+/// Assemble a scenario that assumes foreign money
+/// (`native-original-additive-valued:v1`, fa-9wvf).
+///
+/// Preserves the v1 wire layout and appends the trunk certificate's own
+/// registry closure, list(str(name), bytes(canonical)), which states each
+/// unit's scale, then bytes(BookSpec), the book's declared version-2
+/// parameters. Each assumed value is recomputed offline from the Rates its
+/// entry cites; those travel among the documents.
+pub fn assemble_valued(
+    certificate: &[u8],
+    trunk_bundle: &[u8],
+    seq_map: &[u8],
+    documents: &[ScenarioDocument],
+    registries: &[(String, Vec<u8>)],
+    book_spec: &[u8],
+) -> Result<Bundle, Refusal> {
+    let expected = ["account_types", "entry_classes", "units", "foundations"];
+    if registries
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .ne(expected)
+        || registries
+            .iter()
+            .any(|(_, bytes)| bytes.len() > 1024 * 1024)
+        || !book_spec.starts_with(&2u16.to_le_bytes())
+        || book_spec.len() > crate::report::MAX_FUNCTIONAL_BOOK_BYTES
+    {
+        return Err(refused(
+            "a scenario with foreign money needs its trunk certificate's four-registry closure and the book's version-2 parameters",
+        ));
+    }
+    // v1's 128 bytes of framing, as the dimensioned method reserves them,
+    // then the list and BookSpec prefixes.
+    let mut tail = book_spec.len().saturating_add(192);
+    for (name, bytes) in registries {
+        tail = tail
+            .saturating_add(8)
+            .saturating_add(name.len())
+            .saturating_add(bytes.len());
+    }
+    encode(
+        NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD,
+        certificate,
+        trunk_bundle,
+        seq_map,
+        documents,
+        tail,
+        |w| {
+            w.list(registries, |w, (name, canonical)| {
+                w.str(name).bytes(canonical);
+            })
+            .bytes(book_spec);
+        },
+    )
+}
+
+/// The common wire: bytes(format), str(method), bytes(certificate),
+/// bytes(trunk), bytes(SeqMap), list(document), then the method's `tail`.
+/// `reserve` bounds the bytes beside the parts named here.
+fn encode(
+    method: &str,
+    certificate: &[u8],
+    trunk_bundle: &[u8],
+    seq_map: &[u8],
+    documents: &[ScenarioDocument],
+    reserve: usize,
+    tail: impl FnOnce(&mut Writer),
+) -> Result<Bundle, Refusal> {
     if documents.len() > MAX_SCENARIO_DOCUMENTS
         || documents.windows(2).any(|pair| pair[0].oid >= pair[1].oid)
     {
@@ -296,7 +377,7 @@ pub fn assemble(
         ));
     }
     let mut size = certificate.len();
-    for part in [trunk_bundle.len(), seq_map.len(), 128] {
+    for part in [trunk_bundle.len(), seq_map.len(), reserve] {
         size = size
             .checked_add(part)
             .ok_or_else(|| refused("scenario bundle size overflow"))?;
@@ -312,7 +393,7 @@ pub fn assemble(
     }
     let mut w = Writer::new();
     w.bytes(SCENARIO_MATH_BUNDLE_FORMAT)
-        .str(NATIVE_ORIGINAL_ADDITIVE_METHOD)
+        .str(method)
         .bytes(certificate)
         .bytes(trunk_bundle)
         .bytes(seq_map)
@@ -321,6 +402,7 @@ pub fn assemble(
                 .u8(document.kind)
                 .bytes(&document.bytes);
         });
+    tail(&mut w);
     let bytes = w.finish().map_err(|error| refused(error.to_string()))?;
     if bytes.len() > MAX_SCENARIO_MATH_BYTES {
         return Err(refused("scenario mathematical closure exceeds 64 MiB"));
@@ -352,54 +434,15 @@ pub fn assemble_dimensioned(
             "dimensioned scenario bundle requires a canonical dimension history closure",
         ));
     }
-    if documents.len() > MAX_SCENARIO_DOCUMENTS
-        || documents.windows(2).any(|pair| pair[0].oid >= pair[1].oid)
-    {
-        return Err(refused(
-            "scenario documents must be bounded, distinct and ascending",
-        ));
-    }
-    let mut size = certificate.len();
-    for part in [
-        trunk_bundle.len(),
-        seq_map.len(),
-        dimension_history.len(),
-        192,
-    ] {
-        size = size
-            .checked_add(part)
-            .ok_or_else(|| refused("scenario bundle size overflow"))?;
-    }
-    for document in documents {
-        size = size
-            .checked_add(document.bytes.len())
-            .and_then(|n| n.checked_add(37))
-            .ok_or_else(|| refused("scenario document closure size overflow"))?;
-    }
-    if size > MAX_SCENARIO_MATH_BYTES {
-        return Err(refused("scenario mathematical closure exceeds 64 MiB"));
-    }
-    let mut w = Writer::new();
-    w.bytes(SCENARIO_MATH_BUNDLE_FORMAT)
-        .str(NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD)
-        .bytes(certificate)
-        .bytes(trunk_bundle)
-        .bytes(seq_map)
-        .list(documents, |w, document| {
-            w.fixed(&document.oid.0)
-                .u8(document.kind)
-                .bytes(&document.bytes);
-        })
-        .bytes(dimension_history);
-    let bytes = w.finish().map_err(|error| refused(error.to_string()))?;
-    if bytes.len() > MAX_SCENARIO_MATH_BYTES {
-        return Err(refused("scenario mathematical closure exceeds 64 MiB"));
-    }
-    let mut digest = Hasher::new();
-    digest.update(SCENARIO_MATH_BUNDLE_FORMAT);
-    digest.update(&bytes);
-    Ok(Bundle {
-        bytes,
-        digest: digest.finalize().0,
-    })
+    encode(
+        NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD,
+        certificate,
+        trunk_bundle,
+        seq_map,
+        documents,
+        dimension_history.len().saturating_add(192),
+        |w| {
+            w.bytes(dimension_history);
+        },
+    )
 }

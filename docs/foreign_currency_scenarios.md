@@ -129,6 +129,28 @@ price never supplies inventory cost.
 
 Generic batches still refuse external-subledger derivation and inline native
 lot-disposal reviews; use the dedicated inventory invoice route for a complete
-stock sale. This work does not extend the standalone verifier's restricted
-additive-scenario profile to FX source admission. Use native scenario replay
-for the complete source-derived posting semantics.
+stock sale.
+
+## Verify a scenario without the book
+
+`fa scenario diff <name> --period <code> --certificate-out <new-file>
+--request-out <new-file>` certifies the diff and saves the question.
+`fa bundle produce --certificate <scenario-certificate>` then exports the
+scenario for `fa-verify scenario`. A scenario whose assumed entries are in
+another currency, carry no dimension tags, settle nothing and are valued
+under `SpotClose` or `PeriodAverage` uses the method
+`native-original-additive-valued:v1`. The bundle carries the Rates those
+entries cite, the units and the book's registered currency. The verifier
+recomputes each assumed entry's value from its Rates. Each Rate must have
+been received in this book at or before the fork, and the entry must cite
+it. A missing Rate, a Rate received later, another Rate or a value one cent
+off are all refused. The JSON lists each recomputed value under
+`assumed_values`. The diff rows stay per native unit: no difference in the
+book's currency is stated (`"book_currency_difference":"not_stated"`).
+
+Receipts and payments that settle an open item, revaluations, other
+valuation laws and foreign entries with dimension tags are refused, with a
+message that says so. A privilege-safe scenario package does not cover
+foreign money yet. For these, use native scenario replay
+(`fa replay C:<certificate> --json`), which covers every source-derived
+posting law.

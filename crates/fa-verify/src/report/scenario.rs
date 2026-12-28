@@ -35,7 +35,19 @@ pub const SCENARIO_DIMENSION_HISTORY_FORMAT: &[u8] = b"fa:scenario-dimension-his
 pub const NATIVE_ORIGINAL_ADDITIVE_METHOD: &str = "native-original-additive:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD: &str =
     "native-original-additive-dimensioned:v1";
+/// A dimensionless scenario that assumes foreign money (fa-9wvf). The bundle
+/// adds the trunk certificate's registry closure and the book's parameters,
+/// and each assumed value is recomputed from the Rates its entry cites. A
+/// scenario without foreign money keeps `native-original-additive:v1`.
+pub const NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD: &str = "native-original-additive-valued:v1";
 pub const MAX_SCENARIO_MATH_BYTES: usize = 64 * 1024 * 1024;
+/// The valued method's parameters travel in the bundle, and nothing signed
+/// covers their bytes. What they decide is checked instead: the book id,
+/// the calendar against the signed period controls, a registered currency
+/// as base, and that base against every signed value. The book's genesis is
+/// not proved.
+const VALUED_BOOK_PARAMETERS_SOURCE: &str =
+    "bundle-carried-parameters; book-calendar-and-base-checked; genesis-registration-not-proved";
 const MAX_INTENTS: usize = 8190;
 const MAX_DOCUMENTS: usize = 65_536;
 
@@ -78,7 +90,8 @@ impl ScenarioExpectation {
 
     fn validate(&self) -> Result<(), ReportError> {
         let supported_method = self.method == NATIVE_ORIGINAL_ADDITIVE_METHOD
-            || self.method == NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
+            || self.method == NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+            || self.method == NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD;
         if !supported_method
             || self.name.is_empty()
             || self.name.len() > 128
@@ -247,6 +260,11 @@ pub struct VerifiedScenarioMath {
     pub checked_prefix_dimension_associations: usize,
     /// Verified dimensional coordinates for each dimensioned leg of each selected Plan.
     pub plan_dimensions: Vec<VerifiedScenarioPlanLegDimensions>,
+    /// Present only for `native-original-additive-valued:v1`: each assumed
+    /// value in the book's currency, recomputed from its Rates. The rows stay
+    /// gross differences per unit; no difference in the book's currency is
+    /// stated.
+    pub valuation: Option<VerifiedScenarioValuation>,
     pub receipt: Option<ReceiptFacts>,
     /// Planner capability and Approval/SoD admission remain outside this claim.
     pub historical_admission: &'static str,
@@ -276,6 +294,35 @@ impl VerifiedScenarioMath {
         }
         Some(notice)
     }
+}
+
+/// What `native-original-additive-valued:v1` proved about the assumed money
+/// (fa-9wvf).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedScenarioValuation {
+    /// The book's own currency, as its parameters declare it.
+    pub base_unit: u32,
+    /// The parameters travel unsigned in the bundle; what they decide is
+    /// checked against signed records, and the book's genesis is not proved.
+    pub book_parameters_source: &'static str,
+    /// Every assumed entry that states a value, in Plan order.
+    pub entries: Vec<VerifiedAssumedValue>,
+}
+
+/// One assumed entry's value in the book's currency, recomputed from the
+/// Rates it cites: their terms, day and purpose, each leg's conversion and
+/// rounding, and the residual.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAssumedValue {
+    /// Its place among the selected Plans' entries, from 0.
+    pub ordinal: usize,
+    pub plan_record: u128,
+    /// `SpotClose` or `PeriodAverage`.
+    pub law: &'static str,
+    pub rates: Vec<[u8; 32]>,
+    /// Base debits, equal to base credits.
+    pub debits: i128,
+    pub credits: i128,
 }
 
 /// A period state as the ledger names it.
@@ -403,10 +450,13 @@ pub fn verify_scenario_math_expected(
     let mut r = Reader::new(bundle);
     let format_ok = r.bytes(64, "scenario_bundle.format")? == SCENARIO_MATH_BUNDLE_FORMAT;
     let bundle_method = text(&mut r, 64, "scenario_bundle.method")?;
-    let (method, dimensioned) = match expected.method.as_str() {
-        NATIVE_ORIGINAL_ADDITIVE_METHOD => (NATIVE_ORIGINAL_ADDITIVE_METHOD, false),
+    let (method, dimensioned, valued) = match expected.method.as_str() {
+        NATIVE_ORIGINAL_ADDITIVE_METHOD => (NATIVE_ORIGINAL_ADDITIVE_METHOD, false, false),
         NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD => {
-            (NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, true)
+            (NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, true, false)
+        }
+        NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD => {
+            (NATIVE_ORIGINAL_ADDITIVE_VALUED_METHOD, false, true)
         }
         _ => {
             return Err(failed(
@@ -464,6 +514,25 @@ pub fn verify_scenario_math_expected(
                 )
             })?,
         )
+    } else {
+        None
+    };
+    // The valued method's closure: the trunk certificate's own registries,
+    // which give each unit's scale, and the book's declared parameters.
+    let valuation_inputs = if valued {
+        let n = r.count(4, 8, "scenario_bundle.registries")?;
+        let mut registries = Vec::with_capacity(n);
+        for _ in 0..n {
+            registries.push((
+                text(&mut r, 64, "registry.name")?,
+                r.bytes(1024 * 1024, "registry.canonical")?,
+            ));
+        }
+        let book = r.bytes(
+            super::functional::MAX_BOOK_BYTES,
+            "scenario_bundle.book_parameters",
+        )?;
+        Some((registries, book))
     } else {
         None
     };
@@ -595,6 +664,26 @@ pub fn verify_scenario_math_expected(
             recorded_period_states.push((code.to_string(), state_name(state)?));
         }
     }
+    let valuation_basis = match valuation_inputs {
+        Some((registries, book)) => {
+            let registry =
+                super::registry::verify_native_units(&registries, &source.registry_digest)?;
+            let spec = super::functional::BookParameters::read(book, &expected.book_id)?;
+            if !historical.schema.calendar_matches(&spec.calendar)
+                || !registry
+                    .units
+                    .get(&spec.base)
+                    .is_some_and(|unit| unit.currency)
+            {
+                return Err(failed(
+                    "functional_book",
+                    "declared calendar disagrees with signed period controls or base is not a registered currency",
+                ));
+            }
+            Some((registry, spec))
+        }
+        None => None,
+    };
     let mut planner_declarations = Vec::with_capacity(cert.intents.len());
     let assumed = history::plans(
         &cert,
@@ -605,9 +694,70 @@ pub fn verify_scenario_math_expected(
         &fork_states,
         &mut planner_declarations,
         dimensioned,
+        valued,
     )?;
     history::seq_map(map, &cert, expected, &prefix.envelopes)?;
     history::documents(&documents, expected, &assumed)?;
+    let valuation = match &valuation_basis {
+        Some((registry, spec)) => {
+            let closure: Vec<_> = documents
+                .iter()
+                .map(|document| (document.oid, document.kind, document.bytes))
+                .collect();
+            let inputs: Vec<_> = assumed
+                .iter()
+                .map(|entry| super::functional::AssumedInput {
+                    proposal: entry.proposal,
+                    legs: &entry.legs,
+                    info: &entry.info,
+                    day: entry.day,
+                    period: &entry.period,
+                })
+                .collect();
+            let values = super::functional::verify_assumed(
+                expected.fork_at,
+                spec,
+                registry,
+                &closure,
+                &historical.schema,
+                &prefix.envelopes,
+                &records,
+                &inputs,
+            )?;
+            let entries: Vec<_> = assumed
+                .iter()
+                .zip(values)
+                .enumerate()
+                .filter_map(|(ordinal, (entry, value))| {
+                    value.map(|value| VerifiedAssumedValue {
+                        ordinal,
+                        plan_record: entry.plan_record,
+                        law: if value.law == 1 {
+                            "SpotClose"
+                        } else {
+                            "PeriodAverage"
+                        },
+                        rates: value.rates,
+                        debits: value.debits,
+                        credits: value.credits,
+                    })
+                })
+                .collect();
+            // One scenario, one method: without foreign money it is v1.
+            if entries.is_empty() {
+                return Err(failed(
+                    "scenario_profile",
+                    "no assumed entry states a value in the book's currency; such a scenario uses native-original-additive:v1",
+                ));
+            }
+            Some(VerifiedScenarioValuation {
+                base_unit: spec.base,
+                book_parameters_source: VALUED_BOOK_PARAMETERS_SOURCE,
+                entries,
+            })
+        }
+        None => None,
+    };
     let verified_dimensions = match dimension_history {
         Some(delivered) => Some(dimensions::verify(
             expected,
@@ -667,6 +817,7 @@ pub fn verify_scenario_math_expected(
         checked_dimension_values,
         checked_prefix_dimension_associations,
         plan_dimensions,
+        valuation,
         receipt,
         historical_admission: "not_judged",
         native_marker_membership: "not_judged",

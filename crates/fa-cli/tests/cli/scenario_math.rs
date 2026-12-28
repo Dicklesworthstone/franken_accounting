@@ -547,3 +547,176 @@ fn dimensioned_scenario_diff_exports_and_verifies_offline_through_cli() -> std::
     );
     Ok(())
 }
+
+/// fa-9wvf: a but-for sale in euros, valued from a Rate the book received
+/// before the fork, is verified by `fa-verify` from the delivered files and
+/// the question alone. Each value is recomputed from the Rate in the bundle.
+#[test]
+fn a_euro_sale_in_a_scenario_is_verified_without_the_book() -> std::io::Result<()> {
+    let dir = tmp("portable-scenario-fx")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    run(&["book", "create", "--name", "Scenario FX export"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables","type":"Asset","unit":"EUR"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"EUR"},{"code":"4100","name":"Services","type":"Revenue","unit":"USD"}]}"#,
+    );
+    run(&["chart", "import", &chart]);
+    run(&["period", "create", "--fiscal-year", "2026"]);
+    run(&["period", "open", "FY2026-P03"]);
+    let evidence = source_doc(&dir, &book);
+    let trunk = write(
+        &dir,
+        "source.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-02","idempotency_key":"source","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"100.00 USD"}},{{"side":"credit","account":"4100","amount":"100.00 USD"}}]}}"#,
+        ),
+    );
+    run(&["post", "--intent", &trunk]);
+    // 1.1 dollars per euro on the sale's day, retained before the fork.
+    let quote = write(
+        &dir,
+        "rate.json",
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"2026-03-15","retrieved_at_ns":1,"purpose":"spot_close","source":"declared sales-rate assumption"}"#,
+    );
+    let rate = text(
+        &doc(&run(&["fx", "rate", "add", "--from-json", &quote])),
+        "oid",
+    )
+    .to_string();
+    run(&[
+        "scenario",
+        "fork",
+        "euro-sale",
+        "--from",
+        "2026-03-10",
+        "--evidence",
+        &evidence,
+    ]);
+    let assumed = write(
+        &dir,
+        "assumed.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"assumed-eur","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1200","amount":"60.00 EUR"}},{{"side":"credit","account":"4000","amount":"60.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#,
+        ),
+    );
+    run(&["scenario", "run", "euro-sale", "--intent", &assumed]);
+    let certificate_file = dir.join("fx.cert").display().to_string();
+    let question_file = dir.join("fx.question").display().to_string();
+    let certified = run(&[
+        "scenario",
+        "diff",
+        "euro-sale",
+        "--period",
+        "FY2026-P03",
+        "--certificate-out",
+        &certificate_file,
+        "--request-out",
+        &question_file,
+    ]);
+    let expected_digest = text(&doc(&certified), "oid").to_string();
+    let question_bytes = std::fs::read(&question_file)?;
+    let expected =
+        fa_verify::scenario_report::ScenarioExpectation::decode(&question_bytes).unwrap();
+    assert_eq!(expected.method, "native-original-additive-valued:v1");
+    assert_eq!(expected.encode().unwrap(), question_bytes);
+
+    let checkpoint = doc(&run(&["checkpoint", "create", "--grant", "witness"]));
+    let bundle_file = dir.join("fx.fab").display().to_string();
+    let receipt_file = dir.join("fx.receipt").display().to_string();
+    let produced = doc(&run(&[
+        "bundle",
+        "produce",
+        "--certificate",
+        &certificate_file,
+        "--state",
+        text(&checkpoint, "oid"),
+        "--out",
+        &bundle_file,
+        "--receipt-out",
+        &receipt_file,
+    ]));
+    assert_eq!(
+        text(&produced, "scope"),
+        "conditional_additive_scenario_math"
+    );
+    let bundle = std::fs::read(&bundle_file)?;
+    let receipt = std::fs::read(&receipt_file)?;
+    let argv = [
+        "scenario",
+        "delivered.fab",
+        "--key",
+        text(&produced, "checkpoint_public_key"),
+        "--receipt",
+        "delivered.receipt",
+        "--expect",
+        &expected_digest,
+        "--scenario-request",
+        "original.question",
+        "--json",
+    ]
+    .map(str::to_string);
+    let read = |name: &str| match name {
+        "delivered.fab" => Ok(bundle.clone()),
+        "delivered.receipt" => Ok(receipt.clone()),
+        "original.question" => Ok(question_bytes.clone()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            name.to_string(),
+        )),
+    };
+    let verified = fa_verify::cli::run(&argv, &read);
+    assert_eq!(verified.exit, 0, "{}{}", verified.stdout, verified.stderr);
+    for field in [
+        "\"method\":\"native-original-additive-valued:v1\"",
+        "\"difference\":\"gross_per_unit\"",
+        "\"book_currency_difference\":\"not_stated\"",
+        "\"book_parameters_source\":\"bundle-carried-parameters; book-calendar-and-base-checked; genesis-registration-not-proved\"",
+        "\"law\":\"SpotClose\"",
+        "\"base_debits\":\"6600\"",
+        "\"base_credits\":\"6600\"",
+        "\"scenario_debits\":\"6000\"",
+    ] {
+        assert!(
+            verified.stdout.contains(field),
+            "{field}\n{}",
+            verified.stdout
+        );
+    }
+    assert!(verified.stdout.contains(&rate), "{}", verified.stdout);
+
+    // The question of a scenario without values, and a bundle changed in its
+    // last byte, are both refused (exit 8).
+    let mut plain = expected.clone();
+    plain.method = "native-original-additive:v1".into();
+    let plain = plain.encode().unwrap();
+    let read_plain = |name: &str| {
+        if name == "original.question" {
+            Ok(plain.clone())
+        } else {
+            read(name)
+        }
+    };
+    let refused = fa_verify::cli::run(&argv, &read_plain);
+    assert_eq!(refused.exit, 8, "{}{}", refused.stdout, refused.stderr);
+    let mut tampered = bundle.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let read_tampered = |name: &str| {
+        if name == "delivered.fab" {
+            Ok(tampered.clone())
+        } else {
+            read(name)
+        }
+    };
+    let refused = fa_verify::cli::run(&argv, &read_tampered);
+    assert_eq!(refused.exit, 8, "{}{}", refused.stdout, refused.stderr);
+    Ok(())
+}

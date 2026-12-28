@@ -9,6 +9,54 @@ use super::{AsyncBook, bundle_basis_at};
 use crate::book::{BookError, BundleExtras, Outcome, ProducedBundle};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
+    /// What lets an outsider recompute a scenario's values in another
+    /// currency (fa-9wvf): the trunk certificate's own registry closure, which
+    /// states each unit's scale, and the book's version-2 parameters as they
+    /// stood at the certificate's known-at. Stock digests bind those exact
+    /// bytes elsewhere, so a legacy BookSpec is refused, never re-encoded.
+    pub(crate) fn scenario_valuation_closure(
+        &self,
+        cx: &PurposeContexts,
+        trunk: &crate::ReportCertificate,
+    ) -> Outcome<crate::scenario::portable::ValuationClosure> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        let registries = match crate::certificate::offline_report_registries_at(
+            &self.db,
+            &cx.query(),
+            &self.context,
+            trunk,
+        )? {
+            Ok(registries) => registries,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let book_spec = self.query(cx, |db, _| {
+            let row = db
+                .vertex_at(fa_journal::rows::book_root(), trunk.known_at)
+                .map_err(KernelError::from)?
+                .filter(|row| row.labels.contains(&fa_model::symbols::label::BOOK))
+                .ok_or_else(|| {
+                    KernelError::Corrupt("scenario trunk has no historical Book root".into())
+                })?;
+            Ok(fa_journal::rows::bytes(
+                &row,
+                fa_model::symbols::property::FA_PAYLOAD,
+                "scenario BookSpec",
+            )?)
+        })?;
+        if !book_spec.starts_with(&2u16.to_le_bytes())
+            || book_spec.len() > fa_notary::report::MAX_FUNCTIONAL_BOOK_BYTES
+        {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_notary::code::SCOPE_UNSUPPORTED,
+                fa_journal::exit::REFUSAL,
+                "a scenario with foreign money needs the book's canonical version-2 parameters",
+                "plan §13.3 (preserve the original historical source bytes)",
+                "replay the scenario locally with `fa replay C:<certificate>`; do not rewrite the book's genesis metadata",
+            )));
+        }
+        Ok(Ok((registries, book_spec)))
+    }
+
     pub(crate) fn scenario_dimension_history_at(
         &self,
         cx: &PurposeContexts,
