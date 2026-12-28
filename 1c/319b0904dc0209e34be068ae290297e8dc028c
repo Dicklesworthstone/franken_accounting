@@ -1,0 +1,18 @@
+tier0 v1
+verdict=pass
+commit=1c319b0904dc0209e34be068ae290297e8dc028c
+tree=f691108bb42b3507ff21e83150a669174a63149f
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=trj
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+readiness_status=PASS
+readiness_seconds=19
+fmt_status=PASS
+fmt_seconds=138
+check_status=PASS
+check_seconds=9457
+g0_status=SKIP
+g0_duration_ms=0
+log_dir=/Volumes/SANDISK_SSD/tmp/claude-501/s/297087496640/scratchpad/t0/log_1c31_trj
+recorded_utc=2026-12-28T21:44:48Z
