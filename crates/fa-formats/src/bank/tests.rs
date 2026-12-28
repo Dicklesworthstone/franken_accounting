@@ -654,6 +654,36 @@ fn bank_csv_preserves_quoted_fields_and_refuses_ambiguous_layouts() {
 }
 
 #[test]
+fn a_banks_own_columns_need_a_layout_and_the_error_names_the_expected_ones() {
+    let units = UnitCatalog::embedded().unwrap();
+    for own in [
+        "date,description,amount,balance\n2026-01-10,Customer,1.00,1.00\n".to_owned(),
+        "\u{feff}Date;Description;Amount\r\n10/01/2026;Customer;1,00\r\n".to_owned(),
+        // More columns than the twelve fail before the header is compared.
+        format!("{CSV_HEADER},branch\n"),
+    ] {
+        assert!(bank_csv_needs_layout(&own), "{own:?}");
+        assert!(parse_bank_csv(&own, &units).is_err(), "{own:?}");
+    }
+    for plain in [
+        csv_statement(),
+        csv_statement().replace("CRDT,1.00", "CRDT,1e0"),
+        format!(
+            "\u{feff}\"{}\"\r\n",
+            CSV_HEADER.split(',').collect::<Vec<_>>().join("\",\"")
+        ),
+        String::new(),
+    ] {
+        assert!(!bank_csv_needs_layout(&plain), "{plain:?}");
+    }
+    assert!(matches!(
+        parse_bank_csv("date,amount\n", &units),
+        Err(FormatError::Parse { detail, .. })
+            if detail.contains("[\"date\", \"amount\"]") && detail.contains("\"value_date\"")
+    ));
+}
+
+#[test]
 fn bank_csv_requires_one_consistent_statement_date() {
     let units = UnitCatalog::embedded().unwrap();
     let csv = format!(

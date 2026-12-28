@@ -865,6 +865,13 @@ impl TotalsOnlyBundle {
     }
 }
 
+/// `BLAKE3("fa:totals-bundle:v1" ‖ bundle)`: what a production receipt over a
+/// totals-only bundle signs. An evidence bundle's digest has its own domain.
+#[must_use]
+pub fn totals_bundle_digest(bundle: &[u8]) -> Digest {
+    hash(TOTALS_BUNDLE_FORMAT, &[bundle])
+}
+
 /// When civil day `day` is over in every time zone, in Unix nanoseconds:
 /// 12:00 UTC on the next day. A recipient of a totals-only bundle asks for a
 /// clock record at or after it.

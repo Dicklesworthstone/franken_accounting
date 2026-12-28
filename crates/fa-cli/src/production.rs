@@ -934,10 +934,14 @@ fn write_volume(
     let bundle = volume.bundle.as_ref().map_or(Json::Null, |delivery| {
         let key = hex(&delivery.checkpoint_public_key);
         let certification = delivery.bundle.certification.as_ref();
-        let mut verify =
-            format!("fa-verify bundle {out}/{name}.fab --key {key} --receipt {out}/{name}.receipt");
+        let written = |file: &str| crate::cli::quoted_argument(&format!("{out}/{file}"));
+        let mut verify = format!(
+            "fa-verify bundle {} --key {key} --receipt {}",
+            written(&format!("{name}.fab")),
+            written(&format!("{name}.receipt"))
+        );
         if certification.is_some() {
-            verify.push_str(&format!(" --certification {out}/{CERTIFICATION_FILE}"));
+            verify.push_str(&format!(" --certification {}", written(CERTIFICATION_FILE)));
         }
         obj(vec![
             ("digest", s(hex(&delivery.bundle.bundle.digest))),

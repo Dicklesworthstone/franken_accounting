@@ -549,7 +549,7 @@ name = "EVIDENCE_MINIMUM"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "registries/evidence_policy.toml [[minimum]] class = \"{class}\" (FA-INV-05 evidence-minimum; the evidence minimum checks presence and kind, not content)"
-fix = "record the source document with `fa document add <file> --kind <Kind> --json` and cite it in the intent's `evidence` (or --evidence <oid>); where the class's row admits one and no document exists, the preparer records a ManualAssertion over the proposal with a reason from reason_codes.toml before posting"
+fix = "record the source document with `fa document add <file> --kind <Kind> --json` and cite it in the intent's `evidence` (or --evidence <oid>); where the class's row admits one and no document exists, the preparer records a ManualAssertion with a reason from reason_codes.toml and posts the plan that carries it: `fa document attest manual --intent <entry.json> --reason <name|code> --statement <text> --plan-out <new file> --json`, then `fa commit --plan <that file> --json`; for an entry that needs an approval, or a caller that can write no file (MCP), the assertion goes over a sealed review: `fa post --intent <entry.json> --review-only --json`, then `fa document attest manual --review <file|hex> --digest <review_digest> --reason <name|code> --statement <text> --json`, then `fa post --review <file|hex> --digest <review_digest> --json` with each approval as `--approval <vid>`"
 
 [[refusal]]
 code = "FA-REF-081"

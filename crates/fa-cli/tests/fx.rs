@@ -6345,6 +6345,73 @@ fn reversing_a_foreign_reclass_restores_the_source_item() {
     }
 }
 
+/// A sealed review of a transfer is posted by the command it prints, which
+/// reads the item's history like the command that sealed it.
+#[test]
+fn a_sealed_foreign_reclass_is_posted_by_the_command_it_prints() {
+    let moved = ForeignInvoice::post("1200");
+    let book = &moved.f.book;
+    let review = moved.f.dir.join("the move.review").display().to_string();
+    let before = head(book);
+    let sealed = ok(
+        book,
+        &[
+            "reclass",
+            &moved.invoice,
+            "--from",
+            "1200",
+            "--to",
+            "1210",
+            "--amount",
+            "100.00 EUR",
+            "--reason",
+            "WrongAccount",
+            "--effective",
+            "2026-04-02",
+            "--review-out",
+            &review,
+        ],
+    );
+    assert_eq!(text(&sealed, "event"), "post_reviewed");
+    assert_eq!(head(book), before, "a review writes nothing");
+    let steps = sealed.get("next_actions").and_then(Json::as_arr).unwrap();
+    let rest = text(&steps[0], "command")
+        .strip_prefix("fa ")
+        .expect("a command of fa");
+
+    // A dry run plans it under the same rights, and its commit command
+    // names them.
+    let digest = text(data(&sealed), "review_digest");
+    let planned = ok(
+        book,
+        &["post", "--review", &review, "--digest", digest, "--dry-run"],
+    );
+    let commit = planned.get("next_actions").and_then(Json::as_arr).unwrap();
+    assert!(
+        text(&commit[0], "command").contains(" --grant 'read' "),
+        "{}",
+        planned.render()
+    );
+    assert_eq!(head(book), before);
+
+    // ubs:ignore[rust.security.shell-command] — the shell's reading of this program's own printed command is what is tested
+    let done = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("\"$FA\" {rest}"))
+        .env("FA", env!("CARGO_BIN_EXE_fa"))
+        .env("FA_BOOK", book)
+        .env_remove("FA_TOKEN")
+        .output()
+        .unwrap();
+    let posted = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert_eq!(done.status.code(), Some(0), "{rest}\n{posted}");
+    assert!(posted.contains(r#""event":"posted""#), "{posted}");
+    assert_eq!(
+        moved.balances("2026-04-02").get("1210").map(String::as_str),
+        Some("110.00 USD")
+    );
+}
+
 /// A new book of the companies MAIN and WEST with `accounts`, March 2026 open
 /// and one supplier invoice on file: its folder, the book, the document.
 fn book_of_two_companies(label: &str, accounts: &str) -> (PathBuf, PathBuf, String) {

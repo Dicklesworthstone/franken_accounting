@@ -670,6 +670,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Everything that would refuse the preparer's ManualAssertion over
+    /// `intent`'s proposal, or the plan that then rests on it; nothing is
+    /// recorded.
+    pub async fn rehearse_manual_assertion(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        intent: fa_intents::PostIntent,
+        reason_code: u16,
+        statement: &str,
+    ) -> Outcome<()> {
+        let statement = self.seal_text(cx, statement)?;
+        Ok(fa_journal::rehearse_manual_assertion(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability.clone(),
+            signer(&self.principal_key),
+            intent,
+            reason_code,
+            statement,
+            Some(&mut self.carried),
+        )
+        .await?)
+    }
+
     /// `AttachEvidence` (plan §9.2): documents that support a committed
     /// entry, recorded after it as one SupplementalEvidence.
     pub async fn attach_evidence(

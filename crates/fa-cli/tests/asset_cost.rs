@@ -1325,7 +1325,8 @@ fn typed_and_raw_reversals_retain_the_exact_asset_charge_basis() {
         "restore asset charge through raw reversal intent",
         &["post", "--intent", &restore_path, "--grant", "read"],
     );
-    let restored = f.entry(text(data(&restored), "vid"));
+    let restored_vid = text(data(&restored), "vid").to_string();
+    let restored = f.entry(&restored_vid);
     assert_eq!(restored.proposal.class, EntryClass::REVERSAL);
     assert!(restored.proposal.schema_minor >= fa_model::entry::ASSET_CHARGE_SCHEMA_MINOR);
     assert_eq!(
@@ -1343,6 +1344,40 @@ fn typed_and_raw_reversals_retain_the_exact_asset_charge_basis() {
         "verify restored schedule history",
         &["verify", "schedules"],
     );
+
+    // Sealing a reversal takes the read of the asset's history by itself, and
+    // so does posting the review: no printed command names that right.
+    let undo_path = f.path("undo-charge.json");
+    std::fs::write(
+        &undo_path,
+        format!(
+            r#"{{"class":"Reversal","reverses":"{restored_vid}","reason":"WrongAmount","effective_date":"2026-01-31","idempotency_key":"undo-press-charge"}}"#
+        ),
+    )
+    .unwrap();
+    let sealed_path = f.path("undo-charge.review");
+    let sealed = ok(
+        &f.book,
+        "seal a reversal of the restored charge",
+        &["post", "--intent", &undo_path, "--review-out", &sealed_path],
+    );
+    let undone = ok(
+        &f.book,
+        "post the sealed reversal",
+        &[
+            "post",
+            "--review",
+            &sealed_path,
+            "--digest",
+            text(data(&sealed), "review_digest"),
+        ],
+    );
+    let undone = f.entry(text(data(&undone), "vid"));
+    assert_eq!(
+        undone.proposal.asset_charge_basis().unwrap().unwrap(),
+        basis
+    );
+    assert_eq!(undone.proposal.legs, reversal.proposal.legs);
 }
 
 #[test]

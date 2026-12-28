@@ -246,7 +246,7 @@ pub use period::{
 pub use period_history::{PeriodHistoryVerification, verify_periods_with_history};
 pub use plan::{
     commit_plan, commit_replacement_plan, plan_certificate_vid, plan_post, plan_post_with_history,
-    plan_replacement, plan_replacement_with_history,
+    plan_replacement, plan_replacement_with_history, rehearse_manual_assertion,
 };
 pub use policy::{
     ActivationRequest, ApprovalRequest, Approved, IssuanceRequest, Issued, IssuedCapability,

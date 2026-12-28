@@ -2364,7 +2364,7 @@ pub fn check_minimum(
         )
     };
     let fix = if min.manual_assertion {
-        "record the source document with `fa document add <file> --kind <Kind> --json` and cite the printed `evidence` object in the intent's `evidence`; or, when no document exists, the preparer records a ManualAssertion over this proposal with a reason from reason_codes.toml (the attestation library's record_manual_assertion) before posting it — never fabricate a document"
+        "record the source document with `fa document add <file> --kind <Kind> --json` and cite the printed `evidence` object in the intent's `evidence`; or, when no document exists, the preparer records a ManualAssertion with a reason from reason_codes.toml over the proposal and keeps that proposal as a plan (`fa document attest manual --intent <entry.json> --reason <name|code> --statement <text> --plan-out <new file> --json`, or the attestation library's record_manual_assertion), then posts that plan with `fa commit --plan <that file> --json`; for an entry that needs an approval, or a caller that can write no file (MCP), the assertion goes over a sealed review: `fa post --intent <entry.json> --review-only --json`, then `fa document attest manual --review <file|hex> --digest <review_digest> --reason <name|code> --statement <text> --json`, then `fa post --review <file|hex> --digest <review_digest> --json` with each approval as `--approval <vid>` — never fabricate a document"
     } else {
         "record the source document with `fa document add <file> --kind <Kind> --json` and cite the printed `evidence` object in the intent's `evidence`; this class admits no ManualAssertion in place of a document — never fabricate one"
     };

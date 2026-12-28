@@ -21,7 +21,7 @@ use crate::json::{Json, obj, s};
 use crate::verbs::Condition;
 
 use super::{
-    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, batch_plan, commit_grants,
+    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, batch_plan, commit_plan_command,
     confirm_plan_digest, gate, hex, lineage_json, operator_command, plan_dimensions_json,
     plan_dimensions_text, quoted_argument, registered_unit_code, render_amount, side_name, usage,
     verify_confirm_plan,
@@ -405,24 +405,51 @@ pub(crate) fn write_new_output_file(
     what: &str,
     flag: &str,
 ) -> Result<(), Fail> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    NewOutputFile::open_new(files, path, what, flag)?.finish(bytes)
+}
+
+/// A new output file, created empty before the work whose result it takes: a
+/// path that cannot be written is then refused while nothing has happened.
+pub(crate) struct NewOutputFile<'a> {
+    file: std::fs::File,
+    path: &'a str,
+    what: &'a str,
+}
+
+impl<'a> NewOutputFile<'a> {
+    pub(crate) fn open_new(
+        files: &Files,
+        path: &'a str,
+        what: &'a str,
+        flag: &str,
+    ) -> Result<Self, Fail> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(files.resolve(path)).map_err(|e| {
+            usage(
+                format!("cannot create {what} file {path}: {e}"),
+                format!("choose a new {flag} path; an existing file is never overwritten"),
+            )
+        })?;
+        Ok(Self { file, path, what })
     }
-    let mut file = options.open(files.resolve(path)).map_err(|e| {
-        usage(
-            format!("cannot create {what} file {path}: {e}"),
-            format!("choose a new {flag} path; an existing file is never overwritten"),
-        )
-    })?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| {
-        Fail::Environment(format!(
-            "could not finish {what} file {path}: {e}; preserve the partial file and retry with a new output path"
-        ))
-    })
+
+    pub(crate) fn finish(mut self, bytes: &[u8]) -> Result<(), Fail> {
+        self.file
+            .write_all(bytes)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| {
+                Fail::Environment(format!(
+                    "could not finish {} file {}: {e}; preserve the partial file and retry with a new output path",
+                    self.what, self.path
+                ))
+            })
+    }
 }
 
 pub(crate) fn write_post_plan(files: &Files, path: &str, bytes: &[u8]) -> Result<(), Fail> {
@@ -647,35 +674,7 @@ pub(crate) fn emit_post_plan(
     // Agent's capability, which commit_plan refuses (FA-REF-013), so no
     // commit is suggested; a Human principal posts the intent.
     let rehearsal = out.is_bound_agent();
-    let command = if !out.can_confirm() {
-        "fa_post_commit_plan".to_string()
-    } else if bound {
-        operator_command(
-            args,
-            &format!(
-                "commit --plan {}",
-                quoted_argument(args.flag("--plan-out").unwrap_or("-"))
-            ),
-        )
-    } else {
-        let quoted = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
-        let mut command = format!(
-            "fa commit --plan {}",
-            quoted(args.flag("--plan-out").unwrap_or("-"))
-        );
-        for flag in ["--book", "--keys", "--as"] {
-            if let Some(value) = args.flag(flag) {
-                command.push_str(&format!(" {flag} {}", quoted(value)));
-            }
-        }
-        // The verb's implied operations (a disposal's or allocation's read,
-        // a year-end close's read and close) and every --grant: a restored
-        // plan never grants them, so the commit caller supplies the same
-        // capability through these ordinary command arguments.
-        command.push_str(&commit_grants(capability));
-        command.push_str(" --json");
-        command
-    };
+    let command = commit_plan_command(out, args, capability);
     let commit_guidance = if rehearsal {
         if rule_derived {
             "This Agent-profile plan is a rehearsal: it commits for no one (FA-REF-013). A Human holding read and post must independently prepare the same rule derivation with --dry-run, review the new single-entry plan, and commit it under that same capability."
@@ -956,31 +955,7 @@ pub(super) fn emit_replacement_plan(
     }
     let encoded = hex(&bytes);
     let rehearsal = out.is_bound_agent();
-    let command = if !out.can_confirm() {
-        "fa_post_commit_plan".to_string()
-    } else if out.is_bound() {
-        operator_command(
-            args,
-            &format!(
-                "commit --plan {}",
-                quoted_argument(args.flag("--plan-out").unwrap_or("-"))
-            ),
-        )
-    } else {
-        let quoted = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
-        let mut command = format!(
-            "fa commit --plan {}",
-            quoted(args.flag("--plan-out").unwrap_or("-"))
-        );
-        for flag in ["--book", "--keys", "--as"] {
-            if let Some(value) = args.flag(flag) {
-                command.push_str(&format!(" {flag} {}", quoted(value)));
-            }
-        }
-        command.push_str(&commit_grants(capability));
-        command.push_str(" --json");
-        command
-    };
+    let command = commit_plan_command(out, args, capability);
     let actions = if rehearsal {
         let warning = "This Agent-profile correction plan is a rehearsal and cannot commit to trunk (FA-REF-013). To retain both reviewed entries, repeat the correction with --draft <empty draft> for independent promotion.";
         out.warn(warning);

@@ -1914,7 +1914,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                             }
                         }
                         if let Some(rcpt) = receipt.as_deref() {
-                            let digest = crate::bundle::bundle_digest(&bytes);
+                            let digest = crate::totals::totals_bundle_digest(&bytes);
                             match crate::bundle::receipt_grade(rcpt, &digest, &keys) {
                                 Ok(_) => checks.push(Check {
                                     name: "receipt",

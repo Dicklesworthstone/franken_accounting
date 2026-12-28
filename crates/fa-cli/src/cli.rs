@@ -72,16 +72,17 @@ pub(crate) use books_io::{
 };
 pub use books_io::{Books, Files, Stdin};
 mod bound_admission;
+pub(crate) use bound_admission::{
+    ASSERT_OVER_REVIEW, bound_command_rule, commit_plan_command, confirm_plan_digest, gate,
+    quoted_argument, unhandled, verify_confirm_plan,
+};
 use bound_admission::{
     OPERATOR_PLAN_GUIDANCE, admit_bound_command, admit_bound_files, admit_daemon_files,
-    bound_scope_refusal, check_flags, close_task_plan_only, closing_draft_only, commit_grants,
+    bound_scope_refusal, check_flags, close_task_plan_only, closing_draft_only,
     confine_to_launch_files, draft_preview_only, gate_from_argv, granted, host_path_arguments,
     operator_command, period_plan_only, post_plan_only, refuse_chosen_program,
 };
 pub use bound_admission::{bound_command_admissible, bound_command_ops};
-pub(crate) use bound_admission::{
-    bound_command_rule, confirm_plan_digest, gate, quoted_argument, unhandled, verify_confirm_plan,
-};
 mod calendar;
 use calendar::{calendar_cmd, kind_name};
 mod capability;
@@ -139,10 +140,10 @@ use migrate::migrate_cmd;
 mod outcome_recovery;
 mod plan_commit;
 pub(crate) use plan_commit::{
-    ApprovalNeed, Completion, HoldTiming, RetainedReview, decode_hex_bytes, display_reader,
-    emit_post_plan, emit_posted, emit_posted_timed, hold_deadline, read_bounded_plan_bytes,
-    read_plan_bytes, read_review_bytes, review_author, steps_text, timeout_of,
-    write_new_output_file, write_post_plan, write_review_file,
+    ApprovalNeed, Completion, HoldTiming, NewOutputFile, RetainedReview, decode_hex_bytes,
+    display_reader, emit_post_plan, emit_posted, emit_posted_timed, hold_deadline,
+    read_bounded_plan_bytes, read_plan_bytes, read_review_bytes, review_author, steps_text,
+    timeout_of, write_new_output_file, write_post_plan, write_review_file,
 };
 use plan_commit::{commit_cmd, emit_replacement_plan, fresh_batch, stale_plan};
 mod posting;
@@ -154,8 +155,9 @@ use posting::{
 pub(crate) use posting::{
     build_original_post_intent, build_proposal_from_intent, build_recon_post_request,
     build_scenario_invoice_intent, check_post_planning_options, check_similar_entries,
-    duplicate_reason, lineage_json, parse_digest, parse_vid, post_document, recurring_template,
-    restore_post_review, reverse_cmd, submit_post_batch, warn_of_similar_planned,
+    check_similar_to_review, duplicate_reason, lineage_json, parse_digest, parse_vid,
+    post_document, recurring_template, restore_post_review, reverse_cmd, review_capability,
+    submit_post_batch, warn_of_similar_planned,
 };
 mod procedure;
 use procedure::{benford_cmd, jet_cmd, trace_cmd};

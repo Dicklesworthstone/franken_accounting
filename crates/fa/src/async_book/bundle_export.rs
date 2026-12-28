@@ -808,7 +808,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let bytes = totals_bundle
             .encode()
             .map_err(|e| KernelError::Corrupt(e.to_string()))?;
-        let digest = fa_model::domain_digest(b"fa:totals-bundle:v1", &[&bytes]);
+        let digest = fa_notary::totals::totals_bundle_digest(&bytes);
         let bundle = fa_notary::Bundle { bytes, digest };
         let receipt = fa_notary::ProductionReceipt::sign(
             fa_notary::ReceiptBody {

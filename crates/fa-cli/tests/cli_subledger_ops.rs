@@ -675,6 +675,7 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
         "manual_fee.json",
         r#"{"effective_date":"2026-03-12","idempotency_key":"manual-fee-1","legs":[{"side":"debit","account":"6000","amount":"10.00 USD"},{"side":"credit","account":"1000","amount":"10.00 USD"}],"description":"Uninvoiced bank charge"}"#,
     );
+    let manual_plan = dir.join("manual_fee.plan").display().to_string();
     let man_att = ok(&[
         "attest",
         "manual",
@@ -684,6 +685,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
         "NoDocumentIssued",
         "--statement",
         "bank fee below invoice threshold",
+        "--plan-out",
+        &manual_plan,
         "--json",
     ]);
     assert_eq!(field(&man_att, "event"), Some("attestation_recorded"));
@@ -5886,6 +5889,226 @@ fn a_scenario_runs_counterfactual_intents_and_diffs_them_without_touching_trunk(
         "a discarded scenario's certificate still replays: {out}"
     );
     assert_eq!(doc(&out), certified);
+    Ok(())
+}
+
+/// Each preparation of an intent seals another proposal, so an assertion over
+/// one that no file keeps would support nothing, for ever: the journal takes
+/// none, and the command the recorded one prints posts the entry it supports.
+#[test]
+fn a_manual_assertion_is_recorded_only_beside_the_plan_that_its_printed_command_commits()
+-> std::io::Result<()> {
+    let dir = tmp("manual-plan")?.join("Dana's books");
+    std::fs::create_dir(&dir)?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| -> (i32, String) {
+        let (code, out, err) = fa(Some(&book), args);
+        (code, format!("{out}{err}"))
+    };
+    let ok = |args: &[&str]| -> String {
+        let (code, out) = run(args);
+        assert_eq!(code, 0, "args={args:?}\n{out}");
+        out
+    };
+    ok(&["book", "create", "--name", "Manual Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"5000","name":"Costs","type":"Expense","leaf":false,"unit":"USD"},{"code":"6000","name":"Bank fees","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P02", "--json"]);
+    ok(&[
+        "period",
+        "close",
+        "FY2026-P02",
+        "--reason",
+        "Scheduled",
+        "--yes",
+        "--json",
+    ]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let intent = |name: &str, date: &str, account: &str| {
+        write(
+            &dir,
+            name,
+            &format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"{name}","description":"Uninvoiced bank charge","legs":[{{"side":"debit","account":"{account}","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"10.00 USD"}}]}}"#
+            ),
+        )
+    };
+    let fee = intent("fee.json", "2026-03-12", "6000");
+    let april = intent("april.json", "2026-04-12", "6000");
+    let summary = intent("summary.json", "2026-03-12", "5000");
+    let february = write(
+        &dir,
+        "february.json",
+        r#"{"class":"Adjusting","effective_date":"2026-02-12","idempotency_key":"february","description":"Uninvoiced bank charge","legs":[{"side":"debit","account":"6000","amount":"10.00 USD"},{"side":"credit","account":"1000","amount":"10.00 USD"}]}"#,
+    );
+    let attest = |intent: &str, plan: Option<&str>| {
+        let mut args = vec![
+            "document",
+            "attest",
+            "manual",
+            "--intent",
+            intent,
+            "--reason",
+            "NoDocumentIssued",
+            "--statement",
+            "bank fee below the bank's invoice threshold",
+        ];
+        args.extend(plan.into_iter().flat_map(|path| ["--plan-out", path]));
+        args.push("--json");
+        run(&args)
+    };
+    let known_at = || {
+        let info = robot_line(&ok(&["book", "info", "--json"]));
+        info.get("coordinate").and_then(|c| int(c, "known_at"))
+    };
+    let path = |name: &str| dir.join(name).display().to_string();
+    let plan = path("fee.plan");
+    let before = known_at();
+    assert!(before.is_some());
+
+    // No file, not a file, a file that exists, a folder that does not.
+    let missing_folder = path("nowhere/fee.plan");
+    for (unusable, why) in [
+        (None, "nothing was recorded"),
+        (Some("-"), "nothing was recorded"),
+        (Some(fee.as_str()), "cannot create plan file"),
+        (Some(missing_folder.as_str()), "cannot create plan file"),
+    ] {
+        let (code, out) = attest(&fee, unusable);
+        assert_eq!(code, 2, "{unusable:?}\n{out}");
+        assert!(out.contains(why), "{unusable:?}\n{out}");
+        assert!(out.contains("--plan-out"), "{unusable:?}\n{out}");
+    }
+    // An entry the period law refuses gets no assertion either, nor one that
+    // only a law after the evidence minimum refuses: without the assertion,
+    // the kernel stops at the minimum and never reaches the accounts.
+    let (code, out) = run(&["post", "--intent", &summary, "--json"]);
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-080"), "{out}");
+    for (refused, exit, law) in [(&april, 7, "FA-REF-010"), (&summary, 3, "FA-REF-002")] {
+        let (code, out) = attest(refused, Some(&plan));
+        assert_eq!(code, exit, "{refused}\n{out}");
+        assert_eq!(field(&out, "refusal_id"), Some(law), "{refused}\n{out}");
+    }
+    // Nor does a sealed review of it.
+    let review = path("summary.review");
+    let sealed = doc(&ok(&[
+        "post",
+        "--intent",
+        &summary,
+        "--review-out",
+        &review,
+        "--json",
+    ]));
+    let over_review = [
+        "document",
+        "attest",
+        "manual",
+        "--review",
+        &review,
+        "--digest",
+        text(&sealed, "review_digest"),
+        "--reason",
+        "NoDocumentIssued",
+        "--statement",
+        "bank fee below the bank's invoice threshold",
+        "--json",
+    ];
+    let (code, out) = run(&over_review);
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-002"), "{out}");
+    // An entry that needs an approval cannot get one here, where each run
+    // seals another proposal: the refusal names the review that keeps one.
+    let (code, out) = run(&[
+        "document",
+        "attest",
+        "manual",
+        "--intent",
+        &february,
+        "--reason",
+        "NoDocumentIssued",
+        "--statement",
+        "bank fee below the bank's invoice threshold",
+        "--plan-out",
+        &plan,
+        "--grant",
+        "post_closed",
+        "--json",
+    ]);
+    assert_eq!(code, 7, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-012"), "{out}");
+    assert!(out.contains("--review-only"), "{out}");
+    assert!(!dir.join("fee.plan").exists());
+    assert_eq!(known_at(), before, "a refused assertion wrote to the book");
+
+    let (code, out) = attest(&fee, Some(&plan));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(field(&out, "claim"), Some("ManualAssertion"), "{out}");
+    // The same intent posted afresh is another proposal, still without
+    // support: the refusal names the command with the plan.
+    let (code, unsupported) = run(&["post", "--intent", &fee, "--json"]);
+    assert_eq!(code, 3, "{unsupported}");
+    assert_eq!(field(&unsupported, "refusal_id"), Some("FA-REF-080"));
+    assert!(unsupported.contains("--plan-out"), "{unsupported}");
+
+    // The printed command as a shell reads it, apostrophe and space included.
+    let line = robot_line(&out);
+    let next = arr(&line, "next_actions");
+    assert_eq!(next.len(), 1, "{out}");
+    let rest = text(&next[0], "command")
+        .strip_prefix("fa ")
+        .expect("the next command is one of fa");
+    // ubs:ignore[rust.security.shell-command] — the shell's reading of this program's own printed command is what is tested
+    let committed = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("\"$FA\" {rest}"))
+        .env("FA", env!("CARGO_BIN_EXE_fa"))
+        .env_remove("FA_BOOK")
+        .output()?;
+    let posted = String::from_utf8_lossy(&committed.stdout).into_owned();
+    assert_eq!(committed.status.code(), Some(0), "{rest}\n{posted}");
+    assert!(posted.contains(r#""event":"plan_committed""#), "{posted}");
+
+    // An entry that a document supports gets no claim that none exists.
+    let memo = write(&dir, "memo.txt", "the bank's fee notice\n");
+    let added = ok(&[
+        "document",
+        "add",
+        &memo,
+        "--kind",
+        "Memo",
+        "--grade",
+        "HumanUpload",
+        "--json",
+    ]);
+    let documented = intent("documented.json", "2026-03-13", "6000");
+    let unused = path("documented.plan");
+    let before = known_at();
+    let (code, out) = run(&[
+        "document",
+        "attest",
+        "manual",
+        "--intent",
+        &documented,
+        "--evidence",
+        field(&added, "oid").expect("the document's oid"),
+        "--reason",
+        "NoDocumentIssued",
+        "--statement",
+        "bank fee below the bank's invoice threshold",
+        "--plan-out",
+        &unused,
+        "--json",
+    ]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("needs no ManualAssertion"), "{out}");
+    assert!(!dir.join("documented.plan").exists());
+    assert_eq!(known_at(), before, "a refused assertion wrote to the book");
     Ok(())
 }
 

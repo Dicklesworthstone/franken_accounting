@@ -944,6 +944,28 @@ fn attributed_disposal_review_and_retained_schedule_preserve_exact_partition() -
     );
     assert_eq!(code, 2, "{out}\n{err}");
     assert_eq!(frontier(&book), before);
+    // An assertion would move the book past the review's exact sequence.
+    let (code, out, err) = run(
+        &book,
+        "refuse an assertion that would void the review",
+        &[
+            "document",
+            "attest",
+            "manual",
+            "--review",
+            &review_path,
+            "--digest",
+            text(&review, "review_digest"),
+            "--reason",
+            "NoDocumentIssued",
+            "--statement",
+            "synthetic disposal; nothing real is claimed",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-110"), "{out}");
+    assert_eq!(frontier(&book), before);
     let posted = ok(
         &book,
         "publish attributed cost relief",

@@ -1472,13 +1472,72 @@ pub(crate) async fn commit_attestation_in_case<V: asupersync::fs::Vfs + Clone>(
     attests: Option<VId>,
     in_case: Option<VId>,
 ) -> Outcome<Attested> {
-    let vid = attestation
+    let vid = identity(attestation)?;
+    let signed_digest = attestation.signed_digest()?;
+    match stage_attestation(db, book, &mut txn, attestation, by, attests, in_case) {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(row))) => {
+            txn.abort();
+            return recorded_or_conflict(&row, attestation, &book.seal_key);
+        }
+        Ok(Err(refusal)) => {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
+        Err(error) => {
+            txn.abort();
+            return Err(error);
+        }
+    }
+    match txn.commit(db, &ctx.commit()).await {
+        Ok(seq) => Ok(Ok(Attested {
+            vid,
+            signed_digest,
+            recorded_at: seq,
+            already_recorded: false,
+        })),
+        Err(fgdb::WriteTxnError::Write(fgdb::WriteError::AlreadyLive { .. })) => {
+            match db.vertex(vid)? {
+                Some(row) => recorded_or_conflict(&row, attestation, &book.seal_key),
+                None => Err(KernelError::Corrupt(
+                    "an attestation reported live is absent".into(),
+                )),
+            }
+        }
+        Err(fgdb::WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins {
+            detail, ..
+        })) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            format!("a concurrent commit invalidated a witness this attestation read: {detail}"),
+            "FG-LAW-FCW-01 (first committer wins)",
+            "retry the attestation",
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn identity(attestation: &Attestation) -> Result<VId, KernelError> {
+    attestation
         .vid()
-        .ok_or_else(|| KernelError::Corrupt("an attestation without an identity".into()))?;
+        .ok_or_else(|| KernelError::Corrupt("an attestation without an identity".into()))
+}
+
+/// Stage `attestation` in `txn`: one Attestation vertex plus `edges`. Nothing
+/// is staged when its identity is taken; the row that holds it is returned.
+fn stage_attestation<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    book: &BookContext,
+    txn: &mut WriteTxn,
+    attestation: &Attestation,
+    by: &Attester<'_>,
+    attests: Option<VId>,
+    in_case: Option<VId>,
+) -> Outcome<Option<VertexRow>> {
+    let vid = identity(attestation)?;
     let signed_digest = attestation.signed_digest()?;
     if let Some(row) = txn.vertex(db, vid)? {
-        txn.abort();
-        return recorded_or_conflict(&row, attestation, &book.seal_key);
+        return Ok(Ok(Some(row)));
     }
     // The principal's key chain is read in this transaction: a concurrent
     // rotation conflicts (first committer wins).
@@ -1491,10 +1550,7 @@ pub(crate) async fn commit_attestation_in_case<V: asupersync::fs::Vfs + Clone>(
         |v| Ok(txn.vertex(db, v)?),
     )? {
         Ok(signature) => signature,
-        Err(refusal) => {
-            txn.abort();
-            return Ok(Err(refusal));
-        }
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let mut props = vec![
         (
@@ -1523,7 +1579,7 @@ pub(crate) async fn commit_attestation_in_case<V: asupersync::fs::Vfs + Clone>(
     if let Some(target) = attests {
         batch.add_edge(edge_id(relation::ATTESTS, vid, target), vid, target, vec![]);
     }
-    let write_res = if let Some(case_vid) = in_case {
+    if let Some(case_vid) = in_case {
         let mut case_batch = WriteBatch::new(relation::IN_CASE);
         case_batch.add_edge(
             edge_id(relation::IN_CASE, vid, case_vid),
@@ -1531,40 +1587,11 @@ pub(crate) async fn commit_attestation_in_case<V: asupersync::fs::Vfs + Clone>(
             case_vid,
             vec![],
         );
-        txn.write_ordered(db, vec![batch, case_batch])
+        txn.write_ordered(db, vec![batch, case_batch])?;
     } else {
-        txn.write(db, batch)
-    };
-    if let Err(e) = write_res {
-        txn.abort();
-        return Err(e.into());
+        txn.write(db, batch)?;
     }
-    match txn.commit(db, &ctx.commit()).await {
-        Ok(seq) => Ok(Ok(Attested {
-            vid,
-            signed_digest,
-            recorded_at: seq,
-            already_recorded: false,
-        })),
-        Err(fgdb::WriteTxnError::Write(fgdb::WriteError::AlreadyLive { .. })) => {
-            match db.vertex(vid)? {
-                Some(row) => recorded_or_conflict(&row, attestation, &book.seal_key),
-                None => Err(KernelError::Corrupt(
-                    "an attestation reported live is absent".into(),
-                )),
-            }
-        }
-        Err(fgdb::WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins {
-            detail, ..
-        })) => Ok(Err(Refusal::new(
-            code::CONFLICT,
-            exit::CONFLICT,
-            format!("a concurrent commit invalidated a witness this attestation read: {detail}"),
-            "FG-LAW-FCW-01 (first committer wins)",
-            "retry the attestation",
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Ok(None))
 }
 
 fn recorded_or_conflict(row: &VertexRow, ours: &Attestation, key: &SealKey) -> Outcome<Attested> {
@@ -2012,6 +2039,80 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
     reason_code: u16,
     statement: Erasable<String>,
 ) -> Outcome<Attested> {
+    let (attestation, txn) = match admit_manual_assertion(
+        db,
+        ctx,
+        book,
+        capability,
+        proposal,
+        reason_code,
+        statement,
+    )? {
+        Ok(admitted) => admitted,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let by = Attester {
+        binding: binding(capability)?,
+        signer,
+    };
+    commit_attestation(db, ctx, book, txn, &attestation, &by, None).await
+}
+
+/// [`record_manual_assertion`] as far as its staged row: the transaction holds
+/// the assertion for a plan of `proposal` to read. The caller releases it;
+/// nothing is recorded. `None` when the book already holds the assertion:
+/// recording it again writes nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_manual_assertion<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    signer: Option<&dyn PrincipalSigner>,
+    proposal: &EntryPayload,
+    reason_code: u16,
+    statement: Erasable<String>,
+) -> Outcome<Option<WriteTxn>> {
+    let (attestation, mut txn) = match admit_manual_assertion(
+        db,
+        ctx,
+        book,
+        capability,
+        proposal,
+        reason_code,
+        statement,
+    )? {
+        Ok(admitted) => admitted,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let by = Attester {
+        binding: binding(capability)?,
+        signer,
+    };
+    match stage_attestation(db, book, &mut txn, &attestation, &by, None, None)? {
+        Ok(None) => Ok(Ok(Some(txn))),
+        Ok(Some(_)) => {
+            txn.abort();
+            Ok(Ok(None))
+        }
+        Err(refusal) => {
+            txn.abort();
+            Ok(Err(refusal))
+        }
+    }
+}
+
+/// What [`record_manual_assertion`] checks before it writes: the assertion it
+/// may record, and the transaction that witnessed the capability.
+fn admit_manual_assertion<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    proposal: &EntryPayload,
+    reason_code: u16,
+    statement: Erasable<String>,
+) -> Outcome<(Attestation, WriteTxn)> {
     let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let reasons = ReasonCodes::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     // Authorization precedes observation: the assertion is the preparer's,
@@ -2071,10 +2172,6 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
             "cite a document recorded with `fa document add <file> --json`; never fabricate one",
         )));
     }
-    let by = Attester {
-        binding: binding(capability)?,
-        signer,
-    };
     let attestation = Attestation {
         book_id: book.book_id,
         claim: AttestationClaim::ManualAssertion {
@@ -2091,7 +2188,7 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    commit_attestation(db, ctx, book, txn, &attestation, &by, None).await
+    Ok(Ok((attestation, txn)))
 }
 
 /// Authority for a balance assertion (plan §9.4): the capability is its

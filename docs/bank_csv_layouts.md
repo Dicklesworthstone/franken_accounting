@@ -83,7 +83,9 @@ are refused. JSON numbers cannot stand in for statement balances.
 Statement metadata is the importer's explicit declaration. It does not turn
 a bank download into independently authenticated evidence of those metadata.
 The instrument identifier, positive sequence number, currency, closing date,
-opening balance and closing balance are all required. The parser checks:
+opening balance and closing balance are all required. When the bank prints no
+statement number, count the statements you import from 1: `--previous-import`
+links a statement only to the one numbered before it. The parser checks:
 
 - Every date is valid, and no booking date follows the statement closing date.
 - The currency is registered and matches the selected cash account.
@@ -92,7 +94,9 @@ opening balance and closing balance are all required. The parser checks:
 
 An empty statement can be imported with only its exact header when opening and
 closing balances agree. A layout has at most 32 columns and at most 16 KiB of
-JSON/canonical bytes. Unknown JSON fields and duplicate keys are refused.
+JSON/canonical bytes. Unknown JSON fields and duplicate keys are refused. One
+refusal names every missing and every unknown field and shows a complete
+layout; `fa help bank` shows the same one.
 
 ## Identity and replay
 

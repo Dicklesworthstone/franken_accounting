@@ -1378,7 +1378,15 @@ fn a_bundle_production_certifies_when_its_records_were_made_and_an_outsider_reco
     for name in ["VOL001.fab", "VOL001.receipt", "FRE902_11_CERTIFICATION.md"] {
         std::fs::copy(format!("{out}/{name}"), outside.join(name)).expect("deliver");
     }
-    let printed = text(bundle, "verify").replace(&format!("{out}/"), "");
+    // Its file names are quoted for a shell; none of them holds a space here.
+    let printed = text(bundle, "verify");
+    assert!(
+        printed.ends_with(&format!(
+            " --certification '{out}/FRE902_11_CERTIFICATION.md'"
+        )),
+        "{printed}"
+    );
+    let printed = printed.replace(&format!("{out}/"), "").replace('\'', "");
     let words: Vec<&str> = printed.split_whitespace().collect();
     assert_eq!(words[0], "fa-verify");
     assert_eq!(
@@ -1972,8 +1980,11 @@ fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
     let balance = balance_of(&bundle_bytes);
     assert_eq!(balance.net, 62_500);
     assert_eq!((balance.debits, balance.credits), (None, None));
-    let with_movements = f.path("totals-1000-movements.fab");
-    ok(
+    // The printed command is run below as a shell reads it, so the folder has
+    // a space and an apostrophe in its name.
+    std::fs::create_dir(f.path("Dana's proofs")).expect("proof folder");
+    let with_movements = f.path("Dana's proofs/totals-1000-movements.fab");
+    let produced = ok(
         &f.book,
         &[
             "bundle",
@@ -1987,10 +1998,48 @@ fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
             "--out",
             &with_movements,
             "--receipt-out",
-            &f.path("totals-1000-movements.receipt"),
+            &f.path("Dana's proofs/totals-1000-movements.receipt"),
         ],
     );
     let balance = balance_of(&std::fs::read(&with_movements).expect("read totals bundle"));
     assert_eq!(balance.net, 62_500);
     assert_eq!((balance.debits, balance.credits), (Some(62_500), Some(0)));
+
+    // The printed command, unchanged, accepts the bundle and its receipt.
+    let printed = text(data(&produced), "verify");
+    let (code, checked) = run_printed_verify(printed);
+    assert_eq!(code, 0, "{printed}\n{checked}");
+    assert!(checked.contains("\"check\":\"receipt\""), "{checked}");
+    // Planted: the receipt of the bundle without movements is not this one's.
+    let foreign = printed.replacen(
+        "Dana'\\''s proofs/totals-1000-movements.receipt",
+        "totals-1000.receipt",
+        1,
+    );
+    assert_ne!(foreign, printed);
+    let (code, checked) = run_printed_verify(&foreign);
+    assert_eq!(code, 8, "{foreign}\n{checked}");
+}
+
+/// Run a printed `fa-verify …` command through a shell, as its reader would,
+/// asking for JSON; the exit code and everything it printed.
+fn run_printed_verify(printed: &str) -> (i32, String) {
+    let rest = printed
+        .strip_prefix("fa-verify ")
+        .expect("the printed command runs fa-verify");
+    // ubs:ignore[rust.security.shell-command] — the shell's reading of this program's own printed command is what is tested
+    let done = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("\"$FA_VERIFY\" {rest} --json"))
+        .env("FA_VERIFY", env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .output()
+        .expect("run fa-verify");
+    (
+        done.status.code().expect("fa-verify exits"),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        ),
+    )
 }

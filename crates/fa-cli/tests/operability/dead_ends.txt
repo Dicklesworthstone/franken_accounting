@@ -566,6 +566,16 @@ review post_reviewed in_a_closed_month
   file audit.json: {"class":"Adjusting","effective_date":"2025-01-15","idempotency_key":"audit","evidence":["$evidence"],"description":"found by the auditor","legs":[{"side":"debit","account":"6100","amount":"151.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"151.00 USD","entity":"MAIN"}]}
   prepare post --intent audit.json --grant post_closed
 
+review post_reviewed of_a_wrong_account_in_a_closed_month
+  post misfiled 2025-01-15 | debit 6500 138.00 USD; credit 1010 138.00 USD
+  fa period soft-close FY2025-P01
+  fa period close FY2025-P01 --reason Scheduled --yes
+  prepare reclass $entry --from 6500 --to 6600 --amount '50.00 USD' --reason WrongAccount --grant post_closed
+
+review post_reviewed of_a_wrong_account_in_foreign_money
+  fa invoice --party CUST --number E-5 --date 2025-01-10 --receivable 1205 --revenue 4010 --line 'amount="1000.00 EUR"' --fx-rate D:$spot --evidence $evidence --entity MAIN -> entry=vid
+  prepare reclass $entry --from 1205 --to 1015 --amount '400.00 EUR' --reason WrongAccount
+
 review replacement_reviewed
   post rent-paid 2025-01-15 | debit 6100 152.00 USD; credit 1010 152.00 USD
   file right.json: {"legs":[{"side":"debit","account":"6100","amount":"125.00 USD","entity":"MAIN"},{"side":"credit","account":"1010","amount":"125.00 USD","entity":"MAIN"}]}

@@ -121,6 +121,9 @@ pub(crate) struct AggregateProofs {
 pub(crate) struct MemberPreparation {
     pub(crate) txn: Option<WriteTxn>,
     pub(crate) proofs: AggregateProofs,
+    /// A plan's own transaction in which the ManualAssertion it rests on is
+    /// already staged: no earlier member, so the preparation is no batch's.
+    pub(crate) asserted: Option<WriteTxn>,
 }
 
 fn singleton_carrying_reversal_draft(
@@ -1730,7 +1733,11 @@ fn judge_retry<V: Vfs + Clone>(
             book,
             member_request(intent, capability),
             admission,
-            MemberPreparation { txn: None, proofs },
+            MemberPreparation {
+                txn: None,
+                proofs,
+                asserted: None,
+            },
             None,
             &mut reconciliation,
         )? {
@@ -2332,6 +2339,7 @@ fn stage_batch_with<V: Vfs + Clone>(
             MemberPreparation {
                 txn: txn.take(),
                 proofs,
+                asserted: None,
             },
             Some(std::mem::take(&mut tracker)),
             reconciliation,

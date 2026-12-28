@@ -1085,6 +1085,22 @@ impl Book {
         )))
     }
 
+    /// Everything that would refuse [`Book::record_manual_assertion`] over
+    /// `intent`'s proposal, or the plan that then rests on it; nothing is
+    /// recorded.
+    pub fn rehearse_manual_assertion(
+        &mut self,
+        capability: &fa_journal::Capability,
+        intent: fa_intents::PostIntent,
+        reason_code: u16,
+        statement: &str,
+    ) -> Outcome<()> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.rehearse_manual_assertion(
+            &purposes, capability, intent, reason_code, statement,
+        )))
+    }
+
     /// `AttachEvidence` (plan §9.2; bead fa-81lu): record `supplement`
     /// against its committed entry, which never changes. The kernel admits
     /// `post` before any read and witnesses the entry's digest.

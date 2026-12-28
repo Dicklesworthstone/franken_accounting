@@ -352,6 +352,24 @@ pub(crate) fn unsupported_batch() -> Refusal {
     )
 }
 
+/// Whether planning or posting `proposal` observes the history of the foreign
+/// item it settles or moves. The kernel then admits a read as well as a post.
+pub(crate) fn reads_item_history(proposal: &EntryPayload) -> bool {
+    is_source_bound(proposal) || is_carrying_transfer(proposal)
+}
+
+/// Whether the kernel posts `proposal` only for a caller that also reads the
+/// whole book: it is computed from the history of foreign items, lots or
+/// assets, or takes back an entry that was.
+pub fn needs_book_read(proposal: &EntryPayload) -> bool {
+    reads_item_history(proposal)
+        || (proposal.class == EntryClass::REVERSAL && has_allocated_basis(proposal))
+        || crate::revaluation::is_source_bound(proposal)
+        || crate::revaluation::is_item_reversal(proposal)
+        || crate::disposal::has_basis(proposal)
+        || crate::asset_cost::has_lifecycle_extension(proposal)
+}
+
 pub(crate) fn is_source_bound(proposal: &EntryPayload) -> bool {
     proposal.class != EntryClass::REVERSAL
         && proposal.base_totals.as_ref().is_some_and(|totals| {

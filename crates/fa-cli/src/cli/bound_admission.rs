@@ -966,6 +966,17 @@ pub(super) fn admit_bound_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Resu
     confine_to_launch_files(authority, &verb.name, args)
 }
 
+/// `fa document attest manual --intent` prints no plan bytes and takes no
+/// approval, whose digest the next preparation changes. An entry that needs
+/// one, or whose caller can write no file, is asserted over a sealed review.
+pub(crate) const ASSERT_OVER_REVIEW: &str = "seal the entry with `fa post --intent <entry.json> --review-only` and have its proposal_digest approved where the policy asks for it; when no document supports it, pass the sealed bytes and review_digest to `fa document attest manual --review <hex> --digest <review_digest>`; then post them with `fa post --review <hex> --digest <review_digest>` and each --approval <vid>";
+
+fn asserts_without_document(verb: &str, args: &Args) -> bool {
+    verb == "document"
+        && args.positional.get(1).map(String::as_str) == Some("attest")
+        && args.positional.get(2).map(String::as_str) == Some("manual")
+}
+
 /// Every host path `args` names, judged against the session's own launch
 /// `--files` root: a session launched without one names no host path. The
 /// bound dispatcher asks it, and so does a session about to forward a request
@@ -999,6 +1010,7 @@ pub(super) fn confine_to_launch_files(
     };
     for (argument, value, kind) in host_path_arguments(verb, args) {
         let fix = match kind {
+            HostPath::Output if asserts_without_document(verb, args) => ASSERT_OVER_REVIEW,
             HostPath::Output => {
                 "use --dry-run for inline plan bytes, --review-only for inline review bytes, or --certify for a retained certificate; MCP accepts no output paths (fa-yha)"
             }
@@ -1078,6 +1090,7 @@ pub(super) fn admit_daemon_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Res
             continue;
         }
         let fix = match kind {
+            HostPath::Output if asserts_without_document(&verb.name, args) => ASSERT_OVER_REVIEW,
             HostPath::Output => {
                 "omit the output path to receive inline bytes on stdout, or run with --via direct"
             }
@@ -1178,13 +1191,39 @@ pub(super) fn operator_command(args: &Args, command: &str) -> String {
 /// rebuilds the capability a plan was admitted under. A plan binds that
 /// capability's commitment, so the suggested commit names exactly the planned
 /// operations: one missing or one extra is refused as a different capability.
-pub(super) fn commit_grants(planned: &Capability) -> String {
+fn commit_grants(planned: &Capability) -> String {
     planned
         .ops()
         .iter()
         .filter(|op| **op != fa::Op::Post)
         .map(|op| format!(" --grant {}", quoted_argument(op.name())))
         .collect()
+}
+
+/// The command that commits the plan this command wrote to `--plan-out`, or
+/// printed: a bound MCP caller's tool, a token holder's command, or the
+/// owner's, which repeats the book, keys and principal and the operations
+/// (the verb's implied ones and every --grant) the plan was admitted under.
+pub(crate) fn commit_plan_command(out: &Out, args: &Args, planned: &Capability) -> String {
+    if !out.can_confirm() {
+        return "fa_post_commit_plan".to_string();
+    }
+    let commit = format!(
+        "commit --plan {}",
+        quoted_argument(args.flag("--plan-out").unwrap_or("-"))
+    );
+    if out.is_bound() {
+        return operator_command(args, &commit);
+    }
+    let mut command = format!("fa {commit}");
+    for flag in ["--book", "--keys", "--as"] {
+        if let Some(value) = args.flag(flag) {
+            command.push_str(&format!(" {flag} {}", quoted_argument(value)));
+        }
+    }
+    command.push_str(&commit_grants(planned));
+    command.push_str(" --json");
+    command
 }
 
 pub(super) const OPERATOR_PLAN_GUIDANCE: &str = "replace <same-token-file> with the original token file; reuse the same holder capability and forward data.bytes on stdin when --plan is -; attach the required independent approvals";

@@ -753,6 +753,13 @@ fn extract_time_tick_ns(
     Ok(observed_utc_ns)
 }
 
+/// `BLAKE3("fa:totals-bundle:v1" ‖ bundle)`: what a production receipt over a
+/// totals-only bundle signs. An evidence bundle's digest has its own domain.
+#[must_use]
+pub fn totals_bundle_digest(bundle: &[u8]) -> [u8; 32] {
+    hash_parts(TOTALS_BUNDLE_FORMAT, &[bundle])
+}
+
 /// Verify a self-contained `fa:totals-bundle:v1` bundle against `trusted_keys`
 /// and the recipient's requested `(account_code, unit_code, day)`.
 pub fn verify_totals_bundle(

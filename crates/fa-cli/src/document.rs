@@ -22,7 +22,8 @@ use fa_journal::evidence::{
 };
 use fa_journal::redaction::{DocumentRead, ViewChunk};
 use fa_model::{
-    ApprovalRef, Erasable, EvidenceRef, Oid, Reader, Writer, account_vid, principal_vid,
+    ApprovalRef, EntryPayload, Erasable, EvidenceRef, Oid, Reader, Writer, account_vid,
+    principal_vid,
 };
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_registry::reason_codes::ReasonCodes;
@@ -31,10 +32,14 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::{Args, nearest};
 use crate::cli::{
-    Ctx, Fail, Files, Out, Stdin, build_proposal_from_intent, hex, parse_json, read_plan_bytes,
-    restore_post_review, unhandled, usage, write_post_plan,
+    ASSERT_OVER_REVIEW, Ctx, Fail, Files, NewOutputFile, Out, Stdin, build_proposal_from_intent,
+    check_similar_entries, check_similar_to_review, commit_plan_command, duplicate_reason, hex,
+    parse_json, read_plan_bytes, restore_post_review, review_capability, unhandled, usage,
+    write_post_plan,
 };
 use crate::proof::write_new;
+
+const MANUAL_INTENT_EXAMPLE: &str = "fa document attest manual --intent <entry.json> --reason <name|code> --statement <text> --plan-out <new file> --json, then fa commit --plan <that file>; a caller that can write no file seals the entry with fa post --intent <entry.json> --review-only and passes its bytes and digest to --review and --digest";
 
 const MANUAL_REVIEW_EXAMPLE: &str = "fa document attest manual --review <file|hex|-> --digest <review_digest> --reason <name|code> --statement <text> --json";
 
@@ -2618,6 +2623,16 @@ fn party_hold_workpaper_sections_json(wp: &fa::PartyHoldWorkpaper) -> (Json, Jso
     (reach_rule, observed_facts, interpretation)
 }
 
+/// `proposal` as an intent to plan, carrying no approval.
+fn unapproved(proposal: EntryPayload) -> Result<PostIntent, Fail> {
+    PostIntent::new(proposal, Vec::new()).map_err(|e| {
+        usage(
+            format!("cannot plan this entry: {e}"),
+            "check the entry intent",
+        )
+    })
+}
+
 fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match args.positional.get(2).map(String::as_str) {
         Some("review") => {
@@ -2825,7 +2840,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // fresh proposal of its own.
             let review_mode = args.flag("--review").is_some();
             let intent_path = if review_mode {
-                for flag in ["--intent", "--plan-out"] {
+                for flag in ["--intent", "--plan-out", "--allow-duplicate"] {
                     if args.flag(flag).is_some() {
                         return Err(usage(
                             format!(
@@ -2867,7 +2882,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })?
             };
             let routed = ctx.routed_through_daemon();
-            let (mut book, proposal, capability, key) = if review_mode {
+            let (mut book, proposal, capability, key, plan_out) = if review_mode {
                 let capability = ctx.capability(args, &["post"])?;
                 if capability.profile() == fa_policy::Profile::Agent {
                     return Err(Fail::Refusal(fa_journal::policy::refusal(
@@ -2886,6 +2901,8 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 ctx.books.admit_current_before_input(args, &capability)?;
                 let review = restore_post_review(ctx, args)?;
+                let capability = review_capability(ctx, args, &review, capability)?;
+                let with_read = ctx.capability(args, &["read", "post"])?;
                 let mut key = None;
                 let book = ctx.books.open_admitted(args, |book| {
                     fa_policy::admit(
@@ -2908,7 +2925,13 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )?;
                     Ok(())
                 })?;
-                (book, review.proposal().clone(), capability, key)
+                // What `fa post --review` would refuse gets no assertion. That
+                // command compares a balancing entry by the amount it asks for.
+                let compared = fa_journal::limit::request_form(review.proposal())
+                    .map_err(BookError::Kernel)?
+                    .unwrap_or_else(|| review.proposal().clone());
+                check_similar_to_review(&ctx.out, &book, &compared, &with_read, false)?;
+                (book, review.proposal().clone(), capability, key, None)
             } else {
                 let intent_path = intent_path.expect("non-review mode requires --intent");
                 if let Some(authority) = ctx.authority().cloned() {
@@ -2930,6 +2953,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let text = ctx.files.read_text(intent_path)?;
                 let doc = parse_json(intent_path, &text)?;
                 let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
+                let with_read = ctx.capability(args, &["read", "post"])?;
                 let mut key = None;
                 let mut book = ctx.books.open_admitted(args, |book| {
                     crate::fx::admit_intent_sources(book, &capability, &doc)?;
@@ -2941,6 +2965,24 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )?;
                     Ok(())
                 })?;
+                let capability = if crate::fx::transfers_carrying_value(&book, &doc) {
+                    with_read.clone()
+                } else {
+                    capability
+                };
+                // Each preparation seals the description afresh, so no later
+                // `fa post --intent` has the digest this assertion binds: the
+                // journal takes the assertion only when a new plan file will
+                // keep the proposal.
+                let Some(plan_out) = args
+                    .flag("--plan-out")
+                    .filter(|path| !path.is_empty() && *path != "-")
+                else {
+                    return Err(usage(
+                        "a ManualAssertion supports only the sealed proposal it is recorded over, and every new preparation of this intent seals another; without a --plan-out file nothing would keep this one, so nothing was recorded",
+                        MANUAL_INTENT_EXAMPLE,
+                    ));
+                };
                 let proposal = build_proposal_from_intent(
                     &ctx.out,
                     &mut book,
@@ -2949,32 +2991,103 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     who,
                     capability.clone(),
                 )?;
-                (book, proposal, capability, key)
+                // An assertion says that no document exists, so an intent that
+                // the book plans on its own documents gets none. A rate shows
+                // what the money was worth, not that the transaction happened.
+                let documented = proposal
+                    .evidence
+                    .iter()
+                    .any(|cited| cited.role != fa_journal::RATE_EVIDENCE_ROLE);
+                if documented
+                    && book
+                        .plan(unapproved(proposal.clone())?, &capability)?
+                        .is_ok()
+                {
+                    return Err(usage(
+                        "the documents this entry cites already meet its evidence minimum, so it needs no ManualAssertion; nothing was recorded",
+                        "fa post --intent <entry.json> --json, with the same --evidence",
+                    ));
+                }
+                // `fa commit --plan` only warns of a similar entry, so whoever
+                // has to say why this one is separate says it here, before the
+                // assertion is written.
+                check_similar_entries(
+                    &ctx.out,
+                    &book,
+                    duplicate_reason(args, &doc)?.as_deref(),
+                    &proposal,
+                    &with_read,
+                    &[],
+                    false,
+                )?;
+                (book, proposal, capability, key, Some(plan_out))
             };
             let proposal_digest = proposal
                 .proposal_digest()
                 .map_err(fa_journal::KernelError::Model)
                 .map_err(BookError::Kernel)?;
             crate::principal::sign_with(&mut book, key);
+            // A journaled assertion stays, so what would refuse the entry it
+            // supports, or the file that carries it, is met before the write.
+            // A sealed review may still lack what its `fa post --review`
+            // brings: the approvals, the right to post in a closed month, the
+            // amount a balancing leg then moves. The kernel stops there, and
+            // judges the accounts and limits behind it only at that post.
+            let moves_later = review_mode
+                && fa_journal::limit::request_form(&proposal)
+                    .map_err(BookError::Kernel)?
+                    .is_some();
+            if !moves_later
+                && let Err(mut refusal) = book.rehearse_manual_assertion(
+                    &capability,
+                    unapproved(proposal.clone())?,
+                    reason_code,
+                    statement,
+                )?
+            {
+                let wants_approval = refusal.code == fa_journal::refusal::code::APPROVALS;
+                let wants_right = refusal.code == fa_journal::refusal::code::CAPABILITY;
+                if !review_mode {
+                    if wants_approval {
+                        refusal.fix = ASSERT_OVER_REVIEW.to_string();
+                    }
+                    return Err(refusal.into());
+                }
+                if !wants_approval && !wants_right {
+                    return Err(refusal.into());
+                }
+            }
+            let plan_file = plan_out
+                .map(|path| NewOutputFile::open_new(&ctx.files, path, "plan", "--plan-out"))
+                .transpose()?;
             let attested =
                 book.record_manual_assertion(&capability, &proposal, reason_code, statement)??;
-            if let Some(plan_out) = args.flag("--plan-out") {
-                let intent = PostIntent::new(proposal, Vec::new()).map_err(|e| {
-                    usage(
-                        format!("cannot plan this entry: {e}"),
-                        "check the entry intent",
-                    )
-                })?;
-                let plan = book.plan(intent, &capability)??;
+            if let Some(file) = plan_file {
+                let plan = book.plan(unapproved(proposal)?, &capability)??;
                 let bytes = plan
                     .canonical_bytes()
                     .map_err(|e| Fail::Internal(format!("plan encode: {e}")))?;
-                write_post_plan(&ctx.files, plan_out, &bytes)?;
+                file.finish(&bytes)?;
             }
             ctx.out.at_book(&book)?;
             let vid_hex = format!("{:032x}", attested.vid.0);
             let subj_hex = hex(&proposal_digest);
-            ctx.out.event(
+            let (next, actions) = if review_mode {
+                (
+                    "Post the same review with fa post --review <file|hex> --digest <review_digest>, and --approval <vid> where the policy asks for one; the kernel finds this assertion itself.".to_string(),
+                    Vec::new(),
+                )
+            } else {
+                let commit = commit_plan_command(&ctx.out, args, &capability);
+                (
+                    format!("The entry is not posted yet. Commit the plan that carries it: {commit}"),
+                    vec![(
+                        commit,
+                        "post the entry this assertion supports; a new `fa post --intent` would seal another proposal, which it does not cover".to_string(),
+                    )],
+                )
+            };
+            ctx.out.event_with_actions(
                 "attestation_recorded",
                 vec![
                     ("attestation_vid", s(&vid_hex)),
@@ -2986,14 +3099,10 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("holds", Json::Null),
                 ],
                 &format!(
-                    "recorded ManualAssertion attestation {vid_hex} for proposal {subj_hex} at {}{}",
+                    "recorded ManualAssertion attestation {vid_hex} for proposal {subj_hex} at {}\n{next}",
                     attested.recorded_at.0,
-                    if args.flag("--review").is_some() {
-                        "; post the same review with fa post --review <file|hex> --digest <review_digest> --approval <vid>"
-                    } else {
-                        ""
-                    }
                 ),
+                &actions,
             );
             Ok(())
         }

@@ -672,7 +672,8 @@ fn export_suffix(
     let next = &artifact.next_checkpoint;
     let verify = match output {
         Some(path) => format!(
-            "fa-verify consistency --proof {path}/consistency.bin --checkpoint <retained signed checkpoint of {}> --next-checkpoint <signed checkpoint of {}> --key {public_key} --json, then fa-verify inclusion --proof <each record file, in name order> --checkpoint <signed checkpoint of {}> --key {public_key} --json; leaves {from}..{to}",
+            "fa-verify consistency --proof {} --checkpoint <retained signed checkpoint of {}> --next-checkpoint <signed checkpoint of {}> --key {public_key} --json, then fa-verify inclusion --proof <each record file, in name order> --checkpoint <signed checkpoint of {}> --key {public_key} --json; leaves {from}..{to}",
+            crate::cli::quoted_argument(&format!("{path}/consistency.bin")),
             hex(&old.oid.0),
             hex(&next.oid.0),
             hex(&next.oid.0),
@@ -1480,8 +1481,8 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (Some(path), Some(receipt_path)) => {
             format!(
                 "fa-verify {verifier} {} --key {public_key} --receipt {}",
-                fa_journal::refusal::command_word(path),
-                fa_journal::refusal::command_word(receipt_path)
+                crate::cli::quoted_argument(path),
+                crate::cli::quoted_argument(receipt_path)
             )
         }
         _ => format!(
@@ -1494,7 +1495,7 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(balance_spec) = totals_verify_spec {
         verify.push_str(&format!(
             " --balance {}",
-            fa_journal::refusal::command_word(&balance_spec)
+            crate::cli::quoted_argument(&balance_spec)
         ));
     }
     if equity_diff_request {

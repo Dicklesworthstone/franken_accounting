@@ -460,13 +460,13 @@ impl Denial {
                 "the rule names an exclusion, approver operation or approver profile this build does not decide (it decides preparer, duplicate, case_preparer, session_lineage and model_family), so it fails closed and nothing was written: activate the policy this build enforces (`fa capabilities --json` capability.policy_oid)".into()
             }
             Self::TooFewApprovals { .. } => {
-                "approve this proposal digest once per distinct approver (`fa approve --proposal <digest> --as <approver> --json`; --plan-out prints the digest of a planned change, --review-out that of a correction or posting under review) and resubmit citing each approval vid (--approval <vid>)".into()
+                "approve this proposal digest once per distinct approver (`fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json`; --plan-out prints the digest of a planned change, --review-out that of a correction or posting under review) and resubmit citing each approval vid (--approval <vid>)".into()
             }
             Self::ApprovalBinding { .. } => {
                 "approve this proposal's digest; an approval never transfers to another proposal".into()
             }
             Self::UnknownApproval { .. } => {
-                "record the approval first (`fa approve --proposal <digest> --as <approver> --json`), then cite the approval vid it prints".into()
+                "record the approval first (`fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json`), then cite the approval vid it prints".into()
             }
             Self::StaleApproval { .. } => {
                 "the security policy changed after the approval; re-approve under the current epoch and resubmit".into()

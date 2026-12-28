@@ -58,6 +58,65 @@ fn bound_import_admits_inline_layout_but_requires_a_files_root_for_a_layout_file
     );
 }
 
+/// A person with a bank's own download knows neither the twelve columns nor
+/// the declaration: the first refusal names the columns and shows a complete
+/// layout, and that layout imports a file of its four columns unchanged.
+#[test]
+fn a_download_without_a_layout_is_refused_with_a_layout_that_imports_it() {
+    let f = Fixture::new();
+    let source = f.file(
+        "my-bank.csv",
+        "Date,Description,Amount,Balance\n2026-01-15,Customer payment,1250.00,1250.00\n",
+    );
+    let before = head(&f.book);
+    let import = |layout: Option<&str>| {
+        let mut args = vec![
+            "bank",
+            "import",
+            &source,
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+        ];
+        args.extend(layout.into_iter().flat_map(|layout| ["--layout", layout]));
+        run(&f.book, &args)
+    };
+
+    let (code, refused) = import(None);
+    assert_eq!(code, 2, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-083");
+    let message = text(data(&refused), "message");
+    for named in ["Balance", "sequence_number", "counterparty"] {
+        assert!(message.contains(named), "{message}");
+    }
+    let fix = text(data(&refused), "fix");
+    let shown = fix
+        .split_once("--layout '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .expect("the fix shows a layout")
+        .0;
+
+    // A first guess hears of everything it lacks, and of the same layout.
+    let (code, guessed) = import(Some(r#"{"version":1,"columns":["Date"]}"#));
+    assert_eq!(code, 2, "{}", guessed.render());
+    let message = text(data(&guessed), "message");
+    for named in [
+        "missing name, headers, booking_date",
+        "statement.closing_balance",
+        "unknown columns",
+    ] {
+        assert!(message.contains(named), "{message}");
+    }
+    assert!(text(data(&guessed), "fix").contains(shown));
+    assert_eq!(head(&f.book), before);
+
+    let (code, imported) = import(Some(shown));
+    assert_eq!(code, 0, "{}", imported.render());
+    assert_eq!(text(data(&imported), "closing_balance"), "1250.00 USD");
+    assert_eq!(integer(data(&imported), "line_count"), 1);
+}
+
 #[test]
 fn custom_layout_import_is_atomic_replayable_and_content_idempotent() {
     let f = Fixture::new();

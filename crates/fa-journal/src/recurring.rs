@@ -2122,6 +2122,7 @@ fn stage_close_occurrences<V: Vfs + Clone>(
             MemberPreparation {
                 txn: txn.take(),
                 proofs,
+                asserted: None,
             },
             Some(std::mem::take(&mut tracker)),
             &mut reconciliation,

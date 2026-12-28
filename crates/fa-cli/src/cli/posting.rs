@@ -329,7 +329,7 @@ pub(super) fn post_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// date, period and evidence default to the target's; the default key is
 /// `reclass:<target>:<from>:<to>:<amount>`.
 pub(super) fn reclass_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const EXAMPLE: &str = "fa reclass <vid> --from 6100 --to 6200 --amount \"300.00 USD\" --reason WrongAccount [--effective YYYY-MM-DD] [--description <text>] [--key K] [--dry-run]";
+    const EXAMPLE: &str = "fa reclass <vid> --from 6100 --to 6200 --amount \"300.00 USD\" --reason WrongAccount [--effective YYYY-MM-DD] [--description <text>] [--key K] [--dry-run | --review-out <new-file>]";
     if args.positional.len() != 2 {
         return Err(usage("reclass needs exactly one entry vid", EXAMPLE));
     }
@@ -2795,7 +2795,7 @@ fn similar_entry(
 
 /// [`check_similar_entries`] for a restored review. Its reason was sealed with
 /// it, so a missing one needs a new review.
-fn check_similar_to_review(
+pub(crate) fn check_similar_to_review(
     out: &Out,
     book: &Book,
     proposal: &EntryPayload,
@@ -3150,6 +3150,13 @@ pub(crate) fn post_document(
 ) -> Result<(), Fail> {
     let doc = std::rc::Rc::new(doc);
     ctx.typed = Some(std::rc::Rc::clone(&doc));
+    let review_mode = args.switch("--review-only") || args.flag("--review-out").is_some();
+    if review_mode && (args.flag("--draft").is_some() || args.flag("--scenario").is_some()) {
+        return Err(usage(
+            "a review seals the entry for an approval and records nothing; --draft and --scenario record it there: choose one; nothing was written",
+            "drop --review-only/--review-out to plan the entry into the draft or scenario, or drop --draft/--scenario to seal it",
+        ));
+    }
     if let Some(name) = args.flag("--scenario") {
         let name = name.to_string();
         return plan_document_into_scenario(ctx, args, &name, forced, &doc);
@@ -3158,11 +3165,10 @@ pub(crate) fn post_document(
         let name = name.to_string();
         return plan_document_into_draft(ctx, args, &name, forced, &doc);
     }
-    let review_mode = args.switch("--review-only") || args.flag("--review-out").is_some();
     if review_mode && (args.switch("--dry-run") || doc.get("intents").is_some()) {
         return Err(usage(
             "a review seals one entry proposal for approval: no --dry-run or batch; nothing was posted",
-            "fa post --intent entry.json --review-out review.bin (then fa approve --review review.bin --digest <review_digest> --sign-key <key file> --as <approver>)",
+            "leave out --dry-run and give one entry: fa post --intent entry.json --review-out review.bin (then fa approve --review review.bin --digest <review_digest> --sign-key <key file> --as <approver>)",
         ));
     }
     if forced.is_none() && doc.get("intents").is_some() {
@@ -3524,6 +3530,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     ctx.books.admit_current_before_input(args, &capability)?;
     let review = restore_post_review(ctx, args)?;
+    let capability = review_capability(ctx, args, &review, capability)?;
     let digest = review
         .proposal()
         .proposal_digest()
@@ -3678,6 +3685,22 @@ pub(crate) fn restore_post_review(ctx: &Ctx<'_>, args: &Args) -> Result<PostInte
         ));
     }
     Ok(review)
+}
+
+/// The operations a restored review is judged under: an embedded owner takes
+/// the read that this entry's own intent took when it was sealed, and a token
+/// keeps what it holds.
+pub(crate) fn review_capability(
+    ctx: &Ctx<'_>,
+    args: &Args,
+    review: &PostIntent,
+    capability: Capability,
+) -> Result<Capability, Fail> {
+    if fa_journal::carrying::needs_book_read(review.proposal()) {
+        ctx.capability(args, &["read", "post"])
+    } else {
+        Ok(capability)
+    }
 }
 
 pub(crate) fn build_proposal_from_intent(

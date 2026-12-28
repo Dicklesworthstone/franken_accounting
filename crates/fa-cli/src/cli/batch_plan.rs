@@ -456,31 +456,7 @@ pub(crate) fn emit(
 
     let rehearsal = out.is_bound_agent();
     let bound_release = !out.can_confirm() && plan.prepared_entries().iter().any(releases);
-    let command = if !out.can_confirm() {
-        "fa_post_commit_plan".to_string()
-    } else if out.is_bound() {
-        super::operator_command(
-            args,
-            &format!(
-                "commit --plan {}",
-                super::quoted_argument(args.flag("--plan-out").unwrap_or("-"))
-            ),
-        )
-    } else {
-        let quote = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
-        let mut command = format!(
-            "fa commit --plan {}",
-            quote(args.flag("--plan-out").unwrap_or("-"))
-        );
-        for flag in ["--book", "--keys", "--as"] {
-            if let Some(value) = args.flag(flag) {
-                command.push_str(&format!(" {flag} {}", quote(value)));
-            }
-        }
-        command.push_str(&super::commit_grants(capability));
-        command.push_str(" --json");
-        command
-    };
+    let command = super::commit_plan_command(out, args, capability);
     let actions = if rehearsal || bound_release {
         let warning = if rehearsal && automatic.is_some() {
             "This Agent-profile rule batch is a rehearsal and cannot commit to trunk (FA-REF-013). A Human holding read and post must independently prepare the complete event derivation with --dry-run, review the new batch plan, and commit it under that same capability."

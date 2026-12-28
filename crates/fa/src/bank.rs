@@ -840,6 +840,25 @@ fn reconciliation_progress(
     Ok(progress)
 }
 
+/// One complete CSV layout. It reads a file with these four columns as it
+/// stands; `fa help bank` and [`csv_layout_fix`] show it.
+pub const CSV_LAYOUT_EXAMPLE: &str = r#"{"version":1,"name":"my-bank","headers":["Date","Description","Amount","Balance"],"booking_date":"Date","reference":"Description","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"BANK-123","sequence_number":1,"currency":"USD","statement_date":"2026-01-31","opening_balance":"0.00","closing_balance":"1250.00"}}"#;
+
+/// How to read a bank's own CSV download: a command with a complete layout,
+/// and what each part of the layout says.
+#[must_use]
+pub fn csv_layout_fix() -> String {
+    format!(
+        "run the same command with the file's own layout in --layout, for example `fa bank import statement.csv --bank-format csv --account 1000 --layout '{CSV_LAYOUT_EXAMPLE}' --json` (fa bank import on the host also takes a file that holds the JSON). {}",
+        concat!(
+            "headers repeats the file's first line, with the columns you do not use. ",
+            r#"amount names one signed column, whose positive amounts are "credit" (money coming in) or "debit" (money going out), or two columns: {"debit":"<column of money going out>","credit":"<column of money coming in>"}. "#,
+            "statement repeats the bank's statement: instrument_id is its account number, sequence_number its statement number (count your imports 1, 2, 3 when the bank prints none), and both balances are strings. ",
+            r#"Optional: value_date and counterparty (column names), date_format "YYYY-MM-DD", "MM/DD/YYYY" or "DD/MM/YYYY", delimiter "," ";" or a tab, decimal_separator "." or ",""#,
+        )
+    )
+}
+
 fn intake_error(message: impl Into<String>) -> Refusal {
     Refusal::new(
         code::DOCUMENT_INTAKE,
@@ -919,7 +938,16 @@ fn parsed(
     } else {
         parse(text, &units)
     }
-    .map_err(|e| intake_error(e.to_string()))?;
+    .map_err(|e| {
+        let mut refusal = intake_error(e.to_string());
+        if format == BankFormat::Csv
+            && layout.is_none()
+            && fa_formats::bank::bank_csv_needs_layout(text)
+        {
+            refusal.fix = csv_layout_fix();
+        }
+        refusal
+    })?;
     if extract.lines.len() > MAX_BANK_LINES {
         return Err(intake_error(format!(
             "this statement has {} lines; max_import_documents={} permits at most {MAX_BANK_LINES} lines plus the source and manifest in one atomic import; request a smaller statement from the source",

@@ -545,10 +545,7 @@ pub(crate) fn authorize_request<V: asupersync::fs::Vfs + Clone>(
         admission,
         Admission::PlanDraft(_) | Admission::Promote(_) | Admission::ScratchDraft(_)
     ) && crate::carrying::is_application_reversal(proposal);
-    if crate::carrying::is_source_bound(proposal)
-        || crate::carrying::is_carrying_transfer(proposal)
-        || draft_application_reversal
-    {
+    if crate::carrying::reads_item_history(proposal) || draft_application_reversal {
         if admission.admits_confined_draft_sources(&req.capability) {
             // Do not assume a caller used a preparation factory: native
             // drafts may contain hand-built proposals. All named Rates must

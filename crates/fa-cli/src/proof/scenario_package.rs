@@ -6,7 +6,7 @@ use fa_model::Oid;
 use fa_policy::Op;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, usage};
+use crate::cli::{Ctx, Fail, hex, quoted_argument, usage};
 use crate::json::{Json, obj, s};
 
 use super::{fixed_hex, write_new};
@@ -368,15 +368,15 @@ pub(super) fn produce(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let policy_digest = hex(&produced.policy_digest);
     let manifest_digest = hex(&produced.privilege_manifest_digest);
 
-    let req_arg = request_output.map_or(
-        "<independently-retained-package-request-file>",
-        fa_journal::refusal::command_word,
+    let req_arg = request_output.map_or_else(
+        || "<independently-retained-package-request-file>".to_string(),
+        quoted_argument,
     );
     let verify = match (output, receipt_output) {
         (Some(path), Some(receipt_path)) => format!(
             "fa-verify scenario {} --key {public_key} --receipt {} --package-request {req_arg} --expect-request {request_digest} --json",
-            fa_journal::refusal::command_word(path),
-            fa_journal::refusal::command_word(receipt_path),
+            quoted_argument(path),
+            quoted_argument(receipt_path),
         ),
         _ => format!(
             "write bytes, receipt, and package request to files, then: fa-verify scenario <package-file> --key {public_key} --receipt <receipt-file> --package-request {req_arg} --expect-request {request_digest} --json"

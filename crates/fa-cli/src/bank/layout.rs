@@ -5,23 +5,124 @@ use fa_time::DateDay;
 use crate::cli::{Fail, usage};
 use crate::json::Json;
 
-const EXAMPLE: &str = "fa bank import statement.csv --bank-format csv --account 1000 --layout layout.json --json; declare the exact headers, date/sign/decimal rules, currency and statement balances";
-
 fn invalid(detail: impl Into<String>) -> Fail {
-    usage(format!("bank CSV layout: {}", detail.into()), EXAMPLE)
+    usage(
+        format!("bank CSV layout: {}", detail.into()),
+        fa::bank::csv_layout_fix(),
+    )
 }
 
-fn fields(value: &Json, allowed: &[&str], name: &str) -> Result<(), Fail> {
-    let Json::Obj(entries) = value else {
-        return Err(invalid(format!("{name} must be an object")));
-    };
-    if let Some((key, _)) = entries
-        .iter()
-        .find(|(key, _)| !allowed.contains(&key.as_str()))
-    {
-        return Err(invalid(format!("unknown {name} field '{key}'")));
+/// The fields a declaration lacks and the ones it should not have, in every
+/// one of its objects. All are named at once: a writer told of one field at a
+/// time needs one attempt per field.
+#[derive(Default)]
+struct Gaps {
+    missing: Vec<String>,
+    unknown: Vec<String>,
+}
+
+impl Gaps {
+    /// Compare the object `name` with its fields; an absent object lacks all
+    /// it requires. The declaration itself has the empty name.
+    fn note(
+        &mut self,
+        value: Option<&Json>,
+        name: &str,
+        required: &[&str],
+        optional: &[&str],
+    ) -> Result<(), Fail> {
+        let entries: &[(String, Json)] = match value {
+            None => &[],
+            Some(Json::Obj(entries)) => entries,
+            Some(_) if name.is_empty() => {
+                return Err(invalid("the declaration must be a JSON object"));
+            }
+            Some(_) => return Err(invalid(format!("'{name}' must be an object"))),
+        };
+        let path = |field: &str| {
+            if name.is_empty() {
+                field.to_owned()
+            } else {
+                format!("{name}.{field}")
+            }
+        };
+        self.missing.extend(
+            required
+                .iter()
+                .filter(|field| !entries.iter().any(|(key, _)| key == *field))
+                .map(|field| path(field)),
+        );
+        self.unknown.extend(
+            entries
+                .iter()
+                .filter(|(key, _)| {
+                    !required.contains(&key.as_str()) && !optional.contains(&key.as_str())
+                })
+                .map(|(key, _)| path(key)),
+        );
+        Ok(())
     }
-    Ok(())
+}
+
+/// Refuse a declaration that lacks a field or has one no layout has.
+fn check_fields(json: &Json) -> Result<(), Fail> {
+    let mut gaps = Gaps::default();
+    // `amount` and `statement` are required too: their own fields are named.
+    gaps.note(
+        Some(json),
+        "",
+        &["version", "name", "headers", "booking_date"],
+        &[
+            "delimiter",
+            "decimal_separator",
+            "date_format",
+            "value_date",
+            "counterparty",
+            "reference",
+            "amount",
+            "statement",
+        ],
+    )?;
+    let amount = json.get("amount");
+    let names = |field: &str| amount.is_some_and(|amount| amount.get(field).is_some());
+    let signed = names("column") || names("positive");
+    let separate = names("debit") || names("credit");
+    let columns: &[&str] = if separate && !signed {
+        &["debit", "credit"]
+    } else {
+        &["column", "positive"]
+    };
+    gaps.note(amount, "amount", columns, &[])?;
+    gaps.note(
+        json.get("statement"),
+        "statement",
+        &[
+            "instrument_id",
+            "sequence_number",
+            "currency",
+            "statement_date",
+            "opening_balance",
+            "closing_balance",
+        ],
+        &[],
+    )?;
+    let mut problems = Vec::new();
+    if !gaps.missing.is_empty() {
+        let instead = if signed || separate {
+            ""
+        } else {
+            " (or amount.debit and amount.credit in place of amount.column and amount.positive)"
+        };
+        problems.push(format!("missing {}{instead}", gaps.missing.join(", ")));
+    }
+    if !gaps.unknown.is_empty() {
+        problems.push(format!("unknown {}", gaps.unknown.join(", ")));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(problems.join("; ")))
+    }
 }
 
 fn string<'a>(value: &'a Json, key: &str) -> Result<&'a str, Fail> {
@@ -44,27 +145,14 @@ pub(super) fn parse(text: &str) -> Result<BankCsvLayout, Fail> {
         return Err(invalid("the JSON declaration exceeds 16384 bytes"));
     }
     let json = crate::json::parse(text).map_err(|error| invalid(error.to_string()))?;
-    fields(
-        &json,
-        &[
-            "version",
-            "name",
-            "headers",
-            "delimiter",
-            "decimal_separator",
-            "date_format",
-            "booking_date",
-            "value_date",
-            "counterparty",
-            "reference",
-            "amount",
-            "statement",
-        ],
-        "layout",
-    )?;
-    if json.get("version") != Some(&Json::Int(1)) {
+    // A later version may have other fields, so its number is judged first.
+    if json
+        .get("version")
+        .is_some_and(|version| version != &Json::Int(1))
+    {
         return Err(invalid("'version' must be the integer 1"));
     }
+    check_fields(&json)?;
     let headers = json
         .get("headers")
         .and_then(Json::as_arr)
@@ -115,7 +203,6 @@ pub(super) fn parse(text: &str) -> Result<BankCsvLayout, Fail> {
         .get("amount")
         .ok_or_else(|| invalid("'amount' is required"))?;
     let amounts = if amount.get("column").is_some() {
-        fields(amount, &["column", "positive"], "amount")?;
         let positive_is_credit = match string(amount, "positive")? {
             "credit" => true,
             "debit" => false,
@@ -126,7 +213,6 @@ pub(super) fn parse(text: &str) -> Result<BankCsvLayout, Fail> {
             positive_is_credit,
         }
     } else {
-        fields(amount, &["debit", "credit"], "amount")?;
         BankCsvAmounts::DebitCredit {
             debit: string(amount, "debit")?.to_owned(),
             credit: string(amount, "credit")?.to_owned(),
@@ -135,18 +221,6 @@ pub(super) fn parse(text: &str) -> Result<BankCsvLayout, Fail> {
     let statement = json
         .get("statement")
         .ok_or_else(|| invalid("'statement' is required"))?;
-    fields(
-        statement,
-        &[
-            "instrument_id",
-            "sequence_number",
-            "currency",
-            "statement_date",
-            "opening_balance",
-            "closing_balance",
-        ],
-        "statement",
-    )?;
     let sequence_number = match statement.get("sequence_number") {
         Some(Json::Int(value)) => u64::try_from(*value)
             .ok()
@@ -230,6 +304,62 @@ mod tests {
         ] {
             assert!(parse(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    /// The message and the fix of the usage error that refuses `text`.
+    fn refused(text: &str) -> Option<(String, String)> {
+        match parse(text) {
+            Err(Fail::Usage(error)) => Some((error.message, error.fix)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn one_refusal_names_every_missing_and_every_unknown_field() {
+        let (message, fix) = refused(
+            r#"{"version":1,"columns":{"date":"Date"},"statement":{"currency":"USD","scale":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            message,
+            "bank CSV layout: missing name, headers, booking_date, amount.column, \
+             amount.positive, statement.instrument_id, statement.sequence_number, \
+             statement.statement_date, statement.opening_balance, statement.closing_balance \
+             (or amount.debit and amount.credit in place of amount.column and amount.positive); \
+             unknown columns, statement.scale"
+        );
+        assert!(fix.contains(fa::bank::CSV_LAYOUT_EXAMPLE), "{fix}");
+
+        // One of two separate columns asks for the other, not for a signed one.
+        let (message, _) = refused(&LAYOUT.replace(
+            r#"{"column":"Amount","positive":"credit"}"#,
+            r#"{"credit":"Amount"}"#,
+        ))
+        .unwrap();
+        assert_eq!(message, "bank CSV layout: missing amount.debit");
+
+        let (message, _) = refused("[]").unwrap();
+        assert_eq!(
+            message,
+            "bank CSV layout: the declaration must be a JSON object"
+        );
+    }
+
+    #[test]
+    fn the_layout_that_the_help_shows_is_complete() {
+        let layout = parsed(fa::bank::CSV_LAYOUT_EXAMPLE);
+        assert_eq!(
+            layout.headers,
+            ["Date", "Description", "Amount", "Balance"].map(str::to_owned)
+        );
+        let registry = crate::verbs::registry().expect("verbs.toml");
+        let bank = registry.verb("bank").unwrap();
+        assert!(
+            bank.usage
+                .iter()
+                .any(|line| line.contains(fa::bank::CSV_LAYOUT_EXAMPLE)),
+            "fa help bank shows the layout"
+        );
     }
 
     #[test]

@@ -638,7 +638,9 @@ pub(crate) fn prepare_verified_plan<V: asupersync::fs::Vfs + Clone>(
 /// [`prepare_post`] for a dry run (plan §15.3): the same pipeline and
 /// witnesses, admitted by [`fa_policy::admit_base_for_plan`], so an Agent
 /// may rehearse a trunk post. The preparation is never published: its
-/// caller aborts it, and [`PreparedPost::commit`] refuses it.
+/// caller aborts it, and [`PreparedPost::commit`] refuses it. `asserted`, when
+/// present, is the transaction to rehearse in, with the ManualAssertion that
+/// the plan rests on staged in it.
 pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -646,6 +648,7 @@ pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
     req: PostRequest,
     carried: Option<&mut CarriedHistory>,
     stage_allocation_driver: bool,
+    asserted: Option<fgdb::WriteTxn>,
 ) -> Outcome<PostPreparation> {
     let mut fresh = None;
     let (reconciliation, capacity) = match carried {
@@ -659,7 +662,11 @@ pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
         req,
         None,
         Admission::Plan,
-        None,
+        asserted.map(|txn| crate::batch::MemberPreparation {
+            txn: None,
+            proofs: crate::batch::AggregateProofs::default(),
+            asserted: Some(txn),
+        }),
         None,
         reconciliation,
         stage_allocation_driver,
@@ -822,9 +829,9 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     preview_allocation_driver: bool,
     skip_document_claim: bool,
 ) -> Outcome<PostPreparation> {
-    let (carried, proofs) = match member {
-        Some(member) => (member.txn, member.proofs),
-        None => (None, crate::batch::AggregateProofs::default()),
+    let (carried, asserted, proofs) = match member {
+        Some(member) => (member.txn, member.asserted, member.proofs),
+        None => (None, None, crate::batch::AggregateProofs::default()),
     };
     let crate::batch::AggregateProofs {
         carrying: carrying_batch,
@@ -1690,7 +1697,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         }
         (_, Some(txn)) => (txn, None, carried_tracker.unwrap_or_default()),
         (Some(ReplacementBasis::Recorded { .. }) | None, None) => (
-            match direct_txn {
+            match direct_txn.or(asserted) {
                 Some(txn) => txn,
                 None => db.begin(&ctx.txn())?,
             },

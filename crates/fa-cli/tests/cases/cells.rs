@@ -318,7 +318,7 @@ impl Sweeper<'_, '_> {
         // assertion would no longer cover it.
         // An earlier cell's approval may have registered the principal's key.
         let attesting = attesting_key(&self.run.dir, &intent.principal);
-        let attest_args = |code: &str, plan_out: bool| {
+        let attest_args = |code: &str| {
             let mut args = vec![
                 s("document"),
                 s("attest"),
@@ -329,11 +329,12 @@ impl Sweeper<'_, '_> {
                 code.to_string(),
                 s("--statement"),
                 assertion_statement(&it.fact),
+                s("--plan-out"),
+                plan.display().to_string(),
+                s("--as"),
+                intent.principal.clone(),
+                s("--json"),
             ];
-            if plan_out {
-                args.extend([s("--plan-out"), plan.display().to_string()]);
-            }
-            args.extend([s("--as"), intent.principal.clone(), s("--json")]);
             args.extend(attesting.iter().cloned());
             args
         };
@@ -413,8 +414,7 @@ impl Sweeper<'_, '_> {
                 return;
             }
             (None, Some(code), false) => {
-                self.run
-                    .call(0, &reference, "document", attest_args(code, true))
+                self.run.call(0, &reference, "document", attest_args(code))
             }
             // The draft route (§6.4 W-P-01(a)): `fa draft new` by the
             // principal, the intent planned into it with `fa post --draft`,
@@ -504,7 +504,8 @@ impl Sweeper<'_, '_> {
                 args.push(s("--json"));
                 self.run.call(0, &reference, "commit", args)
             } else if let Some(code) = &asserted {
-                let mut args = attest_args(code, false);
+                // Refused, so no plan was written: the same command again.
+                let mut args = attest_args(code);
                 args.extend(extra);
                 self.run.call(0, &reference, "document", args)
             } else {

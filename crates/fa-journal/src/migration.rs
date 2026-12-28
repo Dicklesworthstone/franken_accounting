@@ -1430,7 +1430,7 @@ pub async fn rehearse_chunk<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(refusal));
     }
-    match crate::post::prepare_plan(db, ctx, book, req, carried, false)? {
+    match crate::post::prepare_plan(db, ctx, book, req, carried, false, None)? {
         Ok(crate::post::PostPreparation::Ready(prepared)) => prepared.abort(),
         // A repeated chunk: its commit answers with the recorded entry.
         Ok(crate::post::PostPreparation::AlreadyRecorded(_)) => {}

@@ -1638,6 +1638,89 @@ fn reclass_closed_period_requires_post_closed() -> std::io::Result<()> {
     ]);
     assert_eq!(code, 7, "{out}");
     assert!(out.contains("post_closed"), "{out}");
+
+    // With the right, an approval is missing too; the refusal says that a
+    // review names the proposal to approve, and the command makes one.
+    let mut correction = vec![
+        "reclass",
+        &target,
+        "--from",
+        "6100",
+        "--to",
+        "6200",
+        "--amount",
+        "100.00 USD",
+        "--reason",
+        "WrongAccount",
+        "--grant",
+        "post_closed",
+        "--json",
+    ];
+    correction.push("--yes");
+    let (code, out) = run(&correction);
+    assert_eq!(code, 7, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-012"), "{out}");
+    assert!(
+        out.contains("--review-out") && out.contains("--sign-key"),
+        "{out}"
+    );
+    correction.pop();
+    let review = dir.join("moved.review").display().to_string();
+    correction.extend(["--review-out", &review]);
+    // A review is neither a rehearsal nor an entry of a draft.
+    for other in [&["--dry-run"][..], &["--draft", "later"][..]] {
+        let mut both = correction.clone();
+        both.extend_from_slice(other);
+        let (code, out) = run(&both);
+        assert_eq!(code, 2, "{other:?}\n{out}");
+        assert!(!Path::new(&review).exists(), "{other:?}");
+    }
+    let sealed = ok(&correction);
+    assert_eq!(field(&sealed, "event"), Some("post_reviewed"), "{sealed}");
+    assert_eq!(field(&sealed, "class"), Some("Reclassification"));
+
+    // Its two printed commands, once the blanks are filled in, finish it.
+    let key = signing_key(&book, "controller");
+    let printed = |command: &str| -> String {
+        let rest = command.strip_prefix("fa ").expect("a command of fa");
+        // ubs:ignore[rust.security.shell-command] — the shell's reading of this program's own printed command is what is tested
+        let done = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("\"$FA\" {rest}"))
+            .env("FA", env!("CARGO_BIN_EXE_fa"))
+            .env("FA_BOOK", &book)
+            .output()
+            .expect("run the shell");
+        let out = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert_eq!(done.status.code(), Some(0), "{command}\n{out}");
+        out
+    };
+    let line = robot_line(&sealed);
+    let steps: Vec<&str> = arr(&line, "next_actions")
+        .iter()
+        .map(|step| text(step, "command"))
+        .collect();
+    assert_eq!(steps.len(), 2, "{sealed}");
+    let approved = printed(
+        &steps[1]
+            .replace("<approver>", "controller")
+            .replace("<key-file>", &format!("'{key}'")),
+    );
+    let approval = field(&approved, "approval_vid").expect("an approval");
+    let posted = printed(&format!("{} --approval {approval}", steps[0]));
+    assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
+    let tb = ok(&["tb", "--period", "FY2026-P03", "--json"]);
+    assert!(
+        tb.contains("600.00 USD") && tb.contains("400.00 USD"),
+        "{tb}"
+    );
+    let periods = ok(&["period", "list", "--json"]);
+    assert!(
+        periods
+            .lines()
+            .any(|line| line.contains("FY2026-P03") && line.contains("Closed")),
+        "the correction reopened nothing: {periods}"
+    );
     Ok(())
 }
 
@@ -1922,7 +2005,24 @@ fn a_manual_assertion_over_a_sealed_review_meets_the_evidence_minimum_of_the_app
 
     // Planted: an assertion over the other proposal of the same intent does
     // not cover this one.
-    let (code, out) = attest(&other, &other_digest);
+    // Its missing approval, met once the command states the right, belongs
+    // to the post and stops no assertion.
+    let (code, out) = run(&[
+        "document",
+        "attest",
+        "manual",
+        "--review",
+        &other,
+        "--digest",
+        &other_digest,
+        "--reason",
+        "NoDocumentIssued",
+        "--statement",
+        "bank fee shown only on statement; no separate invoice issued",
+        "--grant",
+        "post_closed",
+        "--json",
+    ]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         field(&out, "subject"),
@@ -1985,6 +2085,14 @@ fn a_manual_assertion_over_a_sealed_review_meets_the_evidence_minimum_of_the_app
     // One entry now carries both.
     let (code, posted) = post_review();
     assert_eq!(code, 0, "{posted}");
+    // Asked again, the same assertion is the recorded one.
+    let (code, again) = attest(&review, &review_digest);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(
+        doc(&again).get("already_recorded"),
+        Some(&Json::Bool(true)),
+        "{again}"
+    );
     let vid = field(&posted, "vid").unwrap_or_default().to_string();
     let shown = ok(&["entry", "show", &vid, "--json"]);
     assert!(shown.contains("\"Adjusting\""), "{shown}");

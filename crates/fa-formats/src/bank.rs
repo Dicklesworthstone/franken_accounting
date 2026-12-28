@@ -268,6 +268,37 @@ fn ofx_extract(
     Ok(extract)
 }
 
+/// The columns of a bank CSV that declares no layout, in order.
+const BANK_CSV_HEADER: [&str; 12] = [
+    "sequence_number",
+    "instrument_id",
+    "currency",
+    "statement_date",
+    "opening_balance",
+    "closing_balance",
+    "booking_date",
+    "value_date",
+    "side",
+    "amount",
+    "counterparty",
+    "reference",
+];
+
+/// Whether `csv` begins with other columns than [`parse_bank_csv`] reads: a
+/// bank's own download, which takes a declared layout
+/// ([`parse_bank_csv_with_layout`]).
+#[must_use]
+pub fn bank_csv_needs_layout(csv: &str) -> bool {
+    csv.trim_start_matches('\u{feff}')
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            line.split(',')
+                .map(|name| name.trim().trim_matches('"').trim())
+                .ne(BANK_CSV_HEADER)
+        })
+}
+
 /// Parse a CSV bank statement into a [`BankStatementExtract`] (plan §9.5, §15.9; bead `fa-2ek`).
 ///
 /// Exactly twelve columns, with one consistent statement identity and closing date.
@@ -284,24 +315,12 @@ pub fn parse_bank_csv(csv: &str, units: &UnitCatalog) -> Result<BankStatementExt
             detail: "empty CSV bank statement".to_owned(),
         });
     };
-    const HEADER: [&str; 12] = [
-        "sequence_number",
-        "instrument_id",
-        "currency",
-        "statement_date",
-        "opening_balance",
-        "closing_balance",
-        "booking_date",
-        "value_date",
-        "side",
-        "amount",
-        "counterparty",
-        "reference",
-    ];
-    if header.iter().map(|field| field.trim()).ne(HEADER) {
+    if header.iter().map(|field| field.trim()).ne(BANK_CSV_HEADER) {
         return Err(FormatError::Parse {
             format: FMT,
-            detail: format!("unexpected bank CSV header {header:?}"),
+            detail: format!(
+                "unexpected bank CSV header {header:?}; without a declared layout the columns are {BANK_CSV_HEADER:?}"
+            ),
         });
     }
 

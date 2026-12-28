@@ -17,10 +17,11 @@ use asupersync::fs::Vfs;
 use fa_intents::{PlanCertificate, PostIntent, PostPlan, ReplacementPlan};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
-    ControlPayload, Disposition, EntryClass, EntryPayload, Id128, Pending, domain_digest, entry_vid,
+    ControlPayload, Disposition, EntryClass, EntryPayload, Erasable, Id128, Pending, domain_digest,
+    entry_vid,
 };
 use fa_policy::Capability;
-use fgdb::{Database, WriteBatch, WriteTxnError};
+use fgdb::{Database, WriteBatch, WriteTxn, WriteTxnError};
 use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 
@@ -110,6 +111,20 @@ pub fn plan_post<V: Vfs + Clone>(
     intent: PostIntent,
     carried: Option<&mut crate::post::CarriedHistory>,
 ) -> Outcome<PostPlan> {
+    plan_in(db, ctx, book, capability, intent, carried, None)
+}
+
+/// [`plan_post`] in `asserted` when the ManualAssertion the plan rests on is
+/// staged there.
+fn plan_in<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: Capability,
+    intent: PostIntent,
+    carried: Option<&mut crate::post::CarriedHistory>,
+    asserted: Option<WriteTxn>,
+) -> Outcome<PostPlan> {
     if let Err(d) = fa_policy::reach_class(
         &capability,
         &fa_policy::Reach::whole_book(true),
@@ -129,6 +144,7 @@ pub fn plan_post<V: Vfs + Clone>(
         request(&intent, capability),
         carried,
         intent.stages_allocation_driver(),
+        asserted,
     )? {
         Err(refusal) => Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => {
@@ -185,8 +201,22 @@ pub async fn plan_post_with_history<V: Vfs + Clone>(
     intent: PostIntent,
     carried: Option<&mut crate::post::CarriedHistory>,
 ) -> Outcome<PostPlan> {
+    if let Err(refusal) = load_history(db, ctx, book, &capability, &intent).await? {
+        return Ok(Err(refusal));
+    }
+    plan_post(db, ctx, book, capability, intent, carried)
+}
+
+/// The history a plan of `intent` may need, loaded once its authority is admitted.
+async fn load_history<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    intent: &PostIntent,
+) -> Outcome<()> {
     if let Err(denial) = fa_policy::reach_class(
-        &capability,
+        capability,
         &fa_policy::Reach::whole_book(true),
         None,
         intent.proposal().class,
@@ -196,7 +226,7 @@ pub async fn plan_post_with_history<V: Vfs + Clone>(
     if let Err(refusal) = crate::post::authorize_request(
         db,
         book,
-        &request(&intent, capability.clone()),
+        &request(intent, capability.clone()),
         crate::post::Admission::Plan,
     )? {
         return Ok(Err(refusal));
@@ -207,7 +237,61 @@ pub async fn plan_post_with_history<V: Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(refusal));
     }
-    plan_post(db, ctx, book, capability, intent, carried)
+    Ok(Ok(()))
+}
+
+/// Everything that would refuse the preparer's ManualAssertion over `intent`'s
+/// proposal, or the plan that rests on it, before the assertion is recorded
+/// (plan §9.2, §15.3). A journaled assertion stays, so one whose entry then
+/// meets a closed period, an unknown account or a limit supports nothing. The
+/// plan is made in the transaction that stages the assertion, hence the laws
+/// after the evidence minimum are judged too, and the transaction is released.
+/// An assertion the book already holds is not judged: nothing is written.
+#[allow(clippy::too_many_arguments)]
+pub async fn rehearse_manual_assertion<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: Capability,
+    signer: Option<&dyn fa_policy::PrincipalSigner>,
+    intent: PostIntent,
+    reason_code: u16,
+    statement: Erasable<String>,
+    carried: Option<&mut crate::post::CarriedHistory>,
+) -> Outcome<()> {
+    // A lot disposal posts only at the sequence it was computed at, and the
+    // assertion is itself a commit. Its reversal keeps the disposal's basis
+    // but not that law; its class admits no assertion at all.
+    if intent.proposal().class == EntryClass::ORIGINAL
+        && crate::disposal::has_basis(intent.proposal())
+    {
+        return Ok(Err(Refusal::new(
+            code::ATTESTATION_SUBJECT,
+            exit::REFUSAL,
+            "a lot disposal posts only at the sequence it was computed at, and recording a ManualAssertion moves the book past it; nothing was recorded",
+            "plan §5.10 (aggregate dependencies require the exact observed committed prefix)",
+            "record the document with `fa document add <file> --json`, then prepare the disposal again with --evidence <oid>",
+        )));
+    }
+    if let Err(refusal) = load_history(db, ctx, book, &capability, &intent).await? {
+        return Ok(Err(refusal));
+    }
+    let asserted = match crate::attestation::stage_manual_assertion(
+        db,
+        ctx,
+        book,
+        &capability,
+        signer,
+        intent.proposal(),
+        reason_code,
+        statement,
+    )? {
+        Ok(Some(txn)) => txn,
+        Ok(None) => return Ok(Ok(())),
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let planned = plan_in(db, ctx, book, capability, intent, carried, Some(asserted))?;
+    Ok(planned.map(|_| ()))
 }
 
 /// The locator namespace is deliberately separate from report certificates.

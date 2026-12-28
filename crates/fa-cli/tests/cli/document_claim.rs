@@ -1035,6 +1035,147 @@ fn a_bill_without_a_number_and_the_same_bill_with_one_need_a_reason() -> std::io
     Ok(())
 }
 
+/// An assertion is journaled, and `fa commit --plan` then posts the entry it
+/// supports with a warning at most. So the question that `fa post` asks about
+/// an entry like another one comes before the assertion (fa-r8zg.38,
+/// fa-ri7a): for an Agent always, for a person where only one of the two has
+/// a document number.
+#[test]
+fn a_manual_assertion_for_an_entry_like_another_one_needs_the_reason_first() -> std::io::Result<()>
+{
+    let desk = DocumentDesk::new("document-asserted-copy")?;
+    let path = |name: &str| desk.dir.join(name).display().to_string();
+    // An intent without a document; `party` is a leg's further field, or
+    // nothing.
+    let bare = |key: &str, amount: &str, party: &str| {
+        write(
+            &desk.dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-14","idempotency_key":"{key}","legs":[{{"side":"debit","account":"1200","amount":"{amount}"{party}}},{{"side":"credit","account":"4000","amount":"{amount}"}}]}}"#
+            ),
+        )
+    };
+    // A sale of 100.00 USD to `party`, with an invoice that has a number.
+    let invoiced = |key: &str, party: &str, number: &str| {
+        let document =
+            format!(r#","document":{{"kind":"invoice","number":"{number}","party":"{party}"}}"#);
+        let sale = desk.sale(key, party, "100.00 USD", &document);
+        write(&desk.dir, &format!("{key}.json"), &sale)
+    };
+    let attest = [
+        "document",
+        "attest",
+        "manual",
+        "--reason",
+        "NoDocumentIssued",
+        "--statement",
+        "the customer was given no invoice",
+    ];
+    let why = "a second delivery, seen on the driver's list";
+
+    // A person: the recorded sale has a number, and its like has none.
+    let sold = invoiced("sold", "C-17", "INV-1");
+    let first = vid_of(&desk.ok("ann", &["post", "--intent", &sold]));
+    let copy = bare("copy", "100.00 USD", r#","party":"C-17""#);
+    let plan = path("copy.plan");
+    let mut over_copy = attest.to_vec();
+    over_copy.extend(["--intent", &copy, "--plan-out", &plan]);
+    let refusal = desk.refused("ben", &over_copy, 3);
+    assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+    assert_eq!(
+        text(fix_of(&refusal), "command"),
+        format!("fa entry show {first}"),
+        "{}",
+        refusal.render()
+    );
+    assert!(!desk.dir.join("copy.plan").exists());
+    over_copy.extend(["--allow-duplicate", why]);
+    desk.ok("ben", &over_copy);
+    let entry = vid_of(&desk.ok("ben", &["commit", "--plan", &plan]));
+    assert_eq!(
+        typed_text(&desk.shown_document(&entry), "duplicate_reason"),
+        why
+    );
+
+    // An Agent that may commit its own plans, also where no party is named.
+    let token = path("bot.token");
+    let mut issue = vec!["capability", "issue", "--holder", "bot", "--out", &token];
+    issue.extend(["--profile", "preparer", "--operator-kind", "agent"]);
+    issue.extend(["--op", "read", "--op", "post"]);
+    issue.extend(["--grant", "read", "--grant", "post"]);
+    issue.extend(["--grant", "issue_capability"]);
+    desk.ok("ann", &issue);
+    let bot = |args: &[&str]| -> std::io::Result<(i32, Json)> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&desk.dir)
+            .arg("--book")
+            .arg(&desk.book)
+            .args(["--token", &token])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()?;
+        let line = robot_line(&String::from_utf8_lossy(&output.stdout));
+        Ok((output.status.code().unwrap_or(-1), line))
+    };
+    let fee = bare("fee", "40.00 USD", "");
+    let with_paper = ["post", "--intent", &fee, "--evidence", &desk.evidence];
+    let fee = vid_of(&desk.ok("ann", &with_paper));
+    let fee_again = bare("fee-again", "40.00 USD", "");
+    let before = desk.head();
+    let mut over_fee = attest.to_vec();
+    over_fee.extend(["--intent", "fee-again.json", "--plan-out", "fee.plan"]);
+    let (code, line) = bot(&over_fee)?;
+    assert_eq!(code, 3, "{}", line.render());
+    let refusal = data_of(&line).get("refusal").expect("a refusal");
+    assert_eq!(text(refusal, "code"), "FA-REF-213", "{}", line.render());
+    assert!(
+        text(refusal, "what_failed").contains(&fee),
+        "{}",
+        line.render()
+    );
+    assert!(!desk.dir.join("fee.plan").exists());
+    assert_eq!(desk.head(), before, "a refused assertion was recorded");
+    // A person is only told of the same entry.
+    let told_plan = path("told.plan");
+    let mut told = attest.to_vec();
+    told.extend(["--intent", &fee_again, "--plan-out", &told_plan]);
+    let told = desk.ok("ben", &told);
+    assert!(
+        warnings_of(&told).iter().any(|said| said.contains(&fee)),
+        "{}",
+        told.render()
+    );
+    over_fee.extend(["--allow-duplicate", why]);
+    let (code, line) = bot(&over_fee)?;
+    assert_eq!(code, 0, "{}", line.render());
+    let (code, line) = bot(&["commit", "--plan", "fee.plan"])?;
+    assert_eq!(code, 0, "{}", line.render());
+
+    // A review sealed before its like was entered: `fa post --review` would
+    // refuse it now, so it gets no assertion, and a reason comes too late.
+    let late = bare("late", "100.00 USD", r#","party":"C-18""#);
+    let review = path("late.review");
+    let sealed = desk.ok("ben", &["post", "--intent", &late, "--review-out", &review]);
+    let digest = text(data_of(&sealed), "review_digest");
+    let meanwhile = invoiced("meanwhile", "C-18", "INV-2");
+    desk.ok("ann", &["post", "--intent", &meanwhile]);
+    let mut over_review = attest.to_vec();
+    over_review.extend(["--review", &review, "--digest", digest]);
+    let refusal = desk.refused("ben", &over_review, 3);
+    assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+    assert!(
+        text(fix_of(&refusal), "text").contains("seal a new review"),
+        "{}",
+        refusal.render()
+    );
+    over_review.extend(["--allow-duplicate", why]);
+    desk.refused("ben", &over_review, 2);
+    Ok(())
+}
+
 #[test]
 fn a_repeated_reversal_that_was_undone_says_that_the_document_is_live() -> std::io::Result<()> {
     let desk = DocumentDesk::new("document-undone-reversal")?;
