@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
@@ -275,14 +276,30 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        self.run_with(args, None)
+    }
+
+    fn run_with(&self, args: &[&str], stdin: Option<&str>) -> (i32, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fa"))
             .arg("--book")
             .arg(&self.book)
             .args(args)
             .arg("--json")
             .env_remove("FA_BOOK")
-            .output()
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("run fa");
+        if let Some(input) = stdin {
+            let mut pipe = child.stdin.take().expect("a piped stdin");
+            pipe.write_all(input.as_bytes()).expect("write stdin");
+        }
+        let output = child.wait_with_output().expect("run fa");
         let stdout = String::from_utf8(output.stdout).expect("UTF-8");
         for line in stdout.lines() {
             registry()

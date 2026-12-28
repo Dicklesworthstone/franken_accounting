@@ -1276,3 +1276,425 @@ fn an_asset_bought_with_a_numbered_bill_and_a_due_date_is_depreciated() -> std::
     ok(&["verify", "documents"]);
     Ok(())
 }
+
+impl DocumentDesk {
+    /// A batch file under `key`, and its path.
+    fn batch(&self, key: &str, members: &[String]) -> String {
+        write(
+            &self.dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","intents":[{}]}}"#,
+                members.join(",")
+            ),
+        )
+    }
+
+    /// An entry intent: a sale of `amount` to `party`, with `more` fields.
+    fn sale(&self, key: &str, party: &str, amount: &str, more: &str) -> String {
+        format!(
+            r#"{{"effective_date":"2026-03-14","idempotency_key":"{key}","evidence":["{}"],"legs":[{{"side":"debit","account":"1200","amount":"{amount}","party":"{party}"}},{{"side":"credit","account":"4000","amount":"{amount}"}}]{more}}}"#,
+            self.evidence
+        )
+    }
+}
+
+fn member_vids(line: &Json) -> Vec<String> {
+    arr(data_of(line), "members")
+        .iter()
+        .map(|member| text(member, "vid").to_string())
+        .collect()
+}
+
+/// `fa post` told of an entry entered before, and `fa batch` entered it again
+/// without a word (fa-r8zg.38).
+#[test]
+fn a_batch_says_which_members_look_like_entries_that_are_there() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-batch-warns")?;
+    let first = vid_of(&desk.ok("ann", &desk.invoice("C-17", "INV-1", HUNDRED, &[])));
+    let numbered = |key: &str, party: &str, number: &str, amount: &str| {
+        let document =
+            format!(r#","document":{{"kind":"invoice","number":"{number}","party":"{party}"}}"#);
+        desk.sale(key, party, amount, &document)
+    };
+    let batch = desk.batch(
+        "march-sales",
+        &[
+            numbered("s-1", "C-17", "INV-2", "100.00 USD"),
+            numbered("s-2", "C-18", "INV-3", "7.00 USD"),
+            numbered("s-3", "C-18", "INV-4", "7.00 USD"),
+            numbered("s-4", "C-18", "INV-5", "8.00 USD"),
+        ],
+    );
+    let command = ["batch", "--intent", &batch];
+    let expected = |line: &Json| {
+        let said = warnings_of(line);
+        assert_eq!(said.len(), 2, "{}", line.render());
+        assert!(
+            said[0].starts_with("member 0 ") && said[0].contains(&first),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[1].starts_with("member 2 ") && said[1].contains("member 1 of this batch"),
+            "{}",
+            said[1]
+        );
+    };
+    let rehearsal = desk.ok("ben", &["batch", "--intent", &batch, "--dry-run"]);
+    assert_eq!(event_of(&rehearsal), "batch_plan");
+    expected(&rehearsal);
+    // Different numbers tell the documents apart, so a person goes on.
+    let posted = desk.ok("ben", &command);
+    expected(&posted);
+    assert_eq!(member_vids(&posted).len(), 4);
+    assert_eq!(desk.net("1200"), "222.00 USD");
+
+    // The same command again finds its own entries, and warns of nothing.
+    let again = desk.ok("ben", &command);
+    assert_eq!(member_vids(&again), member_vids(&posted));
+    assert!(warnings_of(&again).is_empty(), "{}", again.render());
+    assert_eq!(desk.net("1200"), "222.00 USD");
+    Ok(())
+}
+
+/// Where only one of two equal entries has a document number, a person needs a
+/// reason as well. One refusal names every such member, and each member
+/// records the reason it gives.
+#[test]
+fn a_batch_member_gives_its_own_reason_for_looking_like_another_entry() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-batch-reasons")?;
+    let first = vid_of(&desk.ok("ann", &desk.invoice("C-17", "INV-1", HUNDRED, &[])));
+    let reason = "A second delivery, seen on the driver's list";
+    let stated = format!(r#","allow_duplicate":"{reason}""#);
+    let members = |more: [&str; 4]| {
+        [
+            ("d-1", "C-17", "100.00 USD"),
+            ("d-2", "C-18", "9.00 USD"),
+            ("d-3", "C-17", "100.00 USD"),
+            ("d-4", "C-17", "100.00 USD"),
+        ]
+        .iter()
+        .zip(more)
+        .map(|((key, party, amount), more)| desk.sale(key, party, amount, more))
+        .collect::<Vec<_>>()
+    };
+    let refused = |name: &str, more: [&str; 4]| {
+        let batch = desk.batch(name, &members(more));
+        let refusal = desk.refused("ben", &["batch", "--intent", &batch], 3);
+        assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+        assert_eq!(
+            text(fix_of(&refusal), "command"),
+            format!("fa entry show {first}"),
+            "{}",
+            refusal.render()
+        );
+        text(&refusal, "what_failed").to_string()
+    };
+    let said = refused("none", ["", "", "", ""]);
+    assert!(said.contains("member 0, 2-3."), "{said}");
+    let said = refused("one", [&stated, "", "", ""]);
+    assert!(said.contains("member 2-3."), "{said}");
+    assert_eq!(desk.net("1200"), "100.00 USD");
+
+    // A reason speaks for one entry, not for the batch.
+    let batch = desk.batch("whole", &members(["", "", "", ""]));
+    let whole = ["post", "--intent", &batch, "--allow-duplicate", reason];
+    assert_eq!(desk.run("ben", &whole).0, 2);
+    let blank = desk.batch("blank", &members([r#","allow_duplicate":" ""#, "", "", ""]));
+    assert_eq!(desk.run("ben", &["batch", "--intent", &blank]).0, 2);
+
+    let batch = desk.batch("all", &members([&stated, "", &stated, &stated]));
+    let posted = desk.ok("ben", &["batch", "--intent", &batch]);
+    assert!(
+        warnings_of(&posted)
+            .iter()
+            .any(|warning| warning.ends_with("(allow_duplicate) for member 0, 2-3")),
+        "{}",
+        posted.render()
+    );
+    for (index, vid) in member_vids(&posted).iter().enumerate() {
+        let shown = desk.shown_document(vid);
+        if index == 1 {
+            assert_eq!(shown, Json::Null);
+        } else {
+            assert_eq!(typed_text(&shown, "duplicate_reason"), reason);
+        }
+    }
+    assert_eq!(desk.net("1200"), "409.00 USD");
+    desk.ok("ann", &["verify", "documents"]);
+    Ok(())
+}
+
+/// A sale that one batch reverses and enters again is no duplicate of the
+/// entry it undoes.
+#[test]
+fn a_batch_that_reverses_an_entry_may_enter_it_again() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-batch-reenters")?;
+    let batch = desk.batch("first", &[desk.sale("r-1", "C-17", "100.00 USD", "")]);
+    let first = member_vids(&desk.ok("ann", &["batch", "--intent", &batch])).remove(0);
+    let undo = format!(
+        r#"{{"class":"Reversal","reverses":"{first}","reason":"WrongAmount","effective_date":"2026-03-14","idempotency_key":"undo-1"}}"#
+    );
+    let again = desk.sale("r-2", "C-17", "100.00 USD", "");
+    let batch = desk.batch("again", &[undo, again]);
+    let posted = desk.ok("ann", &["batch", "--intent", &batch]);
+    assert!(warnings_of(&posted).is_empty(), "{}", posted.render());
+    assert_eq!(desk.net("1200"), "100.00 USD");
+
+    // The same where the reversal waits in a draft and the entry follows it
+    // there. Beside the draft, on trunk, the entry still stands.
+    let second = member_vids(&posted).remove(1);
+    desk.ok("ann", &["draft", "new", "corrections"]);
+    desk.ok(
+        "ann",
+        &[
+            "reverse",
+            &second,
+            "--reason",
+            "WrongAmount",
+            "--draft",
+            "corrections",
+        ],
+    );
+    let intent = write(
+        &desk.dir,
+        "r-3.json",
+        &desk.sale("r-3", "C-17", "100.00 USD", ""),
+    );
+    let staged = desk.ok(
+        "ann",
+        &["post", "--intent", &intent, "--draft", "corrections"],
+    );
+    assert!(warnings_of(&staged).is_empty(), "{}", staged.render());
+    let on_trunk = desk.ok("ann", &["post", "--intent", &intent, "--dry-run"]);
+    assert!(
+        warnings_of(&on_trunk)
+            .iter()
+            .any(|warning| warning.contains(&second)),
+        "{}",
+        on_trunk.render()
+    );
+    Ok(())
+}
+
+/// Whoever commits a saved plan is told what it looks like, and may be
+/// someone else than whoever made it. The plan is fixed, so it is not refused.
+#[test]
+fn committing_a_saved_plan_names_the_similar_entry() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-plan-warns")?;
+    let first = desk.batch("first", &[desk.sale("p-1", "C-17", "100.00 USD", "")]);
+    let first = member_vids(&desk.ok("ann", &["batch", "--intent", &first])).remove(0);
+    let single = write(
+        &desk.dir,
+        "p-2.json",
+        &desk.sale("p-2", "C-17", "100.00 USD", ""),
+    );
+    let batch = desk.batch(
+        "pair",
+        &[
+            desk.sale("p-3", "C-17", "100.00 USD", ""),
+            desk.sale("p-4", "C-18", "5.00 USD", ""),
+        ],
+    );
+    for (verb, intent, name) in [("post", &single, "single"), ("batch", &batch, "pair")] {
+        let plan = desk.dir.join(format!("{name}.plan"));
+        let plan = plan.to_string_lossy().into_owned();
+        desk.ok(
+            "ben",
+            &[verb, "--intent", intent, "--dry-run", "--plan-out", &plan],
+        );
+        let commit = ["commit", "--plan", &plan];
+        let committed = desk.ok("ben", &commit);
+        assert!(
+            warnings_of(&committed)
+                .iter()
+                .any(|warning| warning.contains(&first)),
+            "{}",
+            committed.render()
+        );
+        let again = desk.ok("ben", &commit);
+        assert!(warnings_of(&again).is_empty(), "{}", again.render());
+    }
+    assert_eq!(desk.net("1200"), "305.00 USD");
+    Ok(())
+}
+
+/// A saved plan that is committed again posts nothing. When the entry it
+/// posted was reversed since, the answer says so and names the reversal.
+#[test]
+fn a_repeated_plan_says_that_its_entry_was_reversed() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-plan-retry")?;
+    let save = |name: &str, command: &[&str]| {
+        let plan = desk.dir.join(name).display().to_string();
+        let mut planned = command.to_vec();
+        planned.extend(["--dry-run", "--plan-out", plan.as_str()]);
+        desk.ok("ann", &planned);
+        plan
+    };
+    let commit = |plan: &str| desk.ok("ann", &["commit", "--plan", plan]);
+    let told = |plan: &str, reversal: &str| {
+        let again = commit(plan);
+        let said = warnings_of(&again).join("\n");
+        assert!(
+            said.contains("nothing was posted")
+                && said.contains(&format!("--after-reversal {reversal}")),
+            "{}",
+            again.render()
+        );
+    };
+
+    let invoice = save("invoice.plan", &desk.invoice("C-17", "INV-7", HUNDRED, &[]));
+    let posted = vid_of(&commit(&invoice));
+    let again = commit(&invoice);
+    assert_eq!(vid_of(&again), posted);
+    assert!(warnings_of(&again).is_empty(), "{}", again.render());
+    let reversal = desk.reverse("ben", &posted);
+    told(&invoice, &reversal);
+
+    let first = vid_of(&desk.ok("ann", &desk.invoice("C-18", "INV-8", HUNDRED, &[])));
+    let intent = desk.replace_invoice("corrected.json", "C-18", "110.00 USD", "");
+    let mut replace = vec!["replace", &first, "--reason", "WrongAmount"];
+    replace.extend(["--intent", &intent, "--evidence", &desk.evidence]);
+    let correction = save("correction.plan", &replace);
+    let corrected = commit(&correction);
+    let replacement = text(data_of(&corrected), "replacement").to_string();
+    let again = commit(&correction);
+    assert!(warnings_of(&again).is_empty(), "{}", again.render());
+    let reversal = desk.reverse("ben", &replacement);
+    told(&correction, &reversal);
+    assert_eq!(desk.net("1200"), "0.00 USD");
+    Ok(())
+}
+
+/// A review is approved for one entry. It is checked when it is sealed, and
+/// again when it is posted, because a similar entry may have come between.
+#[test]
+fn a_review_that_looks_like_an_entry_needs_its_reason_sealed_in_it() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-review-reason")?;
+    let intent = write(
+        &desk.dir,
+        "scan.json",
+        &desk.sale("scan-1", "C-17", "100.00 USD", ""),
+    );
+    let seal = ["post", "--intent", &intent, "--review-only"];
+    let sealed = desk.ok("ben", &seal);
+    let bytes = text(data_of(&sealed), "bytes").to_string();
+    let digest = text(data_of(&sealed), "review_digest").to_string();
+    let first = vid_of(&desk.ok("ann", &desk.invoice("C-17", "INV-1", HUNDRED, &[])));
+
+    let restore = ["post", "--review", &bytes, "--digest", &digest];
+    let refusal = desk.refused("ben", &restore, 3);
+    assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+    let fix = text(fix_of(&refusal), "text");
+    assert!(
+        fix.contains(&first) && fix.contains("seal a new review"),
+        "{fix}"
+    );
+    let mut answered = restore.to_vec();
+    answered.extend(["--allow-duplicate", "Another delivery"]);
+    assert_eq!(desk.run("ben", &answered).0, 2);
+
+    // Sealing it now asks for the reason, and the reason travels with it.
+    let refusal = desk.refused("ben", &seal, 3);
+    assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+    let reason = "Another delivery on the same day";
+    let mut stated = seal.to_vec();
+    stated.extend(["--allow-duplicate", reason]);
+    let sealed = desk.ok("ben", &stated);
+    let bytes = text(data_of(&sealed), "bytes").to_string();
+    let digest = text(data_of(&sealed), "review_digest").to_string();
+    let posted = desk.ok("ben", &["post", "--review", &bytes, "--digest", &digest]);
+    let shown = desk.shown_document(&vid_of(&posted));
+    assert_eq!(typed_text(&shown, "duplicate_reason"), reason);
+    assert_eq!(desk.net("1200"), "200.00 USD");
+    Ok(())
+}
+
+/// `fa accrue` and `fa defer` ask as `fa post` does. The reason that their
+/// flag gives is recorded with the entry.
+#[test]
+fn an_accrual_and_a_deferral_record_why_they_are_separate() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-accrual-reason")?;
+    let first = vid_of(&desk.ok("ann", &desk.invoice("C-17", "INV-1", HUNDRED, &[])));
+    for (verb, reason) in [
+        ("accrue", "The delivery of 14 March, not invoiced yet"),
+        ("defer", "The support fee, billed before its month"),
+    ] {
+        let intent = write(
+            &desk.dir,
+            &format!("{verb}.json"),
+            &desk.sale(verb, "C-17", "100.00 USD", ""),
+        );
+        let command = [verb, "--intent", &intent];
+        let refusal = desk.refused("ben", &command, 3);
+        assert_eq!(text(&refusal, "code"), "FA-REF-213", "{}", refusal.render());
+        assert!(
+            text(&refusal, "what_failed").contains(&first),
+            "{verb}: {}",
+            refusal.render()
+        );
+        let mut stated = command.to_vec();
+        stated.extend(["--allow-duplicate", reason]);
+        let posted = vid_of(&desk.ok("ben", &stated));
+        let shown = desk.shown_document(&posted);
+        assert_eq!(typed_text(&shown, "duplicate_reason"), reason, "{verb}");
+    }
+    assert_eq!(desk.net("1200"), "300.00 USD");
+    Ok(())
+}
+
+/// An Agent whose plan someone else has to commit is only told in the dry run
+/// what its entries look like. The draft that would keep the entry asks.
+#[test]
+fn an_agents_dry_run_warns_and_its_draft_asks() -> std::io::Result<()> {
+    let desk = DocumentDesk::new("document-agent-rehearsal")?;
+    let sold = |key: &str| desk.sale(key, "C-17", "100.00 USD", "");
+    let recorded = write(&desk.dir, "day-1.json", &sold("day-1"));
+    let first = vid_of(&desk.ok("ann", &["post", "--intent", &recorded]));
+    write(&desk.dir, "day-2.json", &sold("day-2"));
+    desk.batch("batch-3", &[sold("day-3")]);
+
+    let token = desk.dir.join("bot.token").display().to_string();
+    let mut issue = vec!["capability", "issue", "--holder", "bot", "--out", &token];
+    issue.extend(["--profile", "agent", "--book-scope"]);
+    issue.extend(["--op", "read", "--op", "post"]);
+    issue.extend(["--grant", "read", "--grant", "post"]);
+    issue.extend(["--grant", "issue_capability"]);
+    desk.ok("ann", &issue);
+    // A token session reaches host files only below its working directory.
+    let bot = |args: &[&str]| -> std::io::Result<(i32, Json)> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&desk.dir)
+            .arg("--book")
+            .arg(&desk.book)
+            .args(["--token", &token])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()?;
+        let line = robot_line(&String::from_utf8_lossy(&output.stdout));
+        Ok((output.status.code().unwrap_or(-1), line))
+    };
+    for rehearsal in [
+        ["post", "--intent", "day-2.json", "--dry-run"],
+        ["batch", "--intent", "batch-3.json", "--dry-run"],
+    ] {
+        let (code, line) = bot(&rehearsal)?;
+        assert_eq!(code, 0, "{}", line.render());
+        assert!(
+            warnings_of(&line).iter().any(|said| said.contains(&first)),
+            "{}",
+            line.render()
+        );
+    }
+    let (code, line) = bot(&["draft", "new", "sales"])?;
+    assert_eq!(code, 0, "{}", line.render());
+    let (code, line) = bot(&["post", "--intent", "day-2.json", "--draft", "sales"])?;
+    assert_eq!(code, 3, "{}", line.render());
+    let refusal = data_of(&line).get("refusal").expect("a refusal");
+    assert_eq!(text(refusal, "code"), "FA-REF-213", "{}", line.render());
+    assert_eq!(desk.net("1200"), "100.00 USD");
+    Ok(())
+}

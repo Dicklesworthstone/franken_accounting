@@ -793,7 +793,7 @@ fn shape_of(arguments: &JsonValue, intent: &JsonValue) -> EntryShape {
 /// entry does not cite, or on the reason the caller states in
 /// `allow_duplicate`: an entry without a document has nothing to cite, and one
 /// bank statement can show both movements. The reason speaks for one entry, so
-/// it says nothing about the members of a batch. An entry that settles an item
+/// a member of a batch states its own in its intent. An entry that settles an item
 /// passes as well, because it says what it is for: a loan paid back in full is
 /// the mirror image of the loan. So do a repeat under the key of an entry posted
 /// here, for the book to answer, and a posting into a scenario, which has no
@@ -809,16 +809,19 @@ pub fn looks_like_reversal(
     }
     let intent = intent_of(tool, arguments)?;
     let batch = intent.get("intents").is_some();
-    let stated = arguments
-        .get("allow_duplicate")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|reason| !reason.trim().is_empty());
-    if stated && !batch {
+    let states_a_reason = |object: &JsonValue| {
+        object
+            .get("allow_duplicate")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|reason| !reason.trim().is_empty())
+    };
+    if !batch && states_a_reason(arguments) {
         return None;
     }
     members(intent)
         .iter()
         .enumerate()
+        .filter(|(_, member)| !states_a_reason(member))
         .find_map(|(index, member)| {
             let place = batch.then_some(index);
             mirror_of_posted(arguments, member, place, memory)
@@ -877,7 +880,7 @@ fn mirror_of_posted(
     let (what, state) = match batch_member {
         Some(index) => (
             format!("batch member {index}"),
-            "post it by itself with `fa_post_post` and state in `allow_duplicate`",
+            "state in that member's own `allow_duplicate`",
         ),
         None => (
             "this `Original` entry".to_string(),
@@ -2275,14 +2278,13 @@ mod tests {
             assert_eq!(undone(&one(&mirror), memory), Some(json!("aa")));
         }
 
-        // A batch hides nothing. Its member has no reason of its own to state,
-        // so the refusal names the call that has.
+        // A batch hides nothing, and its member states its own reason.
         let hidden = several(&[&entry("new", "credit", "debit", "7.00 USD"), &mirror]);
         let e = looks_like_reversal(&tool("fa_adjust_batch"), &hidden, &alone).expect("a member");
         assert!(e.message.starts_with("batch member 1 "), "{}", e.message);
         let fix = e.fix_hint.as_deref().unwrap();
         assert!(
-            fix.contains("post it by itself with `fa_post_post`"),
+            fix.contains("state in that member's own `allow_duplicate`"),
             "{fix}"
         );
 
@@ -2300,6 +2302,14 @@ mod tests {
         assert!(
             undone(&hidden, &alone).is_some(),
             "one reason does not speak for every member"
+        );
+        let mut answered = mirror.clone();
+        answered["allow_duplicate"] = stated["allow_duplicate"].clone();
+        assert_eq!(undone(&one(&answered), &alone), None);
+        assert_eq!(undone(&several(&[&rent, &answered]), &alone), None);
+        assert!(
+            undone(&several(&[&answered, &mirror]), &alone).is_some(),
+            "nor for the member beside it"
         );
 
         // A payment undone by hand settles nothing. A loan paid back does: it

@@ -200,6 +200,31 @@ class ForensicBook(unittest.TestCase):
                                  Path("max_extension_bytes"))
         self.assertIn("--entry-limit", error.exception.fix)
 
+    def test_a_refused_batch_names_the_members_that_one_reason_may_answer_for(self):
+        said = "possible duplicates in the batch without a reason: member 0, 2-3. Member 0: ..."
+        result = subprocess.CompletedProcess([], 3, json.dumps(
+            {"data": {"refusal_id": "FA-REF-213", "message": said, "fix": "native"}}).encode())
+        for verb, members in (("batch", True), ("post", False)):
+            with self.subTest(verb=verb), self.assertRaises(book.Refused) as error:
+                book.native_response(result, Path("token"), (verb, "--intent", "-", "--draft", "case1"))
+            self.assertEqual((error.exception.refusal_id, error.exception.code), ("FA-REF-213", 3))
+            self.assertIn("--allow-duplicate REASON", error.exception.fix)
+            self.assertEqual("--duplicate-members LIST" in error.exception.fix, members)
+        for text, named in (("0, 2-3", [0, 2, 3]), ("4", [4]), (" 3 ,0-1", [0, 1, 3])):
+            self.assertEqual(book.member_numbers(text, 5), named)
+        self.assertEqual(book.member_ranges([0, 2, 3]), "0, 2-3")
+        self.assertEqual(book.member_ranges([1]), "1")
+        for text in ("", "5", "3-1", "0,0", "0-2,1", "-1", "a", "1;2", "0-99999", "²"):
+            with self.subTest(text=text), self.assertRaisesRegex(book.intake.Usage, "--duplicate-members"):
+                book.member_numbers(text, 5)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(book.main([str(self.source), "--book", "absent", "--token", "private-name",
+                                        "--document", "a" * 64, "--expect-manifest", "0" * 64,
+                                        "--duplicate-members", "0"]), 2)
+        self.assertIn("--allow-duplicate", json.loads(output.getvalue())["message"])
+        self.assertNotIn("private-name", output.getvalue())
+
     def test_bank_preview_can_identify_an_old_fa_before_the_book_opens(self):
         for flag in ("--instrument", "--layout", "--as-known-at", "--expect-manifest"):
             row = dict(event="error", exit=2, v=1, fix="run fa --help", message=f"unknown flag {flag}")
@@ -1872,6 +1897,45 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(row["entry_digest"], extra["extra_sample"][0])
         self.assertEqual((row["scoped_legs"], row["first_leg"]["signed_minor"]), (2, "102"))
         self.assertEqual(run([*check, "--ledger-all"], 8)["detail"]["other"], [row])
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_a_ledger_that_lists_two_equal_sales_enters_the_draft_with_one_stated_reason(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        self.source.write_bytes(CSV + b"".join(CSV.splitlines(keepends=True)[1:3]).replace(b"one,", b"three,"))
+        oid = self.retain_and_issue(native, self.source, token)
+        access = ["--book", path, "--token", token, "--fa", fa]
+        scan = run([sys.executable, "-B", book.intake.__file__, self.source])
+        planned = run([*scan["rehearsal"]["argv_prefix"], *access, "--document", oid])
+        append = [*planned["append"]["argv_prefix"], *access, "--draft", "case1"]
+        show = ["--token", token, "draft", "show", "case1"]
+        before = native(*show)
+        refusal = run(append, 3)
+        self.assertEqual(refusal["refusal_id"], "FA-REF-213")
+        self.assertIn("member 2. Member 2: member 0 of this batch", refusal["message"])
+        self.assertIn("--duplicate-members LIST", refusal["fix"])
+        reason = "The ledger lists two sales under two journal numbers"
+        # A reason for another member answers nothing.
+        self.assertEqual(run([*append, "--allow-duplicate", reason, "--duplicate-members", "0"], 3)["refusal_id"],
+                         "FA-REF-213")
+        self.assertEqual(run([*append, "--allow-duplicate", reason, "--duplicate-members", "3"], 2)["event"], "error")
+        self.assertEqual(native(*show), before)
+        answered = [*append, "--allow-duplicate", reason, "--duplicate-members", "2"]
+        accepted = run(answered)
+        self.assertEqual(accepted["proposal_sha256"], planned["proposal_sha256"])
+        self.assertEqual(accepted["duplicate_reason_sha256"], hashlib.sha256(reason.encode()).hexdigest())
+        self.assertEqual(accepted["readback"]["members"], 3)
+        retry = run(answered)
+        self.assertTrue(retry["native"]["already_recorded"])
+        self.assertEqual(retry["readback"], accepted["readback"])
+        check = run([*accepted["readback"]["source_ledger"]["compare"]["argv_prefix"], *access])
+        self.assertTrue(check["matched"])
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_grouped_csv_rehearsal_pins_format_original_and_draft_readback(self):

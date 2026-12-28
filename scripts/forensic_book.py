@@ -4,7 +4,8 @@ Scan with forensic_intake.py first. Pass the same directory and options, the
 pinned manifest, unit registry digest and OID of each reviewed source held by the book. By default
 rehearse only. To append, repeat with --expect-proposal HEX --draft NAME.
 After FA-REF-213, inspect the existing entries. Only for a distinct event
-may you add --allow-duplicate REASON to that single-entry draft append.
+may you add --allow-duplicate REASON to that draft append. For a batch also
+name the reviewed members with --duplicate-members, as the refusal lists them.
 This tool never issues tokens, attests, creates accounts or promotes a draft.
 For workbooks and delimited text, start with the table's group_argv and
 use the returned rehearsal.argv_prefix with the retained original document.
@@ -217,6 +218,17 @@ def native_response(result, token, argv=()):
                           "the same book and token. Stop for the same event or if uncertain. Only for a "
                           "distinct event, add --allow-duplicate REASON to this exact single-entry "
                           "append.argv_prefix with the same --draft, --book and --token.",
+                          3, refusal_id="FA-REF-213")
+        if (result.returncode == 3 and error.get("refusal_id") == "FA-REF-213"
+                and argv[:4] == ("batch", "--intent", "-", "--draft")):
+            raise Refused(redact(message),
+                          "Inspect the cited entries with fa entry show VID and fa draft show NAME using "
+                          "the same book and token, and compare the named members with the source. Member 0 "
+                          "is the first entry of this selection. Stop for the same event or if uncertain. Only "
+                          "for distinct events, add --allow-duplicate REASON --duplicate-members LIST, with the "
+                          "list from this message, to this exact append.argv_prefix with the same --draft, "
+                          "--book and --token. Append members that need different reasons one at a time with "
+                          "--entry-limit 1.",
                           3, refusal_id="FA-REF-213")
         fix = redact(fix)
         if size_limit:
@@ -1048,11 +1060,39 @@ def compare_ledger(args, scan, selection, book, authority, commitment, documents
     return comparison_page(args, scan, result, sections, binding, describe)
 
 
+def member_numbers(text, count):
+    """The members that a list such as `0-3, 7` names, in order, each once."""
+    named = set()
+    for part in text.split(","):
+        found = re.fullmatch(r"\s*([0-9]{1,5})(?:-([0-9]{1,5}))?\s*", part, re.ASCII)
+        first, last = (int(found[1]), int(found[2] or found[1])) if found else (1, 0)
+        if not first <= last < count or named.intersection(range(first, last + 1)):
+            raise intake.Usage("invalid --duplicate-members",
+                               "Copy the member list from the FA-REF-213 message, such as 0-3,7. This selection has "
+                               f"members 0 to {count - 1}.")
+        named.update(range(first, last + 1))
+    return sorted(named)
+
+
+def member_ranges(members):
+    """Ascending members as fa writes them: `0-3, 7`."""
+    runs = []
+    for member in members:
+        if runs and runs[-1][1] + 1 == member:
+            runs[-1][1] = member
+        else:
+            runs.append([member, member])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
 def run(args):
     reason = args.allow_duplicate
+    if args.duplicate_members is not None and reason is None:
+        raise intake.Usage("--duplicate-members requires --allow-duplicate",
+                           "State why the named members are distinct events, or omit --duplicate-members.")
     if reason is not None:
         if (not args.draft or not args.expect_proposal or args.bank_preview or args.compare_ledger is not None):
-            raise intake.Usage("--allow-duplicate requires a pinned single-entry draft append",
+            raise intake.Usage("--allow-duplicate requires a pinned draft append",
                                "Omit --allow-duplicate for rehearsal, comparison and statement preview.")
         reason = reason.strip()
         if (not reason or reason.startswith("-") or len(reason.encode()) > 512
@@ -1152,16 +1192,29 @@ def run(args):
         raise Refused("analysis proposal changed", "rehearse again and inspect the new selection before appending")
     batch = "intents" in payload
     mode = ["--draft", args.draft] if args.draft else ["--dry-run"]
+    sent, acknowledged = payload, None
     if reason is not None:
+        if batch != (args.duplicate_members is not None):
+            raise intake.Usage("a batch and only a batch names its --duplicate-members",
+                               "For several entries add --duplicate-members with the list from the FA-REF-213 "
+                               "message. For a single entry omit it.")
         if batch:
-            raise intake.Usage("--allow-duplicate cannot authorize a batch",
-                               "Rehearse the distinct entry alone with --entry-limit 1 and its --entry-offset.")
-        mode.extend(["--allow-duplicate", reason])
+            # The reason is no part of the reviewed proposal. Each named member
+            # records it, and fa refuses again if another one needs a reason.
+            intents = list(payload["intents"])
+            named = member_numbers(args.duplicate_members, len(intents))
+            for member in named:
+                intents[member] = dict(intents[member], allow_duplicate=reason)
+            sent = dict(payload, intents=intents)
+            acknowledged = f"PossibleDuplicate opt-in recorded (allow_duplicate) for member {member_ranges(named)}"
+        else:
+            mode.extend(["--allow-duplicate", reason])
+            acknowledged = f"PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}"
     if args.draft:
         require_citation_readback(invoke(args, *DRAFT_SCHEMA), authority)
         draft_id = visible_draft(invoke(args, "draft", "show", args.draft, "--all"),
                                  book, authority, args.draft)["draft"]["draft"]
-    result = invoke(args, "batch" if batch else "post", "--intent", "-", *mode, payload=payload)
+    result = invoke(args, "batch" if batch else "post", "--intent", "-", *mode, payload=sent)
     expected = "draft_planned" if args.draft else ("batch_plan" if batch else "plan")
     count = sum(s["entries"] for s in sources)
     if (len(result) != (count if args.draft else 1)
@@ -1169,10 +1222,10 @@ def run(args):
         raise Refused("native receipt does not cover the selected journal", "inspect draft state before retrying")
     receipt = result[0]["data"]
     followups = {}
-    if reason is not None:
-        warnings = result[0].get("warnings")
-        if (not isinstance(warnings, list)
-                or f"PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}" not in warnings):
+    if acknowledged is not None:
+        # The last line of an append carries the warnings of the whole command.
+        warnings = result[-1].get("warnings")
+        if not isinstance(warnings, list) or acknowledged not in warnings:
             raise Refused("draft append lacks native duplicate acknowledgment",
                           "Inspect fa draft show NAME before retrying. The append may already be recorded.")
         followups["duplicate_reason_sha256"] = hashlib.sha256(reason.encode()).hexdigest()
@@ -1260,7 +1313,9 @@ def main(argv=None):
                         help="include detail.entries and detail.other for local processing in one comparison")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--allow-duplicate", metavar="REASON",
-                        help="explain a reviewed distinct event for one pinned draft entry after FA-REF-213")
+                        help="explain a reviewed distinct event in a pinned draft append after FA-REF-213")
+    parser.add_argument("--duplicate-members", metavar="LIST",
+                        help="members of a batch that --allow-duplicate speaks for, as FA-REF-213 lists them: 0-3,7")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:
         repeatable = ("--document", "--columns")

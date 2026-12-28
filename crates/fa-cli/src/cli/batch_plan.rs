@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use fa::{BatchPlan, PostIntent};
 use fa_model::{
     ControlPayload, Disposition, Entry, EntryClass, EntryOrigin, EntryPayload, LegPayload,
-    SupersessionKind,
 };
 use fa_policy::Capability;
 use fgdb_types::VId;
@@ -39,34 +38,24 @@ pub(super) fn target_entry(
 }
 
 pub(super) fn proposal_vid(proposal: &EntryPayload) -> Result<VId, Fail> {
-    match proposal.class {
-        EntryClass::REVERSAL => proposal
-            .supersession
-            .first()
-            .map(|link| fa_journal::rows::reversal_vid(link.target.vid)),
-        EntryClass::REPLACEMENT => match proposal.supersession.as_slice() {
-            [link] if link.kind == SupersessionKind::Replaces => {
-                Some(fa_journal::rows::replacement_vid(link.target.vid))
-            }
-            _ => None,
-        },
-        EntryClass::RESOLUTION => proposal
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.resolution_of)
-            .map(|target| fa_journal::rows::resolution_vid(target.vid)),
-        _ => Some(fa_model::entry_vid(
-            proposal.book_id,
-            &proposal.principal_ref.0.to_le_bytes(),
-            &proposal.idempotency_key,
-        )),
-    }
-    .ok_or_else(|| {
+    fa_journal::rows::proposal_vid(proposal).ok_or_else(|| {
         usage(
             "batch member has no identity target",
             "check reverses or resolves",
         )
     })
+}
+
+/// The entries the draft `name` holds, by the vid each will have.
+pub(crate) fn staged_entries(
+    book: &mut Book,
+    capability: &Capability,
+    name: &str,
+) -> Result<Vec<(VId, Entry)>, Fail> {
+    book.draft_entries(capability, name)??
+        .into_iter()
+        .map(|entry| Ok((entry_vid(&entry)?, entry)))
+        .collect()
 }
 
 fn entry_vid(entry: &Entry) -> Result<VId, Fail> {
@@ -240,7 +229,13 @@ pub(super) fn emit_draft_members(
                 })
         })
         .transpose()?;
+    // Thousands of members do not each repeat what was said of the batch. The
+    // last line carries it, where the MCP server reads a call's warnings.
+    let mut warnings = out.swap_warnings(Vec::new());
     for (index, intent) in members.iter().enumerate() {
+        if index + 1 == members.len() {
+            out.swap_warnings(std::mem::take(&mut warnings));
+        }
         let entry = proposal_vid(intent.proposal())?;
         let member = preview
             .zip(start)
@@ -646,11 +641,23 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         &clock,
         &proposals,
     )?;
+    super::posting::warn_of_similar_planned(&ctx.out, &book, &proposals, &clock, &[])?;
     let posted = match book.commit_batch_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
             let replanned = match book.replan_batch(&plan, &capability)? {
-                Ok(replanned) => Ok(super::fresh_batch(replanned)?),
+                Ok(replanned) => {
+                    let planned: Vec<_> = replanned
+                        .plan
+                        .prepared_entries()
+                        .iter()
+                        .map(|entry| &entry.proposal)
+                        .collect();
+                    match super::posting::similar_to_replanned(&ctx.out, &book, &planned, &clock)? {
+                        Some(similar) => Err(similar),
+                        None => Ok(super::fresh_batch(replanned)?),
+                    }
+                }
                 Err(replan) => Err(replan),
             };
             return Err(super::stale_plan(refusal, replanned, &ctx.out, args));

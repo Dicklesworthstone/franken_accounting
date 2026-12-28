@@ -5968,6 +5968,14 @@ fn the_billing_and_adjust_clusters_post_typed_documents_like_the_cli() {
         assert!(tool.starts_with("fa_read_"), "{text}");
     }
     assert_eq!(head(), after_first);
+    // This session may commit the plans it makes, so its dry run asks too.
+    let mut rehearsed = second.clone();
+    rehearsed["dry_run"] = json!(true);
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", rehearsed);
+    assert!(is_error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-213", "{text}");
+    assert_eq!(head(), after_first);
     second["allow_duplicate"] = json!("   ");
     let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", second.clone());
     assert!(is_error, "{text}");
@@ -6009,9 +6017,85 @@ fn the_billing_and_adjust_clusters_post_typed_documents_like_the_cli() {
         tb.contains("2500.00 USD"),
         "two 1,250.00 USD invoices: {tb}"
     );
+
+    // Two plans made side by side know nothing of each other. The first commit
+    // overtakes the second plan, and the refusal of that one hands out no fresh
+    // plan to commit unread (fa-r8zg.38).
+    let accrual = |key: &str| {
+        json!({
+            "date": "2026-03-31", "debit": "6000", "credit": "2100",
+            "amount": "90.00 USD", "key": key, "evidence": [oid], "dry_run": true,
+        })
+    };
+    let plan = |mcp: &mut Mcp, arguments: JsonValue| -> JsonValue {
+        let (is_error, text, _) = call_tool(mcp, "fa_adjust_accrue", arguments);
+        assert!(!is_error, "{text}");
+        json!({"plan": parse(&text)["bytes"]})
+    };
+    let first = plan(&mut mcp, accrual("phone-march"));
+    let overtaken = plan(&mut mcp, accrual("water-march"));
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_post_commit_plan", first);
+    assert!(!is_error, "{text}");
+    let phone = parse(&text)["vid"].as_str().unwrap().to_string();
+    let after_phone = head();
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_post_commit_plan", overtaken);
+    assert!(is_error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-034", "{text}");
+    assert_eq!(refusal["detail"]["fresh_plan"], JsonValue::Null, "{text}");
+    let replan = &refusal["detail"]["replan_refusal"];
+    assert_eq!(replan["refusal_id"], "FA-REF-213", "{text}");
+    assert!(replan["fix"].as_str().unwrap().contains(&phone), "{replan}");
+    assert_eq!(head(), after_phone);
+
+    // The command that made the plan asks for the reason, and takes it.
+    let mut water = accrual("water-march");
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_adjust_accrue", water.clone());
+    assert!(is_error, "{text}");
+    assert_eq!(structured_error(&text)["refusal_id"], "FA-REF-213");
+    water["allow_duplicate"] = json!("The water bill of March, equal to the phone bill");
+    let water = plan(&mut mcp, water);
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_post_commit_plan", water);
+    assert!(!is_error, "{text}");
+    assert_ne!(parse(&text)["vid"], json!(phone));
+
+    // The members of a planned batch are asked one by one.
+    let member = |key: &str, amount: &str| {
+        json!({
+            "effective_date": "2026-03-31", "idempotency_key": key, "evidence": [oid],
+            "legs": [
+                {"side": "debit", "account": "6000", "amount": amount},
+                {"side": "credit", "account": "2100", "amount": amount},
+            ],
+        })
+    };
+    let mut batch = json!({
+        "idempotency_key": "bills",
+        "intents": [member("rent-march", "91.00 USD"), member("gas-march", "90.00 USD")],
+    });
+    let before_batch = head();
+    let (is_error, text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({"intent": batch, "dry_run": true}),
+    );
+    assert!(is_error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-213", "{text}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("without a reason: member 1."), "{message}");
+    batch["intents"][1]["allow_duplicate"] = json!("The gas bill of March");
+    let (is_error, text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({"intent": batch, "dry_run": true}),
+    );
+    assert!(!is_error, "{text}");
+    assert_eq!(parse(&text)["members"].as_array().unwrap().len(), 2);
+    assert_eq!(head(), before_batch);
     assert_eq!(mcp.finish(), 0);
     log(
-        "fa.billing and fa.adjust: Agent rehearses, plan commits the reviewed proposal, invoice and accrual post",
+        "fa.billing and fa.adjust: Agent rehearses, plan commits the reviewed proposal, invoice and accrual post, plans that look like recorded entries need a reason",
     );
 }
 

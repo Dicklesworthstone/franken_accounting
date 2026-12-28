@@ -11,6 +11,7 @@ use super::{
     Book, BookError, BookKeys, Entropy, Outcome, PLAN_BINDINGS, Replanned, ScenarioScratch, Store,
 };
 use crate::async_book::ScratchReplayMode;
+use crate::plan_warnings::SimilarMember;
 
 /// Which [`PLAN_BINDINGS`] differ between two PostEntry plans.
 fn post_plan_changes(was: &fa_intents::PostPlan, now: &fa_intents::PostPlan) -> [bool; 6] {
@@ -38,38 +39,6 @@ pub enum DocumentStanding {
     /// Another entry stands for the document now, named when the caller may
     /// read it.
     Live(Option<VId>),
-}
-
-fn names_a_party(entry: &fa_model::EntryPayload) -> bool {
-    entry.legs.iter().any(|leg| {
-        leg.dimension_set
-            .iter()
-            .any(|(dimension, _)| *dimension == fa_model::PARTY_DIMENSION)
-    })
-}
-
-/// Whether two similar entries are told apart by what they say of their
-/// documents. Two numbers do that, and the claim law judges them. Two entries
-/// that say nothing of a document leave the question to the warning. One
-/// number against none, or a document declared to have none, does not.
-fn numbers_tell_apart(
-    planned: &fa_model::EntryPayload,
-    similar: &fa_model::EntryPayload,
-) -> Result<bool, KernelError> {
-    use fa_model::DocumentIdentity::{Numbered, Unnumbered};
-    let identity = |entry: &fa_model::EntryPayload| {
-        entry
-            .document_claim()
-            .map(|claim| claim.map(|claim| claim.identity))
-    };
-    let (planned, similar) = (identity(planned)?, identity(similar)?);
-    let declared_none =
-        |identity: &Option<fa_model::DocumentIdentity>| matches!(identity, Some(Unnumbered { .. }));
-    let numbered =
-        |identity: &Option<fa_model::DocumentIdentity>| matches!(identity, Some(Numbered { .. }));
-    Ok(!declared_none(&planned)
-        && !declared_none(&similar)
-        && numbered(&planned) == numbered(&similar))
 }
 
 fn named_changes(differs: [bool; 6]) -> Vec<&'static str> {
@@ -183,67 +152,15 @@ impl Book {
         with_store!(&self.store, core => core.plan_warnings(&self.purposes(), plan, capability))
     }
 
-    /// Check whether `proposal` matches a live entry (or staged draft peer)
-    /// under `duplicates.same_same_different`, gated on current whole-book
-    /// read authority (Doctrine 8; bead fa-d5un).
-    pub fn possible_duplicate_warning(
+    /// The entries about to be posted, one or a batch, that look like another
+    /// entry; see [`crate::AsyncBook::similar_members`].
+    pub fn similar_members(
         &self,
-        proposal: &fa_model::EntryPayload,
+        members: &[&fa_model::EntryPayload],
         capability: &fa_journal::Capability,
-        at: Option<CommitSeq>,
-        extra_peers: &[(VId, &fa_model::EntryPayload)],
-    ) -> Result<Option<crate::PlanWarning>, BookError> {
-        with_store!(&self.store, core => core.possible_duplicate_warning(
-            &self.purposes(),
-            proposal,
-            capability,
-            at,
-            extra_peers,
-        ))
-    }
-
-    /// [`Book::possible_duplicate_warning`] for an entry about to be posted,
-    /// and whether the post needs a reason (plan §10.4; bead fa-r8zg.38): it
-    /// does when both entries name a party and a document number cannot tell
-    /// them apart, because one has none. `None` for a repeated command, which
-    /// only finds its own entry.
-    pub fn similar_entries(
-        &self,
-        proposal: &fa_model::EntryPayload,
-        capability: &fa_journal::Capability,
-        peers: &[(VId, &fa_model::EntryPayload)],
-    ) -> Result<Option<(crate::PlanWarning, bool)>, BookError> {
-        // Some only for a caller who may read the whole book now.
-        let Some(warning) = self.possible_duplicate_warning(proposal, capability, None, peers)?
-        else {
-            return Ok(None);
-        };
-        let own = fa_model::entry_vid(
-            proposal.book_id,
-            &proposal.principal_ref.0.to_le_bytes(),
-            &proposal.idempotency_key,
-        );
-        with_store!(&self.store, core => core.query(&self.purposes(), |db, _| {
-            let head = db.frontier().map_err(KernelError::from)?;
-            if fa_journal::post::read_entry_at(db, own, head)?.is_some() {
-                return Ok(None);
-            }
-            let mut needs_reason = false;
-            for &vid in &warning.entries {
-                let recorded = fa_journal::post::read_entry_at(db, vid, head)?;
-                let similar = recorded
-                    .as_ref()
-                    .map(|(entry, _)| &entry.proposal)
-                    .or_else(|| peers.iter().find(|(peer, _)| *peer == vid).map(|(_, p)| *p));
-                if let Some(similar) = similar
-                    && names_a_party(proposal)
-                    && !numbers_tell_apart(proposal, similar)?
-                {
-                    needs_reason = true;
-                }
-            }
-            Ok(Some((warning, needs_reason)))
-        }))
+        staged: &[(VId, &fa_model::EntryPayload)],
+    ) -> Result<Option<Vec<SimilarMember>>, BookError> {
+        with_store!(&self.store, core => core.similar_members(&self.purposes(), members, capability, staged))
     }
 
     /// Commit the exact rehearsed intent under the caller's current authority.

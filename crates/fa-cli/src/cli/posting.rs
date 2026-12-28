@@ -708,6 +708,12 @@ pub(crate) fn recurring_template(
             "remove `document` from the template; enter each period's own document with fa bill or fa invoice --number",
         ));
     }
+    if duplicate_reason(args, doc)?.is_some() {
+        return Err(usage(
+            "a recurring template posts every period, and a reason why an entry is no duplicate speaks for one",
+            "remove `allow_duplicate` from the template",
+        ));
+    }
     Ok(build_post_request(
         out,
         book,
@@ -764,9 +770,21 @@ pub(super) fn post_batch_document(
             ));
         }
     }
+    if !args.flag_all("--allow-duplicate").is_empty() {
+        return Err(usage(
+            "a batch intent takes no --allow-duplicate: a reason speaks for one entry; nothing was posted",
+            "put \"allow_duplicate\": \"<reason>\" in each member that needs it",
+        ));
+    }
     let Json::Obj(fields) = doc else {
         return Err(usage("a batch intent must be an object", FIX));
     };
+    if fields.iter().any(|(field, _)| field == "allow_duplicate") {
+        return Err(usage(
+            "batch intent: allow_duplicate speaks for one entry; nothing was posted",
+            "put \"allow_duplicate\": \"<reason>\" in each member that needs it",
+        ));
+    }
     if let Some((field, _)) = fields
         .iter()
         .find(|(field, _)| !matches!(field.as_str(), "idempotency_key" | "intents"))
@@ -795,12 +813,13 @@ pub(super) fn post_batch_document(
         None => crate::fx::admit_intent_sources(book, &capability, doc),
     })?;
     let capability = if crate::fx::transfers_carrying_value(&book, doc) {
-        with_read
+        with_read.clone()
     } else {
         capability
     };
     let mut intents = Vec::with_capacity(members.len());
     let mut classes = Vec::with_capacity(members.len());
+    let mut reviewed = Vec::with_capacity(members.len());
     let mut earlier = batch_plan::PriorEntries::new();
     if let Some(name) = draft {
         for entry in book.draft_entries(&capability, name)?? {
@@ -812,8 +831,10 @@ pub(super) fn post_batch_document(
             }
         }
     }
+    let staged: Vec<VId> = earlier.keys().copied().collect();
     let mut incoming = batch_plan::PriorEntries::new();
     for (i, member) in members.iter().enumerate() {
+        reviewed.push(crate::disposal::is_batch_review(member));
         let intent = match crate::disposal::batch_review(member, book.context().book_id, who)
             .map_err(|f| batch_member_fail(i, f))?
         {
@@ -854,7 +875,15 @@ pub(super) fn post_batch_document(
     let batch = fa::PostBatch::new(key.as_bytes().to_vec(), intents)
         .map_err(|e| usage(format!("batch intent: {e}; nothing was posted"), FIX))?;
     // submit_post_batch commits unless this is a rehearsal or a draft.
-    if draft.is_none() && !args.switch("--dry-run") && !out.is_bound_agent() {
+    let rehearsal = draft.is_none() && (args.switch("--dry-run") || out.is_bound_agent());
+    let staged: Vec<(VId, &EntryPayload)> = staged
+        .iter()
+        .filter_map(|vid| Some((*vid, &earlier.get(vid)?.proposal)))
+        .collect();
+    check_similar_members(
+        out, &book, &batch, &reviewed, &with_read, &staged, rehearsal,
+    )?;
+    if draft.is_none() && !rehearsal {
         let proposals: Vec<_> = batch.members().iter().map(PostIntent::proposal).collect();
         record_clock_for_holds(
             &mut book,
@@ -1253,6 +1282,7 @@ fn post_timing(args: &Args, doc: &Json, class: EntryClass) -> Result<PostTiming,
         "obligation_maturity",
         "receivable_maturity",
         "valuation_adjustments",
+        "allow_duplicate",
     ];
     if let Some((field, _)) = fields
         .iter()
@@ -2140,6 +2170,15 @@ pub(super) fn build_post_request_with_prior(
                 "omit legs and supply external_subledger: D:<reviewed detail document oid>",
             ));
         }
+        // The feed law admits no other record beside the feed's own.
+        if doc.get("document").is_some_and(|d| *d != Json::Null)
+            || duplicate_reason(args, doc)?.is_some()
+        {
+            return Err(usage(
+                "an entry of external_subledger is known by the reviewed document it posts, which is posted once; it takes no `document` and no reason for a duplicate",
+                "omit `document`, `allow_duplicate` and --allow-duplicate; an entry that looks like another one is posted with a warning",
+            ));
+        }
         Vec::new()
     } else {
         if class == EntryClass::PENDING {
@@ -2334,7 +2373,7 @@ pub(super) fn build_post_request_with_prior(
         &capability,
         earlier,
         doc,
-        parse_allow_duplicate(args)?,
+        duplicate_reason(args, doc)?,
         &mut proposal,
     )?;
     let proposal =
@@ -2549,29 +2588,38 @@ fn apply_valuation_adjustments(
 
 const MAX_ALLOW_DUPLICATE_REASON_BYTES: usize = 512;
 
-/// Validate optional `--allow-duplicate <reason>` opt-in (plan §10.4; fa-d5un).
-pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail> {
-    let values = args.flag_all("--allow-duplicate");
-    if values.len() > 1 {
-        return Err(usage(
-            "pass --allow-duplicate at most once",
-            "fa post --intent entry.json --allow-duplicate \"<reason>\"",
-        ));
-    }
-    if !values.is_empty() && args.flag("--scenario").is_some() {
+/// Why an entry that looks like another one is separate (plan §10.4; beads
+/// fa-d5un and fa-r8zg.38): `--allow-duplicate <reason>`, or the field
+/// `allow_duplicate` of the entry's own intent. A batch has only the field,
+/// because a reason speaks for one entry.
+pub(crate) fn duplicate_reason(args: &Args, doc: &Json) -> Result<Option<String>, Fail> {
+    const FIX: &str = "say why this entry is separate: --allow-duplicate \"<reason>\", or \"allow_duplicate\": \"<reason>\" in its intent";
+    let stated = match doc.get("allow_duplicate") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(reason)) => Some(reason.as_str()),
+        Some(_) => return Err(usage("intent: allow_duplicate must be a string", FIX)),
+    };
+    let given: Vec<&str> = args
+        .flag_all("--allow-duplicate")
+        .into_iter()
+        .chain(stated)
+        .collect();
+    let raw = match given.as_slice() {
+        [] => return Ok(None),
+        [raw] => *raw,
+        _ => return Err(usage("state the --allow-duplicate reason once", FIX)),
+    };
+    if args.flag("--scenario").is_some() {
         return Err(usage(
             "--allow-duplicate answers a warning about recorded entries; a scenario run checks none",
-            "omit --allow-duplicate for scenario runs",
+            "omit --allow-duplicate, and allow_duplicate in the intent, for scenario runs",
         ));
     }
-    let Some(raw) = values.first() else {
-        return Ok(None);
-    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(usage(
             "--allow-duplicate requires a non-empty reason explaining why this posting is distinct",
-            "fa post --intent entry.json --allow-duplicate \"<reason>\"",
+            FIX,
         ));
     }
     if trimmed.len() > MAX_ALLOW_DUPLICATE_REASON_BYTES {
@@ -2589,45 +2637,304 @@ pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail>
     Ok(Some(trimmed.to_string()))
 }
 
+/// Whether whoever posts needs a reason for every similar entry.
+fn posts_as_agent(out: &Out, capability: &Capability) -> bool {
+    out.is_bound_agent()
+        || capability.profile() == fa_policy::Profile::Agent
+        || capability.operator_kind() == fa_policy::OperatorKind::Agent
+}
+
+/// Whether an Agent makes plans that it may commit itself, such as an MCP
+/// Preparer. Such a plan is asked for the reason, because it is fixed once it
+/// is made. A plan under the Agent profile commits for no one: it warns, and
+/// the draft that keeps the entry asks.
+fn agent_commits_its_plans(out: &Out, capability: &Capability) -> bool {
+    posts_as_agent(out, capability)
+        && !out.is_bound_agent()
+        && capability.profile() != fa_policy::Profile::Agent
+}
+
+/// Whether an entry that looks like another one is posted only with a reason:
+/// by an Agent always, by a person where a document number cannot tell the
+/// two apart. Never one that has no room for a reason, because its poster
+/// could not go on; those are only pointed out.
+fn needs_an_answer(out: &Out, capability: &Capability, similar: &fa::SimilarMember) -> bool {
+    similar.can_give_a_reason && (similar.needs_reason || posts_as_agent(out, capability))
+}
+
+/// The caller may post but not read the book, so nothing was compared.
+const NOT_COMPARED: &str = "PossibleDuplicate not checked: the capability does not read the whole book now, so other entries are not read";
+
+fn warn_of_similar_entry(out: &Out, similar: &fa::SimilarMember) {
+    out.warn(format!(
+        "{}; if this records the same event, do not post it again (fa entry show <vid>)",
+        similar.message
+    ));
+}
+
 /// Say that a similar entry already stands (plan §10.4; beads fa-d5un and
-/// fa-r8zg.38). An Agent needs `--allow-duplicate <reason>` to go on. A
+/// fa-r8zg.38). An Agent needs a `reason` ([`duplicate_reason`]) to go on. A
 /// person is told and goes on, unless a document number cannot tell the two
 /// entries apart because one of them has none: then the reason is needed too.
 /// Whoever gives the reason is still told, because it may have been given for
-/// another entry.
+/// another entry. `staged` is what the draft the entry goes to holds. A
+/// `rehearsal` asks only an Agent that may commit the plan it makes.
 pub(crate) fn check_similar_entries(
     out: &Out,
     book: &Book,
-    args: &Args,
+    reason: Option<&str>,
     proposal: &EntryPayload,
     capability: &Capability,
-    extra_peers: &[(VId, &EntryPayload)],
+    staged: &[(VId, &EntryPayload)],
+    rehearsal: bool,
 ) -> Result<(), Fail> {
-    let allow_dup = parse_allow_duplicate(args)?;
-    let is_agent = out.is_bound_agent()
-        || capability.profile() == fa_policy::Profile::Agent
-        || capability.operator_kind() == fa_policy::OperatorKind::Agent;
-    if let Some(reason) = &allow_dup {
+    if let Some(reason) = reason.filter(|_| !rehearsal) {
         out.warn(format!(
             "PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}"
         ));
     }
-    if let Some((warning, needs_reason)) =
-        book.similar_entries(proposal, capability, extra_peers)?
+    let unasked = rehearsal && !agent_commits_its_plans(out, capability);
+    let answered = reason.is_some() || unasked;
+    match similar_entry(out, book, answered, proposal, capability, staged)? {
+        Some((_, refusal)) => Err(Fail::Refusal(refusal)),
+        None => Ok(()),
+    }
+}
+
+/// `FA-REF-213` for a single entry.
+fn asks_for_a_reason(similar: &fa::SimilarMember) -> Refusal {
+    let mut refusal = fa::possible_duplicate_refusal(similar);
+    if similar.needs_reason {
+        refusal.message.push_str(NO_NUMBER);
+    }
+    refusal
+}
+
+/// The entries that an Agent plans, may commit itself, and has to explain
+/// first: they look like another one, have room for the reason, and give
+/// none. Empty for everyone else, whom the plan itself warns.
+fn unexplained_plans(
+    out: &Out,
+    book: &Book,
+    planned: &[&EntryPayload],
+    capability: &Capability,
+) -> Result<Vec<fa::SimilarMember>, Fail> {
+    let mut unexplained = Vec::new();
+    if !agent_commits_its_plans(out, capability) {
+        return Ok(unexplained);
+    }
+    for found in book
+        .similar_members(planned, capability, &[])?
+        .unwrap_or_default()
     {
-        if allow_dup.is_some() || (!is_agent && !needs_reason) {
-            out.warn(warning.message);
-            return Ok(());
+        if let Some(entry) = planned.get(found.member)
+            && found.can_give_a_reason
+            && !states_a_reason(entry)?
+        {
+            unexplained.push(found);
         }
-        let mut refusal = fa::possible_duplicate_refusal(&warning);
-        if needs_reason {
-            refusal.message.push_str(
-                "; one of the entries has no document number, so nothing else tells them apart",
-            );
+    }
+    Ok(unexplained)
+}
+
+/// The refusal that takes the place of a fresh plan, when the plan was
+/// overtaken by an entry that the planned one looks like. Its caller could
+/// commit the fresh plan unread. Only recorded entries count here: what a
+/// batch repeats itself was known when it was planned. Whatever made the plan
+/// can make it again: it asks for the reason, or warns where there is no room
+/// for one.
+pub(super) fn similar_to_replanned(
+    out: &Out,
+    book: &Book,
+    planned: &[&EntryPayload],
+    capability: &Capability,
+) -> Result<Option<Refusal>, Fail> {
+    for similar in unexplained_plans(out, book, planned, capability)? {
+        let Some(entry) = similar.nearest else {
+            continue;
+        };
+        let mut refusal = asks_for_a_reason(&similar);
+        if planned.len() > 1 {
+            refusal
+                .message
+                .push_str(&format!(" (member {} of the batch)", similar.member));
+        }
+        refusal.fix = format!(
+            "inspect the cited entry with `fa entry show {:032x}`; if this records the same event, do not commit the plan; if it is a distinct event, repeat the command that made the plan, which asks for the reason where it takes one: `--allow-duplicate <reason>`, or in a batch the member's own field `allow_duplicate`",
+            entry.0
+        );
+        return Ok(Some(refusal));
+    }
+    Ok(None)
+}
+
+/// The entry `proposal` looks like and the refusal it meets, when its poster
+/// needs a reason and it is not `answered`. Otherwise a warning at most.
+fn similar_entry(
+    out: &Out,
+    book: &Book,
+    answered: bool,
+    proposal: &EntryPayload,
+    capability: &Capability,
+    staged: &[(VId, &EntryPayload)],
+) -> Result<Option<(fa::SimilarMember, Refusal)>, Fail> {
+    let Some(similar) = book.similar_members(&[proposal], capability, staged)? else {
+        out.warn(NOT_COMPARED);
+        return Ok(None);
+    };
+    let Some(similar) = similar.into_iter().next() else {
+        return Ok(None);
+    };
+    if answered || !needs_an_answer(out, capability, &similar) {
+        warn_of_similar_entry(out, &similar);
+        return Ok(None);
+    }
+    let refusal = asks_for_a_reason(&similar);
+    Ok(Some((similar, refusal)))
+}
+
+/// [`check_similar_entries`] for a restored review. Its reason was sealed with
+/// it, so a missing one needs a new review.
+fn check_similar_to_review(
+    out: &Out,
+    book: &Book,
+    proposal: &EntryPayload,
+    capability: &Capability,
+    rehearsal: bool,
+) -> Result<(), Fail> {
+    let found = if rehearsal {
+        // The plan it makes warns by itself.
+        unexplained_plans(out, book, &[proposal], capability)?
+            .into_iter()
+            .next()
+            .map(|similar| {
+                let refusal = asks_for_a_reason(&similar);
+                (similar, refusal)
+            })
+    } else {
+        let answered = states_a_reason(proposal)?;
+        similar_entry(out, book, answered, proposal, capability, &[])?
+    };
+    let Some((similar, mut refusal)) = found else {
+        return Ok(());
+    };
+    if let Some(entry) = similar.nearest {
+        refusal.fix = format!(
+            "inspect the cited entry with `fa entry show {:032x}`; if this records the same event, do not post the review; if it is a distinct event, seal a new review of its intent with `--allow-duplicate <reason>` and have that one approved",
+            entry.0
+        );
+    }
+    Err(Fail::Refusal(refusal))
+}
+
+/// Why a person needs a reason too.
+const NO_NUMBER: &str =
+    "; one of the entries has no document number, so nothing else tells them apart";
+
+/// How many similar members of a batch are warned about one by one.
+const NAMED_SIMILAR_MEMBERS: usize = 20;
+
+/// [`check_similar_entries`] for the members of a batch. Each member answers
+/// for itself, with the reason its own entry records; one refusal names every
+/// member that needs a reason and gives none. A `rehearsal` asks only an Agent
+/// that may commit the plan it makes. A member that was reviewed as a whole
+/// (`reviewed`) is only pointed out: what it holds is fixed, and someone has
+/// looked at it.
+fn check_similar_members(
+    out: &Out,
+    book: &Book,
+    batch: &fa::PostBatch,
+    reviewed: &[bool],
+    capability: &Capability,
+    staged: &[(VId, &EntryPayload)],
+    rehearsal: bool,
+) -> Result<(), Fail> {
+    let members: Vec<&EntryPayload> = batch.members().iter().map(PostIntent::proposal).collect();
+    let mut stated = std::collections::BTreeSet::new();
+    for (index, member) in members.iter().enumerate() {
+        if states_a_reason(member)? {
+            stated.insert(index);
+        }
+    }
+    let similar = book.similar_members(&members, capability, staged)?;
+    if similar.is_none() {
+        out.warn(NOT_COMPARED);
+    }
+    let similar = similar.unwrap_or_default();
+    let asked = !rehearsal || agent_commits_its_plans(out, capability);
+    let unanswered: Vec<_> = similar
+        .iter()
+        .filter(|found| {
+            let answered =
+                stated.contains(&found.member) || reviewed.get(found.member) == Some(&true);
+            asked && !answered && needs_an_answer(out, capability, found)
+        })
+        .collect();
+    if let Some((first, others)) = unanswered.split_first() {
+        let mut refusal = fa::similar_members_refusal(first, others);
+        if first.needs_reason {
+            refusal.message.push_str(NO_NUMBER);
         }
         return Err(Fail::Refusal(refusal));
     }
+    if !rehearsal && !stated.is_empty() {
+        out.warn(format!(
+            "PossibleDuplicate opt-in recorded (allow_duplicate) for member {}",
+            fa::member_ranges(stated.iter().copied())
+        ));
+    }
+    warn_of_similar_members(out, &similar);
     Ok(())
+}
+
+/// Say what entries look like that are fixed before they get here: those of a
+/// saved plan that is committed, and those that a rule derives. `staged` is
+/// what the draft they go to holds.
+/// Never a refusal: a reason belongs into the entry a plan was made from, and
+/// a derived entry has no room for one. An Agent that commits its own plans
+/// was asked when it made this one, and any posting since then makes the plan
+/// out of date, so it is asked again before it gets a fresh one
+/// ([`similar_to_replanned`]).
+pub(crate) fn warn_of_similar_planned(
+    out: &Out,
+    book: &Book,
+    planned: &[&EntryPayload],
+    capability: &Capability,
+    staged: &[(VId, &EntryPayload)],
+) -> Result<(), Fail> {
+    match book.similar_members(planned, capability, staged)? {
+        None => out.warn(NOT_COMPARED),
+        Some(similar) if planned.len() == 1 => {
+            for entry in &similar {
+                warn_of_similar_entry(out, entry);
+            }
+        }
+        Some(similar) => warn_of_similar_members(out, &similar),
+    }
+    Ok(())
+}
+
+fn warn_of_similar_members(out: &Out, similar: &[fa::SimilarMember]) {
+    for found in similar.iter().take(NAMED_SIMILAR_MEMBERS) {
+        out.warn(format!(
+            "member {} may enter again what is already there: {}",
+            found.member, found.message
+        ));
+    }
+    if let Some(more) = similar.len().checked_sub(NAMED_SIMILAR_MEMBERS + 1) {
+        out.warn(format!(
+            "{} more members may enter again what is already there",
+            more + 1
+        ));
+    }
+}
+
+/// Whether the entry records why it is separate from the one it looks like.
+fn states_a_reason(proposal: &EntryPayload) -> Result<bool, Fail> {
+    let claim = proposal
+        .document_claim()
+        .map_err(|error| Fail::Internal(format!("planned document: {error}")))?;
+    Ok(claim.is_some_and(|claim| claim.duplicate_reason.is_some()))
 }
 
 /// What a capability without `witness` or `read` can do instead of
@@ -2897,6 +3204,16 @@ pub(crate) fn post_document(
                 POST_REVIEW_EXAMPLE,
             ));
         }
+        let reason = duplicate_reason(args, &doc)?;
+        check_similar_entries(
+            out,
+            &book,
+            reason.as_deref(),
+            &req.proposal,
+            &with_read,
+            &[],
+            false,
+        )?;
         let req = prepare_balancing_request(args, req)?;
         let proposal = if balancing_leg(args)?.is_some() {
             book.review_balancing(req.proposal, &req.capability)??
@@ -2912,7 +3229,11 @@ pub(crate) fn post_document(
         return emit_post_review(out, &book, &ctx.files, args, &intent, &class_name);
     }
     if args.switch("--dry-run") {
-        let _ = parse_allow_duplicate(args)?;
+        // The plan warns everyone by itself.
+        if let Some(similar) = unexplained_plans(out, &book, &[&req.proposal], &with_read)?.first()
+        {
+            return Err(Fail::Refusal(asks_for_a_reason(similar)));
+        }
         let req = prepare_balancing_request(args, req)?;
         let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
             usage(
@@ -2929,7 +3250,16 @@ pub(crate) fn post_document(
             })?;
         return emit_post_plan(out, &book, &ctx.files, args, &plan, &req.capability);
     }
-    check_similar_entries(out, &book, args, &req.proposal, &with_read, &[])?;
+    let reason = duplicate_reason(args, &doc)?;
+    check_similar_entries(
+        out,
+        &book,
+        reason.as_deref(),
+        &req.proposal,
+        &with_read,
+        &[],
+        false,
+    )?;
     let capability = req.capability.clone();
     let timeout = timeout_of(&req.proposal);
     let clock_record = record_clock_for_holds(
@@ -3152,6 +3482,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "--draft",
         "--scenario",
         "--review-out",
+        "--allow-duplicate",
     ] {
         if !args.flag_all(flag).is_empty() {
             return Err(usage(
@@ -3228,6 +3559,8 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         approvals,
     )
     .map_err(|e| usage(format!("post review approvals: {e}"), POST_REVIEW_EXAMPLE))?;
+    // Similar entries are looked for by whoever may read the book.
+    let with_read = ctx.capability(args, &["read", "post"])?;
     // Records this host's clock before a timed hold (fa-o9b7).
     let clock = ctx.capability(args, &["post", "read", "witness"])?;
     let time_recorded = ctx.time_already_recorded();
@@ -3264,6 +3597,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    check_similar_to_review(out, &book, intent.proposal(), &with_read, dry_run)?;
     // Before planning: the plan then witnesses the new clock record.
     let timeout = timeout_of(intent.proposal());
     let clock_record = if dry_run {

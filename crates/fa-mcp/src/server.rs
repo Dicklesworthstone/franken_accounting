@@ -1097,7 +1097,7 @@ impl Adapter {
                     },
                     "schema_scope": "tool-call-arguments",
                     "planning": {
-                        "dry_run": "Set dry_run=true on a posting tool to run the actual laws without publishing. A bounded Preparer session can review the plan event and pass its complete bytes hex string as plan to fa_post_commit_plan under the same launch principal and capability.",
+                        "dry_run": "Set dry_run=true on a posting tool to run the actual laws without publishing. A bounded Preparer session can review the plan event and pass its complete bytes hex string as plan to fa_post_commit_plan under the same launch principal and capability. Its dry run already refuses an entry that looks like a recorded one (FA-REF-213) until allow_duplicate gives the reason.",
                         "period_transition": "Set dry_run=true on fa_time_period_transition to receive existing canonical TransitionPlan bytes inline. This prepares a sealed period-transition proposal; commit independently checks authority, approvals and current period state. It is not a PostEntry effects certificate, and dangerous MCP commits remain unavailable.",
                         "files": "Caller filesystem paths are refused. Supply content inline; no --files root is supported.",
                         "scope": "same-snapshot-post-or-atomic-batch",

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fa_model::symbols::property;
-use fa_model::{Entry, EntryClass, Id128, account_vid};
+use fa_model::{Entry, EntryClass, EntryPayload, Id128, SupersessionKind, account_vid};
 use fa_time::{DateDay, PeriodKind, PeriodState};
 use fgdb::VertexRow;
 use fgdb_crypto::Hasher;
@@ -274,6 +274,36 @@ pub fn resolution_vid(pending: VId) -> VId {
     h.update(b"fa:vid:resolution:v1");
     h.update(&pending.0.to_le_bytes());
     vid_from(h)
+}
+
+/// The vid `proposal` has once it is posted (plan §4.9): from what it
+/// reverses, replaces or resolves, or else from its key. `None` when it is of
+/// such a class and names no target. A migrated entry's vid depends on its
+/// run as well ([`fa_model::migration_entry_vid`]) and is not given here.
+#[must_use]
+pub fn proposal_vid(proposal: &EntryPayload) -> Option<VId> {
+    match proposal.class {
+        EntryClass::REVERSAL => proposal
+            .supersession
+            .first()
+            .map(|link| reversal_vid(link.target.vid)),
+        EntryClass::REPLACEMENT => match proposal.supersession.as_slice() {
+            [link] if link.kind == SupersessionKind::Replaces => {
+                Some(replacement_vid(link.target.vid))
+            }
+            _ => None,
+        },
+        EntryClass::RESOLUTION => proposal
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.resolution_of)
+            .map(|target| resolution_vid(target.vid)),
+        _ => Some(fa_model::entry_vid(
+            proposal.book_id,
+            &proposal.principal_ref.0.to_le_bytes(),
+            &proposal.idempotency_key,
+        )),
+    }
 }
 
 /// The holds that `entries`, all those of one snapshot, resolve, each with

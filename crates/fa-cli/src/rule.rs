@@ -29,7 +29,8 @@ use crate::args::{Args, nearest};
 use crate::cli::{
     Ctx, Fail, Files, Out, check_post_planning_options, document_claim, emit_batch_plan,
     emit_post_plan, find_event, hex, known_at_read_flag, parse_vid, plan_batch_into_draft,
-    plan_intent_into_draft, read_plan_bytes, usage, write_new_output_file,
+    plan_intent_into_draft, read_plan_bytes, staged_entries, usage, warn_of_similar_planned,
+    write_new_output_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -1089,6 +1090,7 @@ pub(crate) fn derive_business_intent(
         "--approval",
         "--review",
         "--review-out",
+        "--allow-duplicate",
     ] {
         if !args.flag_all(flag).is_empty() {
             return Err(usage(
@@ -1175,6 +1177,7 @@ fn derive_selected(
             None => book.prepare_rule_entry_in_draft(&cap, name, &digest, event, &given, key)??,
         };
         let intent = in_place(&mut book, &cap, args, intent)?;
+        warn_of_similar_derived(&ctx.out, &mut book, &cap, Some(name), &[intent.proposal()])?;
         return plan_intent_into_draft(&ctx.out, &mut book, cap, name, intent);
     }
     let mut admitted_seq = None;
@@ -1228,13 +1231,16 @@ fn derive_selected(
     };
     let intent = in_place(&mut book, &cap, args, intent)?;
     if let Some(name) = derivation_draft(args)? {
+        warn_of_similar_derived(&ctx.out, &mut book, &cap, Some(name), &[intent.proposal()])?;
         return plan_intent_into_draft(&ctx.out, &mut book, cap, name, intent);
     }
     if args.switch("--dry-run") {
+        // The plan warns by itself.
         let plan = book.plan(intent, &cap)??;
         ctx.out.at_book(&book)?;
         return emit_post_plan(&ctx.out, &book, &ctx.files, args, &plan, &cap);
     }
+    warn_of_similar_derived(&ctx.out, &mut book, &cap, None, &[intent.proposal()])?;
     let posted = book.post(fa_journal::PostRequest {
         proposal: intent.proposal().clone(),
         approvals: intent.approvals().to_vec(),
@@ -1244,6 +1250,38 @@ fn derive_selected(
     ctx.out.at_book(&book)?;
     document_claim::note_repeat(&ctx.out, &book, &cap, &posted)?;
     crate::cli::emit_posted(&ctx.out, posted, rule.produces().name(), false, None, None)
+}
+
+/// Point out what the entries that a rule derives look like, before they are
+/// posted or go to `draft`. Someone may have entered the event by hand. Never
+/// a refusal: the rule computes its entry whole, so there is no room for the
+/// reason why it is separate.
+fn warn_of_similar_derived(
+    out: &Out,
+    book: &mut fa::Book,
+    cap: &fa_policy::Capability,
+    draft: Option<&str>,
+    derived: &[&fa_model::EntryPayload],
+) -> Result<(), Fail> {
+    let staged = match draft.map(|name| staged_entries(book, cap, name)) {
+        Some(Ok(staged)) => staged,
+        // Who may not read the draft is told that nothing was compared.
+        None | Some(Err(Fail::Refusal(_))) => Vec::new(),
+        Some(Err(other)) => return Err(other),
+    };
+    let staged: Vec<_> = staged
+        .iter()
+        .map(|(vid, entry)| (*vid, &entry.proposal))
+        .collect();
+    warn_of_similar_planned(out, book, derived, cap, &staged)
+}
+
+fn proposals(batch: &fa::PostBatch) -> Vec<&fa_model::EntryPayload> {
+    batch
+        .members()
+        .iter()
+        .map(fa::PostIntent::proposal)
+        .collect()
 }
 
 /// The derivation at the place its flag names, beside or after an earlier
@@ -1312,6 +1350,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
         } else {
             book.prepare_rule_batch_with_inputs_in_draft(&cap, name, event, &inputs)??
         };
+        warn_of_similar_derived(&ctx.out, &mut book, &cap, Some(name), &proposals(&batch))?;
         return plan_batch_into_draft(&ctx.out, &mut book, cap, name, batch);
     }
     let mut admitted_seq = None;
@@ -1358,6 +1397,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
     };
     if let (Some(name), Some(batch)) = (draft, batch.as_ref()) {
         note_lapsed(&ctx.out);
+        warn_of_similar_derived(&ctx.out, &mut book, &cap, Some(name), &proposals(batch))?;
         return plan_batch_into_draft(&ctx.out, &mut book, cap, name, batch.clone());
     }
     if args.switch("--dry-run")
@@ -1372,6 +1412,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
     let without_entry = record_runs(&mut book, &cap, args, without_entry)?;
     let posted = match batch {
         Some(batch) if !args.switch("--dry-run") => {
+            warn_of_similar_derived(&ctx.out, &mut book, &cap, None, &proposals(&batch))?;
             let posted = book.post_batch(batch, &cap)?;
             // The refusal speaks for the entries alone.
             if posted.is_err() {

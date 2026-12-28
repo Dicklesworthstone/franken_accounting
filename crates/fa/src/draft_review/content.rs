@@ -18,7 +18,7 @@ use std::ops::Range;
 use asupersync::fs::Vfs;
 use fa_journal::genesis::BookContext;
 use fa_journal::refusal::code;
-use fa_journal::rows::{AccountRow, prop, text};
+use fa_journal::rows::{AccountRow, prop, proposal_vid, text};
 use fa_journal::{KernelError, Refusal, exit};
 use fa_model::symbols::{label, property};
 use fa_model::{EntryClass, EntryPayload, Erasable, EraseError, Id128, LegPayload, Oid, SealKey};
@@ -406,15 +406,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let show_documents = evidence_visible(capability);
             let peers: Vec<(VId, &EntryPayload)> = proposals
                 .iter()
-                .map(|p| {
-                    let vid = fa_model::entry_vid(
-                        book.book_id,
-                        &p.principal_ref.0.to_le_bytes(),
-                        &p.idempotency_key,
-                    );
-                    (vid, *p)
+                .map(|&planned| {
+                    let vid = proposal_vid(planned)
+                        .ok_or_else(|| corrupt("a planned correction names no target".into()))?;
+                    Ok((vid, planned))
                 })
-                .collect();
+                .collect::<Result<_, BookError>>()?;
             let mut names = Names {
                 db,
                 at,

@@ -3423,13 +3423,17 @@ the same draft ID and retained citations on append and retry. A null
 evidence list means access is restricted. An empty list means the intent
 has no citations.
 
-If a single entry gets `FA-REF-213`, inspect the cited postings and the
+If an append gets `FA-REF-213`, inspect the cited postings and the
 named draft under the same token. Stop if the event is the same or still
 uncertain. For a distinct event, add `--allow-duplicate "reason"` to that
-entry's pinned append command. Keep the original key and date. The helper
-checks the native acknowledgment and returns `duplicate_reason_sha256`
-for the trimmed UTF-8 reason. Keep the reason with the review. The helper
-never applies it to a batch or carries it into the next command.
+pinned append command. Keep the original keys and dates. A refused batch
+lists every member that looks like another entry, counted from 0 in the
+order of the selection. If one reason holds for all of them, add that list
+as well, such as `--duplicate-members 0-3,7`; each named entry stores the
+reason. Otherwise append the entries one at a time with `--entry-limit 1`.
+The helper checks the native acknowledgment and returns
+`duplicate_reason_sha256` for the trimmed UTF-8 reason. Keep the reason
+with the review. The helper never carries it into the next command.
 
 When the accepted batch has no next group, run
 `readback.source_ledger.compare.argv_prefix` with the same `--book`,

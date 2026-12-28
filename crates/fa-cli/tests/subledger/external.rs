@@ -211,6 +211,122 @@ fn external_feed_batch_posts_all_reviewed_sources_at_one_sequence_or_none() {
     assert_eq!(f.head(), at.to_string());
 }
 
+/// Two deliveries of one feed may post the same amounts on the same day. Each
+/// is known by its reviewed document and has no room for a reason, so an
+/// Agent, who needs one elsewhere, stages them and is told (fa-r8zg.38).
+#[test]
+fn an_agent_stages_equal_deliveries_of_a_feed_and_is_told() {
+    let f = Fixture::new();
+    let deliveries = ["route-1", "route-2", "route-3", "route-4"].map(|key| {
+        let (oid, _) = retain_daily_detail(&f, key);
+        f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
+        format!("D:{oid}")
+    });
+    let feed = |document: &str, key: &str| {
+        [
+            "subledger",
+            "feed",
+            "--document",
+            document,
+            "--date",
+            "2026-03-15",
+            "--key",
+            key,
+        ]
+        .map(str::to_string)
+    };
+    let posted = f.ok(&feed(&deliveries[0], "post-1")
+        .each_ref()
+        .map(String::as_str));
+    let recorded = text(&data(&posted), "vid");
+
+    let token = f.dir.join("feed-agent.tok");
+    let token = token.to_str().unwrap();
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "feed-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--op",
+        "post",
+        "--book-scope",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "post",
+        "--out",
+        token,
+    ]);
+    let as_agent = |args: &[&str], stdin: Option<&str>| {
+        let mut full = vec!["--token", token];
+        full.extend_from_slice(args);
+        let (status, output) = f.run_with(&full, stdin);
+        assert_eq!(status, 0, "args={args:?}\n{output}");
+        let line = json::parse(output.lines().last().unwrap()).unwrap();
+        rows(&line, "warnings")
+            .iter()
+            .map(|warning| warning.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    as_agent(&["draft", "new", "feeds"], None);
+    let single = feed(&deliveries[1], "post-2");
+    let mut single = single.each_ref().map(String::as_str).to_vec();
+    single.extend(["--draft", "feeds"]);
+    let said = as_agent(&single, None);
+    assert!(
+        said.iter().any(|warning| warning.contains(&recorded)),
+        "{said:?}"
+    );
+    // A token session reads no host path, so the batch comes in on stdin.
+    let members = format!(
+        r#"[{{"document":"{}","date":"2026-03-15","key":"post-3"}},{{"document":"{}","date":"2026-03-15","key":"post-4"}}]"#,
+        deliveries[2], deliveries[3],
+    );
+    let said = as_agent(
+        &[
+            "subledger",
+            "feed",
+            "--key",
+            "routes",
+            "--input",
+            "-",
+            "--draft",
+            "feeds",
+        ],
+        Some(&members),
+    );
+    for member in ["member 0 ", "member 1 "] {
+        assert!(
+            said.iter()
+                .any(|warning| warning.starts_with(member) && warning.contains(&recorded)),
+            "{said:?}"
+        );
+    }
+
+    // What cannot be recorded with it is refused before the posting laws are.
+    for more in [
+        r#""allow_duplicate":"Another route""#,
+        r#""document":{"kind":"bill","number":"R-2","party":"V-1"}"#,
+    ] {
+        let intent = f.file(
+            "named-feed.json",
+            &format!(
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"named","external_subledger":"{}",{more}}}"#,
+                deliveries[2],
+            ),
+        );
+        let (exit, refusal) = f.run(&["post", "--intent", &intent]);
+        assert_eq!(exit, 2, "{refusal}");
+        assert!(refusal.contains("which is posted once"), "{refusal}");
+    }
+}
+
 fn scenario_read_cap() -> fa_policy::Capability {
     fa_policy::Capability::embedded(fa_model::principal_vid("owner"), &["read"]).unwrap()
 }

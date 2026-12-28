@@ -427,7 +427,8 @@ pub use lots_certificate::{
 };
 pub use outcome_recovery::{OutcomeRebuild, OutcomeRebuildPreview, PreparedOutcomeRebuild};
 pub use plan_warnings::{
-    PlanDecisionCard, PlanWarning, PlanWarningKind, PlanWarnings, possible_duplicate_refusal,
+    PlanDecisionCard, PlanWarning, PlanWarningKind, PlanWarnings, SimilarMember, member_ranges,
+    possible_duplicate_refusal, similar_members_refusal,
 };
 pub use procedure_certificate::{
     BANK_PROCEDURE_CERTIFICATE_FORMAT, CERTIFIABLE_PROCEDURES, CertifiedProcedure,

@@ -89,7 +89,7 @@ name = "LOOKS_LIKE_REVERSAL"
 owners = ["fa-mcp"]
 exit = "usage"
 cite = "plan §8.2 (a correction names the entry it reverses), §15.4; Appendix D FA-REF-006"
-fix = "to undo the entry, `fa reverse <vid> --reason <name>`; an event of its own, such as money that came back, cites the document that shows it, or states with `--allow-duplicate <reason>` why it is separate"
+fix = "to undo the entry, `fa reverse <vid> --reason <name>`; an event of its own, such as money that came back, cites the document that shows it, or states with `--allow-duplicate <reason>` why it is separate, in a batch with the member's own field `allow_duplicate`"
 
 [[refusal]]
 code = "FA-REF-007"
@@ -1381,7 +1381,7 @@ name = "POSSIBLE_DUPLICATE"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §10.4; fa-d5un (possible duplicate posting within duplicates.same_same_different window requires explicit --allow-duplicate <reason> opt-in)"
-fix = "inspect the cited entry with `fa entry show <vid>`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>`"
+fix = "inspect the cited entry with `fa entry show <vid>`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>`; in a batch, each named member gives its reason in its own field `allow_duplicate`"
 
 [[refusal]]
 code = "FA-REF-214"

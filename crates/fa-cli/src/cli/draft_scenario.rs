@@ -726,25 +726,26 @@ pub(super) fn plan_document_into_draft(
     )?;
     let req = prepare_balancing_request(args, req)?;
     // A similar entry (plan §10.4; fa-d5un) may be recorded, or staged earlier
-    // in this draft.
-    let staged_entries: Vec<fa_model::Entry> = match book.draft_entries(&with_read, name) {
-        Ok(Ok(entries)) => entries,
-        _ => Vec::new(),
+    // in this draft. A caller who may only post does not read the draft, and
+    // the check says that nothing was compared.
+    let staged = match batch_plan::staged_entries(&mut book, &with_read, name) {
+        Ok(staged) => staged,
+        Err(Fail::Refusal(_)) => Vec::new(),
+        Err(other) => return Err(other),
     };
-    let mut staged_peers: Vec<(VId, &fa_model::EntryPayload)> =
-        Vec::with_capacity(staged_entries.len());
-    for entry in &staged_entries {
-        if let Ok(vid) = batch_plan::proposal_vid(&entry.proposal) {
-            staged_peers.push((vid, &entry.proposal));
-        }
-    }
+    let staged: Vec<_> = staged
+        .iter()
+        .map(|(vid, entry)| (*vid, &entry.proposal))
+        .collect();
+    let reason = super::posting::duplicate_reason(args, doc)?;
     super::posting::check_similar_entries(
         out,
         &book,
-        args,
+        reason.as_deref(),
         &req.proposal,
         &with_read,
-        &staged_peers,
+        &staged,
+        false,
     )?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
         usage(

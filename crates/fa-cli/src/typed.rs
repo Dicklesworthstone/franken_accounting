@@ -1150,18 +1150,26 @@ fn post_inventory_invoice(
         let run = book.run_batch_in_scenario(capability, name, batch.clone())??;
         return crate::cli::emit_scenario_batch(&ctx.out, &book, name, &batch, &run);
     }
-    if !args.switch("--dry-run") {
-        // The cost entries follow from the invoice; only it can be a
-        // document entered twice.
-        crate::cli::check_similar_entries(
-            &ctx.out,
-            &book,
-            args,
-            invoice.proposal(),
-            &capability,
-            &[],
-        )?;
-    }
+    // The cost entries follow from the invoice; only it can be a document
+    // entered twice.
+    let reason = crate::cli::duplicate_reason(args, doc)?;
+    let staged = match draft {
+        Some(name) => crate::cli::staged_entries(&mut book, &capability, name)?,
+        None => Vec::new(),
+    };
+    let staged: Vec<_> = staged
+        .iter()
+        .map(|(vid, entry)| (*vid, &entry.proposal))
+        .collect();
+    crate::cli::check_similar_entries(
+        &ctx.out,
+        &book,
+        reason.as_deref(),
+        invoice.proposal(),
+        &capability,
+        &staged,
+        args.switch("--dry-run"),
+    )?;
     let batch = inventory::prepare(&mut book, &capability, draft, &invoice, relief)?;
     let classes = vec!["Original".to_string(); batch.members().len()];
     crate::cli::submit_post_batch(

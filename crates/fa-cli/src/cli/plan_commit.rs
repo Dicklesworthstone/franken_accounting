@@ -1087,6 +1087,7 @@ fn commit_replacement_cmd(
     let already = matches!(replacement, Posted::AlreadyRecorded { .. });
     ctx.out
         .at_write(&book, replacement.recorded_at(), already)?;
+    super::document_claim::note_repeat(&ctx.out, &book, &capability, &replacement)?;
     ctx.out.event("replacement_plan_committed", vec![
         ("reversal", s(format!("{:032x}", reversal.entry_ref().vid.0))),
         ("reversal_digest", s(hex(&reversal.entry_ref().entry_digest))),
@@ -1195,17 +1196,25 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &clock,
         &[plan.proposal()],
     )?;
+    super::posting::warn_of_similar_planned(&ctx.out, &book, &[plan.proposal()], &clock, &[])?;
     let posted = match book.commit_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
             let replanned = match book.replan(&plan, &capability)? {
-                Ok(replanned) => Ok(fresh_post(replanned)?),
+                Ok(replanned) => {
+                    let planned = [replanned.plan.proposal()];
+                    match super::posting::similar_to_replanned(&ctx.out, &book, &planned, &clock)? {
+                        Some(similar) => Err(similar),
+                        None => Ok(fresh_post(replanned)?),
+                    }
+                }
                 Err(replan) => Err(replan),
             };
             return Err(stale_plan(refusal, replanned, &ctx.out, args));
         }
         Err(refusal) => return Err(refusal.into()),
     };
+    super::document_claim::note_repeat(&ctx.out, &book, &capability, &posted)?;
     let (entry_ref, recorded_at, period, already_recorded) = match posted {
         Posted::Committed {
             entry_ref,
@@ -1321,8 +1330,10 @@ pub(super) fn fresh_batch(
 /// A stale plan's PlanInvalidated (plan §10.4, fa-we7): the refusal names
 /// what changed and carries a fresh plan of the same intent at the current
 /// head in its `detail`, never committed here. When the intent can no
-/// longer be planned (the period closed, its key recorded meanwhile), the
-/// detail carries that refusal instead.
+/// longer be planned (the period closed, its key recorded meanwhile), or an
+/// Agent has to say first why its entry is separate from a recorded one
+/// ([`super::posting::similar_to_replanned`]), the detail carries that
+/// refusal instead.
 pub(super) fn stale_plan(
     mut refusal: Refusal,
     replanned: Result<(Vec<&'static str>, FreshPlan), Refusal>,

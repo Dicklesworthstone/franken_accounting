@@ -14,9 +14,10 @@
 //! - `PossibleDuplicate`: a live posting entry with the same legs (account,
 //!   side, unit, amount and dimensions, so the same parties) effective at
 //!   most `window_days` days away, `duplicates.same_same_different`'s
-//!   registered default. Each such entry is cited. Reading other entries
-//!   needs a capability that reads the whole book; without one, this check
-//!   does not run and is reported as unchecked.
+//!   registered default. Each such entry is cited. An entry that is reversed,
+//!   in the book or beside the planned one, does not count. Reading other
+//!   entries needs a capability that reads the whole book; without one, this
+//!   check does not run and is reported as unchecked.
 //! - `CutoffDrift`: the entry's document date lies outside the period its
 //!   effective date posts to. The plan's `cutoff_tolerance_days` has no
 //!   registered value, so a drift within one period is not judged.
@@ -35,9 +36,14 @@ use asupersync::fs::Vfs;
 use fa_intents::PostPlan;
 use fa_journal::genesis::BookContext;
 use fa_journal::refusal::{Refusal, code, exit};
+use fa_journal::rows::{proposal_vid, reversal_vid};
 use fa_journal::{KernelError, PeriodRow};
+use fa_model::entry::{
+    ASSET_CHARGE_EXTENSION, ASSET_DISPOSAL_EXTENSION, ASSET_IMPAIRMENT_EXTENSION,
+    EXTERNAL_SUBLEDGER_EXTENSION, LOT_DISPOSAL_EXTENSION,
+};
 use fa_model::symbols::{label, relation};
-use fa_model::{EntryClass, EntryPayload, LegPayload, SupersessionKind};
+use fa_model::{EntryClass, EntryOrigin, EntryPayload, LegPayload, SupersessionKind};
 use fa_money::{Amount, Side};
 use fa_policy::{Capability, DecisionCard, Reach, decide_lantern_threshold};
 use fa_time::{DateDay, PeriodState};
@@ -112,23 +118,22 @@ pub struct PlanWarnings {
 /// Agent-operator posting triggers `PossibleDuplicate` without an explicit
 /// `--allow-duplicate <reason>` opt-in (plan §10.4; bead fa-d5un).
 #[must_use]
-pub fn possible_duplicate_refusal(warning: &PlanWarning) -> Refusal {
-    let first_vid = warning
-        .entries
-        .first()
-        .map_or_else(|| "<vid>".to_string(), |v| format!("{:032x}", v.0));
+pub fn possible_duplicate_refusal(similar: &SimilarMember) -> Refusal {
+    let nearest = similar
+        .nearest
+        .map_or_else(|| "<vid>".to_string(), |vid| format!("{:032x}", vid.0));
     Refusal::new(
         code::POSSIBLE_DUPLICATE,
         exit::REFUSAL,
         format!(
             "possible duplicate entry detected without --allow-duplicate: {}",
-            warning.message
+            similar.message
         ),
         "plan §10.4; fa-d5un (possible duplicate posting requires explicit --allow-duplicate <reason> opt-in)",
         // No posting command here: a command that a fix names is offered to
         // agents as their next call.
         format!(
-            "inspect the cited entry with `fa entry show {first_vid}`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>` (over MCP, the field `allow_duplicate`)"
+            "inspect the cited entry with `fa entry show {nearest}`; if this records the same event, reuse its idempotency key; if it is a distinct event, repeat this command with `--allow-duplicate <reason>` (over MCP, the field `allow_duplicate`)"
         ),
     )
 }
@@ -231,19 +236,71 @@ fn plan_period<V: Vfs + Clone>(
         .map_err(BookError::from)
 }
 
-/// Whether `vid` is still in force at `at`: no standing Reversal reverses
-/// it. A reversed reversal restores its target, as the kernel judges it; a
-/// Replacement's target is reversed by the pair's Reversal.
-fn in_force<V: Vfs + Clone>(db: &Database<V>, vid: VId, at: CommitSeq) -> Result<bool, BookError> {
-    in_force_on(db, vid, at, &mut BTreeSet::new())
+/// What the reversals among entries that are about to be posted reverse.
+#[derive(Default)]
+struct PlannedReversals(BTreeSet<VId>);
+
+impl PlannedReversals {
+    /// Those among `entries` that are not recorded at `at` yet.
+    fn among<'a, V: Vfs + Clone>(
+        db: &Database<V>,
+        entries: impl IntoIterator<Item = &'a EntryPayload>,
+        at: CommitSeq,
+    ) -> Result<Self, BookError> {
+        let mut targets = BTreeSet::new();
+        for entry in entries {
+            if entry.class != EntryClass::REVERSAL {
+                continue;
+            }
+            for link in &entry.supersession {
+                if link.kind == SupersessionKind::Reverses
+                    && fa_journal::post::read_entry_at(db, reversal_vid(link.target.vid), at)?
+                        .is_none()
+                {
+                    targets.insert(link.target.vid);
+                }
+            }
+        }
+        Ok(Self(targets))
+    }
+
+    /// Whether they undo the entry `vid`. A reversal that is itself reversed
+    /// undoes nothing. Its vid follows from its target, so the chain is
+    /// followed in whatever order the entries come.
+    fn undo(&self, vid: VId) -> bool {
+        let mut undone = false;
+        let mut link = vid;
+        while self.0.contains(&link) {
+            undone = !undone;
+            link = reversal_vid(link);
+        }
+        undone
+    }
+}
+
+/// Whether `vid` is still in force at `at`, once `planned` are posted: no
+/// standing Reversal reverses it. A reversed reversal restores its target, as
+/// the kernel judges it; a Replacement's target is reversed by the pair's
+/// Reversal.
+fn in_force<V: Vfs + Clone>(
+    db: &Database<V>,
+    vid: VId,
+    at: CommitSeq,
+    planned: &PlannedReversals,
+) -> Result<bool, BookError> {
+    in_force_on(db, vid, at, planned, &mut BTreeSet::new())
 }
 
 fn in_force_on<V: Vfs + Clone>(
     db: &Database<V>,
     vid: VId,
     at: CommitSeq,
+    planned: &PlannedReversals,
     path: &mut BTreeSet<VId>,
 ) -> Result<bool, BookError> {
+    if planned.undo(vid) {
+        return Ok(false);
+    }
     if !path.insert(vid) {
         return Err(corrupt("a supersession lineage cycles"));
     }
@@ -260,7 +317,7 @@ fn in_force_on<V: Vfs + Clone>(
                 .supersession
                 .iter()
                 .any(|link| link.target.vid == vid && link.kind == SupersessionKind::Reverses);
-        if reverses && in_force_on(db, superseder, at, path)? {
+        if reverses && in_force_on(db, superseder, at, planned, path)? {
             path.remove(&vid);
             return Ok(false);
         }
@@ -273,36 +330,156 @@ fn day_distance(lhs: DateDay, rhs: DateDay) -> u32 {
     lhs.0.abs_diff(rhs.0)
 }
 
-fn possible_duplicates<V: Vfs + Clone>(
+/// How many days apart two entries with the same legs may be and still look
+/// like one event entered twice.
+fn duplicate_window() -> Result<u32, BookError> {
+    Ok(fa_lantern::Params::defaults("duplicates.same_same_different")?.get_u32("window_days")?)
+}
+
+/// Whether an entry with a planned one's legs could be the same event entered
+/// before: it posts, and undoes nothing.
+fn could_be_entered_twice(entry: &EntryPayload) -> bool {
+    !entry.legs.is_empty() && !matches!(entry.class, EntryClass::REVERSAL | EntryClass::PENDING)
+}
+
+fn carries(entry: &EntryPayload, tag: u16) -> bool {
+    entry.extensions.iter().any(|(carried, _)| *carried == tag)
+}
+
+/// Whether `entry` has room for the reason why it is separate. The laws that
+/// derive an entry whole from its source (an external feed, a lot disposal,
+/// an asset charge, disposal or impairment) admit nothing beside their own
+/// record, and a posting rule computes what its entry says of its document.
+/// Asking for a reason would leave no way to post such an entry.
+fn has_room_for_a_reason(entry: &EntryPayload) -> bool {
+    !matches!(entry.origin, EntryOrigin::Rule { .. })
+        && ![
+            EXTERNAL_SUBLEDGER_EXTENSION,
+            LOT_DISPOSAL_EXTENSION,
+            ASSET_CHARGE_EXTENSION,
+            ASSET_DISPOSAL_EXTENSION,
+            ASSET_IMPAIRMENT_EXTENSION,
+        ]
+        .into_iter()
+        .any(|tag| carries(entry, tag))
+}
+
+/// What an entry says about the number of its document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumberSaid {
+    Given,
+    DeclaredNone,
+    /// It posts one batch of an external feed, which is posted once.
+    FeedBatch,
+    Nothing,
+}
+
+impl NumberSaid {
+    fn by(entry: &EntryPayload) -> Result<Self, KernelError> {
+        use fa_model::DocumentIdentity::{Numbered, Unnumbered};
+        if carries(entry, EXTERNAL_SUBLEDGER_EXTENSION) {
+            return Ok(Self::FeedBatch);
+        }
+        Ok(match entry.document_claim()?.map(|claim| claim.identity) {
+            Some(Numbered { .. }) => Self::Given,
+            Some(Unnumbered { .. }) => Self::DeclaredNone,
+            _ => Self::Nothing,
+        })
+    }
+
+    /// Whether two similar entries are told apart by what they say of their
+    /// documents. Two numbers do that, and the claim law judges them; so do
+    /// two batches of a feed. Two entries that say nothing of a document leave
+    /// the question to the warning. One number against none, or a document
+    /// declared to have none, does not.
+    fn tells_apart(self, other: Self) -> bool {
+        self == other && self != Self::DeclaredNone
+    }
+}
+
+/// Where an entry with a planned one's legs stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Recorded in the book, or staged in the draft the entries go to.
+    Entry(VId),
+    /// Earlier in the batch that is about to be posted.
+    Member(usize),
+}
+
+/// An entry that posts the same legs as a planned one.
+struct Twin {
+    place: Place,
+    on: DateDay,
+    principal: VId,
+    key: Vec<u8>,
+    number: NumberSaid,
+}
+
+impl Twin {
+    fn new(place: Place, entry: &EntryPayload) -> Result<Self, BookError> {
+        Ok(Self {
+            place,
+            on: entry.effective_date,
+            principal: entry.principal_ref,
+            key: entry.idempotency_key.clone(),
+            number: NumberSaid::by(entry)?,
+        })
+    }
+
+    /// How many days it is from `planned`, when it can be the same event:
+    /// near enough, no entry `planned` corrects, and not `planned` itself.
+    fn distance(&self, planned: &EntryPayload, window: u32) -> Option<u32> {
+        let days = day_distance(self.on, planned.effective_date);
+        let corrected = planned
+            .supersession
+            .iter()
+            .any(|link| self.place == Place::Entry(link.target.vid));
+        let itself = self.principal == planned.principal_ref && self.key == planned.idempotency_key;
+        (days <= window && !corrected && !itself).then_some(days)
+    }
+}
+
+/// The live entries with the legs of any of `planned`, by those legs: those
+/// recorded at `at` within `window` days of one, and those of `staged` that
+/// are not recorded yet. What `reversals` undo is not live. The periods near
+/// them are read once, however many entries are planned.
+fn live_twins<V: Vfs + Clone>(
     db: &Database<V>,
-    proposal: &EntryPayload,
+    planned: &[&EntryPayload],
+    staged: &[(VId, &EntryPayload)],
+    reversals: &PlannedReversals,
     periods: &[PeriodRow],
+    window: u32,
     at: CommitSeq,
-) -> Result<Option<PlanWarning>, BookError> {
-    let window =
-        fa_lantern::Params::defaults("duplicates.same_same_different")?.get_u32("window_days")?;
-    let window_i32 = i32::try_from(window).unwrap_or(i32::MAX);
-    let date = proposal.effective_date;
-    let (from, through) = (
-        date.0.saturating_sub(window_i32),
-        date.0.saturating_add(window_i32),
-    );
-    let planned = leg_keys(&proposal.legs);
-    let own: BTreeSet<VId> = proposal.supersession.iter().map(|s| s.target.vid).collect();
-    let mut cited = BTreeSet::new();
+) -> Result<BTreeMap<Vec<LegKey>, Vec<Twin>>, BookError> {
+    let days = i32::try_from(window).unwrap_or(i32::MAX);
+    let near = |period: &PeriodRow| {
+        planned.iter().any(|entry| {
+            let date = entry.effective_date.0;
+            period.start.0 <= date.saturating_add(days) && period.end.0 > date.saturating_sub(days)
+        })
+    };
+    // By legs: the days on which they are planned, and the entries found.
+    let mut wanted: BTreeMap<Vec<LegKey>, (BTreeSet<DateDay>, Vec<Twin>)> = BTreeMap::new();
+    for entry in planned {
+        let (dates, _) = wanted.entry(leg_keys(&entry.legs)).or_default();
+        dates.insert(entry.effective_date);
+    }
+    for &(vid, entry) in staged {
+        if could_be_entered_twice(entry)
+            && !reversals.undo(vid)
+            && let Some((_, found)) = wanted.get_mut(&leg_keys(&entry.legs))
+            && fa_journal::post::read_entry_at(db, vid, at)?.is_none()
+        {
+            found.push(Twin::new(Place::Entry(vid), entry)?);
+        }
+    }
     let mut runs = BTreeMap::new();
-    let mut nearest: Option<(u32, DateDay)> = None;
-    for period in periods
-        .iter()
-        .filter(|p| p.start.0 <= through && p.end.0 > from)
-    {
+    for period in periods.iter().filter(|period| near(period)) {
         for vid in db
             .in_neighbours_at(period.vid, relation::IN_PERIOD, at)
             .map_err(KernelError::from)?
         {
-            if own.contains(&vid) || cited.contains(&vid) {
-                continue;
-            }
             // A period's IN_PERIOD in-neighbours are its entries and its
             // materialized register cells; only entries are candidates.
             let is_entry = db
@@ -315,40 +492,99 @@ fn possible_duplicates<V: Vfs + Clone>(
             let Some((entry, _)) = fa_journal::post::read_entry_at(db, vid, at)? else {
                 continue;
             };
-            if !fa_journal::migration::visible_at(db, &entry, at, &mut runs)? {
+            if !could_be_entered_twice(&entry.proposal) {
                 continue;
             }
-            let candidate = &entry.proposal;
-            let distance = day_distance(candidate.effective_date, date);
-            if candidate.legs.is_empty()
-                || matches!(candidate.class, EntryClass::REVERSAL | EntryClass::PENDING)
-                || (candidate.principal_ref == proposal.principal_ref
-                    && candidate.idempotency_key == proposal.idempotency_key)
-                || distance > window
-                || leg_keys(&candidate.legs) != planned
-                || !in_force(db, vid, at)?
+            let Some((dates, found)) = wanted.get_mut(&leg_keys(&entry.proposal.legs)) else {
+                continue;
+            };
+            // Shops post the same legs all year: ask for the day before
+            // following what reversed the entry.
+            let on = entry.proposal.effective_date.0;
+            let first = DateDay(on.saturating_sub(days));
+            let last = DateDay(on.saturating_add(days));
+            if dates.range(first..=last).next().is_some()
+                && fa_journal::migration::visible_at(db, &entry, at, &mut runs)?
+                && in_force(db, vid, at, reversals)?
             {
-                continue;
-            }
-            cited.insert(vid);
-            if nearest.is_none_or(|(d, _)| distance < d) {
-                nearest = Some((distance, candidate.effective_date));
+                found.push(Twin::new(Place::Entry(vid), &entry.proposal)?);
             }
         }
     }
-    let Some((_, on)) = nearest else {
+    Ok(wanted
+        .into_iter()
+        .map(|(legs, (_, found))| (legs, found))
+        .collect())
+}
+
+/// How many similar entries a warning names. The count is always complete; a
+/// shop that sells the same coffee all day has thousands.
+const NAMED_TWINS: usize = 5;
+
+/// `count` similar entries in words. `nearest` holds the first of them, by
+/// distance in days.
+fn named_twins(
+    count: usize,
+    nearest: &BTreeSet<(u32, DateDay, VId)>,
+    any_staged: bool,
+    window: u32,
+) -> Option<String> {
+    let &(_, on, _) = nearest.first()?;
+    let named: Vec<String> = nearest
+        .iter()
+        .take(NAMED_TWINS)
+        .map(|(_, _, vid)| format!("{:032x}", vid.0))
+        .collect();
+    let more = match count.saturating_sub(named.len()) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "{count} {} entr{} with the same legs and parties, effective within {window} days (nearest {}): {}{more}",
+        if any_staged {
+            "recorded or staged"
+        } else {
+            "recorded"
+        },
+        if count == 1 { "y" } else { "ies" },
+        on.render(),
+        named.join(", "),
+    ))
+}
+
+/// The dry run's `PossibleDuplicate` for `proposal`: the live entries recorded
+/// at `at`, or planned beside it (`peers`), that post the same legs near its
+/// date. An entry that a peer reverses again is no duplicate of anything.
+fn possible_duplicates<V: Vfs + Clone>(
+    db: &Database<V>,
+    proposal: &EntryPayload,
+    periods: &[PeriodRow],
+    at: CommitSeq,
+    peers: &[(VId, &EntryPayload)],
+) -> Result<Option<PlanWarning>, BookError> {
+    let reversals = PlannedReversals::among(db, peers.iter().map(|(_, peer)| *peer), at)?;
+    if proposal_vid(proposal).is_some_and(|own| reversals.undo(own)) {
+        return Ok(None);
+    }
+    let window = duplicate_window()?;
+    let similar: BTreeSet<(u32, DateDay, VId)> =
+        live_twins(db, &[proposal], peers, &reversals, periods, window, at)?
+            .into_values()
+            .flatten()
+            .filter_map(|twin| match twin.place {
+                Place::Entry(vid) => Some((twin.distance(proposal, window)?, twin.on, vid)),
+                Place::Member(_) => None,
+            })
+            .collect();
+    let Some(said) = named_twins(similar.len(), &similar, !peers.is_empty(), window) else {
         return Ok(None);
     };
-    let entries: Vec<VId> = cited.into_iter().collect();
-    let named: Vec<String> = entries.iter().map(|v| format!("{:032x}", v.0)).collect();
+    let mut entries: Vec<VId> = similar.into_iter().map(|(_, _, vid)| vid).collect();
+    entries.sort_unstable();
     Ok(Some(PlanWarning {
         kind: PlanWarningKind::PossibleDuplicate,
         message: format!(
-            "{} recorded entr{} with the same legs and parties, effective within {window} days (nearest {}): {}; if this records the same event, do not post it again (fa entry show <vid>)",
-            entries.len(),
-            if entries.len() == 1 { "y" } else { "ies" },
-            on.render(),
-            named.join(", "),
+            "{said}; if this records the same event, do not post it again (fa entry show <vid>)"
         ),
         legs: Vec::new(),
         entries,
@@ -445,7 +681,7 @@ fn unusual_accounts<V: Vfs + Clone>(
                     || matches!(candidate.class, EntryClass::REVERSAL | EntryClass::PENDING)
                     || (candidate.principal_ref == proposal.principal_ref
                         && candidate.idempotency_key == proposal.idempotency_key)
-                    || !in_force(db, evid, at)?
+                    || !in_force(db, evid, at, &PlannedReversals::default())?
                 {
                     continue;
                 }
@@ -496,87 +732,173 @@ fn unusual_accounts<V: Vfs + Clone>(
     Ok((warning, unchecked_reason, max_prep_count, min_acct_entries))
 }
 
-/// Evaluate `PossibleDuplicate` for an arbitrary `proposal` against recorded
-/// trunk entries (and optional staged peer entries, such as earlier draft
-/// members) within `duplicates.same_same_different`'s registered `window_days`.
-fn possible_duplicates_with_peers<V: Vfs + Clone>(
-    db: &Database<V>,
-    proposal: &EntryPayload,
-    periods: &[PeriodRow],
-    at: CommitSeq,
-    extra_peers: &[(VId, &EntryPayload)],
-) -> Result<(Option<PlanWarning>, u32), BookError> {
-    let window =
-        fa_lantern::Params::defaults("duplicates.same_same_different")?.get_u32("window_days")?;
-    let mut warning = possible_duplicates(db, proposal, periods, at)?;
-    if extra_peers.is_empty() {
-        return Ok((warning, window));
-    }
-    let planned = leg_keys(&proposal.legs);
-    let date = proposal.effective_date;
-    let mut cited: BTreeSet<VId> = warning
-        .as_ref()
-        .map(|w| w.entries.iter().copied().collect())
-        .unwrap_or_default();
-    let mut nearest: Option<(u32, DateDay)> = None;
-    for &(peer_vid, peer) in extra_peers {
-        let distance = day_distance(peer.effective_date, date);
-        if peer.legs.is_empty()
-            || matches!(peer.class, EntryClass::REVERSAL | EntryClass::PENDING)
-            || (peer.principal_ref == proposal.principal_ref
-                && peer.idempotency_key == proposal.idempotency_key)
-            || distance > window
-            || leg_keys(&peer.legs) != planned
-        {
-            continue;
+/// An entry to be posted, alone or as a member of a batch, that looks like
+/// one that is recorded, staged in the same draft, or earlier in the batch
+/// (plan §10.4; beads fa-d5un and fa-r8zg.38).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimilarMember {
+    /// Its place in the batch, from 0.
+    pub member: usize,
+    /// The recorded or staged entry nearest to it in time.
+    pub nearest: Option<VId>,
+    /// The latest earlier member with the same legs and parties.
+    pub earlier: Option<usize>,
+    /// Whether the entry has room to say why it is separate. One that its
+    /// source determines whole, such as a batch of an external feed, has none.
+    pub can_give_a_reason: bool,
+    /// Whether it needs a reason whoever posts it: both name a party, and a
+    /// document number cannot tell them apart, because one has none.
+    pub needs_reason: bool,
+    /// What it looks like, in words.
+    pub message: String,
+}
+
+impl SimilarMember {
+    /// What `planned` looks like among `twins`, the entries with its legs.
+    fn of(
+        member: usize,
+        planned: &EntryPayload,
+        twins: &[Twin],
+        any_staged: bool,
+        window: u32,
+    ) -> Result<Option<Self>, BookError> {
+        let mut nearest = BTreeSet::new();
+        let (mut entries, mut members) = (0_usize, 0_usize);
+        let mut earlier = None;
+        let mut told_apart = true;
+        let number = NumberSaid::by(planned)?;
+        for twin in twins {
+            let Some(distance) = twin.distance(planned, window) else {
+                continue;
+            };
+            told_apart &= number.tells_apart(twin.number);
+            match twin.place {
+                Place::Entry(vid) => {
+                    entries += 1;
+                    nearest.insert((distance, twin.on, vid));
+                    if nearest.len() > NAMED_TWINS {
+                        nearest.pop_last();
+                    }
+                }
+                Place::Member(index) => {
+                    members += 1;
+                    earlier = Some((index, twin.on));
+                }
+            }
         }
-        cited.insert(peer_vid);
-        if nearest.is_none_or(|(d, _)| distance < d) {
-            nearest = Some((distance, peer.effective_date));
-        }
-    }
-    if warning.is_none()
-        && let Some((_, on)) = nearest
-    {
-        let entries: Vec<VId> = cited.into_iter().collect();
-        let named: Vec<String> = entries.iter().map(|v| format!("{:032x}", v.0)).collect();
-        warning = Some(PlanWarning {
-            kind: PlanWarningKind::PossibleDuplicate,
-            message: format!(
-                "{} staged/recorded entr{} with the same legs and parties, effective within {window} days (nearest {}): {}; if this records the same event, do not post it again (fa entry show <vid>)",
-                entries.len(),
-                if entries.len() == 1 { "y" } else { "ies" },
+        let mut said: Vec<String> = named_twins(entries, &nearest, any_staged, window)
+            .into_iter()
+            .collect();
+        if let Some((index, on)) = earlier {
+            said.push(format!(
+                "member {index} of this batch, effective {}, has the same legs and parties{}",
                 on.render(),
-                named.join(", "),
-            ),
-            legs: Vec::new(),
-            entries,
-        });
-    } else if let Some(existing) = warning.as_mut() {
-        existing.entries = cited.into_iter().collect();
+                match members {
+                    1 => String::new(),
+                    more => format!(", and so do {} earlier ones", more - 1),
+                },
+            ));
+        }
+        let can_give_a_reason = has_room_for_a_reason(planned);
+        Ok((!said.is_empty()).then(|| Self {
+            member,
+            nearest: nearest.first().map(|(_, _, vid)| *vid),
+            earlier: earlier.map(|(index, _)| index),
+            can_give_a_reason,
+            needs_reason: can_give_a_reason && !told_apart && names_a_party(planned),
+            message: said.join("; "),
+        }))
     }
-    Ok((warning, window))
+}
+
+/// Ascending `members` of a batch, with runs drawn together: `0-3, 7`.
+#[must_use]
+pub fn member_ranges(members: impl IntoIterator<Item = usize>) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for member in members {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == member => *last = member,
+            _ => runs.push((member, member)),
+        }
+    }
+    let named: Vec<String> = runs
+        .into_iter()
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        })
+        .collect();
+    named.join(", ")
+}
+
+/// `FA-REF-213` for a batch whose members `first` and `others` look like other
+/// entries and give no reason. All of them are named, so that one corrected
+/// batch answers for all.
+#[must_use]
+pub fn similar_members_refusal(first: &SimilarMember, others: &[&SimilarMember]) -> Refusal {
+    let named =
+        member_ranges(std::iter::once(first.member).chain(others.iter().map(|other| other.member)));
+    let compare = first.nearest.map_or_else(
+        || "compare it with the earlier member".to_string(),
+        |vid| {
+            format!(
+                "inspect the cited entry with `fa entry show {:032x}`",
+                vid.0
+            )
+        },
+    );
+    Refusal::new(
+        code::POSSIBLE_DUPLICATE,
+        exit::REFUSAL,
+        format!(
+            "possible duplicates in the batch without a reason: member {named}. Member {}: {}",
+            first.member, first.message,
+        ),
+        "plan §10.4; fa-r8zg.38 (an entry that looks like another one says why it is separate)",
+        // No posting command here: a command that a fix names is offered to
+        // agents as their next call.
+        format!(
+            "{compare}; leave out each member that records the same event; give every other named member the field `allow_duplicate` with the reason why it is separate, and send the batch again with the same keys"
+        ),
+    )
+    .at("member", first.member)
+}
+
+fn names_a_party(entry: &EntryPayload) -> bool {
+    entry.legs.iter().any(|leg| {
+        leg.dimension_set
+            .iter()
+            .any(|(dimension, _)| *dimension == fa_model::PARTY_DIMENSION)
+    })
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
-    /// Check whether `proposal` matches an existing live entry (or staged draft
-    /// peer) under `duplicates.same_same_different` at `at` (defaults to head),
-    /// gated on current non-revoked whole-book read authority (Doctrine 8).
-    pub fn possible_duplicate_warning(
+    /// The entries among `members`, a batch or a single entry about to be
+    /// posted, that look like one recorded in the book, staged in the draft
+    /// they go to (`staged`), or earlier in the batch, under
+    /// `duplicates.same_same_different`. `None` when `capability` may not read
+    /// the whole book now, so that nothing was compared (doctrine 8).
+    ///
+    /// A member that is already recorded or staged is a repeated command and
+    /// only finds itself. What a member or a staged entry reverses is neither
+    /// judged nor found, unless that reversal is reversed too.
+    pub fn similar_members(
         &self,
         cx: &PurposeContexts,
-        proposal: &EntryPayload,
+        members: &[&EntryPayload],
         capability: &Capability,
-        at: Option<CommitSeq>,
-        extra_peers: &[(VId, &EntryPayload)],
-    ) -> Result<Option<PlanWarning>, BookError> {
-        if !judged(proposal.class) {
-            return Ok(None);
-        }
-        let reads_book =
-            fa_policy::admit_read(capability, proposal.principal_ref, proposal.book_id)
-                .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
-                .is_ok();
+        staged: &[(VId, &EntryPayload)],
+    ) -> Result<Option<Vec<SimilarMember>>, BookError> {
+        // The members of a batch share one principal and one book.
+        let Some(first) = members.iter().find(|member| judged(member.class)) else {
+            return Ok(Some(Vec::new()));
+        };
+        let reads_book = fa_policy::admit_read(capability, first.principal_ref, first.book_id)
+            .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+            .is_ok();
         if !reads_book {
             return Ok(None);
         }
@@ -587,11 +909,47 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if !current_reader {
                 return Ok(None);
             }
-            let seq = at.unwrap_or(head);
+            let held: BTreeSet<VId> = staged.iter().map(|(vid, _)| *vid).collect();
+            let peers = staged.iter().map(|(_, entry)| *entry);
+            let reversals =
+                PlannedReversals::among(db, members.iter().copied().chain(peers), head)?;
+            let mut fresh = Vec::with_capacity(members.len());
+            for member in members {
+                fresh.push(match proposal_vid(member) {
+                    Some(own) if could_be_entered_twice(member) => {
+                        !held.contains(&own)
+                            && !reversals.undo(own)
+                            && fa_journal::post::read_entry_at(db, own, head)?.is_none()
+                    }
+                    _ => false,
+                });
+            }
+            let planned: Vec<&EntryPayload> = members
+                .iter()
+                .zip(&fresh)
+                .filter_map(|(member, fresh)| (*fresh && judged(member.class)).then_some(*member))
+                .collect();
+            if planned.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let window = duplicate_window()?;
             let periods = fa_journal::genesis::list_periods(db)?;
-            let (warning, _) =
-                possible_duplicates_with_peers(db, proposal, &periods, seq, extra_peers)?;
-            Ok(warning)
+            let mut twins = live_twins(db, &planned, staged, &reversals, &periods, window, head)?;
+            let mut similar = Vec::new();
+            for (index, (member, fresh)) in members.iter().zip(fresh).enumerate() {
+                if !fresh {
+                    continue;
+                }
+                let Some(found) = twins.get_mut(&leg_keys(&member.legs)) else {
+                    continue;
+                };
+                if judged(member.class) {
+                    let any_staged = !staged.is_empty();
+                    similar.extend(SimilarMember::of(index, member, found, any_staged, window)?);
+                }
+                found.push(Twin::new(Place::Member(index), member)?);
+            }
+            Ok(Some(similar))
         })
     }
 
@@ -717,9 +1075,13 @@ pub(crate) fn proposal_warnings<V: Vfs + Clone>(
         false
     };
     if current_reader {
-        let (duplicate, _) =
-            possible_duplicates_with_peers(db, proposal, &periods, at, subject.peers)?;
-        out.warnings.extend(duplicate);
+        out.warnings.extend(possible_duplicates(
+            db,
+            proposal,
+            &periods,
+            at,
+            subject.peers,
+        )?);
         let (unusual_warn, unusual_unchecked, _, _) = unusual_accounts(db, proposal, at)?;
         out.warnings.extend(unusual_warn);
         if let Some(reason) = unusual_unchecked {
@@ -769,7 +1131,7 @@ mod tests {
     use asupersync::runtime::RuntimeBuilder;
     use fa_intents::PostIntent;
     use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, RevocationRequest, UnitPolicy};
-    use fa_model::{AccountType, EntryOrigin, Id128, Oid, account_vid};
+    use fa_model::{AccountType, Id128, Oid, account_vid};
     use fa_money::UnitRegistry;
     use fa_time::{FiscalCalendar, PeriodTransition};
     use fgdb::MemVfs;
@@ -909,6 +1271,7 @@ mod tests {
         };
         let first_proposal = make_proposal(b"pw-first");
         let second_proposal = make_proposal(b"pw-second");
+        let batch = [&b"pw-first"[..], b"pw-second", b"pw-third"].map(&make_proposal);
         let posted = runtime
             .block_on(book.post(
                 &cx,
@@ -940,8 +1303,120 @@ mod tests {
         );
         assert!(warned.unchecked.is_empty());
 
+        // A batch: the recorded member only finds itself, and a later member
+        // sees the earlier ones as well (fa-r8zg.38).
+        let vid = posted.entry_ref().vid;
+        let members = batch.each_ref();
+        let similar = |members: &[&EntryPayload], staged: &[(VId, &EntryPayload)]| {
+            book.similar_members(&cx, members, &reader, staged)
+                .unwrap()
+                .expect("the whole book is readable")
+        };
+        let found = |similar: Vec<SimilarMember>| -> Vec<(usize, Option<VId>, Option<usize>)> {
+            assert!(
+                similar
+                    .iter()
+                    .all(|found| found.can_give_a_reason && !found.needs_reason)
+            );
+            similar
+                .iter()
+                .map(|found| (found.member, found.nearest, found.earlier))
+                .collect()
+        };
+        assert_eq!(
+            found(similar(&members, &[])),
+            [(1, Some(vid), None), (2, Some(vid), Some(1))]
+        );
+        // What the draft already holds is a repeated command, and a twin.
+        let second = proposal_vid(&batch[1]).unwrap();
+        let beside = similar(&members, &[(second, &batch[1])]);
+        assert!(
+            beside[0]
+                .message
+                .starts_with("2 recorded or staged entries")
+        );
+        assert_eq!(beside.len(), 1);
+        assert_eq!((beside[0].member, beside[0].earlier), (2, None));
+        // A staged entry that is recorded by now counts once.
+        let beside = similar(&members[1..2], &[(vid, &batch[0])]);
+        assert!(beside[0].message.starts_with("1 recorded or staged entry"));
+
+        // What is reversed beside it is no twin, wherever the reversal stands:
+        // in the batch, or staged in the draft that a single entry goes to.
+        let reversing = |target: VId| {
+            let mut undo = batch[0].clone();
+            undo.idempotency_key = format!("pw-undo-{target:?}").into_bytes();
+            undo.class = EntryClass::REVERSAL;
+            undo.supersession = vec![fa_model::Supersession {
+                target: fa_model::EntryRef {
+                    vid: target,
+                    ..posted.entry_ref()
+                },
+                kind: SupersessionKind::Reverses,
+                reason_code: 1,
+            }];
+            undo
+        };
+        let undo = reversing(vid);
+        assert_eq!(
+            found(similar(&[&undo, &batch[1], &batch[2]], &[])),
+            [(2, None, Some(1))]
+        );
+        assert!(similar(&members[1..2], &[(reversal_vid(vid), &undo)]).is_empty());
+        // That reversal reversed again restores the entry, whichever comes
+        // first in the list.
+        let redo = reversing(reversal_vid(vid));
+        for members in [[&undo, &redo, &batch[1]], [&redo, &undo, &batch[1]]] {
+            assert_eq!(found(similar(&members, &[])), [(2, Some(vid), None)]);
+        }
+        // A member that the batch itself reverses is neither judged nor found.
+        let undo_second = reversing(second);
+        assert_eq!(
+            found(similar(&[&batch[1], &undo_second, &batch[2]], &[])),
+            [(2, Some(vid), None)]
+        );
+
+        // Two batches of an external feed are told apart, and have no room for
+        // a reason; an ordinary entry beside them that names the party has,
+        // and needs one. What a posting rule derives has no room either.
+        let for_party = |key: &[u8]| {
+            let mut entry = batch[0].clone();
+            entry.idempotency_key = key.to_vec();
+            for leg in &mut entry.legs {
+                leg.dimension_set = vec![(fa_model::PARTY_DIMENSION, VId(7))];
+            }
+            entry
+        };
+        let feed = |key: &[u8]| {
+            let mut entry = for_party(key);
+            entry.extensions = vec![(EXTERNAL_SUBLEDGER_EXTENSION, vec![1])];
+            entry
+        };
+        let (monday, tuesday) = (feed(b"pw-monday"), feed(b"pw-tuesday"));
+        let by_hand = for_party(b"pw-by-hand");
+        let mut by_rule = for_party(b"pw-by-rule");
+        by_rule.origin = EntryOrigin::Rule {
+            rule_version_oid: Oid([55; 32]),
+            event_ref: VId(8),
+            inputs_digest: [56; 32],
+        };
+        let reasons: Vec<_> = similar(&[&monday, &by_hand, &tuesday, &by_rule], &[])
+            .iter()
+            .map(|found| (found.member, found.can_give_a_reason, found.needs_reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [(1, true, true), (2, false, false), (3, false, false)]
+        );
+        assert!(NumberSaid::FeedBatch.tells_apart(NumberSaid::FeedBatch));
+
         // Expired capability must NOT read other entries to emit PossibleDuplicate.
         let expired = reader.clone().expiring_at(head);
+        // The caller is told that nothing was compared, not that nothing is alike.
+        assert_eq!(
+            book.similar_members(&cx, &members, &expired, &[]).unwrap(),
+            None
+        );
         let warned_expired = book.plan_warnings(&cx, &plan, &expired).unwrap();
         assert!(
             !warned_expired
@@ -1179,11 +1654,16 @@ mod tests {
 
         // PossibleDuplicate refusal cites FA-REF-213 and exit 3.
         let dup_prop = mk_entry(bob, b"b-dup", 11_111);
-        let dup_warn = book
-            .possible_duplicate_warning(&cx, &dup_prop, &bob_cap, None, &[])
+        let similar = book
+            .similar_members(&cx, &[&dup_prop], &bob_cap, &[])
             .unwrap()
-            .expect("same legs/amount within window must trigger PossibleDuplicate");
-        let refusal = possible_duplicate_refusal(&dup_warn);
+            .expect("the whole book is readable");
+        assert_eq!(
+            similar.len(),
+            1,
+            "same legs/amount within window must trigger PossibleDuplicate"
+        );
+        let refusal = possible_duplicate_refusal(&similar[0]);
         assert_eq!(refusal.code, code::POSSIBLE_DUPLICATE);
         assert_eq!(refusal.exit, exit::REFUSAL);
         assert!(refusal.fix.contains("--allow-duplicate"));

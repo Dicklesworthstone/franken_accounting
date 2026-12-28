@@ -58,7 +58,7 @@ use allocation_review::{
 };
 pub(crate) use allocation_review::{checked_entry_approval_review, plan_dimensions_json};
 mod batch_plan;
-pub(crate) use batch_plan::emit as emit_batch_plan;
+pub(crate) use batch_plan::{emit as emit_batch_plan, staged_entries};
 mod book_setup;
 #[cfg(test)]
 use book_setup::demo_error_to_fail;
@@ -154,8 +154,8 @@ use posting::{
 pub(crate) use posting::{
     build_original_post_intent, build_proposal_from_intent, build_recon_post_request,
     build_scenario_invoice_intent, check_post_planning_options, check_similar_entries,
-    lineage_json, parse_digest, parse_vid, post_document, recurring_template, restore_post_review,
-    reverse_cmd, submit_post_batch,
+    duplicate_reason, lineage_json, parse_digest, parse_vid, post_document, recurring_template,
+    restore_post_review, reverse_cmd, submit_post_batch, warn_of_similar_planned,
 };
 mod procedure;
 use procedure::{benford_cmd, jet_cmd, trace_cmd};
@@ -881,6 +881,11 @@ impl Out {
             self.diag(format!("warning: {text}"));
         }
         self.said.borrow_mut().warnings.push(text);
+    }
+
+    /// Exchanges the warnings that the following events carry for `warnings`.
+    pub(crate) fn swap_warnings(&self, warnings: Vec<String>) -> Vec<String> {
+        std::mem::replace(&mut self.said.borrow_mut().warnings, warnings)
     }
 
     /// One line of data on stdout.

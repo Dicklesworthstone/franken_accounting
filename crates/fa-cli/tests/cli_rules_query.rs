@@ -1794,6 +1794,97 @@ fn one_event_derives_once_whoever_runs_it() -> std::io::Result<()> {
     Ok(())
 }
 
+/// fa-r8zg.38: someone may have entered by hand what a rule derives. The rule
+/// computes its entry whole, so nobody can be asked for a reason; every way
+/// into a draft or onto trunk names the entry it looks like.
+#[test]
+fn a_derivation_names_the_entry_that_was_made_by_hand() -> std::io::Result<()> {
+    let (book, dir, rule) = sale_rule_book("canon-by-hand", "4000")?;
+    let ok = |args: &[&str]| {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    let slip = write(&dir, "slip.txt", "cash slip 12 March");
+    let added = ok(&[
+        "document",
+        "add",
+        &slip,
+        "--kind",
+        "Invoice",
+        "--grade",
+        "HumanUpload",
+        "--json",
+    ]);
+    let slip = text_of(&added, "oid");
+    let by_hand = write(
+        &dir,
+        "by-hand.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-12","idempotency_key":"by-hand","evidence":["{slip}"],"legs":[{{"side":"debit","account":"1000","amount":"40.00 USD"}},{{"side":"credit","account":"4000","amount":"40.00 USD"}}]}}"#
+        ),
+    );
+    let by_hand = text_of(&ok(&["post", "--intent", &by_hand, "--json"]), "vid");
+
+    let rule = ["--rule", rule.as_str()];
+    for draft in ["one-rule", "all-rules"] {
+        ok(&["draft", "new", draft, "--as", "ann", "--json"]);
+    }
+    let named = |more: &[&str]| {
+        let (code, line) = derive_as(&book, "ann", more);
+        assert_eq!(code, 0, "{}", line.render());
+        assert!(
+            warnings_of(&line)
+                .iter()
+                .any(|said| said.contains(&by_hand)),
+            "{more:?}: {}",
+            line.render()
+        );
+    };
+    named(&[rule[0], rule[1], "--draft", "one-rule"]);
+    named(&["--draft", "all-rules"]);
+    named(&rule);
+
+    // The rule's own entry, derived again, only finds itself.
+    let (code, again) = derive_as(&book, "ann", &rule);
+    assert_eq!(code, 0, "{}", again.render());
+    assert!(
+        !warnings_of(&again)
+            .iter()
+            .any(|said| said.contains(&by_hand)),
+        "{}",
+        again.render()
+    );
+
+    // The whole matching set, posted for a second event of the day.
+    ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-2",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-03-12",
+        "--evidence",
+        &slip,
+        "--resource",
+        "net:40.00 USD",
+        "--json",
+    ]);
+    let second = robot_line(&ok(&[
+        "rule", "derive", "--event", "EV-2", "--as", "ann", "--json",
+    ]));
+    assert!(
+        warnings_of(&second)
+            .iter()
+            .any(|said| said.contains(&by_hand)),
+        "{}",
+        second.render()
+    );
+    Ok(())
+}
+
 /// Without a way back, a derivation that was wrong and then reversed could
 /// never be done again by the corrected rule.
 #[test]
@@ -7993,6 +8084,7 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
         ("--description", "manual override"),
         ("--draft", "must-not-open"),
         ("--scenario", "must-not-open"),
+        ("--allow-duplicate", "another event"),
     ]
     .into_iter()
     .enumerate()

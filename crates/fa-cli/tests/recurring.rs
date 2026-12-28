@@ -1911,24 +1911,42 @@ fn a_recurring_schedule_naming_a_summary_account_is_refused_at_creation() {
     let file = dir.join("rent.plan");
     let file = file.to_str().unwrap();
     let before = head(&book);
-    let (status, refused) = run(
-        &book,
-        &[
-            "schedule",
-            "recurring",
-            "create",
-            "rent",
-            "--template",
-            &template,
-            "--every-months",
-            "1",
-            "--month-end",
-            "ClampToMonthEnd",
-            "--dry-run",
-            "--plan-out",
-            file,
-        ],
+    let create = |template: &str| {
+        run(
+            &book,
+            &[
+                "schedule",
+                "recurring",
+                "create",
+                "rent",
+                "--template",
+                template,
+                "--every-months",
+                "1",
+                "--month-end",
+                "ClampToMonthEnd",
+                "--dry-run",
+                "--plan-out",
+                file,
+            ],
+        )
+    };
+    // What speaks for one entry has no place in a template either.
+    let reasoned = std::fs::read_to_string(&template).unwrap().replacen(
+        '{',
+        r#"{"allow_duplicate":"Rent again","#,
+        1,
     );
+    let reasoned = write(&dir, "reasoned.json", &reasoned);
+    let (status, refused) = create(&reasoned);
+    assert_eq!(status, 2, "{}", refused.render());
+    assert!(
+        refused.render().contains("speaks for one"),
+        "{}",
+        refused.render()
+    );
+
+    let (status, refused) = create(&template);
     assert_eq!(status, 3, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-002");
     assert!(
