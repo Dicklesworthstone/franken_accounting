@@ -1,6 +1,8 @@
-//! Consolidated integration test hub for `fa-cli` (NB-01): compiles 15
+//! Consolidated integration test hub for `fa-cli` (NB-01): compiles 13
 //! unreferenced integration test modules into one binary, reducing standalone
-//! linked binaries and RCH test jobs while preserving every test and file.
+//! linked binaries and RCH test jobs while preserving every test and file. A
+//! file with its own `[[test]]` target in Cargo.toml (multi_book,
+//! multi_book_intercompany, multi_book_translation) is not compiled here too.
 
 #![forbid(unsafe_code)]
 
@@ -16,12 +18,6 @@ mod document_disclosure;
 mod evidence_disclosure_export;
 #[path = "gl_certificates.rs"]
 mod gl_certificates;
-#[path = "multi_book.rs"]
-mod multi_book;
-#[path = "multi_book_intercompany.rs"]
-mod multi_book_intercompany;
-#[path = "multi_book_translation.rs"]
-mod multi_book_translation;
 #[path = "network.rs"]
 mod network;
 #[path = "panic.rs"]
