@@ -966,6 +966,13 @@ def is_killed_run(exit_code: int, log_bytes: bytes) -> bool:
     return has_no_space_outside_test_output(plain)
 
 
+def is_killed_job(facts: dict[str, Any], exit_code: int, log_bytes: bytes) -> bool:
+    """Whether the job was killed, or one of the runs that `judge_inversions` reads was."""
+    return is_killed_run(exit_code, log_bytes) or any(
+        verdict == "KILLED" for verdict, _, _ in facts["inversions"]
+    )
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".tmp-{path.name}-{os.getpid()}"
@@ -1250,7 +1257,9 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
 
     A test counts only if the suite passes as it is and, with this one test inverted,
     exactly this test fails while every other listed test runs and passes. FAIL is a run
-    that came back complete and shows something else. A log that does not hold every run
+    that came back complete and shows something else, or ended by itself without a result.
+    KILLED is a run that SIGKILL ended (exit 137), for want of memory say, with nothing wrong
+    up to there; no verdict beside it is then FAIL. A log that does not hold every run
     from beginning to end is UNRUN. The step passes only if every verdict is PASS.
     """
     whole = "conformance-mutation"
@@ -1277,6 +1286,8 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
         return [("UNRUN", whole, "the marked runs are missing or cut off")]
 
     _, list_exit, listed = runs[0]
+    if list_exit == 137:
+        return [("KILLED", whole, "the listing of the tests was killed (exit 137)")]
     names = [m.group(1) for line in listed if (m := re.match(r"^([\w:]+): test$", line))]
     counts = [line for line in listed if BINARY_REPORT_RE.match(line)]
     if (
@@ -1301,8 +1312,18 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
             return f"expected failures {inverted}, observed {failed}; exit {run_exit}, summary {summaries[0]}"
         return None
 
+    def killed(run_exit: int, lines: list[str], inverted: list[str]) -> bool:
+        results = [m.groups() for line in lines if (m := HARNESS_RESULT_RE.match(line))]
+        return (
+            run_exit == 137
+            and not any(HARNESS_SUMMARY_RE.match(line) for line in lines)
+            and all(result == ("FAILED" if name in inverted else "ok") for name, result in results)
+        )
+
     if len(runs) < 2 or runs[1][0] != "baseline":
         return [("UNRUN", "baseline", "the suite did not run as it is")]
+    if killed(runs[1][1], runs[1][2], []):
+        return [("KILLED", "baseline", "the run was killed (exit 137) before its result")]
     why = complaint(runs[1][1], runs[1][2], [])
     if why is not None:
         return [("FAIL", "baseline", f"the suite is not green as it is: {why}")]
@@ -1310,12 +1331,19 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
     if [what for what, _, _ in runs[2:]] != [f"inverted {name}" for name in names]:
         return [*verdicts, ("UNRUN", whole, "the inverted runs are not one per listed test")]
     for name, (_, run_exit, lines) in zip(names, runs[2:]):
+        if killed(run_exit, lines, [name]):
+            verdicts.append(("KILLED", name, "inverted, but the run was killed (exit 137) before its result"))
+            continue
         why = complaint(run_exit, lines, [name])
         verdicts.append(
             ("FAIL", name, f"inverted, but not exactly it failed: {why}")
             if why is not None
             else ("PASS", name, "inverted, and exactly it failed; all other tests passed")
         )
+    # A killed job may be repeated, a failed one never. So beside a failure a killed run only
+    # has no result.
+    if any(verdict == "FAIL" for verdict, _, _ in verdicts):
+        verdicts = [("UNRUN" if verdict == "KILLED" else verdict, name, why) for verdict, name, why in verdicts]
     if exits != ["0"] and all(verdict == "PASS" for verdict, _, _ in verdicts):
         verdicts.append(("UNRUN", whole, f"every run is as expected, but the job ended with exit {exits[0]}"))
     return verdicts
@@ -1480,9 +1508,10 @@ def build_job_receipt(
         if why is not None:
             raise ValueError(f"job {job_label}: cannot record PASS receipt ({why})")
     elif status == "KILLED":
-        if not is_killed_run(exit_code, log_bytes):
+        if not is_killed_job(facts, exit_code, log_bytes):
             raise ValueError(
-                f"job {job_label}: KILLED receipt requires exit_code=137 or outside-test 'No space left on device'"
+                f"job {job_label}: KILLED receipt requires exit_code=137, a marked run that ended so, "
+                "or outside-test 'No space left on device'"
             )
     if repeats_killed is not None or rerun_reason is not None:
         if status != "PASS":
@@ -1895,13 +1924,13 @@ def validate_job_receipt(
             "error": f"job `{job_label}`: receipt worker `{receipt['worker']}` not witnessed in log ({facts['workers']})",
             "log_bytes": None,
         }
-    if status == "KILLED" and not is_killed_run(int(receipt["exit_code"]), log_bytes):
+    if status == "KILLED" and not is_killed_job(facts, int(receipt["exit_code"]), log_bytes):
         return {
             "ok": False,
             "stale": False,
             "job_label": job_label,
             "status": status,
-            "error": f"job `{job_label}`: KILLED receipt lacks exit_code=137 or 'No space left on device'",
+            "error": f"job `{job_label}`: KILLED receipt lacks exit_code=137, a marked run that ended so, or 'No space left on device'",
             "log_bytes": None,
         }
     if status == "PASS":

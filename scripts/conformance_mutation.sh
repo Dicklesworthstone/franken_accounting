@@ -23,7 +23,8 @@
 # Verdicts (scripts/lib/gate_verdict.sh):
 #   PASS  inverting the test failed exactly that test
 #   FAIL  the suite is not green as it is, or the inversion left it green, or
-#         failed another test, or the job was killed
+#         failed another test, or the job or one of its runs was killed (exit 137),
+#         which alone may be repeated: check.sh --rerun-killed inversions --reason <text>
 #   UNRUN the runs did not all come back (build failure, offloader refusal)
 #
 # No-claim boundary: proves each test discriminates its own assertion at the

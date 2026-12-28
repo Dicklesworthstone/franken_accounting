@@ -2307,6 +2307,37 @@ class JobReceiptsTest(unittest.TestCase):
             visit("c", good, 0, (0, 1), **repeat)
             visit("c", wrong, 101, (0, 0))
 
+            # So is the kill of one of its runs, after which the others went on. Beside a
+            # failure, or after a wrong result of its own, it is not: the job has failed.
+            def kill(log: bytes, what: str, seen: str = "") -> bytes:
+                start = log.index(f"==== {what} begins\n".encode()) + len(f"==== {what} begins\n")
+                end = log.index(f"==== {what} ends (exit ".encode())
+                log = log[:start] + seen.encode() + log[end:].replace(b"(exit 101)", b"(exit 137)", 1)
+                log = log.replace(f"==== {what} ends (exit 0)".encode(), f"==== {what} ends (exit 137)".encode())
+                return log.replace(b"finished: exit=0", b"finished: exit=101")
+
+            for number, (what, seen) in enumerate((
+                ("inverted beta", ""), ("inverted beta", "test alpha ... ok\ntest beta ... FAILED\n"),
+                ("baseline", "test alpha ... ok\n"), ("list", "alpha: test\n"),
+            )):
+                store = f"e{number}"
+                said = visit(store, kill(good, what, seen), 101, (1, 1))
+                self.assertIn("repeat only via --rerun-killed inversions", said)
+                visit(store, good, 0, (1, 0))
+                visit(store, good, 0, (0, 1), **repeat)
+            for number, log in enumerate((
+                kill(wrong, "inverted beta"),
+                kill(good, "inverted beta", "test beta ... ok\n"),
+                kill(good, "inverted beta", "test alpha ... FAILED\n"),
+                kill(good, "baseline", "test alpha ... FAILED\n"),
+                good.replace(b"inverted beta ends (exit 101)", b"inverted beta ends (exit 137)")
+                .replace(b"finished: exit=0", b"finished: exit=101"),
+            )):
+                store = f"f{number}"
+                said = visit(store, log, 101, (1, 1))
+                self.assertNotIn("--rerun-killed", said)
+                visit(store, good, 0, (1, 0), **repeat)
+
             # Nothing passes before rch confirms the completion, but a failure counts at once.
             unsettled = b"RCH_SCOPED_COMPLETION_UNCONFIRMED\n"
             visit("d", good + unsettled, 0, (2, 1))

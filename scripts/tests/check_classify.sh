@@ -1209,7 +1209,7 @@ conformance_mutation_covers_nested_tests_and_rejects_hidden_failures() {
   local scenario dir rc expected prefix
   local scenarios=(positive empty-profile hidden-failure wrong-failure
     missing-test ignored-test baseline-red baseline-silent vacuous silent killed
-    duplicate-execution unrun build-red unmarked truncated skipped-run
+    killed-run duplicate-execution unrun build-red unmarked truncated skipped-run
     misplaced-result delivery unsettled empty-list bad-list duplicate-list)
   for scenario in "${scenarios[@]}"; do
     dir="$base/conformance-$scenario"
@@ -1304,6 +1304,8 @@ if inverse == "alpha":
         ignored.add(names[2])
     elif scenario == "vacuous":
         failed.clear()
+    elif scenario == "killed-run":
+        raise SystemExit(137)  # what a shell reports for a run that SIGKILL ended
 for name in executed:
     status = "FAILED" if name in failed else "ignored" if name in ignored else "ok"
     print(f"test {name} ... {status}")
@@ -1378,6 +1380,14 @@ PY
         gate_fail "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures — $scenario continued after a nonpassing baseline"
         return 1
       fi
+    fi
+    # Only a kill may be repeated, whether it hit the job or one run of it.
+    case "$scenario" in killed|killed-run) expected=0 ;; *) expected=1 ;; esac
+    grep -Fq 'repeat only via --rerun-killed inversions' "$dir/stdout.log"
+    rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+      gate_fail "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures — $scenario: a repeat is offered to a job that was not killed, or not to a killed one; log $dir/stdout.log"
+      return 1
     fi
   done
   gate_pass "conformance_mutation_covers_nested_tests_and_rejects_hidden_failures (${#scenarios[@]} classifier/argv cases; no native proof)"
