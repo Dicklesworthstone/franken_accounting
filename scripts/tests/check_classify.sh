@@ -11,6 +11,7 @@
 # Acceptance test entry points:
 #   scripts/tests/check_classify.sh::ssh_timeout_exit1_is_unrun
 #   scripts/tests/check_classify.sh::a_crashed_receipt_reader_is_unrun_and_names_its_error
+#   scripts/tests/check_classify.sh::single_builds_run_beside_the_test_jobs
 # =============================================================================
 
 set -uo pipefail
@@ -1056,14 +1057,15 @@ PROBE = f"""set -u
 list_test_jobs() {{
   printf 'a\\t-p a\\nb\\t-p b\\nc\\t-p c\\nd\\t-p d\\n'
 }}
-cargo_test_jobs
+builds_have_a_lane && set -- +builds
+cargo_test_jobs "$@"
 : >"$FAKE_STATE/next-step"
 """
 RCH = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE_STATE/submitted"
 until [ -e "$FAKE_STATE/release" ]; do sleep 0.1; done
 case "$*" in
-  *"-p b") printf '[RCH] no admissible workers available; refusing local fallback\\n'; exit 103 ;;
+  *"-p b"|*" cargo check "*) printf '[RCH] no admissible workers available; refusing local fallback\\n'; exit 103 ;;
 esac
 printf 'test result: ok. 1 passed; 0 failed\\nRemote command finished: exit=0 in 9ms\\n'
 """
@@ -1082,6 +1084,11 @@ for case, workers, lanes, signals, want in (
     ("term-without-workers", "", 1, [signal.SIGTERM], 143),
     ("second-term", "w1 w2", 2, [signal.SIGTERM, signal.SIGTERM], 143),
     ("killed", "w1 w2", 2, [signal.SIGKILL], -signal.SIGKILL),
+    # With kept receipts the single builds have the third lane; its first build is
+    # refused here, and neither that build nor the next one may be submitted again.
+    ("builds-term", "w1 w2", 3, [signal.SIGTERM], 143),
+    ("builds-int", "w1 w2", 3, [signal.SIGINT], 130),
+    ("builds-killed", "w1 w2", 3, [signal.SIGKILL], -signal.SIGKILL),
 ):
     state = directory / case
     (state / "bin").mkdir(parents=True)
@@ -1091,7 +1098,8 @@ for case, workers, lanes, signals, want in (
     environment = os.environ | {
         "PATH": f"{state}/bin:{os.environ['PATH']}", "FAKE_STATE": str(state), "ROOT": str(root),
         "CHECK_LOG_DIR": str(state), "CHECK_STEP_MANIFEST": str(state / "steps.jsonl"),
-        "CHECK_JOB_RECEIPTS_DIR": "", "CHECK_TEST_WORKERS": workers, "FGDB_LANDING_LEASE": "0",
+        "CHECK_JOB_RECEIPTS_DIR": str(state / "receipts") if case.startswith("builds-") else "",
+        "CHECK_TEST_WORKERS": workers, "FGDB_LANDING_LEASE": "0",
     }
     submitted = lambda: (state / "submitted").read_text().splitlines() if (state / "submitted").exists() else []
     ended = lambda: sum("done\t" in f.read_text() for f in (state / "test-jobs").glob("lane.[0-9]"))
@@ -1133,7 +1141,214 @@ PY
     gate_fail "a_signal_waits_for_the_submitted_jobs — a lane or the gate did not end as it should; see $dir"
     return 1
   fi
-  gate_pass "a_signal_waits_for_the_submitted_jobs (TERM, INT, TERM without named workers, a second TERM, a killed gate)"
+  gate_pass "a_signal_waits_for_the_submitted_jobs (TERM, INT, TERM without named workers, a second TERM, a killed gate; TERM, INT and a killed gate with a build lane)"
+}
+
+# One visit of the gate's Rust steps for the case below: the block of check.sh that
+# runs `check`, `clippy`, the test jobs and the listings, then every other single build
+# where check.sh asks for it, against a stub rch that has a job do what <scenario> says.
+# Seven of the scenarios have only `check` and `clippy`. Prints the submissions (job@worker;
+# in their order for a gate without a build lane), the step records in order, and the exit.
+# A step whose PASS line and record do not agree one to one, as local_proof_verify.sh
+# demands, reads MISMATCH.
+invoke_single_builds() {
+  local scenario="$1" store="$2" dir="$base/builds-$1" check="$SOURCE_ROOT/scripts/check.sh"
+  mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
+  {
+    sed -n '/^builds_lane=""$/,/^  cargo_test_lists$/p' "$check"
+    printf 'fi\n'
+    case "$scenario" in
+      refused|failed|unkept|unmarked|killed*|fresh) ;;
+      *) grep -E '^  single_build [a-z-]+$' "$check" | grep -vE ' (check|clippy)$' ;;
+    esac
+  } > "$dir/steps.sh"
+  cat > "$dir/bin/rch" <<'EOF'
+#!/usr/bin/env bash
+args="$*"
+case "$args" in
+  *" -- --list") args="${args% -- --list}"; job="list-${args##*-p }" ;;
+  *"cargo check "*) job=check ;;
+  *"cargo clippy "*) job=clippy ;;
+  *robot_schema*) job=robot-schema ;;
+  *fa-fuzz-smoke*) job=fuzz-smoke ;;
+  *fa-bench*) job=bench-smoke ;;
+  *registry-check*) job=registry-check ;;
+  *xtask*) job=reachability ;;
+  *) job="test-${args##*-p }" ;;
+esac
+earlier="$(grep -c "^$job@" "$FAKE_STATE/submitted" 2>/dev/null)"
+printf '%s@%s\n' "$job" "${RCH_WORKER:-default}" >> "$FAKE_STATE/submitted"
+printf 'Selected worker: %s at u@h\n' "${RCH_WORKER:-default}"
+# Waits for what another lane does; without one the wait ends, and the job fails.
+until_file() {
+  local n
+  for ((n = 0; n < 2400; n++)); do [ "$1" "$2" ] && return; sleep 0.05; done
+  printf 'no other lane made %s\nRemote command finished: exit=99 in 9ms\n' "$2"; exit 99
+}
+until_submitted() {
+  local n
+  for ((n = 0; n < 2400; n++)); do grep -q "^$1@" "$FAKE_STATE/submitted" && return; sleep 0.05; done
+  printf 'no lane submitted %s\nRemote command finished: exit=99 in 9ms\n' "$1"; exit 99
+}
+case "$FAKE_SCENARIO:$job" in
+  # The second build starts while the first test job runs, and that one after the first build.
+  beside:check) until_submitted test-alpha ;;
+  beside:test-alpha) until_submitted clippy ;;
+  refused:clippy)
+    [ "$earlier" != 0 ] || { printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103; } ;;
+  failed:clippy) printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101 ;;
+  # Fails once, and no receipt of it can be written; run again, it would pass.
+  unkept:clippy)
+    [ "$earlier" != 0 ] || {
+      mkdir -p "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"; chmod 500 "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"
+      printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101
+    } ;;
+  # Ends well, but without the offloader's line that says so.
+  unmarked:clippy) printf '    Finished dev profile\n'; exit 0 ;;
+  # Somebody edits the tree of a gate that builds the tree itself, not a commit.
+  moved:clippy) until_submitted test-alpha; until_submitted test-beta; printf 'edited\n' >> "$FAKE_STATE/tree" ;;
+  killed*:clippy) printf 'Remote command finished: exit=137 in 9ms\n'; exit 137 ;;
+  lost:clippy) until_submitted test-alpha; until_submitted test-beta; printf 'RCH_SCOPED_COMPLETION_UNCONFIRMED\n'; exit 1 ;;
+  lost:test-alpha|moved:test-alpha) until_file -s "$CHECK_LOG_DIR/test-jobs/lane.stop" ;;
+esac
+case "$job" in
+  list-*) printf 'case_one: test\n' ;;
+  *) printf 'running 1 test\ntest case_one ... ok\n\ntest result: ok. 1 passed; 0 failed\n    Finished dev profile\n' ;;
+esac
+printf 'Remote command finished: exit=0 in 9ms\n'
+EOF
+  chmod +x "$dir/bin/rch"
+  (
+    export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario" RCH_WORKER=w3
+    export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl"
+    export CHECK_JOB_RECEIPTS_DIR="$store" CHECK_TEST_WORKERS="w1 w2" CHECK_TEST_ATTEMPTS=1
+    export CHECK_COMMIT_HASH=89abcdef0123456789abcdef0123456789abcdef
+    export CHECK_SCRIPT_BLOB=fedcba9876543210fedcba9876543210fedcba98
+    export CHECK_TARGET_TRIPLE=x86_64-unknown-linux-gnu
+    unset CHECK_RUN_ID CHECK_FRESH FRESH CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON \
+      CHECK_NO_FROZEN_OVERLAY FA_TEST_SHARD_PLAN
+    case "$scenario" in
+      no-workers) CHECK_TEST_WORKERS="" ;;
+      fresh) export CHECK_FRESH=1 ;;
+      moved) export CHECK_NO_FROZEN_OVERLAY=1 ;;
+      killed-again) export CHECK_RERUN_KILLED_JOB=clippy CHECK_RERUN_KILLED_REASON="the worker ran out of memory" ;;
+    esac
+    # shellcheck source=../lib/gate_verdict.sh
+    . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
+    gate_init "inner"
+    # shellcheck disable=SC1090
+    . "$harness"
+    # shellcheck disable=SC2034  # read by job_receipts_script, frozen_source_commit and worktree_snapshot.
+    ROOT="$dir/ws" QUICK=0
+    list_test_jobs() { printf 'alpha\t-p alpha\nbeta\t-p beta\ngamma\t-p gamma\n'; }
+    # shellcheck disable=SC2034  # SINGLE_BUILDS is read by run_build_lane.
+    case "$scenario" in
+      refused|failed|unkept|unmarked|killed*|fresh) SINGLE_BUILDS="check clippy" ;;
+      moved) worktree_snapshot() { cat "$dir/state/tree" 2>/dev/null; } ;;
+      # The build lane's shell ends as a killed one does: in the middle of a build, without its trap.
+      dead) rch_completion_unsettled() { [ "$1" != "$dir/logs/clippy.log" ] || { trap - EXIT; exit 1; }; return 1; } ;;
+    esac
+    # shellcheck disable=SC1091
+    . "$dir/steps.sh"
+    gate_verdict
+  ) > "$dir/stdout.log" 2> "$dir/stderr.log"
+  python3 -B - "$dir" "$?" "$scenario" <<'PY'
+import collections, json, pathlib, re, sys
+directory, code, scenario = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+submitted = directory / "state/submitted"
+jobs = submitted.read_text().split() if submitted.exists() else []
+if scenario not in ("no-workers", "no-receipts", "fresh"):
+    jobs.sort()
+records = [json.loads(line) for line in (directory / "step-verdicts.jsonl").read_text().splitlines()]
+passed = re.findall(r"^PASS ([A-Za-z0-9_.-]+)(?=\s|$)", (directory / "stdout.log").read_text(), re.M)
+agree = collections.Counter(passed) == collections.Counter(r["step"] for r in records if r["status"] == "PASS")
+print(" ".join(jobs) or "nothing", "|", " ".join(f"{r['step']}={r['status']}" for r in records)
+      if agree and len({r["step"] for r in records}) == len(records) else "MISMATCH", "|", code)
+PY
+}
+
+# With named workers and kept receipts the seven single builds run in one more lane of
+# the test step (builds_have_a_lane). Every step is recorded once, in its own place, from
+# the receipt; a second visit submits nothing. A build the fleet refused runs in its own
+# place. One that ran is not run again, not even when it left no receipt: a failure whose
+# receipt cannot be written, or an exit 0 without the completion marker. Its log is still
+# the step's. --rerun-killed repeats a killed build once, not in the lane and then in its
+# own place too. A build whose completion is unsettled, under which the tree moved, or
+# whose lane dies, ends the gate there; the first two let no lane start another job.
+# Without workers or receipts, and with --fresh, nothing changes.
+single_builds_run_beside_the_test_jobs() {
+  local two='check@w3 clippy@w3' tests='test-alpha@w1 test-beta@w2 test-gamma@w1'
+  local lists='list-alpha@w1 list-beta@w2 list-gamma@w1' rest='reachability@w3 registry-check@w3 robot-schema@w3'
+  local all="bench-smoke@w3 $two fuzz-smoke@w3 $lists $rest $tests"
+  local after='test=PASS check=PASS clippy=PASS test-list=PASS'
+  local others='robot-schema=PASS fuzz-smoke=PASS bench-smoke=PASS registry-check=PASS reachability=PASS'
+  local later='robot-schema@w3 fuzz-smoke@w3 bench-smoke@w3 registry-check@w3 reachability@w3'
+  local one='test-alpha@w3 test-beta@w3 test-gamma@w3 list-alpha@w3 list-beta@w3 list-gamma@w3'
+  local before='check=PASS clippy=PASS test=PASS test-list=PASS'
+  local -A want=(
+    [beside]="$all | $after $others | 0"
+    [again]="nothing | $after $others | 0"
+    [refused]="$two clippy@w3 $lists $tests | $after | 0"
+    [failed]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [unkept]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [unmarked]="$two $lists $tests | ${after/clippy=PASS/clippy=UNRUN} | 2"
+    [moved]="$two test-alpha@w1 test-beta@w2 | test=UNRUN | 2"
+    [killed]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [killed-again]="clippy@w3 | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [lost]="$two test-alpha@w1 test-beta@w2 | test=UNRUN | 2"
+    [dead]="$two $tests | test=UNRUN | 2"
+    [no-workers]="$two $one $later | $before $others | 0"
+  )
+  local scenario got failures=0
+  local -a pids=()
+  # A second visit reads the receipts of the first; the others run beside them.
+  for scenario in beside refused failed unkept unmarked moved killed lost dead no-workers no-receipts fresh; do
+    (
+      store="$base/builds-store-$scenario"
+      [ "$scenario" = no-receipts ] && store=""
+      invoke_single_builds "$scenario" "$store" > "$base/builds-$scenario.got"
+      case "$scenario" in
+        beside) invoke_single_builds again "$store" > "$base/builds-again.got" ;;
+        unkept) chmod 700 "$store/receipts/clippy" ;;
+        killed) invoke_single_builds killed-again "$store" > "$base/builds-killed-again.got" ;;
+      esac
+    ) &
+    pids+=("$!")
+  done
+  wait "${pids[@]}"
+  for scenario in "${!want[@]}"; do
+    got="$(cat "$base/builds-$scenario.got" 2>/dev/null)"
+    if [ "$got" != "${want[$scenario]}" ]; then
+      gate_fail "single_builds_run_beside_the_test_jobs — $scenario: got '$got', expected '${want[$scenario]}'; see $base/builds-$scenario"
+      failures=$((failures + 1))
+    fi
+  done
+  # Two workers side by side have no fixed order, but both builds come before every test.
+  for scenario in no-receipts fresh; do
+    got="$(cat "$base/builds-$scenario.got" 2>/dev/null)"
+    [ "$scenario" = fresh ] && later="" others="" all="$two $lists $tests"
+    if [[ "$got" != "$two test-"*"${later:+ $later} | $before${others:+ $others} | 0" ]] \
+      || [ "$(tr ' ' '\n' <<<"${got%% |*}" | LC_ALL=C sort | paste -sd ' ' -)" != "$all" ]; then
+      gate_fail "single_builds_run_beside_the_test_jobs — $scenario: got '$got', expected both builds before the test jobs and each job once; see $base/builds-$scenario"
+      failures=$((failures + 1))
+    fi
+  done
+  if ! grep -Fq 'stopped at clippy — recover the existing RCH wrapper' "$base/builds-lost/stdout.log"; then
+    gate_fail "single_builds_run_beside_the_test_jobs — lost: the verdict does not name the build to recover; see $base/builds-lost"
+    failures=$((failures + 1))
+  fi
+  if ! grep -Eq 'stopped at .*clippy — working tree changed' "$base/builds-moved/stdout.log" \
+    || grep -Fq 'recover the existing RCH wrapper' "$base/builds-moved/stdout.log"; then
+    gate_fail "single_builds_run_beside_the_test_jobs — moved: the verdict does not name the moved tree, or asks for a recovery; see $base/builds-moved"
+    failures=$((failures + 1))
+  fi
+  if ! grep -Fq 'error[E0432]: bad' "$base/builds-unkept/logs/clippy.log" \
+    || ! grep -Fq 'Finished dev profile' "$base/builds-unmarked/logs/clippy.log"; then
+    gate_fail "single_builds_run_beside_the_test_jobs — unkept, unmarked: the step's log is not the build's own; see $base/builds-unkept and $base/builds-unmarked"
+    failures=$((failures + 1))
+  fi
+  [ "$failures" -eq 0 ] || return 1
+  gate_pass "single_builds_run_beside_the_test_jobs (fourteen visits: beside, repeated, refused, failed, failed without a receipt, without a completion marker, under a moving tree, killed, killed again under --rerun-killed, unsettled, a dead lane, and three without a build lane)"
 }
 
 # This is an argv-contract test, not evidence that a Rust build ran. Every
@@ -1617,6 +1832,7 @@ invariant_gates_wait_for_a_passing_test_step
 evidence_gates_judge_only_a_whole_frozen_copy
 test_jobs_and_listings_run_side_by_side_on_their_workers
 a_signal_waits_for_the_submitted_jobs
+single_builds_run_beside_the_test_jobs
 compiling_steps_share_the_test_profile
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures
 a_crashed_receipt_reader_is_unrun_and_names_its_error

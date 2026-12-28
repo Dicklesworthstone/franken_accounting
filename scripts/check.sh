@@ -356,6 +356,11 @@ check_summary() {
 # stop_lanes: no lane (run_lanes) starts another job.
 LANE_STOP=""
 LANE_PIDS=()
+# How cargo_build's command ended: a verdict, "refused" by the fleet, "tree-moved",
+# or empty when it ran none or its completion is unsettled.
+BUILD_OUTCOME=""
+# <step>=<outcome> of the single builds that ran in the build lane without a PASS.
+LANE_BUILD_OUTCOMES=""
 stop_lanes() {
   if [ -n "$LANE_STOP" ]; then printf 'stop\n' >>"$LANE_STOP"; fi
 }
@@ -679,7 +684,9 @@ CHECK_JOBS="${CHECK_JOBS:-2}"
 # So no worker has to hold the whole test pool (about 62 GB on 2026-10-29, more
 # than any worker kept free; rch drops slots near 15 GB free). An entry can be
 # a comma list, one lane that rch places on any worker of that list. A repeated
-# entry counts once. Unset, every rch step uses $RCH_WORKER, one after another.
+# entry counts once. With kept receipts one more lane runs the single builds
+# beside them (builds_have_a_lane). Unset, every rch step uses $RCH_WORKER, one
+# after another.
 CHECK_TEST_WORKERS="$(tr -s '[:space:]' '\n' <<<"${CHECK_TEST_WORKERS:-}" | awk 'NF && !seen[$0]++' | paste -sd ' ' -)"
 # CHECK_TEST_CONFIG: cargo `--config` arguments shared by every compiling
 # step, test job and test listing, so their dependency artifacts agree.
@@ -705,6 +712,7 @@ CHECK_RCH_LOG="${RUST_LOG:-info},rch::hook::transfer_orchestration=info"
 cargo_build() {
   local label="$1" sub="$2"; shift 2
   local log="$LOG_DIR/${label//[^A-Za-z0-9_.-]/_}.log"
+  BUILD_OUTCOME=""
   if try_reuse_step "$label" "$log"; then
     return
   fi
@@ -808,6 +816,25 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         return
       fi
     fi
+    # It ran in the build lane and left no receipt: the lane's outcome stands. Run again
+    # here, it could pass after failing there. Reading the receipts emptied its log.
+    local lane_outcome
+    for lane_outcome in $LANE_BUILD_OUTCOMES; do
+      [ "${lane_outcome%%=*}" = "$label" ] || continue
+      lane_outcome="${lane_outcome#*=}"
+      cp "$LOG_DIR/test-jobs/lane-build.$label.log" "$log" \
+        || gate_diag "$label: the log of its run beside the test jobs was not kept"
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      dur=$(($(date +%s) - t0))
+      if [ "$lane_outcome" = "UNRUN" ]; then
+        record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+        gate_unrun "$label — ran beside the test jobs, but its log lacks a completion marker; log: $log"
+      else
+        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+        gate_fail "$label — ended $lane_outcome beside the test jobs, and no receipt of it could be read; log: $log"
+      fi
+      return
+    done
   fi
 
   local attempt=0 rc=0 unsettled=0 tree_moved=0
@@ -832,7 +859,8 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         break
       fi
     fi
-    if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$log" && [ "$attempt" -lt "$max_attempts" ]; then
+    if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$log" && [ "$attempt" -lt "$max_attempts" ] \
+      && { [ -z "$LANE_STOP" ] || ! lane_ends; }; then
       continue
     fi
     break
@@ -867,6 +895,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   if [ "$tree_moved" -eq 1 ]; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
     gate_unrun "$label — working tree changed during non-overlay execution; no receipt recorded and visit ended; log: $log"
+    BUILD_OUTCOME="tree-moved"
     gate_verdict
     exit $?
   fi
@@ -897,6 +926,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     fi
   elif is_rch_offloader_unrun "$rc" "$log"; then
     step_verdict="UNRUN"
+    BUILD_OUTCOME="refused"
     unrun_msg="$label — the rch offloader did not run the command (exit $rc: refused, no admissible worker, SSH timeout, or lost the worker before completion; retryable, not a product verdict); log: $log"
   elif is_killed_exit_or_log "$rc" "$log"; then
     step_verdict="KILLED"
@@ -905,6 +935,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     step_verdict="FAIL"
     fail_msg="$label (exit $rc); log: $log"
   fi
+  [ -n "$BUILD_OUTCOME" ] || BUILD_OUTCOME="$step_verdict"
 
   if [ "$use_receipts" -eq 1 ] && { [ "$step_verdict" = "PASS" ] || [ "$step_verdict" = "FAIL" ] || [ "$step_verdict" = "KILLED" ]; }; then
     local -a rk_args=()
@@ -1412,6 +1443,90 @@ run_test_lane() {
   lane_tally "done" ""
 }
 
+# single_build <label>: the compiling steps that are one cargo command each. Their
+# commands stand here once, because a step can be asked for twice: by the build
+# lane, and in its own place in the gate.
+SINGLE_BUILDS="check clippy robot-schema fuzz-smoke bench-smoke registry-check reachability"
+single_build() {
+  case "$1" in
+    check) cargo_build "check" check --workspace --all-targets ;;
+    clippy) cargo_build "clippy" clippy --workspace --all-targets -- -D warnings ;;
+    # The robot-schema fixture pin (plan Appendix D, bead fa-12x): `fa
+    # robot-docs schema --json` equals registries/robot_schema/<v>.jsonl byte
+    # for byte. Its own target, so a missing pin is a failure, never zero
+    # matched tests.
+    robot-schema) cargo_build "robot-schema" test -p fa-cli --test robot_schema ;;
+    # Fuzz corpora and targets smoke campaign (plan §16.8, bead fa-tre):
+    # replays every checked-in seed and synthesized golden vector with
+    # deterministic PRNG mutations across all 7 live decoder/parser targets.
+    fuzz-smoke) cargo_build "fuzz-smoke" run -p fa-fuzz --bin fa-fuzz-smoke ;;
+    # Operation-cost witness gate (plan Appendix G, beads fa-tu58 / fa-i5s):
+    # verifies the 19 §17 manifests and all 9 counted kernel operation
+    # witnesses. It measures no §17 workload: every §17 benchmark reports
+    # `bench_unmeasured` until fa-ykbp (fa-e75k withdrew the earlier timings).
+    bench-smoke) cargo_build "bench-smoke" run -p fa-bench --bin fa-bench -- --smoke --json ;;
+    registry-check) cargo_build "registry-check" test -p registry-check --bins ;;
+    # Reachability (fa-2ioe): a library module no surface references needs a
+    # live registries/unwired_modules.toml row. `cargo test -p xtask` judges
+    # the tree alone; this step also fails a row past its expiry date.
+    reachability) cargo_build "reachability" run -p xtask -- reachability --today "$(date -u +%F)" ;;
+    *) gate_fail "single_build — no step is called $1" ;;
+  esac
+}
+
+# builds_have_a_lane: whether the test step also runs the single builds, in a
+# lane beside its workers'. Each of them waits in the fleet's queue as a test
+# job does; one after another before and after the test step, those waits are a
+# large part of the 72 hours in which a run's receipts count. The lane needs
+# the receipts, by which each step finds its build again in its own place, and
+# a --fresh visit reads none. The builds go to $RCH_WORKER, and a worker takes
+# one job of a project at a time: leave it one that CHECK_TEST_WORKERS does not name.
+builds_have_a_lane() {
+  [ -n "$CHECK_TEST_WORKERS" ] && [ "${CHECK_FRESH:-0}" != 1 ] && job_receipts_enabled
+}
+
+# run_build_lane <result file>: $SINGLE_BUILDS one after another, for run_lanes.
+# Each step is still asked for in its own place, where it reads its receipt; what
+# this lane prints and records is kept in <result file>.out and .steps. A build that
+# the fleet refused here, or whose PASS left no receipt, is submitted again there.
+# One that ran without a PASS is not, receipt or none: the gate gets its outcome and
+# its log. cargo_build ends the shell on an unsettled completion or a moved tree: the
+# trap then names the build, and no lane starts another job. A build named by
+# --rerun-killed is left to its own place: killed again here, it would be repeated
+# there under the same reason. The variables are this lane's own shell's.
+run_build_lane() {
+  result="$1"
+  lane_build=""
+  : >"$result.log"
+  : >"$result"
+  : >"$result.out"
+  STEP_MANIFEST="$result.steps"
+  : >"$STEP_MANIFEST"
+  trap '[ "$BUILD_OUTCOME" = tree-moved ] || BUILD_OUTCOME=recovery
+    lane_tally "$BUILD_OUTCOME" "$lane_build"; lane_tally "done" ""; stop_lanes' EXIT
+  for lane_build in $SINGLE_BUILDS; do
+    ! lane_ends || break
+    [ "$lane_build" != "${CHECK_RERUN_KILLED_JOB:-}" ] || continue
+    single_build "$lane_build" >>"$result.out" 2>&1
+    case "$BUILD_OUTCOME" in
+      FAIL|KILLED|UNRUN)
+        lane_tally build-ended "$lane_build=$BUILD_OUTCOME"
+        cp "$LOG_DIR/$lane_build.log" "$LOG_DIR/test-jobs/lane-build.$lane_build.log" ;;
+    esac
+  done
+  trap - EXIT
+  lane_tally "done" ""
+}
+
+# run_test_step_lane <worker or "+builds"> <result file>: a lane of the test step.
+run_test_step_lane() {
+  if [ "$1" = "+builds" ]; then
+    run_build_lane "$2"
+  else
+    run_test_lane "$@"
+  fi
+}
+
 # run_lanes <lane function> <result file prefix> <worker>...: one lane per
 # worker, side by side; with no worker, one lane for all. The lanes run in the
 # background, because a shell waiting for a foreground command would not see a
@@ -1451,6 +1566,7 @@ run_lanes() {
           recovery) recovery_job="${recovery_job:+$recovery_job }$value" ;;
           tree-moved) tree_moved_job="${tree_moved_job:+$tree_moved_job }$value" ;;
           stopped) stopped_refusals=1 ;;
+          build-ended) LANE_BUILD_OUTCOMES+=" $value" ;;
           done) complete=1 ;;
         esac
       done <"$value"
@@ -1463,8 +1579,10 @@ run_lanes() {
   LANE_STOP=""
 }
 
+# cargo_test_jobs [+builds]: the `test` step; with +builds, which only a gate whose
+# builds_have_a_lane says so passes, the single builds run in one more of its lanes.
 cargo_test_jobs() {
-  local label="test"
+  local label="test" builds_lane="${1:-}"
   local log="$LOG_DIR/test.log"
   if try_reuse_step "$label" "$log"; then
     return
@@ -1652,7 +1770,8 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   local -a failed=() killed=() unrun=() stale=()
   local visit_log="$job_dir/visit-transcript.log"
   : >"$visit_log"
-  run_lanes run_test_lane "$job_dir/lane" "${lanes[@]}"
+  [ -n "$builds_lane" ] && lanes+=("$builds_lane")
+  run_lanes run_test_step_lane "$job_dir/lane" "${lanes[@]}"
   if [ "$count" -lt "${#run_queue[@]}" ] && [ "${#unrun[@]}" -eq 0 ] && [ -z "$recovery_job" ]; then
     unrun+=("jobs-that-no-lane-started")
   fi
@@ -2327,30 +2446,29 @@ run_step "fmt" cargo fmt --all --check
 if [ "$QUICK" -eq 0 ]; then
   run_step "public-ledger-unit" public_ledger_unit
 fi
-cargo_build "check" check --workspace --all-targets
-cargo_build "clippy" clippy --workspace --all-targets -- -D warnings
+# With a build lane, `check` and `clippy` run beside the test jobs, so they are
+# asked for after the test step; without one, before it.
+builds_lane=""
+[ "$QUICK" -eq 0 ] && builds_have_a_lane && builds_lane="+builds"
+if [ -z "$builds_lane" ]; then
+  single_build check
+  single_build clippy
+fi
 if [ "$QUICK" -eq 0 ]; then
   # The test jobs run first: a listing that lands on a worker which still holds
   # its package's build repeats none of it.
-  cargo_test_jobs
+  cargo_test_jobs "$builds_lane"
+  if [ -n "$builds_lane" ]; then
+    single_build check
+    single_build clippy
+  fi
   cargo_test_lists
   # Gate evidence witness & per-crate ratchet (bead fa-czx), then the invariant
   # cross-check (bead fa-37f).
   run_evidence_gates
-  # The robot-schema fixture pin (plan Appendix D, bead fa-12x): `fa
-  # robot-docs schema --json` equals registries/robot_schema/<v>.jsonl byte
-  # for byte. Its own target, so a missing pin is a failure, never zero
-  # matched tests.
-  cargo_build "robot-schema" test -p fa-cli --test robot_schema
-  # Fuzz corpora and targets smoke campaign (plan §16.8, bead fa-tre):
-  # replays every checked-in seed and synthesized golden vector with
-  # deterministic PRNG mutations across all 7 live decoder/parser targets.
-  cargo_build "fuzz-smoke" run -p fa-fuzz --bin fa-fuzz-smoke
-  # Operation-cost witness gate (plan Appendix G, beads fa-tu58 / fa-i5s):
-  # verifies the 19 §17 manifests and all 9 counted kernel operation
-  # witnesses. It measures no §17 workload: every §17 benchmark reports
-  # `bench_unmeasured` until fa-ykbp (fa-e75k withdrew the earlier timings).
-  cargo_build "bench-smoke" run -p fa-bench --bin fa-bench -- --smoke --json
+  single_build robot-schema
+  single_build fuzz-smoke
+  single_build bench-smoke
   # Substrate conformance mutation gate (plan §16.3, bead fa-zy1):
   # inverts each #[test] in crates/fa-conformance/tests/substrate.rs via
   # FA_CONFORMANCE_INVERT and proves that exactly that test fails.
@@ -2424,11 +2542,8 @@ if ! try_reuse_step "registries" "$REG_LOG"; then
   fi
 fi
 if [ "$QUICK" -eq 0 ]; then
-  cargo_build "registry-check" test -p registry-check --bins
-  # Reachability (fa-2ioe): a library module no surface references needs a
-  # live registries/unwired_modules.toml row. `cargo test -p xtask` judges
-  # the tree alone; this step also fails a row past its expiry date.
-  cargo_build "reachability" run -p xtask -- reachability --today "$(date -u +%F)"
+  single_build registry-check
+  single_build reachability
 fi
 
 # Forbidden dependencies (plan §1 constraint 1): every first-party crate may
