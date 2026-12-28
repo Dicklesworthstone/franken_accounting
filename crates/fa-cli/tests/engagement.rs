@@ -2847,17 +2847,32 @@ fn the_draw_record_does_not_reveal_the_items_and_a_wrong_secret_is_refused() {
     let shown = f.ok(&["engagement", "show", "FY26-audit"]);
     assert_eq!(rows(data(&shown), "draws").len(), 2);
     // A draw's flag on another subcommand is refused, not ignored, and the
-    // refusal names the subcommand it belongs to (the registry's check,
-    // c6104bc22, which runs before the command's own).
-    let (status, stray) = f.run(&["engagement", "show", "FY26-audit", "--seed", "7"]);
-    assert_eq!(status, 2, "{}", stray.render());
-    assert!(
-        text(data(&stray), "message").contains(
-            "--seed is not a flag of `fa engagement show`; it belongs to engagement draw"
-        ),
-        "{}",
-        stray.render()
-    );
+    // refusal names the subcommand it belongs to. The registry's check
+    // (c6104bc22) is the only one: fa engagement keeps no list of its own
+    // (fa-w3am), so every flag only a draw takes is pinned here.
+    for flag in [
+        "--account",
+        "--method",
+        "--seed",
+        "--secret",
+        "--interval",
+        "--tolerable",
+        "--expected",
+        "--confidence",
+        "--max-tainting",
+        "--as-of",
+        "--count",
+    ] {
+        let (status, stray) = f.run(&["engagement", "show", "FY26-audit", flag, "7"]);
+        assert_eq!(status, 2, "{flag}: {}", stray.render());
+        let said =
+            format!("{flag} is not a flag of `fa engagement show`; it belongs to engagement draw");
+        assert!(
+            text(data(&stray), "message").contains(&said),
+            "{}",
+            stray.render()
+        );
+    }
     // The right file opens it.
     let opened = f.ok(&evaluate_draw("FY26-audit", "1", "auditor.secret"));
     assert_eq!(

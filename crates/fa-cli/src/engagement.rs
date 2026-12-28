@@ -33,35 +33,11 @@ const PROPOSE_EXAMPLE: &str = "fa adjustment propose --engagement <id> --intent 
 const SUD_EXAMPLE: &str = "fa engagement sud <id> [--definition us_gaap_small_company_income_statement] [--definition us_gaap_small_company_balance_sheet] --json";
 const DECIDE_EXAMPLE: &str = "fa adjustment book --engagement <id> --proposal <n> --entry E:<vid> --json, or fa adjustment pass --engagement <id> --proposal <n> --reason ClearlyTrivial|BelowPerformanceMateriality|ManagementDeclined|Other --json";
 
-/// The flags only `engagement draw` reads (fa-r8zg.54). The verb's one flag
-/// list admits them for every subcommand, so the others refuse them rather
-/// than ignore them.
-const DRAW_ONLY: &[&str] = &[
-    "--account",
-    "--method",
-    "--seed",
-    "--secret",
-    "--interval",
-    "--tolerable",
-    "--expected",
-    "--confidence",
-    "--max-tainting",
-    "--as-of",
-    "--count",
-];
-
+/// Each subcommand takes only the flags its own usage line in verbs.toml
+/// names: the registry's flag check refuses any other before this runs, on
+/// every route (fa-w3am), so a draw's flag elsewhere is refused, not ignored.
 pub(crate) fn engagement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
-    if sub != Some("draw")
-        && let Some(flag) = DRAW_ONLY
-            .iter()
-            .find(|flag| !args.flag_all(flag).is_empty())
-    {
-        return Err(usage(
-            format!("{flag} is used only by fa engagement draw"),
-            "omit it here; fa engagement draw <id> --account <code> --method mus|sequential ... draws a recorded sample",
-        ));
-    }
     match sub {
         Some("open") => open(ctx, args),
         Some("list") => list(ctx, args),
