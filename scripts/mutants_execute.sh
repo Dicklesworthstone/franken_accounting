@@ -3,7 +3,7 @@
 # scripts/mutants_execute.sh — execute the named kernel-law mutations
 #
 # Usage: scripts/mutants_execute.sh --out <new folder> [--at <commit>] [MUT-id ...]
-#        scripts/mutants_execute.sh --record <new folder> <run folder>...
+#        scripts/mutants_execute.sh --record <new folder> [--landed-commit <commit>] <run folder>...
 #
 # registries/mutants.toml names each mutation: its file, the exact `find`
 # text, the replacement, and the tests that must kill it. `xtask mutants`
@@ -18,7 +18,9 @@
 #
 # --record writes kernel_laws.results and kernel_laws.toml from the folders of
 # a full campaign. They replace the files in evidence/mutation, and
-# `cargo test -p xtask mutants` judges them.
+# `cargo test -p xtask mutants` judges them. If the runs exported a commit that
+# was still to land, --landed-commit names the landed one; the record is refused
+# unless both have the same tree.
 #
 # Verdicts (scripts/lib/gate_verdict.sh), one per mutant:
 #   PASS  every killed_by test passed unmutated and failed mutated

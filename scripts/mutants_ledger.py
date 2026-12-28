@@ -4,7 +4,7 @@
 usage: mutants_ledger.py <root> ids
        mutants_ledger.py <root> run <MUT-id>...
        mutants_ledger.py <run folder> collect <commit> <tree> <exit code> <MUT-id>...
-       mutants_ledger.py <new folder> record <run folder>...
+       mutants_ledger.py <new folder> record [--landed-commit <commit>] <run folder>...
 
 ids      every mutant id, in ledger order;
 run      apply each named mutant to the source under <root> and run its
@@ -20,7 +20,10 @@ collect  read <run folder>/job.log, the output of one `run` job on a worker.
 record   turn finished run folders of scripts/mutants_execute.sh into the
          committed campaign record: kernel_laws.results and kernel_laws.toml in
          <new folder>. It refuses a mutant that is missing, run twice or not
-         KILLED, and folders from different commits or toolchains. Needs b3sum.
+         KILLED, and folders from different commits or toolchains. A mutant is
+         judged on a tree, so a campaign may run before its commit lands: with
+         --landed-commit the record names that commit of this repository, and is
+         refused unless its tree is the one the runs exported. Needs b3sum.
 """
 import json
 import os
@@ -159,7 +162,7 @@ def blake3(text):
     return subprocess.run(["b3sum", "--no-names"], input=text.encode(), capture_output=True, check=True).stdout.decode().strip()
 
 
-def record(out, runs):
+def record(out, runs, landed=None):
     """Same digests as tools/xtask/src/mutants.rs, whose test judges the result."""
     if not runs or not shutil.which("b3sum"):
         fail("record needs at least one run folder, and b3sum on the PATH")
@@ -182,6 +185,15 @@ def record(out, runs):
     if len(commits) != 1 or len(toolchains) != 1:
         fail(f"the runs differ in commit or toolchain: {sorted(commits)} {sorted(toolchains)}")
     ((commit, tree),), (toolchain,) = commits, toolchains
+    origin = []
+    if landed is not None:
+        found = subprocess.run(["git", "show", "-s", "--format=%H %T", "--end-of-options", f"{landed}^{{commit}}"],
+                               cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True)
+        landed_commit, _, landed_tree = found.stdout.strip().partition(" ")
+        if found.returncode != 0 or landed_tree != tree:
+            fail(f"--landed-commit {landed} has tree {landed_tree or 'unknown'}, the runs judged tree {tree}")
+        origin = [f"# The runs exported commit {commit}, which has the same tree."]
+        commit = landed_commit
     text = lambda value: json.dumps(value, ensure_ascii=False)
     artifact = [
         "# Kernel-law mutation campaign record (fa-0hs4.15): every registries/mutants.toml row",
@@ -189,6 +201,7 @@ def record(out, runs):
         "# run alone mutated. Written by scripts/mutants_ledger.py record. A kill proves the named",
         "# tests notice this one mutation at this revision; it does not prove they cover the law.",
         "# Results file: kernel_laws.results.",
+        *origin,
         f"commit = {text(commit)}",
         f"tree = {text(tree)}",
         f"toolchain = {text(toolchain)}",
@@ -225,7 +238,11 @@ def main(argv):
     elif mode == "collect" and len(rest) > 3:
         collect(root, *rest[:3], rest[3:])
     elif mode == "record":
-        record(root, rest)
+        landed = rest[1] if rest[:1] == ["--landed-commit"] and len(rest) > 2 else None
+        runs = rest if landed is None else rest[2:]
+        if any(folder.startswith("-") for folder in runs):
+            sys.exit(__doc__)
+        record(root, runs, landed)
     else:
         sys.exit(__doc__)
 

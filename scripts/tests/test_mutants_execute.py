@@ -171,6 +171,32 @@ class MutantsExecute(unittest.TestCase):
         self.assertEqual([line.split()[:2] for line in results], [["MUT-001", "KILLED"], ["MUT-002", "KILLED"]])
         self.assertIn("mutants = 2\nkilled = 2\n", (self.base / "record/kernel_laws.toml").read_text())
 
+    def test_a_record_names_a_landed_commit_only_if_it_has_the_tree_of_the_runs(self):
+        self.commit(row(1, "if true {", "guard"))
+        self.assertEqual(self.script("--out", "one").returncode, 0)
+        exported = self.git("rev-parse", "HEAD")
+        self.git("commit", "-qm", "the same tree, landed", "--allow-empty")
+        landed = self.git("rev-parse", "HEAD")
+        (self.source / "other.rs").write_text(OTHER + "// one byte more\n")
+        self.git("commit", "-qam", "another tree")
+        record, one = self.base / "record", self.base / "one"
+        for args, why in (
+            (("--landed-commit", "HEAD", one), "the runs judged tree"),
+            (("--landed-commit", "no-such-commit", one), "has tree unknown"),
+            (("--landed-commit", landed), "usage:"),
+            ((one, "--landed-commit", landed), "usage:"),
+            (("--landed-commit", landed, "--landed-commit", landed, one), "usage:"),
+        ):
+            refused = self.script("--record", record, *args)
+            self.assertNotEqual(refused.returncode, 0, args)
+            self.assertIn(why, refused.stderr)
+            self.assertFalse(record.exists())
+        done = self.script("--record", record, "--landed-commit", landed, one)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        written = (record / "kernel_laws.toml").read_text()
+        self.assertIn(f'\ncommit = "{landed}"\ntree = "{self.git("rev-parse", landed + "^{tree}")}"\n', written)
+        self.assertIn(f"\n# The runs exported commit {exported}, which has the same tree.\n", written)
+
 
 if __name__ == "__main__":
     unittest.main()
