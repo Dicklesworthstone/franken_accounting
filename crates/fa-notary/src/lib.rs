@@ -82,11 +82,10 @@ pub use state::{
     Checkpointed, StateCheck, StoredCheckpoint, StoredState, bundle_basis,
     bundle_basis_with_totals, chain, checkpoint, checkpoint_carried, checkpoint_carried_counted,
     checkpoint_carried_with_totals, checkpoint_carried_with_totals_counted, checkpoint_counted,
-    checkpoint_with_totals, checkpoint_with_totals_counted, latest, prove_balance,
-    prove_consistency, prove_inclusion, prove_prefix, prove_scope, state_oid, state_vid,
-    stored_checkpoint, stored_checkpoint_with_totals, verify_accumulator,
-    verify_accumulator_counted, verify_accumulator_with_totals,
-    verify_accumulator_with_totals_counted,
+    checkpoint_with_totals, latest, prove_balance, prove_consistency, prove_inclusion,
+    prove_prefix, prove_scope, state_oid, state_vid, stored_checkpoint,
+    stored_checkpoint_with_totals, verify_accumulator, verify_accumulator_counted,
+    verify_accumulator_with_totals, verify_accumulator_with_totals_counted,
 };
 
 /// Refusal codes the notary issues (`FA-REF-12x`).

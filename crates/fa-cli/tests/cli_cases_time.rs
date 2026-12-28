@@ -2769,6 +2769,41 @@ fn audit_samples_are_reproducible_from_the_seed_at_a_recorded_sequence() -> std:
         .map(|row| text(row, "tainting"))
         .collect();
     assert!(taints.contains(&"1/10"), "{evaluated:?}");
+    assert!(
+        arr(&evaluated, "understatements").is_empty(),
+        "{evaluated:?}"
+    );
+    // An item audited above its book value is listed with what it is
+    // understated by, and counted. It leaves the limit where the
+    // overstatements alone put it: with none, the basic precision, 900.00.
+    let understated: Vec<String> = arr(&mus, "selected")
+        .iter()
+        .map(|row| {
+            let audited = match text(row, "basis") {
+                "top_stratum" => "705.00 USD",
+                _ => text(row, "book_value"),
+            };
+            format!(
+                r#"{{"item_id":"{}","audited":"{audited}"}}"#,
+                text(row, "item_id")
+            )
+        })
+        .collect();
+    let understated = write(
+        &dir,
+        "understated.json",
+        &format!(r#"{{"items":[{}]}}"#, understated.join(",")),
+    );
+    let argv = evaluate(&understated);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let under = doc(&draw(&argv));
+    assert_eq!(under.get("misstatement_count"), Some(&Json::Int(0)));
+    assert_eq!(under.get("understatement_count"), Some(&Json::Int(1)));
+    let listed = arr(&under, "understatements");
+    assert_eq!(listed.len(), 1, "{under:?}");
+    assert_eq!(text(&listed[0], "item_id"), text(top[0], "item_id"));
+    assert_eq!(text(&listed[0], "understatement"), "5.00 USD");
+    assert_eq!(text(&under, "upper_misstatement_limit"), "900.00 USD");
     // An audited set that leaves out a selected item answers another sample
     // (exit 8), and evaluation needs the sample's recorded sequence (exit 2).
     let partial = write(

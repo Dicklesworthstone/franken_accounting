@@ -959,7 +959,10 @@ pub(crate) fn evaluate_draw(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                         "misstatement_count",
                         Json::Int(result.misstatement_count as i128),
                     ),
-                    ("understatement_count", Json::Int(understatements as i128)),
+                    (
+                        "understatement_count",
+                        Json::Int(understatements.len() as i128),
+                    ),
                     (
                         "top_stratum_misstatement",
                         s(render(result.top_stratum_misstatement)?),
@@ -975,6 +978,7 @@ pub(crate) fn evaluate_draw(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                         s(result.upper_misstatement_limit_exact.to_string()),
                     ),
                     ("misstatements", Json::Arr(misstatements)),
+                    ("understatements", Json::Arr(understatements)),
                 ]),
                 Json::Null,
                 summary,

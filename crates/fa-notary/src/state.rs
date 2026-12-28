@@ -1088,20 +1088,9 @@ pub async fn checkpoint_with_totals<V: asupersync::fs::Vfs + Clone>(
     signer: &dyn CheckpointSigner,
     k_book: &[u8; 32],
 ) -> Outcome<Checkpointed> {
-    checkpoint_with_totals_counted(db, ctx, book, signer, k_book)
+    checkpoint_inner(db, ctx, book, signer, None, Some(k_book))
         .await
         .map(|(res, _)| res)
-}
-
-/// [`checkpoint_with_totals`] together with its native journal observation census.
-pub async fn checkpoint_with_totals_counted<V: asupersync::fs::Vfs + Clone>(
-    db: &mut Database<V>,
-    ctx: &PurposeContexts,
-    book: &BookContext,
-    signer: &dyn CheckpointSigner,
-    k_book: &[u8; 32],
-) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
-    checkpoint_inner(db, ctx, book, signer, None, Some(k_book)).await
 }
 
 /// [`checkpoint`] using a handle-owned [`CarriedAccumulator`] memo when the

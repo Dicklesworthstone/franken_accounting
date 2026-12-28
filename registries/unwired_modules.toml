@@ -441,12 +441,6 @@ path = "fa_notary::state::checkpoint_with_totals"
 consumer = "crates/fa-notary/tests/notary/access_events.rs"
 reason = "Cold-build checkpoint helper with totals_index_root exercised by fa-notary tests; production facade calls checkpoint_carried_with_totals (fa-r8zg.55)."
 
-[[unwired_item]]
-path = "fa_notary::state::checkpoint_with_totals_counted"
-owner_bead = "fa-r8zg.55"
-reason = "Counted cold-build checkpoint helper called by checkpoint_with_totals; production facade calls checkpoint_carried_with_totals."
-expires = "2027-01-21"
-
 [[verification_item]]
 path = "fa_notary::state::stored_checkpoint"
 consumer = "crates/fa-notary/tests/notary.rs"
@@ -463,10 +457,4 @@ consumer = "crates/fa-notary/tests/notary_evidence_and_carry.rs"
 reason = "Counted no-totals-key convenience wrapper around verify_accumulator_with_totals_counted exercised by fa-notary integration tests (fa-r8zg.55)."
 
 # ---- In-progress library halves awaiting CLI/surface wiring under their open/in_progress beads ----
-
-[[unwired_item]]
-path = "fa_lantern::sample::collect_understatements"
-owner_bead = "fa-r8zg.54"
-reason = "Sequential sampling understatement collector; no command calls it: the recorded sequential evaluation lists understatements from its own result (fa-r8zg.54)."
-expires = "2027-01-21"
 

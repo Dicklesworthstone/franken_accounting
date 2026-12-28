@@ -1258,15 +1258,16 @@ fn stringer(
     )
 }
 
-/// The overstated items with their tainting and rank, and the number of
-/// understated ones (counted, never bounded).
+/// The overstated items with their tainting and rank, and the understated
+/// ones with what each is understated by (listed, never bounded:
+/// fa-lantern's `collect_understatements`).
 fn misstatement_rows(
     items: &[sample::AuditedSampleItem],
     result: &sample::StringerEvaluation,
     plan: &sample::MusSamplePlan,
     unit: UnitId,
     units: &fa_money::UnitRegistry,
-) -> Result<(Vec<Json>, usize), Fail> {
+) -> Result<(Vec<Json>, Vec<Json>), Fail> {
     let render = |amount: Amount| render_amount(amount, units);
     let taintings: BTreeMap<&str, String> = result
         .ranked_taintings
@@ -1280,16 +1281,12 @@ fn misstatement_rows(
         .map(|(rank, (id, _))| (id.as_str(), rank + 1))
         .collect();
     let mut misstatements = Vec::new();
-    let mut understatements = 0usize;
     for item in items {
         let difference = item
             .book_value
             .mantissa
             .checked_sub(item.audited_value.mantissa)
             .ok_or_else(|| Fail::Internal("sample overstatement overflows".into()))?;
-        if difference < 0 {
-            understatements += 1;
-        }
         if difference <= 0 {
             continue;
         }
@@ -1315,6 +1312,16 @@ fn misstatement_rows(
             ),
         ]));
     }
+    let understatements = sample::collect_understatements(items)
+        .map_err(sample_error)?
+        .into_iter()
+        .map(|(id, amount)| {
+            Ok(obj(vec![
+                ("item_id", s(id)),
+                ("understatement", s(render(amount)?)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
     Ok((misstatements, understatements))
 }
 
@@ -1328,12 +1335,13 @@ fn emit_evaluation(
     items: &[sample::AuditedSampleItem],
     result: &sample::StringerEvaluation,
     misstatements: Vec<Json>,
-    understatements: usize,
+    understatements: Vec<Json>,
 ) -> Result<(), Fail> {
     let render = |amount: Amount| render_amount(amount, units);
     let limit = render(result.upper_misstatement_limit)?;
+    let understated = understatements.len();
     let human = format!(
-        "Stringer evaluation at {}% of the MUS sample of {} ({} items, interval {}): upper misstatement limit {limit}; basic precision {}, most likely error {}, incremental allowance {}; {} overstated, {understatements} understated; this sample was not recorded, so other draws of the account cannot be counted (fa engagement draw records one)",
+        "Stringer evaluation at {}% of the MUS sample of {} ({} items, interval {}): upper misstatement limit {limit}; basic precision {}, most likely error {}, incremental allowance {}; {} overstated, {understated} understated (listed, never bounded); this sample was not recorded, so other draws of the account cannot be counted (fa engagement draw records one)",
         confidence_bps / 100,
         drawn.code,
         items.len(),
@@ -1386,7 +1394,7 @@ fn emit_evaluation(
                 "misstatement_count",
                 Json::Int(result.misstatement_count as i128),
             ),
-            ("understatement_count", Json::Int(understatements as i128)),
+            ("understatement_count", Json::Int(understated as i128)),
             (
                 "top_stratum_misstatement",
                 s(render(result.top_stratum_misstatement)?),
@@ -1403,6 +1411,7 @@ fn emit_evaluation(
                 s(result.upper_misstatement_limit_exact.to_string()),
             ),
             ("misstatements", Json::Arr(misstatements)),
+            ("understatements", Json::Arr(understatements)),
             ("recorded", Json::Bool(false)),
         ],
         &human,

@@ -1084,24 +1084,27 @@ pub fn evaluate_stringer_bound_with_max_tainting(
 }
 
 /// Collect understatements (`audited_value > book_value`) separately so they
-/// are reported honestly without reducing the overstatement upper limit.
-#[must_use]
-pub fn collect_understatements(audited_items: &[AuditedSampleItem]) -> Vec<(String, Amount)> {
-    audited_items
-        .iter()
-        .filter_map(|item| {
-            let diff = item
-                .audited_value
-                .mantissa
-                .checked_sub(item.book_value.mantissa)?;
-            (diff > 0).then(|| {
-                (
-                    item.item_id.clone(),
-                    Amount::new(item.book_value.unit, diff),
-                )
-            })
-        })
-        .collect()
+/// are reported honestly without reducing the overstatement upper limit:
+/// each understated item with the amount it is understated by, in sample
+/// order. A difference outside `i128` is an error, never a dropped item.
+pub fn collect_understatements(
+    audited_items: &[AuditedSampleItem],
+) -> Result<Vec<(String, Amount)>, LanternError> {
+    let mut understatements = Vec::new();
+    for item in audited_items {
+        let diff = item
+            .audited_value
+            .mantissa
+            .checked_sub(item.book_value.mantissa)
+            .ok_or(LanternError::Overflow("sample understatement"))?;
+        if diff > 0 {
+            understatements.push((
+                item.item_id.clone(),
+                Amount::new(item.book_value.unit, diff),
+            ));
+        }
+    }
+    Ok(understatements)
 }
 
 // ---------------------------------------------------------------------------
@@ -2561,6 +2564,44 @@ mod tests {
                 Err(LanternError::Parameter { ref name, .. }) if name == "misstatements"
             ));
         }
+    }
+
+    /// Understated items are listed with what they are understated by, in
+    /// sample order; overstated and exact items are not. Listing them leaves
+    /// the Stringer limit where the overstatements alone put it, and a
+    /// difference outside `i128` is refused, not dropped.
+    #[test]
+    fn understatements_are_listed_with_their_amount_and_leave_the_limit_alone() {
+        let usd = UnitId(1);
+        let item = |id: &str, book: i128, audited: i128| AuditedSampleItem {
+            item_id: id.into(),
+            book_value: Amount::new(usd, book),
+            audited_value: Amount::new(usd, audited),
+        };
+        let interval = Amount::new(usd, 100_000);
+        let overstated = vec![item("AR-1", 10_000, 9_000), item("AR-3", 30_000, 30_000)];
+        let mixed = vec![
+            item("AR-1", 10_000, 9_000),
+            item("AR-2", 20_000, 25_000),
+            item("AR-3", 30_000, 30_000),
+            item("AR-4", 40_000, 40_001),
+        ];
+        assert_eq!(
+            collect_understatements(&mixed).unwrap(),
+            vec![
+                ("AR-2".to_string(), Amount::new(usd, 5_000)),
+                ("AR-4".to_string(), Amount::new(usd, 1)),
+            ]
+        );
+        assert_eq!(collect_understatements(&overstated).unwrap(), Vec::new());
+        assert_eq!(
+            evaluate_stringer_bound(interval, 9_500, &mixed).unwrap(),
+            evaluate_stringer_bound(interval, 9_500, &overstated).unwrap()
+        );
+        assert!(matches!(
+            collect_understatements(&[item("AR-9", -1, i128::MAX)]),
+            Err(LanternError::Overflow(_))
+        ));
     }
 
     #[test]

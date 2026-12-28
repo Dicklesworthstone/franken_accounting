@@ -3489,8 +3489,8 @@ fields = ["engagement:string", "number:int", "method:string", "as_of:date?", "po
 
 [[shape]]
 name = "recorded_stringer"
-doc = "The Stringer evaluation of a recorded MUS draw at its recorded confidence and largest error: the sample's digest and interval, the counts, the exact-then-ceiling components and each misstatement."
-fields = ["sample_digest:hex", "interval:amount", "sample_size:int", "misstatement_count:int", "understatement_count:int", "top_stratum_misstatement:amount", "basic_precision:amount", "most_likely_error:amount", "incremental_allowance:amount", "upper_misstatement_limit_exact:string", "misstatements:[sample_misstatement]"]
+doc = "The Stringer evaluation of a recorded MUS draw at its recorded confidence and largest error: the sample's digest and interval, the counts, the exact-then-ceiling components and each misstatement, and each understated item with what it is understated by."
+fields = ["sample_digest:hex", "interval:amount", "sample_size:int", "misstatement_count:int", "understatement_count:int", "top_stratum_misstatement:amount", "basic_precision:amount", "most_likely_error:amount", "incremental_allowance:amount", "upper_misstatement_limit_exact:string", "misstatements:[sample_misstatement]", "understatements:[stringer_understatement]"]
 
 [[shape]]
 name = "recorded_sequential"
@@ -3540,14 +3540,19 @@ fields = ["proposal:proposal_row", "control_entry:hex", "recorded_at:seq", "alre
 [[event]]
 name = "sample_evaluated"
 book = true
-doc = "The Stringer evaluation of one re-drawn MUS sample (same account, seed, interval, as_of and known_at) against the auditor's value for every selected item: the confidence, the sample's digests, the counts, the exact-then-ceiling components (basic precision, most likely error, incremental allowance) and the upper misstatement limit, with its exact value in minor units, and each overstated item with its tainting and rank (top-stratum items carry their overstatement in full, without a tainting). A statistic for the auditor's conclusion, not the conclusion. Nothing is written to the book."
-fields = ["account:string", "unit:string", "as_of:date?", "known_at:seq", "seed:int", "interval:amount", "confidence_percent:int", "tolerable:amount?", "expected:amount?", "population_digest:hex", "sample_digest:hex", "sample_size:int", "misstatement_count:int", "understatement_count:int", "top_stratum_misstatement:amount", "basic_precision:amount", "most_likely_error:amount", "incremental_allowance:amount", "upper_misstatement_limit:amount", "upper_misstatement_limit_exact:string", "misstatements:[sample_misstatement]", "recorded:bool"]
+doc = "The Stringer evaluation of one re-drawn MUS sample (same account, seed, interval, as_of and known_at) against the auditor's value for every selected item: the confidence, the sample's digests, the counts, the exact-then-ceiling components (basic precision, most likely error, incremental allowance) and the upper misstatement limit, with its exact value in minor units, and each overstated item with its tainting and rank (top-stratum items carry their overstatement in full, without a tainting), and each understated item with what it is understated by (listed, never bounded). A statistic for the auditor's conclusion, not the conclusion. Nothing is written to the book."
+fields = ["account:string", "unit:string", "as_of:date?", "known_at:seq", "seed:int", "interval:amount", "confidence_percent:int", "tolerable:amount?", "expected:amount?", "population_digest:hex", "sample_digest:hex", "sample_size:int", "misstatement_count:int", "understatement_count:int", "top_stratum_misstatement:amount", "basic_precision:amount", "most_likely_error:amount", "incremental_allowance:amount", "upper_misstatement_limit:amount", "upper_misstatement_limit_exact:string", "misstatements:[sample_misstatement]", "understatements:[stringer_understatement]", "recorded:bool"]
 
 [[event]]
 name = "search_verified"
 book = true
 doc = "The full-text BM25 search index rebuilt from the journal at `known_at` over entries, documents and recorded findings and verified against a fresh rebuild (plan §9, fa-qip): the counts of entries, documents, findings and total indexed records, the canonical corpus digest (`corpus_hash`), and the BM25 index digest (`index_digest`, matching `fa search --kind all` at the same frontier)."
 fields = ["known_at:seq", "entries:int", "documents:int", "findings:int", "records:int", "corpus_hash:hex", "index_digest:hex"]
+
+[[shape]]
+name = "stringer_understatement"
+doc = "One sample item audited above its book value, with what it is understated by. Listed and counted (`understatement_count`), never in the Stringer limit, which bounds overstatement only."
+fields = ["item_id:string", "understatement:amount"]
 
 [[shape]]
 name = "sample_misstatement"
