@@ -394,6 +394,39 @@ fn self_sourced_documents_do_not_meet_the_minimum_until_reviewed() {
     assert!(r.is_ok(), "{r:?}");
 }
 
+/// A rate says what money was worth, not that anything happened (fa-j1ou):
+/// alone it meets no minimum but that of a class that names it.
+#[test]
+fn a_rate_does_not_meet_the_evidence_minimum_of_an_original() {
+    let mut h = harness();
+    let quote = b"1 EUR = 1.10 USD on 2026-03-15";
+    let rate = h.document(fa_journal::fx::RATE_DOCUMENT_KIND, HUMAN_UPLOAD, quote);
+    h.add_document(&rate).expect("admitted");
+
+    // The role it is cited in makes no difference.
+    for role in [ROLE_SOURCE, fa_journal::fx::RATE_EVIDENCE_ROLE] {
+        for class in [EntryClass::ORIGINAL, EntryClass::PENDING] {
+            let mut p = if class == EntryClass::PENDING {
+                h.pending(h.rent_legs(7_000), b"rate-only")
+            } else {
+                h.proposal(h.rent_legs(7_000), b"rate-only", class)
+            };
+            p.evidence = vec![rate.evidence_ref(role)];
+            let r = h.post(h.request(p, &["post"])).unwrap_err();
+            assert_eq!((r.code, r.exit), ("FA-REF-080", exit::REFUSAL), "{r}");
+            assert!(r.message.contains("a Rate document says"), "{}", r.message);
+            assert!(entry_absent(&h, b"rate-only"));
+        }
+    }
+
+    // Beside a document of the event it takes nothing away.
+    let mut p = h.proposal(h.rent_legs(7_000), b"rate-only", EntryClass::ORIGINAL);
+    p.evidence.push(rate.evidence_ref(ROLE_SOURCE));
+    p.evidence.sort();
+    let r = h.post(h.request(p, &["post"]));
+    assert!(r.is_ok(), "{r:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Attestations (fa-g21, plan §9.2–§9.3): a Reviewed attestation by another
 // principal promotes a self-sourced document; the preparer's ManualAssertion

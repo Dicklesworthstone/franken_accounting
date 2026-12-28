@@ -92,7 +92,7 @@ pub struct RecordedDocument {
 pub enum ReviewAttention {
     /// The reviewer prepared this entry, so someone else must approve it.
     PreparedByReviewer,
-    /// It cites fewer documents than its class asks for.
+    /// It cites fewer documents of a kind that counts than its class asks for.
     BelowEvidenceMinimum { cited: usize, needed: usize },
     /// A shown leg is above the reviewer's ceiling for its unit.
     AboveCeiling { leg: usize, ceiling: Amount },
@@ -179,24 +179,36 @@ fn period_on(book: &BookContext, day: DateDay, named: Option<&str>) -> Option<Pe
     fa_time::resolve_period(&periods, day, named).ok().cloned()
 }
 
-/// `evidence` is the policy an entry's citations are judged by, or `None` for
-/// a reader who may not see them, whom their number would tell something.
+/// `documents` is `None` for a reader who may not see what the entry cites,
+/// whom their number would tell something.
 fn attention(
     proposal: &EntryPayload,
     shown: &[ReviewedLeg],
     capability: &Capability,
-    evidence: Option<&EvidencePolicy>,
+    policy: &EvidencePolicy,
+    documents: Option<&[ReviewedDocument]>,
 ) -> Vec<ReviewAttention> {
     let mut out = Vec::new();
     if proposal.principal_ref == capability.holder() {
         out.push(ReviewAttention::PreparedByReviewer);
     }
-    if let Some(policy) = evidence
+    if let Some(documents) = documents
         && let Some(minimum) = proposal.class.name().and_then(|name| policy.minimum(name))
         && minimum.requirement == Requirement::Documents
     {
         let needed = usize::from(minimum.min_documents);
-        let cited = proposal.evidence.len();
+        // One the book does not hold yet has no kind to judge it by.
+        let cited = documents
+            .iter()
+            .filter(|document| {
+                document
+                    .recorded
+                    .as_ref()
+                    .is_none_or(|recorded| minimum.kinds.admits(recorded.kind))
+            })
+            .map(|document| document.oid)
+            .collect::<BTreeSet<_>>()
+            .len();
         if cited < needed {
             out.push(ReviewAttention::BelowEvidenceMinimum { cited, needed });
         }
@@ -497,12 +509,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     reverse_on: reverse_on.filter(|_| whole),
                     preparer: proposal.principal_ref,
                     hidden_legs: proposal.legs.len() - legs.len(),
-                    attention: attention(
-                        proposal,
-                        &legs,
-                        capability,
-                        show_documents.then_some(policy),
-                    ),
+                    attention: attention(proposal, &legs, capability, policy, documents.as_deref()),
                     legs,
                     description,
                     documents,

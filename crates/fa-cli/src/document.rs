@@ -2992,19 +2992,13 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     capability.clone(),
                 )?;
                 // An assertion says that no document exists, so an intent that
-                // the book plans on its own documents gets none. A rate shows
-                // what the money was worth, not that the transaction happened.
-                let documented = proposal
-                    .evidence
-                    .iter()
-                    .any(|cited| cited.role != fa_journal::RATE_EVIDENCE_ROLE);
-                if documented
-                    && book
-                        .plan(unapproved(proposal.clone())?, &capability)?
-                        .is_ok()
+                // the book plans without one gets none.
+                if book
+                    .plan(unapproved(proposal.clone())?, &capability)?
+                    .is_ok()
                 {
                     return Err(usage(
-                        "the documents this entry cites already meet its evidence minimum, so it needs no ManualAssertion; nothing was recorded",
+                        "this entry already meets the evidence minimum of its class, so it needs no ManualAssertion; nothing was recorded",
                         "fa post --intent <entry.json> --json, with the same --evidence",
                     ));
                 }

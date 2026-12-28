@@ -1,6 +1,8 @@
 # Foreign-currency invoices and settlements in scenarios
 
 Typed invoices and bills accept a retained Rate document through `--fx-rate`.
+The rate says what the money was worth; the invoice or bill itself is still
+cited with `--evidence`.
 The default law is `SpotClose`; `--fx-law PeriodAverage` selects the existing
 period-average valuation law. The ordinary posting pipeline calculates all
 functional amounts and verifies the rate's currency, purpose, date and rounding

@@ -890,6 +890,74 @@ fn manual_fx_intent_plans_and_commits_its_retained_exact_valuation() {
     assert_eq!(head(&f.book), before_retry);
 }
 
+/// A rate says what a euro was worth, not that a sale took place (fa-j1ou).
+#[test]
+fn a_foreign_sale_whose_only_paper_is_a_rate_is_refused() {
+    let f = Fixture::new();
+    let customer = f.file(
+        "customer.json",
+        r#"{"code":"CUST","kind":"Customer","name":"Foreign customer"}"#,
+    );
+    ok(&f.book, &["party", "add", &customer]);
+    let rate = f.rate("spot", "spot_close", "2026-03-05", "11", "10", "HalfEven");
+    let rate_oid = text(data(&rate), "oid");
+    let rate_ref = format!("D:{rate_oid}");
+    let intent = f.intent("sale", rate_oid, "SpotClose");
+    let invoice = [
+        "invoice",
+        "--party",
+        "CUST",
+        "--number",
+        "INV-1",
+        "--date",
+        "2026-03-05",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        r#"amount="10.00 EUR""#,
+        "--fx-rate",
+        &rate_ref,
+    ];
+    for command in [&["post", "--intent", &intent][..], &invoice[..]] {
+        let before = head(&f.book);
+        let (status, refused) = run(&f.book, command, None);
+        assert_eq!(status, 3, "{}", refused.render());
+        let refused = data(&refused);
+        assert_eq!(text(refused, "refusal_id"), "FA-REF-080");
+        let message = text(refused, "message");
+        assert!(message.contains("a Rate document says"), "{message}");
+        assert_eq!(head(&f.book), before, "a refused sale wrote to the book");
+
+        // With the paper of the sale beside the rate it posts.
+        let mut documented = command.to_vec();
+        documented.extend(["--evidence", f.evidence.as_str()]);
+        let posted = ok(&f.book, &documented);
+        let vid = text(data(&posted), "vid");
+        let explained = ok(&f.book, &["explain", "evidence", vid]);
+        let explained = data(&explained);
+        assert_eq!(explained.get("satisfied"), Some(&Json::Bool(true)));
+        let accepted = explained.get("accepted_kinds").unwrap().render();
+        assert!(accepted.contains(r#""Receipt""#), "{accepted}");
+        assert!(!accepted.contains(r#""Rate""#), "{accepted}");
+        let mut counted: Vec<_> = explained
+            .get("documents")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .map(|cited| {
+                (
+                    text(cited, "kind"),
+                    cited.get("counts_toward_minimum") == Some(&Json::Bool(true)),
+                )
+            })
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(counted, [("Rate", false), ("Receipt", true)]);
+    }
+}
+
 #[test]
 fn manual_fx_intent_refuses_a_post_only_token_before_disclosing_the_book() {
     let f = Fixture::new();

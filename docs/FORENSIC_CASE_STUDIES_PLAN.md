@@ -605,7 +605,7 @@ Rules:
 ### 2.7 The source report is provenance, never the evidence for an entry under test
 
 A reconstructed *documented historical entry* must not cite the investigation report or filing as its
-supporting document. The evidence minimum requires at least one document of any kind for Original,
+supporting document. The evidence minimum requires at least one document of any kind but a rate for Original,
 Reclassification and Adjusting (`registries/evidence_policy.toml:166-212`). Citing the report would
 therefore make every evidence-based P claim vacuous.
 

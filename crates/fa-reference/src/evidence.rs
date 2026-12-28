@@ -20,7 +20,9 @@
 //!    one a transfer chained to its predecessor by its holder — checked for
 //!    every citation, in citation order;
 //! 3. a class whose row requires documents needs at least `min_documents`
-//!    distinct cited documents of an admissible kind that count. A document
+//!    distinct cited documents of an admissible kind that count. A row that
+//!    admits any kind admits none that only values something (`Rate`): such a
+//!    document does not show that anything happened. A document
 //!    counts when its grade is not self-sourced, or when it is (`AgentUpload`,
 //!    `Generated`) and a principal reviewed it (`Reviewed`); a review by the
 //!    principal that uploaded it is `SELF_REVIEW`.
@@ -222,7 +224,9 @@ pub struct Attestations {
 
 fn admits(policy: &EvidencePolicy, set: &KindSet, kind_name: &str) -> bool {
     match set {
-        KindSet::Any => policy.kind_by_name(kind_name).is_some(),
+        KindSet::AnyExcept(_) => policy
+            .kind_by_name(kind_name)
+            .is_some_and(|kind| !kind.values_only),
         KindSet::Only(tags) => tags
             .iter()
             .any(|t| policy.kind_by_tag(*t).is_some_and(|k| k.name == kind_name)),
@@ -436,6 +440,13 @@ mod tests {
         assert_eq!(v("Original", &[cite(1, 1, 99)]), Some(STRUCTURE));
         assert_eq!(v("Revaluation", &[cite(1, 1, 1)]), Some(EVIDENCE_MINIMUM));
         assert_eq!(v("Revaluation", &[cite(3, 3, 3)]), None);
+        // A rate alone shows no sale, whatever role it is cited in; beside
+        // the invoice it takes nothing away.
+        for role in [1, 3] {
+            assert_eq!(v("Original", &[cite(3, 3, role)]), Some(EVIDENCE_MINIMUM));
+        }
+        assert_eq!(v("Pending", &[cite(3, 3, 3)]), Some(EVIDENCE_MINIMUM));
+        assert_eq!(v("Original", &[cite(1, 1, 1), cite(3, 3, 3)]), None);
         assert_eq!(v("Reversal", &[]), None);
         assert_eq!(v("PeriodControl", &[]), None);
     }

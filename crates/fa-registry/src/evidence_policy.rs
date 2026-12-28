@@ -22,6 +22,9 @@ const R: &str = "evidence_policy.toml";
 pub struct DocumentKind {
     pub tag: u8,
     pub name: String,
+    /// It says what something was worth, not that anything happened, so it
+    /// meets only a minimum that names it.
+    pub values_only: bool,
 }
 
 /// A provenance grade (plan §9.3).
@@ -67,7 +70,9 @@ impl Requirement {
 /// The kinds a minimum admits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KindSet {
-    Any,
+    /// `"any"`: every registered kind but these, the `values_only` ones,
+    /// ascending.
+    AnyExcept(Vec<u8>),
     /// Registered kind tags, ascending.
     Only(Vec<u8>),
 }
@@ -76,7 +81,7 @@ impl KindSet {
     #[must_use]
     pub fn admits(&self, kind: u8) -> bool {
         match self {
-            Self::Any => true,
+            Self::AnyExcept(tags) => tags.binary_search(&kind).is_err(),
             Self::Only(tags) => tags.binary_search(&kind).is_ok(),
         }
     }
@@ -176,12 +181,23 @@ impl EvidencePolicy {
         let empty = Vec::new();
         let mut kinds = Vec::new();
         for t in doc.arrays.get("kind").unwrap_or(&empty) {
+            let name = req_str(R, t, "name")?.to_string();
             kinds.push(DocumentKind {
                 tag: tag_u8(t, "kind")?,
-                name: req_str(R, t, "name")?.to_string(),
+                values_only: match t.get("values_only") {
+                    None => false,
+                    Some(_) => req_bool(t, "values_only", &name)?,
+                },
+                name,
             });
         }
         unique("kind", kinds.iter().map(|k| (k.tag, k.name.as_str())))?;
+        let mut values_only: Vec<u8> = kinds
+            .iter()
+            .filter(|k| k.values_only)
+            .map(|k| k.tag)
+            .collect();
+        values_only.sort_unstable();
 
         let mut grades = Vec::new();
         for t in doc.arrays.get("grade").unwrap_or(&empty) {
@@ -236,7 +252,7 @@ impl EvidencePolicy {
                 ));
             }
             let kinds_set = match t.get("kinds") {
-                Some(Value::Str(s)) if s == "any" => KindSet::Any,
+                Some(Value::Str(s)) if s == "any" => KindSet::AnyExcept(values_only.clone()),
                 Some(Value::Array(items)) if !items.is_empty() => {
                     let mut tags = Vec::new();
                     for item in items {
@@ -334,15 +350,19 @@ impl EvidencePolicy {
         self.roles.iter().find(|r| r.tag == tag)
     }
 
-    /// The names a minimum admits, for refusal text.
+    /// The kinds a minimum admits, for refusal text.
     #[must_use]
-    pub fn kind_names(&self, set: &KindSet) -> Vec<&str> {
-        match set {
-            KindSet::Any => vec!["any registered kind"],
-            KindSet::Only(tags) => tags
-                .iter()
+    pub fn describe_kinds(&self, set: &KindSet) -> String {
+        let names = |tags: &[u8]| {
+            tags.iter()
                 .filter_map(|t| self.kind_by_tag(*t).map(|k| k.name.as_str()))
-                .collect(),
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match set {
+            KindSet::AnyExcept(tags) if tags.is_empty() => "any registered kind".to_string(),
+            KindSet::AnyExcept(tags) => format!("any registered kind except {}", names(tags)),
+            KindSet::Only(tags) => names(tags),
         }
     }
 }
@@ -378,6 +398,30 @@ mod tests {
         let invoice = p.kind_by_name("Invoice").unwrap().tag;
         let reval = &p.minimum("Revaluation").unwrap().kinds;
         assert!(reval.admits(rate) && !reval.admits(invoice));
+        // A rate says what money was worth, not that anything happened
+        // (fa-j1ou): it meets no minimum that does not name it.
+        let values_only: Vec<&str> = p
+            .kinds
+            .iter()
+            .filter(|k| k.values_only)
+            .map(|k| k.name.as_str())
+            .collect();
+        assert_eq!(values_only, ["Rate"]);
+        for m in &p.minimums {
+            assert_eq!(
+                m.kinds.admits(rate),
+                m.class == "Revaluation",
+                "{}",
+                m.class
+            );
+        }
+        let original = &p.minimum("Original").unwrap().kinds;
+        assert!(original.admits(invoice));
+        assert_eq!(
+            p.describe_kinds(original),
+            "any registered kind except Rate"
+        );
+        assert_eq!(p.describe_kinds(reval), "Rate");
         assert!(p.grade_by_name("AgentUpload").unwrap().self_sourced);
         assert!(!p.grade_by_name("HumanUpload").unwrap().self_sourced);
         assert!(!p.grade_by_name("ThirdPartySigned").unwrap().intake);
@@ -415,7 +459,7 @@ mod tests {
     fn malformed_policies_are_refused() {
         let classes = EntryClasses::embedded().unwrap();
         let good = EVIDENCE_POLICY;
-        let cases: [(&str, String); 9] = [
+        let cases: [(&str, String); 10] = [
             (
                 "a class without a row",
                 good.replacen(
@@ -463,6 +507,10 @@ mod tests {
             (
                 "an empty kinds list",
                 good.replacen("kinds = [\"Rate\"]", "kinds = []", 1),
+            ),
+            (
+                "a kind whose values_only is not a boolean",
+                good.replacen("\nvalues_only = true\n", "\nvalues_only = \"yes\"\n", 1),
             ),
         ];
         for (what, text) in cases {

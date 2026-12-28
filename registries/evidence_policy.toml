@@ -12,7 +12,8 @@
 #
 # Requirements:
 #   documents       at least `min_documents` cited documents whose kind is in
-#                   `kinds` ("any" = every registered kind). Where the row
+#                   `kinds` ("any" = every registered kind but those marked
+#                   `values_only`). Where the row
 #                   says `manual_assertion = true` (the classes plan §9.2
 #                   names), a preparer's ManualAssertion attestation over the
 #                   entry's proposal digest, with a reason code from
@@ -37,6 +38,10 @@ max_document_bytes = 16777216
 max_mime_bytes = 128
 
 # ---- Document kinds (plan §9.1) ------------------------------------------
+# `values_only = true`: a document of this kind says what something was worth,
+# not that anything happened. It is cited beside the document of the event and
+# does not stand in for it: `kinds = "any"` leaves it out, and a class that
+# rests on it (Revaluation) names it.
 [[kind]]
 tag = 1
 name = "Invoice"
@@ -70,6 +75,7 @@ name = "ReceivingReport"
 [[kind]]
 tag = 11
 name = "Rate"
+values_only = true
 [[kind]]
 tag = 12
 name = "Confirmation"

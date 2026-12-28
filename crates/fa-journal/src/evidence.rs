@@ -2349,9 +2349,9 @@ pub fn check_minimum(
             "have a principal other than the uploader, holding `approve`, record a Reviewed attestation over each such document (`fa document attest review --document <oid> --as <reviewer> --grant approve --json` or the attestation library's record_review), then post again; or cite a document a person or third party supplied, recorded with `fa document add <file> --grade HumanUpload --json` by that person; never re-declare an agent's upload as a person's",
         ));
     }
-    let kinds = policy.kind_names(&min.kinds).join(", ");
+    let kinds = policy.describe_kinds(&min.kinds);
     let admissible = admissible.len();
-    let message = if cited.is_empty() {
+    let mut message = if cited.is_empty() {
         format!(
             "`{class_name}` requires at least {} document(s) ({kinds}); the entry cites none",
             min.min_documents
@@ -2363,6 +2363,17 @@ pub fn check_minimum(
             cited.len()
         )
     };
+    if let Some(kind) = cited
+        .iter()
+        .filter(|c| !min.kinds.admits(c.kind))
+        .filter_map(|c| policy.kind_by_tag(c.kind))
+        .find(|kind| kind.values_only)
+    {
+        message.push_str(&format!(
+            "; a {} document says what something was worth, not that the entry's event took place",
+            kind.name
+        ));
+    }
     let fix = if min.manual_assertion {
         "record the source document with `fa document add <file> --kind <Kind> --json` and cite the printed `evidence` object in the intent's `evidence`; or, when no document exists, the preparer records a ManualAssertion with a reason from reason_codes.toml over the proposal and keeps that proposal as a plan (`fa document attest manual --intent <entry.json> --reason <name|code> --statement <text> --plan-out <new file> --json`, or the attestation library's record_manual_assertion), then posts that plan with `fa commit --plan <that file> --json`; for an entry that needs an approval, or a caller that can write no file (MCP), the assertion goes over a sealed review: `fa post --intent <entry.json> --review-only --json`, then `fa document attest manual --review <file|hex> --digest <review_digest> --reason <name|code> --statement <text> --json`, then `fa post --review <file|hex> --digest <review_digest> --json` with each approval as `--approval <vid>` — never fabricate a document"
     } else {
@@ -4062,6 +4073,21 @@ mod tests {
         let wrong = check_minimum(&p, "Revaluation", &[invoice]).unwrap_err();
         assert!(wrong.message.contains("0 admissible"), "{}", wrong.message);
         assert!(check_minimum(&p, "Revaluation", &[invoice, rate]).is_ok());
+        // A rate values an entry and shows no event, whoever supplied it: a
+        // review of it would not help either (fa-j1ou).
+        for class in ["Original", "Adjusting", "Reclassification", "Pending"] {
+            for alone in [rate, doc("Rate", agent)] {
+                let r = check_minimum(&p, class, &[alone]).unwrap_err();
+                assert_eq!(r.code, code::EVIDENCE_MINIMUM, "{class}: {r}");
+                assert!(r.message.contains("0 admissible"), "{class}: {r}");
+                assert!(r.message.contains("a Rate document says"), "{class}: {r}");
+            }
+            assert!(
+                check_minimum(&p, class, &[invoice, rate]).is_ok(),
+                "{class}"
+            );
+        }
+        assert!(!none.message.contains("Rate document"), "{}", none.message);
         // Target-derived classes need no document of their own.
         assert!(check_minimum(&p, "Reversal", &[]).is_ok());
         assert!(check_minimum(&p, "Resolution", &[]).is_ok());

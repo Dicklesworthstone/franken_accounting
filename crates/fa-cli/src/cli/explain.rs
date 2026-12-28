@@ -624,17 +624,12 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
     let min_row = policy.minimum(&ex.class);
-    let accepted_kinds: Vec<Json> = match min_row.map(|m| &m.kinds) {
-        Some(fa_registry::evidence_policy::KindSet::Any) => {
-            policy.kinds.iter().map(|k| s(&k.name)).collect()
-        }
-        Some(fa_registry::evidence_policy::KindSet::Only(tags)) => tags
-            .iter()
-            .filter_map(|tag| policy.kinds.iter().find(|k| k.tag == *tag))
-            .map(|k| s(&k.name))
-            .collect(),
-        None => Vec::new(),
-    };
+    let accepted_kinds: Vec<Json> = policy
+        .kinds
+        .iter()
+        .filter(|kind| min_row.is_some_and(|m| m.kinds.admits(kind.tag)))
+        .map(|kind| s(&kind.name))
+        .collect();
     let mut docs_json = Vec::with_capacity(ex.documents.len());
     let mut legacy_connector_count = 0usize;
     let mut connector_note = String::new();

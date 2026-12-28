@@ -33,8 +33,12 @@ const DIGEST: &[u8] = b"fa:external-feed-certificate-digest:v1";
 type RegistrySources = [(&'static str, &'static str); 4];
 const REGISTRIES: &RegistrySources =
     &registry_sources(include_str!("../../../../registries/evidence_policy.toml"));
-const ORIGINAL_REGISTRIES: &RegistrySources =
-    &registry_sources(include_str!("certificate/evidence_policy_v1.toml"));
+/// What `REGISTRIES` was before each change of a bound document, oldest first:
+/// a certificate made then replays under the documents it names.
+const EARLIER_REGISTRIES: [&RegistrySources; 2] = [
+    &registry_sources(include_str!("certificate/evidence_policy_v1.toml")),
+    &registry_sources(include_str!("certificate/evidence_policy_v2.toml")),
+];
 
 const fn registry_sources(evidence_policy: &'static str) -> RegistrySources {
     [
@@ -118,13 +122,12 @@ fn certified_registries(recorded: &[u8; 32]) -> Result<&'static RegistrySources,
     if *recorded == current {
         return Ok(REGISTRIES);
     }
-    if *recorded
-        == crate::certificate::canonical_closure(
-            b"fa:external-feed-registry:v1",
-            ORIGINAL_REGISTRIES,
-        )?
-    {
-        return Ok(ORIGINAL_REGISTRIES);
+    for earlier in EARLIER_REGISTRIES {
+        if *recorded
+            == crate::certificate::canonical_closure(b"fa:external-feed-registry:v1", earlier)?
+        {
+            return Ok(earlier);
+        }
     }
     Err(crate::certificate::registry_unavailable(
         "external-feed certificate",
