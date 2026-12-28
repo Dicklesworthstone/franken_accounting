@@ -920,7 +920,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
                 spec.entities.len(),
                 if spec.entities.len() == 1 { "y" } else { "ies" }
             ),
-            "consolidate a book created with one --entity per group member (fa book create --entity CODE:Name ...); consolidation across books is not available yet (fa-76hy)",
+            "consolidate a book created with one --entity per group member (fa book create --entity CODE:Name ...), or, when each company keeps a book of its own, consolidate those books with fa consolidate --period <code> --input <members.json>",
         )));
     }
     // A month folds its own days; a range, the first to the last day of its

@@ -8,8 +8,10 @@
 //!   oracle's current-rate method (`fa_reference::fx::translate_current_rate_oracle`).
 //!   Production translation exists (`translate_current_rate` in fa-registers, fa-rn6g),
 //!   but fa-registers does not build for wasm32, so the page runs the oracle production
-//!   is tested against. Posting a CTA from a journal-derived basis is fa-q3cx;
-//!   consolidation runs across books are fa-76hy. Every intercompany balance a company
+//!   is tested against. Posting a CTA from a journal-derived basis is fa-q3cx.
+//!   Production also consolidates member books kept apart, each in its own
+//!   functional currency (`fa consolidate --input`); posting a run's eliminations
+//!   to trunk is fa-76hy. Every intercompany balance a company
 //!   holds in another currency is remeasured with the oracle's `round_convert`;
 //! - every declared intercompany pair is checked by production Concordat's
 //!   `match_intercompany_pairs`, and the whole group is consolidated by production

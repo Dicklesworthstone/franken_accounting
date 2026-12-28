@@ -1145,7 +1145,15 @@ mod tests {
         // branch: the named branch only; a trunk-confined token reaches trunk.
         let drafted = base.clone().on_branch(Id128([7; 16])).unwrap();
         let d = reach(&drafted, &named, None).unwrap_err();
-        assert!(d.fix().contains("fa-s7x"), "{}", d.fix());
+        // Drafts exist (fa-s7x): the fix names the command the Agent runs
+        // and the one its independent approver runs.
+        assert!(
+            d.fix().contains("fa draft plan <name> --intent <file>")
+                && d.fix()
+                    .contains("fa draft promote <name> --as <approver> --yes"),
+            "{}",
+            d.fix()
+        );
         let on_draft = Reach {
             branch: Some(Id128([7; 16])),
             ..named

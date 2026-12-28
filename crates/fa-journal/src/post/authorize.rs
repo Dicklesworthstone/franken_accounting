@@ -359,25 +359,55 @@ pub(super) fn footprint_refusal<V: asupersync::fs::Vfs + Clone>(
 }
 
 pub(super) fn not_implemented(class_name: &str) -> Refusal {
-    let lands_with = match class_name {
-        "settles on this entry class" | "re-application by reversing a reversal" => {
-            "the full application-netting law (plan §5.7, §8.2)"
-        }
-        "leg.base_amount" | "base_totals" => "the FX law slice (fa-p7r)",
-        "leg.dimension_set" => "the dimension registry slice (plan §4.3)",
-        "Replacement" => "fa-omi (supersession beyond exact reversal)",
-        "Closing" => "the incremental closing slice (plan §7.5)",
-        "Revaluation" | "Elimination" => "Canon rules (plan §10)",
-        _ => "a later slice",
+    let (message, cite, fix) = match class_name {
+        // Only an entry whose legs failed the legal-entity check reaches
+        // these (post.rs, `leg_entities`): base values are refused there
+        // because of the legs, not for want of the FX law, which is live.
+        "leg.dimension_set" | "leg.base_amount" | "base_totals" => (
+            format!(
+                "`{class_name}`: a leg names a dimension that is not registered, or a legal entity this book does not admit"
+            ),
+            "plan §4.1 (LegalEntity), §4.3 (dimensions)",
+            "name on each leg only a legal entity of the book (fa entity list), a party, and values of registered dimension kinds (fa dimension list)".to_string(),
+        ),
+        // A consolidation run computes its eliminations and certifies them;
+        // plan §12.3's promotion of them to trunk is not built (fa-76hy).
+        "Elimination" => (
+            "`Elimination` is registered, but this build posts no Elimination entry".to_string(),
+            "plan §12.3 (a consolidation run generates the eliminations; promoting them to trunk is not built, fa-76hy)",
+            "post nothing: fa consolidate --period <code> computes a group's eliminations in each run".to_string(),
+        ),
+        // Applications ride an entry that posts them (post.rs step 1e);
+        // a Reversal, a hold and a Migration chunk have refusals of their own.
+        "settles on this entry class" => (
+            "`settles` on this entry class: applications post on an Original, an Adjusting or a Replacement entry, or on a Resolution that posts its hold, and applying through the other classes is not built".to_string(),
+            "plan §5.7 (applications ride the entry that posts), §8.2",
+            "remove `settles` from this entry and apply the amounts on an entry that posts them: an Original or Adjusting entry (fa post --intent <file>), a corrected entry (fa replace <vid> --reason <name> --intent <corrected.json>), or a resolution that posts a hold (fa resolve --intent <res.json>)".to_string(),
+        ),
+        "supersession on a non-Reversal class" => (
+            "a `supersession` on this entry class: only a Reversal, a Replacement, a Reclassification, a Revision or a Restatement supersedes an entry".to_string(),
+            "plan §8.1, §8.2 (registries/supersession_kinds.toml: each kind names the class that carries it)",
+            "remove `supersession`; correct an entry with fa reverse <vid> --reason <name>, fa replace <vid> --reason <name> --intent <corrected.json> or fa reclass <vid> --from <account> --to <account> --amount <amount> --reason <name>; a Revision or Restatement posts through its restatement case (fa case post <case>), and a resolution names its hold in `pending.resolution_of` (fa resolve --intent <res.json>)".to_string(),
+        ),
+        // Undoing a reversal re-applies the original's applications; that is
+        // built only for foreign money applied under a settlement law.
+        "re-application by reversing a reversal" => (
+            "reversing this reversal would re-apply amounts the original applied with base values, and re-application is built only for foreign-currency legs applied under SettlementCarryingBasis, SettlementSpotCarrying or SettlementAllocatedCarrying".to_string(),
+            "plan §5.7, §8.2 (undoing a reversal re-applies the original's applications); registries/fx_laws.toml",
+            "leave the reversal standing and post the original's legs and `settles` again as a new entry (fa post --intent <file>), whose applications and base values are judged under the FX law its base_totals name".to_string(),
+        ),
+        _ => (
+            format!("`{class_name}`: this build does not post it"),
+            "plan §18.1 (a slice is a subset of the final abstraction, never a substitute)",
+            "post an entry class this build posts, through its command (fa post, fa reverse, fa replace, fa reclass, fa reserve or fa resolve); fa capabilities --json lists the registered classes under entry_classes".to_string(),
+        ),
     };
     Refusal::new(
         code::CLASS_NOT_IMPLEMENTED,
         exit::REFUSAL,
-        format!("`{class_name}` is registered but this slice does not enforce its semantics"),
-        "plan §18.1 (a slice is a subset of the final abstraction, never a substitute)",
-        format!(
-            "use Original, Adjusting, Reversal, Pending, or Resolution(Posts|Voids) for now; `{class_name}` lands with {lands_with}"
-        ),
+        message,
+        cite,
+        fix,
     )
 }
 
@@ -720,7 +750,7 @@ pub(super) fn validate_post_coordinate(
                 proposal.branch_id.to_hex()
             ),
             "plan Appendix H (branches: interim posture = intent-log drafts)",
-            "set branch_id to trunk; drafts and scenarios land with the branch slice",
+            "set branch_id to trunk; work off trunk goes in a draft (fa draft new <name>, then fa draft plan <name> --intent <file>) or a scenario (fa scenario fork <name>), intent logs a book keeps beside trunk; a draft reaches trunk only when it is promoted",
         ));
     }
     if proposal.class == EntryClass::SCHEDULE_CONTROL {

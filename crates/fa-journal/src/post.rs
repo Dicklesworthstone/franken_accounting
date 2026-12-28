@@ -2494,7 +2494,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     fa_time::PeriodState::Closed | fa_time::PeriodState::Locked
                 ) {
                     fix.push_str(&format!(
-                        "; a reopen of a {name} period is case-bound and refused in this build"
+                        "; a reopen of a {name} period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>"
                     ));
                 }
                 fix.push_str("; `fa period list --json` shows each period's state");

@@ -730,7 +730,7 @@ name = "CLASS_NOT_IMPLEMENTED"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §18.1 (a slice is a subset of the final abstraction, never a substitute)"
-fix = "use Original, Adjusting, Reversal, Pending, or Resolution(Posts|Voids) for now"
+fix = "nothing was written: this build does not do what was asked, and the refusal's own fix names what to do instead"
 
 [[refusal]]
 code = "FA-REF-103"

@@ -7622,6 +7622,11 @@ fn policy_refusal_fixes_name_only_registered_verbs_and_flags() {
             rule: rule(),
             exclusion: "case_preparer".into(),
         },
+        // The arm for an exclusion, op or profile no slice decides.
+        Denial::UnsupportedExclusion {
+            rule: rule(),
+            exclusion: "approver_op `audit`".into(),
+        },
         Denial::TooFewApprovals {
             rule: rule(),
             required: 1,
@@ -7814,6 +7819,370 @@ fn refusal_catalog_fixes_name_only_registered_commands() {
     assert!(unregistered("release it with `fa hold release <hold-vid>`").is_empty());
 }
 
+/// No text calls a registered command unavailable (fa-7ib0). A group that
+/// kept a book per company was told cross-book consolidation was not
+/// available while `fa consolidate --input` did exactly that, and the
+/// operation-cost registry called the close task DAG unavailable beside
+/// `fa close`. Every registry line, every library source line, and every line
+/// of the website's sources (web/src, web/engine/src: the site said cross-book
+/// consolidation had no verb long after it had one, fa-yn7g) that claims a
+/// surface is missing must match a row here, and each row says why its
+/// claim is still true: the command that would deliver it is unregistered,
+/// its foundation row is not consumed live, verbs.toml still keeps the MCP
+/// commands it names host-only, or a reason no registry records. A claim
+/// without a row fails, a row without a claim fails, and a row whose anchor
+/// no longer holds fails. `unavailable` alone is not a claim phrase: its hits
+/// are data missing at run time (a rate, a document, a period). Source lines
+/// are read without comment lines, and a file's scan ends at an inline
+/// `#[cfg(test)] mod … {`, since test modules sit at the end of a file.
+#[test]
+fn no_text_calls_a_registered_command_unavailable() -> std::io::Result<()> {
+    const CLAIMS: &[&str] = &[
+        "not available yet",
+        "not yet available",
+        "not available in this build",
+        "not built yet",
+        "this build has no",
+        "this build posts no",
+        "refused in this build",
+        "not live in this build",
+        "remain unavailable",
+        "yet (fa-",
+        "lands with",
+        "land with",
+    ];
+    /// Why a claim is still true.
+    enum Holds {
+        /// `fa <verb> [<subcommand>] [--flag]...` would deliver it, and
+        /// verbs.toml does not register it.
+        Unregistered(&'static str),
+        /// Its foundation_dependencies.toml row is not consumed live.
+        Foundation(&'static str),
+        /// verbs.toml still keeps commands host-only under this MCP tier.
+        McpTier(&'static str),
+        /// No registry records it; the reason does.
+        Because(&'static str),
+    }
+    use Holds::*;
+    const CONFIRM: Holds = McpTier("pending_confirm_plan");
+    const ELIMINATIONS: Holds = Because(
+        "each consolidation run computes its eliminations; promoting them to trunk (plan §12.3) is fa-76hy",
+    );
+    // (file, lowercase text of the claim, why it is still true)
+    let rows: &[(&str, &str, Holds)] = &[
+        (
+            "registries/procedures.toml",
+            "land with the business-day calendar",
+            Because(
+                "no holiday or business-day calendar exists; fa calendar is the fiscal calendar",
+            ),
+        ),
+        (
+            "registries/refusal_catalog.toml",
+            "erasure is not available in this build",
+            Foundation("R-ERASE"),
+        ),
+        (
+            "registries/supersession_kinds.toml",
+            "this build posts no elimination entry",
+            ELIMINATIONS,
+        ),
+        (
+            "registries/verbs.toml",
+            "remain unavailable to class-scoped tokens",
+            Because("by design: an opaque proposal digest establishes no entry class"),
+        ),
+        (
+            "crates/fa-cli/src/cli/help_docs.rs",
+            "dangerous void commits remain unavailable",
+            CONFIRM,
+        ),
+        (
+            "crates/fa-mcp/src/registry.rs",
+            "dangerous commits remain unavailable through mcp",
+            CONFIRM,
+        ),
+        (
+            "crates/fa-mcp/src/server.rs",
+            "commits remain unavailable",
+            CONFIRM,
+        ),
+        (
+            "crates/fa/src/consolidation.rs",
+            "does not eliminate yet (fa-76hy)",
+            Because("unrealized profit on intragroup sales into inventory (fa-76hy)"),
+        ),
+        (
+            "crates/fa-journal/src/disposal.rs",
+            "under an fx law yet (fa-nr9h)",
+            Because("a governed lot account takes no FX-law-valued leg (fa-nr9h)"),
+        ),
+        (
+            "crates/fa-journal/src/evidence.rs",
+            "erasure is not available in this build",
+            Foundation("R-ERASE"),
+        ),
+        (
+            "crates/fa-journal/src/retention.rs",
+            "(r-erase) are not live in this build",
+            Foundation("R-ERASE"),
+        ),
+        (
+            "crates/fa-journal/src/policy.rs",
+            "date-scoped policy versions land with",
+            Because("this build embeds one security policy and refuses any other"),
+        ),
+        (
+            "crates/fa-journal/src/sweep.rs",
+            "ticks land with their evidence rules",
+            Because("AuthorityDocument and SubstrateMarker ticks have no evidence rule"),
+        ),
+        (
+            "crates/fa-journal/src/post.rs",
+            "is case-bound and refused in this build",
+            Because(
+                "the Closed and Locked reopen rules name case_preparer, which only fa case approve and fa case post decide, and no case records a reopen",
+            ),
+        ),
+        (
+            "crates/fa-journal/src/post/authorize.rs",
+            "this build posts no elimination entry",
+            ELIMINATIONS,
+        ),
+        (
+            "web/engine/src/journal.rs",
+            "is case-bound and refused in this build",
+            Because(
+                "the site's journal ops copy the kernel's period-law fix, and the kernel still refuses a case-bound reopen",
+            ),
+        ),
+        (
+            "web/src/chapters/world.ts",
+            "nothing posts a cta yet (fa-q3cx)",
+            Because("posting the CTA from a basis the kernel derives from the journal is fa-q3cx"),
+        ),
+        (
+            "crates/fa-policy/src/denial.rs",
+            "control writes remain unavailable under this caveat",
+            Because("fa_policy::admit_direct_write refuses every control commit under it"),
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reg = registry().expect("verbs.toml");
+    let ledger =
+        fa_registry::foundations::Ledger::embedded().expect("foundation_dependencies.toml");
+    let verbs_toml = std::fs::read_to_string(root.join("registries/verbs.toml"))?;
+    // `comment` is the line-comment prefix: "//" in Rust and TypeScript, "#"
+    // in TOML. TypeScript's JSDoc lines are read, which is the stricter way.
+    let claims_in = |text: &str, comment: &str| -> Vec<String> {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let mut found = Vec::new();
+        for (i, t) in lines.iter().enumerate() {
+            if *t == "#[cfg(test)]" {
+                let item = lines[i + 1..]
+                    .iter()
+                    .find(|l| !l.is_empty() && !l.starts_with("#["));
+                if item
+                    .is_some_and(|l| l.ends_with('{') && l.split_whitespace().any(|w| w == "mod"))
+                {
+                    break;
+                }
+            }
+            let low = t.to_lowercase();
+            if !t.starts_with(comment) && CLAIMS.iter().any(|p| low.contains(*p)) {
+                found.push(low);
+            }
+        }
+        found
+    };
+    let holds = |why: &Holds| -> Result<(), String> {
+        match *why {
+            Unregistered(command) => {
+                let mut words = command.split_whitespace();
+                let verb = reg.verb(words.next().unwrap_or(""));
+                let rest: Vec<&str> = words.collect();
+                let sub = rest.first().copied().filter(|w| !w.starts_with("--"));
+                let registered = verb.is_some_and(|v| {
+                    sub.is_none_or(|s| v.subcommands.iter().any(|x| x == s))
+                        && rest
+                            .iter()
+                            .filter(|w| w.starts_with("--"))
+                            .all(|flag| v.takes(sub, flag))
+                });
+                if registered {
+                    Err(format!("`fa {command}` is registered in verbs.toml"))
+                } else {
+                    Ok(())
+                }
+            }
+            Foundation(row) => match ledger.capabilities.iter().find(|c| c.row == row) {
+                Some(c) if c.fa_status != fa_registry::foundations::FaStatus::Live => Ok(()),
+                Some(_) => Err(format!("foundation row {row} is consumed live now")),
+                None => Err(format!("foundation_dependencies.toml has no row {row}")),
+            },
+            McpTier(tier) => {
+                if verbs_toml.contains(&format!("tier = \"{tier}\"")) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "verbs.toml keeps no command host-only under {tier}"
+                    ))
+                }
+            }
+            Because(reason) if reason.trim().is_empty() => Err("the row gives no reason".into()),
+            Because(_) => Ok(()),
+        }
+    };
+    let check = |hits: &[(String, String)], rows: &[(&str, &str, Holds)]| -> Vec<String> {
+        let mut failures = Vec::new();
+        let mut claimed = vec![false; rows.len()];
+        for (file, line) in hits {
+            let mut matched = false;
+            for (k, (f, snippet, _)) in rows.iter().enumerate() {
+                if file.as_str() == *f && line.contains(*snippet) {
+                    claimed[k] = true;
+                    matched = true;
+                }
+            }
+            if !matched {
+                failures.push(format!(
+                    "{file} claims a surface is missing and no row says why that is still true; if a registered command delivers it, name that command instead, else add a row: {line}"
+                ));
+            }
+        }
+        for ((file, snippet, why), claimed) in rows.iter().zip(claimed) {
+            if !claimed {
+                failures.push(format!(
+                    "the row ({file}, {snippet}) matches no claim; remove it"
+                ));
+            } else if let Err(e) = holds(why) {
+                failures.push(format!(
+                    "{file} still says `{snippet}`, but {e}; name what delivers it instead"
+                ));
+            }
+        }
+        failures
+    };
+    let mut hits: Vec<(String, String)> = Vec::new();
+    let (mut files, mut web) = (0, 0);
+    let mut dirs = vec![
+        root.join("registries"),
+        root.join("web/src"),
+        root.join("web/engine/src"),
+    ];
+    for item in std::fs::read_dir(root.join("crates"))? {
+        dirs.push(item?.path().join("src"));
+    }
+    while let Some(dir) = dirs.pop() {
+        if !dir.is_dir() {
+            continue;
+        }
+        for item in std::fs::read_dir(&dir)? {
+            let path = item?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .expect("a workspace file")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rust = name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs");
+            let ts = name.ends_with(".ts") && !name.ends_with(".test.ts");
+            let comment = if rust || ts {
+                "//"
+            } else if name.ends_with(".toml") && rel.starts_with("registries/") {
+                "#"
+            } else {
+                continue;
+            };
+            files += 1;
+            if rel.starts_with("web/") {
+                web += 1;
+            }
+            for line in claims_in(&std::fs::read_to_string(&path)?, comment) {
+                hits.push((rel.clone(), line));
+            }
+        }
+    }
+    let failures = check(&hits, rows);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        files >= 1_000 && web >= 100 && hits.len() >= rows.len(),
+        "the scan is not vacuous: {files} files ({web} of the website), {} claims",
+        hits.len()
+    );
+    // Planted negatives. The sentence this bead replaced is a claim, and a
+    // row for it cannot hold, since `fa consolidate --input` is registered.
+    let old = claims_in("\"cross-book consolidation is not available yet\"", "//");
+    assert_eq!(old.len(), 1, "{old:?}");
+    let planted = [("crates/fa-journal/src/genesis.rs".to_string(), old.concat())];
+    assert_eq!(check(&planted, &[]).len(), 1, "a claim without a row fails");
+    assert_eq!(
+        check(&[], &rows[..1]).len(),
+        1,
+        "a row without a claim fails"
+    );
+    let stale = check(
+        &planted,
+        &[(
+            "crates/fa-journal/src/genesis.rs",
+            "not available yet",
+            Unregistered("consolidate --input"),
+        )],
+    );
+    assert!(
+        stale.len() == 1 && stale[0].contains("`fa consolidate --input` is registered"),
+        "{stale:?}"
+    );
+    assert!(holds(&Unregistered("consolidate --across-books")).is_ok());
+    assert!(holds(&Unregistered("close run")).is_err());
+    assert!(
+        holds(&Foundation("R-API")).is_err(),
+        "a live foundation row"
+    );
+    assert!(holds(&McpTier("no_such_tier")).is_err());
+    assert!(holds(&Because(" ")).is_err());
+    // A comment line and an inline test module are not read; an out-of-line
+    // `mod tests;` does not end the scan.
+    assert!(claims_in("// not built yet", "//").is_empty());
+    assert!(claims_in("#[cfg(test)]\nmod tests {\n    \"not built yet\"\n}", "//").is_empty());
+    assert_eq!(
+        claims_in(
+            "#[cfg(test)]\nmod tests;\nconst A: &str = \"not built yet\";",
+            "//"
+        )
+        .len(),
+        1
+    );
+    // The website's row as world.ts held it until fa-yn7g is a claim, and a
+    // row for it cannot hold, since `fa fx translate` is registered; a TOML
+    // comment is not read.
+    let site = claims_in(
+        "      [\"today\", \"Translation and remeasurement laws in fa-registers, no verb yet (fa-rn6g)\"],",
+        "//",
+    );
+    assert_eq!(site.len(), 1, "{site:?}");
+    let stale_site = check(
+        &[("web/src/chapters/world.ts".to_string(), site.concat())],
+        &[(
+            "web/src/chapters/world.ts",
+            "no verb yet (fa-rn6g)",
+            Unregistered("fx translate"),
+        )],
+    );
+    assert!(
+        stale_site.len() == 1 && stale_site[0].contains("`fa fx translate` is registered"),
+        "{stale_site:?}"
+    );
+    assert!(claims_in("# not built yet", "#").is_empty());
+    Ok(())
+}
+
 /// A legal entity in another functional currency is refused at book
 /// creation, and the fix it prints creates that entity's own book (fa-s3wz).
 #[test]
@@ -7837,8 +8206,11 @@ fn a_functional_unit_refusal_prints_a_book_create_that_runs() -> std::io::Result
     let refusal = doc(&out);
     assert_eq!(text(&refusal, "refusal_id"), "FA-REF-003");
     let fix = text(&refusal, "fix");
+    // It names the cross-book consolidation that runs today (fa-7ib0).
     assert!(
-        !fix.contains("Concordat") && fix.contains("not available yet (fa-76hy)"),
+        !fix.contains("Concordat")
+            && fix.contains("fa consolidate --period <code> --input <members.json>")
+            && !fix.contains("not available"),
         "{fix}"
     );
     let command = fix

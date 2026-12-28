@@ -1916,6 +1916,17 @@ fn expr_text(e: &AccountSetExpr) -> String {
         AccountSetExpr::Difference { include, exclude } => {
             format!("{} except {}", expr_text(include), expr_text(exclude))
         }
+        AccountSetExpr::AccountRoles(r) => format!("roles {}", r.join(", ")),
+        AccountSetExpr::TypedAccountCodes(c) => format!(
+            "codes {}",
+            c.iter()
+                .map(|t| match t.optional_from_template_version {
+                    Some(v) => format!("{} ({}, from template v{v})", t.code, type_name(t.expected_account_type)),
+                    None => format!("{} ({})", t.code, type_name(t.expected_account_type)),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 

@@ -150,7 +150,7 @@ fn closed_period_refuses_originals_and_admits_an_exact_reversal_under_post_close
     // (fa-l93 D8), each with the op its cell requires.
     assert_eq!(
         r.fix,
-        "keep the entry's true effective date; never re-date it to escape the period law: a Closed period admits Adjusting (with `post_closed` and 1 approval), Closing (with `close` and 1 approval), Reclassification (with `post_closed` and 1 approval), Reversal (with `post_closed`); a reopen of a Closed period is case-bound and refused in this build; `fa period list --json` shows each period's state"
+        "keep the entry's true effective date; never re-date it to escape the period law: a Closed period admits Adjusting (with `post_closed` and 1 approval), Closing (with `close` and 1 approval), Reclassification (with `post_closed` and 1 approval), Reversal (with `post_closed`); a reopen of a Closed period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>; `fa period list --json` shows each period's state"
     );
 
     // Reversal in a Closed period: needs post_closed.
@@ -1670,6 +1670,92 @@ fn applications_settle_open_items_within_the_open_amount_and_reversal_undoes_the
         ))
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-070", exit::REFUSAL));
+}
+
+#[test]
+fn settles_on_a_class_that_takes_none_names_the_classes_that_apply() {
+    let mut h = harness();
+    let usd = h.usd;
+    let invoice = h
+        .post(h.request(h.invoice(50_000, b"inv-s0uy"), &["post"]))
+        .expect("admitted")
+        .entry_ref();
+    // A Reclassification moves amounts and applies none (fa-s0uy): its fix
+    // names the classes that apply and the commands that post them, not the
+    // Reversal and hold that refuse settles too.
+    let mut moved = h.receipt(100, vec![settle(invoice, 0, usd, 100)], b"reclass-settles");
+    moved.class = EntryClass::RECLASSIFICATION;
+    moved.supersession = vec![Supersession {
+        target: invoice,
+        kind: SupersessionKind::Reclassifies,
+        reason_code: 1,
+    }];
+    let frontier = h.db.frontier().unwrap();
+    let r = h.post(h.request(moved, &["post"])).unwrap_err();
+    assert_eq!((r.code, r.exit), ("FA-REF-102", exit::REFUSAL), "{r}");
+    assert!(
+        r.message
+            .contains("an Original, an Adjusting or a Replacement entry"),
+        "{r}"
+    );
+    for command in [
+        "fa post --intent <file>",
+        "fa replace <vid> --reason <name> --intent <corrected.json>",
+        "fa resolve --intent <res.json>",
+    ] {
+        assert!(r.fix.contains(command), "{command}: {r}");
+    }
+    assert!(
+        !r.fix.contains("for now") && !r.fix.contains("Pending"),
+        "{r}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), frontier);
+    assert_eq!(h.applied_to(invoice.vid, 0), 0);
+}
+
+#[test]
+fn a_supersession_on_an_original_names_the_correcting_commands() {
+    let mut h = harness();
+    let invoice = h
+        .post(h.request(h.invoice(50_000, b"inv-superseded"), &["post"]))
+        .expect("admitted")
+        .entry_ref();
+    let frontier = h.db.frontier().unwrap();
+    // An entry that is not a correcting class supersedes nothing (fa-s0uy):
+    // the fix names the commands that correct an entry.
+    for (class, key) in [
+        (EntryClass::ORIGINAL, b"original-supersedes".as_slice()),
+        (EntryClass::ADJUSTING, b"adjusting-supersedes".as_slice()),
+    ] {
+        let mut proposal = h.proposal(h.rent_legs(10), key, class);
+        proposal.supersession = vec![Supersession {
+            target: invoice,
+            kind: SupersessionKind::Reverses,
+            reason_code: 1,
+        }];
+        let r = h.post(h.request(proposal, &["post"])).unwrap_err();
+        assert_eq!(
+            (r.code, r.exit),
+            ("FA-REF-102", exit::REFUSAL),
+            "{class:?}: {r}"
+        );
+        assert!(
+            r.message.contains(
+                "only a Reversal, a Replacement, a Reclassification, a Revision or a Restatement"
+            ),
+            "{class:?}: {r}"
+        );
+        for command in [
+            "fa reverse <vid> --reason <name>",
+            "fa replace <vid> --reason <name> --intent <corrected.json>",
+            "fa reclass <vid> --from <account> --to <account> --amount <amount> --reason <name>",
+            "fa case post <case>",
+        ] {
+            assert!(r.fix.contains(command), "{class:?} {command}: {r}");
+        }
+        assert!(!r.fix.contains("for now"), "{class:?}: {r}");
+    }
+    assert_eq!(h.db.frontier().unwrap(), frontier);
 }
 
 #[test]

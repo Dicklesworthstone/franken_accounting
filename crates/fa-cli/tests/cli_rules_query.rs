@@ -5125,6 +5125,15 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     );
     assert_eq!(code, 3, "{out}");
     assert!(out.contains("needs a group"), "{out}");
+    // Its fix names both ways to a group (fa-7ib0): one book with an
+    // --entity per company, or `fa consolidate --input` over a book each.
+    let fix = text(&doc(&out), "fix").to_string();
+    assert!(
+        fix.contains("fa book create --entity")
+            && fix.contains("fa consolidate --period <code> --input <members.json>")
+            && !fix.contains("not available"),
+        "{fix}"
+    );
     Ok(())
 }
 

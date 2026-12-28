@@ -728,7 +728,9 @@ fn policy(req: &Json, out: &mut Out) -> R {
                     fix.push_str("; a Reversal may instead be dated in the next Open period (Appendix B Reverse)");
                 }
                 if matches!(state, PeriodState::Closed | PeriodState::Locked) {
-                    fix.push_str(&format!("; a reopen of a {name} period is case-bound and refused in this build"));
+                    fix.push_str(&format!(
+                        "; a reopen of a {name} period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>"
+                    ));
                 }
                 fix.push_str("; `fa period list --json` shows each period's state");
                 fix

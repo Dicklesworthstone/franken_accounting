@@ -144,8 +144,8 @@ corrective_route = "revalue again with `fa fx revalue`: the new revaluation book
 [[target_class]]
 class = "Elimination"
 reversible = "no"
-why = "this build posts no Elimination entry (consolidation rules, plan §10), so no Elimination target exists to reverse"
-corrective_route = "none: consolidation across books is not available yet (fa-76hy)"
+why = "this build posts no Elimination entry: each consolidation run computes the group's eliminations anew and certifies them, and promoting a run's eliminations to trunk (plan §12.3) is not built (fa-76hy), so none exists to reverse"
+corrective_route = "none needed: correct the entities' entries, or the member books and the --input manifest, then run fa consolidate --period <code> again"
 
 [[target_class]]
 class = "Migration"

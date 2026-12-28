@@ -16,7 +16,9 @@
 //! point witnesses, and the rule for `(PeriodControl, from, transition)`
 //! judges the approvals, which bind [`transition_proposal`]'s digest. Lock
 //! and SoftClosed→Reopen need one Human approver; Closed/Locked→Reopen is
-//! case-bound and refuses until restatement cases land.
+//! case-bound: its rules name `case_preparer`, which only a restatement
+//! case's records decide, and no case records a reopen, so it refuses. A
+//! case corrects such a period by posting into it (`fa case post`).
 
 use fa_model::symbols::{label, property, relation};
 use fa_model::{

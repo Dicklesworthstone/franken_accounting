@@ -457,7 +457,7 @@ impl Denial {
                 "the posting kernel decides `model_family` only when the preparer's and every approver's declared model-family metadata are witnessed; nothing was written".into()
             }
             Self::UnsupportedExclusion { .. } => {
-                "this class lands with the case slice that can decide the exclusion; nothing was written".into()
+                "the rule names an exclusion, approver operation or approver profile this build does not decide (it decides preparer, duplicate, case_preparer, session_lineage and model_family), so it fails closed and nothing was written: activate the policy this build enforces (`fa capabilities --json` capability.policy_oid)".into()
             }
             Self::TooFewApprovals { .. } => {
                 "approve this proposal digest once per distinct approver (`fa approve --proposal <digest> --as <approver> --json`; --plan-out prints the digest of a planned change, --review-out that of a correction or posting under review) and resubmit citing each approval vid (--approval <vid>)".into()
@@ -478,7 +478,7 @@ impl Denial {
             Self::OutOfScope { caveat, .. } => match *caveat {
                 "requires_dry_run" => "rehearse a posting with `fa post --intent <intent> --dry-run`, then commit its verified plan with the same token; control writes remain unavailable under this caveat until their verified rehearsal protocol is supported".into(),
                 "known_at" => "select a recorded frontier at or below the pin (--as-known-at <seq>); a pinned capability reads and never writes".into(),
-                "branch" => "act on the branch the capability names; drafts land with fa-s7x, so a branch-confined capability cannot act on trunk in this build".into(),
+                "branch" => "act on the draft the capability names (fa draft plan <name> --intent <file>, or the same post with --draft <name>); its work reaches trunk only when a principal holding approve who is not the draft's owner promotes it (fa draft promote <name> --as <approver> --yes)".into(),
                 "accounts" => "name only accounts inside the capability's subtrees; an act on the whole book (a tick, sweep, approval, attestation, checkpoint or full fold) needs a capability without an `accounts` caveat".into(),
                 "periods" | "effective" => format!(
                     "name only periods and effective dates inside the capability's `{caveat}` caveat; an act on the whole book needs a capability without one"
