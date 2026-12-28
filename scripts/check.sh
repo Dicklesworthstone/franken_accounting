@@ -424,11 +424,19 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     local -a rid_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
     local pre_rc=0
-    python3 -B "$tsp" receipt-status \
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --write-log "$log" "${rid_args[@]}" >"$status_json" 2>/dev/null || pre_rc=$?
+      --write-log "$log" "${rid_args[@]}" || pre_rc=$?
+    if [ "$pre_rc" -eq 3 ]; then
+      local r_now r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      r_now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "$label" "UNRUN" "$r_now" "$r_now" 0 "$log"
+      gate_unrun "$label — $r_why; log: $log"
+      return
+    fi
     if [ "$pre_rc" -eq 0 ] || [ "$pre_rc" -eq 1 ]; then
       local r_st r_fin r_dur
       r_st="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["earliest_started"])' "$status_json")"
@@ -559,6 +567,50 @@ job_receipts_enabled() {
   [ -n "${CHECK_JOB_RECEIPTS_DIR:-}" ] \
     && command -v python3 >/dev/null 2>&1 \
     && [ -f "$(job_receipts_script)" ]
+}
+
+# Read a step's kept job receipts: `read_job_receipts <reader> <status_json> <receipt-status
+# options>...`. The merged status goes to <status_json> and the reader's stderr to
+# <status_json>.err. Returns 0 for a kept PASS, 1 for a kept FAIL or KILLED and 2 for no
+# complete set of receipts, but only when the status file is whole and its status agrees
+# with the exit code. Anything else means the reader stopped on an error of its own (a
+# missing import, an option it does not know, a file it cannot read): 3. A stopped reader
+# says nothing about the receipts, so the caller reports UNRUN and runs no job in their
+# place: a kept FAIL is never hidden behind the crash (fa-unej).
+read_job_receipts() {
+  local tsp="$1" status_json="$2"
+  shift 2
+  local rc=0
+  python3 -B "$tsp" receipt-status "$@" >"$status_json" 2>"$status_json.err" || rc=$?
+  python3 -B -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        d = json.load(fh)
+    status = d["status"]
+    for key in ("jobs", "passed_jobs", "failed_jobs", "killed_jobs", "missing_jobs",
+                "earliest_started", "latest_finished", "progress_line"):
+        d[key]
+except Exception:
+    sys.exit(1)
+agrees = {"0": status == "PASS", "1": status == "FAIL", "2": status not in ("PASS", "FAIL")}
+sys.exit(0 if agrees.get(sys.argv[2], False) else 1)
+' "$status_json" "$rc" 2>/dev/null || return 3
+  return "$rc"
+}
+
+# A stopped receipt reader (`receipt_reader_stopped <status_json> <log>`): appends the reader's
+# error output to the step log and prints the UNRUN text, its last error line and the file
+# that holds all of it.
+receipt_reader_stopped() {
+  local status_json="$1" log="$2" last
+  {
+    printf '==== the job receipt reader stopped; its error output (%s):\n' "$status_json.err"
+    cat "$status_json.err" 2>/dev/null
+  } >>"$log"
+  last="$(tail -n 1 "$status_json.err" 2>/dev/null)"
+  printf 'the job receipt reader stopped (%s), so no receipt was judged and no job ran in their place; error: %s' \
+    "${last:-no error text}" "$status_json.err"
 }
 
 # Print the frozen commit to pass to `rch exec --base <commit> --clean-overlay --no-overlay`,
@@ -700,11 +752,21 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     local -a rid_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
     local pre_rc=0
-    python3 -B "$tsp" receipt-status \
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --write-log "$log" "${rid_args[@]}" >"$status_json" 2>/dev/null || pre_rc=$?
+      --write-log "$log" "${rid_args[@]}" || pre_rc=$?
+    # Before --fresh and --rerun-killed are weighed: both need the kept receipts read.
+    if [ "$pre_rc" -eq 3 ]; then
+      local r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      dur=$(($(date +%s) - t0))
+      record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+      gate_unrun "$label — $r_why; log: $log"
+      return
+    fi
     local rerun_this=0
     local -a rerun_killed_digests=()
     if [ -n "${CHECK_RERUN_KILLED_JOB:-}" ] && [ "${CHECK_RERUN_KILLED_JOB}" = "$label" ]; then
@@ -865,14 +927,18 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
       local -a post_rid_args=()
       [ -n "${CHECK_RUN_ID:-}" ] && post_rid_args=(--active-run-id "$CHECK_RUN_ID")
       local post_rc=0
-      python3 -B "$tsp" receipt-status \
+      read_job_receipts "$tsp" "$status_json" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
         --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
         --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-        "${post_rid_args[@]}" >"$status_json" 2>/dev/null || post_rc=$?
+        "${post_rid_args[@]}" || post_rc=$?
       if [ "$post_rc" -eq 1 ]; then
         step_verdict="FAIL"
         fail_msg="$label — run passed, but a kept FAIL/KILLED receipt still governs commit ${CHECK_COMMIT_HASH:0:12}; log: $log"
+      elif [ "$post_rc" -eq 3 ]; then
+        # The run passed, but whether a kept FAIL still governs the commit is unknown.
+        step_verdict="UNRUN"
+        unrun_msg="$label — run passed, but $(receipt_reader_stopped "$status_json" "$log"); log: $log"
       fi
     fi
   fi
@@ -1548,11 +1614,22 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     local -a fresh_args=()
     [ "${CHECK_FRESH:-0}" = "1" ] && [ -z "${CHECK_RUN_ID:-}" ] && fresh_args=(--fresh)
     # Read previous visit's cursor & tried_in_visit BEFORE clearing for this visit.
-    python3 -B "$tsp" receipt-status \
+    local pre_rc=0
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --pending-out "$pending_file" "${rid_args[@]}" "${fresh_args[@]}" >"$status_json" 2>/dev/null || true
+      --pending-out "$pending_file" "${rid_args[@]}" "${fresh_args[@]}" || pre_rc=$?
+    # Which jobs are missing is unknown, so none runs: a kept FAIL is not run again.
+    if [ "$pre_rc" -eq 3 ]; then
+      local r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      dur=$(($(date +%s) - t0))
+      record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+      gate_unrun "$label — $r_why; log: $log"
+      return
+    fi
     visit_num="$(python3 -B "$tsp" receipt-cursor \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" --step "$label" \
       --bump-visit --clear-tried \
@@ -1589,11 +1666,30 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     [ -n "${CHECK_RUN_ID:-}" ] && post_args+=(--active-run-id "$CHECK_RUN_ID")
     [ "${CHECK_FRESH:-0}" = "1" ] && [ -z "${CHECK_RUN_ID:-}" ] && post_args+=(--ignore-pass-before "$visit_started")
     local merge_rc=0
-    python3 -B "$tsp" receipt-status \
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --refused-count "$refused_total" --write-log "$log" "${post_args[@]}" >"$status_json" 2>/dev/null || merge_rc=$?
+      --refused-count "$refused_total" --write-log "$log" "${post_args[@]}" || merge_rc=$?
+    if [ "$merge_rc" -eq 3 ]; then
+      # This visit's own results stand; the receipts kept by earlier visits are unread.
+      cat "$visit_log" >>"$log"
+      local r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      if [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
+        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+        gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; isolated stale: ${stale[*]:-none}; and $r_why; log: $log)"
+      else
+        record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+        gate_unrun "$label — this visit attempted $count of ${#run_queue[@]} queued jobs, but $r_why; log: $log"
+      fi
+      if [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ "$stopped_refusals" -eq 1 ]; then
+        gate_verdict
+        rc=$?
+        exit "$rc"
+      fi
+      return
+    fi
     local progress_line oldest_receipt merged_failed merged_killed merged_missing merged_passed merged_conflicts merged_errors
     local rec_earliest rec_latest
     eval "$(python3 -B -c '
@@ -1899,11 +1995,22 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       "${source_args[*]:-}" "${CARGO_TERM_COLOR:-never}" "$CHECK_TEST_TIMEOUT_SEC"
     local -a rid_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
-    python3 -B "$tsp" receipt-status \
+    local pre_rc=0
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --pending-out "$pending_file" "${rid_args[@]}" >"$status_json" 2>/dev/null || true
+      --pending-out "$pending_file" "${rid_args[@]}" || pre_rc=$?
+    # Which listings are missing is unknown, so none runs: a kept FAIL is not run again.
+    if [ "$pre_rc" -eq 3 ]; then
+      local r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      dur=$(($(date +%s) - t0))
+      record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+      gate_unrun "$label — $r_why; log: $log"
+      return
+    fi
     visit_num="$(python3 -B "$tsp" receipt-cursor \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --tree "$CHECK_TREE_HASH" --step "$label" \
       --bump-visit --clear-tried \
@@ -1934,11 +2041,29 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   if [ "$use_receipts" -eq 1 ]; then
     local -a post_rid=()
     [ -n "${CHECK_RUN_ID:-}" ] && post_rid=(--active-run-id "$CHECK_RUN_ID")
-    python3 -B "$tsp" receipt-status \
+    local merge_rc=0
+    read_job_receipts "$tsp" "$status_json" \
       --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-      --refused-count "$refused_total" --write-log "$log" "${post_rid[@]}" >"$status_json" 2>/dev/null || true
+      --refused-count "$refused_total" --write-log "$log" "${post_rid[@]}" || merge_rc=$?
+    if [ "$merge_rc" -eq 3 ]; then
+      # This visit's own results stand; the receipts kept by earlier visits are unread.
+      local r_why
+      r_why="$(receipt_reader_stopped "$status_json" "$log")"
+      if [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ]; then
+        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+        gate_fail "$label (this visit: failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; and $r_why; log: $log)"
+      else
+        record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+        gate_unrun "$label — this visit ran $count listings, but $r_why; log: $log"
+      fi
+      if [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ]; then
+        gate_verdict
+        exit $?
+      fi
+      return
+    fi
     local m_st m_fin m_failed m_killed m_missing m_prog
     m_st="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["earliest_started"])' "$status_json")"
     m_fin="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["latest_finished"])' "$status_json")"
@@ -2027,11 +2152,19 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         local -a rid_args=()
         [ -n "${CHECK_RUN_ID:-}" ] && rid_args=(--active-run-id "$CHECK_RUN_ID")
         local pre_rc=0
-        python3 -B "$tsp" receipt-status \
+        read_job_receipts "$tsp" "$status_json" \
           --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --commit "$CHECK_COMMIT_HASH" \
           --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
           --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
-          --write-log "$log" "${rid_args[@]}" >"$status_json" 2>/dev/null || pre_rc=$?
+          --write-log "$log" "${rid_args[@]}" || pre_rc=$?
+        if [ "$pre_rc" -eq 3 ]; then
+          local r_now r_why
+          r_why="$(receipt_reader_stopped "$status_json" "$log")"
+          r_now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          record_step_verdict "$label" "UNRUN" "$r_now" "$r_now" 0 "$log"
+          gate_unrun "$label — $r_why; log: $log"
+          return
+        fi
         if [ "$pre_rc" -eq 0 ] || [ "$pre_rc" -eq 1 ]; then
           local r_st r_fin
           r_st="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["earliest_started"])' "$status_json")"

@@ -10,6 +10,7 @@
 #
 # Acceptance test entry points:
 #   scripts/tests/check_classify.sh::ssh_timeout_exit1_is_unrun
+#   scripts/tests/check_classify.sh::a_crashed_receipt_reader_is_unrun_and_names_its_error
 # =============================================================================
 
 set -uo pipefail
@@ -1422,6 +1423,177 @@ PY
   gate_pass "bench-only mode exits after exactly one PASS, FAIL or UNRUN step (driver fixtures)"
 }
 
+# One visit of a receipt-reading step (fa-unej) through check.sh's real functions, with a
+# `python3` in front of the real one whose `receipt-status` stops, from the <from>th call
+# on, the way a broken reader does: exit 1 with a traceback, or exit 2 with an argparse
+# error (0: it never stops). <store> holds the receipts, so two visits can share them.
+# Prints the step's status, how many commands the step ran (tool, gate script or rch),
+# whether its verdict and log name the reader's error, and the child's exit.
+invoke_crashed_reader() {
+  local name="$1" kind="$2" from="$3" crash_rc="$4" scenario="$5" store="$6"
+  local dir="$base/reader-$name" marker label log
+  mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
+  case "$crash_rc" in
+    1) marker="No module named 'fixture_missing_module'" ;;
+    *) marker="unrecognized arguments: --fixture-option" ;;
+  esac
+  cat > "$dir/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = -B ] && [ "${3:-}" = receipt-status ]; then
+  n=$(( $(cat "$FAKE_STATE/reader-calls" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$FAKE_STATE/reader-calls"
+  if [ "$FAKE_READER_FROM" -gt 0 ] && [ "$n" -ge "$FAKE_READER_FROM" ]; then
+    if [ "$FAKE_READER_RC" = 1 ]; then
+      printf 'Traceback (most recent call last):\n  File "%s", line 12, in <module>\n' "$2" >&2
+      printf "ModuleNotFoundError: No module named 'fixture_missing_module'\n" >&2
+    else
+      printf 'usage: test_shard_plan.py [-h] {receipt-status,receipt-write} ...\n' >&2
+      printf 'test_shard_plan.py: error: unrecognized arguments: --fixture-option\n' >&2
+    fi
+    exit "$FAKE_READER_RC"
+  fi
+fi
+exec "$FAKE_REAL_PYTHON" "$@"
+EOF
+  cat > "$dir/bin/rch" <<'EOF'
+#!/usr/bin/env bash
+args="$*"
+printf 'rch %s\n' "$args" >> "$FAKE_STATE/runs"
+printf 'Selected worker: w1 at u@h\n'
+fail=0
+case "$FAKE_SCENARIO:$args" in fail:*cargo\ check*|fail:*-p\ alpha*) fail=1 ;; esac
+case "$args" in
+  *--\ --list*)
+    [ "$fail" = 0 ] || { printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101; }
+    printf 'case_one: test\nRemote command finished: exit=0 in 9ms\n' ;;
+  *cargo\ check*)
+    [ "$fail" = 0 ] || { printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101; }
+    printf '    Finished dev profile\nRemote command finished: exit=0 in 9ms\n' ;;
+  *)
+    [ "$fail" = 0 ] || { printf 'running 1 test\ntest case_one ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nRemote command finished: exit=101 in 9ms\n'; exit 101; }
+    printf 'running 1 test\ntest case_one ... ok\n\ntest result: ok. 1 passed; 0 failed\nRemote command finished: exit=0 in 9ms\n' ;;
+esac
+EOF
+  cat > "$dir/bin/fake-tool" <<'EOF'
+#!/usr/bin/env bash
+printf 'tool\n' >> "$FAKE_STATE/runs"
+[ "$FAKE_SCENARIO" = pass ] || { printf 'fixture tool failed\n'; exit 1; }
+printf 'fixture tool passed\n'
+EOF
+  cat > "$dir/gate.sh" <<'EOF'
+printf 'gate\n' >> "$FAKE_STATE/runs"
+[ "$FAKE_SCENARIO" = pass ] || { printf 'FAIL fixture gate\nprobe-gate: 0 passed, 1 failed, 0 unrun\n'; exit 1; }
+printf 'probe-gate: 1 passed, 0 failed, 0 unrun\n'
+EOF
+  chmod +x "$dir/bin/python3" "$dir/bin/rch" "$dir/bin/fake-tool"
+  (
+    export FAKE_REAL_PYTHON
+    FAKE_REAL_PYTHON="$(command -v python3)"
+    export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
+    export FAKE_READER_FROM="$from" FAKE_READER_RC="$crash_rc"
+    export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl"
+    export CHECK_JOB_RECEIPTS_DIR="$store" CHECK_TEST_TIMEOUT_SEC=4321 CHECK_TEST_ATTEMPTS=1
+    # Fixed run coordinates: a git checkout and a plain copy read the same receipts.
+    export CHECK_COMMIT_HASH=89abcdef0123456789abcdef0123456789abcdef
+    export CHECK_SCRIPT_BLOB=fedcba9876543210fedcba9876543210fedcba98
+    export CHECK_TARGET_TRIPLE=x86_64-unknown-linux-gnu
+    unset RCH_TEST_TIMEOUT_SEC CHECK_TEST_WORKERS CHECK_RUN_ID CHECK_FRESH FRESH \
+      CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_NO_FROZEN_OVERLAY
+    # shellcheck source=../lib/gate_verdict.sh
+    . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
+    gate_init "inner"
+    # shellcheck disable=SC1090
+    . "$harness"
+    # shellcheck disable=SC2034  # read by job_receipts_script, frozen_source_commit and worktree_snapshot.
+    ROOT="$dir/ws"
+    list_test_jobs() { printf 'alpha\t-p alpha\nbeta\t-p beta\n'; }
+    case "$kind" in
+      step) run_step probe-step fake-tool ;;
+      build) cargo_build probe-build check --workspace ;;
+      test) cargo_test_jobs ;;
+      list) cargo_test_lists ;;
+      gate) run_gate probe-gate "$dir/gate.sh" ;;
+    esac
+    gate_verdict
+  ) > "$dir/stdout.log" 2> "$dir/stderr.log"
+  printf '%s\n' "$?" > "$dir/exit"
+  case "$kind" in
+    step) label=probe-step; log="$dir/logs/probe-step.log" ;;
+    build) label=probe-build; log="$dir/logs/probe-build.log" ;;
+    test) label="test"; log="$dir/logs/test.log" ;;
+    list) label="test-list"; log="$dir/logs/test-list.log" ;;
+    gate) label=probe-gate; log="$dir/logs/probe-gate.log" ;;
+  esac
+  local status runs=0 named=no line
+  status="$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["status"])' "$dir/step-verdicts.jsonl" 2>/dev/null)"
+  line="$(grep -E "^${status:-none} $label( |$)" "$dir/stdout.log" | head -n 1)"
+  [ -n "$line" ] || status="MISMATCH:${status:-none}"
+  [ -f "$dir/state/runs" ] && runs="$(wc -l < "$dir/state/runs" | tr -d ' ')"
+  if [[ "$line" == *"the job receipt reader stopped"* ]] && [[ "$line" == *"$marker"* ]] \
+    && grep -qF "$marker" "$log" 2>/dev/null; then
+    named=yes
+  fi
+  printf '%s %s %s %s\n' "$status" "${runs:-0}" "$named" "$(cat "$dir/exit")"
+}
+
+# A receipt reader that stops on an error of its own (fa-unej) says nothing about the
+# receipts. Whether it exits 1 like a kept FAIL or 2 like "no receipts", the step is UNRUN,
+# names the reader's error, and runs nothing in place of the receipts: a kept FAIL is
+# never run again and hidden behind a pass. After a passing run the step is UNRUN too,
+# neither the PASS of the run nor a FAIL nobody read; a failure of the same visit still
+# ranks above it. The first visit of each pair keeps a FAIL with a reader that works.
+a_crashed_receipt_reader_is_unrun_and_names_its_error() {
+  # name:step:first stopped call (0 never):reader's exit:scenario:receipt store:expected
+  local -a specs=(
+    'step-first:step:1:1:pass:step-first:UNRUN 0 yes 2'
+    'step-kept-1:step:0:1:fail:step-kept:FAIL 1 no 1'
+    'step-kept-2:step:1:2:pass:step-kept:UNRUN 0 yes 2'
+    'build-kept-1:build:0:1:fail:build-kept:FAIL 1 no 1'
+    'build-kept-2:build:1:2:pass:build-kept:UNRUN 0 yes 2'
+    'build-after-1:build:2:1:pass:build-after-1:UNRUN 1 yes 2'
+    'build-after-2:build:2:2:pass:build-after-2:UNRUN 1 yes 2'
+    'test-kept-1:test:0:1:fail:test-kept:FAIL 2 no 1'
+    'test-kept-2:test:1:2:pass:test-kept:UNRUN 0 yes 2'
+    'test-after:test:2:1:pass:test-after:UNRUN 2 yes 2'
+    'test-after-fail:test:2:2:fail:test-after-fail:FAIL 2 yes 1'
+    'list-kept-1:list:0:1:fail:list-kept:FAIL 2 no 1'
+    'list-kept-2:list:1:2:pass:list-kept:UNRUN 0 yes 2'
+    'list-after:list:2:1:pass:list-after:UNRUN 2 yes 2'
+    'gate-first:gate:1:1:pass:gate-first:UNRUN 0 yes 2'
+    'gate-kept-1:gate:0:1:fail:gate-kept:FAIL 1 no 1'
+    'gate-kept-2:gate:1:2:pass:gate-kept:UNRUN 0 yes 2'
+  )
+  local spec name kind from crash_rc scenario store want got failures=0
+  local -A visits=()
+  local -a pids=()
+  for spec in "${specs[@]}"; do
+    IFS=: read -r name kind from crash_rc scenario store want <<<"$spec"
+    visits[$store]+="$spec"$'\n'
+  done
+  # The visits of one store run in order; the stores run side by side.
+  for store in "${!visits[@]}"; do
+    (
+      while IFS=: read -r name kind from crash_rc scenario store want; do
+        [ -n "$name" ] || continue
+        invoke_crashed_reader "$name" "$kind" "$from" "$crash_rc" "$scenario" "$base/reader-store-$store" \
+          > "$base/reader-$name.got"
+      done <<<"${visits[$store]}"
+    ) &
+    pids+=("$!")
+  done
+  wait "${pids[@]}"
+  for spec in "${specs[@]}"; do
+    IFS=: read -r name kind from crash_rc scenario store want <<<"$spec"
+    got="$(cat "$base/reader-$name.got" 2>/dev/null)"
+    if [ "$got" != "$want" ]; then
+      gate_fail "a_crashed_receipt_reader_is_unrun_and_names_its_error — $name: got '$got', expected '$want' (status, commands run, reader's error named, child exit); see $base/reader-$name"
+      failures=$((failures + 1))
+    fi
+  done
+  [ "$failures" -eq 0 ] || return 1
+  gate_pass "a_crashed_receipt_reader_is_unrun_and_names_its_error (17 visits over the 8 receipt reads; no job runs behind a stopped reader)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -1437,5 +1609,6 @@ test_jobs_and_listings_run_side_by_side_on_their_workers
 a_signal_waits_for_the_submitted_jobs
 compiling_steps_share_the_test_profile
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures
+a_crashed_receipt_reader_is_unrun_and_names_its_error
 
 gate_verdict
