@@ -16,14 +16,25 @@
 #   4. commit removing an `assert` (or negative test) without a
 #      `Weakened-tests:` / `Retired-tests:` trailer -> FAIL (exit 1), and with
 #      the matching trailer -> PASS (exit 0);
+#   4b. a test is negative by its name or by a refusal check in its own body,
+#      from `fn` to the brace that closes it: removing a check after line 60
+#      FAILs, the next test's text does not count, a `'\\'` literal or a lone
+#      `}` in a raw string does not move the body's end, and reordering tests
+#      is no weakening;
 #   5. a landing of several commits: a test removed in any of them -> FAIL,
 #      unless that test is named exactly; the baseline is a commit whose
 #      verdict note records gate-evidence PASS, and an unreadable baseline is
 #      UNRUN (fa-dcfo); a baseline archive that outlives tar is still read,
 #      and one that tar could not write in full is UNRUN (fa-46mj).
 #
-# The landing cases report themselves through expect_case, so their names are
-# written out here for the acceptance-test inventory:
+# The body and landing cases report themselves through body_case and
+# expect_case, so their names are written out here for the acceptance-test
+# inventory:
+#   - scripts/tests/gate_evidence_negative.sh::a_negative_test_is_judged_by_its_own_body
+#   - scripts/tests/gate_evidence_negative.sh::a_refusal_check_after_line_60_is_protected
+#   - scripts/tests/gate_evidence_negative.sh::a_backslash_char_literal_does_not_stretch_the_body
+#   - scripts/tests/gate_evidence_negative.sh::a_lone_brace_inside_a_raw_string_does_not_end_the_body
+#   - scripts/tests/gate_evidence_negative.sh::moving_a_test_away_from_its_neighbour_is_not_a_weakening
 #   - scripts/tests/gate_evidence_negative.sh::a_test_removed_in_an_earlier_commit_of_the_landing_fails
 #   - scripts/tests/gate_evidence_negative.sh::a_failed_verdict_is_not_a_baseline
 #   - scripts/tests/gate_evidence_negative.sh::a_pass_that_never_counted_tests_is_not_a_baseline
@@ -296,6 +307,83 @@ if [ "$RC" -eq 0 ]; then
 else
   gate_fail "gate-evidence-negative — removed test with Retired-tests: trailer gave exit $RC (expected 0); see $OUT"
 fi
+
+# 4b. A test is negative by its name or by a refusal check in its own body, from
+#     `fn` to the brace that closes it. Each pair keeps the assert count, so only
+#     negative_tests can move, and no test name says "refuse" or the like.
+body_tree() { # <case> <base|curr>; lib.rs comes on stdin
+  mkdir -p "$WORK/body-$1/$2/crates/fa-sample/src"
+  cat >"$WORK/body-$1/$2/crates/fa-sample/src/lib.rs"
+}
+body_case() { # <case> <expected exit> <text the transcript must hold> <name shown>
+  run_case "body-$1" "$WORK/body-$1/curr" "$WORK/valid-list.log" "$WORK/valid-test.log" "$WORK/case-body-$1" \
+    --base-root "$WORK/body-$1/base" --commit-msg-file "$WORK/empty-msg.txt"
+  if [ "$RC" -eq "$2" ] && grep -Fq -- "$3" "$OUT"; then
+    gate_pass "gate_evidence_negative.sh::$4"
+  else
+    gate_fail "gate_evidence_negative.sh::$4 — exit $RC (expected $2 and '$3'); see $OUT"
+  fi
+}
+two_tests_rs() { # <body of parses_amounts> <body of reads_the_ledger> [swap]
+  local first second
+  first="$(printf '    #[test]\n    fn parses_amounts() {\n%s\n    }\n' "$1")"
+  second="$(printf '    #[test]\n    fn reads_the_ledger() {\n%s\n    }\n' "$2")"
+  if [ "${3:-}" = swap ]; then
+    printf '#![forbid(unsafe_code)]\n\n#[cfg(test)]\nmod tests {\n%s\n\n%s\n}\n' "$second" "$first"
+  else
+    printf '#![forbid(unsafe_code)]\n\n#[cfg(test)]\nmod tests {\n%s\n\n%s\n}\n' "$first" "$second"
+  fi
+}
+LEDGER_CHECKED='        let res: Result<u32, &'"'"'static str> = Err("no ledger");
+        assert!(res.is_err());'
+PARSE_CHECKED='        let res: Result<u32, std::num::ParseIntError> = "x".parse::<u32>();
+        assert!(res.is_err());'
+PARSE_UNCHECKED='        let res: Result<u32, std::num::ParseIntError> = "x".parse::<u32>();
+        assert!(res.unwrap_or(1) > 0);'
+
+# The next test's check no longer counts for the one above it (60 lines did).
+two_tests_rs "$PARSE_CHECKED" "$LEDGER_CHECKED" | body_tree own-body base
+two_tests_rs "$PARSE_UNCHECKED" "$LEDGER_CHECKED" | body_tree own-body curr
+body_case own-body 1 "negative_tests decreased from 2 to 1" a_negative_test_is_judged_by_its_own_body
+
+# A check after line 60 of a long test is protected (the 60-line window missed it).
+long_test_rs() { # <last line of the test>
+  printf '#![forbid(unsafe_code)]\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn settles_a_long_batch() {\n'
+  printf '        let res: Result<u32, &str> = Err("short");\n'
+  for n in $(seq 1 64); do printf '        let _step_%d = %d;\n' "$n" "$n"; done
+  printf '        %s\n    }\n}\n' "$1"
+}
+long_test_rs 'assert!(res.is_err());' | body_tree after-line-60 base
+long_test_rs 'assert!(res.unwrap_or(1) > 0);' | body_tree after-line-60 curr
+body_case after-line-60 1 "negative_tests decreased from 1 to 0" a_refusal_check_after_line_60_is_protected
+
+# '\\' is one char literal: a lexer that takes the escaped backslash for an escape
+# runs the body on into the next test and counts that test's check.
+ESC_CHECKED='        let res: Result<u32, char> = Err('"'\\\\'"');
+        assert!(res.is_err());'
+ESC_UNCHECKED='        let res: Result<u32, char> = Err('"'\\\\'"');
+        assert!(res.unwrap_or(1) > 0);'
+two_tests_rs "$ESC_CHECKED" "$LEDGER_CHECKED" | body_tree backslash base
+two_tests_rs "$ESC_UNCHECKED" "$LEDGER_CHECKED" | body_tree backslash curr
+body_case backslash 1 "negative_tests decreased from 2 to 1" a_backslash_char_literal_does_not_stretch_the_body
+
+# A line holding only `}` at the test's indentation, inside a raw string, does not
+# end the body: the check after the string still counts.
+raw_test_rs() { # <last line of the test>
+  printf '#![forbid(unsafe_code)]\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn renders_a_rule() {\n'
+  printf '        let src = r#"\nrule close {\n    debit "1100"\n    }\n"#;\n'
+  printf '        let res: Result<u32, &str> = Err(src);\n        %s\n    }\n}\n' "$1"
+}
+raw_test_rs 'assert!(res.is_err());' | body_tree raw-brace base
+raw_test_rs 'assert!(res.unwrap_or(1) > 0);' | body_tree raw-brace curr
+body_case raw-brace 1 "negative_tests decreased from 1 to 0" a_lone_brace_inside_a_raw_string_does_not_end_the_body
+
+# Moving a test away from the one it follows changes no count (60 lines lost one).
+PARSE_PLAIN='        let res: Result<u32, std::num::ParseIntError> = "12".parse::<u32>();
+        assert!(res.unwrap_or(0) > 0);'
+two_tests_rs "$PARSE_PLAIN" "$LEDGER_CHECKED" | body_tree reorder base
+two_tests_rs "$PARSE_PLAIN" "$LEDGER_CHECKED" swap | body_tree reorder curr
+body_case reorder 0 "2 source tests, 1 negative tests" moving_a_test_away_from_its_neighbour_is_not_a_weakening
 
 # 5b. Landings of several commits (fa-dcfo), in a throwaway repository:
 #     start -> removal of a test -> unrelated last commit.

@@ -462,6 +462,78 @@ weakened = trailers("Weakened-tests:")
 weakened_all = any(names[:1] == ["all"] for names in weakened)
 # `fa-cli::some_test` names its crate as well.
 weakened_crates = {name.split("::", 1)[0] for names in weakened for name in names}
+IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+
+
+def own_body(text: str, start: int):
+    """The text of the first `{ ... }` block that opens at or after `start`: a test's own
+    body, from its `fn` line to the brace that closes it. Comments, strings, raw and byte
+    strings and char literals are skipped, so a brace inside them, or a lone `}` line in a
+    raw string, neither opens nor closes the body. None if the block never closes."""
+    i, n, depth, opened = start, len(text), 0, None
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+            continue
+        if c == "/" and nxt == "*":
+            level, i = 1, i + 2
+            while i < n and level:
+                if text.startswith("/*", i):
+                    level, i = level + 1, i + 2
+                elif text.startswith("*/", i):
+                    level, i = level - 1, i + 2
+                else:
+                    i += 1
+            continue
+        if c in "rb" and (i == 0 or not IDENT_CHAR_RE.match(text[i - 1])):
+            # r"..", r#".."#, br#".."#; a raw identifier such as r#type is left alone
+            k = i + 1 if c == "r" else (i + 2 if nxt == "r" else -1)
+            if k > 0:
+                h = k
+                while h < n and text[h] == "#":
+                    h += 1
+                if h < n and text[h] == '"':
+                    close = text.find('"' + "#" * (h - k), h + 1)
+                    i = n if close < 0 else close + 1 + (h - k)
+                    continue
+            if c == "b" and nxt in "\"'":
+                i += 1  # b".." and b'.' are read as a string and a char below
+                continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "'":
+            if nxt == "\\":
+                # the backslash and the character it escapes go together ('\\', '\'',
+                # '\n'), then on to the closing quote ('\u{7b}', '\x7d')
+                j = i + 3
+                while j < n and text[j] != "'":
+                    j += 1
+                i = j + 1
+                continue
+            if i + 2 < n and text[i + 2] == "'":
+                i += 3  # 'x'
+                continue
+            i += 1  # a lifetime or a loop label
+            continue
+        if c == "{":
+            if opened is None:
+                opened = i
+            depth += 1
+        elif c == "}" and opened is not None:
+            depth -= 1
+            if depth == 0:
+                return text[opened : i + 1]
+        elif c == ";" and opened is None:
+            return None  # a declaration without a body
+        i += 1
+    return None
 
 
 def scan_tree(tree_root: pathlib.Path):
@@ -479,6 +551,10 @@ def scan_tree(tree_root: pathlib.Path):
             text = rs.read_text(encoding="utf-8", errors="replace")
             assert_sites += len(ASSERT_RE.findall(text))
             lines = text.splitlines()
+            line_starts, offset = [], 0
+            for line in text.splitlines(keepends=True):
+                line_starts.append(offset)
+                offset += len(line)
             i = 0
             while i < len(lines):
                 if TEST_ATTR_RE.search(lines[i]):
@@ -493,8 +569,13 @@ def scan_tree(tree_root: pathlib.Path):
                     if fn_name:
                         tests_set.add(f"{crate}::{fn_name}")
                         test_count += 1
-                        snippet = "\n".join(lines[j : min(len(lines), j + 60)])
-                        if NEG_NAME_RE.search(fn_name) or NEG_BODY_RE.search(snippet):
+                        # A test is negative by its name or by a refusal check in its
+                        # own body: not by the next test's text, and not only within
+                        # its first 60 lines.
+                        body = own_body(text, line_starts[j])
+                        if body is None:  # never closed: the first 60 lines, as before
+                            body = "\n".join(lines[j : min(len(lines), j + 60)])
+                        if NEG_NAME_RE.search(fn_name) or NEG_BODY_RE.search(body):
                             neg_tests += 1
                         i = j + 1
                         continue
