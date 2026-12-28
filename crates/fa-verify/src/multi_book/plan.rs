@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const PACKAGE: &[u8] = b"fa:translated-multi-book-evidence:v1";
 const SOURCES: &[u8] = b"fa:translated-multi-book-sources:v1";
+/// `fa consolidate --include-group` (fa-txeu): the group run digest's other
+/// commitments around any of the files above.
+const GROUP: &[u8] = b"fa:translated-multi-book-group:v1";
 const FORMAT: &[u8] = b"fa:multi-book-translation-plan:v1";
 const MOVEMENTS: &[u8] = b"fa:equity-translation-movement-dates:v1";
 /// Pair amounts a reporting-currency counterparty recorded (`fa-zx30`).
@@ -27,15 +30,54 @@ pub(super) struct Evidence<'a> {
     pub run: &'a [u8],
     pub plan: Option<&'a [u8]>,
     pub sources: Option<&'a [u8]>,
+    pub group: Option<Group<'a>>,
+}
+
+/// What `fa consolidate`'s group run digest commits to besides the translated
+/// run. They are hashed as given: nothing here checks them against the run.
+pub(super) struct Group<'a> {
+    pub spec: &'a [u8],
+    pub group: &'a [u8],
+    pub evidence: [u8; 32],
 }
 
 pub(super) fn unpack(bytes: &[u8]) -> Result<Evidence<'_>, Error> {
+    let Some(body) = bytes.strip_prefix(GROUP) else {
+        return unpack_run(bytes);
+    };
+    if bytes.len() > MAX_GROUP_BYTES {
+        return Err(invalid("translation package exceeds 64 MiB"));
+    }
+    let mut r = Reader::new(body);
+    let spec = r.bytes(MAX_GROUP_BYTES, "group.spec")?;
+    let group = r.bytes(MAX_GROUP_BYTES, "group.group")?;
+    let evidence = r.fixed::<32>("group.evidence")?;
+    let run = r.bytes(MAX_GROUP_BYTES, "group.run")?;
+    r.finish("group run preimage")?;
+    if run.starts_with(GROUP) {
+        return Err(fail(
+            "multi_book_group_preimage",
+            "a group run preimage wraps another",
+        ));
+    }
+    Ok(Evidence {
+        group: Some(Group {
+            spec,
+            group,
+            evidence,
+        }),
+        ..unpack_run(run)?
+    })
+}
+
+fn unpack_run(bytes: &[u8]) -> Result<Evidence<'_>, Error> {
     let with_sources = bytes.starts_with(SOURCES);
     let Some(body) = bytes.strip_prefix(if with_sources { SOURCES } else { PACKAGE }) else {
         return Ok(Evidence {
             run: bytes,
             plan: None,
             sources: None,
+            group: None,
         });
     };
     if bytes.len() > MAX_GROUP_BYTES {
@@ -52,6 +94,7 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Evidence<'_>, Error> {
         run,
         plan: Some(plan),
         sources,
+        group: None,
     })
 }
 

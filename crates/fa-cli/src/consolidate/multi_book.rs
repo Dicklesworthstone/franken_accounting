@@ -34,7 +34,7 @@ mod review;
 use certification::RangeMonthJournals;
 
 const HELP: &str = "fa consolidate --period FY2026-P03 | --for FY2026-P01..FY2026-P12 [--compare FY2025-P01..FY2025-P12] --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; a range (--for) reads the sum of its months, each the run of its history period or of the current period, and takes none of the review, journal or export options; a range of two or more months is certified from its months' certificates with --month-certificates <months.json> and the same certificate options; book paths resolve against the command working directory";
-const RANGE_CERTIFY_HELP: &str = "fa consolidate --for <first>..<last> --input members.json --month-certificates months.json [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; months.json is [{\"period\":\"<month>\",\"certificate\":\"<file>\"}, ...] with the certificate of every month of the range (fa consolidate --period <month> ... --certify --approval <vid> --certificate-out <file>)";
+pub(super) const RANGE_CERTIFY_HELP: &str = "fa consolidate --for <first>..<last> --input members.json --month-certificates months.json [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; months.json is [{\"period\":\"<month>\",\"certificate\":\"<file>\"}, ...] with the certificate of every month of the range (fa consolidate --period <month> ... --certify --approval <vid> --certificate-out <file>)";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -285,11 +285,13 @@ pub(super) fn admit_request(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--approval",
             "--certificate",
             "--certificate-out",
+            "--month-certificates",
         ]
         .iter()
         .all(|flag| args.flag(flag).is_none())
         && !args.switch("--include-plan")
         && !args.switch("--include-sources")
+        && !args.switch("--include-group")
         && !args.switch("--certify")
         && !args.switch("--dry-run")
     {
@@ -335,7 +337,7 @@ fn options(args: &Args) -> Result<(), Fail> {
         .into_iter()
         .find(|flag| args.flag(flag).is_some())
         .or_else(|| {
-            ["--include-plan", "--include-sources"]
+            ["--include-plan", "--include-sources", "--include-group"]
                 .into_iter()
                 .find(|switch| args.switch(switch))
         });
@@ -400,6 +402,12 @@ fn options(args: &Args) -> Result<(), Fail> {
             "use --output translated.bin --include-plan only for an authorized recipient",
         ));
     }
+    if args.switch("--include-group") && args.flag("--output").is_none() {
+        return Err(usage(
+            "--include-group requires --output and discloses the group's members, ownership and chart",
+            "use --output translated.bin --include-group so fa-verify multi-book --expect-group-run can tie the run to a month's group certificate",
+        ));
+    }
     if matches!(args.flag("--output"), Some("" | "-")) {
         return Err(usage(
             "--output requires a new file for the translated run",
@@ -460,6 +468,7 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--no-color",
             "--include-plan",
             "--include-sources",
+            "--include-group",
             "--certify",
             "--dry-run",
         ]
@@ -1817,7 +1826,24 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             0
         };
-        if artifact.bytes.len().saturating_add(extra) > MAX_OFFLINE_BYTES {
+        // fa-txeu: the group run digest's other commitments wrap whichever
+        // file the switches above produce, so fa-verify can recompute the
+        // digest a month's group certificate binds.
+        let group_format: &[u8] = b"fa:translated-multi-book-group:v1";
+        let include_group = args.switch("--include-group");
+        let group_extra = if include_group {
+            let group = &artifact.group;
+            group_format.len() + 44 + group.spec_bytes.len() + group.group_bytes.len()
+        } else {
+            0
+        };
+        if artifact
+            .bytes
+            .len()
+            .saturating_add(extra)
+            .saturating_add(group_extra)
+            > MAX_OFFLINE_BYTES
+        {
             return Err(usage(
                 "translated run exceeds the 64 MiB fa-verify input limit",
                 "omit --output to review the full consolidation without exporting a file",
@@ -1838,6 +1864,22 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &package
         } else {
             &artifact.bytes
+        };
+        let wrapped;
+        let bytes = if include_group {
+            let group = &artifact.group;
+            let mut w = fa_model::Writer::new();
+            w.fixed(group_format)
+                .bytes(&group.spec_bytes)
+                .bytes(&group.group_bytes)
+                .fixed(&group.evidence_digest.0)
+                .bytes(bytes);
+            wrapped = w
+                .finish()
+                .map_err(|error| Fail::Internal(error.to_string()))?;
+            &wrapped
+        } else {
+            bytes
         };
         write_new_output_file(&ctx.files, path, bytes, "translated run", "--output")?;
     }

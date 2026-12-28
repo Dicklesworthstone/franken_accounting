@@ -69,6 +69,7 @@ pub mod document;
 pub mod ed25519;
 pub mod envelope;
 pub mod evidence;
+pub mod group_certificate;
 pub mod migration_balance;
 pub mod multi_book;
 pub(crate) mod principal_keys;

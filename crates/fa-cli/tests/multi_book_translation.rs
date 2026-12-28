@@ -4261,6 +4261,566 @@ fn a_range_of_certified_months_is_certified_by_one_more_independent_approval() {
     assert_eq!(f.heads(), head);
 }
 
+/// fa-txeu: a recipient checks a range's group certificate, and each month's,
+/// with nothing but the certificate, the group book's complete prefix with its
+/// records (`fa proof prefix --with-record`) and that prefix's signed
+/// checkpoint (`fa proof signed-checkpoint`). Every approval is signed by the
+/// key generation its approver registered in the group book, the range binds
+/// its months in order, and each month binds the group run the host prints.
+/// A prefix that ends before the range approval, a changed signature, another
+/// book's key or prefix, the wrong kind of certificate, a wrong run pin and an
+/// unsigned checkpoint are each refused.
+#[test]
+fn a_certified_member_book_range_replays_and_verifies_offline() {
+    // The offline reader requires the recorded tags the policy writes.
+    assert_eq!(
+        fa_verify::group_certificate::HUMAN_PROFILE,
+        fa_policy::Profile::Human.tag()
+    );
+    assert_eq!(
+        fa_verify::group_certificate::APPROVE_OP,
+        fa_policy::Op::Approve.tag()
+    );
+
+    let f = Fixture::new();
+    let april = f.april();
+    let history = std::slice::from_ref(&f.march);
+    let issued = [
+        f.certify_month("march", &f.march, &[]),
+        f.certify_month("april", &april, history),
+    ];
+    // Each month's group run as the host prints it from the member books.
+    let runs = [
+        f.report("march-run.json", &f.march, &[]),
+        f.report("april-run.json", &april, history),
+    ];
+    let listing = month_listing(&[("FY2026-P03", "march.cert"), ("FY2026-P04", "april.cert")]);
+    let range = |extra: &[&str]| range_certificate_command(&f, &april, &listing, extra);
+    let (exit, output) = range(&["--certify", "--dry-run"]);
+    assert_eq!(exit, 0, "{output}");
+    let plan = data(&output);
+    let proposal = text(plan.get("range_certificate").unwrap(), "proposal_digest");
+
+    // What a recipient is given from a book: its complete prefix, and that
+    // prefix's checkpoint signed by the book's checkpoint key.
+    let export = |book: &Path, name: &str| -> [String; 3] {
+        let state = f.ok(book, &["checkpoint", "create", "--grant", "witness"]);
+        let state = text(&state, "oid");
+        let (prefix, checkpoint) = (format!("{name}.prefix"), format!("{name}.checkpoint"));
+        f.ok(
+            book,
+            &[
+                "proof",
+                "prefix",
+                "--with-record",
+                "--state",
+                state,
+                "--out",
+                &prefix,
+            ],
+        );
+        let signed = f.ok(
+            book,
+            &[
+                "proof",
+                "signed-checkpoint",
+                "--state",
+                state,
+                "--out",
+                &checkpoint,
+            ],
+        );
+        let key = text(&signed, "checkpoint_public_key").to_owned();
+        [prefix, checkpoint, key]
+    };
+    // Exported after both months were approved, before the range is.
+    let early = export(&f.group, "early");
+    let approved = f.ok(
+        &f.group,
+        &[
+            "approve",
+            "--proposal",
+            proposal,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&f.group, "controller"),
+        ],
+    );
+    let (exit, output) = range(&[
+        "--certify",
+        "--approval",
+        text(&approved, "approval_vid"),
+        "--certificate-out",
+        "range.cert",
+    ]);
+    assert_eq!(exit, 0, "{output}");
+    let certified = data(&output);
+    let certified = certified.get("range_certificate").unwrap();
+    let (exit, output) = range(&["--certificate", "range.cert"]);
+    assert_eq!(exit, 0, "{output}");
+    // The range's figures as the host reports them for its certificate.
+    let replayed = data(&output);
+    let given = export(&f.group, "group");
+
+    // `fa-verify <args> --prefix P --checkpoint C --key K --json`, reading
+    // only the files it is named.
+    let offline = |exported: &[String; 3], args: &[&str]| -> (i32, Json) {
+        let [prefix, checkpoint, key] = exported;
+        let mut argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        for arg in [
+            "--prefix",
+            prefix.as_str(),
+            "--checkpoint",
+            checkpoint.as_str(),
+            "--key",
+            key.as_str(),
+            "--json",
+        ] {
+            argv.push(arg.to_owned());
+        }
+        let result = fa_verify::cli::run(&argv, &|file| std::fs::read(f.dir.join(file)));
+        let report = json::parse(result.stdout.trim())
+            .unwrap_or_else(|e| panic!("{e:?}: {}{}", result.stdout, result.stderr));
+        (result.exit, report)
+    };
+    let names = |report: &Json| -> Vec<String> {
+        rows(report, "checks")
+            .iter()
+            .map(|check| text(check, "check").to_owned())
+            .collect()
+    };
+    let check = |report: &Json, name: &str| -> Json {
+        rows(report, "checks")
+            .iter()
+            .find(|check| text(check, "check") == name)
+            .unwrap_or_else(|| panic!("no {name} check: {}", report.render()))
+            .clone()
+    };
+    let principal = |name: &str| format!("{:032x}", fa_model::principal_vid(name).0);
+
+    // The range and both months verify, as the host stated them.
+    let (exit, report) = offline(
+        &given,
+        &[
+            "group-range-certificate",
+            "range.cert",
+            "--expect",
+            text(certified, "certificate_digest"),
+        ],
+    );
+    assert_eq!(exit, 0, "{}", report.render());
+    assert_eq!(text(&report, "verdict"), "verified");
+    assert_eq!(
+        names(&report),
+        [
+            "checkpoint",
+            "group_range_certificate",
+            "expected_certificate"
+        ]
+    );
+    let verified = check(&report, "group_range_certificate");
+    let detail = verified.get("detail").unwrap();
+    for field in [
+        "range",
+        "proposal_digest",
+        "security_policy_epoch",
+        "approval_vid",
+        "approver",
+        "approved_at",
+        "certificate_digest",
+    ] {
+        assert_eq!(detail.get(field), certified.get(field), "{field}");
+    }
+    assert_eq!(text(detail, "approver"), principal("controller"));
+    assert_eq!(detail.get("key_generation"), Some(&Json::Int(0)));
+    let months = rows(detail, "months");
+    assert_eq!(months.len(), 2);
+    for ((month, row), (certificate, run)) in months
+        .iter()
+        .zip(rows(certified, "months"))
+        .zip(issued.iter().zip(&runs))
+    {
+        for field in [
+            "period",
+            "run_digest",
+            "certificate_digest",
+            "approval_vid",
+            "approver",
+            "approved_at",
+            "uploader",
+        ] {
+            assert_eq!(month.get(field), row.get(field), "{field}");
+        }
+        for field in [
+            "proposal_digest",
+            "security_policy_epoch",
+            "uploaded_at",
+            "reviewer",
+            "reviewed_at",
+        ] {
+            assert_eq!(month.get(field), certificate.get(field), "{field}");
+        }
+        assert_eq!(text(month, "workpaper"), text(certificate, "document"));
+        assert_eq!(text(month, "run_digest"), text(run, "run_digest"));
+        assert_eq!(text(month, "uploader"), principal("operator"));
+        assert_eq!(text(month, "reviewer"), principal("reviewer"));
+        assert_eq!(month.get("key_generation"), Some(&Json::Int(0)));
+    }
+    for (file, (certificate, run)) in ["march.cert", "april.cert"]
+        .into_iter()
+        .zip(issued.iter().zip(&runs))
+    {
+        let (exit, report) = offline(
+            &given,
+            &[
+                "group-certificate",
+                file,
+                "--expect",
+                text(certificate, "certificate_digest"),
+                "--expect-run",
+                text(run, "run_digest"),
+            ],
+        );
+        assert_eq!(exit, 0, "{file}: {}", report.render());
+        assert_eq!(
+            names(&report),
+            [
+                "checkpoint",
+                "group_certificate",
+                "expected_run",
+                "expected_certificate"
+            ]
+        );
+        // Both months were approved before the early export, so it serves them.
+        let (exit, report) = offline(&early, &["group-certificate", file]);
+        assert_eq!(exit, 0, "{file}: {}", report.render());
+    }
+
+    // An exported run is tied to its month's certificate: with the group run
+    // preimage, fa-verify recomputes the run digest the certificate binds,
+    // which group-certificate --expect-run checked above.
+    let multi_book = |file: &str, extra: &[&str]| -> (i32, Json) {
+        let mut argv = vec![
+            "multi-book".to_owned(),
+            file.to_owned(),
+            "--json".to_owned(),
+        ];
+        argv.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        let result = fa_verify::cli::run(&argv, &|file| std::fs::read(f.dir.join(file)));
+        let report = json::parse(result.stdout.trim())
+            .unwrap_or_else(|e| panic!("{e:?}: {}{}", result.stdout, result.stderr));
+        (result.exit, report)
+    };
+    let months: [(&str, &Snapshot, &[Snapshot]); 2] =
+        [("march", &f.march, &[]), ("april", &april, history)];
+    let mut exports = Vec::new();
+    for ((name, current, past), run) in months.into_iter().zip(&runs) {
+        let input = f.file(
+            &format!("{name}-tie.json"),
+            &manifest(current, past).render(),
+        );
+        let at = current.group_at.to_string();
+        let consolidate = |extra: &[&str]| {
+            let mut args = vec![
+                "consolidate",
+                "--period",
+                current.period,
+                "--as-known-at",
+                &at,
+                "--input",
+                &input,
+            ];
+            args.extend_from_slice(extra);
+            f.run(&f.group, &args)
+        };
+        let (exit, output) = consolidate(&["--include-group"]);
+        assert_eq!(exit, 2, "--include-group needs --output: {output}");
+        let (exit, output) = consolidate(&["--output", &format!("{name}.bare")]);
+        assert_eq!(exit, 0, "{output}");
+        let (exit, output) = consolidate(&["--output", &format!("{name}.tie"), "--include-group"]);
+        assert_eq!(exit, 0, "{output}");
+        let exported = data(&output);
+        assert_eq!(text(&exported, "run_digest"), text(run, "run_digest"));
+        // The preimage wraps the bare run, which is unchanged.
+        let bare = std::fs::read(f.dir.join(format!("{name}.bare"))).unwrap();
+        let tie = std::fs::read(f.dir.join(format!("{name}.tie"))).unwrap();
+        assert!(tie.starts_with(b"fa:translated-multi-book-group:v1"));
+        assert!(tie.ends_with(&bare) && tie.len() > bare.len());
+        exports.push(exported);
+    }
+    for (index, name) in ["march", "april"].into_iter().enumerate() {
+        let (run, other) = (&runs[index], &runs[1 - index]);
+        let file = format!("{name}.tie");
+        let (exit, report) = multi_book(&file, &["--expect-group-run", text(run, "run_digest")]);
+        assert_eq!(exit, 0, "{file}: {}", report.render());
+        let detail = check(&report, "multi_book").get("detail").unwrap().clone();
+        assert_eq!(text(&detail, "group_run_digest"), text(run, "run_digest"));
+        assert_eq!(
+            detail.get("group_run_digest_pinned"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            text(&detail, "run_digest"),
+            text(&exports[index], "translation_run_digest")
+        );
+        let failed = |file: &str, pin: &str, predicate: &str| {
+            let (exit, report) = multi_book(file, &["--expect-group-run", pin]);
+            assert_eq!(exit, 8, "{file}: {}", report.render());
+            let detail = check(&report, "multi_book").get("detail").unwrap().clone();
+            assert_eq!(text(&detail, "predicate"), predicate, "{file}");
+        };
+        // The other month's certified run is not this file.
+        failed(
+            &file,
+            text(other, "run_digest"),
+            "multi_book_group_run_digest",
+        );
+        // A bare export carries no preimage, so it cannot be tied.
+        failed(
+            &format!("{name}.bare"),
+            text(run, "run_digest"),
+            "multi_book_group_run_required",
+        );
+        // One changed byte of the specification moves the digest: the host's
+        // bytes are what was hashed. The tag is 33 bytes, then a u32 length.
+        let mut changed = std::fs::read(f.dir.join(&file)).unwrap();
+        changed[33 + 4] ^= 1;
+        std::fs::write(f.dir.join(format!("{name}.changed")), &changed).unwrap();
+        failed(
+            &format!("{name}.changed"),
+            text(run, "run_digest"),
+            "multi_book_group_run_digest",
+        );
+    }
+
+    // The range's figures, recomputed offline from its months' exported
+    // runs, are the ones the host reports for the range it certified.
+    let with_runs = |runs: &[&str]| -> (i32, Json) {
+        let mut args = vec!["group-range-certificate", "range.cert"];
+        for run in runs {
+            args.extend(["--month-run", *run]);
+        }
+        offline(&given, &args)
+    };
+    let (exit, report) = with_runs(&["march.tie", "april.tie"]);
+    assert_eq!(exit, 0, "{}", report.render());
+    assert_eq!(
+        names(&report),
+        [
+            "checkpoint",
+            "group_range_certificate",
+            "group_range_figures"
+        ]
+    );
+    let figures = check(&report, "group_range_figures")
+        .get("detail")
+        .unwrap()
+        .clone();
+    let mantissa = |leg: &Json, field: &str| text(leg, field).parse::<i128>().unwrap();
+    let income: Vec<(String, i128)> = rows(&figures, "income")
+        .iter()
+        .map(|line| (text(line, "code").to_owned(), mantissa(line, "amount")))
+        .collect();
+    assert_eq!(income, income_lines(&replayed));
+    assert_eq!(net_income(&replayed), 152_640);
+    // The minority's share among them is the sum of the months' rounded
+    // shares, as the host sums it.
+    assert_eq!(nci_income(&replayed), 38_160);
+    type Eliminations = Vec<(String, String, Vec<(String, i128, i128)>)>;
+    let eliminations = |report: &Json, amount: &dyn Fn(&Json, &str) -> i128| -> Eliminations {
+        rows(report, "income_eliminations")
+            .iter()
+            .map(|entry| {
+                let legs = rows(entry, "legs")
+                    .iter()
+                    .map(|leg| {
+                        (
+                            text(leg, "account").to_owned(),
+                            amount(leg, "debits"),
+                            amount(leg, "credits"),
+                        )
+                    })
+                    .collect();
+                (
+                    text(entry, "code").to_owned(),
+                    text(entry, "description").to_owned(),
+                    legs,
+                )
+            })
+            .collect()
+    };
+    let host = eliminations(&replayed, &|leg, field| cents(text(leg, field)));
+    assert!(!host.is_empty());
+    assert_eq!(eliminations(&figures, &mantissa), host);
+    // The range's equity is April's, and each translated member April
+    // carried from March opened with what it closed March with.
+    let [equity] = rows(&replayed, "equity") else {
+        panic!("one equity reconciliation: {}", replayed.render())
+    };
+    for field in [
+        "consolidated_total_equity",
+        "non_controlling_interest_equity",
+    ] {
+        assert_eq!(
+            mantissa(&figures, field),
+            cents(text(equity, field)),
+            "{field}"
+        );
+    }
+    assert_eq!(figures.get("members_carried"), Some(&Json::Int(1)));
+    assert_eq!(figures.get("members_entered"), Some(&Json::Int(0)));
+
+    // A refused range figure exits 8 and names what failed.
+    let figures_refused = |runs: &[&str], predicate: &str| {
+        let (exit, report) = with_runs(runs);
+        assert_eq!(exit, 8, "{runs:?}: {}", report.render());
+        let failed = check(&report, "group_range_figures");
+        assert_eq!(text(&failed, "result"), "fail", "{runs:?}");
+        assert_eq!(
+            text(failed.get("detail").unwrap(), "predicate"),
+            predicate,
+            "{runs:?}: {}",
+            report.render()
+        );
+    };
+    // A month missing, the months out of order, a bare export and a file
+    // that does not verify.
+    figures_refused(&["march.tie"], "group_range_month_runs");
+    figures_refused(&["april.tie", "march.tie"], "group_range_month_run");
+    figures_refused(
+        &["march.tie", "april.bare"],
+        "group_range_month_run_required",
+    );
+    figures_refused(&["march.tie", "april.changed"], "group_range_month_run");
+    let mut cut = std::fs::read(f.dir.join("april.tie")).unwrap();
+    cut.pop();
+    std::fs::write(f.dir.join("april.cut"), &cut).unwrap();
+    figures_refused(&["march.tie", "april.cut"], "multi_book_decode");
+
+    // Each refusal exits 8 and fails the named check.
+    let refused = |exported: &[String; 3], args: &[&str], name: &str| -> (Json, Json) {
+        let (exit, report) = offline(exported, args);
+        assert_eq!(exit, 8, "{args:?}: {}", report.render());
+        assert_eq!(text(&report, "verdict"), "failed");
+        let failed = check(&report, name);
+        assert_eq!(
+            text(&failed, "result"),
+            "fail",
+            "{args:?}: {}",
+            report.render()
+        );
+        (report, failed)
+    };
+    let predicate = |failed: &Json| text(failed.get("detail").unwrap(), "predicate").to_owned();
+    let reason = |failed: &Json| text(failed, "reason").to_owned();
+
+    // The early prefix ends before the range approval, so it cannot show it.
+    let (_, failed) = refused(
+        &early,
+        &["group-range-certificate", "range.cert"],
+        "group_range_certificate",
+    );
+    assert_eq!(predicate(&failed), "group_certificate_prefix");
+    assert!(
+        reason(&failed).contains("export the prefix and checkpoint after it"),
+        "{}",
+        failed.render()
+    );
+
+    // One changed byte of the range approval's Ed25519 signature: the record
+    // ends with it, after the tag, approval, sequence and proposal.
+    let bytes = std::fs::read(f.dir.join("range.cert")).unwrap();
+    let length = |at: usize| {
+        usize::try_from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())).unwrap()
+    };
+    let proposal_at = b"fa:group-range-certificate:v1".len() + 16 + 8;
+    let record_at = proposal_at + 4 + length(proposal_at) + 32;
+    let record_end = record_at + 4 + length(record_at);
+    let mut forged = bytes.clone();
+    forged[record_end - 1] ^= 1;
+    std::fs::write(f.dir.join("forged-range.cert"), forged).unwrap();
+    let (_, failed) = refused(
+        &given,
+        &["group-range-certificate", "forged-range.cert"],
+        "group_range_certificate",
+    );
+    assert_eq!(predicate(&failed), "group_certificate_signature");
+
+    // The group's checkpoint under the parent book's key is not trusted, and
+    // nothing is judged under it; the parent's own prefix is another book's.
+    let parent = export(&f.parent, "parent");
+    let foreign_key = [given[0].clone(), given[1].clone(), parent[2].clone()];
+    let (report, _) = refused(
+        &foreign_key,
+        &["group-range-certificate", "range.cert"],
+        "checkpoint",
+    );
+    assert_eq!(names(&report), ["checkpoint"]);
+    let (_, failed) = refused(
+        &parent,
+        &["group-range-certificate", "range.cert"],
+        "group_range_certificate",
+    );
+    assert_eq!(predicate(&failed), "group_certificate_prefix");
+    assert!(
+        reason(&failed).contains("export both from the group book"),
+        "{}",
+        failed.render()
+    );
+
+    // A month is not a range, and a range is not a month.
+    for (command, file, name) in [
+        (
+            "group-range-certificate",
+            "march.cert",
+            "group_range_certificate",
+        ),
+        ("group-certificate", "range.cert", "group_certificate"),
+    ] {
+        let (_, failed) = refused(&given, &[command, file], name);
+        assert_eq!(predicate(&failed), "group_certificate_decode");
+    }
+
+    // March's certificate is not April's run.
+    let (report, failed) = refused(
+        &given,
+        &[
+            "group-certificate",
+            "march.cert",
+            "--expect-run",
+            text(&runs[1], "run_digest"),
+        ],
+        "expected_run",
+    );
+    assert_eq!(text(&check(&report, "group_certificate"), "result"), "pass");
+    assert!(
+        reason(&failed).contains("the group run digest you supplied"),
+        "{}",
+        failed.render()
+    );
+
+    // The approver's key chain is read under a signed checkpoint only.
+    let argv = [
+        "group-certificate",
+        "march.cert",
+        "--prefix",
+        given[0].as_str(),
+        "--checkpoint",
+        given[1].as_str(),
+        "--unsigned-checkpoint",
+        "--json",
+    ]
+    .map(str::to_owned);
+    let unsigned = fa_verify::cli::run(&argv, &|file| std::fs::read(f.dir.join(file)));
+    assert_eq!(unsigned.exit, 2, "{}", unsigned.stdout);
+    assert!(
+        unsigned.stdout.contains("needs a signed checkpoint"),
+        "{}",
+        unsigned.stdout
+    );
+}
+
 /// fa-bfrg: what a range certificate needs is named before any month is
 /// read: each month's certificate, a range of two or more months, and the
 /// listing with --for and a certificate operation.
@@ -4366,5 +4926,31 @@ fn a_member_book_range_without_a_month_certificate_names_the_month() {
         assert_eq!(exit, 2, "{args:?}: {output}");
         assert!(output.contains(message), "{args:?}: {output}");
     }
+    // One book takes no group certificate: the listing is refused there,
+    // never ignored.
+    let (exit, output) = f.run(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P04",
+            "--month-certificates",
+            &listing_file,
+        ],
+    );
+    assert_eq!(exit, 2, "{output}");
+    assert!(
+        output.contains(
+            "--month-certificates certifies a range of member-book months and needs native member books"
+        ),
+        "{output}"
+    );
+    // The fix is the range form, not the one-month review.
+    assert!(
+        output.contains(
+            "fa consolidate --for <first>..<last> --input members.json --month-certificates months.json"
+        ),
+        "{output}"
+    );
     assert_eq!(f.heads(), before, "refusals write nothing");
 }

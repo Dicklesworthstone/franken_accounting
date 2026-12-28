@@ -198,6 +198,22 @@ pub struct NativeTranslationArtifact {
     pub run_digest: Oid,
     pub source_input_digest: Oid,
     pub translation_plan_digest: Oid,
+    /// What the native report's run digest commits to besides `run_digest`.
+    /// Disclosed only on explicit request (`fa consolidate --include-group`).
+    pub group: NativeGroupRunPreimage,
+}
+
+/// The native run digest is `H(RUN_DOMAIN, run_digest, spec_bytes,
+/// group_bytes, evidence_digest)` over the translated run's digest. A month's
+/// group certificate binds it, so a recipient given these bytes with the
+/// translated run can recompute it and tie the run to the certificate
+/// (`fa-txeu`). The bytes are commitments: they name the members, their
+/// ownership and the chart, and a verifier hashes them as given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeGroupRunPreimage {
+    pub spec_bytes: Vec<u8>,
+    pub group_bytes: Vec<u8>,
+    pub evidence_digest: Oid,
 }
 
 /// The resolved investment assignment and journal-derived stake used by a run.
@@ -1034,7 +1050,9 @@ fn group_at<V: Vfs + Clone>(
             )));
         }
     };
-    let (shared_digest, translation_artifact) = match &mut translated {
+    // The artifact is completed below, once the group run digest's other
+    // commitments exist.
+    let (shared_digest, pending_artifact) = match &mut translated {
         Some((translated, run_digest, plan_bytes)) if selection.exporting() => {
             // Capture the exact bytes before splitting off the display rows and
             // private predecessor carries. Do not reconstruct them from JSON.
@@ -1058,15 +1076,14 @@ fn group_at<V: Vfs + Clone>(
             } else {
                 None
             };
-            let artifact = NativeTranslationArtifact {
+            let pending = (
                 bytes,
-                plan_bytes: std::mem::take(plan_bytes),
+                std::mem::take(plan_bytes),
                 source_bytes,
-                run_digest: *run_digest,
-                source_input_digest: translated.source_input_digest,
-                translation_plan_digest: translated.translation_plan_digest,
-            };
-            (*run_digest, Some(artifact))
+                translated.source_input_digest,
+                translated.translation_plan_digest,
+            );
+            (*run_digest, Some(pending))
         }
         Some((_, run_digest, _)) => (*run_digest, None),
         None if selection.exporting() => {
@@ -1123,6 +1140,28 @@ fn group_at<V: Vfs + Clone>(
         commitments.push(&evidence.0);
     }
     let run_digest = Oid(domain_digest(RUN_DOMAIN, &commitments));
+    let translation_artifact = pending_artifact
+        .map(
+            |(bytes, plan_bytes, source_bytes, source_input_digest, translation_plan_digest)| {
+                let evidence_digest = evidence_digest.ok_or_else(|| {
+                    KernelError::Corrupt("native translation evidence commitment is missing".into())
+                })?;
+                Ok::<_, KernelError>(NativeTranslationArtifact {
+                    bytes,
+                    plan_bytes,
+                    source_bytes,
+                    run_digest: shared_digest,
+                    source_input_digest,
+                    translation_plan_digest,
+                    group: NativeGroupRunPreimage {
+                        spec_bytes: spec_bytes.clone(),
+                        group_bytes: group_bytes.clone(),
+                        evidence_digest,
+                    },
+                })
+            },
+        )
+        .transpose()?;
     let elimination_basis = journal::basis(
         spec.base_unit,
         input_digest,

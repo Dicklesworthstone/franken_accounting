@@ -3256,6 +3256,32 @@ fn hosted_consolidation_and_socket_replay_the_same_pinned_native_books() {
         checked(&out.stdout);
         let event = parse(out.stdout.lines().last().unwrap()).unwrap();
         assert_eq!(event.get("data").unwrap().render(), expected);
+        // A configured reader names no host file: a month listing is refused
+        // before anything reads it, as --certificate is.
+        let mut listed = argv.to_vec();
+        listed.extend(["--month-certificates".to_owned(), "months.json".to_owned()]);
+        let (code, out) = fa_cli::entry::fa_with_env_token(
+            &listed,
+            None,
+            Files {
+                cwd: None,
+                stdin: Stdin::Forwarded(inline.render().into_bytes()),
+            },
+            true,
+        );
+        assert_eq!(code, 7, "{out:?}");
+        assert!(
+            out.stdout.contains("FA-REF-011") || out.stderr.contains("FA-REF-011"),
+            "{out:?}"
+        );
+        // FA-REF-011 is shared by every capability refusal; the member-reader
+        // refusal is the one that must answer here.
+        let denied =
+            "native multi-book consolidation requires an authorized reader for every member";
+        assert!(
+            out.stdout.contains(denied) || out.stderr.contains(denied),
+            "{out:?}"
+        );
         let args = |manifest, expected: &str| {
             obj(vec![
                 ("period", s(period)),

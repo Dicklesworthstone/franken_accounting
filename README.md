@@ -4432,7 +4432,10 @@ opening balances, intercompany carry and equity layers**, add `--include-plan`
 to that same export. This packages the exact plan with the run in one file.
 Add `--require-plan` to the verifier command above to reject a stripped file.
 The same three digest pins work with every export. The native `run_digest`
-also binds source evidence and cannot replace `translation_run_digest`.
+also binds source evidence and cannot replace `translation_run_digest`. Add
+`--include-group` to carry what else `run_digest` commits to (the group
+specification, the group and the evidence digest), so that
+`fa-verify multi-book --expect-group-run "$run_digest"` recomputes it.
 
 All formats check line totals, the CTA roll-forward, group statement
 formulas and equity reconciliation. With the plan, the verifier also
@@ -4667,6 +4670,104 @@ Keep the review, its digest, the certificate and access to the original book
 histories. This detached certificate does not create a single-book report
 certificate, record statement issuance or post monetary Elimination or CTA
 entries.
+
+A range of member-book months is certified from its months' group
+certificates. `months.json` lists one `{"period": "FY2026-P03", "certificate":
+"march.cert"}` object for each month of the range. The range runs over the
+same manifest and group sequence as its report. Set `RANGE_PROPOSAL` from
+`range_certificate.proposal_digest` in the dry run.
+
+```bash
+fa consolidate --for FY2026-P03..FY2026-P04 --as-known-at 140 --input members.json \
+  --month-certificates months.json --certify --dry-run --book ./books/group --json
+
+fa approve --proposal "$RANGE_PROPOSAL" --sign-key controller.key --as controller \
+  --book ./books/group --json
+
+fa consolidate --for FY2026-P03..FY2026-P04 --as-known-at 140 --input members.json \
+  --month-certificates months.json --certify --approval "$APPROVAL" \
+  --certificate-out range.cert --book ./books/group --json
+
+fa consolidate --for FY2026-P03..FY2026-P04 --as-known-at 140 --input members.json \
+  --month-certificates months.json --certificate range.cert --book ./books/group --json
+```
+
+The range replays every month and refuses a month file that is not the
+certificate of the run it replays. Its proposal binds each month's period,
+certificate digest and approval sequence, in order. The approver must be a
+Human who uploaded none of the months' Workpapers. The range certificate
+embeds the month certificates.
+
+`fa-verify group-certificate` and `fa-verify group-range-certificate` check
+either certificate without the books. They read the group book's complete
+prefix with its records and that prefix's signed checkpoint, exported after
+the last approval. Obtain the group book's `checkpoint_public_key` from its
+owner, not from the exported files.
+
+```bash
+fa checkpoint create --grant witness --book ./books/group --json      # field oid: STATE
+fa proof prefix --with-record --state "$STATE" --out group.prefix --book ./books/group --json
+fa proof signed-checkpoint --state "$STATE" --out group.checkpoint --book ./books/group --json
+fa-verify group-range-certificate range.cert --prefix group.prefix \
+  --checkpoint group.checkpoint --key "$CHECKPOINT_PUBLIC_KEY" --json
+fa-verify group-certificate march.cert --prefix group.prefix --checkpoint group.checkpoint \
+  --key "$CHECKPOINT_PUBLIC_KEY" --expect-run "$RUN_DIGEST" --json
+```
+
+Each certificate decodes strictly and its proposal digest is recomputed. Each
+embedded approval must approve exactly that digest under the proposal's book
+and policy epoch. It must record a Human Approve by someone other than the
+Workpaper's uploader. It must be signed by a key generation its approver
+registered in the group book; that key chain is read from the prefix under
+the signed checkpoint. A range's rows must be its embedded months in order,
+and its approver must have uploaded no month's Workpaper. `--expect-run` pins
+a month's group run digest, the `run_digest` that `fa consolidate` prints.
+
+To tie a month's exported run to its certificate, export it with
+`--include-group` at the month's `--as-known-at`. The file then also carries
+the group specification, the group and the evidence digest that the run
+digest commits to besides the translated run. `fa-verify multi-book`
+recomputes the group run digest from them and from the run it verifies, and
+`--expect-group-run` pins it to the digest `group-certificate --expect-run`
+accepted.
+
+```bash
+fa consolidate --period FY2026-P03 --as-known-at 140 --input members.json \
+  --output march.bin --include-group --book ./books/group --json     # field run_digest: RUN_DIGEST
+fa-verify multi-book march.bin --expect-group-run "$RUN_DIGEST" --json
+```
+
+With each month's `--include-group` file, `fa-verify group-range-certificate`
+also recomputes the range's figures. Give one `--month-run` per month, in the
+range's order. Each file must verify and be the run its month certificate
+approved, for that month's period. A translated member in two consecutive
+months must open the later month with the reporting retained earnings and
+cumulative CTA it closed the earlier month with. The check then sums the
+income statement and its eliminations as `fa consolidate --for` does, so the
+minority's share is the sum of the months' rounded shares. The range's equity
+is its last month's.
+
+```bash
+fa-verify group-range-certificate range.cert --prefix group.prefix \
+  --checkpoint group.checkpoint --key "$CHECKPOINT_PUBLIC_KEY" \
+  --month-run march.bin --month-run april.bin --json
+```
+
+A signature proves possession of a key, not who used it. Approval sequences,
+profile, op and uploader are read as the certificate records them; the host
+judged them at commit. Approvals are not journal leaves, so the prefix does
+not show that an approval was recorded in the group book or which key
+generation was current when it was given: a generation the approver later
+rotated out or retired still verifies. The certificate checks recompute no
+figure. The
+specification, group and evidence digest an `--include-group` file carries
+are hashed as given, not checked against the run. So the tie shows that the
+certified run consolidated exactly this translated run, not that the file's
+members or ownership are right. A range certificate states no figure, so
+compare the sums in its `group_range_figures` check with the host's
+`fa consolidate --for` report. Only translated members' equity is followed
+from month to month. A member's opening in the range's first month, or in the
+month it joins, is its run's own.
 
 ### Statement issuance
 

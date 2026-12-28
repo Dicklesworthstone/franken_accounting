@@ -87,7 +87,7 @@ const BODY_BYTES: usize = 2 + 16 + 16 + 1 + 32 + 32 + 8 + 1 + 2;
 const MAX_BODY_BYTES: usize = BODY_BYTES + 1 + 32 + 1 + 16;
 /// A signed record: version, framed body, scheme, generation, key id,
 /// signature.
-const SIGNED_BYTES: usize = 2 + 4 + MAX_BODY_BYTES + 2 + 4 + 32 + 64;
+pub(crate) const SIGNED_BYTES: usize = 2 + 4 + MAX_BODY_BYTES + 2 + 4 + 32 + 64;
 const MAX_APPROVALS: usize = 1 << 20;
 const MAX_KEY_LEAVES: usize = 1 << 16;
 
@@ -147,12 +147,17 @@ pub(crate) struct ApprovalSignature {
     pub bytes: [u8; 64],
 }
 
-/// A stored approval record, read independently of the producer. Its
-/// profile, op, role and capability commitment are read past, not judged.
+/// A stored approval record, read independently of the producer. A bundle
+/// reads past its profile, op, role and capability commitment; a group
+/// certificate states the profile and op as recorded (fa-txeu).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApprovalRecord {
     pub book_id: [u8; 16],
     pub principal: u128,
+    /// fa-policy `Profile::tag` as recorded: 0 is Human.
+    pub profile: u8,
+    /// fa-policy `Op::tag` as recorded: 4 is Approve.
+    pub op: u8,
     pub approved_digest: Digest,
     pub epoch: u64,
     pub effects_digest: Option<Digest>,
@@ -204,11 +209,11 @@ fn decode_body(body: &[u8]) -> Result<ApprovalRecord, DecodeError> {
     }
     let book_id = r.fixed("approval.book_id")?;
     let principal = r.u128("approval.principal")?;
-    r.u8("approval.profile")?;
+    let profile = r.u8("approval.profile")?;
     r.fixed::<32>("approval.capability_commitment")?;
     let approved_digest = r.fixed("approval.approved_proposal_digest")?;
     let epoch = r.u64("approval.security_policy_epoch")?;
-    r.u8("approval.op")?;
+    let op = r.u8("approval.op")?;
     r.u16("approval.role")?;
     let (effects_digest, target_coordinate) = if version == SCOPED_BODY_VERSION {
         let effects = match r.u8("approval.has_effects_digest")? {
@@ -232,6 +237,8 @@ fn decode_body(body: &[u8]) -> Result<ApprovalRecord, DecodeError> {
     Ok(ApprovalRecord {
         book_id,
         principal,
+        profile,
+        op,
         approved_digest,
         epoch,
         effects_digest,
@@ -488,7 +495,11 @@ fn key_leaf(
     Ok(key)
 }
 
-fn signature_grade(
+/// A signed approval against its principal's chain: the named generation
+/// exists, its key id is the one named, and its Ed25519 signature is of the
+/// approval's digest. Bundles and group certificates (fa-txeu) both judge
+/// signatures here.
+pub(crate) fn signature_grade(
     approval: &ApprovalRecord,
     signature: &ApprovalSignature,
     chain: Option<&[KeyGeneration]>,
@@ -513,7 +524,7 @@ fn signature_grade(
         .and_then(|g| chain.get(g))
     else {
         return Grade::Fail(format!(
-            "the signature names key generation {}; the bundle's chain holds {}",
+            "the signature names key generation {}; the principal's chain holds {}",
             signature.generation,
             chain.len()
         ));

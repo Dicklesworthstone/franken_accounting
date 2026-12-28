@@ -177,15 +177,20 @@ pub(crate) struct GroupCoordinate<'a> {
     pub unit: u32,
 }
 
+/// Each income statement line's code and amount, in statement order.
+pub(crate) type IncomeLines = Vec<(&'static str, i128)>;
+
 impl GroupCoordinate<'_> {
+    /// The group accounts' kinds, and each income statement line's amount by
+    /// code in statement order.
     pub(crate) fn check_statements(
         &self,
         balance: &[u8],
         income: &[u8],
         equity: i128,
-    ) -> Result<BTreeMap<u128, u8>, ReportError> {
-        let mut stock = self.statement_mappings(balance, Some(equity))?;
-        let mut activity = self.statement_mappings(income, None)?;
+    ) -> Result<(BTreeMap<u128, u8>, IncomeLines), ReportError> {
+        let (mut stock, _) = self.statement_mappings(balance, Some(equity))?;
+        let (mut activity, amounts) = self.statement_mappings(income, None)?;
         let stock_count = stock.count(1_000_000, 30, "balance.mappings")?;
         let mut remaining = activity.count(stock_count, 30, "income.mappings")?;
         let mut accounts = BTreeMap::new();
@@ -213,14 +218,16 @@ impl GroupCoordinate<'_> {
         }
         stock.finish("group balance sheet")?;
         activity.finish("group income statement")?;
-        Ok(accounts)
+        let income = INCOME.iter().map(|line| line.code).zip(amounts).collect();
+        Ok((accounts, income))
     }
 
+    /// The statement's reader at its mappings, and its line amounts.
     fn statement_mappings<'a>(
         &self,
         bytes: &'a [u8],
         balance_equity: Option<i128>,
-    ) -> Result<Reader<'a>, ReportError> {
+    ) -> Result<(Reader<'a>, Vec<i128>), ReportError> {
         let activity = balance_equity.is_none();
         let (name, lines) = if activity {
             ("income-statement", INCOME)
@@ -283,7 +290,7 @@ impl GroupCoordinate<'_> {
             }
             values.push(value);
         }
-        Ok(r)
+        Ok((r, values))
     }
 
     #[cfg(test)]

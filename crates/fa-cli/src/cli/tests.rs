@@ -124,6 +124,7 @@ fn every_declared_file_argument_is_confined_or_exempt() {
     const SIGNING_KEY: &str = "the client reads the principal's own 0600 key; fad refuses the flag";
     const PARENT_BOOK: &str =
         "the handler opens no other book or host file in a bound or daemon session";
+    const GROUP_CERTIFICATE: &str = "refused before any read in a bound or daemon session: admit_request for member books, and one book takes no group certificate";
     const EXEMPT: &[(&str, &str, &str)] = &[
         ("allocate", "--sign-key", SIGNING_KEY),
         ("approve", "--sign-key", SIGNING_KEY),
@@ -150,6 +151,8 @@ fn every_declared_file_argument_is_confined_or_exempt() {
             "admit_request takes only forwarded stdin",
         ),
         ("consolidate", "--token", "read when the session starts"),
+        ("consolidate", "--certificate", GROUP_CERTIFICATE),
+        ("consolidate", "--month-certificates", GROUP_CERTIFICATE),
         ("recon", "--parent-book", PARENT_BOOK),
         ("recon", "--ancestor-book", PARENT_BOOK),
         ("recon", "--parent-bundle", PARENT_BOOK),

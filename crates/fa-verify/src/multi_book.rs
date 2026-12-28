@@ -23,6 +23,9 @@ const MAX_TEXT: usize = 256;
 const GROUP_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
 const FINANCIAL_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 const TRANSLATION_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-translation-cert:v1";
+/// The run digest `fa consolidate` prints for member books (`run_digest`),
+/// which a month's group certificate binds (fa-txeu).
+const GROUP_RUN_DOMAIN: &[u8] = b"fa:native-multi-book-consolidation:v1";
 /// Statement suffix naming lines that carry a counterparty's recorded
 /// amount (`fa-zx30`); the certificate hashes the same bytes last.
 const RECORDED_LINES: &[u8] = b"fa:fx-translation-transaction-amounts:v1";
@@ -182,9 +185,31 @@ pub struct VerifiedMemberCocycle {
     pub translation_certificate_checked: bool,
     pub total_assets_reporting: i128,
     pub total_liabilities_reporting: i128,
+    /// The reporting retained earnings and cumulative CTA the period opened
+    /// with: the preceding period's translation carried them, or zero at
+    /// translation inception.
+    pub prior_retained_earnings_reporting: i128,
+    pub prior_cumulative_cta_credit: i128,
     pub ending_retained_earnings_reporting: i128,
     pub delta_cta_credit: i128,
     pub ending_cumulative_cta_credit: i128,
+}
+
+/// A group elimination as the run records it, in the reporting unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedElimination {
+    pub code: String,
+    pub description: String,
+    pub legs: Vec<VerifiedEliminationLeg>,
+}
+
+/// One leg of an elimination: a member's account, debited or credited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedEliminationLeg {
+    pub entity_id: [u8; 16],
+    pub account_id: u128,
+    pub debits: i128,
+    pub credits: i128,
 }
 
 /// Verified intercompany carry record carried in a translated multi-book run.
@@ -209,12 +234,27 @@ pub struct VerifiedTranslatedMultiBook {
     /// and direct stakes. The original journals are not present.
     pub sources_checked: bool,
     pub run_digest: [u8; 32],
+    /// The group run digest recomputed over this run, when the file carries
+    /// its other commitments (`fa consolidate --include-group`). Equal to a
+    /// month group certificate's run digest, it shows that the certificate's
+    /// run consolidated exactly this translated run. Those commitments are
+    /// hashed as given, not checked against the run.
+    pub group_run_digest: Option<[u8; 32]>,
     pub source_input_digest: [u8; 32],
     pub translation_plan_digest: [u8; 32],
     pub group_bytes_digest: [u8; 32],
     pub group_member_count: usize,
+    /// The group's period and reporting unit.
+    pub period: String,
+    pub reporting_unit: u32,
     pub consolidated_total_equity: i128,
     pub non_controlling_interest_equity: i128,
+    /// Each line of the group income statement, by code in statement order,
+    /// as its formulas reconciled.
+    pub income: Vec<(&'static str, i128)>,
+    /// The income statement eliminations, each balanced, in run order. The
+    /// minority's share of the income is among them.
+    pub income_eliminations: Vec<VerifiedElimination>,
     pub members: Vec<VerifiedMemberCocycle>,
     pub intercompany_carries: Vec<VerifiedIntercompanyCarry>,
     pub ownership_nci_bps: BTreeMap<[u8; 16], u16>,
@@ -277,11 +317,35 @@ fn domain_digest_one(domain: &[u8], payload: &[u8]) -> [u8; 32] {
     hash_parts(domain, &[&len, payload])
 }
 
+/// `fa consolidate`'s run digest for member books: the translated run's
+/// digest, then the specification, group and evidence digest the export
+/// carries, each after its little-endian u32 length.
+fn native_group_run_digest(run_digest: &[u8; 32], group: &plan::Group<'_>) -> [u8; 32] {
+    fn len(part: &[u8]) -> [u8; 4] {
+        u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes()
+    }
+    hash_parts(
+        GROUP_RUN_DOMAIN,
+        &[
+            &len(run_digest),
+            run_digest,
+            &len(group.spec),
+            group.spec,
+            &len(group.group),
+            group.group,
+            &len(&group.evidence),
+            &group.evidence,
+        ],
+    )
+}
+
 struct CheckedGroup {
     from: i32,
     entities: BTreeSet<[u8; 16]>,
     equity: i128,
     nci: i128,
+    income: Vec<(&'static str, i128)>,
+    income_eliminations: Vec<VerifiedElimination>,
 }
 
 fn group_error(message: impl Into<String>) -> MultiBookVerifyError {
@@ -354,16 +418,17 @@ fn check_eliminations(
     unit: u32,
     stock: Option<&[StockPair<'_>]>,
     carries: &mut BTreeMap<&str, CarryReversals>,
-) -> Result<(), MultiBookVerifyError> {
+) -> Result<Vec<VerifiedElimination>, MultiBookVerifyError> {
     let count = r.count(MAX_LINES, 16, "eliminations")?;
     let suffix = format!("-U{unit}");
     if let Some(missing) = stock.and_then(|pairs| pairs.get(count)) {
         return Err(group_error("missing declared stock eliminations").pair(missing.key));
     }
+    let mut eliminations = Vec::with_capacity(count);
     for index in 0..count {
         let code = core::str::from_utf8(r.bytes(MAX_TEXT, "elimination.code")?)
             .map_err(|_| group_error("invalid elimination code"))?;
-        core::str::from_utf8(r.bytes(1024, "elimination.description")?)
+        let description = core::str::from_utf8(r.bytes(1024, "elimination.description")?)
             .map_err(|_| group_error("invalid elimination description"))?;
         if r.u32("elimination.unit")? != unit {
             return Err(group_error(format!("wrong reporting unit for {code}")));
@@ -402,12 +467,19 @@ fn check_eliminations(
             }
         });
         let mut mismatch = false;
+        let mut recorded = Vec::with_capacity(legs);
         for position in 0..legs {
             let entity = r.fixed::<16>("leg.entity")?;
             let account = r.u128("leg.account")?;
             let leg_unit = r.u32("leg.unit")?;
             let debit = r.i128("leg.debits")?;
             let credit = r.i128("leg.credits")?;
+            recorded.push(VerifiedEliminationLeg {
+                entity_id: entity,
+                account_id: account,
+                debits: debit,
+                credits: credit,
+            });
             if !entities.contains(&entity)
                 || leg_unit != unit
                 || debit < 0
@@ -453,8 +525,13 @@ fn check_eliminations(
                     .pair(pair.key),
             );
         }
+        eliminations.push(VerifiedElimination {
+            code: code.to_owned(),
+            description: description.to_owned(),
+            legs: recorded,
+        });
     }
-    Ok(())
+    Ok(eliminations)
 }
 
 /// V1 embeds member bindings, reciprocal nets, eliminations and statements.
@@ -602,7 +679,7 @@ fn check_group(
         });
     }
     check_eliminations(&mut r, &entities, unit, Some(&pairs), &mut reversals)?;
-    check_eliminations(&mut r, &entities, unit, None, &mut reversals)?;
+    let income_eliminations = check_eliminations(&mut r, &entities, unit, None, &mut reversals)?;
     if r.u32("financials.equity_rows")? != 1 || r.u32("equity.unit")? != unit {
         return Err(group_error(
             "expected one equity reconciliation in the reporting currency",
@@ -625,7 +702,7 @@ fn check_group(
             "member equity, eliminations, controlling equity and NCI do not reconcile",
         ));
     }
-    let accounts = coordinate
+    let (accounts, income) = coordinate
         .check_statements(
             r.bytes(MAX_GROUP_BYTES, "financials.balance")?,
             r.bytes(MAX_GROUP_BYTES, "financials.income")?,
@@ -667,6 +744,8 @@ fn check_group(
         entities,
         equity,
         nci,
+        income,
+        income_eliminations,
     })
 }
 
@@ -702,6 +781,10 @@ fn verify_run(
     rate: &mut Option<[u8; 32]>,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
     let bytes = evidence.run;
+    let group_run_digest = evidence
+        .group
+        .as_ref()
+        .map(|group| native_group_run_digest(&run_digest, group));
     if let Some(expected) = expectation.expected_run_digest
         && run_digest != expected
     {
@@ -1214,6 +1297,8 @@ fn verify_run(
             translation_certificate_checked,
             total_assets_reporting,
             total_liabilities_reporting,
+            prior_retained_earnings_reporting,
+            prior_cumulative_cta_credit,
             ending_retained_earnings_reporting,
             delta_cta_credit,
             ending_cumulative_cta_credit,
@@ -1326,12 +1411,18 @@ fn verify_run(
         plan_checked: plan.is_some(),
         sources_checked: sources.is_some(),
         run_digest,
+        group_run_digest,
         source_input_digest,
         translation_plan_digest,
         group_bytes_digest,
         group_member_count: group.entities.len(),
+        // Every member's statement period was read as UTF-8.
+        period: String::from_utf8_lossy(period).into_owned(),
+        reporting_unit: unit,
         consolidated_total_equity: group.equity,
         non_controlling_interest_equity: group.nci,
+        income: group.income,
+        income_eliminations: group.income_eliminations,
         members,
         intercompany_carries,
         ownership_nci_bps,
@@ -1896,6 +1987,96 @@ mod tests {
             .bytes(run)
             .bytes(plan);
         w.buf
+    }
+
+    /// What `fa consolidate --include-group` writes around an export.
+    fn with_group(inner: &[u8], spec: &[u8], group: &[u8], evidence: [u8; 32]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.fixed(b"fa:translated-multi-book-group:v1")
+            .bytes(spec)
+            .bytes(group)
+            .fixed(&evidence)
+            .bytes(inner);
+        w.buf
+    }
+
+    #[test]
+    fn a_group_run_preimage_wraps_any_export_and_is_hashed_with_its_lengths() {
+        let verify =
+            |bytes: &[u8]| verify_translated_multi_book_cocycle(bytes, &Default::default());
+        let (run, plan) = priced_example(0, false);
+        let bare = verify(&run).unwrap();
+        assert_eq!(bare.group_run_digest, None);
+        let wrapped = verify(&with_group(&run, b"spec", b"group", [5; 32])).unwrap();
+        let digest = wrapped.group_run_digest.expect("the preimage is carried");
+        assert_eq!(wrapped.run_digest, bare.run_digest);
+        assert_eq!(wrapped.members, bare.members);
+        // The same preimage around a package: the plan is still checked, and
+        // the digest is the same, because it covers the translated run only.
+        let packaged = verify(&with_group(
+            &package(&run, &plan),
+            b"spec",
+            b"group",
+            [5; 32],
+        ))
+        .unwrap();
+        assert!(packaged.plan_checked && !wrapped.plan_checked);
+        assert_eq!(packaged.group_run_digest, Some(digest));
+        // Each commitment moves the digest, and the lengths keep a byte from
+        // moving between the specification and the group unnoticed.
+        for (spec, group, evidence) in [
+            (&b"spec"[..], &b"grouq"[..], [5; 32]),
+            (&b"spec"[..], &b"group"[..], [6; 32]),
+            (&b"specg"[..], &b"roup"[..], [5; 32]),
+            (&b""[..], &b"specgroup"[..], [5; 32]),
+        ] {
+            let other = verify(&with_group(&run, spec, group, evidence)).unwrap();
+            assert_ne!(other.group_run_digest, Some(digest), "{spec:?} {group:?}");
+        }
+        let (other_run, _) = priced_example(1, false);
+        let moved = verify(&with_group(&other_run, b"spec", b"group", [5; 32])).unwrap();
+        assert_ne!(moved.group_run_digest, Some(digest));
+        // Strict framing: cut, trailing and nested preimages are refused.
+        let whole = with_group(&run, b"spec", b"group", [5; 32]);
+        assert!(verify(&whole[..whole.len() - 1]).is_err());
+        let mut trailing = whole.clone();
+        trailing.push(0);
+        assert!(verify(&trailing).is_err());
+        let nested = verify(&with_group(&whole, b"spec", b"group", [5; 32])).unwrap_err();
+        assert_eq!(nested.predicate, "multi_book_group_preimage");
+
+        // The CLI pin: a match passes and says it was pinned; another digest,
+        // or a file without the preimage, fails with its own predicate.
+        let cli = |bytes: &[u8], extra: &[&str]| {
+            let args = ["multi-book", "g.bin", "--json"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            crate::cli::run(&args, &|_| Ok(bytes.to_vec()))
+        };
+        let unpinned = cli(&whole, &[]);
+        assert_eq!(unpinned.exit, 0, "{}", unpinned.stdout);
+        for field in [
+            format!(r#""group_run_digest":"{}""#, hex32(&digest)),
+            r#""group_run_digest_pinned":false"#.to_owned(),
+        ] {
+            assert!(unpinned.stdout.contains(&field), "{}", unpinned.stdout);
+        }
+        let pinned = cli(&whole, &["--expect-group-run", &hex32(&digest)]);
+        assert_eq!(pinned.exit, 0, "{}", pinned.stdout);
+        assert!(pinned.stdout.contains(r#""group_run_digest_pinned":true"#));
+        let mut other = digest;
+        other[0] ^= 1;
+        let wrong = cli(&whole, &["--expect-group-run", &hex32(&other)]);
+        assert_eq!(wrong.exit, 8, "{}", wrong.stdout);
+        assert!(wrong.stdout.contains("multi_book_group_run_digest"));
+        let missing = cli(&run, &["--expect-group-run", &hex32(&digest)]);
+        assert_eq!(missing.exit, 8, "{}", missing.stdout);
+        assert!(missing.stdout.contains("multi_book_group_run_required"));
+        assert!(missing.stdout.contains("--include-group"));
+        let bare_cli = cli(&run, &[]);
+        assert!(bare_cli.stdout.contains(r#""group_run_digest":null"#));
     }
 
     #[test]

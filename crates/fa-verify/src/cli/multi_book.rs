@@ -81,6 +81,12 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         .one("--expect-plan-digest")
         .map(|v| identity_hex::<32>(v, "multi-book --expect-plan-digest"))
         .transpose()?;
+    // fa-txeu: the run digest a month's group certificate binds, which
+    // `fa consolidate` prints as `run_digest`.
+    let expected_group_run = args
+        .one("--expect-group-run")
+        .map(|v| identity_hex::<32>(v, "multi-book --expect-group-run"))
+        .transpose()?;
 
     let mut allowed_rate_commits: BTreeMap<([u8; 16], u8), BTreeSet<[u8; 32]>> = BTreeMap::new();
     for raw in args.all("--allow-rate") {
@@ -132,7 +138,44 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             ],
             reason: Some("missing translation plan. Export with fa consolidate --output <file> --include-plan".into()),
         },
-        Ok(verified) => checked(verified, &expectation),
+        Ok(verified)
+            if expected_group_run.is_some() && verified.group_run_digest.is_none() =>
+        {
+            Check {
+                name: "multi_book",
+                scope: SCOPE_MULTI_BOOK,
+                verdict: Verdict::Fail,
+                detail: vec![
+                    ("predicate", s("multi_book_group_run_required")),
+                    ("run_digest", h(&verified.run_digest)),
+                ],
+                reason: Some("the file carries no group run preimage. Export with fa consolidate --output <file> --include-group".into()),
+            }
+        }
+        Ok(verified)
+            if expected_group_run
+                .is_some_and(|expected| verified.group_run_digest != Some(expected)) =>
+        {
+            Check {
+                name: "multi_book",
+                scope: SCOPE_MULTI_BOOK,
+                verdict: Verdict::Fail,
+                detail: vec![
+                    ("predicate", s("multi_book_group_run_digest")),
+                    ("run_digest", h(&verified.run_digest)),
+                    (
+                        "group_run_digest",
+                        verified.group_run_digest.as_ref().map_or(Json::Null, |d| h(d)),
+                    ),
+                    (
+                        "expected_group_run_digest",
+                        expected_group_run.as_ref().map_or(Json::Null, |d| h(d)),
+                    ),
+                ],
+                reason: Some("the group run digest differs from the one you supplied: this file is not the run that group run consolidated".into()),
+            }
+        }
+        Ok(verified) => checked(verified, &expectation, expected_group_run.is_some()),
         Err(err) => Check {
             name: "multi_book",
             scope: SCOPE_MULTI_BOOK,
@@ -174,7 +217,11 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
     Ok(vec![check])
 }
 
-fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectation) -> Check {
+fn checked(
+    v: VerifiedTranslatedMultiBook,
+    expected: &MultiBookCocycleExpectation,
+    group_run_pinned: bool,
+) -> Check {
     let members = v
         .members
         .iter()
@@ -250,6 +297,11 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
                 "translation_plan_digest_pinned",
                 Json::Bool(expected.expected_translation_plan_digest.is_some()),
             ),
+            (
+                "group_run_digest",
+                v.group_run_digest.as_ref().map_or(Json::Null, |d| h(d)),
+            ),
+            ("group_run_digest_pinned", Json::Bool(group_run_pinned)),
             ("group_bytes_digest", h(&v.group_bytes_digest)),
             ("group_member_count", n(v.group_member_count as u64)),
             (

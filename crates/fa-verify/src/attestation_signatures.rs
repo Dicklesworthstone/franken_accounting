@@ -58,6 +58,23 @@ pub fn verify_attestation_signatures(
     proof: &[u8],
     anchor: &Checkpoint,
 ) -> Result<Result<AttestationSignatures, String>, VerifyError> {
+    Ok(walk(proof, anchor)?.map(|(report, _)| report))
+}
+
+/// Every principal's key chain in a complete prefix, after the same walk
+/// [`verify_attestation_signatures`] makes: each generation in commit order,
+/// each chain from generation 0 and every attestation lawful (fa-txeu reads
+/// a group certificate's approval signature against these).
+pub(crate) fn prefix_key_chains(
+    proof: &[u8],
+    anchor: &Checkpoint,
+) -> Result<Result<BTreeMap<u128, Vec<KeyGeneration>>, String>, VerifyError> {
+    Ok(walk(proof, anchor)?.map(|(_, chains)| chains))
+}
+
+type Walked = (AttestationSignatures, BTreeMap<u128, Vec<KeyGeneration>>);
+
+fn walk(proof: &[u8], anchor: &Checkpoint) -> Result<Result<Walked, String>, VerifyError> {
     let records = complete_records(proof, anchor)?;
     let mut chains: BTreeMap<u128, Vec<KeyGeneration>> = BTreeMap::new();
     let mut retired = BTreeSet::new();
@@ -177,5 +194,5 @@ pub fn verify_attestation_signatures(
         }
     }
     report.keyed_principals = chains.len() as u64;
-    Ok(Ok(report))
+    Ok(Ok((report, chains)))
 }

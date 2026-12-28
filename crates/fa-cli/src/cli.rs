@@ -2384,12 +2384,14 @@ fn dispatch_expanded(
     }
     refuse_chosen_program(ctx, args)?;
     // A files root grants no authority over member books. An explicit
-    // request for the underlying FX plan also needs host authority,
-    // regardless of its destination. Deny it before opening a cold group
-    // or checking paths. Plain unrooted paths keep their usage errors.
+    // request for the underlying FX plan, or for the group's members and
+    // ownership, also needs host authority, regardless of its destination.
+    // Deny it before opening a cold group or checking paths. Plain unrooted
+    // paths keep their usage errors.
     if verb.name == "consolidate"
         && (args.switch("--include-plan")
             || args.switch("--include-sources")
+            || args.switch("--include-group")
             || ctx.authority().is_some_and(|a| a.files().is_some())
             || ctx
                 .daemon_files

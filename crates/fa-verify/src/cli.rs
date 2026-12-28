@@ -60,6 +60,7 @@ mod aging_open_items;
 mod bundle_ads;
 mod external_feed;
 mod filing_tieout;
+mod group_certificate;
 mod multi_book;
 mod native_subledger;
 mod procedure_checks;
@@ -209,7 +210,7 @@ commands:
                [--through D --expect-checkpoint HEX64]
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
-  multi-book   <run> [--expect-run-digest H | --expect H]
+  multi-book   <run> [--expect-run-digest H | --expect H] [--expect-group-run H]
                [--expect-input-digest H] [--expect-plan-digest H] [--require-plan] [--require-sources]
                [--allow-rate ENTITY:PURPOSE:COMMIT ...] [--ownership ENTITY:BPS[,BPS...] ...]
                                                 check a translated run from fa consolidate --input
@@ -225,6 +226,11 @@ commands:
                                                 checks a direct stake. Without sources it checks
                                                 caller-supplied partitions only.
                                                 Original journals and ownership history are omitted.
+                                                With --include-group at export, also recompute the
+                                                group run digest (fa consolidate's run_digest);
+                                                --expect-group-run pins it to the run digest a
+                                                group-certificate verified, tying this run to that
+                                                month's certificate.
   solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
                [--pin-credit OID:MANTISSA ...]
                                                 independently replay a min-plus cash-flow liquidity
@@ -235,6 +241,29 @@ commands:
                                                 and recompute every exact/decimals-rounded fact
                                                 and missing certified row (reports arithmetic_only
                                                 when filing bytes are absent)
+  group-certificate <certificate> --prefix P --checkpoint C --key K...
+               [--expect H] [--expect-run H]
+                                                a month's member-book group certificate (fa consolidate
+                                                --period --input --certify): its approval approves its
+                                                proposal and is signed by a key its principal registered
+                                                in the group book. P and C are the group book's
+                                                fa proof prefix --with-record and signed-checkpoint.
+                                                Profile, op, uploader and approval order are read as
+                                                recorded; statements are not recomputed. --expect-run
+                                                pins the group run digest (fa consolidate's run_digest,
+                                                not an exported run's translation_run_digest); tie an
+                                                --include-group export to it with multi-book
+                                                --expect-group-run
+  group-range-certificate <certificate> --prefix P --checkpoint C --key K... [--expect H]
+               [--month-run F...]
+                                                a range's group certificate (fa consolidate --for
+                                                --month-certificates --certify) and every month it embeds:
+                                                rows in order, one more Human approval stated after every
+                                                month's, by no month's Workpaper uploader. With one
+                                                --month-run per month, in order (fa consolidate --period
+                                                --output F --include-group), each is its month's run,
+                                                translated members' equity carries from month to month,
+                                                and the income statement and its eliminations are summed
 
 ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its own):
   --key K...             C is a signed TransparencyCheckpoint; its signature by one of
@@ -340,7 +369,7 @@ expectations) and the document and redacted-view commands: fa-verify --help.
 exit codes: 0 verified · 2 usage · 5 file I/O · 8 verification failed
 ";
 
-const COMMANDS: [&str; 17] = [
+const COMMANDS: [&str; 19] = [
     "access-log",
     "state",
     "checkpoint",
@@ -358,10 +387,12 @@ const COMMANDS: [&str; 17] = [
     "multi-book",
     "solvency",
     "filing-tieout",
+    "group-certificate",
+    "group-range-certificate",
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 52] = [
+pub const VALUE_FLAGS: [&str; 55] = [
     "--state",
     "--book",
     "--branch",
@@ -403,7 +434,10 @@ pub const VALUE_FLAGS: [&str; 52] = [
     "--control-account",
     "--through",
     "--known-at",
+    "--expect-run",
     "--expect-run-digest",
+    "--expect-group-run",
+    "--month-run",
     "--expect-input-digest",
     "--expect-plan-digest",
     "--allow-rate",
@@ -532,6 +566,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--require-sources",
             "--expect",
             "--expect-run-digest",
+            "--expect-group-run",
             "--expect-input-digest",
             "--expect-plan-digest",
             "--allow-rate",
@@ -539,6 +574,24 @@ fn admitted(command: &str) -> &'static [&'static str] {
         ],
         "solvency" => &["--expect", "--pin-maturity", "--pin-credit"],
         "filing-tieout" => &["--expect", "--filing", "--require-filing-bytes"],
+        // `--unsigned-checkpoint` is admitted only to be refused with the
+        // reason: the approver's key chain is read under a signed checkpoint.
+        "group-certificate" => &[
+            "--key",
+            "--checkpoint",
+            "--unsigned-checkpoint",
+            "--prefix",
+            "--expect",
+            "--expect-run",
+        ],
+        "group-range-certificate" => &[
+            "--key",
+            "--checkpoint",
+            "--unsigned-checkpoint",
+            "--prefix",
+            "--expect",
+            "--month-run",
+        ],
         _ => &[],
     }
 }
@@ -969,6 +1022,7 @@ fn parse(args: &[String]) -> Result<Args, Usage> {
                     | "--pin-maturity"
                     | "--pin-installment"
                     | "--pin-credit"
+                    | "--month-run"
             ) && values.iter().any(|(f, _)| *f == flag)
             {
                 return Err(usage(
@@ -1486,6 +1540,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         "multi-book" => multi_book::run(args, read),
         "solvency" => solvency::run(args, read),
         "filing-tieout" => filing_tieout::run(args, read),
+        "group-certificate" | "group-range-certificate" => group_certificate::run(args, read),
         "state" => {
             let bytes = load(read, subject(args, "a state file")?, args.hex)?;
             Ok(vec![match verify_state(&bytes) {
