@@ -282,7 +282,12 @@ invoke_test_jobs() {
 #!/usr/bin/env bash
 # Fake `rch exec -- cargo test -j N --no-fail-fast <job args>`.
 args="$*"
-key="$(printf '%s' "$args" | tr -c 'A-Za-z0-9' '_')"
+# Attempts are counted per job, under the job's own arguments (from its `-p`).
+# The whole command line, with `--base <commit>` and the test runner flags, is
+# longer than the 255 bytes a file name may have.
+job="${args##* -p }"
+[ "$job" != "$args" ] || job="$(printf '%s' "$args" | cksum | tr ' ' '_')"
+key="$(printf '%s' "$job" | tr -c 'A-Za-z0-9' '_')"
 attempt=$(( $(cat "$FAKE_STATE/$key" 2>/dev/null || echo 0) + 1 ))
 echo "$attempt" > "$FAKE_STATE/$key"
 printf '%s|%s\n' "${RCH_TEST_TIMEOUT_SEC:-fleet}" "$args" >> "$FAKE_STATE/budgets"
