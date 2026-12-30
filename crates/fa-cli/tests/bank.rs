@@ -4907,6 +4907,61 @@ fn a_token_session_gets_a_confirmation_command_that_its_token_may_run() {
     assert_eq!(text(&confirmed, "event"), "bank_match_confirmed");
 }
 
+/// The commands for the open lines carry no `--grant` beside a token either,
+/// and the text names the one that looks for older cash (fa-1lnf).
+#[test]
+fn a_token_session_looks_further_back_and_selects_with_the_printed_commands() {
+    let f = Fixture::new();
+    f.post("rent", "2026-03-01", "credit", "40.00", "CHEQUE 118");
+    f.post("repair", "2026-03-02", "credit", "25.00", "Roof repair");
+    let statement = march_statement(&[
+        (-4_000, "CHEQUE 118"),
+        (-2_500, "CHQ 0000119"),
+        (15_000, "UNKNOWN"),
+    ]);
+    let imported = f.import("march.csv", "csv", &statement);
+    let manifest = text(data(&imported), "manifest_oid");
+    let token = f.dir.join("clerk.token").display().to_string();
+    let mut issue = vec!["capability", "issue", "--holder", "clerk"];
+    issue.extend(["--profile", "human", "--out", &token]);
+    issue.extend(["--grant", "issue_capability"]);
+    for op in ["read", "post", "reconcile", "privileged"] {
+        issue.extend(["--op", op, "--grant", op]);
+    }
+    ok(&f.book, &issue);
+    let clerk = |command: &str, filled: &[(&str, &str)]| {
+        assert!(!command.contains("--grant"), "{command}");
+        let mut args = vec!["--token".to_string(), token.clone()];
+        args.extend(typed(command, filled));
+        ok(
+            &f.book,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+
+    let matched = clerk(&format!("fa bank match --import {manifest}"), &[]);
+    let [cheque] = rows(offered(&matched, 0), "same_amount") else {
+        panic!("the cheque: {}", matched.render());
+    };
+    let look = text(cheque, "match_command");
+    let session = ["--token", &token, "bank", "match", "--import", manifest];
+    let (status, printed, _) = cli_support::fa(Some(&f.book), &session);
+    assert_eq!(status, 0, "{printed}");
+    for expected in [
+        "Only the date is in the way of 1 open line: one entry fits otherwise, at most 9 days away.",
+        look.trim_end_matches(" --json"),
+    ] {
+        assert!(printed.contains(expected), "{expected}\n{printed}");
+    }
+
+    let wider = clerk(look, &[]);
+    let line = &rows(data(&wider), "proposals")[0];
+    assert_eq!(text(line, "status"), "proposed", "{}", line.render());
+    let roof = only_command(offered(&wider, 1), "same_amount");
+    let recorded = clerk(roof, &[WHY]);
+    assert_eq!(text(&recorded, "event"), "bank_proposal_recorded");
+}
+
 #[test]
 fn invalid_balances_float_syntax_and_wrong_account_unit_publish_nothing() {
     let f = Fixture::new();

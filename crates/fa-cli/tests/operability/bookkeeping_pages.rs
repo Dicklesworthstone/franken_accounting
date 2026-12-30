@@ -200,12 +200,20 @@ impl Reader {
             .collect()
     }
 
+    /// Each account and its balance in the last trial balance that starts so.
+    fn balances(&self, command: &str) -> Vec<(String, String)> {
+        self.answer(command, "rows")
+            .iter()
+            .map(|row| (word(row, "code"), word(row, "net")))
+            .collect()
+    }
+
     /// An account's balance in the last trial balance of January.
     fn balance(&self, account: &str) -> String {
-        self.answer("fa tb --period FY2026-P01", "rows")
-            .iter()
-            .find(|row| word(row, "code") == account)
-            .map_or_else(|| usd(0), |row| word(row, "net"))
+        self.balances("fa tb --period FY2026-P01")
+            .into_iter()
+            .find(|(code, _)| code == account)
+            .map_or_else(|| usd(0), |(_, net)| net)
     }
 }
 
@@ -283,6 +291,65 @@ pub(super) fn run_as_printed() {
     // Both pages in full: a page whose commands no longer look like commands
     // would otherwise pass by running nothing.
     assert!(reader.said.len() > 90, "{} commands", reader.said.len());
+}
+
+/// The books of another program come here on both ways of the page (fa-1lnf).
+pub(super) fn move_in_as_printed() {
+    let mut reader = Reader::new();
+    let page = reader.page("move");
+    reader.follow(&page);
+
+    let old_books = [
+        ("1010", 8_000_00),
+        ("1200", 900_00 + 600_00),
+        ("1510", 2_400_00),
+        ("1590", -2_400_00 / 24 * 6),
+        ("2000", -700_00),
+        ("3000", -10_600_00),
+    ];
+    assert_eq!(old_books.iter().map(|(_, cents)| cents).sum::<i64>(), 0);
+    for (account, cents) in old_books {
+        let line = page
+            .lines()
+            .find(|line| line.starts_with(&format!("    {account} ")))
+            .unwrap_or_else(|| panic!("the old trial balance has no {account}"));
+        let shown = on_paper(cents.abs());
+        assert!(line.contains(&shown), "{shown} is not in: {line}");
+    }
+    let brought = old_books.map(|(account, cents)| (account.to_string(), usd(cents)));
+    for command in [
+        "fa tb --period FY2025-P12",
+        "fa tb --book signed --period FY2026-OPEN",
+    ] {
+        assert_eq!(reader.balances(command), brought, "{command}");
+    }
+
+    // January: one old invoice is paid, the lathe loses a month of the 18 left,
+    // and the bank has no line without its entry.
+    reader.command("fa tb --period FY2026-P01");
+    for (account, cents) in [
+        ("1010", 8_000_00 + 900_00),
+        ("1200", 600_00),
+        ("1590", -600_00 - 1_800_00 / 18),
+        ("6700", 1_800_00 / 18),
+    ] {
+        assert_eq!(reader.balance(account), usd(cents), "{account}");
+    }
+    reader.command("fa open-items --account 1200");
+    let open: Vec<String> = reader
+        .answer("fa open-items --account 1200", "items")
+        .iter()
+        .map(|item| word(item, "open"))
+        .filter(|open| *open != usd(0))
+        .collect();
+    assert_eq!(open, [usd(600_00)]);
+    let (_, bank) = reader
+        .said
+        .iter()
+        .find(|(typed, _)| typed.starts_with("fa bank status"))
+        .expect("the page looks at the bank account");
+    assert_eq!(find(bank, "remaining_lines").as_deref(), Some("0"));
+    assert!(reader.said.len() > 55, "{} commands", reader.said.len());
 }
 
 /// The page's table against the two registries that the kernel asks.

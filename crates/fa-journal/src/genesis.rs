@@ -374,24 +374,41 @@ impl BookSpec {
                 ));
             }
         }
-        if let Some(day) = self.opening_date {
-            let starts_normal = self
-                .calendar
-                .fiscal_year_of(day)
-                .and_then(|fy| self.calendar.periods_for_year(fy))
-                .is_ok_and(|ps| {
-                    ps.iter()
-                        .any(|p| p.kind == PeriodKind::Normal && p.start == day)
-                });
-            if !starts_normal {
-                return Err(format!(
-                    "opening_date {} is not the first day of a Normal period of calendar `{}`",
-                    day.render(),
-                    self.calendar.id
-                ));
-            }
+        self.validate_opening_date()
+    }
+
+    /// The opening date is the first day of a `Normal` period of the calendar.
+    /// Otherwise the text names the period that holds the day: the day meant is
+    /// the first of that period or of the next one.
+    pub fn validate_opening_date(&self) -> Result<(), String> {
+        let Some(day) = self.opening_date else {
+            return Ok(());
+        };
+        let periods = self
+            .calendar
+            .fiscal_year_of(day)
+            .and_then(|fy| self.calendar.periods_for_year(fy))
+            .unwrap_or_default();
+        let around = periods
+            .iter()
+            .find(|p| p.kind == PeriodKind::Normal && p.contains(day));
+        if around.is_some_and(|p| p.start == day) {
+            return Ok(());
         }
-        Ok(())
+        let mut why = format!(
+            "opening_date {} is not the first day of a Normal period of calendar `{}`",
+            day.render(),
+            self.calendar.id
+        );
+        if let Some(p) = around {
+            why.push_str(&format!(
+                "; it lies in {}, from {} through {}",
+                p.code,
+                p.start.render(),
+                p.last_day().render()
+            ));
+        }
+        Err(why)
     }
 
     /// The kind and birth state of a calendar period in this book (plan
@@ -1687,11 +1704,11 @@ mod tests {
             opening_date: Some(DateDay::from_ymd(2026, 7, 15).unwrap()),
             ..spec.clone()
         };
+        let why = mid_month.validate().unwrap_err();
         assert!(
-            mid_month
-                .validate()
-                .unwrap_err()
-                .contains("not the first day of a Normal period")
+            why.contains("not the first day of a Normal period")
+                && why.ends_with("; it lies in FY2026-P07, from 2026-07-01 through 2026-07-31"),
+            "{why}"
         );
         let classes = fa_registry::EntryClasses::embedded().unwrap();
         let matrix = fa_registry::Admissibility::embedded(&classes).unwrap();

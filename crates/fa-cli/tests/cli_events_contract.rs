@@ -227,6 +227,7 @@ fn help_resolves_registered_tools_without_invoking_them() {
 fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
     const MONTH: &str = "fa robot-docs bookkeeping month --json";
     const CORRECT: &str = "fa robot-docs bookkeeping correct --json";
+    const MOVE: &str = "fa robot-docs bookkeeping move --json";
     const INDEX: &str = "fa robot-docs bookkeeping --json";
     let next = |argv: &[&str]| -> Vec<String> {
         let (code, reply, _) = fa(None, argv);
@@ -242,6 +243,7 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
         (&["capabilities", "--summary", "--json"], INDEX),
         (&["robot-docs", "bookkeeping", "--json"], MONTH),
         (&["robot-docs", "bookkeeping", "--json"], CORRECT),
+        (&["robot-docs", "bookkeeping", "--json"], MOVE),
     ] {
         let steps = next(argv);
         assert!(steps.iter().any(|step| step == page), "{argv:?} {steps:?}");
@@ -249,7 +251,11 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
     for argv in [&[][..], &["--help"], &["robot-docs", "guide"]] {
         let (code, shown, _) = fa(None, argv);
         assert_eq!(code, 0, "{argv:?}");
-        for page in ["bookkeeping month", "bookkeeping correct"] {
+        for page in [
+            "bookkeeping month",
+            "bookkeeping correct",
+            "bookkeeping move",
+        ] {
             assert!(shown.contains(page), "{argv:?} does not name {page}");
         }
     }
@@ -261,6 +267,9 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
         (&["getting", "started", "--json"], MONTH),
         (&["close", "month", "--json"], MONTH),
         (&["corrections", "--json"], CORRECT),
+        (&["move", "in", "--json"], MOVE),
+        (&["opening", "balances", "--json"], MOVE),
+        (&["migrate", "quickbooks", "--json"], MOVE),
         (&["robot-docs", "bookkeeping", "mnoth", "--json"], MONTH),
         (&["robot-docs", "bookkeeping", "payroll", "--json"], INDEX),
     ] {
@@ -277,6 +286,40 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
         text(&doc(&reply), "fix").contains("fa close status"),
         "{reply}"
     );
+}
+
+/// Whoever brings books along names the day of the old balances, and a book
+/// opens on the first day of a period (fa-1lnf). The refusal names the period
+/// of that day and the page that explains the choice, and leaves no folder.
+#[test]
+fn an_opening_day_inside_a_month_is_answered_with_the_days_that_work() -> std::io::Result<()> {
+    let book = tmp("opening-day")?.join("book");
+    let create = |day: &str| {
+        let words = [
+            "book",
+            "create",
+            "--name",
+            "Moved Co",
+            "--opening-date",
+            day,
+        ];
+        fa(Some(&book), &[&words[..], &["--json"]].concat())
+    };
+    let (code, reply, _) = create("2025-12-31");
+    assert_eq!(code, 2, "{reply}");
+    let refused = doc(&reply);
+    let message = text(&refused, "message");
+    assert!(
+        message.contains("it lies in FY2025-P12, from 2025-12-01 through 2025-12-31"),
+        "{message}"
+    );
+    assert!(
+        text(&refused, "fix").contains("`fa robot-docs bookkeeping move`"),
+        "{reply}"
+    );
+    assert!(!book.exists());
+    assert_eq!(create("2025-12-01").0, 0);
+    Ok(())
 }
 
 #[test]

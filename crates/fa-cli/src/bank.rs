@@ -895,8 +895,17 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // proposals must not manufacture uniqueness for another statement line.
     let suggestions = report.suggestions()?;
     let mut suggested_count = 0_usize;
+    // Lines that one entry fits in all but its date, and the window that takes
+    // them all.
+    let (mut late_count, mut late_window) = (0_usize, 0_u32);
+    // A token fixes the operations and refuses `--grant`.
+    let grant = if ctx.out.is_bound() {
+        ""
+    } else {
+        " --grant privileged"
+    };
     let records = match review {
-        None => selection::Records::Trunk,
+        None => selection::Records::Trunk { grant },
         Some(review) if review.retained && review.source.body().owner == capability.holder() => {
             selection::Records::Draft {
                 name: &review.source.body().name,
@@ -995,12 +1004,6 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "outflow"
         };
         let confirmation_command = if review.is_none() && confirmable && eligible.is_unique() {
-            // A token fixes the operations and refuses `--grant`.
-            let grant = if ctx.out.is_bound() {
-                ""
-            } else {
-                " --grant privileged"
-            };
             let command = format!(
                 "fa bank confirm --import {} --line-ordinal {} --proposal-digest {proposal_digest} --source-known-at {} --date-window {} --proposer {proposer}{grant}",
                 hex(&report.manifest_oid.0),
@@ -1030,6 +1033,10 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .as_ref()
             .map(|found| {
                 suggested_count += usize::from(selection::suggests(found));
+                if let Some((_, days)) = report.wider_window(&found.exact_amount_near_misses) {
+                    late_count += 1;
+                    late_window = late_window.max(days);
+                }
                 let shown = selection::Suggested {
                     report,
                     line,
@@ -1447,6 +1454,13 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         confirm.push_str(&format!(
             "\nWithout a command: {}. There several entries or bank lines fit, or the entry was reversed.",
             matched - to_confirm.len()
+        ));
+    }
+    if late_count > 0 {
+        confirm.push_str(&format!(
+            "\nOnly the date is in the way of {}: one entry fits otherwise, at most {late_window} days away. To look that far:\n  {}",
+            selection::counted(late_count, "open line"),
+            selection::look_again(report, late_window, grant),
         ));
     }
     ctx.out.event_with_actions("bank_matches_proposed", fields, &format!(

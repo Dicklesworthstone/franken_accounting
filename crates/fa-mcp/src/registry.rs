@@ -3232,7 +3232,7 @@ mod tests {
             assert_eq!(call.tool, "fa_orient_robot_docs");
             assert_eq!(call.arguments, json!({"topic":"investigate","name":stage}));
         }
-        for page in ["month", "correct"] {
+        for page in ["month", "correct", "move"] {
             let call = mcp
                 .command_to_call(reg, &format!("fa robot-docs bookkeeping {page} --json"))
                 .unwrap();

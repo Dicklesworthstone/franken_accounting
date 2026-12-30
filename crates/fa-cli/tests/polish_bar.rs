@@ -591,6 +591,8 @@ fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
         ("ar aging", "fa gl aging ar"),
         ("documents", "fa document list"),
         ("show 1f", "fa entry show"),
+        ("opening balances", "fa robot-docs bookkeeping move"),
+        ("migrate quickbooks", "fa robot-docs bookkeeping move"),
     ] {
         let named = reg.first_guess(&phrase.split(' ').collect::<Vec<_>>());
         assert!(

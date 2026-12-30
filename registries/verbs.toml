@@ -1056,14 +1056,14 @@ example = "fa capabilities --json"
 
 [[verb]]
 name = "robot-docs"
-summary = "Find commands by verb, alias, event or flag. Work through one month of bookkeeping, or the ways to correct a closed one. Follow an investigation from source intake to independent replay. Inspect the guide, exit codes, examples or robot schema."
+summary = "Find commands by verb, alias, event or flag. Work through one month of bookkeeping, the ways to correct a closed one, or moving the books of another program here. Follow an investigation from source intake to independent replay. Inspect the guide, exit codes, examples or robot schema."
 writes = false
 subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "bookkeeping", "investigate"]
 flags = []
 switches = []
 events = ["robot_docs", "robot_schema"]
 exits = [0, 2, 5]
-usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, verb and subcommand, alias, MCP tool, event, shape, subcommand or flag without leading dashes>]", "robot-docs bookkeeping [month|correct]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
+usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, verb and subcommand, alias, MCP tool, event, shape, subcommand or flag without leading dashes>]", "robot-docs bookkeeping [month|correct|move]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
 example = "fa robot-docs schema balance_explained --json"
 
 [[verb]]
@@ -1335,6 +1335,10 @@ words = ["corrections", "fix month", "correct month", "restate"]
 command = "fa robot-docs bookkeeping correct --json"
 
 [[first_guess]]
+words = ["move in", "moving in", "onboard", "onboarding", "opening", "opening-balance", "opening-balances", "beginning-balances", "starting-balances", "migrate quickbooks", "migrate xero", "migrate sage", "migrate books", "migrate balances"]
+command = "fa robot-docs bookkeeping move --json"
+
+[[first_guess]]
 words = ["investigate", "forensics"]
 command = "fa robot-docs investigate --json"
 
@@ -1584,12 +1588,12 @@ why = "first time here: one month worked through, from an empty folder to a pack
 [[next_action]]
 after = "capabilities"
 command = "fa robot-docs bookkeeping --json"
-why = "worked examples: a first month up to its close, and a closed month that was wrong"
+why = "worked examples: a first month up to its close, a closed month that was wrong, and books brought here from another program"
 
 [[next_action]]
 after = "capabilities_summary"
 command = "fa robot-docs bookkeeping --json"
-why = "worked examples: a first month up to its close, and a closed month that was wrong"
+why = "worked examples: a first month up to its close, a closed month that was wrong, and books brought here from another program"
 
 [[next_action]]
 after = "capabilities_summary"
@@ -5425,7 +5429,7 @@ selector = "topic"
 positionals = ["name?"]
 required = []
 dont = ["Don't infer an event's fields: `topic: \"schema\"` with `name` prints exactly the fields of one event or shape."]
-mistakes = ["Passing name with guide, exit-codes or examples. For commands use a verb, alias, event, subcommand or flag without dashes. For bookkeeping use month or correct. For investigate omit name for the index or use intake, reconcile, trace, history, resume, verify or case."]
+mistakes = ["Passing name with guide, exit-codes or examples. For commands use a verb, alias, event, subcommand or flag without dashes. For bookkeeping use month, correct or move. For investigate omit name for the index or use intake, reconcile, trace, history, resume, verify or case."]
 
 [[mcp.tool]]
 cluster = "fa.orient"

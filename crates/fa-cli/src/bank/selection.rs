@@ -403,7 +403,7 @@ fn vid(vid: VId) -> String {
     format!("{:032x}", vid.0)
 }
 
-fn counted(count: usize, what: &str) -> String {
+pub(super) fn counted(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -608,7 +608,9 @@ pub(super) fn selection_json(selected: &SelectedBankMatch, book: &fa::Book) -> R
 /// Where the reader of a report can record a selection from it.
 #[derive(Clone, Copy)]
 pub(super) enum Records<'a> {
-    Trunk,
+    /// The book itself. `grant` ends each printed command: ` --grant privileged`,
+    /// or nothing for the holder of a token, which refuses that flag.
+    Trunk { grant: &'static str },
     /// The reader's own draft. A selection names recorded cash, so what the
     /// draft itself plans cannot be selected.
     Draft {
@@ -617,6 +619,14 @@ pub(super) enum Records<'a> {
     },
     /// The book does not hold the statement, or the draft is someone else's.
     Nowhere,
+}
+
+/// The command that compares this statement again under a date window of `days`.
+pub(super) fn look_again(report: &BankMatchReport, days: u32, grant: &str) -> String {
+    format!(
+        "fa bank match --import {} --date-window {days}{grant}",
+        hex(&report.manifest_oid.0),
+    )
 }
 
 /// How the cash legs that might explain one open bank line are shown.
@@ -639,10 +649,9 @@ impl Suggested<'_> {
     /// who can confirm what it finds.
     fn look_again(&self, days: u32) -> Json {
         match self.records {
-            Records::Trunk => s(format!(
-                "fa bank match --import {} --date-window {days} --grant privileged --json",
-                hex(&self.report.manifest_oid.0),
-            )),
+            Records::Trunk { grant } => {
+                s(format!("{} --json", look_again(self.report, days, grant)))
+            }
             Records::Draft { .. } | Records::Nowhere => Json::Null,
         }
     }
@@ -674,13 +683,13 @@ impl Suggested<'_> {
             return Ok(Json::Null);
         };
         let place = match self.records {
-            Records::Trunk => "--grant privileged".to_string(),
+            Records::Trunk { grant } => grant.to_string(),
             Records::Draft { name, planned }
                 if legs
                     .iter()
                     .all(|leg| !planned.contains(&leg.candidate.entry_ref)) =>
             {
-                format!("--draft {}", entry_review::flag_name(name))
+                format!(" --draft {}", entry_review::flag_name(name))
             }
             Records::Draft { .. } | Records::Nowhere => return Ok(Json::Null),
         };
@@ -703,7 +712,7 @@ impl Suggested<'_> {
         }
         write!(
             command,
-            " --reason \"<why this cash explains the line>\" {place} --json"
+            " --reason \"<why this cash explains the line>\"{place} --json"
         )
         .map_err(|e| Fail::Internal(e.to_string()))?;
         Ok(s(command))

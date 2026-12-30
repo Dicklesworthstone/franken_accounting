@@ -430,8 +430,17 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             spec.validate_functional_units(&units)
                 .map_err(Fail::Refusal)?;
-            spec.validate()
-                .map_err(|m| usage(m, "fa book create --book <dir> --name \"My Co\""))?;
+            spec.validate().map_err(|why| {
+                let opening = spec
+                    .validate_opening_date()
+                    .is_err_and(|opening| opening == why);
+                let fix = if opening {
+                    "a book opens on the first day of a period: of the one whose last day holds the balances you bring along, or of the first one kept here. `fa robot-docs bookkeeping move` works both through"
+                } else {
+                    "fa book create --book <dir> --name \"My Co\""
+                };
+                usage(why, fix)
+            })?;
             let keys_file = keys_path(args, &dir, ctx.files.cwd.as_deref());
             // Every argument is valid: only now prepare the directory and
             // take its writer lease, before any key or store byte.

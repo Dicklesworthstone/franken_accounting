@@ -24,7 +24,7 @@
 //! 7. Every command that only prepares a change names the commands that record
 //!    it (`fa-qcb8`).
 //! 8. Every command on the worked bookkeeping pages runs as printed, and the
-//!    pages state the figures the book then shows (`fa-gngq`).
+//!    pages state the figures the book then shows (`fa-gngq`, `fa-1lnf`).
 
 #[path = "operability/bank_feed.rs"]
 mod bank_feed;
@@ -181,6 +181,11 @@ fn the_steps_a_prepared_review_names_complete_it() {
 #[test]
 fn the_bookkeeping_pages_run_as_printed() {
     bookkeeping_pages::run_as_printed();
+}
+
+#[test]
+fn the_page_on_moving_in_runs_as_printed() {
+    bookkeeping_pages::move_in_as_printed();
 }
 
 #[test]
