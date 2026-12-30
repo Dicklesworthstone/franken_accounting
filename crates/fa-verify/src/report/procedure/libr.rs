@@ -101,9 +101,22 @@ pub(super) struct Stream {
     pub comparisons: u64,
 }
 
+/// The first precision version of `unit`. A version always has a higher id
+/// than the one it replaced, so the walk ends.
+fn first_version(predecessors: &BTreeMap<u32, u32>, mut unit: u32) -> u32 {
+    while let Some(&previous) = predecessors.get(&unit).filter(|&&previous| previous < unit) {
+        unit = previous;
+    }
+    unit
+}
+
 /// Source normalization is shared by all four independent tracing laws. Only
 /// authenticated historical metadata and the already resolved live population
 /// enter here; neither producer output nor current graph mirrors are inputs.
+///
+/// A movement in another precision version of the deposit's unit is refused.
+/// Producers before fa-a0fn left it out and could certify money as still there
+/// after it was withdrawn; repeating their sum would confirm that figure.
 pub(super) fn stream(
     account: u128,
     source: u128,
@@ -221,6 +234,7 @@ pub(super) fn stream(
         )
     })?;
     let source_evidence = &context.entries[&source].evidence;
+    let traced = first_version(&context.unit_predecessors, unit);
     let mut movements = Vec::new();
     for entry in live {
         let mut net = 0i128;
@@ -230,8 +244,17 @@ pub(super) fn stream(
             .zip(&entry.leg_accounts)
             .zip(&entities[&entry.identity])
         {
-            if leg_account != account || leg_unit != unit || normalize(leg_entity)? != entity {
+            if leg_account != account
+                || first_version(&context.unit_predecessors, leg_unit) != traced
+                || normalize(leg_entity)? != entity
+            {
                 continue;
+            }
+            if leg_unit != unit {
+                return Err(failed(
+                    "procedure_units",
+                    "the traced account also moved in another precision version of the deposit's unit, and this trace leaves that movement out",
+                ));
             }
             let magnitude = amount.checked_abs().ok_or_else(arithmetic)?;
             let signed = if debit == inflow_debit {

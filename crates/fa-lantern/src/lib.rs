@@ -208,6 +208,15 @@ pub enum LanternError {
         /// The first such entry in the snapshot.
         entry: VId,
     },
+    /// Money of the traced deposit's currency also moved in another precision
+    /// version of it (plan §4.4, bead fa-a0fn). A tracing law adds up one
+    /// version's mantissas, so it would leave those movements out unsaid and
+    /// could report money as still there after it was withdrawn.
+    SecondUnitVersion {
+        procedure: String,
+        message: String,
+        fix: String,
+    },
 }
 
 /// The account role each role-selected procedure draws its population from
@@ -266,7 +275,9 @@ impl LanternError {
                 "narrow the snapshot with --known-at <an earlier seq> (--effective-through YYYY-MM-DD applies only where fa procedure list shows effective_through optional or required)"
                     .into(),
             ),
-            Self::BudgetExhausted { fix, .. } => Some(fix.clone()),
+            Self::BudgetExhausted { fix, .. } | Self::SecondUnitVersion { fix, .. } => {
+                Some(fix.clone())
+            }
             Self::NotTested { add, .. } => Some(add.join(" ; ")),
             Self::RoleUnassigned { procedure, role }
                 if procedure == cutoff::ReconIntercompany::ID
@@ -356,6 +367,9 @@ impl fmt::Display for LanternError {
                 "the threshold card cited for `{procedure}` was calibrated on entries overlapping the tested population, among them {:032x}, so its error bound does not hold for this run",
                 entry.0
             ),
+            Self::SecondUnitVersion {
+                procedure, message, ..
+            } => write!(f, "procedure `{procedure}`: {message}"),
         }
     }
 }

@@ -35,6 +35,7 @@ impl Population {
                 trace: Some(TraceContext {
                     account_normal_balances: BTreeMap::from([(7, 0), (8, 0), (99, 1)]),
                     entries: BTreeMap::new(),
+                    unit_predecessors: BTreeMap::new(),
                     investors: None,
                     paid: None,
                     cash_flow: None,
@@ -311,6 +312,65 @@ fn libr_scopes_units_entities_and_credit_normal_signed_amounts() {
     assert_eq!(
         population.run(selection(2, 0, 0), 2).unwrap().0.findings,
         debit.findings
+    );
+}
+
+/// fa-a0fn: a withdrawal in a later precision version of the deposit's unit
+/// was left out, and a certificate saying the money is still there passed.
+#[test]
+fn libr_refuses_movements_in_another_precision_version_of_the_unit() {
+    let mut population = Population::new();
+    population.add(1, 0, 1, 100, true);
+    population.add(2, 2, 2, 60, false);
+    population.unit(2, 3);
+    let refused = |population: &Population, source: u128| {
+        let error = population.run(selection(source, 0, 0), 2).unwrap_err();
+        assert_eq!(error.predicate, "procedure_units", "{error}");
+    };
+    // Unit 3 is a currency of its own: the withdrawal is another money.
+    assert_eq!(
+        amount(&population.run(selection(1, 0, 0), 2).unwrap().0),
+        100
+    );
+
+    // Unit 3 follows unit 1, at first directly and then with unit 2 between.
+    let versions = |population: &mut Population, chain: &[(u32, u32)]| {
+        population
+            .registry
+            .trace
+            .as_mut()
+            .unwrap()
+            .unit_predecessors = chain.iter().copied().collect();
+    };
+    versions(&mut population, &[(3, 1)]);
+    refused(&population, 1);
+    versions(&mut population, &[(2, 1), (3, 2)]);
+    refused(&population, 1);
+    // The days before the change hold one version, and that trace stands.
+    assert_eq!(
+        amount(&population.run(selection(1, 0, 0), 1).unwrap().0),
+        100
+    );
+
+    // A deposit in the later version mixes with the older money before it.
+    population.add(4, 2, 4, 5, true);
+    population.unit(4, 3);
+    refused(&population, 4);
+
+    // Another account, or another legal entity, does not touch this trace.
+    population.entry(2).leg_accounts[0].0 = 8;
+    population.entries.retain(|entry| entry.identity != 4);
+    assert_eq!(
+        amount(&population.run(selection(1, 0, 0), 2).unwrap().0),
+        100
+    );
+    population.entry(2).leg_accounts[0].0 = 7;
+    refused(&population, 1);
+    population.entity(1, 11);
+    population.entity(2, 22);
+    assert_eq!(
+        amount(&population.run(selection(1, 0, 0), 2).unwrap().0),
+        100
     );
 }
 

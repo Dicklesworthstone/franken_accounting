@@ -519,7 +519,8 @@ impl BookError {
                 | fa_lantern::LanternError::BudgetExhausted { .. }
                 | fa_lantern::LanternError::NotTested { .. }
                 | fa_lantern::LanternError::RoleUnassigned { .. }
-                | fa_lantern::LanternError::CalibrationOverlap { .. },
+                | fa_lantern::LanternError::CalibrationOverlap { .. }
+                | fa_lantern::LanternError::SecondUnitVersion { .. },
             ) => fa_journal::exit::REFUSAL,
             Self::Runtime(_)
             | Self::Open(_)

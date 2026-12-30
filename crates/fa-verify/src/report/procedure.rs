@@ -254,6 +254,9 @@ pub(super) struct Entry {
 pub(super) struct TraceContext {
     pub account_normal_balances: BTreeMap<u128, u8>,
     pub entries: BTreeMap<u128, TraceEntryFacts>,
+    /// Each later precision version of a unit and the version it replaced,
+    /// from the journaled cutovers.
+    pub unit_predecessors: BTreeMap<u32, u32>,
     /// Complete Party declarations and original dimension lists, only for
     /// the investor profile; no identity is taken from a producer finding.
     pub investors: Option<ponzi::Context>,

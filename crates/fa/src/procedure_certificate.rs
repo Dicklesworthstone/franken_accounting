@@ -3044,11 +3044,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 // These parameters, role requirements and the threshold card
                 // came from the retained artifact, not a new request. A domain
                 // violation is a verification failure even when checked only
-                // in run().
+                // in run(). So is a trace that left out another precision
+                // version of its currency.
                 Err(
                     error @ (fa_lantern::LanternError::Parameter { .. }
                     | fa_lantern::LanternError::RoleUnassigned { .. }
-                    | fa_lantern::LanternError::CalibrationOverlap { .. }),
+                    | fa_lantern::LanternError::CalibrationOverlap { .. }
+                    | fa_lantern::LanternError::SecondUnitVersion { .. }),
                 ) => {
                     return Ok(Err(lantern_error(error)));
                 }

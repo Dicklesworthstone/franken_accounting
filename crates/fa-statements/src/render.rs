@@ -1713,9 +1713,11 @@ pub struct FlowOfFundsExhibit {
 }
 
 /// Render a deterministic flow-of-funds exhibit (Markdown flowchart + zero-float SVG, `fa-949`).
+/// It names `through`, the last effective day of the flows it draws.
 pub fn render_flow_of_funds_diagram(
     book_id: Id128,
     known_at: u64,
+    through: Option<fa_time::DateDay>,
     unit_code: &str,
     unit_scale: u8,
     nodes: &[FlowOfFundsNode],
@@ -1744,9 +1746,11 @@ pub fn render_flow_of_funds_diagram(
     });
     let unit_code_md = escape_mermaid_label(unit_code);
     let unit_code_svg = escape_html(unit_code);
+    let effective =
+        through.map_or_else(|| "every date".to_string(), |day| format!("through {day}"));
 
     let mut md = format!(
-        "# Flow-of-Funds Exhibit ({unit_code}, scale={unit_scale})\n\n- Book: `{}`\n- Known-At Sequence: `{known_at}`\n\n```mermaid\nflowchart LR\n",
+        "# Flow-of-Funds Exhibit ({unit_code}, scale={unit_scale})\n\n- Book: `{}`\n- Known-At Sequence: `{known_at}`\n- Effective: `{effective}`\n\n```mermaid\nflowchart LR\n",
         book_id.to_hex()
     );
     for (idx, n) in sorted_nodes.iter().enumerate() {
@@ -1796,7 +1800,8 @@ pub fn render_flow_of_funds_diagram(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">\n\
          <defs><marker id=\"fof-arrow\" viewBox=\"0 0 10 10\" refX=\"10\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#003366\"/></marker></defs>\n\
          <rect x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n\
-         <text x=\"24\" y=\"32\" font-family=\"monospace\" font-size=\"14\" font-weight=\"bold\">Flow-of-Funds Exhibit ({unit_code_svg}, known_at={known_at})</text>\n"
+         <text x=\"24\" y=\"32\" font-family=\"monospace\" font-size=\"14\" font-weight=\"bold\">Flow-of-Funds Exhibit ({unit_code_svg}, known_at={known_at})</text>\n\
+         <text x=\"24\" y=\"52\" font-family=\"monospace\" font-size=\"11\">Effective: {effective}</text>\n"
     );
     for (idx, n) in sorted_nodes.iter().enumerate() {
         let x: i64 = 24 + (idx as i64) * 250;
@@ -2731,13 +2736,16 @@ mod tests {
             amount_mantissa: 180_000,
             entry_count: 3,
         }];
-        let f1 =
-            render_flow_of_funds_diagram(Id128([0x44; 16]), 15, "USD", 2, &nodes, &edges).unwrap();
-        let f2 =
-            render_flow_of_funds_diagram(Id128([0x44; 16]), 15, "USD", 2, &nodes, &edges).unwrap();
+        let book = Id128([0x44; 16]);
+        let day = Some(fa_time::DateDay::from_ymd(2026, 3, 31).unwrap());
+        let f1 = render_flow_of_funds_diagram(book, 15, day, "USD", 2, &nodes, &edges).unwrap();
+        let f2 = render_flow_of_funds_diagram(book, 15, day, "USD", 2, &nodes, &edges).unwrap();
         assert_eq!(f1, f2);
         assert!(f1.markdown.contains("1800.00 USD (3 entries)"));
         assert!(f1.svg.contains("marker-end=\"url(#fof-arrow)\""));
+        // Two exhibits of one deposit up to different days are told apart.
+        assert!(f1.markdown.contains("- Effective: `through 2026-03-31`"));
+        assert!(f1.svg.contains(">Effective: through 2026-03-31<"));
 
         let bad_edge = vec![FlowOfFundsEdge {
             from_code: "1000".into(),
@@ -2745,10 +2753,7 @@ mod tests {
             amount_mantissa: 0,
             entry_count: 1,
         }];
-        assert!(
-            render_flow_of_funds_diagram(Id128([0x44; 16]), 15, "USD", 2, &nodes, &bad_edge,)
-                .is_err()
-        );
+        assert!(render_flow_of_funds_diagram(book, 15, day, "USD", 2, &nodes, &bad_edge).is_err());
     }
 
     #[test]
@@ -2936,8 +2941,9 @@ mod tests {
             amount_mantissa: 5_000,
             entry_count: 1,
         }];
+        let book = Id128([0x44; 16]);
         let exhibit =
-            render_flow_of_funds_diagram(Id128([0x44; 16]), 5, "A&B<1>", 2, &fof_nodes, &fof_edges)
+            render_flow_of_funds_diagram(book, 5, None, "A&B<1>", 2, &fof_nodes, &fof_edges)
                 .unwrap();
         assert!(!exhibit.svg.contains("A&B<1>"));
         assert!(exhibit.svg.contains("A&amp;B&lt;1&gt;"));
@@ -2945,8 +2951,6 @@ mod tests {
 
         let mut dup_fof = fof_nodes;
         dup_fof[1].code = "1000".into();
-        assert!(
-            render_flow_of_funds_diagram(Id128([0x44; 16]), 5, "USD", 2, &dup_fof, &[]).is_err()
-        );
+        assert!(render_flow_of_funds_diagram(book, 5, None, "USD", 2, &dup_fof, &[]).is_err());
     }
 }

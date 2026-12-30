@@ -29,6 +29,7 @@ impl Population {
                 trace: Some(TraceContext {
                     account_normal_balances: BTreeMap::new(),
                     entries: BTreeMap::new(),
+                    unit_predecessors: BTreeMap::new(),
                     investors: Some(Context {
                         codes: BTreeMap::from([
                             (10, "A".into()),

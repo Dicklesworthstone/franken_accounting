@@ -24,7 +24,8 @@ use fgdb_types::VId;
 use crate::jet::finding;
 use crate::projection::{entity, entity_scope, scoped_entity};
 use crate::{
-    Cite, Finding, LanternError, MAX_CITES, Meter, Params, Procedure, Severity, Snapshot, Statistic,
+    Cite, Finding, LanternError, MAX_CITES, Meter, Params, Procedure, Severity, Snapshot,
+    SnapshotEntry, Statistic,
 };
 
 #[cfg(test)]
@@ -159,10 +160,108 @@ fn hex(v: VId) -> String {
     format!("{:032x}", v.0)
 }
 
+/// The refusal of a trace that would leave out `seen`: the day, account and
+/// unit of a movement in another precision version of the deposit's currency.
+/// `deposit` is the deposit's unit and day.
+#[must_use]
+pub fn second_unit_version(
+    procedure: &str,
+    snapshot: &Snapshot,
+    book: &BookContext,
+    deposit: (UnitId, DateDay),
+    seen: (DateDay, VId, UnitId),
+) -> LanternError {
+    let version = |unit: UnitId| {
+        book.units.get(unit).map_or_else(
+            || format!("unregistered unit {}", unit.0),
+            |unit| format!("{}@v{}", unit.code, unit.version),
+        )
+    };
+    let (unit, deposited) = deposit;
+    let (first, account, other) = seen;
+    let code = snapshot
+        .accounts
+        .get(&account)
+        .map_or_else(|| hex(account), |row| row.code.clone());
+    let last = snapshot.coordinate.effective_through.unwrap_or(first);
+    let list = format!(
+        "`fa gl detail --account {code} --unit {} --from {first} --to {last}`",
+        book.unit_code(unit)
+    );
+    // The days before the first such movement hold one version, so a trace of
+    // them is complete, unless that movement came before the deposit did.
+    let fix = match first.pred() {
+        Ok(before) if before >= deposited => format!(
+            "trace the days before it with --effective-through {before}; {list} lists what came after, in every version"
+        ),
+        _ => format!("{list} lists the account's movements in every version"),
+    };
+    LanternError::SecondUnitVersion {
+        procedure: procedure.into(),
+        message: format!(
+            "the deposit is in {}, and account {code} moved in {} on {first}; a tracing law adds up one precision version of a currency and would leave that movement out",
+            version(unit),
+            version(other)
+        ),
+        fix,
+    }
+}
+
+/// Refuses a trace of `deposit` (unit and day) in `entity` when an account
+/// it `follows` also moved in another precision version of the deposit's
+/// currency among the `live` entries. A book with one version of it returns
+/// at once. The scan does not charge the meter: a retained certificate of
+/// these versions records its work, and that must not change.
+pub(crate) fn refuse_second_unit_version(
+    procedure: &str,
+    snapshot: &Snapshot,
+    book: &BookContext,
+    live: &[&SnapshotEntry],
+    scope: &entity::Scope,
+    deposit: (UnitId, DateDay, Option<VId>),
+    follows: impl Fn(VId) -> bool,
+) -> Result<(), LanternError> {
+    let (unit, deposited, entity) = deposit;
+    let another = |other: UnitId| other != unit && book.units.same_family(unit, other);
+    if !book.units.iter().any(|(id, _)| another(id)) {
+        return Ok(());
+    }
+    let mut first: Option<(DateDay, VId, UnitId)> = None;
+    for entry in live {
+        for leg in &entry.entry.proposal.legs {
+            if !another(leg.amount.unit)
+                || !follows(leg.account_ref)
+                || scoped_entity(scope, leg)? != entity
+            {
+                continue;
+            }
+            let seen = (
+                entry.entry.proposal.effective_date,
+                leg.account_ref,
+                leg.amount.unit,
+            );
+            if first.is_none_or(|earliest| seen < earliest) {
+                first = Some(seen);
+            }
+        }
+    }
+    first.map_or(Ok(()), |seen| {
+        Err(second_unit_version(
+            procedure,
+            snapshot,
+            book,
+            (unit, deposited),
+            seen,
+        ))
+    })
+}
+
 impl Trace {
     fn stream(
         &self,
+        procedure_id: &str,
         snapshot: &Snapshot,
+        book: &BookContext,
         claim: DateDay,
         intraday: i128,
         work: &mut Meter<'_>,
@@ -192,7 +291,9 @@ impl Trace {
         // account is not authority to spend another entity's clean balance.
         let mut source_scope = entity::Source::default();
         let mut source_docs = BTreeSet::new();
+        let mut deposited = claim;
         for e in live.iter().filter(|e| e.vid == self.source) {
+            deposited = e.entry.proposal.effective_date;
             for ev in &e.entry.proposal.evidence {
                 source_docs.insert(ev.document_oid);
             }
@@ -215,6 +316,15 @@ impl Trace {
         };
         let unit = UnitId(unit);
         let entity = entity.map(VId);
+        refuse_second_unit_version(
+            procedure_id,
+            snapshot,
+            book,
+            &live,
+            &scope,
+            (unit, deposited, entity),
+            |account| account == self.account,
+        )?;
         // Net only this account, unit AND entity, retaining recorded order.
         let mut per_entry: BTreeMap<VId, (DateDay, u64, i128, bool)> = BTreeMap::new();
         for e in live {
@@ -518,7 +628,7 @@ impl Trace {
             false
         };
         let stream = self
-            .stream(snapshot, claim, intraday, work)
+            .stream(procedure_id, snapshot, book, claim, intraday, work)
             .map_err(|err| match err {
                 LanternError::Parameter { name, message, .. } => refuse(&name, &message),
                 other => other,

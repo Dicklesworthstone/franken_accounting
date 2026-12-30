@@ -149,7 +149,7 @@ fn partition_by(
 /// omitted values. If no value is explicit, the implicit book scope is kept.
 /// This normalization uses authenticated dimensions, never account names.
 pub fn scoped_flow_legs(snapshot: &Snapshot) -> Result<Vec<ScopedFlowLeg>, LanternError> {
-    allocated(snapshot, |leg| leg.account_ref, true)
+    allocated(snapshot, None, |leg| leg.account_ref, true)
 }
 
 /// The book itself as a PAID node: a leg that names no party, or several.
@@ -189,18 +189,20 @@ pub fn party_flow_legs(snapshot: &Snapshot) -> Result<Vec<ScopedFlowLeg>, Lanter
         .values()
         .map(|party| (party.dimension_value_vid, party.vid))
         .collect();
-    allocated(snapshot, |leg| paid_node(leg, &parties), false)
+    allocated(snapshot, None, |leg| paid_node(leg, &parties), false)
 }
 
 /// Every live posting's allocations over the node `node` assigns each leg,
 /// ascending by `(entry, unit, from, to, mantissa, legal_entity)`; a
-/// self-flow is kept only when `self_flows`.
+/// self-flow is kept only when `self_flows`. With `through`, the postings
+/// effective by that day and live on it.
 fn allocated(
     snapshot: &Snapshot,
+    through: Option<DateDay>,
     node: impl Fn(&LegPayload) -> VId,
     self_flows: bool,
 ) -> Result<Vec<ScopedFlowLeg>, LanternError> {
-    let live = snapshot.live_postings()?;
+    let live = snapshot.live_postings_through(through)?;
     let scope = entity_scope(live.iter().flat_map(|entry| &entry.entry.proposal.legs))?;
     let mut legs = Vec::new();
     for e in live {
@@ -247,8 +249,13 @@ fn allocated(
 /// `(entry, unit, from, to, mantissa)`. Each debit and credit margin reconciles
 /// within its own legal entity. Use `scoped_flow_legs` for path analysis;
 /// this compatibility view intentionally aggregates away the entity label.
-pub fn flow_legs(snapshot: &Snapshot) -> Result<Vec<FlowLeg>, LanternError> {
-    Ok(scoped_flow_legs(snapshot)?
+/// With `through`, only the postings effective by that day count, and one is
+/// live unless it was reversed or replaced by then, as in the tracing laws.
+pub fn flow_legs(
+    snapshot: &Snapshot,
+    through: Option<DateDay>,
+) -> Result<Vec<FlowLeg>, LanternError> {
+    Ok(allocated(snapshot, through, |leg| leg.account_ref, true)?
         .into_iter()
         .map(|scoped| scoped.leg)
         .collect())
@@ -262,7 +269,7 @@ pub fn money_flow(snapshot: &Snapshot) -> Result<MoneyFlow, LanternError> {
     // independent-credit projection's digest domain.
     fold(
         entries,
-        flow_legs(snapshot)?,
+        flow_legs(snapshot, None)?,
         "money-flow:capacity-entity-v3",
     )
 }

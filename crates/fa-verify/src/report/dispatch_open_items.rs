@@ -109,6 +109,15 @@ fn prepare_and_replay_procedure(
                 .map(|(&identity, account)| (identity, account.normal_balance))
                 .collect(),
             entries: BTreeMap::new(),
+            unit_predecessors: schema
+                .evolved_units
+                .iter()
+                .filter_map(|(&id, unit)| {
+                    unit.supersedes
+                        .as_ref()
+                        .map(|cutover| (id, cutover.previous_unit_id))
+                })
+                .collect(),
             investors: request
                 .parameters
                 .is_investor()

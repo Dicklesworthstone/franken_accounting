@@ -712,6 +712,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
     /// Build a deterministic flow-of-funds exhibit (Markdown flowchart + zero-float SVG)
     /// over the money-flow projection anchored at `account` and `source` (`fa-cet`, `fa-949`).
+    /// It draws the flows that the tracing laws read: effective by
+    /// `effective_through`, and neither reversed nor replaced by then.
     pub fn flow_of_funds_exhibit(
         &self,
         cx: &PurposeContexts,
@@ -723,7 +725,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| {
             let snapshot =
                 fa_lantern::Snapshot::read(db, &cx.query(), book, known_at, effective_through)?;
-            let mut legs = fa_lantern::projection::flow_legs(&snapshot)?;
+            let mut legs = fa_lantern::projection::flow_legs(&snapshot, effective_through)?;
             let source_legs: Vec<_> = legs
                 .iter()
                 .filter(|leg| leg.entry == source && (leg.to == account || leg.from == account))
@@ -733,7 +735,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Err(BookError::Lantern(fa_lantern::LanternError::Parameter {
                     procedure: "trace".into(),
                     name: "source".into(),
-                    message: "source entry has no flow leg touching the traced account".into(),
+                    message: "the source entry has no live flow on the traced account".into(),
                 }));
             };
             let unit_id = first_source.unit_id;
@@ -760,11 +762,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 reachable.insert(leg.to);
             }
             let mut selected = Vec::new();
+            let deposit = (fa_money::UnitId(unit_id), source_date);
             for leg in legs {
-                if leg.unit_id != unit_id || leg.effective_date < source_date {
+                let leg_unit = fa_money::UnitId(leg.unit_id);
+                if !book.units.same_family(deposit.0, leg_unit) || leg.effective_date < source_date
+                {
                     continue;
                 }
                 if leg.entry == source || leg.to == account || reachable.contains(&leg.from) {
+                    // One exhibit draws amounts of one precision version. A
+                    // flow in another one is refused, never left out unsaid.
+                    if leg_unit != deposit.0 {
+                        let moved = if leg.to == account { leg.to } else { leg.from };
+                        return Err(BookError::Lantern(fa_lantern::trace::second_unit_version(
+                            "trace",
+                            &snapshot,
+                            book,
+                            deposit,
+                            (leg.effective_date, moved, leg_unit),
+                        )));
+                    }
                     reachable.insert(leg.from);
                     reachable.insert(leg.to);
                     selected.push(leg);
@@ -837,6 +854,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             fa_statements::render::render_flow_of_funds_diagram(
                 book.book_id,
                 snapshot.coordinate.known_at.0,
+                effective_through,
                 &unit.code,
                 unit.scale,
                 &nodes,

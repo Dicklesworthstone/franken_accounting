@@ -439,7 +439,9 @@ impl NetworkTrace {
         let scope = entity_scope(live.iter().flat_map(|e| &e.entry.proposal.legs))?;
         let mut selected = entity::Source::default();
         let mut source_docs = BTreeSet::new();
+        let mut deposited = claim;
         for e in live.iter().filter(|e| e.vid == self.source) {
+            deposited = e.entry.proposal.effective_date;
             for ev in &e.entry.proposal.evidence {
                 source_docs.insert(ev.document_oid);
             }
@@ -462,6 +464,17 @@ impl NetworkTrace {
             )
         })?;
         let unit = UnitId(unit);
+        // Where the money goes is known only after tracing, so every account
+        // that could hold it counts.
+        crate::trace::refuse_second_unit_version(
+            procedure_id,
+            snapshot,
+            book,
+            &live,
+            &scope,
+            (unit, deposited, legal_entity.map(VId)),
+            |account| assets.contains(&account.0),
+        )?;
         let mut replenish_entries = BTreeSet::new();
         if replenish_on_evidence {
             for e in &live {

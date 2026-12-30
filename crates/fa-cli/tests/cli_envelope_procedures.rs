@@ -5670,6 +5670,213 @@ fn a_reversal_cannot_put_a_version_before_its_first_day() -> std::io::Result<()>
     Ok(())
 }
 
+/// fa-a0fn (plan §4.4, §11.5): a tracing law adds up one precision version of
+/// a currency. A deposit of 100.00 euro of which 60 went out after the change
+/// was reported as still there in full. Every law, and the exhibit, now
+/// refuses such an account, and what the refusal prints works.
+#[test]
+fn a_trace_never_leaves_out_another_version() -> std::io::Result<()> {
+    let (dir, book) = finer_euro_in_mid_march("unit-ver-trace")?;
+    let post = |key: &str, date: &str, accounts: [&str; 2], amount: &str| {
+        post_euros(&dir, &book, key, date, accounts, amount)
+    };
+    let deposit = post("deposit", "2026-03-11", ["1300", "3000"], "100.00 EUR");
+    post("withdrawal", "2026-03-26", ["1200", "1300"], "60.0000 EUR");
+    let run_with = |law: &str, more: &[&str], account: &str, source: &str, through: &str| {
+        let mut argv = vec![
+            "procedure",
+            "run",
+            law,
+            "--account",
+            account,
+            "--source",
+            source,
+            "--effective-through",
+            through,
+            "--json",
+        ];
+        argv.extend_from_slice(more);
+        fa(Some(&book), &argv)
+    };
+    let run = |law: &str, account: &str, source: &str, through: &str| {
+        run_with(law, &[], account, source, through)
+    };
+    let refused = |(code, out, err): (i32, String, String), says: &[&str], fix: &[&str]| {
+        assert_eq!(code, 3, "{out}{err}");
+        let refusal = doc(&out);
+        for part in says {
+            assert!(text(&refusal, "message").contains(part), "{part}: {out}");
+        }
+        for part in fix {
+            assert!(text(&refusal, "fix").contains(part), "{part}: {out}");
+        }
+        text(&refusal, "fix").to_string()
+    };
+
+    // One account: its own first movement in the finer euro counts.
+    let one_account: [(&str, &[&str]); 5] = [
+        ("trace.libr", &[]),
+        ("trace.fifo", &[]),
+        ("trace.lifo", &[]),
+        ("trace.pro_rata", &[]),
+        ("trace.restitution_order", &["--param", "scope=0"]),
+    ];
+    for (law, more) in one_account {
+        refused(
+            run_with(law, more, "1300", &deposit, "2026-03-31"),
+            &[law, "EUR@v0", "account 1300 moved in EUR@v1 on 2026-03-26"],
+            &["--effective-through 2026-03-25"],
+        );
+        let (code, out, err) = run_with(law, more, "1300", &deposit, "2026-03-25");
+        assert_eq!(code, 0, "{law}: {out}{err}");
+        let still_there = arr(&doc(&out), "findings")[0]
+            .get("statistic")
+            .and_then(|statistic| int(statistic, "value"));
+        assert_eq!(still_there, Some(10_000), "{law}: {out}");
+    }
+    // A network: the money could be on any asset account, and 1000 moved first.
+    for law in [
+        "trace.network_libr",
+        "trace.network_fifo",
+        "trace.network_lifo",
+        "trace.network_pro_rata",
+        "trace.restitution_order",
+    ] {
+        refused(
+            run(law, "1300", &deposit, "2026-03-31"),
+            &[law, "EUR@v0", "account 1000 moved in EUR@v1 on 2026-03-25"],
+            &["--effective-through 2026-03-24"],
+        );
+        let (code, out, err) = run(law, "1300", &deposit, "2026-03-24");
+        assert_eq!(code, 0, "{law}: {out}{err}");
+    }
+
+    // The printed list names both movements, each in its own version.
+    let fix = refused(
+        run("trace.libr", "1300", &deposit, "2026-03-31"),
+        &[],
+        &["`fa gl detail --account 1300 --unit EUR --from 2026-03-26 --to 2026-03-31`"],
+    );
+    let command = fix.split('`').nth(1).expect("a command");
+    let mut argv: Vec<&str> = command.split(' ').skip(1).collect();
+    argv.push("--json");
+    let (code, out, err) = fa(Some(&book), &argv);
+    assert_eq!(code, 0, "{command}: {out}{err}");
+    let closing: Vec<String> = arr(&doc(&out), "cells")
+        .iter()
+        .map(|cell| text(cell, "closing").to_string())
+        .collect();
+    assert_eq!(closing, ["100.00 EUR@v0", "-60.0000 EUR@v1"]);
+
+    // Money that was there before the deposit counts too, and no earlier last
+    // day would leave it out.
+    let finer = post("finer", "2026-03-27", ["1000", "3000"], "5.0000 EUR");
+    let fix = refused(
+        run("trace.libr", "1000", &finer, "2026-03-31"),
+        &["EUR@v1", "account 1000 moved in EUR@v0 on 2026-03-05"],
+        &["`fa gl detail --account 1000 --unit EUR --from 2026-03-05 --to 2026-03-31`"],
+    );
+    assert!(!fix.contains("--effective-through"), "{fix}");
+
+    // The exhibit draws one version too; a refused one leaves no file.
+    let exhibit = |through: &str, file: &Path| {
+        fa(
+            Some(&book),
+            &[
+                "trace",
+                "libr",
+                "--account",
+                "1300",
+                "--source",
+                &deposit,
+                "--effective-through",
+                through,
+                "--render",
+                "svg",
+                "--out",
+                &file.display().to_string(),
+                "--json",
+            ],
+        )
+    };
+    let file = dir.join("flow.svg");
+    refused(
+        exhibit("2026-03-31", &file),
+        &["account 1300 moved in EUR@v1 on 2026-03-26"],
+        &["--effective-through 2026-03-25"],
+    );
+    assert!(!file.exists(), "a refused exhibit left a file");
+    let (code, out, err) = exhibit("2026-03-25", &file);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(file.exists(), "{out}");
+    Ok(())
+}
+
+/// The exhibit beside a trace draws the movements that the trace counted, and
+/// names the last day. It ignored that day: money that moved later was in the
+/// picture, and a withdrawal that was taken back later was missing from it.
+#[test]
+fn a_traced_exhibit_draws_what_the_trace_counted() -> std::io::Result<()> {
+    let (dir, book) = finer_euro_in_mid_march("trace-exhibit")?;
+    let post = |key: &str, date: &str, accounts: [&str; 2], amount: &str| {
+        post_euros(&dir, &book, key, date, accounts, amount)
+    };
+    let deposit = post("deposit", "2026-03-11", ["1300", "3000"], "100.00 EUR");
+    let taken = post("taken", "2026-03-12", ["1200", "1300"], "60.00 EUR");
+    let undo = [
+        "reverse",
+        &taken,
+        "--reason",
+        "WrongAmount",
+        "--effective",
+        "2026-03-16",
+        "--json",
+    ];
+    let (code, out, err) = fa(Some(&book), &undo);
+    assert_eq!(code, 0, "{out}{err}");
+    post("spent", "2026-03-18", ["1200", "1300"], "25.00 EUR");
+
+    for (through, still_there, drawn, absent) in [
+        ("2026-03-14", 4_000, &["60.00 EUR"][..], &["25.00 EUR"][..]),
+        ("2026-03-17", 10_000, &[], &["60.00 EUR", "25.00 EUR"]),
+        ("2026-03-18", 7_500, &["25.00 EUR"], &["60.00 EUR"]),
+    ] {
+        let file = dir.join(format!("{through}.svg"));
+        let argv = [
+            "trace",
+            "libr",
+            "--account",
+            "1300",
+            "--source",
+            &deposit,
+            "--effective-through",
+            through,
+            "--render",
+            "svg",
+            "--out",
+            &file.display().to_string(),
+            "--json",
+        ];
+        let (code, out, err) = fa(Some(&book), &argv);
+        assert_eq!(code, 0, "{through}: {out}{err}");
+        let traced = doc(out.lines().next().unwrap_or_default());
+        let counted = arr(&traced, "findings")[0]
+            .get("statistic")
+            .and_then(|statistic| int(statistic, "value"));
+        assert_eq!(counted, Some(still_there), "{through}: {out}");
+
+        let picture = std::fs::read_to_string(&file)?;
+        assert!(picture.contains(&format!("Effective: through {through}")));
+        for amount in drawn {
+            assert!(picture.contains(amount), "{through}, {amount}: {picture}");
+        }
+        for amount in absent {
+            assert!(!picture.contains(amount), "{through}, {amount}: {picture}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(), String> {
     let dir = tmp("unit-ver-mig-event").map_err(|e| e.to_string())?;
