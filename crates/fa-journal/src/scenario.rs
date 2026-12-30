@@ -1542,14 +1542,20 @@ impl Rehearsing {
 }
 
 /// How [`materialize_into`] numbers the replayed prefix: the protected
-/// native coordinates every new materialization uses, or an older v1
-/// scenario certificate's compressed ones (that certificate's replay
-/// only).
+/// native coordinates every new materialization starts with, the source's own
+/// sequences where those refuse an intent, or an older v1 scenario
+/// certificate's compressed ones (that certificate's replay only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coordinates {
     Protected,
     /// The immutable scenario body that source-bound intents must retain.
     ProtectedScenario {
+        scenario: VId,
+        body_digest: [u8; 32],
+    },
+    /// [`Coordinates::ProtectedScenario`] with every sequence of the source
+    /// kept, for an intent that ended in [`MaterializeRefusal::Renumbered`].
+    SourceSequences {
         scenario: VId,
         body_digest: [u8; 32],
     },
@@ -1563,6 +1569,12 @@ pub enum MaterializeRefusal {
     Replay(Refusal),
     /// The request at this index (from 0) was refused.
     Intent(usize, Refusal),
+    /// The same, in a replay that left maintenance commits out and so numbers
+    /// its commits otherwise than the source. A year-end closing or a
+    /// revaluation, reviewed now or recorded long ago, names the source's
+    /// sequences and can be refused for the numbering alone:
+    /// [`Coordinates::SourceSequences`] decides.
+    Renumbered(usize, Refusal),
 }
 
 /// A materialized scenario: the target, the replay's map, and the entry
@@ -1596,6 +1608,10 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
     }
     let (scenario_scope, open_periods_from) = match coordinates {
         Coordinates::ProtectedScenario {
+            scenario,
+            body_digest,
+        }
+        | Coordinates::SourceSequences {
             scenario,
             body_digest,
         } => {
@@ -1636,6 +1652,16 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
         Coordinates::Protected | Coordinates::ProtectedScenario { .. } => {
             crate::scratch::replay_into(source, &mut target, ctx, book, Some(fork_at)).await?
         }
+        Coordinates::SourceSequences { .. } => {
+            crate::scratch::replay_into_preserving_publications(
+                source,
+                &mut target,
+                ctx,
+                book,
+                fork_at,
+            )
+            .await?
+        }
         Coordinates::LegacyV1 => {
             crate::scratch::replay_into_legacy_scenario_v1(
                 source,
@@ -1651,6 +1677,8 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
         Ok(map) => map,
         Err(refusal) => return Ok(Err(MaterializeRefusal::Replay(refusal))),
     };
+    let renumbered = matches!(coordinates, Coordinates::ProtectedScenario { .. })
+        && target.frontier()? != fork_at;
     let mut entries = Vec::with_capacity(requests.len());
     for (i, req) in requests.into_iter().enumerate() {
         // A reviewed PPA is rehearsed as a plain posting template. Its
@@ -1680,6 +1708,9 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
         };
         match crate::post::post_admitted(&mut target, ctx, book, req, admission, None).await? {
             Ok(posted) => entries.push(posted.entry_ref().vid),
+            Err(refusal) if renumbered => {
+                return Ok(Err(MaterializeRefusal::Renumbered(i, refusal)));
+            }
             Err(refusal) => return Ok(Err(MaterializeRefusal::Intent(i, refusal))),
         }
     }

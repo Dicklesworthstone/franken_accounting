@@ -74,7 +74,16 @@ fn many(book: &Path, args: &[&str]) -> (i32, Vec<Json>) {
     (result.status.code().unwrap_or(-1), lines)
 }
 
+fn checkpoint(f: &Fixture) {
+    ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+}
+
 fn locked_fixture() -> Fixture {
+    locked_fixture_after(|_| ())
+}
+
+/// The locked year, `before_first_close` having run before its first closing.
+fn locked_fixture_after(before_first_close: fn(&Fixture)) -> Fixture {
     let f = Fixture::with_chart(
         true,
         r#"{"accounts":[
@@ -86,6 +95,7 @@ fn locked_fixture() -> Fixture {
     );
     f.post("case-original-sale", "1000", "4000", "100.00");
     f.post("case-original-expense", "6000", "1000", "20.00");
+    before_first_close(&f);
     f.close_now("case-first-close");
     let rate_file = write(
         &f.dir,
@@ -438,6 +448,22 @@ fn locked_case_reclose_posts_once_under_dual_control_and_exports_functional_proo
             .sum();
         assert_eq!(actual, expected, "{account}");
     }
+}
+
+/// A scenario's replay leaves checkpoints out, so it counts fewer commits than
+/// trunk, while a closing and its review name trunk's count. The scenario
+/// refused the new closing as belonging to another snapshot, and the recorded
+/// one as not reproducing its source.
+#[test]
+fn a_locked_year_closes_again_in_a_case_after_checkpoints() {
+    let f = locked_fixture_after(checkpoint);
+    checkpoint(&f);
+    let (path, reviewed) = review(&f);
+    approve(&f, &path, &reviewed);
+    let posted = ok(&f.book, &["case", "post", "1"]);
+    assert_eq!(text(get(&posted, "case"), "state"), "Posted");
+    let verified = ok(&f.book, &["verify", "close", "FY2026"]);
+    assert_eq!(get(&verified, "needs_reclose"), &Json::Bool(false));
 }
 
 #[test]

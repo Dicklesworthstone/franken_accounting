@@ -628,7 +628,10 @@ pub(super) fn run_closed_year_is_reclosed_on_branch_and_diff_ties() {
 
     // Perform real 2025 year-end close (Net income 400.00 USD -> Retained earnings 3000)
     // and close July, December, and FY2025-CLOSE. A closing entry rests on a
-    // workpaper or memo, never on an invoice.
+    // workpaper or memo, never on an invoice. The checkpoint before it is a
+    // commit that the branch's replay leaves out, and the closing it verifies
+    // there names trunk's count of commits.
+    run_ok(&book, &["checkpoint", "create", "--grant", "witness"]);
     run_ok(
         &book,
         &[

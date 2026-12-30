@@ -27,6 +27,8 @@
 //!   Maintenance-only publications become normalized no-op writes against an
 //!   already replayed book root, retaining no maintenance objects and changing
 //!   no accounting row. No timestamp or payload is rewritten;
+//! - a draft rehearsal preserves them always, and a scenario when the shorter
+//!   numbering refuses one of its intents;
 //! - a balance limit's own properties may be removed: an approved limit change
 //!   takes a bound off its account and cells. The removal replays against the
 //!   source's `before` too;
@@ -835,7 +837,8 @@ where
 /// expiry, statement issuance and native claims all retain their original
 /// sequence coordinates. Maintenance rows are still omitted; each omitted
 /// publication is a real normalized no-op against the replayed book root.
-/// Existing public scenario replay policies and durable bytes are unchanged.
+/// A scenario comes here only after its ordinary replay refused an intent, so
+/// every certificate issued from an ordinary replay keeps its bytes.
 pub(crate) async fn replay_into_preserving_publications<V, W>(
     source: &mut Database<V>,
     target: &mut Database<W>,

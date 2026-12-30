@@ -57,11 +57,14 @@ pub use certificate::{
 const INTENTS_DOMAIN: &[u8] = b"fa:scenario-intents:v1";
 
 /// The ordinary replay preserves the native coordinates needed by bank
-/// closes. Compressed replay exists only to reproduce an older v1
-/// certificate; it never selects the policy for a new scenario result.
+/// closes, and turns to the source's own sequences when an intent is refused
+/// for its shorter numbering. Compressed replay exists only to reproduce an
+/// older v1 certificate; it never selects the policy for a new scenario
+/// result.
 #[derive(Clone, Copy)]
 enum ScenarioReplay {
     Protected,
+    SourceSequences,
     LegacyCertificateV1,
 }
 
@@ -752,11 +755,16 @@ impl Book {
                 )
             })
             .collect();
+        let source_sequences = Coordinates::SourceSequences {
+            scenario: view.vid,
+            body_digest: view.body.digest()?,
+        };
         let coordinates = match replay {
             ScenarioReplay::Protected => Coordinates::ProtectedScenario {
                 scenario: view.vid,
                 body_digest: view.body.digest()?,
             },
+            ScenarioReplay::SourceSequences => source_sequences,
             ScenarioReplay::LegacyCertificateV1 => Coordinates::LegacyV1,
         };
         let fork_at = view.body.fork_at;
@@ -767,23 +775,31 @@ impl Book {
         } else {
             Vec::new()
         };
-        let (book, map, entries) =
-            match self.materialize_scenario_scratch(fork_at, coordinates, requests)? {
-                Ok(materialized) => materialized,
-                Err(MaterializeRefusal::Replay(refusal)) => return Ok(Err(refusal)),
-                Err(MaterializeRefusal::Intent(i, mut refusal)) => {
-                    // Trunk does not have the scenario's own entries, so the
-                    // command that shows one of them is the scenario's.
-                    let name = fa_journal::refusal::command_word(&view.body.name);
-                    for vid in &hypothetical {
-                        refusal.fix = refusal.fix.replace(
-                            &format!("`fa entry show {:032x}`", vid.0),
-                            &format!("`fa scenario show {name}`"),
-                        );
-                    }
-                    return Ok(Err(in_scenario(&view.body.name, fork_at, i + 1, refusal)));
+        let mut materialized =
+            self.materialize_scenario_scratch(fork_at, coordinates, requests.clone())?;
+        if let Err(MaterializeRefusal::Renumbered(..)) = &materialized {
+            materialized =
+                self.materialize_scenario_scratch(fork_at, source_sequences, requests)?;
+        }
+        let (book, map, entries) = match materialized {
+            Ok(materialized) => materialized,
+            Err(MaterializeRefusal::Replay(refusal)) => return Ok(Err(refusal)),
+            Err(
+                MaterializeRefusal::Intent(i, mut refusal)
+                | MaterializeRefusal::Renumbered(i, mut refusal),
+            ) => {
+                // Trunk does not have the scenario's own entries, so the
+                // command that shows one of them is the scenario's.
+                let name = fa_journal::refusal::command_word(&view.body.name);
+                for vid in &hypothetical {
+                    refusal.fix = refusal.fix.replace(
+                        &format!("`fa entry show {:032x}`", vid.0),
+                        &format!("`fa scenario show {name}`"),
+                    );
                 }
-            };
+                return Ok(Err(in_scenario(&view.body.name, fork_at, i + 1, refusal)));
+            }
+        };
         Ok(Ok(ScenarioBook {
             book,
             map,
@@ -848,10 +864,28 @@ impl Book {
             )));
         };
         let through = view.intents.len();
-        let mut materialized = match self.materialize(view, through)? {
+        let mut materialized = match self.materialize(view.clone(), through)? {
             Ok(materialized) => materialized,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let prepared = materialized
+            .book
+            .prepare_year_end_close_for_open_scenario_db(request, capability, from)?;
+        let renumbered = materialized
+            .map
+            .pairs
+            .iter()
+            .any(|pair| pair.source_seq != pair.scratch_seq);
+        if prepared.is_ok() || !renumbered {
+            return Ok(prepared);
+        }
+        // The preparation also verifies every closing trunk has recorded, and
+        // those name trunk's sequences.
+        let mut materialized =
+            match self.materialize_with_replay(view, through, ScenarioReplay::SourceSequences)? {
+                Ok(materialized) => materialized,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         materialized
             .book
             .prepare_year_end_close_for_open_scenario_db(request, capability, from)
