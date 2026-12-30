@@ -48,7 +48,9 @@
 //! and `witness_approvals` refuses every cited approval that does not carry
 //! a signature bound to the key valid when it was recorded. Records an earlier
 //! version admitted unsigned stay readable, and an operation they already
-//! authorized still replays its recorded outcome; nothing new may cite them.
+//! authorized still replays its recorded outcome; nothing new may cite them,
+//! and `judge_recorded_approvals` counts them when it judges a recorded
+//! control again.
 //! Distinct keys show distinct key files, not distinct people: one person can
 //! register two.
 
@@ -374,6 +376,28 @@ pub(crate) fn authorize_entry_approvals<V: asupersync::fs::Vfs + Clone>(
     )
 }
 
+/// Where the records behind an approval are read: in the transaction that
+/// relies on it, every read a point witness, or in the book as it stood at a
+/// recorded sequence, to judge a recorded approval again.
+#[derive(Clone, Copy)]
+pub(crate) enum ApprovalReads<'a> {
+    Txn(&'a WriteTxn),
+    At(CommitSeq),
+}
+
+impl ApprovalReads<'_> {
+    fn vertex<V: asupersync::fs::Vfs + Clone>(
+        self,
+        db: &Database<V>,
+        vid: VId,
+    ) -> Result<Option<fgdb::VertexRow>, KernelError> {
+        Ok(match self {
+            Self::Txn(txn) => txn.vertex(db, vid)?,
+            Self::At(at) => db.vertex_at(vid, at)?,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ApprovalTarget<'a> {
     /// A control or an aggregate whose complete reach is not established by
@@ -409,7 +433,7 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
 ) -> Outcome<()> {
     let steward = steward()?;
     let witnessed = match witness_approvals(
-        txn,
+        ApprovalReads::Txn(txn),
         db,
         book,
         approvals,
@@ -463,7 +487,7 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(r));
     }
     authorize_signing_keys(
-        txn,
+        ApprovalReads::Txn(txn),
         db,
         book,
         &witnessed.signers,
@@ -474,6 +498,157 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
                 .flat_map(|principals| principals.iter().copied()),
         ),
     )
+}
+
+/// A recorded control and the approvals it cites, to be judged again.
+pub(crate) struct RecordedApprovals<'a> {
+    /// When the control was recorded.
+    pub recorded_at: CommitSeq,
+    pub preparer: VId,
+    pub approvals: &'a [ApprovalRef],
+    pub proposal_digest: &'a [u8; 32],
+    pub key: &'a SodKey,
+    /// The principals who prepared an entry of the case it was taken under.
+    pub case_preparers: Option<&'a BTreeSet<VId>>,
+}
+
+/// How many recorded approvals were judged again, and of how many the journal
+/// alone does not show everything. Neither count is a fault.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalsJudged {
+    pub checked: usize,
+    /// They carry no signature: they name an approver, and nothing shows that
+    /// this principal approved. No commit accepts one now.
+    pub unsigned: usize,
+    /// Their approver's capability was never journaled, only its commitment.
+    /// That it held `approve`, and under which limits, is the approval's word.
+    pub unissued: usize,
+}
+
+/// Judge the approvals recorded with a whole-book control as its commit did
+/// (plan §14.3): the same checks over the book as it stood just before the
+/// control was recorded, under the rule `sod_policy.toml` names for it. No
+/// approval may have been removed or rewritten since, up to `known_at`.
+///
+/// - A commit relies on what was checked when the approval and its approver's
+///   keys were recorded. A record written past the kernel was never checked,
+///   so `signatures` computes the approval's signature and the registration of
+///   the key that gave it here.
+/// - An approval by a principal without a key, or under a capability that was
+///   not journaled, is counted, not refused: books hold them from before both
+///   were kept. A principal with a key could never leave the signature out.
+/// - The profile the preparer acted under is not recorded. No rule for a
+///   period transition depends on it: each asks for as many approvers of a
+///   person as of an agent, and only a person approves.
+/// - A rule that names an exclusion not decided here is refused, never passed.
+pub(crate) fn judge_recorded_approvals<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    recorded: &RecordedApprovals<'_>,
+    known_at: CommitSeq,
+    signatures: &dyn SignatureVerifier,
+) -> Outcome<ApprovalsJudged> {
+    let Some(before) = recorded.recorded_at.0.checked_sub(1).map(CommitSeq) else {
+        return Err(KernelError::Corrupt(
+            "a control was recorded before the book".into(),
+        ));
+    };
+    for (index, cited) in recorded.approvals.iter().enumerate() {
+        match db.vertex_at(cited.approval_vid, known_at)? {
+            Some(row) if crate::outcome::original(db, &row)? => {}
+            Some(_) => return Ok(Err(rewritten_approval(cited.approval_vid))),
+            None => {
+                return Ok(Err(refusal(&Denial::UnknownApproval {
+                    index,
+                    approval: cited.approval_vid,
+                })));
+            }
+        }
+    }
+    let steward = steward()?;
+    let reads = ApprovalReads::At(before);
+    let witnessed = match witness_approvals(
+        reads,
+        db,
+        book,
+        recorded.approvals,
+        recorded.proposal_digest,
+        None,
+        None,
+        security_policy_epoch_at(db, before)?,
+        ApprovalTarget::Class(EntryClass::from_name(&recorded.key.class)),
+    )? {
+        Ok(read) => read,
+        Err(r) => return Ok(Err(r)),
+    };
+    let mut judged = ApprovalsJudged {
+        checked: recorded.approvals.len(),
+        ..ApprovalsJudged::default()
+    };
+    for cited in recorded.approvals {
+        let row = reads.vertex(db, cited.approval_vid)?.ok_or_else(|| {
+            KernelError::Corrupt(format!(
+                "approval {:032x} cannot be read a second time",
+                cited.approval_vid.0
+            ))
+        })?;
+        let record = crate::rows::bytes(&row, property::FA_PAYLOAD, "approval _fa_payload")?;
+        let (approval, signature) =
+            Approval::decode_record(&record).map_err(|e| KernelError::Model(e.into()))?;
+        let issued = issuance_vid(book.book_id, &approval.capability_commitment);
+        if reads.vertex(db, issued)?.is_none() {
+            judged.unissued += 1;
+        }
+        let digest = approval
+            .digest()
+            .map_err(|e| KernelError::Model(e.into()))?;
+        let keys =
+            crate::principal_key::chain(db, book, approval.principal, |vid| reads.vertex(db, vid))?;
+        let keyed = keys.iter().any(|held| held.recorded_at <= row.created_at);
+        let given = match signature {
+            None if keyed => Err(KeyError::Unsigned),
+            None => {
+                judged.unsigned += 1;
+                Ok(())
+            }
+            Some(signed) => {
+                crate::principal_key::check_approval_signature(&keys, &signed, &digest, signatures)
+            }
+        };
+        if let Err(error) = given {
+            return Ok(Err(crate::principal_key::key_refusal(&error, true)));
+        }
+    }
+    if let Err(denial) = steward.segregate_in(
+        recorded.key,
+        0,
+        Party {
+            principal: recorded.preparer,
+            profile: fa_policy::Profile::Human,
+        },
+        &witnessed.approvers,
+        fa_policy::Witnessed {
+            case_preparers: recorded.case_preparers,
+            ..Default::default()
+        },
+    ) {
+        return Ok(Err(refusal(&denial)));
+    }
+    let excluded = recorded
+        .case_preparers
+        .filter(|_| steward.excludes(recorded.key, "case_preparer"));
+    let (rule, _) = steward.sod.requirement(recorded.key);
+    if let Err(r) = authorize_signing_keys(
+        reads,
+        db,
+        book,
+        &witnessed.signers,
+        rule,
+        std::iter::once(recorded.preparer).chain(excluded.into_iter().flatten().copied()),
+    )? {
+        return Ok(Err(r));
+    }
+    Ok(Ok(judged))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,7 +814,7 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
     case_preparers: &BTreeSet<VId>,
 ) -> Outcome<()> {
     let witnessed = match witness_approvals(
-        txn,
+        ApprovalReads::Txn(txn),
         db,
         book,
         approvals,
@@ -663,7 +838,7 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal(&denial)));
     }
     authorize_signing_keys(
-        txn,
+        ApprovalReads::Txn(txn),
         db,
         book,
         &witnessed.signers,
@@ -673,8 +848,10 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Preserve both the principal and the cryptographic identity of every
-/// approval. The three lists are parallel, one element per cited approval:
-/// an approval without a signer identity is refused, never listed.
+/// approval. In a transaction the three lists are parallel, one element per
+/// cited approval: an approval without a signer identity is refused, never
+/// listed. Judging a recorded control again, an unsigned approval stays among
+/// the approvers and names no signer.
 struct WitnessedApprovals {
     approvers: Vec<Approver>,
     commitments: Vec<[u8; 32]>,
@@ -684,32 +861,26 @@ struct WitnessedApprovals {
 /// Every key the approver ever registered, once the approval's own is shown
 /// to be the key valid when it was recorded, not the key current when it is
 /// consumed. Later rotation neither invalidates a valid approval nor hides
-/// an earlier key from the independence check. An unsigned approval names no
-/// signer, whether or not its principal had a key, so it is refused here even
-/// though an earlier version recorded it. Native registration and
+/// an earlier key from the independence check. Native registration and
 /// approval creation verify the signatures through the injected verifier;
 /// consumption requires unchanged creation rows and checks their retained
 /// scheme/generation/key binding. It does not independently re-run Ed25519
-/// verification (owned above this layer).
+/// verification (owned above this layer); [`judge_recorded_approvals`] does.
 fn approver_keys<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
-    vid: VId,
     approval: &Approval,
-    signature: Option<&PrincipalSignature>,
+    signed: &PrincipalSignature,
     recorded_at: CommitSeq,
 ) -> Outcome<BTreeSet<[u8; 32]>> {
-    let Some(signed) = signature else {
-        return Ok(Err(unsigned_approval(vid)));
-    };
     let keys =
-        crate::principal_key::chain(db, book, approval.principal, |vid| Ok(txn.vertex(db, vid)?))?;
+        crate::principal_key::chain(db, book, approval.principal, |vid| reads.vertex(db, vid))?;
     let at_recording = keys
         .iter()
         .rfind(|generation| generation.recorded_at <= recorded_at);
     if let Some(key) = at_recording
-        && crate::principal_key::retirement_at(db, key, |vid| Ok(txn.vertex(db, vid)?))?
+        && crate::principal_key::retirement_at(db, key, |vid| reads.vertex(db, vid))?
             .is_some_and(|seq| seq <= recorded_at)
     {
         return Ok(Err(crate::principal_key::key_refusal(
@@ -748,11 +919,12 @@ fn approver_keys<V: asupersync::fs::Vfs + Clone>(
 /// Resolve the policy's excluded preparers to their journaled public keys.
 /// All registered generations remain evidence of shared key possession:
 /// rotating a preparer's key cannot make an alias's old key independent.
-/// Every key-chain point read is a transaction witness. [`witness_approvals`]
-/// yields one signer per cited approval, so this runs whenever an approval is
-/// cited; with none there is no signer to compare and no preparer key is read.
+/// In a transaction every key-chain point read is a witness, and
+/// [`witness_approvals`] yields one signer per cited approval, so this runs
+/// whenever an approval is cited; with none there is no signer to compare and
+/// no preparer key is read.
 pub(crate) fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
     signers: &[(VId, BTreeSet<[u8; 32]>)],
@@ -765,7 +937,7 @@ pub(crate) fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
     let mut excluded = BTreeMap::new();
     for principal in preparers.collect::<BTreeSet<_>>() {
         for generation in
-            crate::principal_key::chain(db, book, principal, |vid| Ok(txn.vertex(db, vid)?))?
+            crate::principal_key::chain(db, book, principal, |vid| reads.vertex(db, vid))?
         {
             excluded.entry(generation.key.key_id()).or_insert(principal);
         }
@@ -865,15 +1037,19 @@ fn unsigned_approval(vid: VId) -> Refusal {
     )
 }
 
-/// Witness every cited approval inside `txn`: each binds `proposal_digest`
+/// Witness every cited approval through `reads`: each binds `proposal_digest`
 /// (and optional `expected_effects` / `expected_target`), names a recorded
 /// approval of this book whose identity matches its content, was recorded
 /// under `epoch`, and is signed by the key its principal had registered at
 /// that point. Returns the approvers, their retained capability commitments
 /// and their signing-key identities, one of each per approval.
+///
+/// An unsigned approval names no signer, whether or not its principal had a
+/// key, so a transaction refuses it even though an earlier version recorded
+/// it. Read again in a recorded control, it stays an approval without signer.
 #[allow(clippy::too_many_arguments)]
 fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
     approvals: &[ApprovalRef],
@@ -894,7 +1070,7 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
             index,
             approval: cited.approval_vid,
         };
-        let Some(row) = txn.vertex(db, cited.approval_vid)? else {
+        let Some(row) = reads.vertex(db, cited.approval_vid)? else {
             return Ok(Err(refusal(&unknown)));
         };
         if !row.labels.contains(&label::APPROVAL) {
@@ -946,7 +1122,7 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
         // Do not reapply current expiry/revocation: those do not unwind a
         // previously recorded approval (plan §14.2).
         let issued_vid = issuance_vid(book.book_id, &approval.capability_commitment);
-        let issued = txn.vertex(db, issued_vid)?;
+        let issued = reads.vertex(db, issued_vid)?;
         if issued.is_none() && db.vertex_at(issued_vid, row.created_at)?.is_some() {
             return Ok(Err(Refusal::new(
                 code::CAPABILITY,
@@ -995,7 +1171,8 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
             if let Err(refused) = approval_base(book, &capability, target, expected_target) {
                 return Ok(Err(refused));
             }
-            let accounts = approval_accounts(txn, db, book, &capability, Some(row.created_at))?;
+            let accounts =
+                approval_accounts(ApprovalReads::At(row.created_at), db, book, &capability)?;
             if let Err(denial) = approval_reach(
                 book,
                 &capability,
@@ -1010,17 +1187,17 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
         // capability body. Their historical caveats cannot be recovered;
         // keep those records compatible. New scoped/amount-bound approvals
         // require retained issuance so every such approval can be checked.
-        match approver_keys(
-            txn,
-            db,
-            book,
-            cited.approval_vid,
-            &approval,
-            signature.as_ref(),
-            row.created_at,
-        )? {
-            Ok(keys) => signers.push((approval.principal, keys)),
-            Err(refused) => return Ok(Err(refused)),
+        match (&signature, reads) {
+            (Some(signed), _) => {
+                match approver_keys(reads, db, book, &approval, signed, row.created_at)? {
+                    Ok(keys) => signers.push((approval.principal, keys)),
+                    Err(refused) => return Ok(Err(refused)),
+                }
+            }
+            (None, ApprovalReads::Txn(_)) => {
+                return Ok(Err(unsigned_approval(cited.approval_vid)));
+            }
+            (None, ApprovalReads::At(_)) => {}
         }
         witnessed.push(Approver::from(&approval));
         commitments.push(approval.capability_commitment);
@@ -1231,11 +1408,10 @@ fn approval_reach(
 /// expansion cannot retroactively grant reach. It does not reapply later
 /// revocation or expiry.
 fn approval_accounts<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
     capability: &Capability,
-    recorded_at: Option<CommitSeq>,
 ) -> Result<Option<AccountScope>, KernelError> {
     let Some(roots) = capability.accounts() else {
         return Ok(None);
@@ -1247,9 +1423,9 @@ fn approval_accounts<V: asupersync::fs::Vfs + Clone>(
         .collect();
     while let Some(vid) = pending.pop() {
         if members.insert(vid) {
-            pending.extend(match recorded_at {
-                Some(at) => db.in_neighbours_at(vid, relation::CHILD_OF, at)?,
-                None => txn.in_neighbours(db, vid, relation::CHILD_OF)?,
+            pending.extend(match reads {
+                ApprovalReads::At(at) => db.in_neighbours_at(vid, relation::CHILD_OF, at)?,
+                ApprovalReads::Txn(txn) => txn.in_neighbours(db, vid, relation::CHILD_OF)?,
             });
         }
     }
@@ -1508,7 +1684,7 @@ async fn record_approval_with_target<V: asupersync::fs::Vfs + Clone>(
         };
         issued_here(&issued, book.book_id, &commitment)?;
     }
-    let accounts = approval_accounts(&txn, db, book, &req.capability, None)?;
+    let accounts = approval_accounts(ApprovalReads::Txn(&txn), db, book, &req.capability)?;
     if let Err(denial) = approval_reach(
         book,
         &req.capability,

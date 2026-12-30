@@ -2648,6 +2648,20 @@ fn reopening_preparers(
     Ok(Ok(approval.manifest.preparers()))
 }
 
+/// The principals who prepared an entry of the case that `entry` approves, or
+/// `None` when it is no Approve record.
+pub(crate) fn approved_preparers(
+    entry: &fa_model::Entry,
+) -> Result<Option<std::collections::BTreeSet<VId>>, KernelError> {
+    entry
+        .proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::CASE_APPROVAL_EXTENSION)
+        .map(|(_, manifest)| CaseManifest::decode(manifest).map(|manifest| manifest.preparers()))
+        .transpose()
+}
+
 /// Why the case at `case_ref` did not authorize the reopen of `period_code`
 /// recorded at `reopened_at`, if it did not. `row` is the case as stored and
 /// `reached` when each of its states was recorded, both as the verifier read

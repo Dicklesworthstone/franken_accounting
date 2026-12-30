@@ -302,3 +302,119 @@ fn the_verifier_reports_a_reopen_its_case_does_not_authorize() {
         );
     }
 }
+
+/// Write a second Approve record of the case past the kernel, with the first
+/// one's manifest as `edit` changes it.
+fn plant_second_approval(h: &mut Harness, edit: impl FnOnce(&mut Vec<u8>)) -> VId {
+    use fa_model::entry::CASE_APPROVAL_EXTENSION;
+    let (vid, entry) =
+        h.db.vertices()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.labels.contains(&fa_model::symbols::label::ENTRY))
+            .map(|row| (row.vid, read_entry(&h.db, row.vid).unwrap().unwrap().0))
+            .find(|(_, entry)| {
+                let extensions = &entry.proposal.extensions;
+                extensions
+                    .iter()
+                    .any(|(tag, _)| *tag == CASE_APPROVAL_EXTENSION)
+            })
+            .expect("the case's Approve record");
+    let mut proposal = entry.proposal;
+    let (_, manifest) = proposal
+        .extensions
+        .iter_mut()
+        .find(|(tag, _)| *tag == CASE_APPROVAL_EXTENSION)
+        .unwrap();
+    edit(manifest);
+    proposal.idempotency_key = b"second-approval".to_vec();
+    let sealed = proposal.seal(entry.approvals, None).unwrap();
+    // Behind the genuine record in the order of vertices.
+    let planted = VId(vid.0 + 1);
+    let mut batch = fgdb::WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        planted,
+        vec![fa_model::symbols::label::ENTRY],
+        fa_model::entry_mirrors(&sealed).unwrap(),
+    );
+    h.write_raw(batch);
+    planted
+}
+
+/// A record of the case's approval that cannot be read hides who prepared the
+/// case's entries, and the verifier says so. A read that only needs the
+/// projections goes on.
+#[test]
+fn verify_periods_names_a_case_approval_it_cannot_read() {
+    let mut h = closed_year_end();
+    let record = plant_second_approval(&mut h, Vec::clear);
+    let found = periods_and_approvals(&h, None).0.drift;
+    let finding = format!(
+        "case record {:032x} approves a manifest that cannot be read: ",
+        record.0
+    );
+    assert!(
+        found.len() == 1 && found[0].starts_with(&finding),
+        "{found:#?}"
+    );
+    assert_eq!(drift(&h), Vec::<String>::new());
+}
+
+/// Under the right case the verifier still asks who approved the reopen
+/// (fa-ifea): two people, and none who planned an entry of that case, whatever
+/// a second record of the case's approval says.
+#[test]
+fn verify_periods_names_an_approver_who_planned_an_entry_of_the_case() {
+    let planned = format!(
+        "principal {:032x} prepared an entry in this case and cannot approve its work",
+        PLANNER.0
+    );
+    for (who, second_record, reason) in [
+        (&[REVIEWER, OTHER_REVIEWER][..], false, None),
+        (&[REVIEWER, PLANNER][..], false, Some(planned.as_str())),
+        (&[REVIEWER, PLANNER][..], true, Some(planned.as_str())),
+        (
+            &[REVIEWER][..],
+            false,
+            Some("requires 2 approval(s); 1 valid approval(s) supplied"),
+        ),
+    ] {
+        let mut h = closed_year_end();
+        let case = restatement_case_vid(h.book.book_id, 1);
+        if second_record {
+            // It says that OTHER_REVIEWER planned every entry.
+            plant_second_approval(&mut h, |manifest| {
+                let mut other = CaseManifest::decode(manifest).unwrap();
+                assert_eq!(other.case, case);
+                for member in &mut other.entries {
+                    member.planner = OTHER_REVIEWER;
+                }
+                *manifest = other.canonical_bytes().unwrap();
+            });
+        }
+        let entry = write_transition_citing(
+            &mut h,
+            DECEMBER,
+            TO_OPEN,
+            b"past-the-kernel",
+            Some(case),
+            |h, digest| {
+                who.iter()
+                    .map(|approver| h.approve_digest(*approver, digest).unwrap())
+                    .collect()
+            },
+        );
+        let expected: Vec<String> = reason
+            .iter()
+            .map(|reason| {
+                format!(
+                    "period transition entry {:032x} takes `{DECEMBER}` Closed -> Open, and the approvals recorded with it do not authorize that: {reason}",
+                    entry.0
+                )
+            })
+            .collect();
+        let found = periods_and_approvals(&h, None).0.drift;
+        assert_eq!(found, expected, "{who:?}, second record: {second_record}");
+        assert_eq!(drift(&h), Vec::<String>::new(), "the projections are right");
+    }
+}

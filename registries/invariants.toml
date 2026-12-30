@@ -447,7 +447,7 @@ checker_strength = "differential"
 first_gate = "G2"
 owner = "fa-llx"
 checkers = ["fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_period_authority", "fa-journal::tests/policy.rs::period_control_is_admitted_under_close_and_a_lock_needs_a_distinct_human_approver"]
-negatives = ["fa-journal::tests/policy.rs::a_lock_approval_from_a_superseded_epoch_is_stale", "fa-journal::tests/policy.rs::a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed"]
+negatives = ["fa-journal::tests/policy.rs::a_lock_approval_from_a_superseded_epoch_is_stale", "fa-journal::tests/policy.rs::a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed", "fa-journal::tests/genesis.rs::verify_periods_reads_the_approvals_of_a_lock", "fa-journal::tests/genesis.rs::verify_periods_reads_the_approvals_of_a_reopen"]
 depends = ["FA-INV-03.core"]
 waiver = "forbidden"
 

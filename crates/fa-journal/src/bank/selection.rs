@@ -1010,7 +1010,7 @@ fn second_person<V: Vfs + Clone>(
                 .map(|generation| generation.key.key_id())
                 .collect();
         match crate::policy::authorize_signing_keys(
-            txn,
+            crate::policy::ApprovalReads::Txn(txn),
             db,
             book,
             &[(confirmer, held)],

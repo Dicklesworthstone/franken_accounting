@@ -2386,6 +2386,9 @@ fn verify_periods_reports_refolded_lifecycle_and_rejects_period_filters() -> std
     assert_eq!(int(&d, "periods_checked"), Some(15));
     assert_eq!(int(&d, "legacy_periods"), Some(0));
     assert_eq!(int(&d, "transitions_checked"), Some(2));
+    assert_eq!(int(&d, "approvals_checked"), Some(0));
+    assert_eq!(int(&d, "unsigned_approvals"), Some(0));
+    assert_eq!(int(&d, "unissued_approvals"), Some(0));
     assert_eq!(int(&d, "history_entries_checked"), Some(3));
     assert_eq!(int(&d, "history_commits_checked"), int(&d, "known_at"));
     assert!(arr(&d, "drift").is_empty());

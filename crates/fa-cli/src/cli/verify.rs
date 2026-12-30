@@ -1169,6 +1169,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let history = verified.history;
             let v = verified.periods;
+            let approvals = verified.approvals;
             out.at_prefix(&book, v.known_at);
             let periods: Vec<Json> = v
                 .periods
@@ -1206,6 +1207,9 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "transitions_checked",
                     Json::Int(v.transitions_checked as i128),
                 ),
+                ("approvals_checked", Json::Int(approvals.checked as i128)),
+                ("unsigned_approvals", Json::Int(approvals.unsigned as i128)),
+                ("unissued_approvals", Json::Int(approvals.unissued as i128)),
                 ("periods", Json::Arr(periods)),
                 ("drift", Json::Arr(v.drift.iter().map(s).collect())),
             ];
@@ -1214,11 +1218,17 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "periods_verified",
                     fields,
                     &format!(
-                        "periods verified through native history: {} commits, {} immutable entries, {} periods, {} transition(s); state mirrors agree at {}{}",
+                        "periods verified through native history: {} commits, {} immutable entries, {} periods, {} transition(s) with {} approval(s); state mirrors agree at {}{}{}{}",
                         history.commits_checked, history.entries_checked,
-                        v.periods_checked, v.transitions_checked, v.known_at.0,
+                        v.periods_checked, v.transitions_checked, approvals.checked, v.known_at.0,
                         if v.legacy_periods == 0 { String::new() } else {
                             format!("; {} legacy period(s) use the calendar baseline without journaled creation provenance", v.legacy_periods)
+                        },
+                        if approvals.unsigned == 0 { String::new() } else {
+                            format!("; {} approval(s) carry no signature: they name an approver, and nothing shows that this principal approved", approvals.unsigned)
+                        },
+                        if approvals.unissued == 0 { String::new() } else {
+                            format!("; the capability behind {} approval(s) was never journaled: that it could approve is the approval's own word", approvals.unissued)
                         }
                     ),
                 );
@@ -1231,7 +1241,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         v.drift.join("; ")
                     ),
                     detail: obj(fields),
-                    cite: Some("FA-INV-02 (period state is a rebuildable projection of immutable birth declarations and PeriodControl transitions)".into()),
+                    cite: Some("FA-INV-02 (period state is a rebuildable projection of immutable birth declarations and PeriodControl transitions); FA-INV-10 (a lock or a reopen stands on the approvals its rule asks for)".into()),
                     fix: Some(
                         "retain this finding with fa verify periods --json and the same --book and --as-known-at".into(),
                     ),

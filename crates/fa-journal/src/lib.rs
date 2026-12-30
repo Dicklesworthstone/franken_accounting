@@ -242,7 +242,7 @@ pub use period::{
     PreparedTransition, ReportedBasis, TransitionPlan, Transitioned, originally_reported,
     period_transitions, plan_case_reopen, plan_open_transition, plan_transition,
     prepare_transition, transition_name, transition_period, transition_planned,
-    transition_proposal, verify_periods,
+    transition_proposal, verify_periods, verify_periods_and_approvals,
 };
 pub use period_history::{PeriodHistoryVerification, verify_periods_with_history};
 pub use plan::{
@@ -250,11 +250,11 @@ pub use plan::{
     plan_replacement, plan_replacement_with_history, rehearse_manual_assertion,
 };
 pub use policy::{
-    ActivationRequest, ApprovalRequest, Approved, IssuanceRequest, Issued, IssuedCapability,
-    PolicyActivated, RevocationRequest, Revoked, SignedBy, activate_policy, activation_proposal,
-    issuance_vid, issue_capability, list_issued, read_issued, record_approval, record_approval_for,
-    record_scoped_approval, record_signed_approval, record_signed_approval_for, revoke_capability,
-    security_policy_epoch,
+    ActivationRequest, ApprovalRequest, ApprovalsJudged, Approved, IssuanceRequest, Issued,
+    IssuedCapability, PolicyActivated, RevocationRequest, Revoked, SignedBy, activate_policy,
+    activation_proposal, issuance_vid, issue_capability, list_issued, read_issued, record_approval,
+    record_approval_for, record_scoped_approval, record_signed_approval,
+    record_signed_approval_for, revoke_capability, security_policy_epoch,
 };
 pub use post::{
     Capability, CarriedHistory, DerivationBasis, PostPreparation, PostRequest, Posted,

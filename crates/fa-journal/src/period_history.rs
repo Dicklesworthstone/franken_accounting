@@ -1,24 +1,26 @@
 //! Period projection verification bound to complete native Entry history.
 
 use asupersync::fs::Vfs;
-use fa_policy::{Capability, Op, Reach};
+use fa_policy::{Capability, Op, Reach, SignatureVerifier};
 use fgdb::{Database, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::entry_history::{EntryHistoryVerification, verify_entry_history};
 use crate::genesis::BookContext;
-use crate::period::{PeriodVerification, verify_periods};
-use crate::policy;
+use crate::period::{PeriodVerification, verify_periods_and_approvals};
+use crate::policy::{self, ApprovalsJudged};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 
-/// Complete Entry-history integrity and retained period projections at one
-/// captured prefix. A value is returned only after native history integrity
-/// succeeds; projection discrepancies remain explicit findings in periods.
+/// Complete Entry-history integrity, retained period projections and the
+/// approvals of every transition at one captured prefix. A value is returned
+/// only after native history integrity succeeds; projection discrepancies and
+/// unauthorized transitions remain explicit findings in periods.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeriodHistoryVerification {
     pub history: EntryHistoryVerification,
     pub periods: PeriodVerification,
+    pub approvals: ApprovalsJudged,
 }
 
 impl PeriodHistoryVerification {
@@ -28,10 +30,12 @@ impl PeriodHistoryVerification {
     }
 }
 
-/// Load native history and verify both Entry integrity and period projections
-/// at the same prefix without publishing a commit. Admission requires current
-/// whole-book Read and Verify authority, including for a historical selection.
-/// Read-capable agents are admitted under the normal read law.
+/// Load native history and verify Entry integrity, period projections and the
+/// approvals recorded with each transition, whose signatures `signatures`
+/// computes, at the same prefix without publishing a commit. Admission
+/// requires current whole-book Read and Verify authority, including for a
+/// historical selection. Read-capable agents are admitted under the normal
+/// read law.
 ///
 /// None captures HEAD before history loading. An unavailable history window
 /// returns the existing native-history refusal, never a partial green result.
@@ -42,6 +46,7 @@ pub async fn verify_periods_with_history<V: Vfs + Clone>(
     principal: VId,
     capability: &Capability,
     known_at: Option<CommitSeq>,
+    signatures: &dyn SignatureVerifier,
 ) -> Outcome<PeriodHistoryVerification> {
     let query = ctx.query();
     query.checkpoint().map_err(WriteTxnError::Interrupted)?;
@@ -120,7 +125,12 @@ pub async fn verify_periods_with_history<V: Vfs + Clone>(
             ));
         }
         let history = verify_entry_history(db, ctx, book, Some(basis))?;
-        let periods = verify_periods(db, book, Some(basis))?;
-        Ok(Ok(PeriodHistoryVerification { history, periods }))
+        let (periods, approvals) =
+            verify_periods_and_approvals(db, book, Some(basis), signatures)?;
+        Ok(Ok(PeriodHistoryVerification {
+            history,
+            periods,
+            approvals,
+        }))
     })
 }

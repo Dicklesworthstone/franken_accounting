@@ -225,6 +225,28 @@ pub(crate) fn chain<V: asupersync::fs::Vfs + Clone>(
     Ok(out)
 }
 
+/// Compute `signed` over an approval's `digest`, and what the key that gave
+/// it rests on: the registration of its generation in `chain` and of every
+/// one before it. A generation written past the kernel can name any key; only
+/// the key before it can have endorsed that one.
+pub(crate) fn check_approval_signature(
+    chain: &[KeyGeneration],
+    signed: &PrincipalSignature,
+    digest: &[u8; 32],
+    signatures: &dyn SignatureVerifier,
+) -> Result<(), KeyError> {
+    let mut previous = None;
+    for (generation, held) in (0..).zip(chain) {
+        let key = &held.key;
+        key.check(generation, previous, signatures)?;
+        if generation == signed.generation {
+            return signed.check(digest, generation, &key.public_key, signatures);
+        }
+        previous = Some(&key.public_key);
+    }
+    Err(KeyError::NoKey)
+}
+
 /// `principal`'s key chain as the journal records it, generation 0 first.
 pub fn read_principal_keys<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,

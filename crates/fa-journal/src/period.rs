@@ -2599,7 +2599,24 @@ impl PeriodVerification {
     }
 }
 
-fn is_legal_step(from: PeriodState, to: PeriodState) -> bool {
+/// A recorded transition whose approvals are judged once every record of the
+/// journal has been read.
+struct RecordedTransition {
+    recorded_at: CommitSeq,
+    entry: VId,
+    code: String,
+    from: PeriodState,
+    to: PeriodState,
+    step: PeriodTransition,
+    /// The case it was taken under, where the period law asks for one.
+    case: Option<VId>,
+    preparer: VId,
+    approvals: Vec<fa_model::ApprovalRef>,
+    proposal_digest: [u8; 32],
+}
+
+/// The one transition that leads from `from` to `to`, if the period law has it.
+fn step_between(from: PeriodState, to: PeriodState) -> Option<PeriodTransition> {
     [
         PeriodTransition::Open,
         PeriodTransition::SoftClose,
@@ -2613,7 +2630,7 @@ fn is_legal_step(from: PeriodState, to: PeriodState) -> bool {
         },
     ]
     .into_iter()
-    .any(|t| transition(from, t) == Ok(to))
+    .find(|t| transition(from, *t) == Ok(to))
 }
 
 /// Refold every `Period` vertex's state from its retained birth declaration
@@ -2625,6 +2642,11 @@ fn is_legal_step(from: PeriodState, to: PeriodState) -> bool {
 /// a fiscal year's control and all its projections can hide that year from
 /// this visible-row comparison.
 ///
+/// It does not ask who approved a transition: a state that was reached
+/// without approval is still the state the journal records, and the reads that
+/// only need the projection must not stop at it. That question is
+/// [`verify_periods_and_approvals`].
+///
 /// Version-1 books retain their original calendar-derived baseline for rows
 /// preceding their earliest retained CreatePeriods control. This legacy
 /// check cannot prove creation provenance or discover a wholly missing old
@@ -2634,6 +2656,29 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     known_at: Option<CommitSeq>,
 ) -> Result<PeriodVerification, KernelError> {
+    Ok(check_periods(db, book, known_at, None)?.0)
+}
+
+/// [`verify_periods`], and the approvals recorded with each transition judged
+/// again as its commit judged them (plan §14.3): a lock or a reopen without
+/// the approvals its rule asks for is drift, whoever wrote it. `signatures`
+/// computes every approval's signature. Also returns what was judged and what
+/// of it the journal alone does not show.
+pub fn verify_periods_and_approvals<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    known_at: Option<CommitSeq>,
+    signatures: &dyn fa_policy::SignatureVerifier,
+) -> Result<(PeriodVerification, policy::ApprovalsJudged), KernelError> {
+    check_periods(db, book, known_at, Some(signatures))
+}
+
+fn check_periods<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    known_at: Option<CommitSeq>,
+    signatures: Option<&dyn fa_policy::SignatureVerifier>,
+) -> Result<(PeriodVerification, policy::ApprovalsJudged), KernelError> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let known_at = known_at.unwrap_or(db.frontier()?);
@@ -2698,10 +2743,12 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
         }
     }
     let steward = policy::steward()?;
-    // The reopens that name a case, and when each case took each state: the
-    // case behind a reopen is judged once every record has been read.
-    let mut case_reopens: Vec<(CommitSeq, VId, String, VId)> = Vec::new();
+    // Every transition with what it was taken on, when each case took each
+    // state, and who prepared its entries: a transition's case and, when
+    // asked, its approvals are judged once every record has been read.
+    let mut recorded: Vec<RecordedTransition> = Vec::new();
     let mut case_steps: BTreeMap<(VId, u8), CommitSeq> = BTreeMap::new();
+    let mut case_preparers: BTreeMap<VId, BTreeSet<VId>> = BTreeMap::new();
     let mut transitions_checked: usize = 0;
     let mut transitions_by_period: BTreeMap<
         String,
@@ -2810,12 +2857,7 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                         let bound = transition(f, reopen) == Ok(t)
                             && case_reopen_rule(steward, f, reopen).is_some();
                         match case_ref {
-                            Some(case) if bound => case_reopens.push((
-                                row.created_at,
-                                row.vid,
-                                period_ref.code.clone(),
-                                *case,
-                            )),
+                            Some(_) if bound => {}
                             Some(case) => drift.push(format!(
                                 "period transition entry {:032x} takes `{}` {} -> {} under case {:032x}, and only a Closed or Locked period reopens under a case",
                                 row.vid.0,
@@ -2831,6 +2873,26 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                                 f.name()
                             )),
                             None => {}
+                        }
+                        // Without its case nothing says who may not approve a
+                        // reopen, and an illegal step has no rule: both are
+                        // drift already.
+                        let case = case_ref.filter(|_| bound);
+                        if case.is_some() == bound
+                            && let Some(step) = step_between(f, t)
+                        {
+                            recorded.push(RecordedTransition {
+                                recorded_at: row.created_at,
+                                entry: row.vid,
+                                code: period_ref.code.clone(),
+                                from: f,
+                                to: t,
+                                step,
+                                case,
+                                preparer: entry.proposal.principal_ref,
+                                approvals: entry.approvals.clone(),
+                                proposal_digest: entry.proposal.proposal_digest()?,
+                            });
                         }
                         transitions_by_period
                             .entry(period_ref.code.clone())
@@ -2855,23 +2917,84 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                 if entry.proposal.class == EntryClass::CASE_CONTROL =>
             {
                 case_steps.insert((*object_ref, *to), row.created_at);
+                match crate::case::approved_preparers(&entry) {
+                    // A second record can only add someone who may not
+                    // approve, never clear the first one's preparers.
+                    Ok(Some(preparers)) => case_preparers
+                        .entry(*object_ref)
+                        .or_default()
+                        .extend(preparers),
+                    Err(error) if signatures.is_some() => drift.push(format!(
+                        "case record {:032x} approves a manifest that cannot be read: {error}",
+                        row.vid.0
+                    )),
+                    // The projections do not depend on who prepared a case.
+                    Ok(None) | Err(_) => {}
+                }
             }
             _ => {}
         }
     }
-    for (reopened_at, entry, code, case) in case_reopens {
-        if let Some(why) = crate::case::reopening_drift(
-            rows.iter().find(|row| row.vid == case),
-            case,
-            &code,
-            |state| case_steps.get(&(case, state.tag())).copied(),
-            reopened_at,
-        ) {
+    let mut approvals = policy::ApprovalsJudged::default();
+    for taken in &recorded {
+        if let Some(case) = taken.case
+            && let Some(why) = crate::case::reopening_drift(
+                rows.iter().find(|row| row.vid == case),
+                case,
+                &taken.code,
+                |state| case_steps.get(&(case, state.tag())).copied(),
+                taken.recorded_at,
+            )
+        {
+            // Another case's preparers would decide nothing.
             drift.push(format!(
-                "period transition entry {:032x} reopens `{code}` under case {:032x}, {why}",
-                entry.0, case.0
+                "period transition entry {:032x} reopens `{}` under case {:032x}, {why}",
+                taken.entry.0, taken.code, case.0
             ));
+            continue;
         }
+        let Some(signatures) = signatures else {
+            continue;
+        };
+        let key = fa_policy::sod::control_key(
+            "PeriodControl",
+            Some(taken.from),
+            transition_name(taken.step),
+        );
+        let judged = policy::judge_recorded_approvals(
+            db,
+            book,
+            &policy::RecordedApprovals {
+                recorded_at: taken.recorded_at,
+                preparer: taken.preparer,
+                approvals: &taken.approvals,
+                proposal_digest: &taken.proposal_digest,
+                key: &key,
+                case_preparers: taken.case.and_then(|case| case_preparers.get(&case)),
+            },
+            known_at,
+            signatures,
+        );
+        let why = match judged {
+            Ok(Ok(judged)) => {
+                approvals.checked += judged.checked;
+                approvals.unsigned += judged.unsigned;
+                approvals.unissued += judged.unissued;
+                continue;
+            }
+            Ok(Err(refusal)) => refusal.message,
+            Err(KernelError::Corrupt(what)) => what,
+            Err(error @ KernelError::Model(_)) => error.to_string(),
+            Err(error) => return Err(error),
+        };
+        approvals.checked += taken.approvals.len();
+        drift.push(format!(
+            "period transition entry {:032x} takes `{}` {} -> {}, and the approvals recorded with it do not authorize that: {why}",
+            taken.entry.0,
+            taken.code,
+            taken.from.name(),
+            taken.to.name()
+        ));
     }
 
     let mut period_rows: BTreeMap<String, &fgdb::VertexRow> = BTreeMap::new();
@@ -3136,7 +3259,7 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                     refolded_state.name()
                 ));
             }
-            if !is_legal_step(*from_state, *to_state) {
+            if step_between(*from_state, *to_state).is_none() {
                 note_drift(format!(
                     "period `{code}` transition {:032x} at sequence {} takes illegal step {} -> {}",
                     evid.0,
@@ -3192,12 +3315,13 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
         ))
     });
 
-    Ok(PeriodVerification {
+    let periods = PeriodVerification {
         known_at,
         periods_checked: checks.len(),
         legacy_periods,
         transitions_checked,
         periods: checks,
         drift,
-    })
+    };
+    Ok((periods, approvals))
 }

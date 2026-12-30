@@ -327,9 +327,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Verify native Entry integrity and period projections at one captured
-    /// prefix, loading complete retained history under current read authority.
-    /// No journal commit or projection repair is performed.
+    /// Verify native Entry integrity, period projections and the approvals
+    /// recorded with each transition at one captured prefix, loading complete
+    /// retained history under current read authority. No journal commit or
+    /// projection repair is performed.
     pub async fn verify_periods_with_history(
         &mut self,
         cx: &PurposeContexts,
@@ -344,6 +345,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             principal,
             capability,
             known_at,
+            &crate::book::PRINCIPAL_SIGNATURES,
         )
         .await?)
     }

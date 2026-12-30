@@ -3099,6 +3099,328 @@ fn period_state_mirror_refolds_from_journaled_period_control_transitions() {
     }
 }
 
+/// A harness whose April was opened and then took `last`.
+fn april_after(last: PeriodTransition) -> Harness {
+    let mut h = harness();
+    let april = h.april.clone();
+    h.transition(&april, PeriodTransition::Open, b"apr-open")
+        .unwrap();
+    h.transition(&april, last, b"apr-last").unwrap();
+    h
+}
+
+/// Write a key record past the kernel: the last one `holder` registered, as
+/// `edit` changes it.
+fn plant_key(
+    h: &mut Harness,
+    holder: VId,
+    edit: impl FnOnce(&mut fa_journal::principal_key::PrincipalKey),
+) {
+    use fa_journal::principal_key::{
+        SCHEMA_CHANGE_PRINCIPAL_KEY, principal_key_vid, read_principal_keys,
+    };
+    let held = read_principal_keys(&h.db, &h.book, holder)
+        .unwrap()
+        .pop()
+        .expect("the holder's key");
+    let (record, _) = read_entry(&h.db, held.control_entry).unwrap().unwrap();
+    let mut key = held.key;
+    edit(&mut key);
+    let mut proposal = record.proposal;
+    proposal.principal_ref = key.principal;
+    proposal.idempotency_key = b"planted-key".to_vec();
+    proposal.control = Some(ControlPayload::SchemaChange {
+        kind: SCHEMA_CHANGE_PRINCIPAL_KEY,
+        canonical_bytes: key.canonical_bytes().unwrap(),
+    });
+    let planted = proposal.seal(Vec::new(), None).unwrap();
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        principal_key_vid(h.book.book_id, key.principal, key.generation),
+        vec![label::ENTRY],
+        fa_model::entry_mirrors(&planted).unwrap(),
+    );
+    h.write_raw(batch);
+}
+
+/// The verifier finds exactly one thing wrong: what `entry` did to April was
+/// not authorized by its approvals, because of `reason`. The projections are
+/// right all the same, so a read that only needs them goes on.
+fn assert_unauthorized(h: &Harness, entry: VId, step: &str, reason: &str, fault: &str) {
+    let projections = verify_periods(&h.db, &h.book, None).unwrap();
+    assert!(projections.is_green(), "{fault}: {:?}", projections.drift);
+    let drift = periods_and_approvals(h, None).0.drift;
+    let finding = format!(
+        "period transition entry {:032x} takes `{}` {step}, and the approvals recorded with it do not authorize that: ",
+        entry.0, h.april
+    );
+    assert!(
+        drift.len() == 1 && drift[0].starts_with(&finding) && drift[0].contains(reason),
+        "{fault}: {drift:#?}"
+    );
+}
+
+/// The verifier judges a lock's approvals as its commit does (fa-ifea): a
+/// lock written past the kernel is drift that says why, whatever stands in
+/// its approval's place, and the book before it stays green.
+#[test]
+fn verify_periods_reads_the_approvals_of_a_lock() {
+    use fa_model::ApprovalRef;
+    type Cite = fn(&mut Harness, [u8; 32]) -> Vec<ApprovalRef>;
+    const STEP: &str = "Closed -> Locked";
+
+    // A lawful lock is green, and stays so when its approver later takes a new
+    // key or loses the capability. The fixture's capabilities are built into
+    // the program, so the journal does not hold the one behind the approval.
+    let mut h = april_after(PeriodTransition::Close);
+    let april = h.april.clone();
+    h.transition(&april, PeriodTransition::Lock, b"lock")
+        .unwrap();
+    let judged = ApprovalsJudged {
+        checked: 1,
+        unsigned: 0,
+        unissued: 1,
+    };
+    for later in ["nothing", "a new key", "a revoked capability"] {
+        match later {
+            "a new key" => {
+                let ctx = h.ctx();
+                let rotation =
+                    signed_approval::register_key(&mut h.db, &ctx, &h.book, APPROVER, [77; 32]);
+                h.runtime.block_on(rotation).unwrap().unwrap();
+            }
+            "a revoked capability" => {
+                h.revoke(&Capability::embedded(APPROVER, &["approve"]).unwrap(), 1);
+            }
+            _ => {}
+        }
+        let (lawful, approvals) = periods_and_approvals(&h, None);
+        assert!(lawful.is_green(), "{later}: {:?}", lawful.drift);
+        assert_eq!(approvals, judged, "{later}");
+    }
+
+    let faults: [(&str, Cite, &str); 9] = [
+        (
+            "no approval",
+            |_, _| Vec::new(),
+            "requires 1 approval(s); 0 valid approval(s) supplied",
+        ),
+        (
+            "an approval of another proposal",
+            |h, _| vec![h.approve_digest(APPROVER, [11; 32]).unwrap()],
+            "approval 0 binds a different proposal digest",
+        ),
+        (
+            "the same, cited as this one's",
+            |h, digest| {
+                vec![ApprovalRef {
+                    approved_digest: digest,
+                    ..h.approve_digest(APPROVER, [11; 32]).unwrap()
+                }]
+            },
+            "approval 0 binds a different proposal digest",
+        ),
+        (
+            "an approval nobody recorded",
+            |_, digest| {
+                vec![ApprovalRef {
+                    approval_vid: VId(0x51),
+                    approved_digest: digest,
+                }]
+            },
+            "which is not a recorded approval of this book",
+        ),
+        (
+            "a signature nobody gave",
+            |h, digest| {
+                // Approving something else registers the approver's key.
+                h.approve_digest(APPROVER, [11; 32]).unwrap();
+                vec![h.forged_approval(APPROVER, digest)]
+            },
+            "the signature is not the current key's signature of this approval's digest",
+        ),
+        (
+            "no signature, from an approver with a key",
+            |h, digest| {
+                h.approve_digest(APPROVER, [11; 32]).unwrap();
+                vec![h.historical_approval(APPROVER, digest)]
+            },
+            "has a registered signing key, so its approval must be signed",
+        ),
+        (
+            "a signature by a key the approver never endorsed",
+            |h, digest| {
+                h.approve_digest(APPROVER, [11; 32]).unwrap();
+                plant_key(h, APPROVER, |key| {
+                    key.generation = 1;
+                    key.public_key = [66; 32];
+                    key.possession =
+                        signed_approval::fixture_signature(&key.public_key, &key.message());
+                    key.endorsement = Some([0; 64]);
+                });
+                vec![h.approve_digest(APPROVER, digest).unwrap()]
+            },
+            "the endorsement is not the current key's signature",
+        ),
+        (
+            "the preparer's own approval",
+            |h, digest| vec![h.approve_digest(PRINCIPAL, digest).unwrap()],
+            "prepared this entry and cannot approve it",
+        ),
+        (
+            "an approver with the preparer's key",
+            |h, digest| {
+                let approval = h.approve_digest(APPROVER, digest).unwrap();
+                plant_key(h, APPROVER, |key| key.principal = PRINCIPAL);
+                vec![approval]
+            },
+            "has registered the same signing key as principal",
+        ),
+    ];
+    for (fault, cite, reason) in faults {
+        let mut h = april_after(PeriodTransition::Close);
+        let april = h.april.clone();
+        let before = h.db.frontier().unwrap();
+        let entry = write_transition_citing(
+            &mut h,
+            &april,
+            PeriodTransition::Lock,
+            b"forged",
+            None,
+            cite,
+        );
+        assert_unauthorized(&h, entry, STEP, reason, fault);
+        let (prefix, _) = periods_and_approvals(&h, Some(before));
+        assert!(prefix.is_green(), "{fault}: {:?}", prefix.drift);
+    }
+
+    // An approval recorded after the lock was not there to authorize it.
+    let mut h = april_after(PeriodTransition::Close);
+    let april = h.april.clone();
+    let mut wanted = [0; 32];
+    let entry = write_transition_citing(
+        &mut h,
+        &april,
+        PeriodTransition::Lock,
+        b"forged",
+        None,
+        |h, digest| {
+            wanted = digest;
+            let epoch = fa_journal::policy::security_policy_epoch(&h.db).unwrap();
+            vec![ApprovalRef {
+                approval_vid: fa_journal::policy::approval_vid(
+                    h.book.book_id,
+                    APPROVER,
+                    &digest,
+                    epoch,
+                ),
+                approved_digest: digest,
+            }]
+        },
+    );
+    let late = h.approve_digest(APPROVER, wanted).unwrap();
+    let (locked, _) = read_entry(&h.db, entry).unwrap().unwrap();
+    assert_eq!(locked.approvals, [late]);
+    let reason = "which is not a recorded approval of this book";
+    assert_unauthorized(&h, entry, STEP, reason, "an approval recorded later");
+
+    // Books hold unsigned approvals from before their approver had a key: one
+    // is counted, and no fault of the lock, also when the key came before it.
+    let mut h = april_after(PeriodTransition::Close);
+    let april = h.april.clone();
+    write_transition_citing(
+        &mut h,
+        &april,
+        PeriodTransition::Lock,
+        b"unsigned",
+        None,
+        |h, digest| {
+            let approval = h.historical_approval(APPROVER, digest);
+            h.approve_digest(APPROVER, [11; 32]).unwrap();
+            vec![approval]
+        },
+    );
+    let (old, approvals) = periods_and_approvals(&h, None);
+    assert!(old.is_green(), "{:?}", old.drift);
+    let unsigned = 1;
+    assert_eq!(approvals, ApprovalsJudged { unsigned, ..judged });
+}
+
+/// The same for a reopen, and an approval that was rewritten or removed after
+/// the reopen it authorized no longer shows that anyone approved.
+#[test]
+fn verify_periods_reads_the_approvals_of_a_reopen() {
+    const TO_OPEN: PeriodTransition = PeriodTransition::Reopen {
+        to: PeriodState::Open,
+    };
+    const STEP: &str = "SoftClosed -> Open";
+
+    let mut h = april_after(PeriodTransition::SoftClose);
+    let april = h.april.clone();
+    let entry = write_transition_raw(&mut h, &april, TO_OPEN, b"forged", None);
+    let reason = "requires 1 approval(s); 0 valid approval(s) supplied";
+    assert_unauthorized(&h, entry, STEP, reason, "no approval");
+
+    let mut h = april_after(PeriodTransition::SoftClose);
+    let april = h.april.clone();
+    let entry = write_transition_citing(&mut h, &april, TO_OPEN, b"forged", None, |h, digest| {
+        vec![h.approve_digest(APPROVER, digest).unwrap(); 2]
+    });
+    let reason = "approves more than once";
+    assert_unauthorized(&h, entry, STEP, reason, "one approval cited twice");
+
+    for (fault, reason) in [
+        ("rewritten", "is not its immutable creation record"),
+        ("removed", "which is not a recorded approval of this book"),
+    ] {
+        let mut h = april_after(PeriodTransition::SoftClose);
+        let april = h.april.clone();
+        let reopened = h.transition(&april, TO_OPEN, b"reopen").unwrap();
+        let (entry, _) = read_entry(&h.db, reopened.control_entry).unwrap().unwrap();
+        let approval = entry.approvals[0].approval_vid;
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        if fault == "removed" {
+            batch.delete_vertex(approval);
+        } else {
+            batch.set_vertex_property(
+                approval,
+                property::FA_DIGEST,
+                Some(CanonicalScalar::bytes(vec![9; 32]).unwrap()),
+            );
+        }
+        h.write_raw(batch);
+        assert_unauthorized(&h, reopened.control_entry, STEP, reason, fault);
+        let (prefix, approvals) = periods_and_approvals(&h, Some(reopened.recorded_at));
+        assert!(prefix.is_green(), "{fault}: {:?}", prefix.drift);
+        assert_eq!(approvals.checked, 1, "{fault}");
+    }
+}
+
+/// A period control does not record the profile its preparer acted under, so
+/// the verifier judges its approvals without it. That is only right while no
+/// period rule asks for more, or for someone else, when an agent prepared it.
+#[test]
+fn no_period_rule_depends_on_the_preparers_profile() {
+    let steward = fa_journal::policy::steward().unwrap();
+    let mut rules = 0;
+    for rule in steward
+        .sod
+        .rules
+        .iter()
+        .filter(|rule| rule.key.class == "PeriodControl")
+    {
+        let asks = &rule.requirement;
+        assert_eq!(asks.approver_profiles, ["Human"], "{}", rule.name);
+        assert!(
+            asks.agent_prepared_human_approvers <= asks.approvers,
+            "{}",
+            rule.name
+        );
+        rules += 1;
+    }
+    assert_eq!(rules, 8, "every legal period transition has its own rule");
+}
+
 #[test]
 fn period_verification_detects_planted_state_and_topology_drift_without_mutation() {
     for plant in [

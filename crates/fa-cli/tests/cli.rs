@@ -256,6 +256,10 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     );
     let verified = doc(&ok(&["verify", "periods"]));
     assert_eq!(int(&verified, "transitions_checked"), Some(4));
+    assert_eq!(int(&verified, "approvals_checked"), Some(1));
+    assert_eq!(int(&verified, "unsigned_approvals"), Some(0));
+    // `--as` acts under a capability of the program's own, never journaled.
+    assert_eq!(int(&verified, "unissued_approvals"), Some(1));
     let checked_period = arr(&verified, "periods")
         .iter()
         .find(|p| text(p, "code") == period)

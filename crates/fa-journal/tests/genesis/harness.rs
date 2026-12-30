@@ -773,6 +773,36 @@ impl Harness {
         approver: VId,
         digest: [u8; 32],
     ) -> fa_model::ApprovalRef {
+        self.raw_approval(approver, digest, None)
+    }
+
+    /// An approval written past the kernel. It names the key `approver`
+    /// registered and carries a signature that key never gave.
+    pub(crate) fn forged_approval(
+        &mut self,
+        approver: VId,
+        digest: [u8; 32],
+    ) -> fa_model::ApprovalRef {
+        let held = fa_journal::principal_key::read_principal_keys(&self.db, &self.book, approver)
+            .unwrap()
+            .pop()
+            .expect("a registered key")
+            .key;
+        let forged = fa_journal::principal_key::PrincipalSignature {
+            scheme: fa_journal::principal_key::SCHEME_ED25519,
+            generation: held.generation,
+            key_id: held.key_id(),
+            bytes: [0; 64],
+        };
+        self.raw_approval(approver, digest, Some(&forged))
+    }
+
+    fn raw_approval(
+        &mut self,
+        approver: VId,
+        digest: [u8; 32],
+        signature: Option<&fa_journal::principal_key::PrincipalSignature>,
+    ) -> fa_model::ApprovalRef {
         let epoch = fa_journal::policy::security_policy_epoch(&self.db).unwrap();
         let approval = fa_journal::principal_key::Approval::by(
             &Capability::embedded(approver, &["approve"]).expect("approve"),
@@ -788,7 +818,7 @@ impl Harness {
         let mut props = vec![
             (
                 property::FA_PAYLOAD,
-                CanonicalScalar::bytes(approval.record_bytes(None).unwrap()).unwrap(),
+                CanonicalScalar::bytes(approval.record_bytes(signature).unwrap()).unwrap(),
             ),
             (
                 property::FA_DIGEST,
@@ -2162,6 +2192,15 @@ pub(crate) fn write_legacy_period_bootstrap(
     (sequence, periods)
 }
 
+/// What `fa verify periods` finds, with the fixture keys' signature check.
+pub(crate) fn periods_and_approvals(
+    h: &Harness,
+    known_at: Option<fgdb_types::CommitSeq>,
+) -> (PeriodVerification, ApprovalsJudged) {
+    let signatures = &signed_approval::FixtureVerifier;
+    verify_periods_and_approvals(&h.db, &h.book, known_at, signatures).unwrap()
+}
+
 /// The original dedicated control writer, before common outcome claims.
 pub(crate) fn write_legacy_transition(
     h: &mut Harness,
@@ -2180,6 +2219,19 @@ pub(crate) fn write_transition_raw(
     transition: PeriodTransition,
     key: &[u8],
     case: Option<VId>,
+) -> VId {
+    write_transition_citing(h, code, transition, key, case, |_, _| Vec::new())
+}
+
+/// [`write_transition_raw`] citing the approvals `cite` returns for the
+/// transition's proposal digest, whatever they are worth.
+pub(crate) fn write_transition_citing(
+    h: &mut Harness,
+    code: &str,
+    transition: PeriodTransition,
+    key: &[u8],
+    case: Option<VId>,
+    cite: impl FnOnce(&mut Harness, [u8; 32]) -> Vec<fa_model::ApprovalRef>,
 ) -> VId {
     let period = fa_journal::policy::calendar_period(&h.book, code).unwrap();
     let pvid = period_vid(&h.book.calendar.id, code);
@@ -2206,7 +2258,8 @@ pub(crate) fn write_transition_raw(
     if let Some(ControlPayload::PeriodTransition { case_ref, .. }) = &mut proposal.control {
         *case_ref = case;
     }
-    let entry = proposal.seal(Vec::new(), None).unwrap();
+    let approvals = cite(h, proposal.proposal_digest().unwrap());
+    let entry = proposal.seal(approvals, None).unwrap();
     let vid = entry_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
     let mut batch = fgdb::WriteBatch::new(relation::IN_PERIOD);
     batch.create_vertex(
