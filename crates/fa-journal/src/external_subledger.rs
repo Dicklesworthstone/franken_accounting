@@ -38,6 +38,7 @@ use fgdb_delta_types::PropertyKeyId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::attestation::{AttestationClaim, Review, Subject, review_vid, verify_attestation_row};
+use crate::entry_storage::JournalRead;
 use crate::evidence::{DocumentRecord, doc_commit, document_oid, document_vid, verify_row};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
@@ -757,23 +758,15 @@ fn derive_batch_identity(book: Id128, feed: &str, batch_key: &str) -> VId {
 
 /// Verify the exact projection population as well as each summary. Used by
 /// projection verification so an orphan or deleted identity cannot disappear.
-pub fn verify_all_at<V: Vfs + Clone>(
+/// The drift comes with deterministic counts of the actual identity and
+/// review-lineage lookups. The journal's VId-ordered rows are searched in
+/// place; no second population is read.
+pub fn verify_all_in<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
-    at: CommitSeq,
-) -> Result<Vec<String>, KernelError> {
-    verify_all_at_with_work(db, book, at).map(|(drift, _)| drift)
-}
-
-/// [`verify_all_at`] with deterministic counts of the actual identity and
-/// review-lineage lookups. VId-ordered selected rows are searched in place;
-/// no second population or decoded-payload index is retained.
-pub fn verify_all_at_with_work<V: Vfs + Clone>(
-    db: &Database<V>,
-    book: &BookContext,
-    at: CommitSeq,
+    journal: &JournalRead,
 ) -> Result<(Vec<String>, ExternalSubledgerVerificationWork), KernelError> {
-    let rows = crate::op_witness::vertices_at(db, at)?;
+    let (at, rows) = (journal.at(), journal.rows());
     let mut work = ExternalSubledgerVerificationWork {
         vertex_rows_selected: rows.len(),
         ..ExternalSubledgerVerificationWork::default()
@@ -781,7 +774,7 @@ pub fn verify_all_at_with_work<V: Vfs + Clone>(
     let mut expected = BTreeSet::new();
     let mut drift = Vec::new();
     for row in rows.iter().filter(|row| row.labels.contains(&label::ENTRY)) {
-        let entry = match crate::entry_storage::decode_at(db, row, at) {
+        let entry = match journal.entry(db, row) {
             Ok(entry) => entry,
             Err(error) => {
                 drift.push(format!(
@@ -807,7 +800,7 @@ pub fn verify_all_at_with_work<V: Vfs + Clone>(
                         batch.feed, batch.batch_key
                     ));
                 }
-                match identity_row(&rows, batch.identity(), &mut work) {
+                match identity_row(rows, batch.identity(), &mut work) {
                     Some(stored)
                         if stored.labels == vec![label::EXTERNAL_SUBLEDGER_BATCH]
                             && stored.created_at == row.created_at

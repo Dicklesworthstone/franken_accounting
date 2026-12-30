@@ -19,6 +19,7 @@ use fgdb::{Database, WriteBatch};
 use fgdb_delta_types::{PropertyKeyId, RelationId};
 use fgdb_types::{CanonicalScalar, CommitSeq, EId, VId};
 
+use crate::entry_storage::JournalRead;
 use crate::genesis::BookContext;
 use crate::refusal::KernelError;
 use crate::rows::{edge_id, leg_vid, mantissa_scalar, prop, same_props};
@@ -196,7 +197,18 @@ pub fn verify_projections<V: asupersync::fs::Vfs + Clone>(
     known_at: Option<CommitSeq>,
 ) -> Result<ProjectionVerification, KernelError> {
     let known_at = known_at.unwrap_or(db.frontier()?);
-    let rows = crate::op_witness::vertices_at(db, known_at)?;
+    verify_projections_in(db, book, &JournalRead::decoded_at(db, known_at)?)
+}
+
+/// [`verify_projections`] over a journal that its caller has read and goes on
+/// to check in other ways.
+pub fn verify_projections_in<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    journal: &JournalRead,
+) -> Result<ProjectionVerification, KernelError> {
+    let known_at = journal.at();
+    let rows = journal.rows();
     let stored_edges = crate::op_witness::edges_at(db, known_at)?;
     let vertices: BTreeMap<_, _> = rows.iter().map(|row| (row.vid, row)).collect();
     let mut expected_legs = BTreeSet::new();
@@ -210,7 +222,7 @@ pub fn verify_projections<V: asupersync::fs::Vfs + Clone>(
     };
     for row in rows.iter().filter(|row| row.labels.contains(&label::ENTRY)) {
         report.entries_checked += 1;
-        let entry = match crate::entry_storage::decode_at(db, row, known_at) {
+        let entry = match journal.entry(db, row) {
             Ok(entry) => entry,
             Err(error) => {
                 report.drift.push(format!(
@@ -397,16 +409,17 @@ pub fn verify_projections<V: asupersync::fs::Vfs + Clone>(
     }
     report
         .drift
-        .extend(crate::external_subledger::verify_all_at(
-            db, book, known_at,
-        )?);
+        .extend(crate::external_subledger::verify_all_in(db, book, journal)?.0);
+    report.drift.extend(crate::import::bank::verify_all_in(
+        db,
+        book,
+        journal,
+        &stored_edges,
+    )?);
     report
         .drift
-        .extend(crate::import::bank::verify_all_at(db, book, known_at)?);
-    report
-        .drift
-        .extend(crate::outcome::verify_refusal_outcomes_at(
-            db, book, known_at,
+        .extend(crate::outcome::verify_refusal_outcomes_in(
+            db, book, journal,
         )?);
     report.drift.sort();
     Ok(report)

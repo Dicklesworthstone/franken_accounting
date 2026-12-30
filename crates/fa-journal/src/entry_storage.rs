@@ -6,6 +6,9 @@
 //! Fragments have their own label, so they can never appear as journal Entries.
 //! Callers authorize the root and selector before invoking these readers.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use asupersync::fs::Vfs;
 use fa_model::symbols::{label, property};
 use fa_model::{Entry, Id128, entry_mirrors};
@@ -121,6 +124,66 @@ pub fn decode_staged<V: Vfs + Clone>(
     row: &VertexRow,
 ) -> Result<Entry, KernelError> {
     decoded(row, &payload_staged(txn, db, row)?)
+}
+
+/// Every vertex visible at one recorded sequence, read once for checks that
+/// each need the whole journal (fa-1tod). Callers admit that read first.
+pub struct JournalRead {
+    at: CommitSeq,
+    rows: Vec<VertexRow>,
+    entries: BTreeMap<VId, Entry>,
+}
+
+impl JournalRead {
+    /// The rows alone. [`Self::entry`] decodes an entry each time it is asked
+    /// for one, and nothing keeps it.
+    pub fn rows_at<V: Vfs + Clone>(db: &Database<V>, at: CommitSeq) -> Result<Self, KernelError> {
+        Ok(Self {
+            at,
+            rows: crate::op_witness::vertices_at(db, at)?,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// The rows, and every entry among them decoded once and kept.
+    pub fn decoded_at<V: Vfs + Clone>(
+        db: &Database<V>,
+        at: CommitSeq,
+    ) -> Result<Self, KernelError> {
+        let mut read = Self::rows_at(db, at)?;
+        read.entries = read
+            .rows
+            .iter()
+            .filter(|row| row.labels.contains(&label::ENTRY))
+            .filter_map(|row| Some((row.vid, decode_at(db, row, at).ok()?)))
+            .collect();
+        Ok(read)
+    }
+
+    #[must_use]
+    pub fn at(&self) -> CommitSeq {
+        self.at
+    }
+
+    /// In ascending vertex order, as the store returns them.
+    #[must_use]
+    pub fn rows(&self) -> &[VertexRow] {
+        &self.rows
+    }
+
+    /// The entry of one of these rows, from the database they were read from.
+    /// An entry that could not be decoded is tried again here, so that every
+    /// check meets the error itself and reports it in its own words.
+    pub fn entry<V: Vfs + Clone>(
+        &self,
+        db: &Database<V>,
+        row: &VertexRow,
+    ) -> Result<Cow<'_, Entry>, KernelError> {
+        match self.entries.get(&row.vid) {
+            Some(entry) => Ok(Cow::Borrowed(entry)),
+            None => decode_at(db, row, self.at).map(Cow::Owned),
+        }
+    }
 }
 
 /// Current storage representation; callers still publish the root and

@@ -612,26 +612,26 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
     }
 }
 
-/// Verify every durable refusal `IntentOutcome` vertex visible at `known_at`.
+/// Verify every durable refusal `IntentOutcome` vertex in `journal`.
 /// Called from [`crate::projections::verify_projections`] so `fa verify book`
 /// and `fa verify projections` detect tampered, rewritten, foreign-book, or
 /// non-durable refusal records.
-pub(crate) fn verify_refusal_outcomes_at<V: Vfs + Clone>(
+pub(crate) fn verify_refusal_outcomes_in<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
-    known_at: CommitSeq,
+    journal: &crate::entry_storage::JournalRead,
 ) -> Result<Vec<String>, KernelError> {
     let mut drift = Vec::new();
-    for row in crate::op_witness::vertices_at(db, known_at)? {
-        if !is_refusal_claim(&row) {
+    for row in journal.rows() {
+        if !is_refusal_claim(row) {
             continue;
         }
         let desc = format!("refusal outcome {:032x}", row.vid.0);
-        if !original(db, &row)? {
+        if !original(db, row)? {
             drift.push(format!("{desc}: not its immutable original birth"));
             continue;
         }
-        match refusal_claim_of(db, &row, known_at) {
+        match refusal_claim_of(db, row, journal.at()) {
             Ok(claim) => {
                 if claim.book != book.book_id {
                     drift.push(format!("{desc}: belongs to another book"));

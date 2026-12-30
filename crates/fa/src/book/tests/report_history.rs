@@ -325,6 +325,79 @@ fn an_open_book_decodes_an_entry_once_for_the_duplicate_check() {
     assert!(search(&book, &again).0.is_empty());
 }
 
+/// How many more entries `read` decodes once three more are posted.
+fn decodes_for_three_more_entries(read: impl Fn(&Book)) -> u64 {
+    let (mut book, usd, day, _) = certified_fixture();
+    let decoded = |book: &Book| {
+        let census = fa_journal::op_witness::begin();
+        read(book);
+        census.finish().rows_hashed
+    };
+    let before = decoded(&book);
+    for key in [b"further-1", b"further-2", b"further-3"] {
+        post_rent(&mut book, usd, VId(1), day, key, 150_000)
+            .unwrap()
+            .unwrap();
+    }
+    decoded(&book) - before
+}
+
+/// The five parts of the check share one read (fa-1tod).
+#[test]
+fn verifying_projections_reads_the_journal_once() {
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let decoded = decodes_for_three_more_entries(|book| {
+        let checked = book.verify_projections(&reader, None).unwrap().unwrap();
+        assert!(checked.is_green(), "{:?}", checked.drift);
+    });
+    assert_eq!(decoded, 3);
+}
+
+/// `fa triage` asks for this number each time (fa-1tod). That imports are
+/// still counted is `fa-cli`'s triage test.
+#[test]
+fn unmatched_bank_lines_decode_only_import_records() {
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let decoded = decodes_for_three_more_entries(|book| {
+        let counted = book.unmatched_bank_lines(&reader).unwrap().unwrap();
+        assert_eq!(counted, (0, None));
+    });
+    assert_eq!(decoded, 0);
+}
+
+/// Sharing one read hides no damage: each part that needs the entry still
+/// says so in its own words, and the prefix before the damage stays green.
+#[test]
+fn every_part_of_the_projection_check_names_a_damaged_entry() {
+    let (mut book, _, _, rent) = certified_fixture();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let intact = book_head(&book);
+    let mut damage = fgdb::WriteBatch::new(fa_model::symbols::relation::HAS_LEG);
+    damage.set_vertex_property(
+        rent,
+        fa_model::symbols::property::FA_PAYLOAD,
+        Some(fgdb_types::CanonicalScalar::bytes(b"not an entry".to_vec()).unwrap()),
+    );
+    let contexts = book.purposes();
+    with_store!(&mut book.store, core => {
+        book.runtime.block_on(core.db.write(&contexts.commit(), damage))
+    })
+    .unwrap();
+
+    let found = book.verify_projections(&reader, None).unwrap().unwrap();
+    for said in [
+        format!("entry {:032x}: cannot verify projections without", rent.0),
+        format!("entry {:032x}: cannot verify external feed", rent.0),
+        "statement definitions: ".to_owned(),
+        "cash-flow policies: ".to_owned(),
+    ] {
+        let lines = found.drift.iter().filter(|line| line.starts_with(&said));
+        assert_eq!(lines.count(), 1, "{said}: {:?}", found.drift);
+    }
+    let before = book.verify_projections(&reader, Some(intact));
+    assert!(before.unwrap().unwrap().is_green());
+}
+
 fn open_item_work(
     book: &Book,
 ) -> (

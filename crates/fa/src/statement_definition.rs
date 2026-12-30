@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use asupersync::fs::Vfs;
+use fa_journal::entry_storage::JournalRead;
 use fa_journal::object::{self, ObjectKind};
 use fa_journal::outcome::{self, STATEMENT_ACTIVATION_REASON};
 use fa_journal::rows::{book_root, bytes, prop, scalar_bytes};
@@ -502,13 +503,22 @@ fn history<V: Vfs + Clone>(
     if at > db.frontier().map_err(KernelError::from)? {
         return Err(corrupt("selected recorded sequence is beyond the book head").into());
     }
+    history_in(db, cx, book, &JournalRead::rows_at(db, at)?)
+}
+
+fn history_in<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    journal: &JournalRead,
+) -> Result<Vec<ActivatedStatementDefinition>, BookError> {
     let mut activations = Vec::new();
-    for row in fa_journal::op_witness::vertices_at(db, at).map_err(KernelError::from)? {
+    for row in journal.rows() {
         checkpoint(cx)?;
         if !row.labels.contains(&label::ENTRY) {
             continue;
         }
-        let entry = fa_journal::entry_storage::decode_at(db, &row, at)?;
+        let entry = journal.entry(db, row)?;
         if !matches!(
             &entry.proposal.control,
             Some(ControlPayload::LifecycleTransition {
@@ -518,7 +528,7 @@ fn history<V: Vfs + Clone>(
         ) {
             continue;
         }
-        activations.push(activation_of(db, cx, book, &row, &entry, at)?);
+        activations.push(activation_of(db, cx, book, row, &entry, journal.at())?);
     }
     activations.sort_by_key(|activation| (activation.recorded_at, activation.activation));
     let mut latest = std::collections::BTreeMap::<&str, (u32, DateDay)>::new();
@@ -657,14 +667,14 @@ pub fn validate_active_at<V: Vfs + Clone>(
 /// Semantic integrity checks composed into the facade's existing projection
 /// verification. Malformed retained data is drift; interruption and storage
 /// failures retain their normal error classes.
-pub fn verify_at<V: Vfs + Clone>(
+pub fn verify_in<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     book: &BookContext,
-    at: CommitSeq,
+    journal: &JournalRead,
 ) -> Result<Vec<String>, BookError> {
     let checked = (|| -> Result<Vec<String>, BookError> {
-        let activations = history(db, cx, book, at)?;
+        let activations = history_in(db, cx, book, journal)?;
         let mut drift = Vec::new();
         let mut roots = BTreeSet::new();
         for activation in activations {
@@ -679,7 +689,7 @@ pub fn verify_at<V: Vfs + Clone>(
                 &activation.definition,
                 activation.activation,
                 activation.effective_from,
-                at,
+                journal.at(),
             )? {
                 drift.push(format!(
                     "statement activation {:032x}: {}",
@@ -687,12 +697,12 @@ pub fn verify_at<V: Vfs + Clone>(
                 ));
             }
         }
-        for row in fa_journal::op_witness::vertices_at(db, at).map_err(KernelError::from)? {
+        for row in journal.rows() {
             checkpoint(cx)?;
             if !row.labels.contains(&label::STATEMENT_DEFINITION) {
                 continue;
             }
-            let digest = bytes(&row, property::FA_DIGEST, "statement storage digest")?;
+            let digest = bytes(row, property::FA_DIGEST, "statement storage digest")?;
             let digest: [u8; 32] = digest
                 .try_into()
                 .map_err(|_| corrupt("statement storage digest has the wrong length"))?;

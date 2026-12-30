@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use asupersync::fs::Vfs;
+use fa_journal::entry_storage::JournalRead;
 use fa_journal::outcome;
 use fa_journal::rows::ScalarReads as _;
 use fa_journal::{BookContext, KernelError, Refusal};
@@ -362,13 +363,22 @@ fn history<V: Vfs + Clone>(
     if at > db.frontier().map_err(KernelError::from)? {
         return Err(corrupt("selected recorded sequence is beyond the book head").into());
     }
+    history_in(db, cx, book, &JournalRead::rows_at(db, at)?)
+}
+
+fn history_in<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    journal: &JournalRead,
+) -> Result<Vec<ActivatedCashFlowPolicy>, BookError> {
     let mut activations = Vec::new();
-    for row in fa_journal::op_witness::vertices_at(db, at).map_err(KernelError::from)? {
+    for row in journal.rows() {
         checkpoint(cx)?;
         if !row.labels.contains(&label::ENTRY) {
             continue;
         }
-        let entry = fa_journal::entry_storage::decode_at(db, &row, at)?;
+        let entry = journal.entry(db, row)?;
         if (entry.proposal.class == EntryClass::POLICY_CONTROL
             && matches!(
                 &entry.proposal.control,
@@ -383,7 +393,7 @@ fn history<V: Vfs + Clone>(
                 .iter()
                 .any(|(tag, _)| *tag == fa_model::entry::CASH_FLOW_POLICY)
         {
-            activations.push(activation_of(db, cx, book, &row, &entry)?);
+            activations.push(activation_of(db, cx, book, row, &entry)?);
         }
     }
     activations.sort_by_key(|a| (a.recorded_at, a.activation));
@@ -434,13 +444,13 @@ pub fn resolve_at<V: Vfs + Clone>(
 }
 
 /// Compose immutable cash-policy law into the existing projection verifier.
-pub fn verify_at<V: Vfs + Clone>(
+pub fn verify_in<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     book: &BookContext,
-    at: CommitSeq,
+    journal: &JournalRead,
 ) -> Result<Vec<String>, BookError> {
-    match history(db, cx, book, at) {
+    match history_in(db, cx, book, journal) {
         Ok(_) => Ok(Vec::new()),
         Err(BookError::Kernel(KernelError::Corrupt(message))) => {
             Ok(vec![format!("cash-flow policies: {message}")])

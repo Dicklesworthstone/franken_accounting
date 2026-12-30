@@ -135,28 +135,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     }
 
     /// Verify the immutable leg projection at one committed prefix without writes.
+    /// All parts of the check share one read of the journal (fa-1tod).
     pub fn verify_projections(
         &self,
         cx: &PurposeContexts,
         known_at: Option<CommitSeq>,
     ) -> Result<fa_journal::ProjectionVerification, BookError> {
         self.query(cx, |db, book| {
-            let mut verification = fa_journal::verify_projections(db, book, known_at)?;
+            let at = known_at.unwrap_or(db.frontier().map_err(fa_journal::KernelError::from)?);
+            let journal = fa_journal::entry_storage::JournalRead::decoded_at(db, at)?;
+            let mut verification =
+                fa_journal::projections::verify_projections_in(db, book, &journal)?;
             verification
                 .drift
-                .extend(crate::statement_definition::verify_at(
+                .extend(crate::statement_definition::verify_in(
                     db,
                     &cx.query(),
                     book,
-                    verification.known_at,
+                    &journal,
                 )?);
             verification
                 .drift
-                .extend(crate::cash_flow_policy_activation::verify_at(
+                .extend(crate::cash_flow_policy_activation::verify_in(
                     db,
                     &cx.query(),
                     book,
-                    verification.known_at,
+                    &journal,
                 )?);
             Ok(verification)
         })

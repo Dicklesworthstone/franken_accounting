@@ -44,7 +44,7 @@ pub use rebuild::{
     OutcomeRebuild, OutcomeRebuildPreview, PreparedOutcomeRebuild, prepare_outcome_rebuild,
     publish_outcome_rebuild,
 };
-pub(crate) use refusal::verify_refusal_outcomes_at;
+pub(crate) use refusal::verify_refusal_outcomes_in;
 pub use refusal::{
     DurableRefusal, PostOutcome, post_recording_refusal, post_recording_refusal_with_crash,
     read_durable_refusal,

@@ -10,14 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_model::symbols::{label, property, relation};
-use fa_model::{Id128, Oid, Reader, Writer, domain_digest, entry_mirrors, entry_vid};
+use fa_model::{EntryClass, Id128, Oid, Reader, Writer, domain_digest, entry_mirrors, entry_vid};
 use fa_money::UnitId;
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::DateDay;
-use fgdb::{Database, VertexRow, WriteBatch, WriteTxn};
+use fgdb::{Database, EdgeRecord, VertexRow, WriteBatch, WriteTxn};
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use super::{ImportRecorded, RunReceipt, receipt_of, stored_entry, verify_receipt_in};
+use crate::entry_storage::{JournalRead, has_class_mirror};
 use crate::evidence::{Document, Storage, doc_commit, document_oid, document_vid, verify_row};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{edge_id, prop, same_props, scalar_bytes};
@@ -1230,14 +1231,15 @@ impl BankConfirmationIndex {
 }
 
 /// Verify bank import manifest, bank-line document, and `BankStatementLink`
-/// `DERIVED_FROM` projections at `at` (`fa-d22b`).
-pub(crate) fn verify_all_at<V: Vfs + Clone>(
+/// `DERIVED_FROM` projections in `journal` and the edges of the same sequence
+/// (`fa-d22b`).
+pub(crate) fn verify_all_in<V: Vfs + Clone>(
     db: &Database<V>,
     book: &crate::genesis::BookContext,
-    at: CommitSeq,
+    journal: &JournalRead,
+    stored_edges: &[EdgeRecord],
 ) -> Result<Vec<String>, KernelError> {
-    let rows = crate::op_witness::vertices_at(db, at)?;
-    let stored_edges = crate::op_witness::edges_at(db, at)?;
+    let rows = journal.rows();
     let vertices: std::collections::BTreeMap<_, _> =
         rows.iter().map(|row| (row.vid, row)).collect();
     let derived_edges: BTreeSet<(VId, VId)> = stored_edges
@@ -1255,7 +1257,7 @@ pub(crate) fn verify_all_at<V: Vfs + Clone>(
     let line_kind = kind(&policy, "Other")?;
     let mut receipts = Vec::new();
     for row in rows.iter().filter(|row| row.labels.contains(&label::ENTRY)) {
-        if let Ok(entry) = crate::entry_storage::decode_at(db, row, at)
+        if let Ok(entry) = journal.entry(db, row)
             && entry.proposal.book_id == book.book_id
             && entry.proposal.branch_id == Id128::TRUNK
             && let Some(receipt) = receipt_of(&entry, row.vid, row.created_at)
@@ -1458,7 +1460,8 @@ pub(crate) fn has_statement_of(
 
 /// Count bank statement lines across all retained `BankImportManifest`s at `at`
 /// that have no active confirmation, returning `(unmatched_lines, first_unmatched_manifest)`
-/// (`fa-g8em`).
+/// (`fa-g8em`). Only import records are decoded, chosen by their class mirror:
+/// the number is a hint for the next step, and `verify_all_in` is the check.
 pub fn unmatched_bank_lines_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: Id128,
@@ -1468,7 +1471,10 @@ pub fn unmatched_bank_lines_at<V: Vfs + Clone>(
     let workpaper_kind = kind(&policy, "Workpaper")?;
     let rows = crate::op_witness::vertices_at(db, at)?;
     let mut receipts = Vec::new();
-    for row in rows.iter().filter(|row| row.labels.contains(&label::ENTRY)) {
+    for row in rows
+        .iter()
+        .filter(|row| has_class_mirror(row, EntryClass::IMPORT_CONTROL))
+    {
         if let Ok(entry) = crate::entry_storage::decode_at(db, row, at)
             && entry.proposal.book_id == book
             && entry.proposal.branch_id == Id128::TRUNK

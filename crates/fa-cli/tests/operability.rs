@@ -784,6 +784,44 @@ fn verifying_registers_costs_no_more_after_they_are_advanced() {
     );
 }
 
+/// The commands an agent runs first and most often. Each check in them reads
+/// the journal for itself, but none of them reads it twice for one answer;
+/// only the asset tie-out authenticates the history first (fa-1tod).
+#[test]
+fn a_survey_decodes_no_entry_more_often_than_its_checks_need() {
+    const FURTHER: u64 = 3;
+    let dir = short_tmp("survey-reads");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03"]);
+    let b = book_dir.display().to_string();
+    let commands: [(&[&str], u64); 4] = [
+        (&["triage"], 7),
+        (&["next"], 7),
+        (&["doctor"], 4),
+        (&["verify", "projections"], 1),
+    ];
+    let decoded = |step: &str| {
+        commands.map(|(words, _)| {
+            let argv = [words, &["--book", &b, "--json"][..]].concat();
+            let step = format!("{step}_{}", words.join("_"));
+            run_fa(&step, &argv, true).work().unwrap().rows_hashed
+        })
+    };
+    let before = decoded("before");
+    for (number, amount) in (0..FURTHER).zip(["10.01", "10.02", "10.03"]) {
+        let step = format!("further-{number}");
+        post_two_legs(&dir, &b, &oid, &step, "2026-03-10", amount);
+    }
+    let after = decoded("after");
+    for (((words, most), before), after) in commands.iter().zip(before).zip(after) {
+        let more = after - before;
+        assert!(more >= FURTHER, "{words:?} must read the new entries");
+        assert!(
+            more <= most * FURTHER,
+            "{words:?} decoded {more} times for {FURTHER} further entries, at most {most} each"
+        );
+    }
+}
+
 /// The large books filled a build machine's /tmp (fa-y0f9).
 #[test]
 fn a_test_folder_goes_with_its_test_also_when_it_fails() {

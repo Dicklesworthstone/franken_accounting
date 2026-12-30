@@ -1,8 +1,21 @@
 use super::*;
+use fa_journal::entry_storage::JournalRead;
 use fa_journal::external_subledger::{
     EXTERNAL_SUBLEDGER_DOCUMENT_KIND, ExternalSubledgerBatch, ExternalSubledgerDetail,
-    reconcile_at, reconcile_unchanged_at, verify_all_at, verify_all_at_with_work,
+    ExternalSubledgerVerificationWork, reconcile_at, reconcile_unchanged_at, verify_all_in,
 };
+
+/// The findings and the work are the same whether the entries were decoded
+/// before the check or are decoded by it (fa-1tod).
+fn verify_feeds(
+    h: &Harness,
+    at: fgdb_types::CommitSeq,
+) -> (Vec<String>, ExternalSubledgerVerificationWork) {
+    let checked = |journal: JournalRead| verify_all_in(&h.db, &h.book, &journal).unwrap();
+    let found = checked(JournalRead::rows_at(&h.db, at).unwrap());
+    assert_eq!(checked(JournalRead::decoded_at(&h.db, at).unwrap()), found);
+    found
+}
 
 fn detail(h: &Harness, batch_key: &str) -> ExternalSubledgerBatch {
     ExternalSubledgerBatch {
@@ -88,11 +101,7 @@ fn external_feed_posts_one_summary_and_replays_its_reviewed_source() {
     assert_eq!(report.detail_rows, 3);
     assert_eq!(report.summary_legs.len(), 2);
     assert_eq!(report.review.reviewer, REVIEWER);
-    assert!(
-        verify_all_at(&h.db, &h.book, posted.recorded_at())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(verify_feeds(&h, posted.recorded_at()).0.is_empty());
     let retry = h.post(h.request(prepared, &["post"])).unwrap();
     assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
     assert_eq!(retry.entry_ref(), posted.entry_ref());
@@ -219,11 +228,7 @@ fn separately_prepared_summaries_compete_for_one_source_batch_in_both_commit_ord
                 .count(),
             1
         );
-        assert!(
-            verify_all_at(&h.db, &h.book, posted.recorded_at())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(verify_feeds(&h, posted.recorded_at()).0.is_empty());
     }
 }
 
@@ -256,7 +261,7 @@ fn external_feed_verification_uses_one_review_point_read_per_summary() {
         );
     }
     let at = h.db.frontier().unwrap();
-    let (drift, work) = verify_all_at_with_work(&h.db, &h.book, at).unwrap();
+    let (drift, work) = verify_feeds(&h, at);
     assert!(drift.is_empty(), "{drift:?}");
     assert!(work.vertex_rows_selected > 4_096);
     assert_eq!(work.review_edge_point_reads, summaries.len());
@@ -351,7 +356,7 @@ fn external_feed_history_and_dependency_refusal_order_survive_lineage_tampering(
             .message
             .contains("selected prefix lost the summary's review lineage")
     );
-    assert!(verify_all_at(&h.db, &h.book, retired).unwrap().is_empty());
+    assert!(verify_feeds(&h, retired).0.is_empty());
 
     let mut tamper = fgdb::WriteBatch::new(relation::REVIEWED_BY);
     tamper.set_vertex_property(
@@ -363,10 +368,7 @@ fn external_feed_history_and_dependency_refusal_order_survive_lineage_tampering(
     let altered_identity = h.db.frontier().unwrap();
     let missing_identity =
         "missing or altered external feed identity for external-ap/historical-lineage";
-    assert_eq!(
-        verify_all_at(&h.db, &h.book, altered_identity).unwrap(),
-        [missing_identity]
-    );
+    assert_eq!(verify_feeds(&h, altered_identity).0, [missing_identity]);
     // The immutable dependency refusal must still precede the already
     // missing review edge; indexing must not move lineage checks earlier.
     assert!(
@@ -386,7 +388,7 @@ fn external_feed_history_and_dependency_refusal_order_survive_lineage_tampering(
     );
     h.write_raw(remove);
     assert_eq!(
-        verify_all_at(&h.db, &h.book, h.db.frontier().unwrap()).unwrap(),
+        verify_feeds(&h, h.db.frontier().unwrap()).0,
         [
             missing_identity.to_string(),
             format!("orphan external feed identity {:032x}", orphan.0),
@@ -398,5 +400,5 @@ fn external_feed_history_and_dependency_refusal_order_survive_lineage_tampering(
             .unwrap(),
         report
     );
-    assert!(verify_all_at(&h.db, &h.book, original).unwrap().is_empty());
+    assert!(verify_feeds(&h, original).0.is_empty());
 }
