@@ -90,10 +90,30 @@ worktree_snap() {
   printf '%s\n%s\n' "$h" "$s"
 }
 
+# The record of the FAIL and KILLED receipts that a visit could not keep, as check.sh keeps
+# it (lost_receipts_file, fa-ep5k): visit mark, status, job, time and the writer's last
+# error, tab-separated, one line each.
+lost_file="${cm_store:+$cm_store/lost-receipts.txt}"
+
 # receipt_status: 0 a PASS receipt holds (its log is then at $log), 1 a FAIL or KILLED
-# one does, 2 there is none. The merged state is kept in status.json.
+# one does, 2 there is none. The merged state is kept in status.json. A FAIL or KILLED that
+# an earlier visit could not keep, or a damaged receipt, which may have held one, is UNRUN:
+# no receipt is judged and no job runs in their place (fa-ep5k, as in check.sh).
 receipt_status() {
   [ -n "$cm_store" ] || return 2
+  local stop="so no receipt is judged and no job is run; start over with a new --receipts-dir"
+  if [ -e "$lost_file" ] || [ -L "$lost_file" ]; then
+    local lost l_status l_job l_time l_error
+    [ -f "$lost_file" ] && [ -r "$lost_file" ] \
+      || gate_abort_unrun "conformance-mutation — the record of lost FAIL and KILLED receipts in this receipts folder could not be read (it is no readable file; $lost_file), $stop"
+    # Without a mark of its own a run cannot tell its losses apart, so it takes them all.
+    lost="$(awk -F '\t' -v visit="${CHECK_VISIT_TOKEN:-}" 'visit == "" || $1 != visit' "$lost_file" 2>"$LOG_DIR/lost.err")" \
+      || gate_abort_unrun "conformance-mutation — the record of lost FAIL and KILLED receipts in this receipts folder could not be read ($(tail -n 1 "$LOG_DIR/lost.err" 2>/dev/null); $lost_file), $stop"
+    if [ -n "$lost" ]; then
+      IFS=$'\t' read -r _ l_status l_job l_time l_error <<<"$lost"
+      gate_abort_unrun "conformance-mutation — the $l_status receipt of $l_job was not kept on an earlier visit ($l_time: $l_error; $(wc -l <<<"$lost" | tr -d ' ') in all, listed in $lost_file): no later visit can see what it showed, $stop"
+    fi
+  fi
   python3 -B -c '
 import json, sys
 job = {"step": "conformance-mutation", "job_label": sys.argv[1], "command": json.loads(sys.argv[2]), "rch_env": json.loads(sys.argv[3])}
@@ -114,22 +134,55 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps([job]) + "\n")
   # Python exits 1 for an error of its own too, but then it has printed no state.
   [ -s "$LOG_DIR/status.json" ] \
     || gate_abort_unrun "conformance-mutation — the kept receipts could not be read; see $LOG_DIR/status.err"
+  if [ "$rc" -eq 2 ]; then
+    local damaged
+    damaged="$(python3 -B -c '
+import json, sys
+damaged = json.load(open(sys.argv[1], encoding="utf-8"))["damaged_receipts"]
+assert isinstance(damaged, list)
+print(len(damaged))
+print(damaged[0] if damaged else "")
+' "$LOG_DIR/status.json" 2>"$LOG_DIR/damaged.err")" \
+      || gate_abort_unrun "conformance-mutation — the kept receipts could not be read; see $LOG_DIR/status.json and $LOG_DIR/damaged.err"
+    [ "${damaged%%$'\n'*}" = 0 ] \
+      || gate_abort_unrun "conformance-mutation — a kept job receipt is damaged (${damaged%%$'\n'*} of them; first: ${damaged#*$'\n'}); it may have held a FAIL, so it is not taken for a missing one, $stop (all of them: $LOG_DIR/status.json)"
+  fi
   return "$rc"
 }
 
-save_receipt() { # <PASS|FAIL|KILLED> [further receipt-write arguments]
+# save_receipt <PASS|FAIL|KILLED> [further receipt-write arguments]. A PASS that is not kept
+# is run again by the next visit. A FAIL or KILLED that is not kept would let it run the
+# job again and pass it, so the loss is written to the record of lost receipts, which stops
+# every later visit of the folder (receipt_status); if even that fails, the text says not
+# to use the folder again.
+save_receipt() {
   [ -n "$cm_store" ] || return 0
-  local status="$1"
+  local status="$1" err="$LOG_DIR/receipt-write.err" last
   shift
-  python3 -B "$tsp" receipt-write \
+  if python3 -B "$tsp" receipt-write \
     --store-dir "$cm_store" --step conformance-mutation --job-label "$cm_label" \
     --status "$status" --commit "$cm_commit" --tree "$cm_tree" \
     --command-json "$cmd_json" --rch-env-json "$env_json" \
     --check-script-blob "$cm_check_blob" --toolchain "$cm_toolchain" \
     --target-triple "$cm_triple" --started "$started" --finished "$finished" \
     --duration-secs "$seconds" --exit-code "$job_rc" --log-file "$log" \
-    --run-id "$cm_run_id" "$@" >/dev/null 2>&1 \
-    || gate_diag "conformance-mutation: no $status receipt was kept"
+    --run-id "$cm_run_id" "$@" >/dev/null 2>"$err"; then
+    return 0
+  fi
+  last="$(tail -n 1 "$err" 2>/dev/null)"
+  if [ "$status" = PASS ]; then
+    gate_diag "conformance-mutation: the PASS receipt of $cm_label was not kept (${last:-no error text}; $err), so the next visit runs it again"
+    return 0
+  fi
+  local noted
+  if { mkdir -p "$cm_store" && printf '%s\t%s\t%s\t%s\t%s\n' "${CHECK_VISIT_TOKEN:-unmarked}" "$status" "$cm_label" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s' "${last:-no error text}" | tr '\t\n' '  ')" \
+    >>"$lost_file"; } 2>"$err.record"; then
+    noted="the loss is recorded in $lost_file, so no later visit of this receipts folder judges or runs anything"
+  else
+    noted="the loss could not be recorded in $lost_file either ($(tail -n 1 "$err.record" 2>/dev/null)), so do not use this receipts folder again"
+  fi
+  gate_fail "$cm_label — the $status receipt of $cm_label was not kept (${last:-no error text}; $err): a later visit could not see the $status; $noted"
 }
 
 # judge <exit code of the job>: one tab-separated `verdict test why` line per run.

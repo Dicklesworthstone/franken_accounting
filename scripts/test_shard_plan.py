@@ -1711,6 +1711,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: receipt step `{step}` != expected `{expected_step}`",
             "log_bytes": None,
+            "foreign": True,
         }
     if expected_commit is not None and receipt["commit"] != expected_commit:
         return {
@@ -1720,6 +1721,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: foreign commit `{receipt['commit']}` != `{expected_commit}`",
             "log_bytes": None,
+            "foreign": True,
         }
     if receipt["tree"] != expected_tree:
         return {
@@ -1729,6 +1731,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: foreign tree `{receipt['tree']}` != `{expected_tree}`",
             "log_bytes": None,
+            "foreign": True,
         }
     if receipt["toolchain"] != expected_toolchain:
         return {
@@ -1738,6 +1741,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: foreign toolchain `{receipt['toolchain']}` != `{expected_toolchain}`",
             "log_bytes": None,
+            "foreign": True,
         }
     if receipt["target_triple"] != expected_target_triple:
         return {
@@ -1747,6 +1751,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: foreign target_triple `{receipt['target_triple']}` != `{expected_target_triple}`",
             "log_bytes": None,
+            "foreign": True,
         }
     if receipt["check_script_blob"] != expected_check_blob:
         return {
@@ -1756,6 +1761,7 @@ def validate_job_receipt(
             "status": status,
             "error": f"job `{job_label}`: foreign check.sh blob `{receipt['check_script_blob']}` != `{expected_check_blob}`",
             "log_bytes": None,
+            "foreign": True,
         }
     expected_fp = job_command_fingerprint(
         step, job_label, receipt["command"], receipt["rch_env"]
@@ -1778,6 +1784,7 @@ def validate_job_receipt(
                 "status": status,
                 "error": f"job `{job_label}`: receipt names a job not in the expected job list",
                 "log_bytes": None,
+                "foreign": True,
             }
         # FAIL and KILLED count by job label on the commit whatever CHECK_JOBS/date/worker changed;
         # PASS still requires exact normalized command_fingerprint match.
@@ -1789,6 +1796,7 @@ def validate_job_receipt(
                 "status": status,
                 "error": f"job `{job_label}`: command line or forwarded variables differ from current job list",
                 "log_bytes": None,
+                "foreign": True,
             }
 
     if "repeats_killed" in receipt or "rerun_reason" in receipt:
@@ -2021,11 +2029,17 @@ def merge_job_receipts(
       2. otherwise any valid KILLED that no valid PASS names in `repeats_killed` -> KILLED (counts as failure)
       3. otherwise any valid PASS younger than 72h (matching `active_run_id` when set) -> PASS
       4. otherwise -> MISSING (UNRUN)
+
+    A receipt that fails its own checks (unparseable, edited, a log that is gone or differs)
+    is listed in `damaged_receipts` as well as `errors`: it may have held a FAIL, so it is
+    never taken for a missing one (fa-ep5k). A receipt of another commit, tree, toolchain,
+    check.sh, step or command, and an expired PASS, are only listed in `errors`.
     """
     expected_map = {label: fp for label, fp in expected_jobs}
     expected_order = [label for label, _ in expected_jobs]
 
     errors_set: set[str] = set()
+    damaged_set: set[str] = set()
     stale_by_job: dict[str, dict[str, dict[str, Any]]] = {label: {} for label in expected_order}
     # All authenticated non-stale PASS receipts (including from earlier runs) can answer
     # KILLED receipts they name via `repeats_killed`, while only `valid_pass` (matching
@@ -2078,6 +2092,9 @@ def merge_job_receipts(
         else:
             if res["error"]:
                 errors_set.add(res["error"])
+                # Another run's receipt is routine; one that fails its own checks is damaged.
+                if not res["stale"] and not res.get("foreign"):
+                    damaged_set.add(res["error"])
 
     job_states: dict[str, dict[str, Any]] = {}
     passed_jobs: list[str] = []
@@ -2321,6 +2338,7 @@ def merge_job_receipts(
         "conflicting_jobs": conflicting_jobs,
         "repeated_killed": repeated_killed,
         "errors": errors,
+        "damaged_receipts": sorted(damaged_set),
         "jobs": job_states,
         "joined_log_digest": sha256_hex(joined_bytes),
         "joined_log": joined_bytes.decode("utf-8", errors="replace"),
@@ -2524,7 +2542,11 @@ def cmd_receipt_status(args: argparse.Namespace) -> int:
             cur.get("last_attempted"),
             cur.get("tried_in_visit"),
         )
-        if args.fresh:
+        if merged["damaged_receipts"]:
+            # Whose result a damaged receipt held is not known, so no job is run in its place
+            # and taken for it (fa-ep5k).
+            pending = []
+        elif args.fresh:
             pending = ordered
         else:
             missing_set = set(merged["missing_jobs"])

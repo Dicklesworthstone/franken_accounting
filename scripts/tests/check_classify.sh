@@ -11,6 +11,9 @@
 # Acceptance test entry points:
 #   scripts/tests/check_classify.sh::ssh_timeout_exit1_is_unrun
 #   scripts/tests/check_classify.sh::a_crashed_receipt_reader_is_unrun_and_names_its_error
+#   scripts/tests/check_classify.sh::a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit
+#   scripts/tests/check_classify.sh::a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place
+#   scripts/tests/check_classify.sh::a_lost_fail_stops_every_later_visit_of_the_receipts_folder
 #   scripts/tests/check_classify.sh::single_builds_run_beside_the_test_jobs
 # =============================================================================
 
@@ -1197,9 +1200,11 @@ case "$FAKE_SCENARIO:$job" in
   refused:clippy)
     [ "$earlier" != 0 ] || { printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103; } ;;
   failed:clippy) printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101 ;;
-  # Fails once, and no receipt of it can be written; run again, it would pass.
+  # Fails once, after every test job was submitted, and no receipt of it can be written;
+  # run again, it would pass.
   unkept:clippy)
     [ "$earlier" != 0 ] || {
+      until_submitted test-gamma
       mkdir -p "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"; chmod 500 "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"
       printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101
     } ;;
@@ -1270,9 +1275,11 @@ PY
 # With named workers and kept receipts the seven single builds run in one more lane of
 # the test step (builds_have_a_lane). Every step is recorded once, in its own place, from
 # the receipt; a second visit submits nothing. A build the fleet refused runs in its own
-# place. One that ran is not run again, not even when it left no receipt: a failure whose
-# receipt cannot be written, or an exit 0 without the completion marker. Its log is still
-# the step's. --rerun-killed repeats a killed build once, not in the lane and then in its
+# place. One that ran is not run again, not even when it left no receipt: an exit 0
+# without the completion marker, or a failure whose receipt cannot be written; that one
+# fails in its own place right after the test step, naming the writer's error, and the
+# visit ends there, before any listing (fa-ep5k). Its log is still the step's.
+# --rerun-killed repeats a killed build once, not in the lane and then in its
 # own place too. A build whose completion is unsettled, under which the tree moved, or
 # whose lane dies, ends the gate there; the first two let no lane start another job.
 # Without workers or receipts, and with --fresh, nothing changes.
@@ -1290,7 +1297,7 @@ single_builds_run_beside_the_test_jobs() {
     [again]="nothing | $after $others | 0"
     [refused]="$two clippy@w3 $lists $tests | $after | 0"
     [failed]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
-    [unkept]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [unkept]="$two $tests | test=PASS clippy=FAIL | 1"
     [unmarked]="$two $lists $tests | ${after/clippy=PASS/clippy=UNRUN} | 2"
     [moved]="$two test-alpha@w1 test-beta@w2 | test=UNRUN | 2"
     [killed]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
@@ -1345,6 +1352,11 @@ single_builds_run_beside_the_test_jobs() {
   if ! grep -Fq 'error[E0432]: bad' "$base/builds-unkept/logs/clippy.log" \
     || ! grep -Fq 'Finished dev profile' "$base/builds-unmarked/logs/clippy.log"; then
     gate_fail "single_builds_run_beside_the_test_jobs — unkept, unmarked: the step's log is not the build's own; see $base/builds-unkept and $base/builds-unmarked"
+    failures=$((failures + 1))
+  fi
+  if ! grep -Eq '^FAIL clippy — ended FAIL beside the test jobs; the FAIL receipt of clippy was not kept \(PermissionError: ' "$base/builds-unkept/stdout.log" \
+    || [ "$(grep -c '^==== the FAIL receipt of job clippy was not kept' "$base/builds-unkept/logs/clippy.log")" != 1 ]; then
+    gate_fail "single_builds_run_beside_the_test_jobs — unkept: clippy's verdict does not name the writer's error, or its log does not hold that error once; see $base/builds-unkept"
     failures=$((failures + 1))
   fi
   [ "$failures" -eq 0 ] || return 1
@@ -1648,22 +1660,48 @@ PY
   gate_pass "bench-only mode exits after exactly one PASS, FAIL or UNRUN step (driver fixtures)"
 }
 
-# One visit of a receipt-reading step (fa-unej) through check.sh's real functions, with a
-# `python3` in front of the real one whose `receipt-status` stops, from the <from>th call
-# on, the way a broken reader does: exit 1 with a traceback, or exit 2 with an argparse
-# error (0: it never stops). <store> holds the receipts, so two visits can share them.
-# Prints the step's status, how many commands the step ran (tool, gate script or rch),
-# whether its verdict and log name the reader's error, and the child's exit.
-invoke_crashed_reader() {
-  local name="$1" kind="$2" from="$3" crash_rc="$4" scenario="$5" store="$6"
-  local dir="$base/reader-$name" marker label log
+# The error a failing receipt writer prints last (fa-ep5k).
+RECEIPT_WRITER_ERROR="PermissionError: [Errno 13] Permission denied: fixture-receipt-store"
+
+# One visit of a step that keeps job receipts, through check.sh's real functions:
+# `receipt_visit <dir> <kind> <scenario> <store> <reader from> <reader exit> <writer>`.
+# A `python3` in front of the real one stops `receipt-status` from the <reader from>th
+# call on, the way a broken reader does (fa-unej): exit 1 with a traceback, or exit 2 with
+# an argparse error (0: it never stops). <writer> is `fail:<n>` for a `receipt-write` that
+# fails from its <n>th call on with $RECEIPT_WRITER_ERROR, `lose-fail` for one that fails
+# so on every FAIL or KILLED receipt only, `damage` for one that keeps the receipt and then
+# finds it overwritten (fa-ep5k), or `keep`. <store> holds the receipts, so two visits can
+# share them. With RECEIPT_VISIT_WORKERS="w1 w2" the test jobs run in two lanes, alpha's
+# job ending only after beta's began. The step's commands (tool, gate script or rch) are
+# counted in <dir>/state/runs; the visit writes <dir>/state/went-on after the step, which
+# a step that ends the visit never reaches; the child's exit is in <dir>/exit.
+receipt_visit() {
+  local dir="$1" kind="$2" scenario="$3" store="$4" from="$5" crash_rc="$6" writer="$7"
   mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
-  case "$crash_rc" in
-    1) marker="No module named 'fixture_missing_module'" ;;
-    *) marker="unrecognized arguments: --fixture-option" ;;
-  esac
   cat > "$dir/bin/python3" <<'EOF'
 #!/usr/bin/env bash
+if [ "${1:-}" = -B ] && [ "${3:-}" = receipt-write ] && [ "$FAKE_WRITER" != keep ]; then
+  n=$(( $(cat "$FAKE_STATE/writer-calls" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$FAKE_STATE/writer-calls"
+  lose=0
+  case "$FAKE_WRITER" in
+    fail:*) [ "$n" -lt "${FAKE_WRITER#fail:}" ] || lose=1 ;;
+    lose-fail) case " $* " in *" --status FAIL "*|*" --status KILLED "*) lose=1 ;; esac ;;
+  esac
+  if [ "$lose" = 1 ]; then
+    printf 'Traceback (most recent call last):\n  File "%s", line 40, in write_job_receipt\n' "$2" >&2
+    printf '%s\n' "$RECEIPT_WRITER_ERROR" >&2
+    exit 1
+  fi
+  case "$FAKE_WRITER" in
+    damage)
+      out="$("$FAKE_REAL_PYTHON" "$@")" || exit
+      printf '%s\n' "$out"
+      kept="$(printf '%s' "$out" | "$FAKE_REAL_PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["receipt_path"])')"
+      printf '{"truncated' > "$kept"
+      exit 0 ;;
+  esac
+fi
 if [ "${1:-}" = -B ] && [ "${3:-}" = receipt-status ]; then
   n=$(( $(cat "$FAKE_STATE/reader-calls" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$FAKE_STATE/reader-calls"
@@ -1687,6 +1725,15 @@ printf 'rch %s\n' "$args" >> "$FAKE_STATE/runs"
 printf 'Selected worker: w1 at u@h\n'
 fail=0
 case "$FAKE_SCENARIO:$args" in fail:*cargo\ check*|fail:*-p\ alpha*) fail=1 ;; esac
+# With two lanes, alpha's job ends only once beta's has begun (receipt_visit's <lanes>).
+case "$args" in *-p\ beta*) : > "$FAKE_STATE/beta-started" ;; esac
+if [ "${FAKE_ALPHA_WAITS:-0}" = 1 ]; then
+  case "$args" in
+    *-p\ alpha*)
+      waited=0
+      while [ ! -f "$FAKE_STATE/beta-started" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done ;;
+  esac
+fi
 case "$args" in
   *--\ --list*)
     [ "$fail" = 0 ] || { printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101; }
@@ -1702,6 +1749,8 @@ EOF
   cat > "$dir/bin/fake-tool" <<'EOF'
 #!/usr/bin/env bash
 printf 'tool\n' >> "$FAKE_STATE/runs"
+# A record of lost receipts that turns into a directory while the step runs cannot be written.
+[ "$FAKE_SCENARIO" != fail-unrecordable ] || mkdir -p "$CHECK_JOB_RECEIPTS_DIR/lost-receipts.txt"
 [ "$FAKE_SCENARIO" = pass ] || { printf 'fixture tool failed\n'; exit 1; }
 printf 'fixture tool passed\n'
 EOF
@@ -1715,15 +1764,20 @@ EOF
     export FAKE_REAL_PYTHON
     FAKE_REAL_PYTHON="$(command -v python3)"
     export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
-    export FAKE_READER_FROM="$from" FAKE_READER_RC="$crash_rc"
+    export FAKE_READER_FROM="$from" FAKE_READER_RC="$crash_rc" FAKE_WRITER="$writer" RECEIPT_WRITER_ERROR
     export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl"
     export CHECK_JOB_RECEIPTS_DIR="$store" CHECK_TEST_TIMEOUT_SEC=4321 CHECK_TEST_ATTEMPTS=1
     # Fixed run coordinates: a git checkout and a plain copy read the same receipts.
-    export CHECK_COMMIT_HASH=89abcdef0123456789abcdef0123456789abcdef
+    # RECEIPT_VISIT_COMMIT stands for another commit of the same tree.
+    export CHECK_COMMIT_HASH="${RECEIPT_VISIT_COMMIT:-89abcdef0123456789abcdef0123456789abcdef}"
     export CHECK_SCRIPT_BLOB=fedcba9876543210fedcba9876543210fedcba98
     export CHECK_TARGET_TRIPLE=x86_64-unknown-linux-gnu
     unset RCH_TEST_TIMEOUT_SEC CHECK_TEST_WORKERS CHECK_RUN_ID CHECK_FRESH FRESH \
-      CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_NO_FROZEN_OVERLAY
+      CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_NO_FROZEN_OVERLAY FAKE_ALPHA_WAITS
+    # RECEIPT_VISIT_WORKERS="w1 w2": alpha's lane and beta's run side by side.
+    if [ -n "${RECEIPT_VISIT_WORKERS:-}" ]; then
+      export CHECK_TEST_WORKERS="$RECEIPT_VISIT_WORKERS" FAKE_ALPHA_WAITS=1
+    fi
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
     gate_init "inner"
@@ -1739,9 +1793,17 @@ EOF
       list) cargo_test_lists ;;
       gate) run_gate probe-gate "$dir/gate.sh" ;;
     esac
+    : > "$FAKE_STATE/went-on"
     gate_verdict
   ) > "$dir/stdout.log" 2> "$dir/stderr.log"
   printf '%s\n' "$?" > "$dir/exit"
+}
+
+# What a receipt_visit came to (`receipt_visit_summary <dir> <kind> <phrase> <marker>`): the
+# step's status, how many commands it ran, whether its verdict line holds <phrase> and
+# <marker> and its log <marker>, and the child's exit.
+receipt_visit_summary() {
+  local dir="$1" kind="$2" phrase="$3" marker="$4" label log
   case "$kind" in
     step) label=probe-step; log="$dir/logs/probe-step.log" ;;
     build) label=probe-build; log="$dir/logs/probe-build.log" ;;
@@ -1754,11 +1816,24 @@ EOF
   line="$(grep -E "^${status:-none} $label( |$)" "$dir/stdout.log" | head -n 1)"
   [ -n "$line" ] || status="MISMATCH:${status:-none}"
   [ -f "$dir/state/runs" ] && runs="$(wc -l < "$dir/state/runs" | tr -d ' ')"
-  if [[ "$line" == *"the job receipt reader stopped"* ]] && [[ "$line" == *"$marker"* ]] \
+  if [[ "$line" == *"$phrase"* ]] && [[ "$line" == *"$marker"* ]] \
     && grep -qF "$marker" "$log" 2>/dev/null; then
     named=yes
   fi
   printf '%s %s %s %s\n' "$status" "${runs:-0}" "$named" "$(cat "$dir/exit")"
+}
+
+# One visit with a receipt reader that stops from its <from>th call on (fa-unej): prints
+# receipt_visit_summary's line, naming the reader's error.
+invoke_crashed_reader() {
+  local name="$1" kind="$2" from="$3" crash_rc="$4" scenario="$5" store="$6"
+  local dir="$base/reader-$name" marker
+  case "$crash_rc" in
+    1) marker="No module named 'fixture_missing_module'" ;;
+    *) marker="unrecognized arguments: --fixture-option" ;;
+  esac
+  receipt_visit "$dir" "$kind" "$scenario" "$store" "$from" "$crash_rc" keep
+  receipt_visit_summary "$dir" "$kind" "the job receipt reader stopped" "$marker"
 }
 
 # A receipt reader that stops on an error of its own (fa-unej) says nothing about the
@@ -1819,6 +1894,236 @@ a_crashed_receipt_reader_is_unrun_and_names_its_error() {
   gate_pass "a_crashed_receipt_reader_is_unrun_and_names_its_error (17 visits over the 8 receipt reads; no job runs behind a stopped reader)"
 }
 
+# Runs the visits of <spec>s (`name:kind:a:b:store:expected`; the receipt store is the fifth
+# field) store by store side by side, each store's visits in order:
+# `run_receipt_visits <test> <visit function> <spec>...`. The visit function gets one spec
+# and prints the line compared with its last field.
+run_receipt_visits() {
+  local test="$1" visit="$2" spec store want got failures=0
+  shift 2
+  local -A visits=()
+  local -a pids=()
+  for spec in "$@"; do
+    store="$(cut -d: -f5 <<<"$spec")"
+    visits[$store]+="$spec"$'\n'
+  done
+  for store in "${!visits[@]}"; do
+    (
+      while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        "$visit" "$spec" > "$base/visit-${spec%%:*}.got"
+      done <<<"${visits[$store]}"
+    ) &
+    pids+=("$!")
+  done
+  wait "${pids[@]}"
+  for spec in "$@"; do
+    want="${spec##*:}"
+    got="$(cat "$base/visit-${spec%%:*}.got" 2>/dev/null)"
+    if [ "$got" != "$want" ]; then
+      gate_fail "$test — ${spec%%:*}: got '$got', expected '$want'; see $base/visit-${spec%%:*}"
+      failures=$((failures + 1))
+    fi
+  done
+  [ "$failures" -eq 0 ]
+}
+
+# A visit whose receipt writer fails from its <n>th call on (0: never; F: on every FAIL or
+# KILLED receipt only): `name:kind:n:scenario:store:expected`. The kind `lanes` is the test
+# step in two lanes. Prints receipt_visit_summary's line naming the writer's error, with
+# whether the visit went on after the step before the child's exit.
+writer_visit() {
+  local name kind from scenario store want writer=keep workers=""
+  IFS=: read -r name kind from scenario store want <<<"$1"
+  case "$from" in
+    0) ;;
+    F) writer=lose-fail ;;
+    *) writer="fail:$from" ;;
+  esac
+  [ "$kind" != lanes ] || { kind="test"; workers="w1 w2"; }
+  local dir="$base/visit-$name" summary went=no
+  RECEIPT_VISIT_WORKERS="$workers" receipt_visit "$dir" "$kind" "$scenario" "$base/visit-store-$store" 0 1 "$writer"
+  summary="$(receipt_visit_summary "$dir" "$kind" "was not kept" "$RECEIPT_WRITER_ERROR")"
+  [ -f "$dir/state/went-on" ] && went=yes
+  printf '%s %s\n' "${summary% *}" "$went ${summary##* }"
+}
+
+# A receipt the writer could not keep is named in the step's verdict and log (fa-ep5k). A
+# PASS keeps its verdict, and the next visit runs the job again; where the merged receipts
+# decide (test, test-list), the job is missing and the step UNRUN. A FAIL or KILLED that
+# left no receipt fails the step and ends the visit, because a later visit would find no
+# receipt, run the job again and could pass it; so does one lost in one lane of the test
+# step while the other lane passes and keeps its receipt. With a writer that works, the
+# visit goes on.
+a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit() {
+  # name:step:writer fails from call (0 never, F on FAIL and KILLED):scenario:receipt store:expected
+  # expected: status, commands run, writer's error named, visit went on, child exit
+  local -a specs=(
+    'w-lanes:lanes:F:fail:lanes:FAIL 2 yes no 1'
+    'w-step-pass:step:1:pass:step-pass:PASS 1 yes yes 0'
+    'w-step-again:step:0:pass:step-pass:PASS 1 no yes 0'
+    'w-step-fail:step:1:fail:step-fail:FAIL 1 yes no 1'
+    'w-step-kept:step:0:fail:step-kept:FAIL 1 no yes 1'
+    'w-build-pass:build:1:pass:build-pass:PASS 1 yes yes 0'
+    'w-build-fail:build:1:fail:build-fail:FAIL 1 yes no 1'
+    'w-test-pass:test:1:pass:test-pass:UNRUN 2 yes yes 2'
+    'w-test-fail:test:1:fail:test-fail:FAIL 1 yes no 1'
+    'w-list-pass:list:1:pass:list-pass:UNRUN 2 yes yes 2'
+    'w-list-fail:list:1:fail:list-fail:FAIL 1 yes no 1'
+    'w-gate-pass:gate:1:pass:gate-pass:PASS 1 yes yes 0'
+    'w-gate-fail:gate:1:fail:gate-fail:FAIL 1 yes no 1'
+  )
+  run_receipt_visits a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit \
+    writer_visit "${specs[@]}" || return 1
+  # The other lane's job passed and kept its receipt, and alpha left none.
+  local kept
+  kept="$(python3 -B - "$base/visit-store-lanes" <<'PY'
+import json, pathlib, sys
+found = sorted(
+    (r["job_label"], r["status"])
+    for r in (json.loads(p.read_text(encoding="utf-8")) for p in pathlib.Path(sys.argv[1]).glob("**/receipts/test/*.json"))
+)
+print(found)
+PY
+)"
+  if [ "$kept" != "[('beta', 'PASS')]" ]; then
+    gate_fail "a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit — w-lanes kept $kept, expected beta's PASS alone; see $base/visit-w-lanes"
+    return 1
+  fi
+  gate_pass "a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit (13 visits over the 9 receipt writes; a lost FAIL ends the visit, in one lane of two too)"
+}
+
+# A FAIL or KILLED receipt that a visit could not keep stops every later visit of the
+# receipts folder (fa-ep5k). Ending the visit is not enough: the next one would find no
+# receipt, run the job again with a writer that works, and pass it. So the loss is written to
+# the folder's record of lost receipts, and the next visit, with a command that would pass,
+# judges no receipt and runs nothing: UNRUN, naming the lost receipt and the writer's error,
+# and telling to start over with a new folder. In one lane of two too. A lost PASS is
+# recorded nowhere, and the next visit runs the job again. When even the record cannot be
+# written (here it is a directory), the losing visit says not to use the folder again, and
+# the next one counts the record as unread and still runs nothing.
+a_lost_fail_stops_every_later_visit_of_the_receipts_folder() {
+  # name:step:writer fails from call (0 never, F on FAIL and KILLED):scenario:receipt store:expected
+  # expected: status, commands run, the lost receipt and writer's error named, visit went on, child exit
+  local -a specs=(
+    'l1-step:step:1:fail:l-step:FAIL 1 yes no 1'
+    'l2-step:step:0:pass:l-step:UNRUN 0 yes yes 2'
+    'l1-build:build:1:fail:l-build:FAIL 1 yes no 1'
+    'l2-build:build:0:pass:l-build:UNRUN 0 yes yes 2'
+    'l1-test:test:1:fail:l-test:FAIL 1 yes no 1'
+    'l2-test:test:0:pass:l-test:UNRUN 0 yes yes 2'
+    'l1-lanes:lanes:F:fail:l-lanes:FAIL 2 yes no 1'
+    'l2-lanes:lanes:0:pass:l-lanes:UNRUN 0 yes yes 2'
+    'l1-list:list:1:fail:l-list:FAIL 1 yes no 1'
+    'l2-list:list:0:pass:l-list:UNRUN 0 yes yes 2'
+    'l1-gate:gate:1:fail:l-gate:FAIL 1 yes no 1'
+    'l2-gate:gate:0:pass:l-gate:UNRUN 0 yes yes 2'
+    'p1-step:step:1:pass:p-step:PASS 1 yes yes 0'
+    'p2-step:step:0:pass:p-step:PASS 1 no yes 0'
+    'u1-step:step:1:fail-unrecordable:u-step:FAIL 1 yes no 1'
+    'u2-step:step:0:pass:u-step:UNRUN 0 no yes 2'
+  )
+  run_receipt_visits a_lost_fail_stops_every_later_visit_of_the_receipts_folder \
+    writer_visit "${specs[@]}" || return 1
+  local name failures=0 line
+  for name in l2-step l2-build l2-test l2-lanes l2-list l2-gate; do
+    line="$(grep -E '^UNRUN ' "$base/visit-$name/stdout.log" | head -n 1)"
+    if [[ "$line" != *" — the FAIL receipt of "*" was not kept on an earlier visit ("*": $RECEIPT_WRITER_ERROR; 1 in all, listed in $base/visit-store-l-${name#l2-}/lost-receipts.txt): "*"; start over with a new --receipts-dir"* ]]; then
+      gate_fail "a_lost_fail_stops_every_later_visit_of_the_receipts_folder — $name: its UNRUN does not name the earlier loss and the way out: '$line'; see $base/visit-$name"
+      failures=$((failures + 1))
+    fi
+  done
+  if [ -e "$base/visit-store-p-step/lost-receipts.txt" ]; then
+    gate_fail "a_lost_fail_stops_every_later_visit_of_the_receipts_folder — a lost PASS was recorded as a loss; see $base/visit-store-p-step"
+    failures=$((failures + 1))
+  fi
+  line="$(grep -E '^FAIL probe-step' "$base/visit-u1-step/stdout.log" | head -n 1)"
+  if [[ "$line" != *"could not be recorded in $base/visit-store-u-step/lost-receipts.txt either"* ]] \
+    || [[ "$line" != *"so do not use this receipts folder again"* ]]; then
+    gate_fail "a_lost_fail_stops_every_later_visit_of_the_receipts_folder — u1-step: its FAIL does not say the loss went unrecorded: '$line'; see $base/visit-u1-step"
+    failures=$((failures + 1))
+  fi
+  line="$(grep -E '^UNRUN probe-step' "$base/visit-u2-step/stdout.log" | head -n 1)"
+  if [[ "$line" != "UNRUN probe-step — the record of lost FAIL and KILLED receipts in this receipts folder could not be read (it is no readable file; $base/visit-store-u-step/lost-receipts.txt), so no receipt is judged and no job is run; start over with a new --receipts-dir"* ]]; then
+    gate_fail "a_lost_fail_stops_every_later_visit_of_the_receipts_folder — u2-step: its UNRUN does not name the unread record: '$line'; see $base/visit-u2-step"
+    failures=$((failures + 1))
+  fi
+  [ "$failures" -eq 0 ] || return 1
+  gate_pass "a_lost_fail_stops_every_later_visit_of_the_receipts_folder (16 visits over 8 receipt folders: after a lost FAIL the next visit runs nothing, in one lane of two too; a lost PASS stops nothing; an unwritable record)"
+}
+
+# Damages every FAIL receipt kept in <store> (`damage_receipts <store> <mode>`): `corrupt`
+# cuts the file off, `edited` turns its status into PASS without its digest.
+damage_receipts() {
+  python3 -B - "$1" "$2" <<'PY'
+import json, pathlib, sys
+store, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
+hit = 0
+for path in sorted(store.glob("**/receipts/*/*.json")):
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    if receipt["status"] != "FAIL":
+        continue
+    if mode == "corrupt":
+        path.write_text('{"status": "FA', encoding="utf-8")
+    else:
+        receipt["status"] = "PASS"
+        path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    hit += 1
+sys.exit(0 if hit else 1)
+PY
+}
+
+# One damaged-receipt case: `name:kind:mode:unused:store:expected`. <mode> `corrupt` or
+# `edited` keeps a FAIL in a first visit, damages it and prints the second, passing visit;
+# `after` damages the receipt a passing visit keeps, before the step reads it back;
+# `foreign` keeps the FAIL under another commit, a routine mismatch.
+damage_visit() {
+  local name kind mode store want marker
+  IFS=: read -r name kind mode _ store want <<<"$1"
+  local dir="$base/visit-$name" first="$base/visit-$name-first" st="$base/visit-store-$store"
+  case "$mode" in
+    corrupt) marker="corrupt receipt file" ;;
+    edited) marker="receipt_digest mismatch" ;;
+    after) marker="corrupt receipt file" ;;
+    foreign) marker="foreign commit" ;;
+  esac
+  case "$mode" in
+    corrupt|edited)
+      receipt_visit "$first" "$kind" fail "$st" 0 1 keep
+      damage_receipts "$st" "$mode" || { echo "no FAIL receipt kept in $st"; return; }
+      receipt_visit "$dir" "$kind" pass "$st" 0 1 keep ;;
+    after)
+      receipt_visit "$dir" "$kind" pass "$st" 0 1 damage ;;
+    foreign)
+      RECEIPT_VISIT_COMMIT=0123456789abcdef0123456789abcdef01234567 \
+        receipt_visit "$first" "$kind" fail "$st" 0 1 keep
+      receipt_visit "$dir" "$kind" pass "$st" 0 1 keep ;;
+  esac
+  receipt_visit_summary "$dir" "$kind" "a kept job receipt is damaged" "$marker"
+}
+
+# A damaged receipt (cut off, edited, its log gone) may have held a FAIL (fa-ep5k). It is
+# never taken for a missing one: the step is UNRUN, names the damage, and runs nothing in
+# its place, in every step that keeps receipts; a damage found when the step reads its
+# receipts back after a passing run makes it UNRUN too. A receipt of another commit is
+# routine and the job runs.
+a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place() {
+  # name:step:mode::receipt store:expected (status, commands run, damage named, child exit)
+  local -a specs=(
+    'd-step:step:corrupt::d-step:UNRUN 0 yes 2'
+    'd-build:build:edited::d-build:UNRUN 0 yes 2'
+    'd-test:test:corrupt::d-test:UNRUN 0 yes 2'
+    'd-test-edited:test:edited::d-test-edited:UNRUN 0 yes 2'
+    'd-list:list:edited::d-list:UNRUN 0 yes 2'
+    'd-gate:gate:corrupt::d-gate:UNRUN 0 yes 2'
+    'd-build-after:build:after::d-build-after:UNRUN 1 yes 2'
+    'd-step-foreign:step:foreign::d-step-foreign:PASS 1 no 0'
+  )
+  run_receipt_visits a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place \
+    damage_visit "${specs[@]}" || return 1
+  gate_pass "a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place (8 cases over the 5 receipt-keeping steps; no job runs in place of a damaged receipt)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -1836,5 +2141,8 @@ single_builds_run_beside_the_test_jobs
 compiling_steps_share_the_test_profile
 conformance_mutation_covers_nested_tests_and_rejects_hidden_failures
 a_crashed_receipt_reader_is_unrun_and_names_its_error
+a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit
+a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place
+a_lost_fail_stops_every_later_visit_of_the_receipts_folder
 
 gate_verdict

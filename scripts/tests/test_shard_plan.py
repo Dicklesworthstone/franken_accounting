@@ -1074,6 +1074,75 @@ class JobReceiptsTest(unittest.TestCase):
             self.assertIn("beta", res_conflict["conflicting_jobs"])
             self.assertTrue(p_alpha.is_file())
 
+    def test_a_damaged_receipt_is_listed_apart_from_routine_mismatches(self) -> None:
+        """A receipt that fails its own checks may have held a FAIL, so the merge lists it in
+        `damaged_receipts` and check.sh runs nothing in its place (fa-ep5k). A receipt of
+        another commit or command, and an expired PASS, are routine: only in `errors`."""
+        with tempfile.TemporaryDirectory(prefix="fa-ep5k-damage-") as td:
+            store = Path(td) / "store"
+            r_alpha, _ = self._make_receipt(store, "alpha", "PASS", test_names=["alpha::t1"])
+            r_beta, _ = self._make_receipt(store, "beta", "PASS", test_names=["beta::t1"])
+            expected = [
+                ("alpha", r_alpha["command_fingerprint"]),
+                ("beta", r_beta["command_fingerprint"]),
+            ]
+            logs_dir = tsp.receipts_store_root(store) / "logs"
+
+            def merge(receipts: list[dict[str, object]], now: str = "2026-12-22T09:00:00Z") -> dict[str, object]:
+                return tsp.merge_job_receipts(
+                    receipts,
+                    logs_dir=logs_dir,
+                    expected_jobs=expected,
+                    expected_commit=self.COMMIT,
+                    expected_tree=self.TREE,
+                    expected_toolchain=self.TOOLCHAIN,
+                    expected_target_triple=self.TRIPLE,
+                    expected_check_blob=self.CHECK_BLOB,
+                    now=tsp.parse_utc_iso(now),
+                )
+
+            self.assertEqual(merge([r_alpha, r_beta])["damaged_receipts"], [])
+
+            # Routine: another commit, another command, an expired PASS. Each is an error
+            # that leaves its job to run again, never damage.
+            foreign_commit, _ = self._make_receipt(store, "beta", "PASS", test_names=["beta::t1"], commit="d" * 40)
+            other_command, _ = self._make_receipt(
+                store, "beta", "PASS", test_names=["beta::t1"], extra_args=["--release"]
+            )
+            for name, receipts, now in (
+                ("foreign commit", [r_alpha, foreign_commit], "2026-12-22T09:00:00Z"),
+                ("other command", [r_alpha, other_command], "2026-12-22T09:00:00Z"),
+                ("expired PASS", [r_alpha, r_beta], "2026-12-25T09:00:01Z"),
+            ):
+                with self.subTest(name):
+                    merged = merge(receipts, now)
+                    self.assertTrue(merged["errors"], merged)
+                    self.assertEqual(merged["damaged_receipts"], [], merged)
+
+            # Damage: a file that is not JSON, an edited receipt, a kept log that differs.
+            corrupt = {"_corrupt_path": str(store / "alpha.json"), "_corrupt_error": "Expecting value"}
+            edited = dict(r_alpha)
+            edited["passed"] = 999
+            for name, receipts, want in (
+                ("unparseable", [corrupt, r_beta], "corrupt receipt file"),
+                ("edited", [edited, r_beta], "receipt_digest mismatch"),
+            ):
+                with self.subTest(name):
+                    merged = merge(receipts)
+                    self.assertEqual(merged["status"], "UNRUN", merged)
+                    self.assertEqual(len(merged["damaged_receipts"]), 1, merged)
+                    self.assertIn(want, merged["damaged_receipts"][0])
+                    self.assertEqual(set(merged["damaged_receipts"]) - set(merged["errors"]), set())
+            log_path = logs_dir / f"{r_alpha['log_digest']}.log"
+            orig_bytes = log_path.read_bytes()
+            try:
+                log_path.write_bytes(orig_bytes + b" ")
+                merged = merge([r_alpha, r_beta])
+                self.assertEqual(len(merged["damaged_receipts"]), 1, merged)
+                self.assertIn("alpha", merged["damaged_receipts"][0])
+            finally:
+                log_path.write_bytes(orig_bytes)
+
     def test_three_refused_jobs_in_a_row_end_the_visit_and_the_next_visit_starts_elsewhere(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg52-three-") as td:
             base = Path(td)
@@ -2259,6 +2328,8 @@ class JobReceiptsTest(unittest.TestCase):
             rch.write_text(
                 "#!/bin/sh\n"
                 f'echo "$*" >> "{base}/calls"\n'
+                # A path named in `block` turns into a folder while the job runs.
+                f'[ ! -f "{answers}/block" ] || mkdir -p "$(cat "{answers}/block")"\n'
                 f'cat "{answers}/log"; exit "$(cat "{answers}/exit")"\n'
             )
             rch.chmod(0o755)
@@ -2343,6 +2414,66 @@ class JobReceiptsTest(unittest.TestCase):
             visit("d", good + unsettled, 0, (2, 1))
             visit("d", wrong + unsettled, 101, (1, 1))
             visit("d", good, 0, (1, 0))
+
+            # A FAIL or KILLED receipt that cannot be kept stops every later visit of the
+            # folder, --fresh and --rerun-killed too: run again, the job could pass (fa-ep5k).
+            # The step's receipt folder is a file while the job's visit runs, so the writer
+            # cannot make it; for the next visit it is a folder again.
+            def block_writes(store: str) -> Path:
+                step_dir = base / store / "receipts" / "conformance-mutation"
+                step_dir.parent.mkdir(parents=True)
+                step_dir.write_text("not a folder\n")
+                return step_dir
+
+            def unblock(step_dir: Path) -> None:
+                step_dir.unlink()
+                step_dir.mkdir()
+
+            for store, log, code, status, later in (
+                ("g0", wrong, 101, "FAIL", {}),
+                ("g1", good, 137, "KILLED", repeat),
+            ):
+                record = base / store / "lost-receipts.txt"
+                step_dir = block_writes(store)
+                said = visit(store, log, code, (1, 1))
+                self.assertIn(f"FAIL inversions — the {status} receipt of inversions was not kept (", said)
+                self.assertIn(f"the loss is recorded in {record}", said)
+                unblock(step_dir)
+                for env in (later, {"CHECK_FRESH": "1"}):
+                    said = visit(store, good, 0, (2, 0), **env)
+                    self.assertIn(
+                        f"UNRUN conformance-mutation — the {status} receipt of inversions was not kept "
+                        "on an earlier visit (", said,
+                    )
+                    self.assertIn(f"1 in all, listed in {record}): no later visit can see what it showed", said)
+                    self.assertIn("start over with a new --receipts-dir", said)
+            # A lost PASS is only run again.
+            step_dir = block_writes("g2")
+            visit("g2", good, 0, (0, 1))
+            self.assertFalse((base / "g2" / "lost-receipts.txt").exists())
+            unblock(step_dir)
+            visit("g2", good, 0, (0, 1))
+            visit("g2", wrong, 101, (0, 0))
+            # When the loss cannot be recorded either, the visit says so, and the next one
+            # counts the record as unread.
+            step_dir = block_writes("g3")
+            (answers / "block").write_text(str(base / "g3" / "lost-receipts.txt"))
+            said = visit("g3", wrong, 101, (1, 1))
+            (answers / "block").unlink()
+            self.assertIn("so do not use this receipts folder again", said)
+            unblock(step_dir)
+            said = visit("g3", good, 0, (2, 0))
+            self.assertIn(
+                "UNRUN conformance-mutation — the record of lost FAIL and KILLED receipts in this receipts "
+                f"folder could not be read (it is no readable file; {base / 'g3' / 'lost-receipts.txt'})", said,
+            )
+
+            # A damaged receipt may have held a FAIL: no job is run in its place.
+            (base / "h/receipts/conformance-mutation").mkdir(parents=True)
+            (base / "h/receipts/conformance-mutation/inversions.0123456789abcdef.json").write_text("{ cut\n")
+            said = visit("h", good, 0, (2, 0))
+            self.assertIn("UNRUN conformance-mutation — a kept job receipt is damaged (1 of them; first: ", said)
+            self.assertIn("start over with a new --receipts-dir", said)
 
     def test_a_run_over_several_visits_agrees_with_a_cold_run_job_by_job(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg52-spells-") as td:

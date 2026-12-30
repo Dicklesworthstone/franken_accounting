@@ -473,33 +473,37 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   t1="$(date +%s)"
   dur=$((t1 - t0))
   if [ "$rc" -eq 0 ]; then
-    if [ "$use_receipts" -eq 1 ]; then
-      python3 -B "$tsp" receipt-write \
+    local lost=""
+    if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
         --status PASS --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
         --command-json "$cmd_json" --rch-env-json "$env_json" \
         --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
         --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
         --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-        --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
+        --run-id "${CHECK_RUN_ID:-}" >/dev/null; then
+      lost=" ($(receipt_not_kept PASS "$label" "$log.receipt-err" "$log"))"
     fi
     record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
-    gate_pass "$label"
+    gate_pass "$label$lost"
     return
   fi
   if is_rch_offloader_unrun "$rc" "$log"; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
     gate_unrun "$label — the rch offloader did not run the command (exit $rc: refused, no admissible worker, SSH timeout, or lost the worker before completion; retryable, not a product verdict); log: $log"
   else
-    if [ "$use_receipts" -eq 1 ]; then
-      python3 -B "$tsp" receipt-write \
+    if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
         --status FAIL --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
         --command-json "$cmd_json" --rch-env-json "$env_json" \
         --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
         --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
         --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-        --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
+        --run-id "${CHECK_RUN_ID:-}" >/dev/null; then
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+      gate_fail "$label (exit $rc; $(receipt_not_kept FAIL "$label" "$log.receipt-err" "$log")); log: $log"
+      gate_verdict
+      exit $?
     fi
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
     gate_fail "$label (exit $rc); log: $log"
@@ -574,6 +578,18 @@ job_receipts_enabled() {
     && [ -f "$(job_receipts_script)" ]
 }
 
+# This visit's own mark in the record of lost receipts (`lost_receipts_file`): new on every
+# start of check.sh, so a loss of this visit is told apart from one of an earlier visit.
+CHECK_VISIT_TOKEN="$(python3 -B -c 'import uuid; print(uuid.uuid4().hex)' 2>/dev/null || true)"
+export CHECK_VISIT_TOKEN
+
+# The record of the FAIL and KILLED receipts that a visit could not keep (fa-ep5k), one line
+# each: visit mark, status, job, time, the writer's last error, tab-separated. It sits in the
+# receipts folder beside run.json, so it lasts as long as the folder does.
+lost_receipts_file() {
+  printf '%s/lost-receipts.txt' "$CHECK_JOB_RECEIPTS_DIR"
+}
+
 # Read a step's kept job receipts: `read_job_receipts <reader> <status_json> <receipt-status
 # options>...`. The merged status goes to <status_json> and the reader's stderr to
 # <status_json>.err. Returns 0 for a kept PASS, 1 for a kept FAIL or KILLED and 2 for no
@@ -581,11 +597,32 @@ job_receipts_enabled() {
 # with the exit code. Anything else means the reader stopped on an error of its own (a
 # missing import, an option it does not know, a file it cannot read): 3. A stopped reader
 # says nothing about the receipts, so the caller reports UNRUN and runs no job in their
-# place: a kept FAIL is never hidden behind the crash (fa-unej).
+# place: a kept FAIL is never hidden behind the crash (fa-unej). A damaged receipt (one
+# that cannot be parsed, was edited or lost its log) may have held a FAIL, so without a
+# kept FAIL it is 3 as well, and the damage is listed in <status_json>.damaged (fa-ep5k).
+# So is a FAIL or KILLED that an earlier visit could not keep: the job left no receipt, and
+# run again it could pass, so no later visit judges or runs anything from this folder. Those
+# losses, or why their record cannot be read, are listed in <status_json>.lost (fa-ep5k).
 read_job_receipts() {
   local tsp="$1" status_json="$2"
   shift 2
-  local rc=0
+  local rc=0 lost_file
+  : >"$status_json.damaged"
+  : >"$status_json.lost"
+  lost_file="$(lost_receipts_file)"
+  if [ -e "$lost_file" ] || [ -L "$lost_file" ]; then
+    # Without a mark of its own a visit cannot tell its losses apart, so it takes them all.
+    # A record that is no readable file (a directory, a dangling link) counts as unread:
+    # GNU awk skips a directory with a warning and exits 0.
+    if [ ! -f "$lost_file" ] || [ ! -r "$lost_file" ]; then
+      printf 'unreadable\t-\t-\t-\tit is no readable file\n' >"$status_json.lost"
+    elif ! awk -F '\t' -v visit="${CHECK_VISIT_TOKEN:-}" 'visit == "" || $1 != visit' "$lost_file" \
+      >"$status_json.lost" 2>"$status_json.lost.err"; then
+      printf 'unreadable\t-\t-\t-\t%s\n' \
+        "$(tail -n 1 "$status_json.lost.err" 2>/dev/null | tr '\t' ' ')" >"$status_json.lost"
+    fi
+    [ ! -s "$status_json.lost" ] || return 3
+  fi
   python3 -B "$tsp" receipt-status "$@" >"$status_json" 2>"$status_json.err" || rc=$?
   python3 -B -c '
 import json, sys
@@ -596,19 +633,56 @@ try:
     for key in ("jobs", "passed_jobs", "failed_jobs", "killed_jobs", "missing_jobs",
                 "earliest_started", "latest_finished", "progress_line"):
         d[key]
+    damaged = d["damaged_receipts"]
+    if not isinstance(damaged, list):
+        sys.exit(1)
 except Exception:
     sys.exit(1)
 agrees = {"0": status == "PASS", "1": status == "FAIL", "2": status not in ("PASS", "FAIL")}
-sys.exit(0 if agrees.get(sys.argv[2], False) else 1)
-' "$status_json" "$rc" 2>/dev/null || return 3
+if not agrees.get(sys.argv[2], False):
+    sys.exit(1)
+if sys.argv[2] == "2" and damaged:
+    with open(sys.argv[3], "w", encoding="utf-8") as fh:
+        fh.write("".join(f"{line}\n" for line in damaged))
+' "$status_json" "$rc" "$status_json.damaged" 2>/dev/null || return 3
+  [ ! -s "$status_json.damaged" ] || return 3
   return "$rc"
 }
 
-# A stopped receipt reader (`receipt_reader_stopped <status_json> <log>`): appends the reader's
-# error output to the step log and prints the UNRUN text, its last error line and the file
-# that holds all of it.
+# Receipts that could not be judged (`receipt_reader_stopped <status_json> <log>`), because
+# the reader stopped or a receipt is damaged: appends the reader's error output or the
+# damage to the step log and prints the UNRUN text, its last line and the file that holds
+# all of it.
 receipt_reader_stopped() {
-  local status_json="$1" log="$2" last
+  local status_json="$1" log="$2" last count
+  if [ -s "$status_json.lost" ]; then
+    {
+      printf '==== FAIL and KILLED receipts that an earlier visit could not keep (%s):\n' "$(lost_receipts_file)"
+      cat "$status_json.lost"
+    } >>"$log"
+    count="$(wc -l <"$status_json.lost" | tr -d ' ')"
+    local l_visit l_status l_job l_time l_error
+    IFS=$'\t' read -r l_visit l_status l_job l_time l_error <"$status_json.lost"
+    if [ "$l_visit" = unreadable ]; then
+      printf 'the record of lost FAIL and KILLED receipts in this receipts folder could not be read (%s; %s), so no receipt is judged and no job is run; start over with a new --receipts-dir' \
+        "$l_error" "$(lost_receipts_file)"
+    else
+      printf 'the %s receipt of %s was not kept on an earlier visit (%s: %s; %s in all, listed in %s): no later visit can see what it showed, so no receipt is judged and no job is run; start over with a new --receipts-dir' \
+        "$l_status" "$l_job" "$l_time" "$l_error" "$count" "$(lost_receipts_file)"
+    fi
+    return
+  fi
+  if [ -s "$status_json.damaged" ]; then
+    {
+      printf '==== damaged job receipts, not taken for missing ones (%s):\n' "$status_json.damaged"
+      cat "$status_json.damaged"
+    } >>"$log"
+    last="$(head -n 1 "$status_json.damaged")"
+    count="$(wc -l <"$status_json.damaged" | tr -d ' ')"
+    printf 'a kept job receipt is damaged (%s of them; first: %s); it may have held a FAIL, so it is not taken for a missing one and no job is run in its place; all of them: %s; start over with a new --receipts-dir' \
+      "$count" "$last" "$status_json.damaged"
+    return
+  fi
   {
     printf '==== the job receipt reader stopped; its error output (%s):\n' "$status_json.err"
     cat "$status_json.err" 2>/dev/null
@@ -616,6 +690,48 @@ receipt_reader_stopped() {
   last="$(tail -n 1 "$status_json.err" 2>/dev/null)"
   printf 'the job receipt reader stopped (%s), so no receipt was judged and no job ran in their place; error: %s' \
     "${last:-no error text}" "$status_json.err"
+}
+
+# Keep one job receipt (`write_job_receipt <writer> <err file> <receipt-write options>...`):
+# the writer's error output goes to <err file>, and its exit code is returned, so that a
+# receipt that was not kept is named (fa-ep5k). The writer's stdout is left on stdout.
+write_job_receipt() {
+  local tsp="$1" err="$2"
+  shift 2
+  python3 -B "$tsp" receipt-write "$@" 2>"$err"
+}
+
+# A receipt that was not kept (`receipt_not_kept <status> <job> <err file> <log>`): appends the
+# writer's error output to <log> and prints what was lost, the writer's last error line and
+# the file that holds all of it. A PASS is run again by the next visit. A lost FAIL or KILLED
+# would let a later visit run the job again and pass it, so its caller ends the visit, and
+# it is written to the record of lost receipts, which stops every later visit of the folder
+# (read_job_receipts). If even that line cannot be written, the text says not to use the
+# folder again.
+receipt_not_kept() {
+  local status="$1" job="$2" err="$3" log="$4" last
+  {
+    printf '==== the %s receipt of job %s was not kept; the writer'"'"'s error output (%s):\n' "$status" "$job" "$err"
+    cat "$err" 2>/dev/null
+  } >>"$log"
+  last="$(tail -n 1 "$err" 2>/dev/null)"
+  if [ "$status" = PASS ]; then
+    printf 'the PASS receipt of %s was not kept (%s; %s), so the next visit runs it again' \
+      "$job" "${last:-no error text}" "$err"
+    return
+  fi
+  local lost_file noted
+  lost_file="$(lost_receipts_file)"
+  # The folder may not exist yet when the first visit loses its first receipt.
+  if { mkdir -p "$CHECK_JOB_RECEIPTS_DIR" && printf '%s\t%s\t%s\t%s\t%s\n' "${CHECK_VISIT_TOKEN:-unmarked}" "$status" "$job" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s' "${last:-no error text}" | tr '\t\n' '  ')" \
+    >>"$lost_file"; } 2>"$err.record"; then
+    noted="the loss is recorded in $lost_file, so no later visit of this receipts folder judges or runs anything"
+  else
+    noted="the loss could not be recorded in $lost_file either ($(tail -n 1 "$err.record" 2>/dev/null)), so do not use this receipts folder again"
+  fi
+  printf 'the %s receipt of %s was not kept (%s; %s): a later visit could not see the %s, so this visit ends here; %s' \
+    "$status" "$job" "${last:-no error text}" "$err" "$status" "$noted"
 }
 
 # Print the frozen commit to pass to `rch exec --base <commit> --clean-overlay --no-overlay`,
@@ -829,6 +945,10 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
       if [ "$lane_outcome" = "UNRUN" ]; then
         record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
         gate_unrun "$label — ran beside the test jobs, but its log lacks a completion marker; log: $log"
+      elif [ "${lane_outcome#receipt-lost-}" != "$lane_outcome" ]; then
+        # Its log already holds the writer's error output, so nothing is appended to it.
+        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+        gate_fail "$label — ended ${lane_outcome#receipt-lost-} beside the test jobs; $(receipt_not_kept "${lane_outcome#receipt-lost-}" "$label" "$log.receipt-err" /dev/null); log: $log"
       else
         record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
         gate_fail "$label — ended $lane_outcome beside the test jobs, and no receipt of it could be read; log: $log"
@@ -871,20 +991,20 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
 
   if [ "$unsettled" -eq 1 ]; then
     if rch_finished_failure "$rc" "$log"; then
-      local unsettled_st="FAIL"
+      local unsettled_st="FAIL" u_lost=""
       is_killed_exit_or_log "$rc" "$log" && unsettled_st="KILLED"
-      if [ "$use_receipts" -eq 1 ]; then
-        python3 -B "$tsp" receipt-write \
+      if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
           --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
           --status "$unsettled_st" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
           --command-json "$cmd_json" --rch-env-json "$env_json" \
           --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
           --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
           --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-          --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
+          --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" >/dev/null; then
+        u_lost="; $(receipt_not_kept "$unsettled_st" "$label" "$log.receipt-err" "$log")"
       fi
       record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-      gate_fail "$label — remote command failed (exit $rc); recover the existing RCH wrapper before retrying; log: $log"
+      gate_fail "$label — remote command failed (exit $rc); recover the existing RCH wrapper before retrying$u_lost; log: $log"
     else
       record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
       gate_unrun "$label — remote completion or source release is unconfirmed; recover the existing RCH wrapper before retrying; log: $log"
@@ -900,7 +1020,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     exit $?
   fi
 
-  local step_verdict="" fail_msg="" unrun_msg=""
+  local step_verdict="" fail_msg="" unrun_msg="" pass_lost=""
   if [ "$rc" -eq 0 ]; then
     if ! grep -Fq 'Remote command finished: exit=0' "$log"; then
       step_verdict="UNRUN"
@@ -946,14 +1066,25 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
       done
       rk_args+=(--rerun-reason "${CHECK_RERUN_KILLED_REASON}")
     fi
-    python3 -B "$tsp" receipt-write \
-      --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
-      --status "$step_verdict" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
-      --command-json "$cmd_json" --rch-env-json "$env_json" \
-      --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
-      --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
-      --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-      --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" >/dev/null 2>&1 || true
+    if ! write_job_receipt "$tsp" "$log.receipt-err" \
+        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
+        --status "$step_verdict" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
+        --command-json "$cmd_json" --rch-env-json "$env_json" \
+        --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
+        --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
+        --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
+        --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" >/dev/null; then
+      if [ "$step_verdict" = "PASS" ]; then
+        pass_lost=" ($(receipt_not_kept PASS "$label" "$log.receipt-err" "$log"))"
+      else
+        # The run failed, so the step fails; but no later visit could see it.
+        record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+        gate_fail "${fail_msg%; log: *}; $(receipt_not_kept "$step_verdict" "$label" "$log.receipt-err" "$log"); log: $log"
+        BUILD_OUTCOME="receipt-lost-$step_verdict"
+        gate_verdict
+        exit $?
+      fi
+    fi
     if [ "$step_verdict" = "PASS" ]; then
       local -a post_rid_args=()
       [ -n "${CHECK_RUN_ID:-}" ] && post_rid_args=(--active-run-id "$CHECK_RUN_ID")
@@ -977,7 +1108,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   case "$step_verdict" in
     PASS)
       record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
-      gate_pass "$label"
+      gate_pass "$label$pass_lost"
       ;;
     UNRUN)
       record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
@@ -1323,7 +1454,7 @@ run_test_lane() {
           local u_cmd_json u_env_json u_out
           u_cmd_json="$(json_array_of "${u_cmd[@]}")"
           u_env_json="$(json_env_of "${u_env[@]}")"
-          if u_out="$(python3 -B "$tsp" receipt-write \
+          if u_out="$(write_job_receipt "$tsp" "$job_log.receipt-err" \
             --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
             --status "$u_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
             --command-json "$u_cmd_json" --rch-env-json "$u_env_json" \
@@ -1331,8 +1462,10 @@ run_test_lane() {
             --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
             --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
             --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
-            --run-id "${CHECK_RUN_ID:-}" 2>/dev/null)"; then
+            --run-id "${CHECK_RUN_ID:-}")"; then
             rec_u="$(printf '%s' "$u_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
+          else
+            lane_tally receipt-lost "$(receipt_not_kept "$u_outcome" "$job" "$job_log.receipt-err" "$visit_log" | tr '\t\n' '  ')"
           fi
         fi
       else
@@ -1404,7 +1537,7 @@ run_test_lane() {
           done
           rk_args+=(--rerun-reason "${CHECK_RERUN_KILLED_REASON}")
         fi
-        if rw_out="$(python3 -B "$tsp" receipt-write \
+        if rw_out="$(write_job_receipt "$tsp" "$job_log.receipt-err" \
           --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$job" \
           --status "$job_outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
           --command-json "$j_cmd_json" --rch-env-json "$j_env_json" \
@@ -1412,14 +1545,21 @@ run_test_lane() {
           --target-triple "$CHECK_TARGET_TRIPLE" --started "$job_started" --finished "$job_finished" \
           --duration-secs "$job_dur" --exit-code "$rc" --log-file "$job_log" \
           --worker "$job_worker" --visit "$visit_num" --attempt "$attempt" \
-          --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" 2>/dev/null)"; then
+          --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}")"; then
           rec_digest="$(printf '%s' "$rw_out" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["receipt_digest"])')"
+        elif [ "$job_outcome" = "PASS" ]; then
+          # A PASS whose receipt the writer refused (one without a positive test witness, or
+          # a writer that failed) is UNRUN, and the next visit runs it again.
+          lane_tally unrun "$job"
+          lane_tally refused 1
+          lane_tally pass-not-kept "$(receipt_not_kept PASS "$job" "$job_log.receipt-err" "$visit_log" | tr '\t\n' '  ')"
         else
-          # Receipt validation rejected a PASS without positive test witness -> treat as UNRUN!
-          if [ "$job_outcome" = "PASS" ]; then
-            lane_tally unrun "$job"
-            lane_tally refused 1
-          fi
+          # A later visit could not see this FAIL or KILLED and would run the job again.
+          lane_tally receipt-lost "$(receipt_not_kept "$job_outcome" "$job" "$job_log.receipt-err" "$visit_log" | tr '\t\n' '  ')"
+          printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=none\n' \
+            "$job" "$visit_num" "$attempt" "$job_worker" "$rc" "$job_dur" >>"$visit_log"
+          stop_lanes
+          break
         fi
       fi
       printf '==== job-log label=%s visit=%s attempt=%s worker=%s exit=%s secs=%s receipt=%s\n' \
@@ -1485,15 +1625,37 @@ builds_have_a_lane() {
   [ -n "$CHECK_TEST_WORKERS" ] && [ "${CHECK_FRESH:-0}" != 1 ] && job_receipts_enabled
 }
 
+# end_visit_at_a_lost_build_receipt: right after the test step, a build of its lane
+# whose FAIL or KILLED receipt was not kept fails in its own place, naming the
+# writer's error, and the visit ends: a later visit could not see that failure and
+# would run the build again. No other step is asked for first, so no job runs after
+# the lost failure (fa-ep5k).
+end_visit_at_a_lost_build_receipt() {
+  local lane_outcome lost=0
+  for lane_outcome in $LANE_BUILD_OUTCOMES; do
+    case "${lane_outcome#*=}" in
+      receipt-lost-*)
+        single_build "${lane_outcome%%=*}"
+        lost=1
+        ;;
+    esac
+  done
+  [ "$lost" -eq 0 ] && return
+  gate_verdict
+  exit $?
+}
+
 # run_build_lane <result file>: $SINGLE_BUILDS one after another, for run_lanes.
 # Each step is still asked for in its own place, where it reads its receipt; what
 # this lane prints and records is kept in <result file>.out and .steps. A build that
 # the fleet refused here, or whose PASS left no receipt, is submitted again there.
 # One that ran without a PASS is not, receipt or none: the gate gets its outcome and
-# its log. cargo_build ends the shell on an unsettled completion or a moved tree: the
-# trap then names the build, and no lane starts another job. A build named by
-# --rerun-killed is left to its own place: killed again here, it would be repeated
-# there under the same reason. The variables are this lane's own shell's.
+# its log. cargo_build ends the shell on an unsettled completion, a moved tree, or a
+# FAIL or KILLED whose receipt was not kept: the trap then names the build, and no
+# lane starts another job. The last one fails in its own place, right after the test
+# step, and the visit ends there (fa-ep5k). A build named by --rerun-killed is left
+# to its own place: killed again here, it would be repeated there under the same
+# reason. The variables are this lane's own shell's.
 run_build_lane() {
   result="$1"
   lane_build=""
@@ -1502,8 +1664,14 @@ run_build_lane() {
   : >"$result.out"
   STEP_MANIFEST="$result.steps"
   : >"$STEP_MANIFEST"
-  trap '[ "$BUILD_OUTCOME" = tree-moved ] || BUILD_OUTCOME=recovery
-    lane_tally "$BUILD_OUTCOME" "$lane_build"; lane_tally "done" ""; stop_lanes' EXIT
+  trap 'case "$BUILD_OUTCOME" in
+      tree-moved) lane_tally tree-moved "$lane_build" ;;
+      receipt-lost-*)
+        cp "$LOG_DIR/$lane_build.log" "$LOG_DIR/test-jobs/lane-build.$lane_build.log"
+        lane_tally build-ended "$lane_build=$BUILD_OUTCOME" ;;
+      *) lane_tally recovery "$lane_build" ;;
+    esac
+    lane_tally "done" ""; stop_lanes' EXIT
   for lane_build in $SINGLE_BUILDS; do
     ! lane_ends || break
     [ "$lane_build" != "${CHECK_RERUN_KILLED_JOB:-}" ] || continue
@@ -1566,6 +1734,8 @@ run_lanes() {
           recovery) recovery_job="${recovery_job:+$recovery_job }$value" ;;
           tree-moved) tree_moved_job="${tree_moved_job:+$tree_moved_job }$value" ;;
           stopped) stopped_refusals=1 ;;
+          receipt-lost) receipt_lost+=("$value") ;;
+          pass-not-kept) pass_not_kept+=("$value") ;;
           build-ended) LANE_BUILD_OUTCOMES+=" $value" ;;
           done) complete=1 ;;
         esac
@@ -1767,7 +1937,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   fi
 
   local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
-  local -a failed=() killed=() unrun=() stale=()
+  local -a failed=() killed=() unrun=() stale=() receipt_lost=() pass_not_kept=()
   local visit_log="$job_dir/visit-transcript.log"
   : >"$visit_log"
   [ -n "$builds_lane" ] && lanes+=("$builds_lane")
@@ -1781,6 +1951,21 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   dur=$((t1 - t0))
 
   if [ "$use_receipts" -eq 1 ]; then
+    local pass_note=""
+    if [ "${#pass_not_kept[@]}" -gt 0 ]; then
+      pass_note="$(printf '%s; ' "${pass_not_kept[@]}")"
+    fi
+    if [ "${#receipt_lost[@]}" -gt 0 ]; then
+      # This visit's results stand, and the visit ends: no later visit could see the FAIL
+      # or KILLED whose receipt was not kept, and it would run that job again (fa-ep5k).
+      cat "$visit_log" >>"$log"
+      local lost_text
+      lost_text="$(printf '%s; ' "${receipt_lost[@]}")"
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+      gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; isolated stale: ${stale[*]:-none}; ${lost_text}${pass_note}log: $log)"
+      gate_verdict
+      exit $?
+    fi
     local -a post_args=()
     [ -n "${CHECK_RUN_ID:-}" ] && post_args+=(--active-run-id "$CHECK_RUN_ID")
     [ "${CHECK_FRESH:-0}" = "1" ] && [ -z "${CHECK_RUN_ID:-}" ] && post_args+=(--ignore-pass-before "$visit_started")
@@ -1852,6 +2037,7 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
 ' "$status_json" "$visit_log" "$log"
     fi
     printf '==== %s\n' "$progress_line" >>"$log"
+    [ "${#pass_not_kept[@]}" -eq 0 ] || printf '==== %s\n' "${pass_not_kept[@]}" >>"$log"
     [ -n "$merged_conflicts" ] && printf '==== conflicting PASS and FAIL receipts (FAIL wins): %s\n' "$merged_conflicts" >>"$log"
     [ -n "$merged_errors" ] && printf '==== receipt errors: %s\n' "$merged_errors" >>"$log"
     local step_st="$started" step_fin="$finished"
@@ -1866,6 +2052,12 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
     local admission_detail=""
     if [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ "$stopped_refusals" -eq 1 ] || [ -n "$merged_missing" ]; then
       admission_detail="visit $visit_num attempted $count of $planned targets (refused=$refused_total, missing=${merged_missing:-none}, oldest_receipt=$oldest_receipt); inventory: $jobs"
+      local lane_outcome
+      for lane_outcome in $LANE_BUILD_OUTCOMES; do
+        case "${lane_outcome#*=}" in
+          receipt-lost-*) admission_detail+="; stopped when the ${lane_outcome#*=receipt-lost-} receipt of ${lane_outcome%%=*} was not kept" ;;
+        esac
+      done
       [ -n "$recovery_job" ] && admission_detail+="; stopped at $recovery_job — recover the existing RCH wrapper before retrying"
       [ -n "$tree_moved_job" ] && admission_detail+="; stopped at $tree_moved_job — working tree changed during non-overlay job"
       [ "$stopped_refusals" -eq 1 ] && admission_detail+="; stopped after $CHECK_CONSECUTIVE_REFUSAL_LIMIT consecutive refused jobs"
@@ -1873,12 +2065,12 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
     fi
     if [ -n "$merged_failed" ] || [ -n "$merged_killed" ] || [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
       record_step_verdict "$label" "FAIL" "$step_st" "$step_fin" "$dur" "$log"
-      gate_fail "$label (jobs failed: ${merged_failed:-${failed[*]:-none}}; killed: ${merged_killed:-${killed[*]:-none}}; isolated stale: ${stale[*]:-none}; ${merged_conflicts:+conflicts: $merged_conflicts; }${progress_line}; ${admission_detail:+$admission_detail; }log: $log)"
+      gate_fail "$label (jobs failed: ${merged_failed:-${failed[*]:-none}}; killed: ${merged_killed:-${killed[*]:-none}}; isolated stale: ${stale[*]:-none}; ${merged_conflicts:+conflicts: $merged_conflicts; }${progress_line}; ${pass_note}${admission_detail:+$admission_detail; }log: $log)"
       gate_diag "---- $label: failed tests"
       grep -E '^test .+ \.\.\. FAILED$' "$log" >&2 || true
     elif [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ "$stopped_refusals" -eq 1 ] || [ -n "$merged_missing" ] || [ -n "$merged_errors" ]; then
       record_step_verdict "$label" "UNRUN" "$step_st" "$step_fin" "$dur" "$log"
-      gate_unrun "$label — $progress_line; ${merged_errors:+errors: $merged_errors; }${admission_detail}; log: $log"
+      gate_unrun "$label — $progress_line; ${merged_errors:+errors: $merged_errors; }${pass_note}${admission_detail}; log: $log"
     elif ! grep -Eq '^test result: ok\. ' "$log" || [ "${passed_total:-0}" -le 0 ]; then
       record_step_verdict "$label" "UNRUN" "$step_st" "$step_fin" "$dur" "$log"
       gate_unrun "$label — $merged_passed jobs exited 0 without a positive 'test result: ok. N passed' completion marker; log: $log"
@@ -2022,14 +2214,23 @@ run_list_lane() {
         done
         rk_args+=(--rerun-reason "$CHECK_RERUN_KILLED_REASON")
       fi
-      python3 -B "$tsp" receipt-write \
-        --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$package" \
-        --status "$outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
-        --command-json "$l_cmd_json" --rch-env-json "$l_env_json" \
-        --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
-        --target-triple "$CHECK_TARGET_TRIPLE" --started "$j_st" --finished "$j_fin" \
-        --duration-secs "$j_dur" --exit-code "$rc" --log-file "$part" \
-        --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" >/dev/null 2>&1 || true
+      if ! write_job_receipt "$tsp" "$part.receipt-err" \
+          --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$package" \
+          --status "$outcome" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
+          --command-json "$l_cmd_json" --rch-env-json "$l_env_json" \
+          --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
+          --target-triple "$CHECK_TARGET_TRIPLE" --started "$j_st" --finished "$j_fin" \
+          --duration-secs "$j_dur" --exit-code "$rc" --log-file "$part" \
+          --visit "$visit_num" --attempt "$attempt" --run-id "${CHECK_RUN_ID:-}" "${rk_args[@]}" >/dev/null; then
+        if [ "$outcome" = "PASS" ]; then
+          lane_tally pass-not-kept "$(receipt_not_kept PASS "$package" "$part.receipt-err" "$result.log" | tr '\t\n' '  ')"
+        else
+          # A later visit could not see this FAIL or KILLED and would list the package again.
+          lane_tally receipt-lost "$(receipt_not_kept "$outcome" "$package" "$part.receipt-err" "$result.log" | tr '\t\n' '  ')"
+          stop_lanes
+          break
+        fi
+      fi
     fi
   done
   lane_tally "done" ""
@@ -2152,12 +2353,25 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   fi
 
   local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
-  local -a failed=() killed=() unrun=() stale=()
+  local -a failed=() killed=() unrun=() stale=() receipt_lost=() pass_not_kept=()
   local visit_log="$log"
   run_lanes run_list_lane "$job_dir/list-lane" "${lanes[@]}"
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   dur=$(($(date +%s) - t0))
   if [ "$use_receipts" -eq 1 ]; then
+    local pass_note=""
+    if [ "${#pass_not_kept[@]}" -gt 0 ]; then
+      pass_note="$(printf '%s; ' "${pass_not_kept[@]}")"
+    fi
+    if [ "${#receipt_lost[@]}" -gt 0 ]; then
+      # A FAIL or KILLED listing whose receipt was not kept ends the visit (fa-ep5k).
+      local lost_text
+      lost_text="$(printf '%s; ' "${receipt_lost[@]}")"
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+      gate_fail "$label (this visit: failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; ${lost_text}${pass_note}log: $log)"
+      gate_verdict
+      exit $?
+    fi
     local -a post_rid=()
     [ -n "${CHECK_RUN_ID:-}" ] && post_rid=(--active-run-id "$CHECK_RUN_ID")
     local merge_rc=0
@@ -2166,6 +2380,8 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$CHECK_TARGET_TRIPLE" \
       --check-script-blob "$CHECK_SCRIPT_BLOB" --expected-jobs "$expected_json" \
       --refused-count "$refused_total" --write-log "$log" "${post_rid[@]}" || merge_rc=$?
+    # The read rewrote the log from the receipts; a PASS that left none is named again.
+    [ "${#pass_not_kept[@]}" -eq 0 ] || printf '==== %s\n' "${pass_not_kept[@]}" >>"$log"
     if [ "$merge_rc" -eq 3 ]; then
       # This visit's own results stand; the receipts kept by earlier visits are unread.
       local r_why
@@ -2195,10 +2411,10 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
     [ "$m_fin" != "none" ] && [ "$count" -eq 0 ] && step_fin="$m_fin"
     if [ -n "$m_failed" ] || [ -n "$m_killed" ] || [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ]; then
       record_step_verdict "$label" "FAIL" "$step_st" "$step_fin" "$dur" "$log"
-      gate_fail "$label (failed: ${m_failed:-${failed[*]:-none}}; killed: ${m_killed:-${killed[*]:-none}}; $m_prog); log: $log"
+      gate_fail "$label (failed: ${m_failed:-${failed[*]:-none}}; killed: ${m_killed:-${killed[*]:-none}}; ${pass_note}$m_prog); log: $log"
     elif [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ -n "$m_missing" ]; then
       record_step_verdict "$label" "UNRUN" "$step_st" "$step_fin" "$dur" "$log"
-      gate_unrun "$label — $m_prog; log: $log"
+      gate_unrun "$label — ${pass_note}$m_prog; log: $log"
     elif ! grep -Eq ': test$' "$log"; then
       record_step_verdict "$label" "UNRUN" "$step_st" "$step_fin" "$dur" "$log"
       gate_unrun "$label — every listing exited 0 with zero listed tests; log: $log"
@@ -2329,35 +2545,42 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
     gate_fail "$label changed this run's step manifest ($STEP_MANIFEST); a gate script must not inherit CHECK_STEP_MANIFEST; log: $log"
   elif [ "$rc" -eq 0 ]; then
-    if [ "$use_local_receipt" -eq 1 ]; then
-      python3 -B "$tsp" receipt-write \
+    local lost=""
+    if [ "$use_local_receipt" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
         --status PASS --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
         --command-json "$cmd_json" --rch-env-json "{}" \
         --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
         --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
         --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-        --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
+        --run-id "${CHECK_RUN_ID:-}" >/dev/null; then
+      lost="; $(receipt_not_kept PASS "$label" "$log.receipt-err" "$log")"
     fi
     record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
-    gate_pass "$label ($tally)"
+    gate_pass "$label ($tally$lost)"
   elif [ "$rc" -eq 2 ] && grep -q '^UNRUN ' "$log"; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
     gate_unrun "$label — $(grep -m1 '^UNRUN ' "$log" | cut -c7-); log: $log"
   else
-    if [ "$use_local_receipt" -eq 1 ]; then
-      python3 -B "$tsp" receipt-write \
+    local lost=""
+    if [ "$use_local_receipt" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
         --status FAIL --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
         --command-json "$cmd_json" --rch-env-json "{}" \
         --check-script-blob "$CHECK_SCRIPT_BLOB" --toolchain "$CHECK_TOOLCHAIN" \
         --target-triple "$CHECK_TARGET_TRIPLE" --started "$started" --finished "$finished" \
         --duration-secs "$dur" --exit-code "$rc" --log-file "$log" \
-        --run-id "${CHECK_RUN_ID:-}" >/dev/null 2>&1 || true
+        --run-id "${CHECK_RUN_ID:-}" >/dev/null; then
+      lost="; $(receipt_not_kept FAIL "$label" "$log.receipt-err" "$log")"
     fi
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-    gate_fail "$label (exit $rc; $tally); log: $log"
+    gate_fail "$label (exit $rc; $tally$lost); log: $log"
     grep '^FAIL ' "$log" >&2 || true
+    if [ -n "$lost" ]; then
+      # No later visit could see this FAIL, and it would run the gate again.
+      gate_verdict
+      exit $?
+    fi
   fi
 }
 
@@ -2459,6 +2682,7 @@ if [ "$QUICK" -eq 0 ]; then
   # its package's build repeats none of it.
   cargo_test_jobs "$builds_lane"
   if [ -n "$builds_lane" ]; then
+    end_visit_at_a_lost_build_receipt
     single_build check
     single_build clippy
   fi
