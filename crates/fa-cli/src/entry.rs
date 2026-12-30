@@ -25,7 +25,7 @@ use std::io::Write;
 use crate::args;
 use crate::authority::{CapabilityToken, LaunchAuthority};
 use crate::cli::{self, Books, Captured, Files};
-use crate::client::{self, ClientError};
+use crate::client::{self, Asked, ClientError};
 use crate::lease::{Lease, LeaseError};
 use crate::verbs;
 
@@ -410,6 +410,18 @@ fn command_words(parsed: &args::Args, reg: &verbs::Registry) -> Vec<String> {
     reg.expand_alias(&parsed.positional)
 }
 
+/// What a command asks of the daemon, as far as a missing answer to it is
+/// concerned.
+fn asked(parsed: &args::Args, reg: &verbs::Registry) -> Asked {
+    if !cli::only_reads(parsed, reg) {
+        return Asked::Write;
+    }
+    match command_words(parsed, reg).as_slice() {
+        [verb, target, ..] if verb == "verify" && target == "book" => Asked::WholeBook,
+        _ => Asked::Read,
+    }
+}
+
 fn discovery(parsed: &args::Args, reg: &verbs::Registry) -> bool {
     let words = command_words(parsed, reg);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -481,7 +493,10 @@ fn through_daemon(
                     socket.display(),
                 )),
             },
-            error => cli::Fail::Internal(format!("fad transport: {error}")),
+            error => {
+                let (message, fix) = error.explained(asked(parsed, reg), dir);
+                cli::Fail::Unanswered { message, fix }
+            }
         })
     };
     let sign_on_client = parsed.flag("--sign-key").is_some();
@@ -536,6 +551,54 @@ fn through_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command counts as a write unless its route needs nothing but read or
+    /// verify; what a missing answer says depends on it.
+    #[test]
+    fn a_missing_answer_is_read_by_what_the_command_asked_for() {
+        let reg = verbs::registry().unwrap();
+        for (words, expected) in [
+            (&["verify", "book", "--json"][..], Asked::WholeBook),
+            (
+                &["verify", "registers", "--fiscal-year", "2026"],
+                Asked::Read,
+            ),
+            (&["tb", "--period", "FY2026-P03"], Asked::Read),
+            (
+                &["tb", "--period", "FY2026-P03", "--certificate-out", "c"],
+                Asked::Write,
+            ),
+            (&["gl", "--account", "1000"], Asked::Read),
+            (&["post", "--intent", "e.json"], Asked::Write),
+            (&["commit", "--plan", "p"], Asked::Write),
+            (&["period", "close", "FY2026-P03"], Asked::Write),
+            (&["no-such-command"], Asked::Write),
+        ] {
+            let argv: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
+            let parsed = args::parse(&argv, &reg.value_flags(), &reg.switches()).unwrap();
+            assert_eq!(asked(&parsed, reg), expected, "{words:?}");
+        }
+    }
+
+    /// The robot line and the text on stderr both carry the next step.
+    #[test]
+    fn a_missing_answer_ends_in_an_error_with_a_next_step() {
+        let error = ClientError::Timeout {
+            timeout_ms: 300_000,
+            phase: client::Phase::ReceivingResponse,
+        };
+        let argv = ["verify", "book", "--json"].map(String::from);
+        let book = std::path::Path::new("/books/co");
+        let (exit, out) = cli::unanswered(&argv, &error, Asked::WholeBook, book, true);
+        assert_eq!(exit, 5, "{out:?}");
+        let reg = verbs::registry().unwrap();
+        assert_eq!(reg.check_line(out.stdout.trim()), Ok("error"));
+        let line = crate::json::parse(out.stdout.trim()).unwrap();
+        let data = line.get("data").unwrap();
+        let fix = data.get("fix").and_then(crate::json::Json::as_str).unwrap();
+        assert!(fix.contains("fa verify projections --book /books/co"));
+        assert!(out.stderr.contains(&format!("\n  fix: {fix}")), "{out:?}");
+    }
 
     #[test]
     fn robot_spelling_preserves_token_and_transport_selection() {

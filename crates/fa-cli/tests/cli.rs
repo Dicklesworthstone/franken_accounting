@@ -6014,6 +6014,22 @@ fn verify_book_passes_unmaterialized_periods_and_names_only_drifting_ones() -> s
                     "{out}{err}"
                 );
             }
+            // The command it names to look closer runs as printed and finds
+            // the same: these checks take the periods to check.
+            let error = doc(out.lines().last().unwrap());
+            let fix = text(&error, "fix");
+            let command = "fa verify registers --fiscal-year 2026 --require-materialized --json";
+            assert!(fix.ends_with(&format!(": {command}")), "{fix}");
+            let words: Vec<&str> = command.split(' ').skip(1).collect();
+            let (code, out, err) = run(&words);
+            assert_eq!(code, 8, "{out}{err}");
+            let finding = doc(out.lines().last().unwrap());
+            let message = text(&finding, "message");
+            assert!(
+                message.contains("register caches are uninitialized or stale in ")
+                    && message.contains("FY2026-P03"),
+                "{out}{err}"
+            );
         }
     }
 

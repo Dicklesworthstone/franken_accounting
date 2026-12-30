@@ -38,6 +38,21 @@ impl core::fmt::Display for Phase {
     }
 }
 
+/// What a call asked for, as far as its missing answer is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The daemon's own state (`fad status`).
+    Status,
+    /// The daemon's end (`fad stop`).
+    Stop,
+    /// A command that only reads the book.
+    Read,
+    /// `fa verify book`: a read made of checks that each run alone as well.
+    WholeBook,
+    /// Any other command: it may have posted.
+    Write,
+}
+
 /// Why a call did not produce a response.
 #[derive(Debug)]
 pub enum ClientError {
@@ -57,20 +72,64 @@ impl core::fmt::Display for ClientError {
         match self {
             Self::Connect(e) => write!(f, "connect: {e}"),
             Self::Frame(e) => write!(f, "{e}"),
-            Self::Timeout { timeout_ms, phase } => {
-                write!(
-                    f,
-                    "request timed out after {timeout_ms} ms while {phase} ([daemon] request_timeout_ms); check `fad status --book <dir>`"
-                )?;
-                if *phase != Phase::Connecting {
-                    f.write_str(
-                        "; the request may already have committed: confirm its outcome before retrying; any idempotent retry must use the unchanged request and its original key",
-                    )?;
-                }
-                Ok(())
-            }
+            Self::Timeout { timeout_ms, phase } => write!(
+                f,
+                "no answer within {timeout_ms} ms while {phase} ([daemon] request_timeout_ms)"
+            ),
             Self::Runtime(e) => write!(f, "runtime: {e}"),
         }
+    }
+}
+
+impl ClientError {
+    /// What the missing answer means for the one who `asked`, and what to do
+    /// next. fad runs one request at a time to its end, whether or not its
+    /// caller still waits. So a write that was sent may have an outcome to
+    /// look up; a read never has one, and is not told that it may have.
+    #[must_use]
+    pub fn explained(&self, asked: Asked, book: &Path) -> (String, Option<String>) {
+        let book = crate::cli::shell_word(&book.display().to_string());
+        let free = format!("`fad status --book {book}` answers as soon as fad is free again");
+        let (meaning, fix) = match (self, asked) {
+            (
+                Self::Timeout {
+                    phase: Phase::Connecting,
+                    ..
+                },
+                _,
+            ) => (
+                "the request never reached fad, so nothing was done",
+                format!("{free}; then repeat the command"),
+            ),
+            (Self::Timeout { .. } | Self::Frame(_), Asked::Write) => (
+                "the request may already have committed: confirm its outcome before retrying; any idempotent retry must use the unchanged request and its original key",
+                format!(
+                    "{free}; then look for the outcome before you repeat anything, and repeat only the unchanged request with its original key"
+                ),
+            ),
+            (Self::Timeout { .. }, Asked::Read | Asked::WholeBook) => (
+                "this command only reads the book: it posted nothing, and there is no outcome to look up. fad works on one request at a time and finishes what it has begun; until then nobody else gets an answer either",
+                if asked == Asked::WholeBook {
+                    crate::cli::one_check_at_a_time(&book)
+                } else {
+                    format!(
+                        "{free}; then repeat the command. A read that always takes longer than this has no time limit while no fad serves the book: whoever runs fad can end it for that with `fad stop --book {book}`"
+                    )
+                },
+            ),
+            (Self::Timeout { .. }, Asked::Status) => (
+                "fad works on one request at a time and finishes what it has begun; it seems to be at work on another one",
+                free,
+            ),
+            (Self::Timeout { .. }, Asked::Stop) => (
+                "fad works on one request at a time and finishes what it has begun; it may still stop when it comes to this one",
+                format!("`fad status --book {book}` says whether it still serves the book"),
+            ),
+            (Self::Connect(_) | Self::Frame(_) | Self::Runtime(_), _) => {
+                return (format!("fad transport: {self}"), None);
+            }
+        };
+        (format!("fad transport: {self}; {meaning}"), Some(fix))
     }
 }
 

@@ -1,6 +1,8 @@
 //! `fa verify book|registers|projections|availability|open-items|schedules|periods|approvals|usage|fx-conversion|entities|replay|...`
 //! (plan §15.3, §16; extracted from `cli.rs` in Wave 6, `fa-r8zg.5`).
 
+use std::collections::BTreeSet;
+
 use fa::book::{Book, BookError, BookKeys, Entropy};
 use fa_journal::{Capability, UnitPolicy};
 use fa_money::Amount;
@@ -182,6 +184,45 @@ const BOOK_VERIFY_TARGETS: [&str; 18] = [
     "replay",
 ];
 
+/// Whether a target of `fa verify book` checks the periods it is given.
+fn by_period(target: &str) -> bool {
+    matches!(target, "entities" | "registers" | "functional-registers")
+}
+
+/// The command that runs one target of `fa verify book` alone. `periods`
+/// selects the periods for a target that takes them.
+fn alone(target: &str, periods: &str) -> String {
+    let command = if target == "functional-registers" {
+        "fa verify registers --functional".to_string()
+    } else {
+        format!("fa verify {target}")
+    };
+    if by_period(target) {
+        format!("{command} {periods}")
+    } else {
+        command
+    }
+}
+
+/// What to run instead of a `fa verify book` that found no time to finish:
+/// its targets, each a request of its own. `book` is a shell word.
+pub(crate) fn one_check_at_a_time(book: &str) -> String {
+    let (whole, periodic): (Vec<&str>, Vec<&str>) = BOOK_VERIFY_TARGETS
+        .into_iter()
+        .partition(|target| !by_period(target));
+    let (first, others) = whole.split_first().map_or(("", &[][..]), |(f, o)| (*f, o));
+    let periodic: Vec<String> = periodic
+        .into_iter()
+        .map(|target| format!("`{}`", alone(target, "--fiscal-year <year>")))
+        .collect();
+    format!(
+        "run its checks one at a time, each with the whole time limit to itself: `{} --book {book} --json`, then the same with {}; and for each fiscal year {}",
+        alone(first, ""),
+        others.join(", "),
+        periodic.join(", ")
+    )
+}
+
 /// `fa verify book`: every book-level verify target in one call, entities
 /// and registers over every period. Each target emits its own event; then
 /// `book_verification` names each target's verdict. Any target's
@@ -198,7 +239,7 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa verify book --book <dir> --json",
         ));
     }
-    let periods: Vec<String> = {
+    let (periods, years): (Vec<String>, BTreeSet<i32>) = {
         let principal = ctx.principal(args);
         let capability = ctx.capability(args, &["read", "verify"])?;
         let book = ctx.books.open_admitted(args, |book| {
@@ -206,16 +247,15 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
         book.periods(&capability)??
             .into_iter()
-            .map(|p| p.code)
-            .collect()
+            .map(|p| (p.code, p.fiscal_year))
+            .unzip()
     };
     let mut targets = Vec::new();
     let mut human = Vec::new();
     let mut failed = Vec::new();
     let mut first_error = None;
     for target in BOOK_VERIFY_TARGETS {
-        let by_period = matches!(target, "entities" | "registers" | "functional-registers");
-        let (verdict, detail) = if by_period && periods.is_empty() {
+        let (verdict, detail) = if by_period(target) && periods.is_empty() {
             ("skipped", "the book has no periods".to_string())
         } else {
             let mut sub = args.clone();
@@ -236,7 +276,7 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             if target != "registers" {
                 sub.switches.retain(|s| s != "--require-materialized");
             }
-            if by_period {
+            if by_period(target) {
                 sub.flags.insert("--period".to_string(), periods.clone());
             }
             match verify_cmd(ctx, &sub) {
@@ -285,6 +325,22 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &human.join("\n"),
     );
     if !failed.is_empty() {
+        let mut commands = Vec::new();
+        for target in &failed {
+            let strict = if *target == "registers" && args.switch("--require-materialized") {
+                " --require-materialized"
+            } else {
+                ""
+            };
+            if by_period(target) {
+                commands.extend(years.iter().map(|year| {
+                    let command = alone(target, &format!("--fiscal-year {year}"));
+                    format!("{command}{strict} --json")
+                }));
+            } else {
+                commands.push(format!("{} --json", alone(target, "")));
+            }
+        }
         return Err(Fail::Verification {
             message: format!("book verification failed: {}", failed.join(", ")),
             detail: Json::Arr(targets),
@@ -293,19 +349,7 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             fix: Some(format!(
                 "run each failing target alone for its finding: {}",
-                failed
-                    .iter()
-                    .map(|t| {
-                        if *t == "functional-registers" {
-                            "fa verify registers --functional --period <code> --json".to_string()
-                        } else if *t == "registers" && args.switch("--require-materialized") {
-                            format!("fa verify {t} --require-materialized --json")
-                        } else {
-                            format!("fa verify {t} --json")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                commands.join("; ")
             )),
         });
     }

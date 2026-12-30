@@ -25,7 +25,7 @@ use asupersync::runtime::RuntimeBuilder;
 use fa::book::{Book, BookKeys, Entropy};
 use fa_cli::args::{self, Args, nearest};
 use fa_cli::cli;
-use fa_cli::client::{self, ClientError};
+use fa_cli::client::{self, Asked, ClientError};
 use fa_cli::json::{Json, obj, s};
 use fa_cli::lease::{Lease, LeaseError};
 use fa_cli::verbs::{self, Daemon};
@@ -804,7 +804,7 @@ fn status(argv: &[String], parsed: &Args, d: &Daemon, dir: &Path) -> u8 {
             response.exit
         }
         Err(ClientError::Connect(_)) => not_serving(dir, &socket, Some(holder), json),
-        Err(e) => cli::foundation_error(argv, format!("fad transport: {e}"), false).0,
+        Err(e) => cli::unanswered(argv, &e, Asked::Status, dir, false).0,
     }
 }
 
@@ -860,7 +860,7 @@ fn stop(argv: &[String], parsed: &Args, d: &Daemon, dir: &Path) -> u8 {
             )
             .0
         }
-        Err(e) => cli::foundation_error(argv, format!("fad transport: {e}"), false).0,
+        Err(e) => cli::unanswered(argv, &e, Asked::Stop, dir, false).0,
     }
 }
 

@@ -196,6 +196,7 @@ pub(crate) use statement::{
 mod verify;
 #[cfg(test)]
 use verify::availability_fields;
+pub(crate) use verify::one_check_at_a_time;
 use verify::verify_cmd;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -329,6 +330,12 @@ pub(crate) enum Fail {
     /// The environment cannot serve the command (no daemon where one was
     /// asked for): exit 4.
     Environment(String),
+    /// The daemon's answer to this command is missing, with what to do about
+    /// it where something can be done: a foundation failure, exit 5.
+    Unanswered {
+        message: String,
+        fix: Option<String>,
+    },
 }
 
 impl From<UsageError> for Fail {
@@ -1443,30 +1450,33 @@ pub(crate) fn correct_read_flags(argv: &[String], reg: &Registry) -> (Vec<String
     if warnings.is_empty() {
         return (corrected, warnings);
     }
-    // Read-class is what the command's bound route requires: nothing but
-    // read or verify (a certifying `tb --certificate-out` needs produce).
     let reads = args::parse(&corrected, &reg.value_flags(), &reg.switches())
-        .ok()
-        .and_then(|mut parsed| {
-            parsed.positional = reg.expand_alias(&parsed.positional);
-            let verb = reg.verb(parsed.positional.first()?)?;
-            if let Some(default) = &verb.default_subcommand
-                && parsed.positional.len() == 1
-            {
-                parsed.positional.push(default.clone());
-            }
-            let (ops, _) = bound_command_rule(&verb.name, &parsed)?;
-            Some(
-                ops.iter()
-                    .all(|op| matches!(op, fa_policy::Op::Read | fa_policy::Op::Verify)),
-            )
-        })
-        .unwrap_or(false);
+        .is_ok_and(|parsed| only_reads(&parsed, reg));
     if reads {
         (corrected, warnings)
     } else {
         (apply_flag_aliases(argv, reg), Vec::new())
     }
+}
+
+/// Whether the command only reads: its bound route requires nothing but read
+/// or verify (a certifying `tb --certificate-out` needs produce). A command
+/// without a route of its own counts as a write.
+pub(crate) fn only_reads(args: &Args, reg: &Registry) -> bool {
+    let mut args = args.clone();
+    args.positional = reg.expand_alias(&args.positional);
+    let Some(verb) = args.positional.first().and_then(|word| reg.verb(word)) else {
+        return false;
+    };
+    if let Some(default) = &verb.default_subcommand
+        && args.positional.len() == 1
+    {
+        args.positional.push(default.clone());
+    }
+    bound_command_rule(&verb.name, &args).is_some_and(|(ops, _)| {
+        ops.iter()
+            .all(|op| matches!(op, fa_policy::Op::Read | fa_policy::Op::Verify))
+    })
 }
 
 fn run_scoped(
@@ -1834,6 +1844,20 @@ pub fn foundation_error(argv: &[String], message: String, capture: bool) -> (u8,
     host_failure(argv, Fail::Internal(message), capture)
 }
 
+/// The daemon gave no usable answer (exit 5): what `error` means for the one
+/// who `asked`, and what to do next.
+#[must_use]
+pub fn unanswered(
+    argv: &[String],
+    error: &crate::client::ClientError,
+    asked: crate::client::Asked,
+    book: &std::path::Path,
+    capture: bool,
+) -> (u8, Captured) {
+    let (message, fix) = error.explained(asked, book);
+    host_failure(argv, Fail::Unanswered { message, fix }, capture)
+}
+
 pub(crate) fn host_failure(argv: &[String], fail: Fail, capture: bool) -> (u8, Captured) {
     let format = output_format_from_raw_argv(argv);
     finish_into(Out::new_format(format, capture), Err(fail))
@@ -2087,6 +2111,21 @@ fn finish(out: &Out, result: Result<(), Fail>) -> u8 {
             message,
             cite: None,
             fix: None,
+            detail: Json::Null,
+            refusal: Json::Null,
+        },
+        Err(Fail::Unanswered { message, fix }) => Failure {
+            exit: exit::FOUNDATION,
+            refusal_id: None,
+            diag: format!(
+                "error (exit {}): {message}{}",
+                exit::FOUNDATION,
+                fix.as_ref()
+                    .map_or_else(String::new, |hint| format!("\n  fix: {hint}"))
+            ),
+            message,
+            cite: None,
+            fix,
             detail: Json::Null,
             refusal: Json::Null,
         },

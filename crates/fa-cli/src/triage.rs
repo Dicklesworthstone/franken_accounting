@@ -155,7 +155,10 @@ pub(crate) fn describe(fail: &Fail) -> String {
         Fail::RefusalDetail(boxed) => format!("{}: {}", boxed.0.code, boxed.0.message),
         Fail::Book(e) => e.to_string(),
         Fail::Verification { message, .. } => message.clone(),
-        Fail::Internal(m) | Fail::Io(m) | Fail::Environment(m) => m.clone(),
+        Fail::Internal(m)
+        | Fail::Io(m)
+        | Fail::Environment(m)
+        | Fail::Unanswered { message: m, .. } => m.clone(),
     }
 }
 

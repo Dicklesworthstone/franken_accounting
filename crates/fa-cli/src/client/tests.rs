@@ -144,12 +144,101 @@ fn a_peer_that_accepts_a_write_but_never_replies_times_out_without_resending() {
             ),
             "{error}"
         );
-        let message = error.to_string();
+        let (message, fix) = error.explained(Asked::Write, Path::new("/books/co"));
+        let fix = fix.expect("a next step");
         assert!(message.contains("may already have committed"), "{message}");
         assert!(message.contains("unchanged request"), "{message}");
         assert!(message.contains("original key"), "{message}");
-        assert!(message.contains("fad status"), "{message}");
+        assert!(fix.contains("unchanged request"), "{fix}");
+        assert!(fix.contains("original key"), "{fix}");
+        assert!(fix.contains("`fad status --book /books/co`"), "{fix}");
     });
+}
+
+/// Only a write can have an outcome to look up. Whoever asked for anything
+/// else is not sent looking for one, and every answer names a next step.
+#[test]
+fn a_timed_out_read_is_not_told_that_it_may_have_committed() {
+    let timeout = |phase| ClientError::Timeout {
+        timeout_ms: 300_000,
+        phase,
+    };
+    let spaced = Path::new("/books/my co");
+    let reads = [Asked::Read, Asked::WholeBook];
+    let others = [Asked::Status, Asked::Stop];
+    for phase in [Phase::SendingRequest, Phase::ReceivingResponse] {
+        for asked in reads.into_iter().chain(others) {
+            let (message, fix) = timeout(phase).explained(asked, spaced);
+            let fix = fix.unwrap_or_else(|| panic!("{asked:?} has no next step: {message}"));
+            for text in [&message, &fix] {
+                assert!(!text.contains("committed"), "{asked:?}: {text}");
+                assert!(!text.contains("original key"), "{asked:?}: {text}");
+            }
+            assert!(message.contains("within 300000 ms"), "{asked:?}: {message}");
+            assert_eq!(
+                message.contains("it posted nothing"),
+                reads.contains(&asked),
+                "{asked:?}: {message}"
+            );
+            assert!(fix.contains("--book '/books/my co'"), "{asked:?}: {fix}");
+        }
+    }
+
+    // A request that never left did nothing, whatever it asked for.
+    for asked in reads.into_iter().chain(others).chain([Asked::Write]) {
+        let (message, fix) = timeout(Phase::Connecting).explained(asked, spaced);
+        assert!(message.contains("nothing was done"), "{asked:?}: {message}");
+        assert!(!message.contains("committed"), "{asked:?}: {message}");
+        assert!(fix.is_some(), "{asked:?}: {message}");
+    }
+
+    // An answer that broke off says no more about a write than none at all.
+    let broken = ClientError::Frame(FrameError::Truncated {
+        got: 0,
+        expected: PREFIX_BYTES,
+    });
+    let (message, fix) = broken.explained(Asked::Write, spaced);
+    assert!(message.contains("may already have committed"), "{message}");
+    assert!(fix.is_some(), "{message}");
+    let (message, _) = broken.explained(Asked::Read, spaced);
+    assert!(!message.contains("committed"), "{message}");
+}
+
+/// Instead of the whole-book check that found no time to finish, its own
+/// checks: the first one ready to run, and none of them left out.
+#[test]
+fn a_timed_out_whole_book_check_names_its_checks_one_by_one() {
+    let error = ClientError::Timeout {
+        timeout_ms: 300_000,
+        phase: Phase::ReceivingResponse,
+    };
+    let (_, fix) = error.explained(Asked::WholeBook, Path::new("/books/co"));
+    let fix = fix.expect("a next step");
+    let reg = crate::verbs::registry().expect("registry");
+    let first = crate::refusal_object::commands_in(reg, &fix)
+        .into_iter()
+        .next()
+        .expect("a command to run");
+    assert_eq!(
+        first,
+        ["verify", "projections", "--book", "/books/co", "--json"],
+        "{fix}"
+    );
+    let verify = reg.verb("verify").expect("verify");
+    for target in &verify.subcommands {
+        // `close` and `export` take a year or an artifact of their own, and
+        // `book` is the check that did not finish.
+        let own = matches!(target.as_str(), "close" | "export" | "book");
+        let named = fix
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+            .any(|word| word == target);
+        assert!(named || own, "{target} is missing: {fix}");
+    }
+    assert!(!fix.contains("verify book"), "{fix}");
+    assert!(
+        fix.contains("`fa verify registers --functional --fiscal-year <year>`"),
+        "{fix}"
+    );
 }
 
 #[test]

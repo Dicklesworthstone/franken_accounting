@@ -657,7 +657,10 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
         Fail::Usage(u) => u,
         other => UsageError {
             message: match other {
-                Fail::Internal(m) | Fail::Io(m) | Fail::Environment(m) => m,
+                Fail::Internal(m)
+                | Fail::Io(m)
+                | Fail::Environment(m)
+                | Fail::Unanswered { message: m, .. } => m,
                 Fail::Refusal(r) => r.message,
                 Fail::RefusalDetail(boxed) => boxed.0.message,
                 Fail::Book(b) => b.to_string(),
