@@ -373,6 +373,46 @@ pub(crate) fn decode_body(bytes: &[u8]) -> Result<(RecurringSpec, Capability), K
     ))
 }
 
+/// What `p` holds that belongs to one entry, so that no later month can repeat
+/// it. Each is named by the field of the entry file that writes it, or by the
+/// proposal's own field when no entry file can.
+fn held_by_one_entry(p: &EntryPayload) -> Vec<String> {
+    use fa_model::entry as tag;
+    let valued = p.base_totals.is_some() || p.legs.iter().any(|leg| leg.base_amount.is_some());
+    let settles = p.legs.iter().any(|leg| !leg.settles.is_empty());
+    let mut held: Vec<String> = [
+        (p.effective_period.is_some(), "effective_period"),
+        (p.document_date.is_some(), "document_date"),
+        (settles, "settles"),
+        (valued, "a value in the book's currency (fx)"),
+        (p.session_ref.is_some(), "session_ref"),
+        (p.pending.is_some(), "pending"),
+        (!p.supersession.is_empty(), "supersession"),
+        (!p.external_ids.is_empty(), "external_ids"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| *present)
+    .map(|(_, field)| field.to_string())
+    .collect();
+    held.extend(p.extensions.iter().map(|(number, _)| {
+        let field = match *number {
+            tag::EVENT_REF_EXTENSION => "event",
+            tag::DOCUMENT_CLAIM_EXTENSION => "document",
+            tag::EXTERNAL_SUBLEDGER_EXTENSION => "external_subledger",
+            tag::OBLIGATION_MATURITY_EXTENSION => {
+                "the maturity (obligation_maturity, receivable_maturity)"
+            }
+            tag::VALUATION_ADJUSTMENT_EXTENSION => "valuation_adjustments",
+            tag::PRIOR_PERIOD_ADJUSTMENT_EXTENSION => "relates_to",
+            tag::APPLICATION_TERMS_EXTENSION => "application",
+            tag::INTERCOMPANY_PAIRS_EXTENSION => "intercompany_pairs",
+            other => return format!("extension {other}"),
+        };
+        field.to_string()
+    }));
+    held
+}
+
 fn checked_spec(spec: &RecurringSpec, capability: &Capability) -> Result<(), Refusal> {
     let p = &spec.template;
     if spec.name.is_empty()
@@ -384,26 +424,52 @@ fn checked_spec(spec: &RecurringSpec, capability: &Capability) -> Result<(), Ref
             "a schedule name is 1..=128 bytes without surrounding whitespace or control characters",
         ));
     }
-    if capability.sod_profile() != Profile::Human
-        || p.principal_ref != capability.holder()
-        || p.branch_id != Id128::TRUNK
-        || p.class != EntryClass::ORIGINAL
-        || !matches!(p.origin, EntryOrigin::Intent { .. })
-        || p.effective_period.is_some()
-        || p.document_date.is_some()
-        || p.session_ref.is_some()
-        || p.pending.is_some()
-        || !p.supersession.is_empty()
-        || !p.extensions.is_empty()
-        || !p.external_ids.is_empty()
-        || p.base_totals.is_some()
-        || p.legs
-            .iter()
-            .any(|leg| leg.base_amount.is_some() || !leg.settles.is_empty())
-    {
-        return Err(refusal(
-            "monthly recurrence requires a Human-owned trunk Original template without fixed period, document date, session, pending, applications, supersession, extensions, external ids or base valuation",
+    let mut wrong: Vec<String> = [
+        (
+            capability.sod_profile() != Profile::Human,
+            "a person must own a recurring template, and this capability is not a person's",
+        ),
+        (
+            p.principal_ref != capability.holder(),
+            "the template names another preparer than the one who plans it",
+        ),
+        (
+            p.branch_id != Id128::TRUNK,
+            "the template is on a branch, and a schedule posts to the book itself",
+        ),
+        (
+            p.class != EntryClass::ORIGINAL,
+            "only an Original entry recurs, and the template has another class",
+        ),
+        (
+            !matches!(p.origin, EntryOrigin::Intent { .. }),
+            "only an entry someone wrote recurs, and a rule or a control made the template",
+        ),
+    ]
+    .into_iter()
+    .filter(|(broken, _)| *broken)
+    .map(|(_, why)| why.to_string())
+    .collect();
+    let single = held_by_one_entry(p);
+    if !single.is_empty() {
+        let (belongs, them) = if single.len() == 1 {
+            ("belongs", "it")
+        } else {
+            ("belong", "them")
+        };
+        let single = single.join(", ");
+        wrong.push(format!(
+            "a recurring template posts the same entry every time, and {single} {belongs} to one entry"
         ));
+        return Err(Refusal {
+            fix: format!(
+                "leave {single} out of the template and plan the schedule again (`fa robot-docs examples` shows a plain entry); an entry that needs {them} is posted on its own with `fa post --intent <entry.json>`"
+            ),
+            ..refusal(wrong.join("; "))
+        });
+    }
+    if !wrong.is_empty() {
+        return Err(refusal(wrong.join("; ")));
     }
     p.validate().map_err(|e| refusal(e.to_string()))?;
     if p.unit_totals.iter().any(|sum| sum.debits != sum.credits) {

@@ -4304,3 +4304,111 @@ fn confirm_plan_verifies_exact_certificate_digest_for_post_replacement_batch_and
     assert_eq!(text(&period_ok, "event"), "period_transitioned");
     assert_eq!(head(&f.book), before_period + 1);
 }
+
+/// A template that holds something of one entry is told what, in the words of
+/// the entry file, and what to leave out of it. The same template without it is
+/// planned.
+#[test]
+fn a_refused_recurring_template_names_the_condition_it_breaks() {
+    let f = Fixture::with_book(
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+        &["--time-zone", "UTC"],
+    );
+    let sale = f.intent("one-sale", "150.00");
+    let posted = ok(
+        &f.book,
+        &["post", "--intent", &sale, "--evidence", &f.evidence],
+    );
+    let settles = format!(
+        r#","settles":[{{"entry":"{}","ordinal":0,"amount":"150.00 USD"}}]"#,
+        text(&posted, "vid")
+    );
+    let before = head(&f.book);
+    let create = |name: &str, entry: &str, credit: &str| {
+        let template = write(
+            &f.dir,
+            &format!("{name}.json"),
+            &format!(
+                r#"{{{entry}"effective_date":"2026-03-31","description":"Monthly fee","idempotency_key":"{name}","evidence":["{}"],"legs":[{{"side":"debit","account":"1000","amount":"150.00 USD"}},{{"side":"credit","account":"4000","amount":"150.00 USD"{credit}}}]}}"#,
+                f.evidence
+            ),
+        );
+        run(
+            &f.book,
+            &[
+                "schedule",
+                "recurring",
+                "create",
+                "fee",
+                "--template",
+                &template,
+                "--every-months",
+                "1",
+                "--month-end",
+                "ClampToMonthEnd",
+                "--dry-run",
+            ],
+            None,
+        )
+    };
+    let maturity = r#""receivable_maturity":[{"ordinal":0,"status":"contractual","installments":[{"due_date":"2026-04-30","amount":"150.00 USD"}]}],"#;
+    for (name, entry, credit, held) in [
+        (
+            "dated",
+            r#""document_date":"2026-03-30","#,
+            "",
+            "document_date belongs",
+        ),
+        (
+            "period",
+            r#""effective_period":"FY2026-P03","#,
+            "",
+            "effective_period belongs",
+        ),
+        (
+            "related",
+            r#""relates_to":"FY2025-P12","#,
+            "",
+            "relates_to belongs",
+        ),
+        ("settling", "", settles.as_str(), "settles belongs"),
+        (
+            "due",
+            maturity,
+            "",
+            "the maturity (obligation_maturity, receivable_maturity) belongs",
+        ),
+        (
+            "two",
+            r#""document_date":"2026-03-30","effective_period":"FY2026-P03","#,
+            "",
+            "effective_period, document_date belong",
+        ),
+    ] {
+        let (code, refused) = create(name, entry, credit);
+        assert_eq!(code, 2, "{name}: {}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-100", "{name}");
+        assert_eq!(
+            text(&refused, "message"),
+            format!(
+                "a recurring template posts the same entry every time, and {held} to one entry"
+            ),
+            "{name}: only what this template holds is named"
+        );
+        let (what, _) = held.rsplit_once(' ').expect("the field and its verb");
+        assert!(
+            text(&refused, "fix").starts_with(&format!("leave {what} out of the template")),
+            "{name}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            text(get(get(&refused, "refusal"), "fix"), "command"),
+            "fa robot-docs examples",
+            "{name}: the first command only reads"
+        );
+    }
+    let (code, planned) = create("plain", "", "");
+    assert_eq!(code, 0, "{}", planned.render());
+    assert_eq!(text(&planned, "event"), "recurring_plan");
+    assert_eq!(head(&f.book), before, "planning records nothing");
+}

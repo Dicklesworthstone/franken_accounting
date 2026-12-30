@@ -4231,8 +4231,9 @@ fn an_agent_capability_beyond_its_template_ceiling_is_refused() {
     let refused = fa_journal::recurring::plan_recurring(&h.db, &ctx, &h.book, &mcp_preparer, spec)
         .unwrap()
         .expect_err("AI operator on Human-profile Preparer cannot own a recurring template");
-    assert!(
-        refused.message.contains("Human-owned"),
+    assert_eq!(
+        refused.message,
+        "a person must own a recurring template, and this capability is not a person's",
         "unexpected refusal: {refused}"
     );
 }
