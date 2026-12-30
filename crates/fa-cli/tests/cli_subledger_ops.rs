@@ -1691,7 +1691,16 @@ fn recorded_time_is_never_user_supplied_across_model_cli_and_mcp() -> std::io::R
     }
 
     // 2. Intent JSON payloads attempting to supply `recorded_at`, `recorded_time`, or `commit_seq` are refused (exit 2).
-    for bad_field in ["recorded_at", "recorded_time", "commit_seq"] {
+    //    Every other unknown field is refused alike, and the fix names the
+    //    field that was meant or all there are (fa-b0em).
+    let every_field = "an entry intent takes class, effective_date, ";
+    for (bad_field, fix) in [
+        ("recorded_at", every_field),
+        ("recorded_time", every_field),
+        ("commit_seq", every_field),
+        ("attestations", every_field),
+        ("evidnece", "did you mean `evidence`?"),
+    ] {
         let bad_intent = write(
             &dir,
             &format!("bad-{bad_field}.json"),
@@ -1718,6 +1727,7 @@ fn recorded_time_is_never_user_supplied_across_model_cli_and_mcp() -> std::io::R
             out.contains(&format!("unknown field `{bad_field}`")),
             "{out}"
         );
+        assert!(text(&doc(&out), "fix").starts_with(fix), "{out}");
     }
 
     // 3. Verb registry & MCP schema inspection: no write verb or MCP write tool accepts a `recorded_at` or `recorded_time` parameter.

@@ -149,7 +149,15 @@ fn help_text(reg: &Registry, verb: Option<&Verb>, exhaustive: bool) -> String {
             }
         }
         Some(v) => {
-            text.push_str(&format!("fa {} — {}\n\nusage\n", v.name, v.summary));
+            text.push_str(&format!("fa {} — {}\n\n", v.name, v.summary));
+            if !v.subcommands.is_empty() {
+                text.push_str(&format!(
+                    "one subcommand alone\n  fa help {} {}\n\n",
+                    v.name,
+                    v.subcommands.join("|")
+                ));
+            }
+            text.push_str("usage\n");
             let (commands, notes): (Vec<_>, Vec<_>) =
                 v.usage.iter().partition(|line| is_command(reg, v, line));
             for line in commands {
@@ -634,12 +642,35 @@ fn capability_model(
     ]))
 }
 
+/// The words of a command that came as one (`"bank import"`), as zsh passes an
+/// unquoted `$command`. `None` unless they begin with a registered command.
+pub(super) fn taken_apart(reg: &Registry, word: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = word.split_whitespace().map(str::to_string).collect();
+    let [first, _, ..] = words.as_slice() else {
+        return None;
+    };
+    let known = reg.verb(first).is_some() || reg.leading_alias(&words).is_some();
+    known.then_some(words)
+}
+
 /// The usage error for words no verb or alias answers: a registered name of
-/// another kind or a first guess (`verbs.toml` `[[first_guess]]`), then the
-/// nearest spelling. It names a command and never runs one.
+/// another kind or a first guess (`verbs.toml` `[[first_guess]]`), then a
+/// command that came as one word, then the nearest spelling. It names a
+/// command and never runs one.
 pub(super) fn unknown_command(reg: &Registry, words: &[String]) -> UsageError {
     let word = words.first().map_or("", String::as_str);
-    let fix = discovery_hint(reg, words).unwrap_or_else(|| {
+    let hint = discovery_hint(reg, words);
+    if hint.is_none()
+        && let Some(apart) = taken_apart(reg, word)
+    {
+        return UsageError {
+            message: format!(
+                "`{word}` came as one word, so no command matches it. Pass its words separately (in zsh `${{=name}}` splits a variable)"
+            ),
+            fix: format!("fa help {} --json", reg.typed_command(&apart)),
+        };
+    }
+    let fix = hint.unwrap_or_else(|| {
         let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
         known.extend(reg.aliases.iter().map(|a| a.name.as_str()));
         match nearest(word, &known) {
@@ -783,6 +814,44 @@ fn parents_of<'a>(verb: &'a Verb, word: &str) -> Vec<&'a str> {
     subcommands.filter(takes_word).collect()
 }
 
+/// A verb with its subcommand (`document add`), and the subcommand's own next
+/// word where it has one (`document hold release`): the usage of just that.
+fn subcommand_index(
+    reg: &Registry,
+    words: &[String],
+    actions: &mut Actions,
+    lookup: &mut Lookup,
+) -> Result<Option<String>, Fail> {
+    let (name, sub, child) = match words {
+        [name, sub] => (name, sub, None),
+        [name, sub, child] => (name, sub, Some(child.as_str())),
+        _ => return Ok(None),
+    };
+    let Some(verb) = reg.verb(name) else {
+        return Ok(None);
+    };
+    if verb.subcommands.is_empty() {
+        return Err(usage(
+            format!("fa {name} has no subcommands"),
+            format!("fa robot-docs commands {name} --json"),
+        ));
+    }
+    let Some(text) = scoped_help(verb, sub, child)? else {
+        return Ok(None);
+    };
+    let topic = match child {
+        Some(child) if verb.has_nested_subcommand(sub, child) => format!("{name} {sub} {child}"),
+        _ => format!("{name} {sub}"),
+    };
+    lookup.matches.push(s(name));
+    lookup.command = Some(command_doc(reg, verb));
+    actions.push((
+        format!("fa help {topic} --json"),
+        format!("Inspect {topic} usage"),
+    ));
+    Ok(Some(text))
+}
+
 /// Resolve exact names against the same registry used by dispatch. Return
 /// executable help actions, with no request text spliced into a command.
 fn command_index(
@@ -799,11 +868,17 @@ fn command_index(
             "Choose a forensic workflow".into(),
         ));
         return Ok(format!(
-            "{} commands. Use fa robot-docs commands <verb, alias, MCP tool, event, shape, subcommand or flag without dashes> --json.\n{}",
+            "{} commands. Use fa robot-docs commands <verb, verb and subcommand, alias, MCP tool, event, shape, subcommand or flag without dashes> --json.\n{}",
             names.len(),
             names.join(" ")
         ));
     };
+    if reg.alias(term).is_none()
+        && let Some(words) = taken_apart(reg, term)
+        && let Some(text) = subcommand_index(reg, &reg.expand_alias(&words), actions, lookup)?
+    {
+        return Ok(text);
+    }
     let flag = format!("--{}", term.trim_start_matches("--"));
     let canonical = reg.flag_alias(&flag).unwrap_or(&flag);
     let alias = reg.alias(term);
@@ -999,10 +1074,18 @@ fn page(
 pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let topic = args.positional.get(1);
-    let name = args.positional.get(2).map(String::as_str);
+    // `commands` takes a command as it is typed: `document add`.
+    let named = args.positional.get(2..).unwrap_or_default();
+    let most = if topic.is_some_and(|topic| topic == "commands") {
+        3
+    } else {
+        1
+    };
+    let joined = named.join(" ");
+    let name = (!named.is_empty()).then_some(joined.as_str());
     let mut actions = Actions::new();
     let mut lookup = Lookup::default();
-    if args.positional.len() > 3
+    if named.len() > most
         || (name.is_some()
             && !matches!(
                 topic.map(String::as_str),
@@ -1010,7 +1093,7 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             ))
     {
         return Err(usage(
-            "only bookkeeping, commands, investigate and schema take one optional name. Use guide, examples or exit-codes alone",
+            "only bookkeeping, investigate and schema take one optional name, and commands a name or a command with its subcommand. Use guide, examples or exit-codes alone",
             "fa help robot-docs --json",
         ));
     }
@@ -1089,8 +1172,35 @@ fn field_docs(fields: &[verbs::Field]) -> Json {
     )
 }
 
-/// `fa robot-docs schema [<name>]`: the envelope and every event (with the
-/// shapes they reference), or one event or shape — printed from verbs.toml.
+/// What `fa robot-docs schema` prints for a reader (fa-b0em): the envelope and
+/// the names of the events, by command. The fields of all of them are more
+/// than anyone takes in. `schema <event>` prints one, `--json` the whole.
+fn schema_index(reg: &Registry) -> String {
+    let mut text = format!(
+        "envelope\n  {}\n  discriminator: `{}`\n  types: {}\n\nevents by command (fa robot-docs schema <event> prints one with its fields and shapes)\n",
+        reg.envelope.description,
+        reg.envelope.discriminator,
+        verbs::TYPES.join(" · ")
+    );
+    for verb in &reg.verbs {
+        text.push_str(&format!("  {}: {}\n", verb.name, verb.events.join(" ")));
+    }
+    let others: Vec<&str> = reg
+        .events
+        .iter()
+        .map(|event| event.name.as_str())
+        .filter(|name| reg.emitters(name).is_empty())
+        .collect();
+    text.push_str(&format!(
+        "  no single command: {}\n\nfa robot-docs schema --json is the whole contract, for a program: every event, shape and field\n",
+        others.join(" ")
+    ));
+    text
+}
+
+/// `fa robot-docs schema [<name>]`: one event or shape with the shapes it
+/// references, or without a name every one of them as JSON and their names as
+/// text. All of it is printed from verbs.toml.
 fn robot_schema(out: &Out, reg: &Registry, name: Option<&String>) -> Result<(), Fail> {
     let (events, shapes): (Vec<&verbs::Schema>, Vec<&verbs::Schema>) = match name {
         None => (reg.events.iter().collect(), reg.shapes.iter().collect()),
@@ -1188,12 +1298,8 @@ fn robot_schema(out: &Out, reg: &Registry, name: Option<&String>) -> Result<(), 
         return Ok(());
     }
     if name.is_none() {
-        out.line(format!(
-            "envelope\n  {}\n  discriminator: `{}`\n  types: {}\n",
-            reg.envelope.description,
-            reg.envelope.discriminator,
-            verbs::TYPES.join(" · ")
-        ));
+        out.line(schema_index(reg));
+        return Ok(());
     }
     for e in &events {
         let emitters = reg.emitters(&e.name);
@@ -1233,7 +1339,7 @@ First time here: `fa robot-docs bookkeeping month` keeps one month from an empty
 7. Posting into a non-Open period is decided by the admissibility matrix; the refusal cites the (class, state) cell and names the admissible class or capability. `fa robot-docs bookkeeping correct` compares the ways to correct a closed month and works them through.\n\
 8. Two-phase: `fa reserve` posts a Pending (amounts in the pending columns, never posted); `fa resolve` names it with `resolves` and either posts a sub-vector (`legs`, each drawn from one hold leg — same account and side, at most the reserved amount; add `source_ordinal` when the hold has several such legs) or voids it (`disposition: \"voids\"`). The rest of the hold is released either way. One resolution per hold: a second is exit 6 (FA-REF-062); resolving a non-hold is FA-REF-060.\n\
 9. Explain before you trust: `fa explain balance <account> --period <code> --json` returns the account's register cells, the fold digest they belong to, every contributing leg with its entry and recorded_at, and the cells' known-at history; the legs re-add to the cells exactly. Add --as-known-at <seq> to see what was known then.\n\
-10. Schemas: `fa robot-docs schema --json` lists every event and its fields (generated from registries/verbs.toml); `fa robot-docs schema <event>` prints one. `fa <command> --help` prints that command's usage, flags, events and exits.\n\
+10. Schemas (generated from registries/verbs.toml): `fa robot-docs schema` names the events of each command and `fa robot-docs schema <event>` prints one with its fields. `fa robot-docs schema --json` is the whole contract, for a program, and too large to read. `fa <command> --help` prints that command's usage, flags, events and exits; `fa help <command> <subcommand>` prints one subcommand's usage alone.\n\
 11. Application: a leg may carry `settles: [{entry, ordinal, amount}]` to apply itself to an open item — the opposite side on the same account and unit, at most the item's open amount (FA-REF-072 names what is open). `fa open-items --account <code>` lists items with their applications. Reversing a receipt reopens the invoice (its applications are undone, never re-entered); an invoice with live applications cannot be reversed until its receipts are (FA-REF-073).\n\
 12. Corrections require a registered reason: `fa reverse <vid> --reason WrongAccount --json` derives the opposite legs and retains the target's date by default; --effective selects an explicit same-or-later admissible period. A Reversal passed to `fa post` likewise carries `reason`, for example \"WrongAmount\". `fa entry show <reversal vid> --json` reports the immutable supersession and its reason. Other requires a description; no reason code proves the explanation true.\n\
 13. Retain a report for replay: `fa tb --period FY2026-P03 --certify --json`, `fa explain balance 1000 --period FY2026-P03 --certify --json`, and `fa open-items --account 1000 --certify --json` retain the report's certificate in the book. Each emits its original report event followed by report_certificate, binding the selector, known-at, historical account metadata and native history. `fa replay C:<oid> --json` reproduces the original report, and `fa certificate status C:<oid> --json` names later relevant entries without changing it. --certificate-out report.cert also writes a new external copy, never overwriting one. File and complete inline hex remain accepted; MCP accepts the returned oid or bytes as certificate. Certification writes metadata, never accounting entries; uncertified reads do not write. Scope is fa-fold-over-prefix with embedded-owner authority.\n\

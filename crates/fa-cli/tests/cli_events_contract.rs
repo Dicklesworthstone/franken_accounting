@@ -206,7 +206,7 @@ fn help_resolves_registered_tools_without_invoking_them() {
             &["help", "balance_explained", "--json"],
             "fa robot-docs schema balance_explained --json",
         ),
-        (&["help", "schema", "--json"], "fa robot-docs schema --json"),
+        (&["help", "schema", "--json"], "fa robot-docs schema"),
         (
             &["help", "intake", "--json"],
             "fa robot-docs investigate intake --json",
@@ -663,8 +663,8 @@ fn robot_docs_schema_prints_the_envelope_and_every_event_from_the_registry() {
         "{out}"
     );
 
-    // Human mode prints the same registry as text.
-    let (code, human, _) = fa(None, &["robot-docs", "schema"]);
+    // Human mode prints the same event as text.
+    let (code, human, _) = fa(None, &["robot-docs", "schema", "balance_explained"]);
     assert_eq!(code, 0);
     assert!(
         human.contains("event balance_explained (replay, explain, query)")
@@ -672,6 +672,145 @@ fn robot_docs_schema_prints_the_envelope_and_every_event_from_the_registry() {
             && human.contains("shape contribution"),
         "{human}"
     );
+}
+
+/// fa-b0em: an agent that asked for the schema as text got every field of
+/// every event, 397 KB, twice while it kept one month of books.
+#[test]
+fn the_schema_alone_is_an_index_a_reader_can_take_in() {
+    let reg = registry().unwrap();
+    let (code, index, err) = fa(None, &["robot-docs", "schema"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(index.len() < 16_000, "{} bytes", index.len());
+    let lines: BTreeSet<&str> = index.lines().collect();
+    for verb in &reg.verbs {
+        let line = format!("  {}: {}", verb.name, verb.events.join(" "));
+        assert!(lines.contains(line.as_str()), "{line}\n{index}");
+    }
+    let others: Vec<&str> = reg
+        .events
+        .iter()
+        .map(|event| event.name.as_str())
+        .filter(|name| reg.emitters(name).is_empty())
+        .collect();
+    let line = format!("  no single command: {}", others.join(" "));
+    assert!(lines.contains(line.as_str()), "{line}\n{index}");
+    for command in [
+        "fa robot-docs schema <event>",
+        "fa robot-docs schema --json",
+    ] {
+        assert!(index.contains(command), "{command}\n{index}");
+    }
+    assert_eq!(
+        text(&doc(&fa(None, &["schema", "--json"]).1), "fix"),
+        "fa robot-docs schema"
+    );
+}
+
+/// fa-b0em: zsh passes an unquoted `$command` as one word, so an agent's loop
+/// over the commands asked for `fa "book create" --help` and learned nothing.
+#[test]
+fn a_command_given_as_one_word_is_understood() -> std::io::Result<()> {
+    for (words, help) in [
+        (&["book", "create"][..], "fa help book create --json"),
+        (&["bank", "import"], "fa help bank import --json"),
+        (
+            &["document", "hold", "release"],
+            "fa help document hold --json",
+        ),
+    ] {
+        let one = words.join(" ");
+        let (code, usage, _) = fa(None, &[words, &["--help", "--json"]].concat());
+        assert_eq!(code, 0, "{one}: {usage}");
+        assert_eq!(
+            fa(None, &[&one, "--help", "--json"]),
+            (0, usage, String::new())
+        );
+        assert_eq!(
+            fa(None, &["help", &one, "--json"]),
+            fa(None, &[&["help"][..], words, &["--json"]].concat())
+        );
+        let found = fa(None, &["robot-docs", "commands", &one, "--json"]);
+        assert_eq!(found.0, 0, "{one}: {}", found.1);
+        assert_eq!(
+            found,
+            fa(
+                None,
+                &[&["robot-docs", "commands"][..], words, &["--json"]].concat()
+            )
+        );
+        // Without --help it would act, so it is refused and the help named.
+        let (code, refused, _) = fa(None, &[&one, "--json"]);
+        assert_eq!(code, 2, "{one}: {refused}");
+        let refused = doc(&refused);
+        assert!(text(&refused, "message").contains("one word"), "{one}");
+        assert_eq!(text(&refused, "fix"), help);
+        let retry: Vec<&str> = help.split_whitespace().skip(1).collect();
+        assert_eq!(fa(None, &retry).0, 0, "{help}");
+    }
+
+    let book = tmp("one-word")?.join("book");
+    let (code, reply, _) = fa(Some(&book), &["book create", "--name", "One Co", "--json"]);
+    assert_eq!(code, 2, "{reply}");
+    assert!(!book.exists());
+
+    // The lookup shows that subcommand alone, and `--help` names the way there.
+    let (_, reply, _) = fa(
+        None,
+        &["robot-docs", "commands", "document", "add", "--json"],
+    );
+    let found = doc(&reply);
+    assert_eq!(
+        arr(&found, "matches")
+            .iter()
+            .filter_map(Json::as_str)
+            .collect::<Vec<_>>(),
+        ["document"]
+    );
+    let usage = text(&found, "text");
+    assert!(
+        usage.contains("fa document add ") && !usage.contains("fa document erase"),
+        "{usage}"
+    );
+    assert_eq!(
+        arr(&robot_line(&reply), "next_actions")
+            .iter()
+            .map(|action| text(action, "command"))
+            .collect::<Vec<_>>(),
+        ["fa help document add --json"]
+    );
+    let (_, reply, _) = fa(None, &["bank", "--help", "--json"]);
+    let bank = doc(&reply);
+    let (short_form, _) = text(&bank, "text").split_once("\nusage\n").unwrap();
+    assert!(short_form.contains("fa help bank import|"), "{short_form}");
+
+    // A word that is no command stays one, however it came.
+    for (argv, fix) in [
+        (
+            &["bank improt", "--help", "--json"][..],
+            "fa help bank import --json",
+        ),
+        (
+            &["robot-docs", "commands", "document", "ad", "--json"],
+            "fa help document add --json",
+        ),
+        (
+            &["robot-docs", "commands", "post entry", "--json"],
+            "fa robot-docs commands post --json",
+        ),
+        (
+            &["robot-docs", "schema", "posted", "error", "--json"],
+            "fa help robot-docs --json",
+        ),
+    ] {
+        let (code, reply, _) = fa(None, argv);
+        assert_eq!(code, 2, "{argv:?} {reply}");
+        assert_eq!(text(&doc(&reply), "fix"), fix, "{argv:?}");
+    }
+    let (code, reply, _) = fa(None, &["no such thing", "--json"]);
+    assert_eq!(code, 2, "{reply}");
+    assert!(reply.contains("unknown command `no such thing`"), "{reply}");
+    Ok(())
 }
 
 /// fa-t7qx: the explanation called April's movement, -100.00, the "balance of

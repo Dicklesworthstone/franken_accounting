@@ -3290,6 +3290,8 @@ Use `fa robot-docs investigate --json` or call `fa_orient_robot_docs` with
 `{"topic":"investigate"}`. Its seven routes cover intake, reconciliation, tracing,
 history, resuming work, verification and public cases. For a smaller lookup use
 `fa robot-docs commands balance_page --json` or `fa help explain entry --json`.
+`fa robot-docs schema` names the events of each command, and
+`fa robot-docs schema posted` prints the fields of one.
 
 From this checkout, scan an evidence directory with Python 3.11 or later.
 The scanner reads local files and emits proposals. It has no book access.

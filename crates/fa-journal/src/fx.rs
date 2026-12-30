@@ -257,9 +257,12 @@ impl FxRateDocument {
             ));
         }
         if source.trim().is_empty() || source.len() > MAX_RATE_SOURCE_BYTES {
-            return Err(fx_structure(
-                "FxRateDocument source must be 1..=128 non-empty UTF-8 bytes",
+            let mut refusal = fx_structure(format!(
+                "FxRateDocument source has {} bytes; it takes 1 to {MAX_RATE_SOURCE_BYTES} and may not be blank",
+                source.len()
             ));
+            refusal.fix = "name in the rate's source who published it and for which day, in fewer words; keep a longer explanation in a document of its own".into();
+            return Err(refusal);
         }
         let g = gcd_u128(rate_num, rate_den);
         Ok(Self {
@@ -2529,6 +2532,39 @@ mod tests {
             tags: Vec::new(),
         };
         (spec, units, proposal)
+    }
+
+    /// A rate whose source is blank or too long is refused with its length and
+    /// with what to write, not with advice on `base_totals` (fa-b0em).
+    #[test]
+    fn a_rate_with_a_long_source_says_how_long_it_is() {
+        let units = UnitRegistry::embedded().unwrap();
+        let rate = |source: &str| {
+            FxRateDocument::new(
+                FxRateTerms {
+                    base_unit: units.lookup("USD").unwrap(),
+                    quote_unit: units.lookup("EUR").unwrap(),
+                    rate_num: 118,
+                    rate_den: 100,
+                    rounding: RoundingLaw::HalfEven,
+                },
+                DateDay(20_000),
+                1,
+                FxRatePurpose::PeriodClose,
+                source,
+            )
+        };
+        assert!(rate(&"r".repeat(MAX_RATE_SOURCE_BYTES)).is_ok());
+        for (source, length) in [
+            ("r".repeat(MAX_RATE_SOURCE_BYTES + 1), "has 129 bytes"),
+            ("  ".to_string(), "has 2 bytes"),
+            (String::new(), "has 0 bytes"),
+        ] {
+            let refusal = rate(&source).unwrap_err();
+            assert_eq!(refusal.code, code::STRUCTURE);
+            assert!(refusal.message.contains(length), "{}", refusal.message);
+            assert!(refusal.fix.contains("who published it"), "{}", refusal.fix);
+        }
     }
 
     /// The way out names what the kernel takes for this entry, so that nobody

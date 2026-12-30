@@ -2193,6 +2193,15 @@ fn dispatch(ctx: &mut Ctx<'_>, reg: &Registry, args: &Args) -> Result<(), Fail> 
 }
 
 fn expand_command(args: &mut Args, reg: &Registry) -> Result<(), UsageError> {
+    // Help only prints, so it reads a command that came as one word
+    // (`"bank import"`). One that would run is refused by `unknown_command`.
+    let asked = usize::from(args.positional.first().is_some_and(|word| word == "help"));
+    if (asked == 1 || args.switch("--help"))
+        && let Some(word) = args.positional.get(asked)
+        && let Some(words) = help_docs::taken_apart(reg, word)
+    {
+        args.positional.splice(asked..=asked, words);
+    }
     let words = reg.expand_alias(&args.positional);
     // A bare format alias has no source. Its expanded selector would otherwise
     // look like a filename in the original "bank import FILE --bank-format ..." form.

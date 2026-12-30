@@ -1288,9 +1288,13 @@ fn post_timing(args: &Args, doc: &Json, class: EntryClass) -> Result<PostTiming,
         .iter()
         .find(|(field, _)| !FIELDS.contains(&field.as_str()))
     {
+        let known = nearest(field, FIELDS).map_or_else(
+            || format!("an entry intent takes {}", FIELDS.join(", ")),
+            |known| format!("did you mean `{known}`?"),
+        );
         return Err(usage(
             format!("intent: unknown field `{field}`"),
-            "use timeout_ns for a Pending duration in nanoseconds, or reverse_on for an Adjusting reversal date; fa robot-docs examples lists the supported intent fields",
+            format!("{known}; fa robot-docs examples shows intents that post"),
         ));
     }
     for (field, flag, allowed, name) in [
