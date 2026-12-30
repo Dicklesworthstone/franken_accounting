@@ -19,10 +19,15 @@ use super::{Ctx, Fail, Out, VERSION, hex, named_book, registry, unhandled, usage
 pub(super) struct Here {
     /// The named directory, or the working directory when it is a book.
     pub(super) book: Option<PathBuf>,
-    /// serving | absent | not answering; null when `book` is not a book
+    /// serving | busy | absent | not answering; null when `book` is not a book
     /// directory (genesis created no store there).
     pub(super) daemon: Option<&'static str>,
 }
+
+/// How long bare `fa` waits for that status. A fad works on one request at a
+/// time and answers nobody else until it is done, and this answer fills only
+/// one line, so it is not worth a command's whole time limit.
+const STATUS_WAIT_MS: u64 = 2_000;
 
 pub(super) fn here(args: &Args, cwd: Option<&Path>, reg: &Registry) -> Here {
     use crate::lease::Lease;
@@ -47,8 +52,13 @@ pub(super) fn here(args: &Args, cwd: Option<&Path>, reg: &Registry) -> Here {
                 work_witness: false,
                 files: None,
             };
-            match crate::client::call(&dir.join(&reg.daemon.socket), &status, &reg.daemon) {
+            let mut daemon = reg.daemon.clone();
+            daemon.request_timeout_ms = STATUS_WAIT_MS;
+            match crate::client::call(&dir.join(&daemon.socket), &status, &daemon) {
                 Ok(_) => "serving",
+                // Somebody listens there: without a listener the connection
+                // is refused at once.
+                Err(crate::client::ClientError::Timeout { .. }) => "busy",
                 Err(_) => "not answering",
             }
         });
@@ -62,6 +72,9 @@ impl Here {
                 let dir = dir.display();
                 let fad = match daemon {
                     "serving" => "a fad serves it: commands route through it".to_string(),
+                    "busy" => format!(
+                        "a fad serves it and is at work on another command: fad status --book {dir} --json answers when it is free"
+                    ),
                     "absent" => "no fad serves it: commands open it directly".to_string(),
                     _ => format!(
                         "its fad lease is held but no fad answers: fad status --book {dir} --json"

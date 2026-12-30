@@ -977,6 +977,33 @@ fn bare_fa_reports_whether_a_fad_serves_the_book() {
     assert_eq!(field(&stopped, "daemon"), Some("absent"), "{stopped}");
 }
 
+/// fa-kot3: a fad at work on a long command answers nobody until that one
+/// ends. Bare `fa` says so after a short wait of its own, not after a
+/// command's five minutes, and does not call that fad dead. Here a listener
+/// that takes connections and never answers stands in for the busy fad.
+#[test]
+fn bare_fa_does_not_wait_for_a_busy_fad() {
+    let dir = tmp("busy");
+    let (book, _) = book(&dir);
+    let b = book.display().to_string();
+    let reg = registry().expect("verbs.toml");
+    let lease = Lease::acquire(&book, &reg.daemon.lease, "fad pid=1").expect("the writer lease");
+    let listener = std::os::unix::net::UnixListener::bind(book.join(&reg.daemon.socket))
+        .expect("listen on the daemon's socket");
+    let asked = std::time::Instant::now();
+    let busy = ok(&["--book", &b, "--json"]);
+    let waited = asked.elapsed();
+    let command_limit = std::time::Duration::from_millis(reg.daemon.request_timeout_ms);
+    assert!(waited < command_limit / 4, "waited {waited:?}");
+    assert_eq!(field(&busy, "daemon"), Some("busy"), "{busy}");
+    assert!(busy.contains("at work on another command"), "{busy}");
+    // A lease with nobody at the socket is still told apart from that.
+    drop(listener);
+    let dead = ok(&["--book", &b, "--json"]);
+    assert_eq!(field(&dead, "daemon"), Some("not answering"), "{dead}");
+    drop(lease);
+}
+
 #[test]
 fn every_daemon_event_is_emitted_and_fad_refuses_what_it_does_not_know() {
     let dir = tmp("events");

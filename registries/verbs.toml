@@ -1941,7 +1941,7 @@ fields = ["version:string"]
 
 [[event]]
 name = "triage"
-doc = "Bare `fa`: where to start, as text. It opens no book and takes no lease: `book` is the directory this invocation would use (--book, else FA_BOOK, else the working directory when it is a book), and `daemon` is serving, absent or not answering (a fad lease is held but its socket does not answer), from the lease file and one status call; both are null when there is no book. A book directory's text lists five commands to run against it."
+doc = "Bare `fa`: where to start, as text. It opens no book and takes no lease: `book` is the directory this invocation would use (--book, else FA_BOOK, else the working directory when it is a book), and `daemon` is serving, busy (a fad took the call but gave no answer within two seconds: it works on one command at a time), absent or not answering (a fad lease is held but nobody listens at its socket), from the lease file and one status call; both are null when there is no book. A book directory's text lists five commands to run against it."
 fields = ["version:string", "text:text", "book:string?", "daemon:string?"]
 
 [[event]]
