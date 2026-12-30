@@ -27,8 +27,8 @@ use crate::args::Args;
 use crate::cli::{
     ApprovalNeed, Completion, Ctx, EXCLUDED_QUANTITY_UNITS, Fail, Out, check_post_planning_options,
     emit_post_plan, emit_posted, excluded_quantities_json, hex, parse_digest, parse_vid,
-    read_review_bytes, registered_unit_code, render_amount, review_author, steps_text, usage,
-    write_review_file,
+    quoted_argument, read_review_bytes, registered_unit_code, render_amount, review_author,
+    steps_text, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -856,9 +856,14 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if let Some(path) = args.flag("--review-out") {
             write_review_file(&ctx.files, path, &bytes)?;
         }
-        // A case's close enters the book with its restatement, so its review
-        // goes into the scenario that case will rehearse, never on trunk.
-        let steps = if case_review {
+        let steps = if intent.proposal().evidence.is_empty() {
+            // The review binds its evidence, and no closing entry posts
+            // without any: this one can be read, but not completed.
+            evidence_first(args, &request, case_review)?
+        } else if case_review {
+            // A case's close enters the book with its restatement, so its
+            // review goes into the scenario that case will rehearse, never on
+            // trunk.
             let mut steps = vec![(
                 format!("fa scenario fork <scenario>{} --json", review_author(args)),
                 "open the scenario a restatement case can rehearse; skip this where the case has one"
@@ -931,6 +936,41 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let posted = book.commit_plan(plan, &capability)??;
     ctx.out.at_book(&book)?;
     emit_posted(&ctx.out, posted, "Closing", false, None, None)
+}
+
+/// The steps from a closing review that cites nothing to one that can post.
+fn evidence_first(
+    args: &Args,
+    request: &YearEndCloseRequest,
+    case_review: bool,
+) -> Result<Vec<(String, String)>, Fail> {
+    let mut again = format!(
+        "fa close year-end --fiscal-year {} --period {} --key {}",
+        request.fiscal_year,
+        request.closing_period,
+        quoted_argument(required(args, "--key")?),
+    );
+    if let Some(text) = args.flag("--description") {
+        again.push_str(&format!(" --description {}", quoted_argument(text)));
+    }
+    if case_review {
+        again.push_str(" --case-review");
+    }
+    Ok(vec![
+        (
+            "fa document add <file> --kind Workpaper --json".to_string(),
+            "a closing entry cites the workpaper or memo that it rests on, and this one cites none"
+                .to_string(),
+        ),
+        (
+            format!(
+                "{again} --evidence <oid> --review-only{} --json",
+                review_author(args)
+            ),
+            "review it again with that evidence; without any it is refused when it posts"
+                .to_string(),
+        ),
+    ])
 }
 
 /// Rehearse the retained close in a dedicated scenario. The resulting Plan

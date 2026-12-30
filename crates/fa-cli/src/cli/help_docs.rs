@@ -119,6 +119,7 @@ pub(super) fn triage_text() -> String {
          fa robot-docs bookkeeping month  (one month worked through, from the first command to the close)\n  \
          fa robot-docs bookkeeping correct  (a closed month was wrong: which way, how many people)\n  \
          fa robot-docs bookkeeping move  (bring the books of another program here)\n  \
+         fa robot-docs bookkeeping year  (close a year and begin the next one)\n  \
          fa robot-docs investigate --json  (intake, reconcile, trace, history, resume, verify, case)\n  \
          fa robot-docs commands [name] --json  (find by command, event or flag)\n  \
          fa capabilities --json · fa robot-docs guide|exit-codes|examples|schema · fa --help · fa <command> --help\n\n\
@@ -1000,7 +1001,7 @@ type Page = (
     &'static [&'static str],
 );
 
-/// Worked bookkeeping (fa-gngq, fa-1lnf). The `operability` tests run every
+/// Worked bookkeeping (fa-gngq, fa-1lnf, fa-qk45). The `operability` tests run every
 /// command of each page as printed: `correct` in the folder that `month`
 /// leaves, the others in an empty one.
 const BOOKKEEPING: &[Page] = &[
@@ -1021,6 +1022,12 @@ const BOOKKEEPING: &[Page] = &[
         "Bring the books of another program here: balances, unpaid invoices and assets",
         include_str!("bookkeeping/move.txt"),
         &["book", "post", "schedule", "bank", "migrate"],
+    ),
+    (
+        "year",
+        "Close a year: late corrections, the closing entry, and the next year",
+        include_str!("bookkeeping/year.txt"),
+        &["close", "period", "statement"],
     ),
 ];
 
@@ -1366,7 +1373,7 @@ fn robot_schema(out: &Out, reg: &Registry, name: Option<&String>) -> Result<(), 
 
 const GUIDE: &str = "fa robot-docs guide\n\
 \n\
-First time here: `fa robot-docs bookkeeping month` keeps one month from an empty folder to a package that a stranger checks, every command in order. Books that another program kept until now: `fa robot-docs bookkeeping move`. The rules behind it:\n\
+First time here: `fa robot-docs bookkeeping month` keeps one month from an empty folder to a package that a stranger checks, every command in order. Books that another program kept until now: `fa robot-docs bookkeeping move`. After the twelfth month: `fa robot-docs bookkeeping year`. The rules behind it:\n\
 \n\
 1. Every command accepts --json (or --format json|toon|text). Parse --json stdout line by line; each line is one JSON object {v, event, book, coordinate, data, certificate, authority, warnings, next_actions}: `event` names the schema of `data`; `book` and `coordinate` say which book and (branch, known_at, effective) the line describes; `authority` declares the actual execution binding; `next_actions` are the commands usually run next (add the same --book in the owner's CLI). Prefer `--format toon` on tabular read verbs (`tb`, `open-items`, `gl`, `chart list`, `period list`, `explain balance`, `statement`) when feeding large register, open-item, or trial-balance tables into an agent context window: TOON v3.0 encodes uniform object arrays as compact `rows[N]{f1,f2,...}:` tables while keeping every amount an exact string with its unit.\n\
 2. Read the exit code before the output: 0 success (empty results are 0), 2 usage, 3 accounting-law refusal, 4 environment, 5 foundation/I-O, 6 conflict (retry with a fresh read), 7 safety block (period law, capability, an unconfirmed dangerous operation), 8 verification failure. 1 is never emitted.\n\

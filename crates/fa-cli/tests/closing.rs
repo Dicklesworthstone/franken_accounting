@@ -901,6 +901,60 @@ fn closing_binary_closed_reclose_preserves_review_across_independent_approval() 
     ok(&f.book, &["verify", "close", "FY2026"]);
 }
 
+/// No closing entry posts without a document, and a review binds what it
+/// cites. A review that cites nothing is only for reading, so it says what to
+/// add instead of recommending a commit that would be refused (fa-qk45).
+#[test]
+fn a_closing_review_without_evidence_names_the_step_that_is_missing() {
+    let f = Fixture::new(true);
+    f.post("sale", "1000", "4000", "15.00");
+    let year_end = [
+        "close",
+        "year-end",
+        "--fiscal-year",
+        "2026",
+        "--period",
+        "FY2026-CLOSE",
+        "--key",
+        "bare",
+    ];
+    let commands = |review: &Json| -> Vec<String> {
+        review
+            .get("next_actions")
+            .and_then(Json::as_arr)
+            .expect("next_actions")
+            .iter()
+            .map(|action| text(action, "command").to_string())
+            .collect()
+    };
+    let bare = ok(&f.book, &[&year_end[..], &["--review-only"]].concat());
+    let next = commands(&bare);
+    assert_eq!(
+        next,
+        [
+            "fa document add <file> --kind Workpaper --json",
+            "fa close year-end --fiscal-year 2026 --period FY2026-CLOSE --key 'bare' --evidence <oid> --review-only --json",
+        ]
+    );
+    let before = head(&f.book);
+    let (code, refused) = run(&f.book, &[&year_end[..], &["--yes"]].concat());
+    assert_eq!((code, head(&f.book)), (3, before));
+    assert_eq!(text(get(&refused, "refusal"), "code"), "FA-REF-080");
+
+    // The second command as printed, with the document's id in its place.
+    let typed = next[1].replace("<oid>", &f.evidence).replace('\'', "");
+    let words: Vec<&str> = typed
+        .split(' ')
+        .filter(|word| !["fa", "--json"].contains(word))
+        .collect();
+    let after_cited = commands(&ok(&f.book, &words));
+    let commit = after_cited.first().expect("a next step");
+    assert!(
+        commit.starts_with("fa close year-end --review ") && commit.contains(" --yes"),
+        "{commit}"
+    );
+}
+
 #[test]
 fn closing_binary_missing_routes_and_same_net_source_replacement_refuse_without_writes() {
     let f = Fixture::new(false);

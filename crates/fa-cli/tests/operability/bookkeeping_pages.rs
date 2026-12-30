@@ -352,6 +352,43 @@ pub(super) fn move_in_as_printed() {
     assert!(reader.said.len() > 55, "{} commands", reader.said.len());
 }
 
+/// A year is closed and the next one begins with its balances (fa-qk45).
+pub(super) fn close_the_year_as_printed() {
+    let mut reader = Reader::new();
+    let page = reader.page("year");
+    reader.follow(&page);
+
+    let (sales, rent, supplies, fee) =
+        (48_000_00 + 4_500_00, 13_200_00 + 1_200_00, 2_400_00, 350_00);
+    let profit = sales - rent - supplies - fee;
+    let checking = 29_400_00 + 4_500_00 - 1_200_00;
+    let equity = 6_000_00 - 9_000_00 + profit;
+    assert_eq!(checking, equity + fee);
+    // The closing entry leaves the profit in 3200 and nothing in the accounts
+    // that it came from. January begins with exactly that.
+    let closed = [
+        ("1010", checking),
+        ("2200", -fee),
+        ("3000", -6_000_00),
+        ("3200", -profit),
+        ("3300", 9_000_00),
+        ("4000", 0),
+        ("6000", 0),
+        ("6400", 0),
+        ("6500", 0),
+    ]
+    .map(|(account, cents)| (account.to_string(), usd(cents)));
+    for command in ["fa tb --period FY2026-CLOSE", "fa tb --period FY2027-P01"] {
+        assert_eq!(reader.balances(command), closed, "{command}");
+    }
+    let income = "fa statement income-statement --for FY2026";
+    assert_eq!(reader.earned(income), [usd(profit)]);
+    for figure in [profit, equity, checking] {
+        assert!(page.contains(&on_paper(figure)), "{}", on_paper(figure));
+    }
+    assert!(reader.said.len() > 30, "{} commands", reader.said.len());
+}
+
 /// The page's table against the two registries that the kernel asks.
 pub(super) fn table_matches_the_registries() {
     let classes = EntryClasses::embedded().expect("entry_classes.toml");

@@ -122,3 +122,4 @@ another way than the package: whoever changed the package could change a key tha
   fa-verify report position.fab --key <KEY> --receipt position.receipt
 
 A closed month was wrong? fa robot-docs bookkeeping correct goes on with this book.
+December is closed too? fa robot-docs bookkeeping year closes a year.

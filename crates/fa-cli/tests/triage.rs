@@ -974,6 +974,56 @@ fn all_closed_book_offers_period_list_and_names_the_next_fiscal_year() {
     );
 }
 
+/// After December the next step is January, or else the next year (fa-qk45).
+/// The opening, adjustment and closing periods of the old year stay Future
+/// in most books, and none of them takes an ordinary entry.
+#[test]
+fn a_closed_year_is_followed_by_the_next_month_not_by_its_opening_period() {
+    const YEAR_PAGE: &str = "fa robot-docs bookkeeping year --json";
+    let f = Fixture::new("year-is-over");
+    let close = |code: &str| {
+        f.ok(&["period", "close", code, "--reason", "Scheduled", "--yes"]);
+    };
+    let steps = || -> Vec<(String, String)> {
+        rows(&f.ok(&["triage"]), "next_actions")
+            .iter()
+            .map(|a| (text(a, "command").to_string(), text(a, "why").to_string()))
+            .filter(|(command, _)| {
+                command.starts_with("fa period") || command.contains("bookkeeping")
+            })
+            .collect()
+    };
+    let commands = || -> Vec<String> { steps().into_iter().map(|(command, _)| command).collect() };
+
+    close("FY2026-P01");
+    assert_eq!(commands(), ["fa period open FY2026-P02 --json"]);
+    for month in 2..=12 {
+        let code = format!("FY2026-P{month:02}");
+        f.ok(&["period", "open", &code]);
+        close(&code);
+    }
+    let after_december = steps();
+    let [(list, why), (page, year)] = after_december.as_slice() else {
+        panic!("{after_december:?}");
+    };
+    assert_eq!(list, "fa period list --json");
+    assert!(
+        why.contains("`fa period create --fiscal-year 2027 --json`"),
+        "{why}"
+    );
+    assert_eq!(page, YEAR_PAGE);
+    assert!(year.contains("FY2026"), "{year}");
+
+    f.ok(&["period", "create", "--fiscal-year", "2027"]);
+    let january = "fa period open FY2027-P01 --json";
+    assert_eq!(commands(), [january, YEAR_PAGE]);
+    f.ok(&["period", "open", "FY2026-CLOSE"]);
+    close("FY2026-CLOSE");
+    assert_eq!(commands(), [january]);
+    f.ok(&["period", "open", "FY2027-P01"]);
+    assert!(commands().is_empty(), "{:?}", commands());
+}
+
 #[test]
 fn no_triage_branch_emits_a_placeholder_token() {
     // 1. No chart.

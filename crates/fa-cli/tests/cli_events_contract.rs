@@ -228,6 +228,7 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
     const MONTH: &str = "fa robot-docs bookkeeping month --json";
     const CORRECT: &str = "fa robot-docs bookkeeping correct --json";
     const MOVE: &str = "fa robot-docs bookkeeping move --json";
+    const YEAR: &str = "fa robot-docs bookkeeping year --json";
     const INDEX: &str = "fa robot-docs bookkeeping --json";
     let next = |argv: &[&str]| -> Vec<String> {
         let (code, reply, _) = fa(None, argv);
@@ -244,6 +245,7 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
         (&["robot-docs", "bookkeeping", "--json"], MONTH),
         (&["robot-docs", "bookkeeping", "--json"], CORRECT),
         (&["robot-docs", "bookkeeping", "--json"], MOVE),
+        (&["robot-docs", "bookkeeping", "--json"], YEAR),
     ] {
         let steps = next(argv);
         assert!(steps.iter().any(|step| step == page), "{argv:?} {steps:?}");
@@ -255,6 +257,7 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
             "bookkeeping month",
             "bookkeeping correct",
             "bookkeeping move",
+            "bookkeeping year",
         ] {
             assert!(shown.contains(page), "{argv:?} does not name {page}");
         }
@@ -270,6 +273,9 @@ fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
         (&["move", "in", "--json"], MOVE),
         (&["opening", "balances", "--json"], MOVE),
         (&["migrate", "quickbooks", "--json"], MOVE),
+        (&["year", "end", "--json"], YEAR),
+        (&["closing", "entries", "--json"], YEAR),
+        (&["close", "year", "--json"], YEAR),
         (&["robot-docs", "bookkeeping", "mnoth", "--json"], MONTH),
         (&["robot-docs", "bookkeeping", "payroll", "--json"], INDEX),
     ] {

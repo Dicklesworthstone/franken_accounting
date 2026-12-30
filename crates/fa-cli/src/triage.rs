@@ -27,7 +27,7 @@ use crate::recurring::scheduled::{self, Item as Scheduled, Stage};
 use crate::verbs;
 use fa::Book;
 use fa_model::EntryClass;
-use fa_time::PeriodState;
+use fa_time::{PeriodKind, PeriodState};
 
 /// One step an agent should run next: the command and why.
 struct NextStep {
@@ -1045,6 +1045,25 @@ fn write_step(command: impl Into<String>, why: impl Into<String>) -> NextStep {
     }
 }
 
+/// The latest fiscal year whose ordinary periods are all closed while its
+/// closing period has not been used.
+fn year_to_close(periods: &[fa_journal::PeriodRow]) -> Option<i32> {
+    let closed =
+        |p: &fa_journal::PeriodRow| matches!(p.state, PeriodState::Closed | PeriodState::Locked);
+    periods
+        .iter()
+        .filter(|p| p.kind == PeriodKind::Closing && p.state == PeriodState::Future)
+        .map(|p| p.fiscal_year)
+        .filter(|year| {
+            let mut ordinary = periods
+                .iter()
+                .filter(|p| p.fiscal_year == *year && p.kind == PeriodKind::Normal)
+                .peekable();
+            ordinary.peek().is_some() && ordinary.all(closed)
+        })
+        .max()
+}
+
 /// Read the book once: periods, accounts, pending cells, derived-state
 /// health, the daemon, and the next steps that state calls for.
 fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
@@ -1195,9 +1214,16 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             "entries post into periods; create the fiscal year's",
         ));
     } else if open.is_empty() {
-        if let Some(future) = periods.iter().find(|p| p.state == PeriodState::Future) {
+        // An ordinary entry needs an ordinary period. The opening, adjustment
+        // and closing periods of a year can stay Future for good, and they
+        // are listed before the months of the next one.
+        let next = periods
+            .iter()
+            .filter(|p| p.kind == PeriodKind::Normal && p.state == PeriodState::Future)
+            .min_by_key(|p| p.start);
+        if let Some(next) = next {
             steps.push(write_step(
-                format!("fa period open {} --json", future.code),
+                format!("fa period open {} --json", next.code),
                 "no period is open, so nothing can post",
             ));
         } else {
@@ -1210,7 +1236,15 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             steps.push(step(
                 "fa period list --json",
                 format!(
-                    "no period is open or future; inspect the closed periods or create the next fiscal year with `fa period create --fiscal-year {next_year} --json`"
+                    "no ordinary period is open or still to come; inspect the periods or create the next fiscal year with `fa period create --fiscal-year {next_year} --json`"
+                ),
+            ));
+        }
+        if let Some(year) = year_to_close(&periods) {
+            steps.push(step(
+                "fa robot-docs bookkeeping year --json",
+                format!(
+                    "every ordinary period of FY{year} is closed, and its closing period is not: this page closes a year"
                 ),
             ));
         }

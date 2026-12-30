@@ -1,0 +1,103 @@
+fa robot-docs bookkeeping year
+
+Corner Bikes closes the year 2026. Every command below runs as printed, in this order, in an empty
+folder. First `export FA_BOOK=book`. The page `fa robot-docs bookkeeping month` says how a value such
+as <PAPERS> is kept.
+
+After the twelfth month three things are left: what the accountant still corrects, the entry that moves
+the year's profit into equity, and the first month of the next year.
+
+1. The book in December. To keep this page short it begins in November, with the balances of the eleven
+months before. A book that was kept here all year has them already.
+  fa book create --name 'Corner Bikes' --base-unit USD --time-zone UTC \
+    --opening-date 2026-11-01
+  fa chart import --template us-gaap-smb
+  fa period create --fiscal-year 2026
+  fa period open FY2026-P11
+  file papers.txt:
+    Balances on 30 November 2026
+    1010 Checking              29,400.00
+    3000 Owner                 -6,000.00
+    3300 Owner's draws          9,000.00
+    4000 Sales                -48,000.00
+    6000 Rent                  13,200.00
+    6400 Supplies               2,400.00
+    December: sold for 4,500.00, paid rent of 1,200.00
+    The accountant's bill for 2026 will be 350.00
+  fa document add papers.txt --kind Workpaper --grade HumanUpload  # oid is <PAPERS>
+  file eleven.json:
+    {"effective_date":"2026-11-30","idempotency_key":"eleven","description":"January to November",
+     "legs":[{"side":"debit","account":"1010","amount":"29400.00 USD"},
+             {"side":"credit","account":"3000","amount":"6000.00 USD"},
+             {"side":"debit","account":"3300","amount":"9000.00 USD"},
+             {"side":"credit","account":"4000","amount":"48000.00 USD"},
+             {"side":"debit","account":"6000","amount":"13200.00 USD"},
+             {"side":"debit","account":"6400","amount":"2400.00 USD"}]}
+  fa post --intent eleven.json --evidence <PAPERS>
+  fa period soft-close FY2026-P11
+  fa period close FY2026-P11 --reason Scheduled --yes
+  fa period open FY2026-P12
+  file sales.json:
+    {"effective_date":"2026-12-19","idempotency_key":"sales","description":"Sales of December",
+     "legs":[{"side":"debit","account":"1010","amount":"4500.00 USD"},
+             {"side":"credit","account":"4000","amount":"4500.00 USD"}]}
+  file rent.json:
+    {"effective_date":"2026-12-01","idempotency_key":"rent","description":"Rent of December",
+     "legs":[{"side":"debit","account":"6000","amount":"1200.00 USD"},
+             {"side":"credit","account":"1010","amount":"1200.00 USD"}]}
+  fa post --intent sales.json --evidence <PAPERS>
+  fa post --intent rent.json --evidence <PAPERS>
+
+2. December closes like every other month. Do not start on the rest before all twelve are closed.
+  fa period soft-close FY2026-P12
+  fa period close FY2026-P12 --reason Scheduled --yes
+  fa period list
+
+Three more periods carry the year's name. FY2026-A1 is for adjustments and FY2026-CLOSE for the closing
+entry. FY2026-OPEN is for books that a migration run brought here: leave it alone.
+
+3. What the accountant corrects goes into FY2026-A1, dated on the last day of the year, with the class
+Adjusting. December stays as it was reported. Close the period also when there was nothing to correct:
+until then the year's statements say that they are incomplete.
+  fa period open FY2026-A1
+  file fee.json:
+    {"class":"Adjusting","effective_date":"2026-12-31","effective_period":"FY2026-A1",
+     "idempotency_key":"fee","description":"The accountant's bill for 2026",
+     "legs":[{"side":"debit","account":"6500","amount":"350.00 USD"},
+             {"side":"credit","account":"2200","amount":"350.00 USD"}]}
+  fa post --intent fee.json --evidence <PAPERS>
+  fa period soft-close FY2026-A1
+  fa period close FY2026-A1 --reason Scheduled --yes
+
+4. The closing entry sets every income and cost account to zero and moves the difference into equity.
+Say first where each of them goes: here to 3200, retained earnings. A sole owner may name 3000 instead.
+If a route is missing, the refusal prints the whole command. Look at the entry, then post it.
+  fa close map --route 4000:3200 --route 6000:3200 --route 6400:3200 --route 6500:3200 \
+    --effective-from 2026-12-31 --key routes-2026
+  fa period open FY2026-CLOSE
+  fa close year-end --fiscal-year 2026 --period FY2026-CLOSE --key close-2026 \
+    --evidence <PAPERS> --review-only
+  fa close year-end --fiscal-year 2026 --period FY2026-CLOSE --key close-2026 \
+    --evidence <PAPERS> --yes
+  fa tb --period FY2026-CLOSE
+
+Retained earnings grew by the year's profit of 35,350.00. The owner's draws are equity already, so they
+stay where they are. Close the period last: a second closing entry after that needs a person who approves.
+  fa period soft-close FY2026-CLOSE
+  fa period close FY2026-CLOSE --reason Scheduled --yes
+
+5. The statements of the year. The income statement leaves the closing entry out, so it still shows what
+was earned. Assets are 32,700.00 and equity is 32,350.00. Step 10 of the page `month` makes a package
+of them for a reader without this program.
+  fa statement income-statement --for FY2026 --certify
+  fa statement balance-sheet --for FY2026 --certify
+  fa verify book
+
+6. The next year needs no opening entry: every balance goes on by itself, and income and costs begin at
+zero.
+  fa period create --fiscal-year 2027
+  fa period open FY2027-P01
+  fa tb --period FY2027-P01
+
+Something for 2026 turned up later? fa robot-docs bookkeeping correct says which way, and how many people
+it takes. Then run the closing once more with a new --key: it moves only what has changed.

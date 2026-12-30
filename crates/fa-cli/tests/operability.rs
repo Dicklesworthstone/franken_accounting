@@ -189,6 +189,11 @@ fn the_page_on_moving_in_runs_as_printed() {
 }
 
 #[test]
+fn the_page_on_the_year_end_runs_as_printed() {
+    bookkeeping_pages::close_the_year_as_printed();
+}
+
+#[test]
 fn the_correction_page_names_the_approvals_the_registries_ask_for() {
     bookkeeping_pages::table_matches_the_registries();
 }
