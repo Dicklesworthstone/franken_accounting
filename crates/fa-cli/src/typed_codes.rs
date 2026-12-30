@@ -12,7 +12,8 @@
 //! whole-book listing `fa chart list` and its siblings read, under the
 //! caller's own authority. A caller who may not list them gets none, and so
 //! can't tell a hidden code from a missing one. A code that was recorded
-//! after the sequence the caller read at comes with its own sequence.
+//! after the sequence the caller read at comes with its own sequence. A month
+//! or a day typed for a period comes with the periods that hold it.
 
 use core::cmp::Reverse;
 
@@ -20,6 +21,7 @@ use fa::{Book, BookError};
 use fa_journal::refusal::{Locus, code};
 use fa_journal::{Capability, Refusal, exit};
 use fa_model::{Id128, LEGAL_ENTITY_DIMENSION_CODE};
+use fa_time::{DateDay, PeriodKind};
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::{Args, UsageError, edit_distance};
@@ -216,7 +218,10 @@ impl Known<'_> {
             });
             return (advice.unwrap_or_default(), Vec::new());
         }
-        let near = nearest(typed, existing);
+        let near = match days_typed(typed) {
+            Some(days) if kind == "period" => holding(self.book, self.capability, days),
+            _ => nearest(typed, existing),
+        };
         (
             did_you_mean(&near),
             near.into_iter().map(|named| named.code).collect(),
@@ -411,6 +416,42 @@ fn existing(book: &Book, capability: &Capability, kind: &str, typed: &str) -> Ve
     }
 }
 
+/// The first and the last day of a month (`2026-03`, `2026-3`) or of a day
+/// (`2026-03-15`) typed where a period's code belongs.
+fn days_typed(typed: &str) -> Option<(DateDay, DateDay)> {
+    if let Ok(day) = DateDay::parse(typed) {
+        return Some((day, day));
+    }
+    let (year, month) = typed.split_once('-')?;
+    if !(1..=2).contains(&month.len()) {
+        return None;
+    }
+    let first = DateDay::parse(&format!("{year}-{month:0>2}-01")).ok()?;
+    Some((first, first.try_month_end().ok()?))
+}
+
+/// The periods entries are posted to that hold any of the days from `first`
+/// to `last`, in order. In a calendar of weeks one month can touch several.
+fn holding(book: &Book, capability: &Capability, (first, last): (DateDay, DateDay)) -> Vec<Named> {
+    let Ok(Ok(mut rows)) = book.periods(capability) else {
+        return Vec::new();
+    };
+    rows.retain(|row| {
+        matches!(row.kind, PeriodKind::Normal | PeriodKind::Historical)
+            && row.start <= last
+            && first < row.end
+    });
+    rows.sort_by_key(|row| row.start);
+    rows.into_iter()
+        .take(NEAREST)
+        .map(|row| Named {
+            code: row.code,
+            name: None,
+            since: Some(row.created_at),
+        })
+        .collect()
+}
+
 /// The codes nearest `typed`: the same code in another case, else those
 /// whose name holds the typed word, else those the fewest edits away. Equally
 /// near ones come with the longest shared beginning first.
@@ -505,6 +546,41 @@ mod tests {
         assert_eq!(near("FY2026-P99"), ["FY2026-P09"]);
         assert!(near("9999").is_empty());
         assert!(near("").is_empty());
+    }
+
+    /// fa-2m14: a month or a day is read as the days it names, and nothing
+    /// else is.
+    #[test]
+    fn a_month_or_a_day_is_read_as_its_days() {
+        for (typed, first, last) in [
+            ("2026-03", "2026-03-01", "2026-03-31"),
+            ("2026-2", "2026-02-01", "2026-02-28"),
+            ("2024-02", "2024-02-01", "2024-02-29"),
+            ("2026-03-15", "2026-03-15", "2026-03-15"),
+        ] {
+            let (from, through) = days_typed(typed).expect(typed);
+            assert_eq!(from.render(), first, "{typed}");
+            assert_eq!(through.render(), last, "{typed}");
+        }
+        for typed in [
+            "",
+            "-",
+            "2026",
+            "2026-",
+            "2026-0",
+            "2026-13",
+            "2026-003",
+            "26-03",
+            "2026-Q1",
+            "2026-P3",
+            "FY2026-03",
+            "FY2026-P03",
+            "March",
+            "2026-02-30",
+            "2026-01..2026-03",
+        ] {
+            assert!(days_typed(typed).is_none(), "{typed}");
+        }
     }
 
     #[test]

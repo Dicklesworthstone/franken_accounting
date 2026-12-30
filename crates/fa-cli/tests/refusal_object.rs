@@ -777,6 +777,99 @@ fn unknown_codes_are_quoted_back_with_near_matches() {
     );
 }
 
+/// fa-2m14: a month or a day typed for a period is answered with the periods
+/// that hold it, by reads and by period commands alike, and the advice begins
+/// with a command that only reads. Creating a year is advised only when that
+/// year is what the book lacks.
+#[test]
+fn a_month_typed_for_a_period_names_the_period_that_holds_it() {
+    let (dir, book, _) = book("typed-month");
+    let fix_of = |book: &Path, line: &str| -> Json {
+        let (code, data) = run(book, line);
+        assert_eq!(
+            (code, text(&data, &["refusal_id"])),
+            (7, "FA-REF-021"),
+            "fa {line}"
+        );
+        let fix = data.get("refusal").and_then(|refusal| refusal.get("fix"));
+        let fix = fix.cloned().expect("fix");
+        assert_eq!(
+            text(&fix, &["command"]),
+            "fa period list --json",
+            "fa {line}"
+        );
+        fix
+    };
+    for line in [
+        "tb --period 2026-03",
+        "tb --period 2026-3",
+        "tb --period 2026-03-15",
+        "explain period 2026-03",
+        "period open 2026-03",
+        "period close 2026-03 --reason Scheduled --yes",
+    ] {
+        let fix = fix_of(&book, line);
+        let advice = text(&fix, &["text"]);
+        assert!(
+            advice.starts_with("did you mean FY2026-P03? "),
+            "fa {line}: {advice}"
+        );
+        assert!(!advice.contains("period create"), "fa {line}: {advice}");
+    }
+    let fix = fix_of(&book, "tb --period 2026-03");
+    assert_eq!(text(&fix, &["or_field_change", "field"]), "period");
+    assert_eq!(
+        strings(&fix, &["or_field_change", "one_of"]),
+        ["FY2026-P03"]
+    );
+    // The book has no period for that month, so none is offered.
+    let fix = fix_of(&book, "period open 2031-03");
+    assert_eq!(
+        text(&fix, &["text"]),
+        "`fa period list --json` lists the periods"
+    );
+    // The calendar has this code, so its year is what is missing. Creating it
+    // as advised makes the refused command work.
+    let fix = fix_of(&book, "period open FY2028-P02");
+    let advice = text(&fix, &["text"]);
+    assert!(
+        advice.ends_with("`fa period create --fiscal-year 2028` adds the year of FY2028-P02"),
+        "{advice}"
+    );
+    assert_eq!(run(&book, "period create --fiscal-year 2028").0, 0);
+    assert_eq!(run(&book, "period open FY2028-P02").0, 0);
+
+    // In a calendar of weeks May touches more than one period.
+    let weeks = dir.join("weeks");
+    let create = [
+        "book",
+        "create",
+        "--name",
+        "Weeks Co",
+        "--calendar",
+        "4-4-5",
+    ];
+    assert_eq!(fa(&weeks, &create).0, 0);
+    assert_eq!(run(&weeks, "period create --fiscal-year 2026").0, 0);
+    let (_, list) = run(&weeks, "period list");
+    let periods = list.get("periods").and_then(Json::as_arr);
+    let periods = periods.expect("the list of periods");
+    let in_may: Vec<String> = periods
+        .iter()
+        .filter(|period| {
+            text(period, &["kind"]) == "Normal"
+                && text(period, &["start"]) <= "2026-05-31"
+                && text(period, &["end"]) > "2026-05-01"
+        })
+        .map(|period| text(period, &["code"]).to_string())
+        .collect();
+    assert!(in_may.len() > 1, "{in_may:?}");
+    let fix = fix_of(&weeks, "tb --period 2026-05");
+    assert_eq!(strings(&fix, &["or_field_change", "one_of"]), in_may);
+    let offered = format!("did you mean {}? ", in_may.join(" or "));
+    assert!(text(&fix, &["text"]).starts_with(&offered));
+}
+
 /// fa-r8zg.48: a code the book has now but not at the sequence a read selected
 /// is answered with a sequence at which the book has it, and reading there
 /// finds it. Opening the period changes its row after its creation, so that

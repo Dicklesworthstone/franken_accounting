@@ -390,7 +390,28 @@ fn under_case(mut proposal: EntryPayload, book: &BookContext, case: Option<u32>)
     proposal
 }
 
+/// The fiscal year whose periods include exactly `period_code` in the book's
+/// calendar, whether or not the book has created that year.
+fn calendar_year_of(book: &BookContext, period_code: &str) -> Option<i32> {
+    let (year, _) = period_code.strip_prefix("FY")?.split_once('-')?;
+    let year = year.parse().ok()?;
+    let periods = book.calendar.periods_for_year(year).ok()?;
+    periods
+        .iter()
+        .any(|period| period.code == period_code)
+        .then_some(year)
+}
+
+/// A command named a period this book does not have. The advice begins with a
+/// read. It adds the command that creates a year only for a code the calendar
+/// has, because then only that year is missing.
 pub(crate) fn unknown_period(book: &BookContext, period_code: &str) -> Refusal {
+    let mut fix = "`fa period list --json` lists the periods".to_string();
+    if let Some(year) = calendar_year_of(book, period_code) {
+        fix.push_str(&format!(
+            "; `fa period create --fiscal-year {year}` adds the year of {period_code}"
+        ));
+    }
     Refusal::new(
         code::PERIOD_UNKNOWN,
         exit::SAFETY,
@@ -399,7 +420,7 @@ pub(crate) fn unknown_period(book: &BookContext, period_code: &str) -> Refusal {
             book.calendar.id
         ),
         "plan §7.3 (periods are created per fiscal year)",
-        format!("fa period create --fiscal-year <FY> (then transition `{period_code}`)"),
+        fix,
     )
     .at("period", period_code)
 }
