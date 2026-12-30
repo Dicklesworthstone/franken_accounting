@@ -1056,14 +1056,14 @@ example = "fa capabilities --json"
 
 [[verb]]
 name = "robot-docs"
-summary = "Find commands by verb, alias, event or flag. Follow an investigation from source intake to independent replay. Inspect the guide, exit codes, examples or robot schema."
+summary = "Find commands by verb, alias, event or flag. Work through one month of bookkeeping, or the ways to correct a closed one. Follow an investigation from source intake to independent replay. Inspect the guide, exit codes, examples or robot schema."
 writes = false
-subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "investigate"]
+subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "bookkeeping", "investigate"]
 flags = []
 switches = []
 events = ["robot_docs", "robot_schema"]
 exits = [0, 2, 5]
-usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, alias, MCP tool, event, shape, subcommand or flag without leading dashes>]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
+usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, alias, MCP tool, event, shape, subcommand or flag without leading dashes>]", "robot-docs bookkeeping [month|correct]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
 example = "fa robot-docs schema balance_explained --json"
 
 [[verb]]
@@ -1307,6 +1307,14 @@ words = ["check", "validate"]
 command = "fa verify book"
 
 [[first_guess]]
+words = ["tutorial", "walkthrough", "getting started", "getting-started", "quickstart", "month-end", "month end", "close month", "close period", "close books"]
+command = "fa robot-docs bookkeeping month --json"
+
+[[first_guess]]
+words = ["corrections", "fix month", "correct month", "restate"]
+command = "fa robot-docs bookkeeping correct --json"
+
+[[first_guess]]
 words = ["investigate", "forensics"]
 command = "fa robot-docs investigate --json"
 
@@ -1547,6 +1555,21 @@ why = "compact command list, environment and exit codes"
 after = "triage"
 command = "fa robot-docs investigate --json"
 why = "choose a workflow from source intake through verification"
+
+[[next_action]]
+after = "triage"
+command = "fa robot-docs bookkeeping month --json"
+why = "first time here: one month worked through, from an empty folder to a package that a stranger checks"
+
+[[next_action]]
+after = "capabilities"
+command = "fa robot-docs bookkeeping --json"
+why = "worked examples: a first month up to its close, and a closed month that was wrong"
+
+[[next_action]]
+after = "capabilities_summary"
+command = "fa robot-docs bookkeeping --json"
+why = "worked examples: a first month up to its close, and a closed month that was wrong"
 
 [[next_action]]
 after = "capabilities_summary"
@@ -1943,7 +1966,7 @@ fields = ["version:string", "contract_version:int", "verbs:[string]", "exit_code
 
 [[event]]
 name = "robot_docs"
-doc = "Topic text and optional lookup name. Matches are verb names for commands and named investigation stages, stage names for the investigation index, empty otherwise. An exact verb, alias or MCP tool has a command descriptor."
+doc = "Topic text and optional lookup name. Matches are verb names for commands and for a named bookkeeping page or investigation stage, the names themselves for the two indexes, empty otherwise. An exact verb, alias or MCP tool has a command descriptor."
 fields = ["topic:string", "text:text", "name:string?", "matches:[string]", "command:command_doc?"]
 
 [[event]]
@@ -5377,12 +5400,12 @@ mistakes = ["Reading the exit-code dictionary from memory instead of from `exit_
 cluster = "fa.orient"
 name = "robot_docs"
 verb = "robot-docs"
-subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "investigate"]
+subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "bookkeeping", "investigate"]
 selector = "topic"
 positionals = ["name?"]
 required = []
 dont = ["Don't infer an event's fields: `topic: \"schema\"` with `name` prints exactly the fields of one event or shape."]
-mistakes = ["Passing name with guide, exit-codes or examples. For commands use a verb, alias, event, subcommand or flag without dashes. For investigate omit name for the index or use intake, reconcile, trace, history, resume, verify or case."]
+mistakes = ["Passing name with guide, exit-codes or examples. For commands use a verb, alias, event, subcommand or flag without dashes. For bookkeeping use month or correct. For investigate omit name for the index or use intake, reconcile, trace, history, resume, verify or case."]
 
 [[mcp.tool]]
 cluster = "fa.orient"

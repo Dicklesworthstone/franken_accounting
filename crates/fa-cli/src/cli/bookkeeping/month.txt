@@ -1,0 +1,124 @@
+fa robot-docs bookkeeping month
+
+Corner Bikes keeps January 2026: from an empty folder to a package that a stranger checks with
+fa-verify. Every command below runs as printed, in this order. First `export FA_BOOK=book`, or give
+every command --book. Add --json to read a value by its name: `# vid is <RENT>` keeps `data.vid` of
+that answer, and <RENT> stands for it further down.
+
+1. The book, a chart of accounts and the year.
+  fa book create --name 'Corner Bikes' --base-unit USD --time-zone UTC \
+    --opening-date 2026-01-01
+  fa chart import --template us-gaap-smb
+  fa period create --fiscal-year 2026
+  fa period open FY2026-P01
+  file landlord.json:
+    {"code":"HALL","kind":"Vendor","name":"Old Hall Properties"}
+  file supplier.json:
+    {"code":"TOOLS","kind":"Vendor","name":"Workshop Tools Ltd"}
+  file customer.json:
+    {"code":"NORTH","kind":"Customer","name":"North Couriers"}
+  fa party add landlord.json
+  fa party add supplier.json
+  fa party add customer.json
+
+2. Every entry cites a paper. The person who holds the paper files it with --grade HumanUpload. An
+agent leaves --grade out, and a person confirms it: fa document attest review <oid>. Where no paper
+exists, never make one up. Say so, with the reason: fa document attest manual --intent <entry file>
+--reason NoDocumentIssued --statement '<why>' --plan-out <new file>, then fa commit --plan <new file>.
+  file deposit.txt:
+    Deposit slip 4 January 2026: 10,000.00 from the owner
+  fa document add deposit.txt --kind BankStatement --grade HumanUpload  # oid is <DEPOSIT>
+  file capital.json:
+    {"effective_date":"2026-01-04","idempotency_key":"capital","description":"The owner's money",
+     "legs":[{"side":"debit","account":"1010","amount":"10000.00 USD","memo":"DEP-1"},
+             {"side":"credit","account":"3000","amount":"10000.00 USD"}]}
+  fa post --intent capital.json --evidence <DEPOSIT>
+
+3. A bill, and its payment. The payment's --number is what the bank statement will show.
+  file rent.txt:
+    Old Hall Properties, bill 26-01 of 5 January 2026: rent for January, 900.00
+  fa document add rent.txt --kind Invoice --grade HumanUpload  # oid is <RENT_PAPER>
+  fa bill --party HALL --number 26-01 --date 2026-01-05 --payable 2000 \
+    --line 'amount="900.00 USD" account=6000 item=rent' --evidence <RENT_PAPER>  # vid is <RENT>
+  fa payment --party HALL --number CHK-101 --date 2026-01-07 --cash 1010 --payable 2000 \
+    --amount '900.00 USD' --applies <RENT> --evidence <RENT_PAPER>
+
+4. An invoice with sales tax, and the customer's money.
+  file repairs.txt:
+    Corner Bikes, invoice 1 of 12 January 2026 to North Couriers: repairs 2,000.00, sales tax 160.00
+  fa document add repairs.txt --kind Invoice --grade HumanUpload  # oid is <REPAIRS_PAPER>
+  fa invoice --party NORTH --number 1 --date 2026-01-12 --receivable 1200 --revenue 4100 \
+    --line 'amount="2000.00 USD" tax_amount="160.00 USD" tax_account=2300 item=repairs' \
+    --evidence <REPAIRS_PAPER>  # vid is <REPAIRS>
+  fa receipt --party NORTH --number ACH-77 --date 2026-01-20 --cash 1010 --receivable 1200 \
+    --amount '2160.00 USD' --applies <REPAIRS> --evidence <REPAIRS_PAPER>
+
+5. Equipment, and the part of it that January used up. Leg 1 of a bill is what was bought.
+  file stand.txt:
+    Workshop Tools Ltd, bill 881 of 8 January 2026: repair stand, 1,200.00
+  fa document add stand.txt --kind Invoice --grade HumanUpload  # oid is <STAND_PAPER>
+  fa bill --party TOOLS --number 881 --date 2026-01-08 --payable 2000 \
+    --line 'amount="1200.00 USD" account=1510 item=stand' --evidence <STAND_PAPER>  # vid is <STAND>
+  fa payment --party TOOLS --number CHK-102 --date 2026-01-09 --cash 1010 --payable 2000 \
+    --amount '1200.00 USD' --applies <STAND> --evidence <STAND_PAPER>
+  fa schedule asset create STAND --kind depreciation --acquisition <STAND> --leg 1 \
+    --first-period FY2026-P01 --periods 24 --salvage '0.00 USD' --expense 6700 --accumulated 1590 \
+    --rounding-law HalfEven --date 2026-01-08 --key stand
+  file stand-life.txt:
+    The repair stand lasts 24 months and is worth nothing then: 1,200.00 / 24 = 50.00 a month
+  fa document add stand-life.txt --kind Workpaper --grade HumanUpload  # oid is <STAND_LIFE>
+  fa depreciate --schedule STAND --period FY2026-P01 --key stand-01 --evidence D:<STAND_LIFE>
+
+6. A cost of January whose bill comes in February. The program takes it back on 1 February.
+  file power.txt:
+    Meter read on 31 January 2026: about 85.00 of power used in January
+  fa document add power.txt --kind Workpaper --grade HumanUpload  # oid is <POWER>
+  fa accrue --date 2026-01-31 --debit 6200 --credit 2200 --amount '85.00 USD' \
+    --reverse-on 2026-02-01 --evidence <POWER>
+
+7. The bank statement. It shows a fee that nobody had entered, so enter it before you compare.
+  file january.csv:
+    Date,Text,Amount
+    01/04/2026,DEP-1,10000.00
+    01/07/2026,CHK-101,-900.00
+    01/09/2026,CHK-102,-1200.00
+    01/20/2026,ACH-77,2160.00
+    01/30/2026,FEE-JAN,-12.00
+  file layout.json:
+    {"version":1,"name":"first-bank","headers":["Date","Text","Amount"],"date_format":"MM/DD/YYYY",
+     "booking_date":"Date","reference":"Text","amount":{"column":"Amount","positive":"credit"},
+     "statement":{"instrument_id":"FIRST-1010","sequence_number":1,"currency":"USD",
+     "statement_date":"2026-01-31","opening_balance":"0.00","closing_balance":"10048.00"}}
+  fa document add january.csv --kind BankStatement --grade HumanUpload  # oid is <JANUARY>
+  file fee.json:
+    {"effective_date":"2026-01-30","idempotency_key":"fee-jan","description":"Bank fee for January",
+     "legs":[{"side":"debit","account":"6800","amount":"12.00 USD"},
+             {"side":"credit","account":"1010","amount":"12.00 USD","memo":"FEE-JAN"}]}
+  fa post --intent fee.json --evidence <JANUARY>  # vid is <FEE>
+  fa bank import january.csv --bank-format csv --account 1010 --layout layout.json  # manifest_oid is <LINES>
+  fa bank match --import <LINES> --grant privileged  # run every proposals[].confirmation_command
+  fa bank status --import <LINES> --grant privileged  # coordinate.known_at is <SEEN>
+  fa bank reconcile --import <LINES> --source-known-at <SEEN> --grant privileged --yes
+
+8. Look before you close. Checking stands at 10,048.00. Every invoice and bill is paid: open is 0.00.
+  fa tb --period FY2026-P01
+  fa open-items --account 1200
+  fa open-items --account 2000
+  fa verify book
+
+9. Close the month, and keep its statements. January earned 953.00.
+  fa period soft-close FY2026-P01
+  fa period close FY2026-P01 --reason Scheduled --yes
+  fa statement income-statement --for FY2026-P01 --certify  # oid is <INCOME>
+  fa statement balance-sheet --for FY2026-P01 --certify  # oid is <POSITION>
+
+10. A package that needs neither this program nor your book. Give the checkpoint key to the reader by
+another way than the package: whoever changed the package could change a key that came with it.
+  fa checkpoint create --grant witness  # oid is <STATE>
+  fa proof signed-checkpoint --state <STATE>  # checkpoint_public_key is <KEY>
+  fa bundle produce --certificate C:<INCOME> --out income.fab --receipt-out income.receipt
+  fa-verify report income.fab --key <KEY> --receipt income.receipt
+  fa bundle produce --certificate C:<POSITION> --out position.fab --receipt-out position.receipt
+  fa-verify report position.fab --key <KEY> --receipt position.receipt
+
+A closed month was wrong? fa robot-docs bookkeeping correct goes on with this book.

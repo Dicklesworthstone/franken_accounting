@@ -1,0 +1,124 @@
+fa robot-docs bookkeeping correct
+
+A month was wrong: which way, and how many people. This page goes on with the book of `fa robot-docs
+bookkeeping month`, whose January is closed. Nothing is ever edited. Each way adds entries that name
+what they correct, and both the old and the new figures stay readable.
+
+                                                      Other people who must approve
+The way                                               open   soft-closed  closed  locked
+Take an entry back             fa reverse             0      0            0       -
+Take it back and enter it anew fa replace             0      0            1       -
+Move it to another account     fa reclass             0      0            1       -
+Add what was missing           class Adjusting        0      0            1       -
+Correct it in a case           class Revision         -      -            2       2
+Correct reported figures       class Restatement      -      -            2       2
+Open the month again           fa period reopen       -      1            2       2
+
+A dash means that the way is closed for such a month. Opening a closed or a locked month also takes a
+case.
+
+- Has nobody received the month's statements? Take one of the first four, in the month itself. Is much
+  missing, open the month again.
+- Has a lender, an auditor or an owner received them? Then use a case. It says what was wrong, when
+  you found out and who agreed. The people who keep the books, or their accountant, decide whether an
+  error matters enough for a Restatement; the program does not.
+- An estimate that turned out differently is no error. It belongs in the month in which you learn it.
+- You keep the books alone? An open or a soft-closed month takes the first four from you alone. For a
+  closed one you can reverse, or enter the difference in the month that is open. Never sign as a
+  second person: the record would say that somebody else looked.
+
+1. February opens, and takes back what January had accrued.
+  fa period open FY2026-P02
+  fa sweep now
+
+2. The people who approve. Each makes a key once, and keeps the file to themselves.
+  fa principal key new --out controller.key
+  fa principal key add --sign-key controller.key --as controller
+  fa principal key new --out auditor.key
+  fa principal key add --sign-key auditor.key --as auditor
+
+3. A bill for January arrives after the close. Prepare the entry, let the controller read and sign it,
+and post what was signed.
+  file printer.json:
+    {"code":"PRINT","kind":"Vendor","name":"Print Shop"}
+  fa party add printer.json
+  file flyers.txt:
+    Print Shop, bill 40 of 28 January 2026: flyers, 140.00
+  fa document add flyers.txt --kind Invoice --grade HumanUpload  # oid is <FLYERS>
+  file flyers.json:
+    {"class":"Adjusting","effective_date":"2026-01-28","idempotency_key":"flyers",
+     "description":"Print Shop, bill 40","legs":[
+     {"side":"debit","account":"6600","amount":"140.00 USD"},
+     {"side":"credit","account":"2000","amount":"140.00 USD","party":"PRINT"}]}
+  fa post --intent flyers.json --evidence <FLYERS> --review-out flyers.review  # review_digest is <READ>, proposal_digest is <WHAT>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa post --review flyers.review --digest <READ> --approval <YES> --grant post_closed --yes
+
+4. The bank's fee of January was for a box of cheques, so it belongs to office supplies. The same three
+steps; fa replace takes them too.
+  fa reclass <FEE> --from 6800 --to 6400 --amount '12.00 USD' --reason WrongAccount \
+    --grant post_closed --review-out fee.review  # review_digest is <READ>, proposal_digest is <WHAT>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa post --review fee.review --digest <READ> --approval <YES> --grant post_closed --yes
+
+5. More is missing, and still nobody has the statements: open January again. The case says why. It holds
+no entry of its own, and two people sign it.
+  file water.txt:
+    Old Hall Properties, bill 26-02 of 31 January 2026: water for January, 45.00
+  fa document add water.txt --kind Invoice --grade HumanUpload  # oid is <WATER>
+  fa case open --kind Revision --periods FY2026-P01 --determined-on 2026-02-10 --authority <WATER>  # case.case is <CASE>
+  fa scenario fork open-january --as analyst
+  fa scenario diff open-january --period FY2026-P01 --certificate-out open.cert
+  fa case rehearse <CASE> --certificate open.cert
+  fa case approve <CASE> --dry-run  # digest is <WHAT>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa approve --proposal <WHAT> --as auditor --sign-key auditor.key  # approval_vid is <AND_YES>
+  fa case approve <CASE> --approval <YES> --approval <AND_YES>
+
+The same two sign the opening itself. Then January takes entries like any open month, until you close it.
+  fa period reopen FY2026-P01 --reason LateTransactions --case <CASE> --plan-out open.plan  # proposal_digest is <WHAT>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa approve --proposal <WHAT> --as auditor --sign-key auditor.key  # approval_vid is <AND_YES>
+  fa period reopen FY2026-P01 --plan open.plan --approval <YES> --approval <AND_YES> --yes
+  fa bill --party HALL --number 26-02 --date 2026-01-31 --payable 2000 \
+    --line 'amount="45.00 USD" account=6200 item=water' --evidence <WATER>
+  fa period close FY2026-P01 --reason Reclose --yes
+
+6. The lender gets January's statement: 768.00 earned. Say so in the book. From then on it keeps what was
+reported.
+  fa statement income-statement --for FY2026-P01 --certify  # oid is <REPORTED>
+  fa statement issue --certificate C:<REPORTED> --issued-to lender --dry-run  # bytes is <PLAN>, proposal_digest is <WHAT>
+  file issue.plan:
+    <PLAN>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa statement issue --plan issue.plan --approval <YES>
+
+7. In March you find that 200.00 of invoice 1 was for work that North Couriers gets in February. The
+lender has read a revenue of 2,000.00, so January is restated in a case. First the case and its reason.
+  file finding.txt:
+    Found 3 March 2026: invoice 1 of January holds 200.00 for work in February
+  fa document add finding.txt --kind Workpaper --grade HumanUpload  # oid is <FINDING>
+  fa case open --kind Restatement --periods FY2026-P01 --determined-on 2026-03-03 --authority <FINDING>  # case.case is <CASE>
+
+Then rehearse it where nothing counts yet. The legs are the difference, not the whole entry.
+  fa scenario fork restate-january --as analyst
+  file restate.json:
+    {"class":"Restatement","restates":"<REPAIRS>","reason":"WrongPeriod","idempotency_key":"restate-1",
+     "legs":[{"side":"debit","account":"4100","amount":"200.00 USD"},
+             {"side":"credit","account":"2500","amount":"200.00 USD"}]}
+  fa scenario run restate-january --as analyst --grant restate --intent restate.json
+  fa scenario diff restate-january --period FY2026-P01 --certificate-out restate.cert
+  fa case rehearse <CASE> --certificate restate.cert
+
+Two people read what it will post, and sign that. Neither of them may have prepared it.
+  fa case approve <CASE> --dry-run  # digest is <WHAT>
+  fa approve --proposal <WHAT> --as controller --sign-key controller.key  # approval_vid is <YES>
+  fa approve --proposal <WHAT> --as auditor --sign-key auditor.key  # approval_vid is <AND_YES>
+  fa case approve <CASE> --approval <YES> --approval <AND_YES>
+  fa case post <CASE>
+
+8. Both answers stay in the book: the lender read 768.00, and right is 568.00.
+  fa statement income-statement --for FY2026-P01 --as-issued-to lender
+  fa statement income-statement --for FY2026-P01 --as-currently-stated
+  fa case show <CASE>
+  fa verify book

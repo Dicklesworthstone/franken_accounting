@@ -2346,22 +2346,7 @@ fn dispatch_expanded(
                     "fa-verify bundle <file.fab> --key <trusted-checkpoint-public-key> [--receipt <receipt-file>] --json",
                 ));
             }
-            Some(sub) => {
-                return Err(usage(
-                    format!("`fa {}` has no subcommand `{sub}`", verb.name),
-                    match nearest(
-                        sub,
-                        &verb
-                            .subcommands
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
-                    ) {
-                        Some(n) => format!("did you mean `fa {} {n}`?", verb.name),
-                        None => format!("fa {} {joined}", verb.name),
-                    },
-                ));
-            }
+            Some(sub) => return Err(help_docs::unknown_subcommand(reg, verb, sub).into()),
             None => {
                 return Err(usage(
                     format!("`fa {}` needs a subcommand: {joined}", verb.name),

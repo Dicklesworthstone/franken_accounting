@@ -1109,13 +1109,22 @@ impl Registry {
         }
         // A first guess is one or two words that no verb or alias answers
         // first (it would never be reached), and names a command that exists.
+        // A verb may start one when the second word is no subcommand of it.
+        let answered = |words: &[&str]| {
+            self.verb(words[0]).is_some_and(|verb| match words {
+                [_, sub] => {
+                    verb.subcommands.is_empty() || verb.subcommands.iter().any(|s| s == sub)
+                }
+                _ => true,
+            })
+        };
         let mut guesses = BTreeSet::new();
         for g in &self.first_guesses {
             for phrase in &g.words {
                 let words: Vec<&str> = phrase.split(' ').collect();
                 if words.len() > 2
                     || !words.iter().all(|w| ok_word(w))
-                    || names.contains(words[0])
+                    || answered(&words)
                     || alias_names.contains(words[0])
                     || alias_names.contains(phrase.as_str())
                     || !guesses.insert(phrase.as_str())
@@ -2040,6 +2049,9 @@ mod tests {
         assert_eq!(guess("list"), None);
         assert_eq!(guess("balance_sheet"), guess("Balance-Sheet"));
         assert!(guess("balance_sheet").is_some_and(|c| c.contains("statement balance-sheet")));
+        // The first word may be a verb, when the second is no subcommand of it.
+        assert!(guess("close month").is_some_and(|c| c.contains("bookkeeping month")));
+        assert_eq!(guess("close"), None);
         // Only the verb position counts, and nothing is guessed from a near
         // spelling.
         assert_eq!(guess("frobnicate status"), None);
@@ -2257,6 +2269,10 @@ mod tests {
             (
                 "a first guess that is an alias, so it is never reached",
                 with(|s| s.replace("words = [\"status\"", "words = [\"journal\"")),
+            ),
+            (
+                "a first guess that is a subcommand, so it is never reached",
+                with(|s| s.replace("\"close month\"", "\"close status\"")),
             ),
             (
                 "a first guess with two meanings",

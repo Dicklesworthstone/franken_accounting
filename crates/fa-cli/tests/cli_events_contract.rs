@@ -220,6 +220,65 @@ fn help_resolves_registered_tools_without_invoking_them() {
     }
 }
 
+/// Someone who has never kept books here finds the worked pages from the first
+/// thing they type (fa-gngq). That the pages then run as printed is the
+/// `operability` target's test.
+#[test]
+fn the_bookkeeping_pages_are_found_from_the_places_a_newcomer_looks() {
+    const MONTH: &str = "fa robot-docs bookkeeping month --json";
+    const CORRECT: &str = "fa robot-docs bookkeeping correct --json";
+    const INDEX: &str = "fa robot-docs bookkeeping --json";
+    let next = |argv: &[&str]| -> Vec<String> {
+        let (code, reply, _) = fa(None, argv);
+        assert_eq!(code, 0, "{argv:?} {reply}");
+        arr(&robot_line(&reply), "next_actions")
+            .iter()
+            .map(|action| text(action, "command").to_string())
+            .collect()
+    };
+    for (argv, page) in [
+        (&["--json"][..], MONTH),
+        (&["capabilities", "--json"], INDEX),
+        (&["capabilities", "--summary", "--json"], INDEX),
+        (&["robot-docs", "bookkeeping", "--json"], MONTH),
+        (&["robot-docs", "bookkeeping", "--json"], CORRECT),
+    ] {
+        let steps = next(argv);
+        assert!(steps.iter().any(|step| step == page), "{argv:?} {steps:?}");
+    }
+    for argv in [&[][..], &["--help"], &["robot-docs", "guide"]] {
+        let (code, shown, _) = fa(None, argv);
+        assert_eq!(code, 0, "{argv:?}");
+        for page in ["bookkeeping month", "bookkeeping correct"] {
+            assert!(shown.contains(page), "{argv:?} does not name {page}");
+        }
+    }
+
+    // The first words of someone who does not know this program, and a page
+    // name typed wrong.
+    for (argv, fix) in [
+        (&["tutorial", "--json"][..], MONTH),
+        (&["getting", "started", "--json"], MONTH),
+        (&["close", "month", "--json"], MONTH),
+        (&["corrections", "--json"], CORRECT),
+        (&["robot-docs", "bookkeeping", "mnoth", "--json"], MONTH),
+        (&["robot-docs", "bookkeeping", "payroll", "--json"], INDEX),
+    ] {
+        let (code, reply, _) = fa(None, argv);
+        assert_eq!(code, 2, "{argv:?} {reply}");
+        assert_eq!(text(&doc(&reply), "fix"), fix, "{argv:?}");
+        let retry: Vec<&str> = fix.split_whitespace().skip(1).collect();
+        assert_eq!(fa(None, &retry).0, 0, "{fix}");
+    }
+    // A subcommand that is only misspelled still gets its spelling.
+    let (code, reply, _) = fa(None, &["close", "statsu", "--json"]);
+    assert_eq!(code, 2, "{reply}");
+    assert!(
+        text(&doc(&reply), "fix").contains("fa close status"),
+        "{reply}"
+    );
+}
+
 #[test]
 fn agent_forensic_routes_are_discoverable() {
     for (term, needle) in [

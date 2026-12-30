@@ -9,7 +9,7 @@ use fa_model::{Id128, principal_vid};
 use fa_time::{DateDay, FiscalCalendar};
 use fgdb_types::VId;
 
-use crate::args::{self, Args, UsageError, nearest};
+use crate::args::{self, Args, UsageError};
 use crate::fx::strict_object;
 use crate::json::{self, Json, s};
 use crate::verbs;
@@ -688,22 +688,7 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
         let joined = verb.subcommands.join("|");
         match args.positional.get(1) {
             Some(sub) if verb.subcommands.contains(sub) => {}
-            Some(sub) => {
-                return Err(UsageError {
-                    message: format!("`fa {}` has no subcommand `{sub}`", verb.name),
-                    fix: match nearest(
-                        sub,
-                        &verb
-                            .subcommands
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
-                    ) {
-                        Some(n) => format!("did you mean `fa {} {n}`?", verb.name),
-                        None => format!("fa {} {joined}", verb.name),
-                    },
-                });
-            }
+            Some(sub) => return Err(super::help_docs::unknown_subcommand(reg, verb, sub)),
             None => {
                 return Err(UsageError {
                     message: format!("`fa {}` needs a subcommand: {joined}", verb.name),

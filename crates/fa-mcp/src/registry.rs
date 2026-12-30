@@ -3232,6 +3232,13 @@ mod tests {
             assert_eq!(call.tool, "fa_orient_robot_docs");
             assert_eq!(call.arguments, json!({"topic":"investigate","name":stage}));
         }
+        for page in ["month", "correct"] {
+            let call = mcp
+                .command_to_call(reg, &format!("fa robot-docs bookkeeping {page} --json"))
+                .unwrap();
+            assert_eq!(call.tool, "fa_orient_robot_docs");
+            assert_eq!(call.arguments, json!({"topic":"bookkeeping","name":page}));
+        }
         let page = mcp.command_to_call(reg,
             "fa explain balance 1000 --period FY2026-P03 --as-known-at 21 --summary --offset 4 --json").unwrap();
         assert_eq!(page.tool, "fa_read_explain_balance");

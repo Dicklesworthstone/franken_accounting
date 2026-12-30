@@ -23,9 +23,13 @@
 //!    refused with advice that leads to its success (`fa-r8zg.49`).
 //! 7. Every command that only prepares a change names the commands that record
 //!    it (`fa-qcb8`).
+//! 8. Every command on the worked bookkeeping pages runs as printed, and the
+//!    pages state the figures the book then shows (`fa-gngq`).
 
 #[path = "operability/bank_feed.rs"]
 mod bank_feed;
+#[path = "operability/bookkeeping_pages.rs"]
+mod bookkeeping_pages;
 #[path = "operability/charity_year.rs"]
 mod charity_year;
 #[path = "operability/consulting_year.rs"]
@@ -136,6 +140,16 @@ fn every_prepared_review_names_the_command_that_completes_it() {
 #[test]
 fn the_steps_a_prepared_review_names_complete_it() {
     dead_ends::complete_reviews_from_their_files();
+}
+
+#[test]
+fn the_bookkeeping_pages_run_as_printed() {
+    bookkeeping_pages::run_as_printed();
+}
+
+#[test]
+fn the_correction_page_names_the_approvals_the_registries_ask_for() {
+    bookkeeping_pages::table_matches_the_registries();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

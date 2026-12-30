@@ -102,6 +102,8 @@ pub(super) fn triage_text() -> String {
          discover\n  \
          fa --robot-triage  (where to start, without opening a book)\n  \
          fa capabilities --summary --json  (commands, environment and exit codes)\n  \
+         fa robot-docs bookkeeping month  (one month worked through, from the first command to the close)\n  \
+         fa robot-docs bookkeeping correct  (a closed month was wrong: which way, how many people)\n  \
          fa robot-docs investigate --json  (intake, reconcile, trace, history, resume, verify, case)\n  \
          fa robot-docs commands [name] --json  (find by command, event or flag)\n  \
          fa capabilities --json · fa robot-docs guide|exit-codes|examples|schema · fa --help · fa <command> --help\n\n\
@@ -651,6 +653,24 @@ pub(super) fn unknown_command(reg: &Registry, words: &[String]) -> UsageError {
     }
 }
 
+/// The usage error for a word that is no subcommand of `verb`: what someone
+/// who types these two words usually means (`fa close month`), then the
+/// nearest spelling, then the subcommands there are.
+pub(super) fn unknown_subcommand(reg: &Registry, verb: &Verb, sub: &str) -> UsageError {
+    let known: Vec<&str> = verb.subcommands.iter().map(String::as_str).collect();
+    UsageError {
+        message: format!("`fa {}` has no subcommand `{sub}`", verb.name),
+        fix: match (
+            reg.first_guess(&[verb.name.as_str(), sub]),
+            nearest(sub, &known),
+        ) {
+            (Some(command), _) => command.to_owned(),
+            (None, Some(n)) => format!("did you mean `fa {} {n}`?", verb.name),
+            (None, None) => format!("fa {} {}", verb.name, known.join("|")),
+        },
+    }
+}
+
 fn discovery_hint(reg: &Registry, words: &[String]) -> Option<String> {
     // A written-down answer comes before a name that happens to match:
     // `accounts` is also an event, but whoever types it wants the chart.
@@ -865,9 +885,35 @@ fn command_index(
     Ok(lines.join("\n"))
 }
 
+/// A named page of `fa robot-docs`: its name, why someone reads it, its text
+/// and the verbs whose usage it leads to.
+type Page = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Worked bookkeeping (fa-gngq). The `operability` tests run every command of
+/// both pages, one after the other, in an empty folder.
+const BOOKKEEPING: &[Page] = &[
+    (
+        "month",
+        "Keep one month, from an empty folder to a package that a stranger checks",
+        include_str!("bookkeeping/month.txt"),
+        &["post", "bill", "invoice", "schedule", "bank", "period"],
+    ),
+    (
+        "correct",
+        "A closed month was wrong: which way, and how many people",
+        include_str!("bookkeeping/correct.txt"),
+        &["reverse", "replace", "reclass", "case", "period"],
+    ),
+];
+
 // Keep the handoff short. Only navigation goes into next_actions. Examples
 // requiring book-specific parameters or writes stay in the explanatory text.
-const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
+const WORKFLOWS: &[Page] = &[
     (
         "intake",
         "Inventory sources, trace invoices and review ambiguities",
@@ -912,31 +958,31 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     ),
 ];
 
-fn investigation(
+/// The page `name` of `topic`, or without a name the list of its pages.
+fn page(
+    topic: &str,
+    pages: &[Page],
     name: Option<&str>,
     actions: &mut Actions,
     lookup: &mut Lookup,
 ) -> Result<String, Fail> {
-    let names: Vec<_> = WORKFLOWS.iter().map(|w| w.0).collect();
+    let names: Vec<_> = pages.iter().map(|page| page.0).collect();
     let Some(term) = name else {
-        for &(stage, why, _, _) in WORKFLOWS {
-            lookup.matches.push(s(stage));
-            actions.push((
-                format!("fa robot-docs investigate {stage} --json"),
-                why.into(),
-            ));
+        for &(page, why, _, _) in pages {
+            lookup.matches.push(s(page));
+            actions.push((format!("fa robot-docs {topic} {page} --json"), why.into()));
         }
         return Ok(format!(
-            "fa robot-docs investigate {} --json\nMCP: fa_orient_robot_docs with topic investigate and optional name. Commands use your existing book and authority.",
+            "fa robot-docs {topic} {} --json\nMCP: fa_orient_robot_docs with topic {topic} and optional name. Commands use your existing book and authority.",
             names.join("|")
         ));
     };
-    let Some(&(_, _, text, verbs)) = WORKFLOWS.iter().find(|w| w.0 == term) else {
+    let Some(&(_, _, text, verbs)) = pages.iter().find(|page| page.0 == term) else {
         return Err(usage(
-            "unknown investigation stage",
+            format!("`fa robot-docs {topic}` has no page `{term}`"),
             nearest(term, &names).map_or_else(
-                || "fa robot-docs investigate --json".to_string(),
-                |stage| format!("fa robot-docs investigate {stage} --json"),
+                || format!("fa robot-docs {topic} --json"),
+                |page| format!("fa robot-docs {topic} {page} --json"),
             ),
         ));
     };
@@ -960,17 +1006,18 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         || (name.is_some()
             && !matches!(
                 topic.map(String::as_str),
-                Some("commands" | "investigate" | "schema")
+                Some("bookkeeping" | "commands" | "investigate" | "schema")
             ))
     {
         return Err(usage(
-            "only commands, investigate and schema take one optional name. Use guide, examples or exit-codes alone",
+            "only bookkeeping, commands, investigate and schema take one optional name. Use guide, examples or exit-codes alone",
             "fa help robot-docs --json",
         ));
     }
     let text = match topic.map(String::as_str) {
         Some("commands") => command_index(registry()?, name, &mut actions, &mut lookup)?,
-        Some("investigate") => investigation(name, &mut actions, &mut lookup)?,
+        Some("bookkeeping") => page("bookkeeping", BOOKKEEPING, name, &mut actions, &mut lookup)?,
+        Some("investigate") => page("investigate", WORKFLOWS, name, &mut actions, &mut lookup)?,
         Some("exit-codes") => {
             let exits = fa_registry::ExitCodes::embedded().map_err(BookError::Registry)?;
             exits
@@ -1175,13 +1222,15 @@ fn robot_schema(out: &Out, reg: &Registry, name: Option<&String>) -> Result<(), 
 
 const GUIDE: &str = "fa robot-docs guide\n\
 \n\
+First time here: `fa robot-docs bookkeeping month` keeps one month from an empty folder to a package that a stranger checks, every command in order. The rules behind it:\n\
+\n\
 1. Every command accepts --json (or --format json|toon|text). Parse --json stdout line by line; each line is one JSON object {v, event, book, coordinate, data, certificate, authority, warnings, next_actions}: `event` names the schema of `data`; `book` and `coordinate` say which book and (branch, known_at, effective) the line describes; `authority` declares the actual execution binding; `next_actions` are the commands usually run next (add the same --book in the owner's CLI). Prefer `--format toon` on tabular read verbs (`tb`, `open-items`, `gl`, `chart list`, `period list`, `explain balance`, `statement`) when feeding large register, open-item, or trial-balance tables into an agent context window: TOON v3.0 encodes uniform object arrays as compact `rows[N]{f1,f2,...}:` tables while keeping every amount an exact string with its unit.\n\
 2. Read the exit code before the output: 0 success (empty results are 0), 2 usage, 3 accounting-law refusal, 4 environment, 5 foundation/I-O, 6 conflict (retry with a fresh read), 7 safety block (period law, capability, an unconfirmed dangerous operation), 8 verification failure. 1 is never emitted.\n\
 3. Every non-zero exit is exactly one `error` line: data {class, exit, refusal_id, message, cite, fix, detail, refusal}. `refusal_id` (FA-REF-nnn) is the refusal catalog code when one applies, and `refusal` is then its Appendix D object: `where` (leg, account, period …), `why` (law, policy or matrix cell), `fix.argv` (a command that parses against the registry, when the fix names one), `fix.or_field_change` (the field and the values it admits). Do the `fix`; do not invent a leg, a date, or an approval. FA-REF-007 means the operation cannot be undone in practice: its fix names the safe alternative; add --yes only when the operation is intended (`fa capabilities --json` lists them under `dangerous`).\n\
 4. Amounts are strings with the unit: \"1500.00 USD\". Never floats. Dates are civil YYYY-MM-DD; recorded time is assigned by the journal, never supplied.\n\
 5. Corrections are new entries that cite the original; nothing is edited in place. Reversal is live. A corrected Replacement posts only as a pair with its Reversal (`fa reverse <vid> --reason <name> --replace-with <file>`); a standalone Replacement is FA-REF-160. A Reclassification moves part of an entry to another account (`fa reclass <vid> --from <account> --to <account> --amount \"<amount>\" --reason <name>`; FA-REF-185 when it moves more than the target's legs have left). A PriorPeriodAdjustment, a Revision or a Restatement posts only as an approved restatement case's entry (`fa case post <case>`), FA-REF-178 otherwise; a Revision or Restatement case plans each entry in its scenario with `revises` or `restates` naming the posting it corrects and the delta legs. A Restatement's two approvers share no session lineage: neither's capability was issued, directly or further up the chain, by the other or by a preparer of the case.\n\
 6. Idempotency: every intent carries idempotency_key; resubmitting returns the recorded outcome (event \"recorded\"), never a duplicate.\n\
-7. Posting into a non-Open period is decided by the admissibility matrix; the refusal cites the (class, state) cell and names the admissible class or capability.\n\
+7. Posting into a non-Open period is decided by the admissibility matrix; the refusal cites the (class, state) cell and names the admissible class or capability. `fa robot-docs bookkeeping correct` compares the ways to correct a closed month and works them through.\n\
 8. Two-phase: `fa reserve` posts a Pending (amounts in the pending columns, never posted); `fa resolve` names it with `resolves` and either posts a sub-vector (`legs`, each drawn from one hold leg — same account and side, at most the reserved amount; add `source_ordinal` when the hold has several such legs) or voids it (`disposition: \"voids\"`). The rest of the hold is released either way. One resolution per hold: a second is exit 6 (FA-REF-062); resolving a non-hold is FA-REF-060.\n\
 9. Explain before you trust: `fa explain balance <account> --period <code> --json` returns the account's register cells, the fold digest they belong to, every contributing leg with its entry and recorded_at, and the cells' known-at history; the legs re-add to the cells exactly. Add --as-known-at <seq> to see what was known then.\n\
 10. Schemas: `fa robot-docs schema --json` lists every event and its fields (generated from registries/verbs.toml); `fa robot-docs schema <event>` prints one. `fa <command> --help` prints that command's usage, flags, events and exits.\n\
