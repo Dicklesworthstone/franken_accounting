@@ -56,6 +56,20 @@ pub(super) fn source_book(
     Ok(book.materialize_scenario(capability, name)??)
 }
 
+/// A failure to derive an entry from `scenario`'s replay. What trunk gained
+/// after the fork (a rate document, say) is not in that replay, so a fix that
+/// adds it to trunk helps only a later fork, and the refusal says so.
+pub(super) fn at_the_fork(scenario: &fa::ScenarioBook, failure: Fail) -> Fail {
+    match failure {
+        Fail::Refusal(refusal) => Fail::Refusal(scenario.refused_at_fork(refusal)),
+        Fail::RefusalDetail(boxed) => {
+            let (refusal, detail) = *boxed;
+            Fail::RefusalDetail(Box::new((scenario.refused_at_fork(refusal), detail)))
+        }
+        other => other,
+    }
+}
+
 /// Reusing a retained request's seal is lawful only after comparing every
 /// semantic proposal field and approval. This keeps dependent EntryRefs and
 /// source-derived carrying bases stable on exact retries; changed requests
@@ -228,7 +242,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
             &earlier,
             None,
         )
-        .map_err(|failure| batch_member_fail(index, failure))?;
+        .map_err(|failure| batch_member_fail(index, at_the_fork(&scenario, failure)))?;
         let intent =
             PostIntent::new(built.request.proposal, built.request.approvals).map_err(|error| {
                 batch_member_fail(

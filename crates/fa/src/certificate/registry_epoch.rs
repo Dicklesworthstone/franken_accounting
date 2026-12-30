@@ -148,19 +148,52 @@ fn same_class_meanings(name: &str, archived: &Document, supported: &Document) ->
         && classes(supported).starts_with(&known)
 }
 
-/// The current fx_laws, or the one published before the exact Reversal of an
-/// item revaluation was admitted (fa-pen1). That profile admits only a
-/// Reversal no book held before it existed, and it changes no law's
-/// arithmetic, so an epoch without it keeps its meaning.
+/// The current fx_laws, or one published before it, newest first:
+///
+/// - before the two quote laws admitted a case's Revision and Restatement
+///   (fa-683g);
+/// - before the exact Reversal of an item revaluation was admitted (fa-pen1).
+///
+/// Each step only admitted an entry no book held before it, and changed no
+/// law's arithmetic, so an epoch without it keeps its meaning.
 fn supported_fx_laws(archived: &Document) -> Result<bool, Refusal> {
-    let mut current = document(
+    let mut previous = document(
         "fx_laws",
         include_str!("../../../../registries/fx_laws.toml"),
     )?;
-    if archived == &current {
+    if archived == &previous {
         return Ok(true);
     }
-    Ok(current.tables.remove("item_revaluation_reversal").is_some() && archived == &current)
+    for law in [1, 3] {
+        let classes = previous
+            .arrays
+            .get_mut("law")
+            .and_then(|laws| {
+                laws.iter_mut()
+                    .find(|row| row.get("id").and_then(Value::as_int) == Some(law))
+            })
+            .and_then(|row| row.get_mut("admitted_classes"));
+        let Some(Value::Array(classes)) = classes else {
+            return Err(unavailable(format!(
+                "the admitted classes of FX law {law} are unavailable"
+            )));
+        };
+        for added in ["Restatement", "Revision"] {
+            if classes.pop() != Some(Value::Str(added.into())) {
+                return Err(unavailable(format!(
+                    "the retained FX law epoch before {added} is unavailable"
+                )));
+            }
+        }
+    }
+    if archived == &previous {
+        return Ok(true);
+    }
+    Ok(previous
+        .tables
+        .remove("item_revaluation_reversal")
+        .is_some()
+        && archived == &previous)
 }
 
 /// Additive statement-line, FX difference and dividend roles and new consumers
@@ -1481,13 +1514,61 @@ mod tests {
         }
     }
 
-    /// fx_laws.toml as published before the exact Reversal of an item
-    /// revaluation was admitted (fa-pen1): its profile table taken out.
-    fn pre_item_undo_fx_laws_source() -> String {
+    /// fx_laws.toml as published before the two quote laws admitted a case's
+    /// Revision and Restatement (fa-683g).
+    fn pre_case_correction_fx_laws_source() -> String {
+        const ADDED: &str = r#""Replacement", "Revision", "Restatement"]"#;
         let current = include_str!("../../../../registries/fx_laws.toml");
-        let start = current.find("\n[item_revaluation_reversal]\n").unwrap() + 1;
-        let end = start + current[start..].find("\n\n").unwrap() + 2;
-        format!("{}{}", &current[..start], &current[end..])
+        assert_eq!(current.matches(ADDED).count(), 2);
+        current.replace(ADDED, r#""Replacement"]"#)
+    }
+
+    /// fx_laws.toml as published before the exact Reversal of an item
+    /// revaluation was admitted (fa-pen1): its profile table taken out too.
+    fn pre_item_undo_fx_laws_source() -> String {
+        without_item_undo(&pre_case_correction_fx_laws_source())
+    }
+
+    fn without_item_undo(laws: &str) -> String {
+        let start = laws.find("\n[item_revaluation_reversal]\n").unwrap() + 1;
+        let end = start + laws[start..].find("\n\n").unwrap() + 2;
+        format!("{}{}", &laws[..start], &laws[end..])
+    }
+
+    /// fa-683g: a report certified before the quote laws admitted a case's
+    /// corrections still replays. No mixture of the published texts does.
+    #[test]
+    fn functional_epochs_accept_the_fx_laws_published_before_case_corrections() {
+        const ADDED: &str = r#""Replacement", "Revision", "Restatement"]"#;
+        let accepted = |text: &str| {
+            let archived = document("fx_laws", text).unwrap();
+            supported_fx_laws(&archived).unwrap()
+        };
+        let current = include_str!("../../../../registries/fx_laws.toml");
+        let previous = pre_case_correction_fx_laws_source();
+        for published in [current, &previous, &pre_item_undo_fx_laws_source()] {
+            assert!(accepted(published));
+        }
+        for (what, never_published) in [
+            (
+                "one law with the two classes, the other without",
+                current.replacen(ADDED, r#""Replacement"]"#, 1),
+            ),
+            (
+                "one of the two classes",
+                current.replace(ADDED, r#""Replacement", "Revision"]"#),
+            ),
+            (
+                "the two classes without the earlier item undo",
+                without_item_undo(current),
+            ),
+            (
+                "another class in the older text",
+                previous.replace(r#""Replacement"]"#, r#""Replacement", "Closing"]"#),
+            ),
+        ] {
+            assert!(!accepted(&never_published), "{what}");
+        }
     }
 
     #[test]

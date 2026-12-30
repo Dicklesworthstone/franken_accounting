@@ -71,6 +71,75 @@ fn typed_claim(
     proposal
 }
 
+/// fa-683g: a case corrects euros of a closed month at the rate of the day it
+/// corrects. The value follows from that retained quote and from nothing
+/// else, and it stays on the entry that the case posts.
+#[test]
+fn a_restatement_carries_the_rate_of_the_day_it_corrects() {
+    use fa_journal::case::{CaseKind, derive_member};
+
+    let (mut h, document, sale) = valued_source();
+    let rate = FxRateDocument::decode(&document.bytes).unwrap();
+    let march = h.march.clone();
+    h.transition(&march, PeriodTransition::Close, b"close-march")
+        .unwrap();
+    for (class, kind, case) in [
+        (
+            EntryClass::RESTATEMENT,
+            SupersessionKind::Restates,
+            CaseKind::Restatement,
+        ),
+        (
+            EntryClass::REVISION,
+            SupersessionKind::Revises,
+            CaseKind::Revision,
+        ),
+    ] {
+        let mut delta = euro_sale(&h, 200, b"case-delta", class);
+        delta.supersession = vec![Supersession {
+            target: sale,
+            kind,
+            reason_code: 4,
+        }];
+        let refused = rehearse(&mut h, delta.clone()).unwrap_err();
+        assert_eq!(refused.code, code::FOREIGN_UNVALUED, "{refused}");
+        assert!(refused.fix.contains("`fa scenario fork "), "{refused}");
+        let mut later = rate.clone();
+        later.as_of = DateDay(rate.as_of.0 + 1);
+        let refused = try_valued(&h, delta.clone(), later).unwrap_err();
+        assert_eq!(refused.code, code::STRUCTURE, "{refused}");
+
+        let planned = valued(&h, delta, rate.clone());
+        let mut invented = planned.clone();
+        for leg in &mut invented.legs {
+            leg.base_amount.as_mut().unwrap().mantissa += 1;
+        }
+        let totals = invented.base_totals.as_mut().unwrap();
+        assert_eq!((totals.debits, totals.credits), (220, 220));
+        (totals.debits, totals.credits) = (221, 221);
+        let refused = rehearse(&mut h, invented).unwrap_err();
+        assert_eq!(refused.code, code::UNBALANCED, "{refused}");
+
+        let rehearsed = rehearse(&mut h, planned.clone()).unwrap().proposal;
+        assert_eq!(rehearsed.class, class);
+        assert_eq!(rehearsed.legs, planned.legs);
+        assert_eq!(rehearsed.base_totals, planned.base_totals);
+        let member = derive_member(h.book.book_id, case, 1, VId(71), &planned, PRINCIPAL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(member.legs, planned.legs);
+        assert_eq!(member.base_totals, planned.base_totals);
+
+        // Only the case itself records it.
+        let head = h.db.frontier().unwrap();
+        let refused = h
+            .post(h.request(planned, &["read", "post", "restate"]))
+            .unwrap_err();
+        assert_eq!(refused.code, code::CASE_MEMBERSHIP, "{refused}");
+        assert_eq!(h.db.frontier().unwrap(), head);
+    }
+}
+
 #[test]
 fn fresh_translation_and_remeasurement_claims_cannot_post_arbitrary_balanced_amounts() {
     let mut h = harness();

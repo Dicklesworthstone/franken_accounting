@@ -1665,12 +1665,20 @@ fn functional_laws(doc: &Document) -> Result<(), ReportError> {
 }
 
 /// A law's admitted classes are exact. The two laws that value an entry from
-/// one rate also admit a Replacement since fa-r8zg.32; a closure retained
-/// before that keeps its shorter list and stays verifiable.
+/// one rate also admit a Replacement since fa-r8zg.32, and a Revision and a
+/// Restatement since fa-683g; a closure retained before either keeps its
+/// shorter list and stays verifiable.
 fn admits_supported_classes(admitted: &[String], id: i128, classes: &[&str]) -> bool {
-    let named = admitted.iter().map(String::as_str);
-    named.clone().eq(classes.iter().copied())
-        || matches!(id, 1 | 3) && named.eq(classes.iter().copied().chain(["Replacement"]))
+    static ADDED: [&str; 3] = ["Replacement", "Revision", "Restatement"];
+    let published: &[usize] = if matches!(id, 1 | 3) {
+        &[0, 1, 3]
+    } else {
+        &[0]
+    };
+    published.iter().any(|&added| {
+        let listed = classes.iter().chain(&ADDED[..added]);
+        admitted.iter().map(String::as_str).eq(listed.copied())
+    })
 }
 
 fn functional_rounding(doc: &Document) -> Result<(), ReportError> {
@@ -2145,6 +2153,43 @@ fn only_the_two_quote_laws_may_also_admit_a_replacement() {
                 "Reversal",
                 "Replacement",
                 "Closing",
+            ]),
+        ] {
+            assert!(
+                !admits_supported_classes(&foreign, id, &classes),
+                "law {id}: {foreign:?}"
+            );
+        }
+    }
+}
+
+/// fa-683g: the same two laws took in a case's Revision and Restatement, both
+/// at once and after the Replacement. No other list was ever published.
+#[cfg(test)]
+#[test]
+fn only_the_two_quote_laws_may_also_admit_a_case_correction() {
+    let classes = ["Original", "Adjusting", "Reversal"];
+    let with = |added: &[&str]| {
+        let named = classes.iter().chain(added);
+        named.map(|name| (*name).to_string()).collect::<Vec<_>>()
+    };
+    for id in 1..=12 {
+        let published = with(&["Replacement", "Revision", "Restatement"]);
+        assert_eq!(
+            admits_supported_classes(&published, id, &classes),
+            matches!(id, 1 | 3),
+            "law {id}"
+        );
+        for foreign in [
+            with(&["Revision", "Restatement"]),
+            with(&["Replacement", "Revision"]),
+            with(&["Replacement", "Restatement"]),
+            with(&["Replacement", "Restatement", "Revision"]),
+            with(&[
+                "Replacement",
+                "Revision",
+                "Restatement",
+                "PriorPeriodAdjustment",
             ]),
         ] {
             assert!(

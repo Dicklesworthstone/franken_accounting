@@ -3,7 +3,6 @@
 
 use super::*;
 use fa_journal::case::{CaseKind, derive_member};
-use fa_journal::scenario::{Coordinates, MaterializeRefusal, materialize_into};
 use fa_model::PeriodRef;
 
 fn setup() -> (Harness, VId, VId) {
@@ -97,46 +96,6 @@ fn template(h: &Harness, debit: VId, credit: VId) -> EntryPayload {
     );
     proposal.with_prior_period_adjustment(&source()).unwrap();
     proposal
-}
-
-fn rehearse(h: &mut Harness, proposal: EntryPayload) -> Result<fa_model::Entry, Refusal> {
-    let ctx = h.ctx();
-    let keys = DatabaseKeys::new(
-        [0xa1; 32],
-        DatabaseSecurityNamespaceId([0xa2; 32]),
-        [0xa3; 32],
-    );
-    let target = h
-        .runtime
-        .block_on(Database::open_memory(&ctx.commit(), keys))
-        .unwrap();
-    let request = h.request(proposal, &["post", "read", "restate"]);
-    let frontier = h.db.frontier().unwrap();
-    let result = h
-        .runtime
-        .block_on(materialize_into(
-            &mut h.db,
-            target,
-            &ctx,
-            &h.book,
-            frontier,
-            Coordinates::Protected,
-            vec![request],
-        ))
-        .expect("rehearsal kernel");
-    assert_eq!(
-        h.db.frontier().unwrap(),
-        frontier,
-        "rehearsal leaves trunk intact"
-    );
-    match result {
-        Ok((target, _, entries)) => {
-            assert_eq!(entries.len(), 1);
-            Ok(read_entry(&target, entries[0]).unwrap().unwrap().0)
-        }
-        Err(MaterializeRefusal::Intent(0, refusal)) => Err(refusal),
-        Err(other) => panic!("unexpected materialization refusal: {other:?}"),
-    }
 }
 
 #[test]

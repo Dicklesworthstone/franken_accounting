@@ -328,6 +328,48 @@ impl Fixture {
         text(data(&approved), "approval_vid").into()
     }
 
+    /// Carry `scenario` through the book's restatement case number `case`:
+    /// opened for `period`, rehearsed, approved by two people and posted.
+    fn restate(&self, case: &str, scenario: &str, period: &str) {
+        let book = &self.book;
+        let certificate = self.dir.join(format!("{scenario}.cert"));
+        let certificate = certificate.to_str().unwrap();
+        ok(
+            book,
+            &[
+                "case",
+                "open",
+                "--kind",
+                "Restatement",
+                "--periods",
+                period,
+                "--determined-on",
+                "2027-01-02",
+                "--authority",
+                &self.evidence,
+            ],
+        );
+        let diff = ["scenario", "diff", scenario, "--period", period];
+        ok_many(
+            book,
+            &[&diff[..], &["--certificate-out", certificate]].concat(),
+        );
+        ok(
+            book,
+            &["case", "rehearse", case, "--certificate", certificate],
+        );
+        let approve = ["case", "approve", case];
+        let manifest = ok(book, &[&approve[..], &["--dry-run"]].concat());
+        let digest = text(data(&manifest), "digest");
+        let [first, second] = ["controller", "auditor"].map(|who| self.approve(digest, who));
+        let approvals = ["--approval", &first, "--approval", &second];
+        ok(book, &[&approve[..], &approvals].concat());
+        let posted = ok(book, &["case", "post", case]);
+        let case = data(&posted).get("case").expect("the case");
+        assert_eq!(text(case, "state"), "Posted", "{}", posted.render());
+        assert_eq!(rows(case, "posted").len(), 1, "{}", posted.render());
+    }
+
     /// Every report, given as its certificate file and object id, is the same
     /// when an outsider computes it from its bundle.
     fn verify_offline(&self, reports: &[(PathBuf, String)]) {
@@ -1345,6 +1387,157 @@ fn shares_bought_in_euros_report_and_close_as_one_entry() {
     assert_eq!(net(&closed[0], "1300"), ["1100.00 USD"]);
     reports.push((file, text(data(&closed[1]), "oid").to_string()));
     fixture.verify_offline(&reports);
+}
+
+/// fa-683g: a euro sale of a closed and locked year was recorded too low. A
+/// case adds the rest at the rate of the sale's own day, and a second case
+/// closes the year again. January and the year's end follow in dollars, and a
+/// person without the book checks both reports.
+#[test]
+fn a_foreign_sale_in_a_locked_year_is_restated_in_a_case_and_reported() {
+    let f = Fixture::new();
+    let book = &f.book;
+    let chart = f.file(
+        "equity.json",
+        r#"{"accounts":[{"code":"3000","name":"Retained earnings","type":"Equity","unit":"any-currency"}]}"#,
+    );
+    ok(book, &["chart", "import", &chart]);
+    ok(book, &["period", "open", "FY2026-CLOSE"]);
+    ok(
+        book,
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3000",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "map-2026",
+        ],
+    );
+    let sale = f.post("january-sale", "2026-01-05", "100.00", 11);
+    let sale = text(data(&sale), "vid");
+    let paper = f.file("result.txt", "How the result of the year was computed.");
+    let kind = ["--kind", "Workpaper", "--grade", "HumanUpload"];
+    let paper = ok(book, &[&["document", "add", &paper][..], &kind].concat());
+    let close = [
+        "close",
+        "year-end",
+        "--fiscal-year",
+        "2026",
+        "--period",
+        "FY2026-CLOSE",
+        "--evidence",
+        text(data(&paper), "oid"),
+        "--key",
+    ];
+    ok(book, &[&close[..], &["close-2026", "--yes"]].concat());
+    for period in ["FY2026-P01", "FY2026-P02", "FY2026-CLOSE"] {
+        f.lock(period);
+    }
+
+    let fork = |scenario: &str| ok(book, &["scenario", "fork", scenario, "--as", "analyst"]);
+    let add_the_rest = |scenario: &str, rate: Option<&str>| {
+        let fx = rate.map_or_else(String::new, |rate| {
+            format!(r#","fx":{{"law":"SpotClose","rates":["D:{rate}"]}}"#)
+        });
+        let intent = f.file(
+            "the-rest.json",
+            &format!(
+                r#"{{"class":"Restatement","restates":"{sale}","reason":"WrongAmount","idempotency_key":"the-rest","legs":[{{"side":"debit","account":"1200","amount":"20.00 EUR"}},{{"side":"credit","account":"4000","amount":"20.00 EUR"}}]{fx}}}"#
+            ),
+        );
+        let analyst = ["--as", "analyst", "--grant", "restate"];
+        run(
+            book,
+            &[
+                &["scenario", "run", scenario, "--intent", &intent][..],
+                &analyst,
+            ]
+            .concat(),
+        )
+    };
+    fork("too-early");
+    let found = f.rate("day-of-discovery", "2026-02-10", 12);
+    let rate = f.rate("day-of-sale", "2026-01-05", 11);
+    fork("restated");
+    for (scenario, rate, refusal, word) in [
+        // The way out: the rate first, then the scenario.
+        (
+            "restated",
+            None,
+            "FA-REF-222",
+            "after that fork the case's scenario with `fa scenario fork <name>`",
+        ),
+        ("restated", Some(&found), "FA-REF-100", "FxRateDocument"),
+        (
+            "too-early",
+            Some(&rate),
+            "FA-REF-081",
+            "reaches only a scenario forked after it",
+        ),
+    ] {
+        let (status, refused) = add_the_rest(scenario, rate.map(String::as_str));
+        assert!(matches!(status, 2 | 3), "{}", refused.render());
+        let refused = data(&refused);
+        assert_eq!(text(refused, "refusal_id"), refusal);
+        assert!(text(refused, "fix").contains(word), "{refused:?}");
+    }
+    let (status, planned) = add_the_rest("restated", Some(&rate));
+    assert_eq!(status, 0, "{}", planned.render());
+    f.restate("1", "restated", "FY2026-P01");
+
+    let review = f.dir.join("close-again.review").display().to_string();
+    let analyst = ["--as", "analyst"];
+    let again = ["close-again", "--case-review", "--review-out", &review];
+    let reviewed = ok(book, &[&close[..], &again, &analyst].concat());
+    let residuals = rows(data(&reviewed), "residuals");
+    assert_eq!(residuals.len(), 1, "{}", reviewed.render());
+    assert_eq!(text(&residuals[0], "net"), "-20.00 EUR");
+    assert_eq!(text(&residuals[0], "base_net"), "-22.00 USD");
+    fork("closed-again");
+    let digest = text(data(&reviewed), "review_digest");
+    let append = ["close", "year-end", "--review", &review, "--digest", digest];
+    let into = ["--scenario", "closed-again"];
+    ok(book, &[&append[..], &into, &analyst].concat());
+    f.restate("2", "closed-again", "FY2026-CLOSE");
+    ok(book, &["verify", "close", "FY2026"]);
+
+    let mut reports = Vec::new();
+    for (name, range, expected) in [
+        (
+            "january",
+            ["--period", "FY2026-P01"],
+            [
+                ("1200", "132.00 USD"),
+                ("3000", "0.00 USD"),
+                ("4000", "-132.00 USD"),
+            ],
+        ),
+        (
+            "year",
+            ["--as-of", "2026-12-31"],
+            [
+                ("1200", "132.00 USD"),
+                ("3000", "-132.00 USD"),
+                ("4000", "0.00 USD"),
+            ],
+        ),
+    ] {
+        let file = f.dir.join(format!("{name}.cert"));
+        let out = ["--certificate-out", file.to_str().unwrap()];
+        let events = ok_many(book, &[&["tb", "--functional"][..], &range, &out].concat());
+        for (account, amount) in expected {
+            let row = rows(data(&events[0]), "rows")
+                .iter()
+                .find(|row| text(row, "account") == account);
+            let net = row.map_or("0.00 USD", |row| text(row, "net"));
+            assert_eq!(net, amount, "{name} {account}");
+        }
+        reports.push((file, text(data(&events[1]), "oid").to_string()));
+    }
+    f.verify_offline(&reports);
 }
 
 /// Old books that hold 500.00 EUR and 40.00 USD, and the run that imports them

@@ -1569,6 +1569,53 @@ pub(crate) fn harness_with_calendar(
     h
 }
 
+/// Rehearse `proposal` as the scenario of a case does, in a scratch copy of
+/// the journal: the entry it recorded there, or why it was refused.
+pub(crate) fn rehearse(
+    h: &mut Harness,
+    proposal: EntryPayload,
+) -> Result<fa_model::Entry, Refusal> {
+    use fa_journal::scenario::{Coordinates, MaterializeRefusal, materialize_into};
+
+    let ctx = h.ctx();
+    let keys = DatabaseKeys::new(
+        [0xa1; 32],
+        DatabaseSecurityNamespaceId([0xa2; 32]),
+        [0xa3; 32],
+    );
+    let target = h
+        .runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    let request = h.request(proposal, &["post", "read", "restate"]);
+    let frontier = h.db.frontier().unwrap();
+    let result = h
+        .runtime
+        .block_on(materialize_into(
+            &mut h.db,
+            target,
+            &ctx,
+            &h.book,
+            frontier,
+            Coordinates::Protected,
+            vec![request],
+        ))
+        .expect("rehearsal kernel");
+    assert_eq!(
+        h.db.frontier().unwrap(),
+        frontier,
+        "rehearsal leaves trunk intact"
+    );
+    match result {
+        Ok((target, _, entries)) => {
+            assert_eq!(entries.len(), 1);
+            Ok(read_entry(&target, entries[0]).unwrap().unwrap().0)
+        }
+        Err(MaterializeRefusal::Intent(0, refusal)) => Err(refusal),
+        Err(other) => panic!("unexpected materialization refusal: {other:?}"),
+    }
+}
+
 pub(crate) fn settle(target: EntryRef, ordinal: u16, usd: UnitId, cents: i128) -> Settlement {
     Settlement {
         target,

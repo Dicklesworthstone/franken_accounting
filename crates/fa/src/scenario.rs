@@ -102,6 +102,14 @@ impl ScenarioBook {
             None
         }
     }
+
+    /// `refusal`, met while an entry was derived from this replay before the
+    /// scenario runs it (a rate read, a target looked up). Its fix gets the
+    /// same words about the fork as the refusal of the run itself.
+    #[must_use]
+    pub fn refused_at_fork(&self, refusal: Refusal) -> Refusal {
+        fixed_at_fork(self.view.body.fork_at, refusal)
+    }
 }
 
 /// A recorded counterfactual intent and the scratch entry its rehearsal
@@ -212,19 +220,26 @@ fn unknown(name: &str) -> Refusal {
     .at("scenario", name)
 }
 
-/// The refusal of the intent at `ordinal`, which its scenario names. The
-/// replay is fixed at the fork, so a fix that changes trunk (a document
+/// The replay is fixed at the fork, so a fix that changes trunk (a document
 /// added, a period reopened, authority issued) reaches only a scenario
 /// forked after that change; the fix says so.
+fn fixed_at_fork(fork_at: CommitSeq, refusal: Refusal) -> Refusal {
+    Refusal {
+        fix: format!(
+            "{} (the scenario replays trunk as known at sequence {}: a trunk change after that reaches only a scenario forked after it)",
+            refusal.fix, fork_at.0
+        ),
+        ..refusal
+    }
+}
+
+/// The refusal of the intent at `ordinal`, which its scenario names.
 fn in_scenario(name: &str, fork_at: CommitSeq, ordinal: usize, refusal: Refusal) -> Refusal {
+    let refusal = fixed_at_fork(fork_at, refusal);
     Refusal {
         message: format!(
             "scenario `{name}` intent #{ordinal} does not post into the scenario's replay: {}",
             refusal.message
-        ),
-        fix: format!(
-            "{} (the scenario replays trunk as known at sequence {}: a trunk change after that reaches only a scenario forked after it)",
-            refusal.fix, fork_at.0
         ),
         ..refusal
     }

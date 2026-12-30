@@ -948,7 +948,8 @@ pub(crate) fn plan_document_into_scenario(
         let mut scenario = scenario_batch::source_book(&mut book, &capability, name)?;
         let prepared = scenario_batch::preparation_capability(&capability)?;
         let mut built =
-            build_post_request(out, &mut scenario.book, args, forced, doc, who, prepared)?;
+            build_post_request(out, &mut scenario.book, args, forced, doc, who, prepared)
+                .map_err(|failure| scenario_batch::at_the_fork(&scenario, failure))?;
         // Only the original current capability can authorize the retained Plan.
         built.request.capability = capability;
         (built, None)
@@ -1046,7 +1047,8 @@ pub(super) fn build_scenario_source_request(
         doc,
         principal,
         prepared,
-    )?;
+    )
+    .map_err(|failure| scenario_batch::at_the_fork(&scenario, failure))?;
     // The preparation grant exists only inside the isolated scratch history.
     built.request.capability = capability.clone();
     Ok((built, retained))

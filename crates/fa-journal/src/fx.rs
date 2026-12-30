@@ -816,10 +816,13 @@ fn foreign_money_leg<'a>(
 pub(crate) enum Unvalued {
     /// An entry whose author can name the rate.
     Entered,
+    /// A Revision or Restatement: its rate must be on record before the
+    /// scenario of its case is forked.
+    InCase,
     /// Built by something that has no way to name a rate yet.
     Built(&'static str),
-    /// A correction of an earlier period, which no valuation law admits yet.
-    PriorPeriod(&'static str),
+    /// A prior-period adjustment, which no valuation law admits yet.
+    PriorPeriodAdjustment,
 }
 
 impl Unvalued {
@@ -829,11 +832,8 @@ impl Unvalued {
             (EntryOrigin::Rule { .. }, _) => return Self::DERIVED,
             (EntryOrigin::Schedule { .. }, _) => return Self::RECURRING,
             (_, EntryClass::ALLOCATION) => return Self::Built("an allocation"),
-            (_, EntryClass::RESTATEMENT) => return Self::PriorPeriod("a restatement"),
-            (_, EntryClass::REVISION) => return Self::PriorPeriod("a revision"),
-            (_, EntryClass::PRIOR_PERIOD_ADJUSTMENT) => {
-                return Self::PriorPeriod("a prior-period adjustment");
-            }
+            (_, EntryClass::RESTATEMENT | EntryClass::REVISION) => return Self::InCase,
+            (_, EntryClass::PRIOR_PERIOD_ADJUSTMENT) => return Self::PriorPeriodAdjustment,
             _ => {}
         }
         // The asset commands need no row: they take the book's own currency only.
@@ -920,11 +920,19 @@ pub(crate) fn refuse_foreign_money(
             "leg {leg} is in {foreign}, and the book keeps its value in {own}: {built} does not take foreign amounts yet, because it cannot name the rate"
         )
     };
+    let no_value =
+        format!("leg {leg} is in {foreign} and carries no value in {own}, the book's currency");
     let (message, fix) = match entry {
         Unvalued::Entered => (
-            format!("leg {leg} is in {foreign} and carries no value in {own}, the book's currency"),
+            no_value,
             format!(
                 "{RATE}, then enter the amounts again with it: `--fx-rate D:<oid>` on `fa invoice` and `fa bill`, or {FX} in the entry's intent (`--intent <entry.json>`)"
+            ),
+        ),
+        Unvalued::InCase => (
+            no_value,
+            format!(
+                "retain the rate of the day this entry takes, which is the corrected entry's day unless the intent names another, with `fa fx rate add --from-json <rate.json>`; after that fork the case's scenario with `fa scenario fork <name>`, because a scenario knows the books as of its fork, and enter the amounts there with `fa scenario run <name> --intent <entry.json>` and {FX}"
             ),
         ),
         Unvalued::Built(built) => (
@@ -933,8 +941,8 @@ pub(crate) fn refuse_foreign_money(
                 "enter the {foreign} amounts as an entry of their own: {RATE}, then `fa post --intent <entry.json>` with {FX}"
             ),
         ),
-        Unvalued::PriorPeriod(built) => (
-            no_way(built),
+        Unvalued::PriorPeriodAdjustment => (
+            no_way("a prior-period adjustment"),
             format!(
                 "correct the books on a day of an open period: retain the rate of that day with `fa fx rate add --from-json <rate.json>`, then `fa replace <entry> --reason <name> --effective <YYYY-MM-DD> --intent <corrected.json>` records an entry of this book again, and `fa post --intent <entry.json>` records what was never entered or corrects an imported entry; the new entry takes the same day as `effective_date` and {FX}"
             ),
@@ -2598,7 +2606,20 @@ mod tests {
                 .unwrap_err()
                 .fix
         };
-        let prior = Unvalued::PriorPeriod("a restatement");
+        let mut correcting = entry.proposal.clone();
+        for class in [EntryClass::REVISION, EntryClass::RESTATEMENT] {
+            correcting.class = class;
+            let way = refused(&money, Unvalued::of(&correcting));
+            // The scenario sees a rate only if it was retained before the fork.
+            let [rate, fork, run] = [
+                "`fa fx rate add ",
+                "`fa scenario fork ",
+                "`fa scenario run ",
+            ]
+            .map(|step| way.find(step).unwrap());
+            assert!(rate < fork && fork < run, "{way}");
+        }
+        let prior = Unvalued::PriorPeriodAdjustment;
         for legs in [&money, &with_shares] {
             assert_eq!(
                 refused(legs, Unvalued::Entered),
