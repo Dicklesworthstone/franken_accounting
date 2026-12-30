@@ -103,6 +103,37 @@ fn longest_launch_principal_leaves_the_book_available_to_the_next_writer() {
     assert_eq!(status, exit::SUCCESS, "{output:?}");
 }
 
+/// The owner's commands and an MCP server's calls take the lease in different
+/// places. Both wait for a command that is running (fa-ch8m).
+#[test]
+fn an_owner_and_a_session_both_wait_for_the_running_command() {
+    use fa_cli::authority::{LaunchAuthority, LaunchProfile};
+    use fa_cli::entry::fa_with_authority;
+
+    let dir = created("in-turn");
+    let lease_name = &verbs::registry().unwrap().daemon.lease;
+    let authority =
+        LaunchAuthority::new(dir.clone(), None, "reader", LaunchProfile::Agent, &["read"]).unwrap();
+    let owner = || call(&dir, &["book", "info"], true);
+    let session = || {
+        let argv = ["book", "info", "--json"].map(String::from);
+        fa_with_authority(&argv, Files::default(), &authority, true)
+    };
+    let waiting: [&(dyn Fn() -> (u8, Captured) + Sync); 2] = [&owner, &session];
+    for next in waiting {
+        let running = Lease::acquire(&dir, lease_name, "fa-mcp pid=1").unwrap();
+        let (status, output) = std::thread::scope(|scope| {
+            let next = scope.spawn(next);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!next.is_finished(), "the lease is still held");
+            drop(running);
+            next.join().unwrap()
+        });
+        assert_eq!(status, exit::SUCCESS, "{output:?}");
+        assert!(output.stdout.contains("\"event\":\"book\""), "{output:?}");
+    }
+}
+
 #[test]
 fn lease_io_failure_refuses_both_reads_and_writes_without_publication() {
     let dir = created("io-failure");

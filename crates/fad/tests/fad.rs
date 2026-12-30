@@ -1004,6 +1004,34 @@ fn bare_fa_does_not_wait_for_a_busy_fad() {
     drop(lease);
 }
 
+/// fa-ch8m: one `fa` command holds the writer lease until it is done. Bare
+/// `fa` does not take it for a fad, and a fad started meanwhile waits for it
+/// and then serves the book.
+#[test]
+fn a_fad_starts_after_the_command_that_is_running() {
+    let dir = tmp("after");
+    let (book, _) = book(&dir);
+    let b = book.display().to_string();
+    let reg = registry().expect("verbs.toml");
+    let running = Lease::acquire(&book, &reg.daemon.lease, "fa pid=1").expect("the writer lease");
+    let beside = ok(&["--book", &b, "--json"]);
+    assert_eq!(field(&beside, "daemon"), Some("absent"), "{beside}");
+    let daemon = std::thread::scope(|scope| {
+        let started = scope.spawn(|| start(&book));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!started.is_finished(), "the command still holds the lease");
+        drop(running);
+        started
+            .join()
+            .expect("the fad serves once the command is done")
+    });
+    let tb = ok(&["tb", "--period", "FY2026-P03", "--book", &b, "--json"]);
+    assert!(tb.contains("\"credits\":\"10.00 USD\""), "{tb}");
+    let (code, _, _) = fad(&["stop", "--book", &b, "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(daemon.finish().0, 0);
+}
+
 #[test]
 fn every_daemon_event_is_emitted_and_fad_refuses_what_it_does_not_know() {
     let dir = tmp("events");

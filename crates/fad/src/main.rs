@@ -475,7 +475,7 @@ fn serve(
         return cli::book_error(argv, fa::book::BookError::NoBook, false).0;
     }
     let note = format!("fad pid={}", std::process::id());
-    let lease = match Lease::acquire(dir, &d.lease, &note) {
+    let lease = match Lease::acquire_in_turn(dir, &d.lease, &note) {
         Ok(l) => l,
         Err(e @ LeaseError::Held { .. }) => return cli::refuse(argv, e.refusal(dir), false).0,
         Err(e) => return cli::environment_error(argv, e.to_string(), false).0,

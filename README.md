@@ -2661,8 +2661,9 @@ or authority. Dangerous commits refuse with `FA-REF-007`; a plan or approval
 file cannot substitute for the separate confirmation exchange that remains
 unfinished.
 
-Each book operation takes the configured writer lease. If a running `fad` or
-another writer holds it, the server refuses instead of forwarding authority
+Each book operation takes the configured writer lease. It waits up to 30
+seconds while another command holds it. If a running `fad` or another writer
+keeps it, the server refuses instead of forwarding authority
 through the daemon's unauthenticated protocol. This is a trusted launch binding.
 An issued capability token (`fa capability issue`, `fa-mcp --token`) binds a
 session to an issued identity. In the hosted workflow, `fad serve --mcp stdio

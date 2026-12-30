@@ -822,6 +822,39 @@ fn a_survey_decodes_no_entry_more_often_than_its_checks_need() {
     }
 }
 
+/// An agent starts independent commands at the same moment. Each takes the
+/// book's one writer lease for itself, so they run one after another, and none
+/// is sent away because another one is running (fa-ch8m).
+#[test]
+fn commands_started_at_once_each_get_their_turn() {
+    let dir = short_tmp("at-once");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03"]);
+    let b = book_dir.display().to_string();
+    let posts = ["10.01", "10.02"];
+    let reads: [&[&str]; 2] = [&["tb", "--period", "FY2026-P03"], &["triage"]];
+    let together = std::sync::Barrier::new(posts.len() + reads.len());
+    std::thread::scope(|scope| {
+        let (dir, b, oid, together) = (&dir, &b, &oid, &together);
+        for (number, amount) in posts.into_iter().enumerate() {
+            scope.spawn(move || {
+                together.wait();
+                let step = format!("at-once-{number}");
+                post_two_legs(dir, b, oid, &step, "2026-03-10", amount);
+            });
+        }
+        for words in reads {
+            scope.spawn(move || {
+                together.wait();
+                let argv = [words, &["--book", b, "--json"][..]].concat();
+                run_fa(&format!("at-once-{}", words[0]), &argv, false);
+            });
+        }
+    });
+    let argv = ["tb", "--period", "FY2026-P03", "--book", &b, "--json"];
+    let tb = run_fa("after_all", &argv, false).stdout;
+    assert!(tb.contains(r#""credits":"20.03 USD""#), "{tb}");
+}
+
 /// The large books filled a build machine's /tmp (fa-y0f9).
 #[test]
 fn a_test_folder_goes_with_its_test_also_when_it_fails() {

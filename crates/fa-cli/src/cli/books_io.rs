@@ -722,13 +722,14 @@ impl Books<'_> {
             }
             Self::LeasedOnOpen { lease, note, held } => {
                 if held.is_none() {
-                    // Lease admission comes first and writes nothing. A lease
-                    // another writer holds (a fad, a direct command, a genesis
-                    // in progress) is a conflict, exit 6, ahead of every check
-                    // that reads the book: the precedence the front door
-                    // gives a held book (its key pre-check runs only when
-                    // nobody holds the lease).
-                    if let Some(holder) = crate::lease::Lease::holder(&dir, lease) {
+                    // Lease admission comes first and writes nothing. Another
+                    // command is waited for; a lease that is still held then
+                    // (by a fad, a genesis in progress, a long command) is a
+                    // conflict, exit 6, ahead of every check that reads the
+                    // book: the precedence the front door gives a held book
+                    // (its key pre-check runs only when nobody holds the
+                    // lease).
+                    if let Some(holder) = crate::lease::Lease::holder_in_turn(&dir, lease) {
                         let error = crate::lease::LeaseError::Held {
                             path: dir.join(lease.as_str()),
                             holder,
@@ -750,7 +751,7 @@ impl Books<'_> {
                 // (FA-REF-155) before the lease note is rewritten.
                 let keys = BookKeys::load(&keys_path(args, &dir, cwd))?;
                 if held.is_none() {
-                    match crate::lease::Lease::acquire(&dir, lease, note) {
+                    match crate::lease::Lease::acquire_in_turn(&dir, lease, note) {
                         Ok(acquired) => *held = Some(acquired),
                         Err(error @ crate::lease::LeaseError::Held { .. }) => {
                             return Err(Fail::Refusal(leased_on_open_held(&error, &dir)));

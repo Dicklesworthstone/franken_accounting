@@ -9,14 +9,17 @@
 //!   book open. Only book-independent discovery may run without a lease.
 //! - The lease is free: take it, run directly, release it. Every direct
 //!   command is the book's one writer for its duration.
-//! - The lease is held: send the command line to the book's daemon and
-//!   replay its stdout, stderr and exit code verbatim. If nothing answers on
-//!   the socket (another direct `fa` holds the lease), refuse FA-REF-018,
-//!   exit 6.
+//! - Another command holds the lease: wait for its end, then take the lease
+//!   ([`Lease::acquire_in_turn`]). Commands started at the same moment run one
+//!   after another.
+//! - The lease is held by anybody else: send the command line to the book's
+//!   daemon and replay its stdout, stderr and exit code verbatim. If nothing
+//!   answers on the socket, or a command before this one takes too long,
+//!   refuse FA-REF-018, exit 6.
 //!
 //! `--via fad` insists on the daemon (exit 4 when none serves the book);
-//! `--via direct` refuses (FA-REF-018) instead of routing when the lease is
-//! held. These are the embedded-owner entry points. An MCP host must use
+//! `--via direct` refuses (FA-REF-018) instead of routing when a fad holds the
+//! lease. These are the embedded-owner entry points. An MCP host must use
 //! [`fa_with_authority`], which keeps its launch capability and never routes
 //! through the unauthenticated daemon protocol.
 
@@ -138,7 +141,7 @@ pub fn fa_with_env_token(
             held: None,
         };
         return cli::run(argv, books, files, capture);
-    } else if Lease::holder(&dir, &reg.daemon.lease).is_none()
+    } else if Lease::holder_in_turn(&dir, &reg.daemon.lease).is_none()
         && let Err(error @ fa::book::BookError::KeyFilePermissions { .. }) =
             fa::book::BookKeys::check_permissions(&cli::keys_path(
                 &parsed,
@@ -156,7 +159,7 @@ pub fn fa_with_env_token(
         }
         return cli::book_error(argv, error, capture);
     }
-    match Lease::acquire(&dir, &reg.daemon.lease, &note) {
+    match Lease::acquire_in_turn(&dir, &reg.daemon.lease, &note) {
         Ok(lease) => {
             let result = cli::run(argv, Books::Dir, files, capture);
             drop(lease);
@@ -289,7 +292,7 @@ fn fa_with_token(
             );
         }
         if parsed.flag("--via") == Some("direct")
-            && let Some(holder) = Lease::holder(authority.book(), &reg.daemon.lease)
+            && let Some(holder) = Lease::holder_in_turn(authority.book(), &reg.daemon.lease)
         {
             let held = LeaseError::Held {
                 path: authority.book().join(&reg.daemon.lease),
@@ -363,7 +366,7 @@ pub fn fa_with_authority(
         return cli::run_with_authority(argv, Books::Dir, files, authority, capture);
     }
     if authority.token().is_some()
-        && let Some(holder) = Lease::holder(authority.book(), &reg.daemon.lease)
+        && let Some(holder) = Lease::holder_in_turn(authority.book(), &reg.daemon.lease)
     {
         // fad resolves this session's paths in the --files root it was
         // launched with, which must lie inside fad's own --files-root

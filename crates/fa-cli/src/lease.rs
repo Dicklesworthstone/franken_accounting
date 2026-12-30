@@ -8,6 +8,13 @@
 //! holding process exits for any reason, so a crashed writer never leaves a
 //! lease behind and nothing has to be cleaned up. The file's text is only a
 //! note for messages ("who holds it"); the lock is the lease.
+//!
+//! Commands started at the same moment take turns: a command holds the lease
+//! only until it is done, so another one waits for it
+//! ([`Lease::acquire_in_turn`]). A `fad` keeps the lease and answers at its
+//! socket, so nobody waits for that. Only a caller that holds no lease of its
+//! own may wait: two commands then never wait for each other.
+//!
 //! Inspection and publication share the locked descriptor. Unix leases must
 //! have exactly one link and retain their path identity and mode 0600. The
 //! book directory must remain trusted: an advisory lock cannot stop an actor
@@ -16,6 +23,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fa_journal::{Refusal, exit};
 
@@ -23,6 +31,46 @@ mod checked;
 
 /// The refusal catalog code for a held writer lease (plan Appendix D).
 pub const LEASE_HELD: &str = "FA-REF-018";
+
+/// How long a command waits for the commands before it.
+const TURN_LIMIT: Duration = Duration::from_secs(30);
+
+/// A note is empty while its holder is writing it, which takes a moment. One
+/// that stays unreadable names nobody worth a longer wait.
+const UNNAMED_LIMIT: Duration = Duration::from_secs(1);
+
+/// The pause before a waiting command looks at the lease again.
+const TURN_PAUSE: Duration = Duration::from_millis(25);
+
+/// How often [`Lease::acquire`] tries again, a millisecond apart, when only
+/// somebody reading the note was in the way.
+const READER_RETRIES: u32 = 1_000;
+
+/// One command's wait for its turn: the pauses it has made so far.
+#[derive(Default)]
+struct Turn {
+    waited: Duration,
+}
+
+impl Turn {
+    /// Pause once for `holder` and say so, or say that waiting for it any
+    /// longer is no use.
+    fn wait(&mut self, holder: &str) -> bool {
+        let limit = if holder.is_empty() {
+            UNNAMED_LIMIT
+        } else if Lease::is_command(holder) {
+            TURN_LIMIT
+        } else {
+            return false;
+        };
+        if self.waited >= limit {
+            return false;
+        }
+        std::thread::sleep(TURN_PAUSE);
+        self.waited += TURN_PAUSE;
+        true
+    }
+}
 
 /// A held writer lease. Dropping it (or the process ending) releases it.
 #[derive(Debug)]
@@ -70,7 +118,8 @@ impl LeaseError {
             self.to_string(),
             "plan §5.10 (one writer per book) · Appendix D FA-REF-018",
             format!(
-                "`fa` routes through a serving fad by itself; otherwise wait for the holder and retry, or see `fad status --book {}`",
+                "`fa` routes through a serving fad by itself and waits up to {} s for another command; retry when the holder is done, or see `fad status --book {}`",
+                TURN_LIMIT.as_secs(),
                 dir.display()
             ),
         )
@@ -255,16 +304,27 @@ impl Lease {
 
         let mut file = checked::open_writer(&path).map_err(io_error(&path))?;
 
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                checked::validate_file(&path, &file).map_err(io_error(&path))?;
-                return Err(LeaseError::Held {
-                    holder: checked::holder_note(&mut file),
-                    path,
-                });
+        let mut retries = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(LeaseError::Io { path, error }),
             }
-            Err(TryLockError::Error(error)) => return Err(LeaseError::Io { path, error }),
+            // Whoever reads the note (`Self::holder`) shares the lock for a
+            // moment. If it can be shared now, no writer holds it, and the
+            // note is only what the last one left behind.
+            if retries < READER_RETRIES && file.try_lock_shared().is_ok() {
+                file.unlock().map_err(io_error(&path))?;
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            checked::validate_file(&path, &file).map_err(io_error(&path))?;
+            return Err(LeaseError::Held {
+                holder: checked::holder_note(&mut file),
+                path,
+            });
         }
         checked::inspect_locked(&path, &mut file).map_err(io_error(&path))?;
         file.set_len(0).map_err(io_error(&path))?;
@@ -298,6 +358,46 @@ impl Lease {
                 Some(checked::holder_note(&mut file))
             }
             Err(TryLockError::Error(_)) => None,
+        }
+    }
+
+    /// Whether a holder's note is that of one command, which lets go of the
+    /// lease when it is done. A `fad` keeps it.
+    #[must_use]
+    pub fn is_command(note: &str) -> bool {
+        note.starts_with("fa pid=") || note.starts_with("fa-mcp pid=")
+    }
+
+    /// [`Self::acquire`] after the commands before this one: while another
+    /// command holds the lease, wait for it, up to `TURN_LIMIT`. Any other
+    /// holder is reported at once. The caller must not hold a lease itself.
+    pub fn acquire_in_turn(dir: &Path, lease_file: &str, note: &str) -> Result<Self, LeaseError> {
+        let mut turn = Turn::default();
+        loop {
+            // Reading the note is cheap; taking the lease checks the directory.
+            if let Some(holder) = Self::holder(dir, lease_file)
+                && turn.wait(&holder)
+            {
+                continue;
+            }
+            match Self::acquire(dir, lease_file, note) {
+                Err(LeaseError::Held { holder, .. }) if turn.wait(&holder) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// [`Self::holder`] once no other command holds the lease, or the command
+    /// that still holds it after `TURN_LIMIT`. The caller must not hold a
+    /// lease itself.
+    #[must_use]
+    pub fn holder_in_turn(dir: &Path, lease_file: &str) -> Option<String> {
+        let mut turn = Turn::default();
+        loop {
+            match Self::holder(dir, lease_file) {
+                Some(holder) if turn.wait(&holder) => {}
+                other => return other,
+            }
         }
     }
 }
@@ -345,6 +445,64 @@ mod tests {
         assert_eq!(Lease::holder(&d, "fad.lease"), None);
         let third = Lease::acquire(&d, "fad.lease", "third writer").expect("released");
         assert_eq!(third.path(), d.join("fad.lease"));
+    }
+
+    #[test]
+    fn a_command_waits_for_another_command_but_not_for_a_fad() {
+        let d = dir("in-turn");
+        for note in ["fa pid=1", "fa-mcp pid=1"] {
+            let running = Lease::acquire(&d, "fad.lease", note).expect("free lease");
+            let next = std::thread::scope(|scope| {
+                let next = scope.spawn(|| {
+                    let free = Lease::holder_in_turn(&d, "fad.lease");
+                    assert_eq!(free, None, "the wait ends when the command does");
+                    Lease::acquire_in_turn(&d, "fad.lease", "fa pid=2").map(drop)
+                });
+                std::thread::sleep(TURN_PAUSE * 4);
+                assert!(!next.is_finished(), "nobody takes a held lease");
+                drop(running);
+                next.join().expect("the next command")
+            });
+            assert!(next.is_ok(), "{next:?}");
+        }
+        // Planted negatives: a holder that keeps the lease is named at once.
+        for note in ["fad pid=1", "first writer"] {
+            let kept = Lease::acquire(&d, "fad.lease", note).expect("free lease");
+            assert!(!Turn::default().wait(note), "{note}");
+            assert_eq!(
+                Lease::holder_in_turn(&d, "fad.lease").as_deref(),
+                Some(note)
+            );
+            let refused = Lease::acquire_in_turn(&d, "fad.lease", "fa pid=2");
+            assert!(
+                matches!(&refused, Err(LeaseError::Held { holder, .. }) if holder == note),
+                "{refused:?}"
+            );
+            drop(kept);
+        }
+        // The wait has an end, and an unreadable note gets only a moment.
+        let mut turn = Turn {
+            waited: TURN_LIMIT - TURN_PAUSE,
+        };
+        assert!(!turn.wait(""), "an unreadable note has had its moment");
+        assert!(turn.wait("fa pid=1"));
+        assert!(!turn.wait("fa pid=1"), "the limit is reached");
+        assert!(Turn::default().wait(""));
+    }
+
+    #[test]
+    fn a_reader_of_the_note_is_no_holder() {
+        let d = dir("reader");
+        drop(Lease::acquire(&d, "fad.lease", "fad pid=1").expect("free lease"));
+        let reader = File::open(d.join("fad.lease")).expect("the lease file");
+        reader.lock_shared().expect("shared lock");
+        let taken = std::thread::scope(|scope| {
+            let next = scope.spawn(|| Lease::acquire(&d, "fad.lease", "next writer").map(drop));
+            std::thread::sleep(Duration::from_millis(5));
+            reader.unlock().expect("the reader is done");
+            next.join().expect("the next writer")
+        });
+        assert!(taken.is_ok(), "{taken:?}");
     }
 
     #[test]

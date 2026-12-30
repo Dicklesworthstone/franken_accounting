@@ -40,7 +40,8 @@ pub(super) fn here(args: &Args, cwd: Option<&Path>, reg: &Registry) -> Here {
         .as_deref()
         .filter(|dir| Lease::is_book_dir(dir))
         .map(|dir| {
-            if Lease::holder(dir, &reg.daemon.lease).is_none() {
+            // One command at work is no fad, and gone in a moment.
+            if Lease::holder(dir, &reg.daemon.lease).is_none_or(|note| Lease::is_command(&note)) {
                 return "absent";
             }
             let status = crate::wire::Request {
