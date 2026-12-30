@@ -154,6 +154,9 @@ pub struct AsyncBook<V: Vfs + Clone, B: Vfs + Clone = V> {
     /// canonical prefix and each suffix are authenticated independently of
     /// applied mirrors; contention falls back to the literal reader.
     pub(crate) open_item_history: std::sync::Mutex<fa_registers::open_items::OpenItemMemo>,
+    /// The entries this handle's searches for possible duplicates have read,
+    /// so that each is decoded once and not at every post (fa-r6ol).
+    pub(crate) met_entries: std::sync::Mutex<crate::plan_warnings::MetEntries>,
     /// The client's principal key, when this handle signs every approval and
     /// attestation it records ([`Self::sign_with_principal_key`], plan
     /// §14.5, fa-kae). Held only for the handle's life; never journaled.
@@ -221,6 +224,7 @@ impl<V: Vfs + Clone> AsyncBook<V> {
             accumulator_memo: fa_notary::CarriedAccumulator::default(),
             report_history: std::sync::Mutex::default(),
             open_item_history: std::sync::Mutex::default(),
+            met_entries: std::sync::Mutex::default(),
             principal_key: None,
         })
     }
@@ -286,6 +290,7 @@ impl<V: Vfs + Clone> AsyncBook<V> {
             accumulator_memo: fa_notary::CarriedAccumulator::default(),
             report_history: std::sync::Mutex::default(),
             open_item_history: std::sync::Mutex::default(),
+            met_entries: std::sync::Mutex::default(),
             principal_key: None,
         })
     }

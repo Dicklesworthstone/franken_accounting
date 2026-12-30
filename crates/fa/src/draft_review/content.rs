@@ -488,18 +488,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     None
                 };
                 let warnings = match &period {
-                    Some(period) if warn.contains(&index) && whole => Some(proposal_warnings(
-                        db,
-                        book,
-                        &WarningSubject {
+                    Some(period) if warn.contains(&index) && whole => {
+                        let subject = WarningSubject {
                             proposal,
                             period,
                             at,
                             peers: &peers,
-                        },
-                        capability,
-                        whole_book,
-                    )?),
+                        };
+                        Some(self.with_met_entries(|met| {
+                            proposal_warnings(db, book, &subject, capability, whole_book, met)
+                        })?)
+                    }
                     _ => None,
                 };
                 out.push(ReviewedEntry {

@@ -67,6 +67,10 @@ const FA_VERIFY_BIN: &str = env!("CARGO_BIN_FILE_FA_VERIFY");
 /// growth and forbidding any full vertex/edge scan).
 const RESIDENT_POST_ROWS_READ_SLACK: u64 = 4;
 
+/// The same for the entries it decodes or stages (`rows_hashed`). Reads that
+/// decode an entry are not all counted as `rows_read` (fa-r6ol).
+const RESIDENT_POST_ROWS_HASHED_SLACK: u64 = 4;
+
 fn short_tmp(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -211,8 +215,9 @@ impl WorkWitness {
 
 /// Acceptance work bound for a warm resident two-leg post comparing a smaller
 /// book baseline against a larger book: zero full vertex/edge scans, nonzero
-/// hashing and staging, and `rows_read` independent of book size within
-/// `RESIDENT_POST_ROWS_READ_SLACK`.
+/// hashing and staging, and `rows_read` and `rows_hashed` independent of book
+/// size within their slack. Warm means that a post has met the entries added
+/// before it: a resident book decodes each once.
 fn check_resident_post_work_bound(small: &WorkWitness, large: &WorkWitness) -> Result<(), String> {
     if small.posture != "fad" || large.posture != "fad" {
         return Err(format!(
@@ -254,6 +259,15 @@ fn check_resident_post_work_bound(small: &WorkWitness, large: &WorkWitness) -> R
             large.rows_read,
             upper,
             large.rows_read.saturating_sub(small.rows_read)
+        ));
+    }
+    let upper = small
+        .rows_hashed
+        .saturating_add(RESIDENT_POST_ROWS_HASHED_SLACK);
+    if large.rows_hashed > upper {
+        return Err(format!(
+            "resident post rows_hashed grew with book size: small={}, large={}, bound={upper}",
+            small.rows_hashed, large.rows_hashed,
         ));
     }
     Ok(())
@@ -596,6 +610,33 @@ fn build_batch_json(
     )
 }
 
+/// Post one two-leg entry of `amount` through the resident book, under a key
+/// named after `step`, and return the work it counted.
+fn post_two_legs(
+    dir: &Path,
+    book: &str,
+    oid: &str,
+    step: &str,
+    date: &str,
+    amount: &str,
+) -> WorkWitness {
+    let intent = write_file(
+        dir,
+        &format!("{step}.json"),
+        &format!(
+            r#"{{"effective_date":"{date}","idempotency_key":"op-{step}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#
+        ),
+    );
+    let intent = intent.to_str().unwrap();
+    run_fa(
+        step,
+        &["post", "--intent", intent, "--book", book, "--json"],
+        true,
+    )
+    .work()
+    .expect("resident post must emit work witness")
+}
+
 #[test]
 fn resident_post_work_is_independent_of_book_size() {
     let dir = short_tmp("resident-indep");
@@ -653,49 +694,10 @@ fn resident_post_work_is_independent_of_book_size() {
         );
 
         // One warm-up single post so the resident book's carried memos are hot.
-        let warmup = write_file(
-            &dir,
-            "post_warmup.json",
-            &format!(
-                r#"{{"effective_date":"2026-03-10","idempotency_key":"op-warmup","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"12.34 USD"}},{{"side":"credit","account":"1000","amount":"12.34 USD"}}]}}"#
-            ),
-        );
-        run_fa(
-            "resident_warmup_post",
-            &[
-                "post",
-                "--intent",
-                warmup.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
+        post_two_legs(&dir, &b, &oid, "warmup-small", "2026-03-10", "12.34");
 
         // Measure steady-state resident single two-leg post at small book size (21 entries).
-        let probe_small_file = write_file(
-            &dir,
-            "post_probe_small.json",
-            &format!(
-                r#"{{"effective_date":"2026-03-11","idempotency_key":"op-probe-small","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"25.00 USD"}},{{"side":"credit","account":"1000","amount":"25.00 USD"}}]}}"#
-            ),
-        );
-        let probe_small = run_fa(
-            "resident_probe_small",
-            &[
-                "post",
-                "--intent",
-                probe_small_file.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
-        let small_work = probe_small
-            .work()
-            .expect("resident post must emit work witness");
+        let small_work = post_two_legs(&dir, &b, &oid, "probe-small", "2026-03-11", "25.00");
         assert_eq!(small_work.posture, "fad");
 
         // Grow book by 10x (+200 entries via `fa batch`).
@@ -717,29 +719,10 @@ fn resident_post_work_is_independent_of_book_size() {
             true,
         );
 
-        // Measure steady-state resident single two-leg post at 10x larger book size (222 entries).
-        let probe_large_file = write_file(
-            &dir,
-            "post_probe_large.json",
-            &format!(
-                r#"{{"effective_date":"2026-03-12","idempotency_key":"op-probe-large","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"25.00 USD"}},{{"side":"credit","account":"1000","amount":"25.00 USD"}}]}}"#
-            ),
-        );
-        let probe_large = run_fa(
-            "resident_probe_large",
-            &[
-                "post",
-                "--intent",
-                probe_large_file.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
-        let large_work = probe_large
-            .work()
-            .expect("resident post at 10x scale must emit work witness");
+        // Measure steady-state resident single two-leg post at 10x larger book
+        // size (223 entries), after a post that meets those of the batch.
+        post_two_legs(&dir, &b, &oid, "warmup-large", "2026-03-10", "12.56");
+        let large_work = post_two_legs(&dir, &b, &oid, "probe-large", "2026-03-12", "25.00");
         check_resident_post_work_bound(&small_work, &large_work).unwrap_or_else(|err| {
             panic!(
                 "resident post work bound failed: {err}\nsmall={small_work:?}\nlarge={large_work:?}"
@@ -849,12 +832,16 @@ fn planted_full_scan_regression_fails_the_work_bound() {
     let mut book =
         Book::open_dir(&book_dir, keys, Entropy::deterministic(47)).expect("open resident book");
 
-    let run_post = |book: &mut Book, key: &str, plant_full_scan: bool| -> WorkWitness {
+    // Each post has an amount of its own, so that none finds a possible
+    // duplicate, which it would read.
+    let mut cents = 0;
+    let mut run_post = |book: &mut Book, key: &str, plant_full_scan: bool| -> WorkWitness {
+        cents += 1;
         let intent = write_file(
             &dir,
             &format!("{key}.json"),
             &format!(
-                r#"{{"effective_date":"2026-03-14","idempotency_key":"{key}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"19.99 USD"}},{{"side":"credit","account":"1000","amount":"19.99 USD"}}]}}"#
+                r#"{{"effective_date":"2026-03-14","idempotency_key":"{key}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"19.{cents:02} USD"}},{{"side":"credit","account":"1000","amount":"19.{cents:02} USD"}}]}}"#
             ),
         );
         let argv = vec![
@@ -941,6 +928,8 @@ fn planted_full_scan_regression_fails_the_work_bound() {
     );
     assert_eq!(exit, 0, "{}{}", out.stdout, out.stderr);
 
+    // The first post after the batch meets its entries.
+    let _ = run_post(&mut book, "planted-large-warmup", false);
     let large_clean = run_post(&mut book, "planted-large-clean", false);
     let large_planted = run_post(&mut book, "planted-large-scan", true);
 
@@ -969,6 +958,25 @@ fn planted_full_scan_regression_fails_the_work_bound() {
         "planted O(book) scan must scale linearly with added entries: small={} large={}",
         small_planted.rows_read,
         large_planted.rows_read
+    );
+
+    // Negative control for decoding: a book opened anew remembers nothing and
+    // decodes every entry of the month, as each post did before fa-r6ol. The
+    // same post with that count alone must fail the bound.
+    drop(book);
+    let keys = BookKeys::load(&book_dir.join("book.keys")).expect("load keys");
+    let mut book =
+        Book::open_dir(&book_dir, keys, Entropy::deterministic(48)).expect("reopen the book");
+    let cold = run_post(&mut book, "planted-cold", false);
+    let forgetful = WorkWitness {
+        rows_hashed: cold.rows_hashed,
+        ..large_clean
+    };
+    let failure = check_resident_post_work_bound(&small_clean, &forgetful)
+        .expect_err("decoding the whole month at every post must fail the work bound");
+    assert!(
+        failure.contains("rows_hashed grew"),
+        "expected the growth of rows_hashed, got: {failure}"
     );
 }
 
@@ -1016,46 +1024,8 @@ fn hundred_thousand_entry_book_operates_through_fad() {
             true,
         );
 
-        let warmup = write_file(
-            &dir,
-            "post_1k_warmup.json",
-            &format!(
-                r#"{{"effective_date":"2026-12-15","idempotency_key":"op-100k-warmup","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#
-            ),
-        );
-        run_fa(
-            "post_1k_warmup",
-            &[
-                "post",
-                "--intent",
-                warmup.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
-
-        let probe_1k_file = write_file(
-            &dir,
-            "post_1k_probe.json",
-            &format!(
-                r#"{{"effective_date":"2026-12-16","idempotency_key":"op-100k-probe-1k","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"75.00 USD"}},{{"side":"credit","account":"1000","amount":"75.00 USD"}}]}}"#
-            ),
-        );
-        let probe_1k = run_fa(
-            "post_1k_probe",
-            &[
-                "post",
-                "--intent",
-                probe_1k_file.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
-        let work_1k = probe_1k.work().expect("1k post work witness");
+        post_two_legs(&dir, &b, &oid, "1k-warmup", "2026-12-15", "50.00");
+        let work_1k = post_two_legs(&dir, &b, &oid, "1k-probe", "2026-12-16", "75.00");
 
         // Post remaining 99 chunks of 1,000 entries (= 100,000 batch entries total).
         for chunk in 1..(TOTAL_ENTRIES / CHUNK_SIZE) {
@@ -1085,26 +1055,8 @@ fn hundred_thousand_entry_book_operates_through_fad() {
         }
 
         // Single two-leg post at 100,000 entries: counted work must stay O(1) vs 1,000 entries.
-        let probe_100k_file = write_file(
-            &dir,
-            "post_100k_probe.json",
-            &format!(
-                r#"{{"effective_date":"2026-12-17","idempotency_key":"op-100k-probe-100k","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"75.00 USD"}},{{"side":"credit","account":"1000","amount":"75.00 USD"}}]}}"#
-            ),
-        );
-        let probe_100k = run_fa(
-            "post_100k_probe",
-            &[
-                "post",
-                "--intent",
-                probe_100k_file.to_str().unwrap(),
-                "--book",
-                &b,
-                "--json",
-            ],
-            true,
-        );
-        let work_100k = probe_100k.work().expect("100k post work witness");
+        post_two_legs(&dir, &b, &oid, "100k-warmup", "2026-12-15", "50.50");
+        let work_100k = post_two_legs(&dir, &b, &oid, "100k-probe", "2026-12-17", "75.00");
         check_resident_post_work_bound(&work_1k, &work_100k).unwrap_or_else(|err| {
             panic!(
                 "100k resident post work bound failed: {err}\n1k={work_1k:?}\n100k={work_100k:?}"

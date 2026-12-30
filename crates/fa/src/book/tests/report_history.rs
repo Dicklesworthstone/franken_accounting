@@ -227,6 +227,104 @@ fn civil_date_convenience_caveats_precede_any_register_history_access() {
     assert_eq!(work(&book), warmed);
 }
 
+/// The search for possible duplicates decodes an entry once and then puts it
+/// aside unread. What it finds is what a book just opened finds (fa-r6ol).
+#[test]
+fn an_open_book_decodes_an_entry_once_for_the_duplicate_check() {
+    let (mut book, usd, day, rent) = certified_fixture();
+    let principal = VId(1);
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    let source = fa_journal::Document {
+        book_id: book.context().book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"INVOICE (another tenant)".to_vec(),
+    };
+    let post = |book: &mut Book, cents: i128| {
+        let key = format!("other-{cents}");
+        post_rent_citing(
+            book,
+            usd,
+            principal,
+            day,
+            key.as_bytes(),
+            (cents, cents),
+            &source,
+        )
+        .unwrap()
+        .unwrap();
+    };
+    for cents in 1..=4 {
+        post(&mut book, cents);
+    }
+    let (recorded, _) = book.read_entry(&reader, rent).unwrap().unwrap().unwrap();
+    let mut again = recorded.proposal.clone();
+    again.idempotency_key = b"rent-entered-again".to_vec();
+    let mut unlike = again.clone();
+    for leg in &mut unlike.legs {
+        leg.amount = Amount::new(usd, 777);
+    }
+    // The entries found like `planned`, and how many were decoded to tell.
+    let search = |book: &Book, planned: &EntryPayload| {
+        let census = fa_journal::op_witness::begin();
+        let similar = book.similar_members(&[planned], &reader, &[]);
+        let decoded = census.finish().rows_hashed;
+        let found: Vec<_> = similar.unwrap().unwrap();
+        let nearest: Vec<_> = found.iter().filter_map(|found| found.nearest).collect();
+        (nearest, decoded)
+    };
+
+    let (found, all) = search(&book, &again);
+    assert_eq!(found, [rent]);
+    assert!(
+        all >= 5,
+        "a book just opened decodes every entry near: {all}"
+    );
+    assert_eq!(search(&book, &unlike), (vec![], 0));
+    // Only the entry that looks alike is read again, and compared exactly.
+    assert_eq!(search(&book, &again), (vec![rent], 1));
+
+    // An entry posted since is met once, a twin like any other.
+    post(&mut book, 777);
+    let (found, decoded) = search(&book, &unlike);
+    assert_eq!((found.len(), decoded), (1, 1));
+    assert_eq!(search(&book, &again), (vec![rent], 1));
+
+    // While another search holds the memory, this one reads the book.
+    let held = with_store!(&book.store, core => core.met_entries.lock().unwrap());
+    assert_eq!(search(&book, &again), (vec![rent], all + 1));
+    drop(held);
+
+    // Whether the twin still stands is asked every time.
+    let mut undo = recorded.proposal.clone();
+    undo.class = EntryClass::REVERSAL;
+    undo.idempotency_key = b"rent-reversed".to_vec();
+    undo.description = book.seal_text("not our rent").unwrap();
+    for leg in &mut undo.legs {
+        leg.side = leg.side.flipped();
+    }
+    undo.unit_totals = EntryPayload::fold_unit_totals(&undo.legs).unwrap();
+    undo.supersession = vec![fa_model::Supersession {
+        target: fa_model::EntryRef {
+            vid: rent,
+            entry_digest: recorded.entry_digest,
+        },
+        kind: fa_model::SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    book.post(PostRequest {
+        proposal: undo,
+        approvals: Vec::new(),
+        plan_certificate: None,
+        capability: Capability::embedded(principal, &["read", "post"]).unwrap(),
+    })
+    .unwrap()
+    .unwrap();
+    assert!(search(&book, &again).0.is_empty());
+}
+
 fn open_item_work(
     book: &Book,
 ) -> (

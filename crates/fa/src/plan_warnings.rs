@@ -31,6 +31,7 @@
 //!   epoch.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use asupersync::fs::Vfs;
 use fa_intents::PostPlan;
@@ -439,18 +440,72 @@ impl Twin {
     }
 }
 
+/// What is remembered of a vertex the search for twins has read once.
+#[derive(Clone, Copy)]
+enum Met {
+    /// A register cell, or an entry that cannot be entered twice.
+    NoTwin,
+    /// An entry, by the hash of its legs and the day it is effective.
+    Entry { legs: u64, on: DateDay },
+}
+
+/// What an open book remembers of the entries its searches for twins have
+/// read, so that a post does not decode the months around it again (fa-r6ol).
+///
+/// A recorded entry never changes, so neither does this. It only puts entries
+/// aside: different hashes mean different legs. An entry whose hash is wanted
+/// is read again and compared leg by leg, and whether it is recorded, visible
+/// and in force is always asked of the book. Dropping it costs time only.
+#[derive(Default)]
+pub(crate) struct MetEntries(BTreeMap<VId, Met>);
+
+impl MetEntries {
+    /// Whether `vid` can be put aside unread. `wanted` holds the days on which
+    /// legs with each hash are planned.
+    fn rules_out(&self, vid: VId, wanted: &BTreeMap<u64, BTreeSet<DateDay>>, window: u32) -> bool {
+        match self.0.get(&vid) {
+            None => false,
+            Some(Met::NoTwin) => true,
+            Some(Met::Entry { legs, on }) => wanted
+                .get(legs)
+                .is_none_or(|dates| !any_within(dates, *on, window)),
+        }
+    }
+}
+
+fn hash_of(legs: &[LegKey]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    legs.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether one of `dates` is at most `window` days from `on`.
+fn any_within(dates: &BTreeSet<DateDay>, on: DateDay, window: u32) -> bool {
+    let days = i32::try_from(window).unwrap_or(i32::MAX);
+    let first = DateDay(on.0.saturating_sub(days));
+    let last = DateDay(on.0.saturating_add(days));
+    dates.range(first..=last).next().is_some()
+}
+
+/// Where twins are looked for: in `periods`, at most `window` days away.
+#[derive(Clone, Copy)]
+struct Nearby<'a> {
+    periods: &'a [PeriodRow],
+    window: u32,
+}
+
 /// The live entries with the legs of any of `planned`, by those legs: those
-/// recorded at `at` within `window` days of one, and those of `staged` that
-/// are not recorded yet. What `reversals` undo is not live. The periods near
-/// them are read once, however many entries are planned.
+/// recorded at `at` within the window of one, and those of `staged` that are
+/// not recorded yet. What `reversals` undo is not live. The periods near them
+/// are read once, however many entries are planned.
 fn live_twins<V: Vfs + Clone>(
     db: &Database<V>,
     planned: &[&EntryPayload],
     staged: &[(VId, &EntryPayload)],
     reversals: &PlannedReversals,
-    periods: &[PeriodRow],
-    window: u32,
+    Nearby { periods, window }: Nearby<'_>,
     at: CommitSeq,
+    met: &mut MetEntries,
 ) -> Result<BTreeMap<Vec<LegKey>, Vec<Twin>>, BookError> {
     let days = i32::try_from(window).unwrap_or(i32::MAX);
     let near = |period: &PeriodRow| {
@@ -461,8 +516,14 @@ fn live_twins<V: Vfs + Clone>(
     };
     // By legs: the days on which they are planned, and the entries found.
     let mut wanted: BTreeMap<Vec<LegKey>, (BTreeSet<DateDay>, Vec<Twin>)> = BTreeMap::new();
+    let mut hashes: BTreeMap<u64, BTreeSet<DateDay>> = BTreeMap::new();
     for entry in planned {
-        let (dates, _) = wanted.entry(leg_keys(&entry.legs)).or_default();
+        let legs = leg_keys(&entry.legs);
+        hashes
+            .entry(hash_of(&legs))
+            .or_default()
+            .insert(entry.effective_date);
+        let (dates, _) = wanted.entry(legs).or_default();
         dates.insert(entry.effective_date);
     }
     for &(vid, entry) in staged {
@@ -480,30 +541,36 @@ fn live_twins<V: Vfs + Clone>(
             .in_neighbours_at(period.vid, relation::IN_PERIOD, at)
             .map_err(KernelError::from)?
         {
+            if met.rules_out(vid, &hashes, window) {
+                continue;
+            }
             // A period's IN_PERIOD in-neighbours are its entries and its
             // materialized register cells; only entries are candidates.
-            let is_entry = db
-                .vertex_at(vid, at)
-                .map_err(KernelError::from)?
-                .is_some_and(|row| row.labels.contains(&label::ENTRY));
-            if !is_entry {
-                continue;
-            }
-            let Some((entry, _)) = fa_journal::post::read_entry_at(db, vid, at)? else {
+            let Some(row) = db.vertex_at(vid, at).map_err(KernelError::from)? else {
                 continue;
             };
-            if !could_be_entered_twice(&entry.proposal) {
+            if !row.labels.contains(&label::ENTRY) {
+                met.0.insert(vid, Met::NoTwin);
                 continue;
             }
-            let Some((dates, found)) = wanted.get_mut(&leg_keys(&entry.proposal.legs)) else {
+            let entry = fa_journal::entry_storage::decode_at(db, &row, at)?;
+            if !could_be_entered_twice(&entry.proposal) {
+                met.0.insert(vid, Met::NoTwin);
+                continue;
+            }
+            let legs = leg_keys(&entry.proposal.legs);
+            let on = entry.proposal.effective_date;
+            let known = Met::Entry {
+                legs: hash_of(&legs),
+                on,
+            };
+            met.0.insert(vid, known);
+            let Some((dates, found)) = wanted.get_mut(&legs) else {
                 continue;
             };
             // Shops post the same legs all year: ask for the day before
             // following what reversed the entry.
-            let on = entry.proposal.effective_date.0;
-            let first = DateDay(on.saturating_sub(days));
-            let last = DateDay(on.saturating_add(days));
-            if dates.range(first..=last).next().is_some()
+            if any_within(dates, on, window)
                 && fa_journal::migration::visible_at(db, &entry, at, &mut runs)?
                 && in_force(db, vid, at, reversals)?
             {
@@ -561,14 +628,16 @@ fn possible_duplicates<V: Vfs + Clone>(
     periods: &[PeriodRow],
     at: CommitSeq,
     peers: &[(VId, &EntryPayload)],
+    met: &mut MetEntries,
 ) -> Result<Option<PlanWarning>, BookError> {
     let reversals = PlannedReversals::among(db, peers.iter().map(|(_, peer)| *peer), at)?;
     if proposal_vid(proposal).is_some_and(|own| reversals.undo(own)) {
         return Ok(None);
     }
     let window = duplicate_window()?;
+    let nearby = Nearby { periods, window };
     let similar: BTreeSet<(u32, DateDay, VId)> =
-        live_twins(db, &[proposal], peers, &reversals, periods, window, at)?
+        live_twins(db, &[proposal], peers, &reversals, nearby, at, met)?
             .into_values()
             .flatten()
             .filter_map(|twin| match twin.place {
@@ -934,7 +1003,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             let window = duplicate_window()?;
             let periods = fa_journal::genesis::list_periods(db)?;
-            let mut twins = live_twins(db, &planned, staged, &reversals, &periods, window, head)?;
+            let nearby = Nearby {
+                periods: &periods,
+                window,
+            };
+            let mut twins = self.with_met_entries(|met| {
+                live_twins(db, &planned, staged, &reversals, nearby, head, met)
+            })?;
             let mut similar = Vec::new();
             for (index, (member, fresh)) in members.iter().zip(fresh).enumerate() {
                 if !fresh {
@@ -970,19 +1045,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
                 .is_ok();
         self.query(cx, |db, book| {
-            proposal_warnings(
-                db,
-                book,
-                &WarningSubject {
-                    proposal,
-                    period: &certificate.period,
-                    at: certificate.snapshot_seq,
-                    peers: &[],
-                },
-                capability,
-                reads_book,
-            )
+            let subject = WarningSubject {
+                proposal,
+                period: &certificate.period,
+                at: certificate.snapshot_seq,
+                peers: &[],
+            };
+            self.with_met_entries(|met| {
+                proposal_warnings(db, book, &subject, capability, reads_book, met)
+            })
         })
+    }
+
+    /// Run `search` with what this handle remembers of the entries it has met.
+    /// While another search holds that, `search` starts with nothing, as in a
+    /// book just opened: it never waits, and finds the same.
+    pub(crate) fn with_met_entries<T>(&self, search: impl FnOnce(&mut MetEntries) -> T) -> T {
+        match self.met_entries.try_lock() {
+            Ok(mut met) => search(&mut met),
+            Err(_) => search(&mut MetEntries::default()),
+        }
     }
 }
 
@@ -1006,6 +1088,7 @@ pub(crate) fn proposal_warnings<V: Vfs + Clone>(
     subject: &WarningSubject<'_>,
     capability: &Capability,
     reads_book: bool,
+    met: &mut MetEntries,
 ) -> Result<PlanWarnings, BookError> {
     let (proposal, at) = (subject.proposal, subject.at);
     let mut out = PlanWarnings::default();
@@ -1081,6 +1164,7 @@ pub(crate) fn proposal_warnings<V: Vfs + Clone>(
             &periods,
             at,
             subject.peers,
+            met,
         )?);
         let (unusual_warn, unusual_unchecked, _, _) = unusual_accounts(db, proposal, at)?;
         out.warnings.extend(unusual_warn);
