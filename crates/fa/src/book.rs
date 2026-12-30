@@ -792,7 +792,7 @@ fn substrate_write_refusal(error: &fgdb::WriteError) -> Option<Refusal> {
             fa_journal::exit::REFUSAL,
             format!("transaction exceeded substrate partition root capacity: {exceeded}"),
             "plan §5.8; fa-7mhm (substrate partition root capacity)",
-            "split the batch into smaller commits (`fa batch <batch.json>`) so each commit stays within the partition root reference ceiling",
+            "split the batch into smaller commits (`fa batch --intent <batch.json>`) so each commit stays within the partition root reference ceiling",
         )),
         _ => None,
     }
@@ -816,7 +816,7 @@ fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
                     "transaction required {required} ordered write rows, exceeding the substrate limit of {limit}"
                 ),
                 "plan §5.8; fa-7mhm (substrate ordered write budget)",
-                "split the operation into smaller batches (`fa batch <batch.json>`) so each transaction stays within the ordered write budget",
+                "split the operation into smaller batches (`fa batch --intent <batch.json>`) so each transaction stays within the ordered write budget",
             ))
         }
         KernelError::Txn(WriteTxnError::SavepointLimit { limit }) => Some(Refusal::new(

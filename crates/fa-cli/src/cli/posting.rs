@@ -742,6 +742,12 @@ pub(super) fn batch_member_fail(index: usize, fail: Fail) -> Fail {
     }
 }
 
+/// Above this many members a batch is announced as slow. The substrate prepares
+/// the whole staged batch again for each member, so the time grows with the
+/// square of the size: a release build took 6 s for 256 members and 185 s for
+/// 1,000 on another machine. The warning goes when that does (fa-wo2n).
+const LONG_BATCH_MEMBERS: usize = 250;
+
 /// `fa post --intent` with a PostBatch intent (plan §5.8, Appendix B):
 /// `{"idempotency_key": K, "intents": [<entry intent>, ...]}` commits every
 /// member atomically and in order, each member seeing the earlier members'
@@ -800,6 +806,12 @@ pub(super) fn post_batch_document(
             FIX,
         ));
     };
+    if members.len() > LONG_BATCH_MEMBERS {
+        ctx.out.warn(format!(
+            "a batch of {} entries takes a while: the time grows with the square of its size, and 1,000 took about three minutes; unless they must stand or fall together, post about 100 at a time",
+            members.len()
+        ));
+    }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, crate::fx::request_ops(args, doc))?;
     let with_read = ctx.capability(args, &["read", "post"])?;

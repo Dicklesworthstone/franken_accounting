@@ -4601,6 +4601,34 @@ fn post_reserve_and_void_reserve_resolve_two_leg_holds() -> std::io::Result<()> 
     Ok(())
 }
 
+/// A batch whose size makes it slow says so before the wait begins, and `fa
+/// batch --help` says it too. The first member is refused, so nothing is
+/// staged and the test need not wait (fa-aych).
+#[test]
+fn a_long_batch_is_announced_before_the_wait() -> std::io::Result<()> {
+    const SAID: &str = "warning: a batch of 251 entries takes a while";
+    let dir = tmp("long-batch")?;
+    let book = dir.join("book");
+    let (code, out, err) = fa(Some(&book), &["book", "create", "--name", "Long Batch Co"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    for (members, slow) in [(250, false), (251, true)] {
+        let intents = vec![r#"{"unknown_field":1}"#; members].join(",");
+        let batch = write(
+            &dir,
+            &format!("batch-{members}.json"),
+            &format!(r#"{{"idempotency_key":"long","intents":[{intents}]}}"#),
+        );
+        let (code, out, err) = fa(Some(&book), &["batch", "--intent", &batch]);
+        assert_eq!(code, 2, "{members}: {out}\n{err}");
+        assert_eq!(err.contains(SAID), slow, "{members}: {err}");
+        assert_eq!(err.contains("takes a while"), slow, "{members}: {err}");
+    }
+    let (code, out, err) = fa(None, &["batch", "--help"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("Post about 100 at a time"), "{out}");
+    Ok(())
+}
+
 /// Plan §15.3, Appendix B (bead fa-i7e): `fa accrue` and `fa defer` post an
 /// Adjusting entry with its scheduled reversal, from two-leg flags or from an
 /// intent of any legs, and `fa batch` posts a PostBatch, all through `fa
