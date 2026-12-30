@@ -71,16 +71,6 @@ fn leaf_suggestions<V: asupersync::fs::Vfs + Clone>(
 /// How many leaves a NOT_A_LEAF refusal names.
 const LEAF_SUGGESTIONS: usize = 20;
 
-/// Whether two registered units are precision versions of the same unit
-/// family (identical `code` and `kind`, e.g. `USD@v0` and `USD@v1`).
-fn same_unit_family(book: &BookContext, a: fa_money::UnitId, b: fa_money::UnitId) -> bool {
-    a == b
-        || matches!(
-            (book.units.get(a), book.units.get(b)),
-            (Some(ua), Some(ub)) if ua.code == ub.code && ua.kind == ub.kind
-        )
-}
-
 /// Whether an account's unit policy admits `unit` (plan §4.3, §4.4).
 ///
 /// An unlimited `Single(u)` account admits `u` and any precision version of
@@ -100,7 +90,7 @@ pub fn admits_unit(book: &BookContext, account: &AccountRow, unit: fa_money::Uni
             } else if account.limit.is_some() {
                 false
             } else {
-                same_unit_family(book, u, unit)
+                book.units.same_family(u, unit)
             }
         }
         UnitPolicy::AnyCurrency => book
@@ -411,21 +401,35 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
         }
         // Dictated-leg classes (exact side-swap Reversal, Pending-hold
         // Resolution, and year-end Closing) must match their historical
-        // source entry's exact UnitId and are therefore exempt from the
-        // precision-version cutover guard (plan §4.4).
-        if !matches!(
-            class,
-            EntryClass::REVERSAL | EntryClass::RESOLUTION | EntryClass::CLOSING
-        ) && checked_units.insert(leg.amount.unit)
-            && let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
-                book,
-                leg.amount.unit,
-                i,
-                effective_date,
-                &mut read_vertex,
-            )?
-        {
-            return Ok(Err(refusal));
+        // source entry's exact UnitId, so a version a newer one replaced
+        // stays open to them (plan §4.4). One that has not begun does not:
+        // dated earlier, the entry would put the finer unit into balances
+        // from before it existed.
+        if checked_units.insert(leg.amount.unit) {
+            let refusal = if matches!(
+                class,
+                EntryClass::REVERSAL | EntryClass::RESOLUTION | EntryClass::CLOSING
+            ) {
+                crate::unit_evolution::check_unit_begun_with(
+                    book,
+                    leg.amount.unit,
+                    i,
+                    effective_date,
+                    true,
+                    &mut read_vertex,
+                )?
+            } else {
+                crate::unit_evolution::check_unit_cutover_with(
+                    book,
+                    leg.amount.unit,
+                    i,
+                    effective_date,
+                    &mut read_vertex,
+                )?
+            };
+            if let Some(refusal) = refusal {
+                return Ok(Err(refusal));
+            }
         }
         if !admits_unit(book, &account, leg.amount.unit) {
             let unit_spelling = |u: fa_money::UnitId| {
@@ -447,7 +451,7 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             };
             let leg_spelling = unit_spelling(leg.amount.unit);
             let is_limited_scale_mismatch = account.limit.is_some()
-                && matches!(account.unit_policy, UnitPolicy::Single(u) if u != leg.amount.unit && same_unit_family(book, u, leg.amount.unit));
+                && matches!(account.unit_policy, UnitPolicy::Single(u) if u != leg.amount.unit && book.units.same_family(u, leg.amount.unit));
             // Changing one leg's unit would unbalance the entry; the
             // field that fixes it is the leg's account.
             let accounts =

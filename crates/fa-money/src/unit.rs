@@ -316,6 +316,19 @@ impl UnitRegistry {
         best.and_then(|(_, i)| u32::try_from(i).ok()).map(UnitId)
     }
 
+    /// Whether `a` and `b` are one unit or precision versions of it, such as
+    /// `EUR@v0` and `EUR@v1` (plan §4.4). One euro is one euro in each of
+    /// them, so a price or a rate per euro that quotes one holds for the
+    /// other; their mantissas do not add up without a scale conversion.
+    #[must_use]
+    pub fn same_family(&self, a: UnitId, b: UnitId) -> bool {
+        a == b
+            || matches!(
+                (self.get(a), self.get(b)),
+                (Some(a), Some(b)) if a.code == b.code && a.kind == b.kind
+            )
+    }
+
     pub fn len(&self) -> usize {
         self.units.len()
     }
@@ -400,6 +413,10 @@ mod tests {
             "bare code resolves to the newest version"
         );
         assert_eq!(r.lookup("USD@v0"), Some(usd));
+        // Both are dollars; a euro, and an id nobody registered, are not.
+        assert!(r.same_family(usd, usd4) && r.same_family(usd4, usd));
+        assert!(!r.same_family(usd, r.lookup("EUR").unwrap()));
+        assert!(!r.same_family(usd, UnitId(u32::MAX)));
     }
 
     #[test]

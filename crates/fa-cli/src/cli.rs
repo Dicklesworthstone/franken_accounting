@@ -74,7 +74,7 @@ pub use books_io::{Books, Files, Stdin};
 mod bound_admission;
 pub(crate) use bound_admission::{
     ASSERT_OVER_REVIEW, bound_command_rule, commit_plan_command, confirm_plan_digest, gate,
-    quoted_argument, unhandled, verify_confirm_plan,
+    quoted_argument, shell_word, unhandled, verify_confirm_plan,
 };
 use bound_admission::{
     OPERATOR_PLAN_GUIDANCE, admit_bound_command, admit_bound_files, admit_daemon_files,
@@ -174,17 +174,15 @@ mod reports;
 pub(crate) use reports::{
     FiscalSelection, RenderRequest, Rendering, admit_direct_certification, aging_presentation,
     emit_rendering, general_ledger_presentation, known_at_flag, known_at_read_flag,
-    known_at_selection, open_items_cmd, parse_gl_scope, parse_gl_units, periods_selector,
-    prepare_certificate_history, prepare_native_certificate_history,
+    known_at_selection, open_items_cmd, parse_gl_scope, parse_gl_units, period_dates,
+    periods_selector, prepare_certificate_history, prepare_native_certificate_history,
     reject_future_functional_prefix, reject_future_whole_book_prefix, render_aging,
     render_general_ledger, render_ir, render_open_items, render_request, render_roll_forward,
     render_summary_trial_balance, report_dates, roll_forward_presentation, selected_periods,
     selected_periods_at, statement_render_fail, tb_cmd, time_selection_json, unit_format_specs,
     write_rendering,
 };
-use reports::{
-    GlWindow, gl_known_at, parse_gl_window, period_dates, tb_net, validate_trial_balance_units,
-};
+use reports::{GlWindow, gl_known_at, parse_gl_window, tb_net, validate_trial_balance_units};
 mod scenario_batch;
 mod statement;
 pub(crate) use statement::{
@@ -447,6 +445,23 @@ pub(crate) fn resolve_unit_on(
             code,
             effective_date,
         )
+    }
+}
+
+/// The units `code` selects for a report through `last_day`: written alone,
+/// every precision version that entries can be in by then, oldest first, so
+/// that no balance is left out unsaid; `"EUR@v0"` is that version only. Empty
+/// when `units` holds none.
+pub(crate) fn units_named(
+    book: &Book,
+    units: &fa_money::UnitRegistry,
+    code: &str,
+    last_day: fa_time::DateDay,
+) -> Vec<fa_money::UnitId> {
+    if code.contains("@v") {
+        units.lookup(code).into_iter().collect()
+    } else {
+        fa_journal::unit_versions_through(units, book.unit_cutovers(), code, last_day)
     }
 }
 
@@ -2657,6 +2672,34 @@ pub(crate) fn trial_balance_rows(
         .collect()
 }
 
+/// The `unit_conversion` rows of a report that spans precision versions of a
+/// unit; null when it does not.
+pub(crate) fn unit_conversions_json(conversions: &[fa_registers::UnitVersionConversion]) -> Json {
+    if conversions.is_empty() {
+        return Json::Null;
+    }
+    Json::Arr(
+        conversions
+            .iter()
+            .map(|c| {
+                obj(vec![
+                    (
+                        "from_unit",
+                        s(format!("{}@v{}", c.from_code, c.from_version)),
+                    ),
+                    ("from_scale", Json::Int(i128::from(c.from_scale))),
+                    ("to_unit", s(format!("{}@v{}", c.from_code, c.to_version))),
+                    ("to_scale", Json::Int(i128::from(c.to_scale))),
+                    ("factor", s(c.factor.to_string())),
+                    ("law", s(c.law)),
+                    ("effective_from", s(c.effective_from.render())),
+                    ("control_entry", s(format!("{:032x}", c.control_entry.0))),
+                ])
+            })
+            .collect(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_trial_balance_inner(
     out: &Out,
@@ -2711,30 +2754,6 @@ fn render_trial_balance_inner(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
-    let conversions_json = if unit_conversions.is_empty() {
-        Json::Null
-    } else {
-        Json::Arr(
-            unit_conversions
-                .iter()
-                .map(|c| {
-                    obj(vec![
-                        (
-                            "from_unit",
-                            s(format!("{}@v{}", c.from_code, c.from_version)),
-                        ),
-                        ("from_scale", Json::Int(i128::from(c.from_scale))),
-                        ("to_unit", s(format!("{}@v{}", c.from_code, c.to_version))),
-                        ("to_scale", Json::Int(i128::from(c.to_scale))),
-                        ("factor", s(c.factor.to_string())),
-                        ("law", s(c.law)),
-                        ("effective_from", s(c.effective_from.render())),
-                        ("control_entry", s(format!("{:032x}", c.control_entry.0))),
-                    ])
-                })
-                .collect(),
-        )
-    };
     if out.json {
         out.event_with_certificate(
             "trial_balance",
@@ -2774,7 +2793,7 @@ fn render_trial_balance_inner(
                         ])
                     }),
                 ),
-                ("unit_conversions", conversions_json),
+                ("unit_conversions", unit_conversions_json(unit_conversions)),
             ],
             "",
             certificate,

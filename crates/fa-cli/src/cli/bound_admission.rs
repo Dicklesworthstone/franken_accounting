@@ -1173,6 +1173,19 @@ pub(crate) fn quoted_argument(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// `value` as one shell word: as it is when it is plainly safe, else quoted.
+pub(crate) fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:+@".contains(&byte))
+    {
+        value.to_string()
+    } else {
+        quoted_argument(value)
+    }
+}
+
 /// The token file is deliberately absent from bound argv and daemon frames.
 /// A literal placeholder fails closed until the holder supplies that same file;
 /// omitting --token could silently fall back to embedded-owner authority.

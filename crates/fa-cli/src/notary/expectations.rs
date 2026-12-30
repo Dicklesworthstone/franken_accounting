@@ -171,31 +171,45 @@ fn day(doc: &Json, key: &str) -> Result<DateDay, Fail> {
         .map_err(|error| invalid(format!("invalid expected {key} date: {error}")))
 }
 
-fn units(doc: &Json, book: &Book, known_at: CommitSeq) -> Result<Vec<u32>, Fail> {
+/// The expected units. A code selects what it selects for the report itself,
+/// an integer that one registered unit.
+fn units(
+    doc: &Json,
+    book: &Book,
+    known_at: CommitSeq,
+    last_day: DateDay,
+) -> Result<Vec<u32>, Fail> {
     let unit_registry = crate::cli::units_at_known_at(book, known_at);
-    array(doc, "units")?
-        .iter()
-        .map(|item| {
-            let unit = match item {
-                Json::Str(code) => unit_registry
-                    .lookup(code)
-                    .ok_or_else(|| invalid(format!("unknown expected unit '{code}'")))?,
-                Json::Int(value) => fa_money::UnitId(
-                    u32::try_from(*value)
-                        .map_err(|_| invalid("expected unit id must be a nonnegative u32"))?,
-                ),
-                _ => {
-                    return Err(invalid(
-                        "expected units must contain registered codes or integer ids",
-                    ));
+    let mut units = Vec::new();
+    for item in array(doc, "units")? {
+        match item {
+            Json::Str(code) => {
+                let named = crate::cli::units_named(book, &unit_registry, code, last_day);
+                if named.is_empty() {
+                    return Err(invalid(format!("unknown expected unit '{code}'")));
                 }
-            };
-            if unit_registry.get(unit).is_none() {
-                return Err(invalid(format!("unknown expected unit id {}", unit.0)));
+                for unit in named {
+                    if !units.contains(&unit.0) {
+                        units.push(unit.0);
+                    }
+                }
             }
-            Ok(unit.0)
-        })
-        .collect::<Result<Vec<_>, Fail>>()
+            Json::Int(value) => {
+                let unit = u32::try_from(*value)
+                    .map_err(|_| invalid("expected unit id must be a nonnegative u32"))?;
+                if unit_registry.get(fa_money::UnitId(unit)).is_none() {
+                    return Err(invalid(format!("unknown expected unit id {unit}")));
+                }
+                units.push(unit);
+            }
+            _ => {
+                return Err(invalid(
+                    "expected units must contain registered codes or integer ids",
+                ));
+            }
+        }
+    }
+    Ok(units)
 }
 
 fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
@@ -209,7 +223,8 @@ fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
             )),
         })
         .collect::<Result<Vec<_>, Fail>>()?;
-    let units = units(doc, book, known_at)?;
+    let effective_through = day(doc, "through")?;
+    let units = units(doc, book, known_at, effective_through)?;
     if accounts.is_empty() || units.is_empty() {
         return Err(invalid("expected accounts and units must both be nonempty"));
     }
@@ -218,7 +233,7 @@ fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
         units,
         label: string(doc, "label")?.to_string(),
         effective_from: day(doc, "from")?,
-        effective_through: day(doc, "through")?,
+        effective_through,
         known_at: Some(known_at),
     })
 }
@@ -419,11 +434,12 @@ fn equity_request(doc: &Json, book: &Book) -> Result<fa::EquityRollForwardReques
             .collect()
     };
     let known_at = fixed_prefix(doc)?;
+    let effective_through = day(doc, "through")?;
     Ok(fa::EquityRollForwardRequest {
-        units: units(doc, book, known_at)?,
+        units: units(doc, book, known_at, effective_through)?,
         label: string(doc, "label")?.to_string(),
         effective_from: day(doc, "from")?,
-        effective_through: day(doc, "through")?,
+        effective_through,
         known_at: Some(known_at),
         issuance_accounts: roles("issuance_accounts")?,
         distribution_accounts: roles("distribution_accounts")?,

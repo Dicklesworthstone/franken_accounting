@@ -19,8 +19,9 @@ use super::{
     BookRef, BookSource, Ctx, Fail, Out, RecordedSeqCheck, Rendering, admit_direct_certification,
     check_recorded_seq_not_future, emit_rendering, hex, kind_name, known_at_read_flag,
     lineage_json, prepare_native_certificate_history, registered_unit_code,
-    reject_future_whole_book_prefix, render_amount, render_ir, render_request, side_name,
-    statement_render_fail, unhandled, unit_format_specs, units_at_known_at, usage, write_rendering,
+    registered_unit_spelling, reject_future_whole_book_prefix, render_amount, render_ir,
+    render_request, side_name, statement_render_fail, unhandled, unit_format_specs,
+    units_at_known_at, usage, write_rendering,
 };
 
 /// `fa explain balance|entry|lineage|evidence|refusal|period|register ...`.
@@ -1325,7 +1326,9 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(seq) => super::units_at_known_at(&book, seq),
         None => std::borrow::Cow::Borrowed(&book.context().units),
     };
-    let unit_filter: Option<(u32, String)> = match args.flag("--unit") {
+    // A code written alone covers each precision version posted in the
+    // period; `EUR@v0` covers that one.
+    let unit_filter: Option<(fa_money::UnitId, String)> = match args.flag("--unit") {
         None => None,
         Some(ucode) => {
             let uid = filter_units.lookup(ucode).ok_or_else(|| {
@@ -1334,8 +1337,14 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "pass a registered unit code such as USD",
                 )
             })?;
-            Some((uid.0, ucode.to_string()))
+            Some((uid, ucode.to_string()))
         }
+    };
+    let selected = |unit: u32| {
+        unit_filter.as_ref().is_none_or(|(uid, code)| {
+            unit == uid.0
+                || (!code.contains("@v") && filter_units.same_family(fa_money::UnitId(unit), *uid))
+        })
     };
     let account = account_vid(book.context().book_id, code);
     let explain_error = |error| explanation_selection_error(&book, &read_cap, code, period, error);
@@ -1350,7 +1359,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let units = render_units.as_ref();
     let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
-    let unit_code = |unit: u32| registered_unit_code(fa_money::UnitId(unit), units);
+    let unit_name = |unit: u32| registered_unit_spelling(fa_money::UnitId(unit), units);
     let account_row = &ex.account_row;
     let type_name = AccountType(account_row.account_type).name().unwrap_or("?");
     let reasons =
@@ -1358,10 +1367,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let mut by_unit: std::collections::BTreeMap<u32, [i128; 6]> = std::collections::BTreeMap::new();
     for c in &ex.cells {
-        if unit_filter
-            .as_ref()
-            .is_none_or(|(u, _)| *u == c.key.unit_id)
-        {
+        if selected(c.key.unit_id) {
             let row = by_unit.entry(c.key.unit_id).or_insert([0; 6]);
             row[0] = c.debits;
             row[1] = c.credits;
@@ -1369,10 +1375,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     }
     for c in &ex.pending {
-        if unit_filter
-            .as_ref()
-            .is_none_or(|(u, _)| *u == c.key.unit_id)
-        {
+        if selected(c.key.unit_id) {
             let row = by_unit.entry(c.key.unit_id).or_insert([0; 6]);
             row[3] = c.debits;
             row[4] = c.credits;
@@ -1383,7 +1386,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .map(|(u, [d, c, n, pd, pc, pn])| {
             Ok(obj(vec![
-                ("unit", s(unit_code(*u)?)),
+                ("unit", s(unit_name(*u)?)),
                 ("debits", s(render(*u, *d)?)),
                 ("credits", s(render(*u, *c)?)),
                 ("net", s(render(*u, d - c)?)),
@@ -1397,7 +1400,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let contributions: Vec<Json> = ex
         .contributions
         .iter()
-        .filter(|c| unit_filter.as_ref().is_none_or(|(u, _)| *u == c.unit_id))
+        .filter(|c| selected(c.unit_id))
         .map(|c| {
             Ok(obj(vec![
                 ("entry", s(format!("{:032x}", c.entry.0))),
@@ -1471,18 +1474,25 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let rendering = render_req
         .as_ref()
         .map(|request| {
-            let unit_id = if let Some((uid, _)) = unit_filter.as_ref() {
-                *uid
-            } else {
-                match by_unit.len() {
-                    0 => book.base_unit().0,
-                    1 => *by_unit.keys().next().unwrap(),
-                    _ => {
-                        return Err(usage(
-                            "`fa explain register --render` over a multi-currency account requires --unit <CODE>",
-                            example,
-                        ));
-                    }
+            let held: Vec<u32> = by_unit.keys().copied().collect();
+            let unit_id = match held.as_slice() {
+                [] => unit_filter
+                    .as_ref()
+                    .map_or_else(|| book.base_unit().0, |(uid, _)| uid.0),
+                [unit] => *unit,
+                [first, ..] => {
+                    let names = held
+                        .iter()
+                        .map(|unit| unit_name(*unit))
+                        .collect::<Result<Vec<_>, Fail>>()?;
+                    return Err(usage(
+                        format!(
+                            "a rendered register shows one unit, and this account has postings in {} in {}",
+                            names.join(" and "),
+                            ex.period
+                        ),
+                        format!("add --unit {}", unit_name(*first)?),
+                    ));
                 }
             };
             let specs = unit_format_specs(units, [unit_id])?;

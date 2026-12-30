@@ -273,13 +273,22 @@ pub(super) fn diff(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(), F
             "comparing a PPA case's current-period equity across its Post",
         )
     })?;
+    // The comparison ends where the case was posted: a precision version
+    // recorded later is not among its units.
+    let posted_at = book.case(&capability, ordinal)??.and_then(|case| {
+        case.transitions
+            .iter()
+            .find(|record| record.to == fa_journal::CaseState::Posted)
+            .map(|record| record.recorded_at)
+    });
+    let (_, last_day) = crate::cli::period_dates(&book, &capability, period, posted_at)?;
     let selection = CaseEquityComparisonSelection {
         period: period.to_string(),
         label: args
             .flag("--label")
             .map(str::to_string)
             .unwrap_or_else(|| format!("case-{ordinal}-equity")),
-        units: crate::cli::parse_gl_units(args, &book, &capability, None)?,
+        units: crate::cli::parse_gl_units(args, &book, &capability, posted_at, last_day)?,
         issuance_accounts: account_roles(args, "--issuance", &book)?,
         distribution_accounts: account_roles(args, "--distribution", &book)?,
     };

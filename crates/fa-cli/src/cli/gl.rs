@@ -21,10 +21,11 @@ use super::{
     gl_certificate_preflight, gl_known_at, hex, known_at_flag, known_at_read_flag, ledger_text,
     parse_cash_flow_definition, parse_cash_flow_rules_policy, parse_cash_flow_splits,
     parse_gl_scope, parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
-    plan_dimensions_json, policy_cash_flow_decisions_json, registered_unit_code, render_aging,
-    render_amount, render_general_ledger, render_roll_forward, roll_forward_presentation,
-    unhandled, units_at_known_at, usage, validate_cash_flow_policy_fields,
-    validate_cash_flow_rules_policy_fields, validate_cash_flow_split_policy_fields,
+    plan_dimensions_json, policy_cash_flow_decisions_json, registered_unit_code,
+    registered_unit_spelling, render_aging, render_amount, render_general_ledger,
+    render_roll_forward, roll_forward_presentation, unhandled, units_at_known_at, usage,
+    validate_cash_flow_policy_fields, validate_cash_flow_rules_policy_fields,
+    validate_cash_flow_split_policy_fields,
 };
 
 fn aging_bands_json(bands: &[fa::AgingBand]) -> Vec<Json> {
@@ -652,10 +653,10 @@ fn cash_flow_units_json(
     cash_units
         .iter()
         .map(|u| {
-            let unit_code = registered_unit_code(fa_money::UnitId(u.unit_id), units)?.to_string();
+            let unit = registered_unit_spelling(fa_money::UnitId(u.unit_id), units)?;
             let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(u.unit_id), m), units);
             Ok(obj(vec![
-                ("unit", s(&unit_code)),
+                ("unit", s(unit)),
                 ("opening", s(fmt(u.opening)?)),
                 ("operating", section_json(u.operating, u.unit_id)?),
                 ("investing", section_json(u.investing, u.unit_id)?),
@@ -907,10 +908,10 @@ pub(crate) fn render_indirect_cash_flow(
         .units()
         .iter()
         .map(|u| {
-            let unit_code = registered_unit_code(fa_money::UnitId(u.unit_id), units)?.to_string();
+            let unit = registered_unit_spelling(fa_money::UnitId(u.unit_id), units)?;
             let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(u.unit_id), m), units);
             Ok(obj(vec![
-                ("unit", s(&unit_code)),
+                ("unit", s(unit)),
                 ("net_income", s(fmt(u.net_income)?)),
                 ("non_cash", s(fmt(u.non_cash)?)),
                 ("working_capital", s(fmt(u.working_capital)?)),
@@ -931,7 +932,7 @@ pub(crate) fn render_indirect_cash_flow(
         .contributions()
         .iter()
         .map(|c| {
-            let unit_code = registered_unit_code(fa_money::UnitId(c.unit_id), units)?.to_string();
+            let unit = registered_unit_spelling(fa_money::UnitId(c.unit_id), units)?;
             let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(c.unit_id), m), units);
             let acc_code = accounts_by_id
                 .get(&c.account_id)
@@ -942,7 +943,7 @@ pub(crate) fn render_indirect_cash_flow(
                 ("leg_index", Json::Int(i128::from(c.leg_index))),
                 ("account", s(&acc_code)),
                 ("account_vid", s(format!("{:032x}", c.account_id))),
-                ("unit", s(&unit_code)),
+                ("unit", s(unit)),
                 ("amount", s(fmt(c.amount)?)),
             ]))
         })
@@ -1988,13 +1989,12 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .units()
                     .iter()
                     .map(|u| {
-                        let unit_code =
-                            registered_unit_code(fa_money::UnitId(u.unit_id), units)?.to_string();
+                        let unit = registered_unit_spelling(fa_money::UnitId(u.unit_id), units)?;
                         let fmt = |m: i128| {
                             render_amount(Amount::new(fa_money::UnitId(u.unit_id), m), units)
                         };
                         Ok(obj(vec![
-                            ("unit", s(&unit_code)),
+                            ("unit", s(unit)),
                             ("net_income", s(fmt(u.net_income)?)),
                             ("non_cash", s(fmt(u.non_cash)?)),
                             ("working_capital", s(fmt(u.working_capital)?)),
@@ -2015,8 +2015,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .contributions()
                     .iter()
                     .map(|c| {
-                        let unit_code =
-                            registered_unit_code(fa_money::UnitId(c.unit_id), units)?.to_string();
+                        let unit = registered_unit_spelling(fa_money::UnitId(c.unit_id), units)?;
                         let fmt = |m: i128| {
                             render_amount(Amount::new(fa_money::UnitId(c.unit_id), m), units)
                         };
@@ -2029,7 +2028,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             ("leg_index", Json::Int(i128::from(c.leg_index))),
                             ("account", s(&acc_code)),
                             ("account_vid", s(format!("{:032x}", c.account_id))),
-                            ("unit", s(&unit_code)),
+                            ("unit", s(unit)),
                             ("amount", s(fmt(c.amount)?)),
                         ]))
                     })

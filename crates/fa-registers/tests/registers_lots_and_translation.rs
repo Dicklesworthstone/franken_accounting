@@ -1232,6 +1232,7 @@ fn fx_current_rate_translation_two_period_cta_roll_forward_and_recycling_match_o
         acct_rev,
         &doc_close_mar,
         Vec::new(),
+        &h.book.units,
     )
     .unwrap();
     assert_eq!(recycle_entry.legs.len(), 2);
@@ -1588,6 +1589,7 @@ fn fx_temporal_remeasurement_two_period_monetary_vs_non_monetary_matches_oracle(
         &doc_avg_mar,
         &hist_docs,
         Vec::new(),
+        &h.book.units,
     )
     .unwrap();
     {

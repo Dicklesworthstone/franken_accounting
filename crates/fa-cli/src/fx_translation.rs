@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fa::Book;
 use fa::fx_translation::{
     CtaRecyclingPlanSpec, CtaRollForwardSchedule, EquityLayerSpec, FxRemeasurementRequest,
     FxTranslationRequest, RemeasurementBasis, RemeasurementEntryPlanSpec, RemeasurementLineResult,
@@ -13,10 +14,13 @@ use fa_model::{AccountType, EntryPayload, Oid, account_vid};
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::{Capability, Op};
 use fa_time::DateDay;
-use fgdb_types::VId;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, known_at_read_flag, registered_unit_code, render_amount, usage};
+use crate::cli::{
+    Ctx, Fail, hex, known_at_read_flag, registered_unit_code, registered_unit_spelling,
+    render_amount, unit_conversions_json, usage,
+};
 use crate::json::{Json, obj, s};
 
 const TRANSLATE_USAGE: &str = "fa fx translate --period <code_normal> --reporting-unit <UNIT> --closing-rate D:<oid> --average-rate D:<oid> [--historical-rate D:<oid>]... [--equity-date <code>=YYYY-MM-DD[:current]]... [--dividend-account <code>=YYYY-MM-DD]... [--retained-earnings <code>]... [--prior-re-source \"<amount>\"] [--prior-re-target \"<amount>\"] [--prior-cumulative \"<amount>\"] [--entity <code>] [--as-known-at HEAD|<seq>|<RFC3339>] [--recycle-cta --cta-account <code> --disposal-account <code> --key <K> [--description TEXT]]";
@@ -84,13 +88,42 @@ fn parse_rate_oid(text: &str, flag: &str, example: &str) -> Result<Oid, Fail> {
     Ok(Oid(bytes))
 }
 
-fn parse_unit(code: &str, units: &UnitRegistry, flag: &str, example: &str) -> Result<UnitId, Fail> {
-    units.lookup(code).ok_or_else(|| {
-        usage(
-            format!("{flag} unknown registered currency/unit `{code}`"),
-            example,
-        )
-    })
+/// The last day of `period` as recorded at `at`; none for a code the book
+/// does not have, which the run itself refuses.
+fn last_day_of(
+    book: &Book,
+    capability: &Capability,
+    period: &str,
+    at: CommitSeq,
+) -> Result<Option<DateDay>, Fail> {
+    let period = book
+        .read_scope(capability.holder(), capability)??
+        .period_at(period, Some(at))??;
+    Ok(period.and_then(|row| row.end.pred().ok()))
+}
+
+/// The unit `code` names in a run over a period that ends on `last_day`. A
+/// code written alone means the version in force that day, as it does in that
+/// day's postings and rates.
+fn parse_unit_on(
+    book: &Book,
+    units: &UnitRegistry,
+    code: &str,
+    last_day: Option<DateDay>,
+    flag: &str,
+    example: &str,
+) -> Result<UnitId, Fail> {
+    last_day
+        .filter(|_| !code.contains("@v"))
+        .and_then(|day| fa_journal::active_unit_for_code_on(units, book.unit_cutovers(), code, day))
+        .filter(|unit| units.get(*unit).is_some())
+        .or_else(|| units.lookup(code))
+        .ok_or_else(|| {
+            usage(
+                format!("{flag} unknown registered currency/unit `{code}`"),
+                example,
+            )
+        })
 }
 
 fn parse_signed_carryover(
@@ -117,9 +150,9 @@ fn parse_signed_carryover(
     let amount = Amount::parse(&pinned, units)
         .map_err(|err| usage(format!("{flag} `{raw}`: {err}"), example))?;
     if amount.unit != expected_unit {
-        let expected_code = registered_unit_code(expected_unit, units)?;
+        let expected = registered_unit_spelling(expected_unit, units)?;
         return Err(usage(
-            format!("{flag} must be denominated in {expected_code}"),
+            format!("{flag} must be denominated in {expected}"),
             example,
         ));
     }
@@ -549,9 +582,11 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let units = crate::cli::units_at_known_at(&book, at).into_owned();
     let functional_unit = book.base_unit();
-    let reporting_unit = parse_unit(
-        reporting_unit_code,
+    let reporting_unit = parse_unit_on(
+        &book,
         &units,
+        reporting_unit_code,
+        last_day_of(&book, &capability, &period, at)?,
         "--reporting-unit",
         TRANSLATE_USAGE,
     )?;
@@ -944,23 +979,15 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let units = crate::cli::units_at_known_at(&book, at).into_owned();
     let functional_unit = book.base_unit();
-    // Legs in another version of the currency are not in this fold. A code
-    // written alone therefore means the version in force on the period's last
-    // day, as it does in that day's postings and rates.
-    let last_day = book
-        .read_scope(capability.holder(), &capability)??
-        .period_at(&period, Some(at))??
-        .and_then(|row| row.end.pred().ok());
-    let record_unit = match last_day
-        .filter(|_| !record_unit_code.contains("@v"))
-        .and_then(|day| {
-            fa_journal::active_unit_for_code_on(&units, book.unit_cutovers(), record_unit_code, day)
-        })
-        .filter(|unit| units.get(*unit).is_some())
-    {
-        Some(unit) => unit,
-        None => parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?,
-    };
+    // The fold lifts the balances of earlier versions to this one.
+    let record_unit = parse_unit_on(
+        &book,
+        &units,
+        record_unit_code,
+        last_day_of(&book, &capability, &period, at)?,
+        "--record-unit",
+        REMEASURE_USAGE,
+    )?;
     let prior_re_rec = parse_signed_carryover(
         args,
         "--prior-re-source",
@@ -1048,7 +1075,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let outcome = book.remeasure_fx_period(&request, &capability)??;
     let run = &outcome.run;
-    let rec_code = registered_unit_code(run.record_unit, &units)?;
+    let rec_code = registered_unit_spelling(run.record_unit, &units)?;
     let func_code = registered_unit_code(run.functional_unit, &units)?;
     let fmt_func = |mantissa| render_amount(Amount::new(run.functional_unit, mantissa), &units);
 
@@ -1081,6 +1108,17 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         fmt_func(run.prior_retained_earnings_functional)?,
         fmt_func(run.ending_retained_earnings_functional)?,
     );
+    for conversion in &outcome.unit_conversions {
+        human.push_str(&format!(
+            "\nBalances recorded in {code}@v{} before {} are counted in {code}@v{} (times {}, {})",
+            conversion.from_version,
+            conversion.effective_from.render(),
+            conversion.to_version,
+            conversion.factor,
+            conversion.law,
+            code = conversion.from_code,
+        ));
+    }
     if let Some(digest) = outcome.entry_proposal_digest.as_ref() {
         human.push_str(&format!(
             "\nTemporal remeasurement entry proposal {} (review only; nothing published)",
@@ -1149,6 +1187,10 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("certificate_digest", s(hex(&run.certificate_digest))),
             ("verified", Json::Bool(outcome.verified)),
             ("entry_proposal", entry_json),
+            (
+                "unit_conversions",
+                unit_conversions_json(&outcome.unit_conversions),
+            ),
         ],
         &human,
     );

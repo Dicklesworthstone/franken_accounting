@@ -1694,6 +1694,13 @@ fn fx_amount_error(error: AmountError) -> Refusal {
     }
 }
 
+/// Whether `doc` states `base` per whole `quote`. A rate per euro holds for
+/// every precision version of the euro, so a rate recorded before a precision
+/// change still converts a balance stated in the version that followed.
+fn rate_between(units: &UnitRegistry, doc: &FxRateDocument, base: UnitId, quote: UnitId) -> bool {
+    units.same_family(doc.base_unit, base) && units.same_family(doc.quote_unit, quote)
+}
+
 /// Execute current-rate translation (`FxLawId::TranslationCurrentRate`, `ASC 830-30 / IAS 21.39`)
 /// from `functional_unit` into `reporting_unit` for `period` ending at `period_end`.
 ///
@@ -1731,8 +1738,7 @@ pub fn translate_current_rate(
     }
     // An inactive member has an empty population. Its rate evidence and
     // opening carry still undergo the same validation and balance checks.
-    if closing_rate_doc.base_unit != reporting_unit
-        || closing_rate_doc.quote_unit != functional_unit
+    if !rate_between(units, closing_rate_doc, reporting_unit, functional_unit)
         || closing_rate_doc.purpose != FxRatePurpose::PeriodClose
         || closing_rate_doc.as_of != period_end
     {
@@ -1740,8 +1746,7 @@ pub fn translate_current_rate(
             "closing_rate_doc must have base_unit == reporting_unit, quote_unit == functional_unit, purpose == PeriodClose, and as_of == period_end",
         ));
     }
-    if average_rate_doc.base_unit != reporting_unit
-        || average_rate_doc.quote_unit != functional_unit
+    if !rate_between(units, average_rate_doc, reporting_unit, functional_unit)
         || average_rate_doc.purpose != FxRatePurpose::PeriodAverage
         || average_rate_doc.as_of != period_end
     {
@@ -1752,8 +1757,7 @@ pub fn translate_current_rate(
 
     let mut hist_by_date: BTreeMap<DateDay, (&FxRateDocument, [u8; 32])> = BTreeMap::new();
     for doc in historical_rate_docs {
-        if doc.base_unit != reporting_unit
-            || doc.quote_unit != functional_unit
+        if !rate_between(units, doc, reporting_unit, functional_unit)
             || doc.purpose != FxRatePurpose::SpotClose
         {
             return Err(fx_refusal(
@@ -2236,6 +2240,7 @@ pub fn plan_cta_deconsolidation_recycling(
     disposal_gain_loss_account: VId,
     closing_rate_doc: &FxRateDocument,
     dimensions: Vec<(u32, VId)>,
+    units: &UnitRegistry,
 ) -> Result<EntryPayload, Refusal> {
     if !template.legs.is_empty() || template.base_totals.is_some() {
         return Err(fx_refusal(
@@ -2250,11 +2255,15 @@ pub fn plan_cta_deconsolidation_recycling(
     if closing_rate_doc.purpose != FxRatePurpose::PeriodClose
         || closing_rate_doc.as_of != template.effective_date
         || closing_rate_doc.as_of < statement.period_end
-        || closing_rate_doc.base_unit != statement.reporting_unit
-        || closing_rate_doc.quote_unit != statement.functional_unit
+        || !rate_between(
+            units,
+            closing_rate_doc,
+            statement.reporting_unit,
+            statement.functional_unit,
+        )
     {
         return Err(fx_refusal(
-            "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date >= statement.period_end, base_unit == statement.reporting_unit, and quote_unit == statement.functional_unit",
+            "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date >= statement.period_end, and state statement.reporting_unit per statement.functional_unit",
         ));
     }
     if closing_rate_doc.as_of == statement.period_end {
@@ -2431,8 +2440,7 @@ pub fn remeasure_temporal(
     if lines.is_empty() {
         return Err(fx_refusal("remeasurement input lines must not be empty"));
     }
-    if closing_rate_doc.base_unit != functional_unit
-        || closing_rate_doc.quote_unit != record_unit
+    if !rate_between(units, closing_rate_doc, functional_unit, record_unit)
         || closing_rate_doc.purpose != FxRatePurpose::PeriodClose
         || closing_rate_doc.as_of != period_end
     {
@@ -2440,8 +2448,7 @@ pub fn remeasure_temporal(
             "closing_rate_doc must have base_unit == functional_unit, quote_unit == record_unit, purpose == PeriodClose, and as_of == period_end",
         ));
     }
-    if average_rate_doc.base_unit != functional_unit
-        || average_rate_doc.quote_unit != record_unit
+    if !rate_between(units, average_rate_doc, functional_unit, record_unit)
         || average_rate_doc.purpose != FxRatePurpose::PeriodAverage
         || average_rate_doc.as_of != period_end
     {
@@ -2452,8 +2459,7 @@ pub fn remeasure_temporal(
 
     let mut hist_by_date: BTreeMap<DateDay, (&FxRateDocument, [u8; 32])> = BTreeMap::new();
     for doc in historical_rate_docs {
-        if doc.base_unit != functional_unit
-            || doc.quote_unit != record_unit
+        if !rate_between(units, doc, functional_unit, record_unit)
             || doc.purpose != FxRatePurpose::SpotClose
         {
             return Err(fx_refusal(
@@ -2790,6 +2796,7 @@ pub fn plan_remeasurement_entry(
     average_rate_doc: &FxRateDocument,
     historical_rate_docs: &[FxRateDocument],
     dimensions: Vec<(u32, VId)>,
+    units: &UnitRegistry,
 ) -> Result<EntryPayload, Refusal> {
     if !template.legs.is_empty() || template.base_totals.is_some() {
         return Err(fx_refusal(
@@ -2804,8 +2811,12 @@ pub fn plan_remeasurement_entry(
     if closing_rate_doc.purpose != FxRatePurpose::PeriodClose
         || closing_rate_doc.as_of != template.effective_date
         || closing_rate_doc.as_of != run.period_end
-        || closing_rate_doc.base_unit != run.functional_unit
-        || closing_rate_doc.quote_unit != run.record_unit
+        || !rate_between(
+            units,
+            closing_rate_doc,
+            run.functional_unit,
+            run.record_unit,
+        )
     {
         return Err(fx_refusal(
             "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date == run.period_end, base_unit == run.functional_unit, and quote_unit == run.record_unit",
@@ -2813,8 +2824,12 @@ pub fn plan_remeasurement_entry(
     }
     if average_rate_doc.purpose != FxRatePurpose::PeriodAverage
         || average_rate_doc.as_of != run.period_end
-        || average_rate_doc.base_unit != run.functional_unit
-        || average_rate_doc.quote_unit != run.record_unit
+        || !rate_between(
+            units,
+            average_rate_doc,
+            run.functional_unit,
+            run.record_unit,
+        )
     {
         return Err(fx_refusal(
             "average_rate_doc must have purpose == PeriodAverage, as_of == run.period_end, base_unit == run.functional_unit, and quote_unit == run.record_unit",
@@ -2825,8 +2840,7 @@ pub fn plan_remeasurement_entry(
     let mut hist_commits: BTreeMap<DateDay, [u8; 32]> = BTreeMap::new();
     for doc in historical_rate_docs {
         if doc.purpose != FxRatePurpose::SpotClose
-            || doc.base_unit != run.functional_unit
-            || doc.quote_unit != run.record_unit
+            || !rate_between(units, doc, run.functional_unit, run.record_unit)
         {
             return Err(fx_refusal(
                 "historical_rate_docs must have purpose == SpotClose, base_unit == run.functional_unit, and quote_unit == run.record_unit",
@@ -3837,6 +3851,7 @@ mod tests {
             VId(12),
             &fixture.close,
             Vec::new(),
+            &fixture.units,
         )
         .unwrap_err();
         assert_overflow(&error, "CTA recycling leg");
@@ -3854,9 +3869,137 @@ mod tests {
             &fixture.average,
             &[],
             Vec::new(),
+            &fixture.units,
         )
         .unwrap_err();
         assert_overflow(&error, "remeasurement gain/loss leg");
+    }
+
+    /// Every rate here quotes the coarse euro. A balance stated in the finer
+    /// one converts at the same rates to the same dollars (plan §4.4).
+    #[test]
+    fn a_rate_holds_for_every_precision_version_of_its_currency() {
+        let mut fixture = FxFixture::new(2);
+        let coarse = fixture.source;
+        let mut unit = fixture.units.get(coarse).unwrap().clone();
+        unit.version = 1;
+        unit.scale = 4;
+        let finer = fixture.units.register(unit).unwrap();
+
+        let acquisition_date = DateDay::from_ymd(2026, 1, 15).unwrap();
+        let hist_doc = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: coarse,
+                rate_num: 1,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            acquisition_date,
+            1,
+            FxRatePurpose::SpotClose,
+            "historical rate",
+        )
+        .unwrap();
+        let remeasure = |unit: UnitId, amounts: [i128; 3]| {
+            let lines: Vec<_> = [
+                (
+                    AccountType::ASSET,
+                    RemeasurementBasis::MonetaryClosing,
+                    Side::Debit,
+                ),
+                (
+                    AccountType::EQUITY,
+                    RemeasurementBasis::NonMonetaryHistorical { acquisition_date },
+                    Side::Credit,
+                ),
+                (
+                    AccountType::REVENUE,
+                    RemeasurementBasis::FlowAverage,
+                    Side::Credit,
+                ),
+            ]
+            .into_iter()
+            .zip(amounts)
+            .map(
+                |((account_type, basis, side), amount)| RemeasurementInputLine {
+                    account: VId(1),
+                    account_type,
+                    basis,
+                    side,
+                    record_amount: Amount::new(unit, amount),
+                },
+            )
+            .collect();
+            let cx = asupersync::Cx::detached_cancel_context();
+            let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(1_000_000, 0), 4096);
+            remeasure_temporal(
+                &mut budget,
+                "2026-01",
+                fixture.date,
+                unit,
+                fixture.target,
+                &lines,
+                &fixture.close,
+                &fixture.average,
+                std::slice::from_ref(&hist_doc),
+                0,
+                0,
+                0,
+                &fixture.units,
+            )
+            .unwrap()
+        };
+        let dollars = |run: &RemeasurementRunResult| -> Vec<Amount> {
+            run.lines
+                .iter()
+                .map(|line| line.functional_amount)
+                .collect()
+        };
+        let before = remeasure(coarse, [100, 80, 20]);
+        let after = remeasure(finer, [10_000, 8_000, 2_000]);
+        assert_eq!(dollars(&after), dollars(&before));
+        assert_ne!(after.delta_remeasurement_gain_credit, 0);
+        assert_eq!(
+            after.delta_remeasurement_gain_credit,
+            before.delta_remeasurement_gain_credit
+        );
+        plan_remeasurement_entry(
+            fixture.template(),
+            &after,
+            VId(11),
+            VId(12),
+            &fixture.close,
+            &fixture.average,
+            std::slice::from_ref(&hist_doc),
+            Vec::new(),
+            &fixture.units,
+        )
+        .unwrap();
+
+        let translated = |fixture: &FxFixture, amount: i128| -> Vec<Amount> {
+            let statement = fixture.translate(&fixture.lines(amount), 0).unwrap();
+            statement
+                .lines
+                .iter()
+                .map(|line| line.reporting_amount)
+                .collect()
+        };
+        let before = translated(&fixture, 10);
+        fixture.source = finer;
+        assert_eq!(translated(&fixture, 1_000), before);
+        let mut statement = fixture.translate(&fixture.lines(1_000), 0).unwrap();
+        statement.cta_schedule.ending_cumulative_cta_credit = 5;
+        plan_cta_deconsolidation_recycling(
+            fixture.template(),
+            &statement,
+            VId(11),
+            VId(12),
+            &fixture.close,
+            Vec::new(),
+            &fixture.units,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3932,6 +4075,7 @@ mod tests {
                 VId(12),
                 &fixture.close,
                 Vec::new(),
+                &fixture.units,
             )
             .is_ok()
         );
@@ -3943,6 +4087,7 @@ mod tests {
                 VId(12),
                 &wrong_quote_close,
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -3954,6 +4099,7 @@ mod tests {
                 VId(12),
                 &wrong_rate_close,
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -3983,6 +4129,7 @@ mod tests {
                 VId(12),
                 &earlier_close,
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -4011,6 +4158,7 @@ mod tests {
                 VId(12),
                 &later_close,
                 Vec::new(),
+                &fixture.units,
             )
             .is_ok()
         );
@@ -4072,6 +4220,7 @@ mod tests {
                 &fixture.average,
                 std::slice::from_ref(&hist_doc),
                 Vec::new(),
+                &fixture.units,
             )
             .is_ok()
         );
@@ -4086,6 +4235,7 @@ mod tests {
                 &fixture.average,
                 std::slice::from_ref(&hist_doc),
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -4099,6 +4249,7 @@ mod tests {
                 &fixture.average,
                 std::slice::from_ref(&hist_doc),
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -4112,6 +4263,7 @@ mod tests {
                 &wrong_rate_avg,
                 std::slice::from_ref(&hist_doc),
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -4125,6 +4277,7 @@ mod tests {
                 &fixture.average,
                 &[],
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );
@@ -4138,6 +4291,7 @@ mod tests {
                 &fixture.average,
                 &[hist_doc.clone(), hist_doc],
                 Vec::new(),
+                &fixture.units,
             )
             .is_err()
         );

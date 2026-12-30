@@ -139,7 +139,7 @@ flags = ["--scale", "--kind", "--iso-code", "--rounding", "--effective-from", "-
 switches = []
 events = ["units", "unit_registered", "unit_versioned"]
 exits = [0, 2, 3, 4, 5, 6, 7]
-usage = ["unit list   (lists embedded units, or the book's journaled units and precision cutovers when --book is given)", "unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso-code <u16>] [--rounding <law>] [--key <k>] [--description <text>]   (journals a new v0 unit; requires schema_change)", "unit version <code> --scale <0..=38> --effective-from <YYYY-MM-DD> [--law ExactPowerOfTen] [--rounding <law>] [--key <k>] [--description <text>]   (journals the next higher-precision version of an existing unit; requires schema_change)"]
+usage = ["unit list   (lists embedded units, or the book's journaled units and precision cutovers when --book is given)", "unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso-code <u16>] [--rounding <law>] [--key <k>] [--description <text>]   (journals a new v0 unit; requires schema_change)", "unit version <code> --scale <0..=38> --effective-from <YYYY-MM-DD> [--law ExactPowerOfTen] [--rounding <law>] [--key <k>] [--description <text>]   (journals the next higher-precision version of an existing unit; from then on --unit EUR in a list covers every version, EUR@v0 that one alone; requires schema_change)"]
 example = "fa unit list --json"
 
 [[verb]]
@@ -1771,8 +1771,8 @@ fields = ["period:string", "period_end:date", "known_at:seq", "entity:string?", 
 [[event]]
 name = "fx_remeasurement_computed"
 book = true
-doc = "Journal-derived temporal-method FX remeasurement (`ASC 830-10-45-17 / IAS 21.23`, plan §12.4) from record_unit into the book's functional currency at (known_at, period), immediately replayed byte-for-byte against its certificate_digest (verified=true). Optional entry_proposal carries a review-only remeasurement gain/loss entry proposal; nothing is published."
-fields = ["period:string", "period_end:date", "known_at:seq", "entity:string?", "record_unit:string", "functional_unit:string", "closing_rate_document:hex", "average_rate_document:hex", "historical_rate_documents:[hex]", "lines:[fx_remeasurement_line]", "prior_cumulative_remeasurement_gain_credit:amount", "cumulative_remeasurement_gain_credit:amount", "delta_remeasurement_gain_credit:amount", "pre_fx_net_income:amount", "remeasured_net_income:amount", "prior_retained_earnings:amount", "ending_retained_earnings:amount", "certificate_digest:hex", "verified:bool", "entry_proposal:fx_proposed_entry?"]
+doc = "Journal-derived temporal-method FX remeasurement (`ASC 830-10-45-17 / IAS 21.23`, plan §12.4) from record_unit into the book's functional currency at (known_at, period), immediately replayed byte-for-byte against its certificate_digest (verified=true). Optional entry_proposal carries a review-only remeasurement gain/loss entry proposal; nothing is published. unit_conversions names each earlier precision version of record_unit whose balances were lifted to it, and is null when there was none."
+fields = ["period:string", "period_end:date", "known_at:seq", "entity:string?", "record_unit:string", "functional_unit:string", "closing_rate_document:hex", "average_rate_document:hex", "historical_rate_documents:[hex]", "lines:[fx_remeasurement_line]", "prior_cumulative_remeasurement_gain_credit:amount", "cumulative_remeasurement_gain_credit:amount", "delta_remeasurement_gain_credit:amount", "pre_fx_net_income:amount", "remeasured_net_income:amount", "prior_retained_earnings:amount", "ending_retained_earnings:amount", "certificate_digest:hex", "verified:bool", "entry_proposal:fx_proposed_entry?", "unit_conversions:[unit_conversion]?"]
 
 [[event]]
 name = "bank_imported"
@@ -7237,7 +7237,7 @@ fields = ["from_unit:string", "from_scale:int", "to_unit:string", "to_scale:int"
 
 [[shape]]
 name = "unit_conversion"
-doc = "An exact lossless scale conversion applied when a trial balance spans multiple precision versions of the same unit."
+doc = "An exact lossless scale conversion applied when a trial balance or a remeasurement spans multiple precision versions of the same unit."
 fields = ["from_unit:string", "from_scale:int", "to_unit:string", "to_scale:int", "factor:string", "law:string", "effective_from:date", "control_entry:hex"]
 
 [[shape]]

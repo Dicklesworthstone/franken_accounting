@@ -4027,6 +4027,281 @@ fn fx_remeasure_computes_verified_temporal_remeasurement_and_entry_plan() {
     ] {
         assert_eq!(text(data(&later), figure), text(d, figure));
     }
+    // Nothing in January is in the finer euro, so nothing was converted.
+    assert_eq!(data(&later).get("unit_conversions"), Some(&Json::Null));
+}
+
+/// fa-nt9x (plan §4.4): the euro gets four places on 1 February. February's
+/// remeasurement counts what January left in the old euro at its journaled
+/// conversion, and says so; read in the new euro alone it lost the equipment,
+/// the capital and 400.00 of the cash, and put the gain at 5.00 USD.
+#[test]
+fn remeasurement_counts_balances_from_before_a_precision_change() {
+    let dir = std::env::temp_dir().join(format!(
+        "fa-fx-finer-euro-{}-{}",
+        std::process::id(),
+        head_nonce()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Finer Euro Sub"]);
+    let write_file = |name: &str, content: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    let chart = write_file(
+        "chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"EUR Cash","type":"Asset","unit":"EUR"},
+{"code":"1500","name":"EUR Equipment","type":"Asset","unit":"EUR"},
+{"code":"3000","name":"EUR Capital","type":"Equity","unit":"EUR"},
+{"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+{"code":"1990","name":"USD Remeasurement Adj","type":"Asset","unit":"USD"},
+{"code":"7800","name":"USD Remeasurement Gain Loss","type":"Revenue","unit":"USD"}
+]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+    ok(&book, &["period", "open", "FY2026-P02"]);
+    let paper = write_file("finer-evidence.txt", "Capital call and February invoice");
+    let evidence = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &paper,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(data(&evidence), "oid").to_string();
+    let add_rate = |purpose: &str, as_of: &str, hundredths: &str, pair: [&str; 2]| -> String {
+        let [base, quote] = pair;
+        let file = write_file(
+            &format!("finer-{purpose}-{as_of}-{base}-{quote}.json"),
+            &format!(
+                r#"{{"base_unit":"{base}","quote_unit":"{quote}","rate_num":"{hundredths}","rate_den":"100","rounding":"HalfEven","as_of":"{as_of}","retrieved_at_ns":1769817600000000000,"purpose":"{purpose}","source":"ecb"}}"#
+            ),
+        );
+        let added = ok(&book, &["fx", "rate", "add", "--from-json", &file]);
+        format!("D:{}", text(data(&added), "oid"))
+    };
+    let post = |key: &str, date: &str, rate: &str, legs: &str| {
+        let intent = write_file(
+            &format!("finer-{key}.json"),
+            &format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{legs}],"fx":{{"law":"SpotClose","rates":["{rate}"]}}}}"#
+            ),
+        );
+        ok(
+            &book,
+            &["post", "--intent", &intent, "--evidence", &evidence],
+        );
+    };
+
+    let historical = add_rate("spot_close", "2026-01-01", "110", ["USD", "EUR"]);
+    post(
+        "capital",
+        "2026-01-01",
+        &historical,
+        r#"{"side":"debit","account":"1500","amount":"600.00 EUR"},{"side":"debit","account":"1000","amount":"400.00 EUR"},{"side":"credit","account":"3000","amount":"1000.00 EUR"}"#,
+    );
+    // February's average is on file from before the change. A rate is per whole
+    // euro, so it holds for the finer one too.
+    let average = add_rate("period_average", "2026-02-28", "115", ["USD", "EUR"]);
+    ok(
+        &book,
+        &[
+            "unit",
+            "version",
+            "EUR",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-02-01",
+            "--law",
+            "ExactPowerOfTen",
+            "--key",
+            "finer-euro",
+        ],
+    );
+    let closing = add_rate("period_close", "2026-02-28", "120", ["USD", "EUR"]);
+    let spot = add_rate("spot_close", "2026-02-10", "115", ["USD", "EUR"]);
+    post(
+        "sale",
+        "2026-02-10",
+        &spot,
+        r#"{"side":"debit","account":"1000","amount":"100.0050 EUR"},{"side":"credit","account":"4000","amount":"100.0050 EUR"}"#,
+    );
+
+    let remeasure = |period: &str, record_unit: &str, rates: [&str; 3], more: &[&str]| {
+        let [closing, average, historical] = rates;
+        let mut args = vec![
+            "fx",
+            "remeasure",
+            "--period",
+            period,
+            "--record-unit",
+            record_unit,
+            "--closing-rate",
+            closing,
+            "--average-rate",
+            average,
+            "--historical-rate",
+            historical,
+            "--non-monetary",
+            "1500=2026-01-01",
+            "--non-monetary",
+            "3000=2026-01-01",
+            "--plan-entry",
+            "--adjustment-account",
+            "1990",
+            "--gain-loss-account",
+            "7800",
+            "--key",
+            "remeasure-p02",
+        ];
+        args.extend(more);
+        run(&book, &args, None)
+    };
+    // Cash 500.0050 EUR at 1.20 = 600.01, equipment 600 at 1.10 = 660.00 and
+    // capital 1000 at 1.10 = 1100.00, so net assets less capital are 160.01.
+    // Revenue 100.0050 EUR at 1.15 = 115.01. The gain is the difference, 45.00:
+    // 40.00 on January's cash and 5.00 on February's. The balances count the
+    // same whether the rates name the finer euro or the one of their own day.
+    let finer = [
+        closing.clone(),
+        add_rate("period_average", "2026-02-28", "115", ["USD", "EUR@v1"]),
+        add_rate("spot_close", "2026-01-01", "110", ["USD", "EUR@v1"]),
+    ];
+    let of_their_day = [closing, average, historical];
+    for rates in [&finer, &of_their_day] {
+        let rates = rates.each_ref().map(String::as_str);
+        let (status, counted) = remeasure("FY2026-P02", "EUR", rates, &[]);
+        assert_eq!(status, 0, "{}", counted.render());
+        let figures = data(&counted);
+        assert_eq!(figures.get("verified"), Some(&Json::Bool(true)));
+        assert_eq!(text(figures, "pre_fx_net_income"), "115.01 USD");
+        assert_eq!(
+            text(figures, "delta_remeasurement_gain_credit"),
+            "45.00 USD"
+        );
+        assert_eq!(text(figures, "remeasured_net_income"), "160.01 USD");
+        let conversions = rows(figures, "unit_conversions");
+        assert_eq!(conversions.len(), 1, "{}", counted.render());
+        let conversion = &conversions[0];
+        assert_eq!(text(conversion, "from_unit"), "EUR@v0");
+        assert_eq!(text(conversion, "to_unit"), "EUR@v1");
+        assert_eq!(text(conversion, "factor"), "100");
+        assert_eq!(text(conversion, "law"), "ExactPowerOfTen");
+        assert_eq!(text(conversion, "effective_from"), "2026-02-01");
+        let legs = rows(figures.get("entry_proposal").unwrap(), "legs");
+        let planned: Vec<(&str, &str, &str)> = legs
+            .iter()
+            .map(|leg| (text(leg, "account"), text(leg, "side"), text(leg, "amount")))
+            .collect();
+        assert_eq!(
+            planned,
+            [
+                ("1990", "debit", "45.00 USD"),
+                ("7800", "credit", "45.00 USD")
+            ]
+        );
+    }
+    let rates = of_their_day.each_ref().map(String::as_str);
+
+    // A carried figure in the old euro is told which one the run is in.
+    let old_euro = ["--prior-re-source", "0.00 EUR@v0"];
+    let (status, refused) = remeasure("FY2026-P02", "EUR", rates, &old_euro);
+    assert_eq!(status, 2, "{}", refused.render());
+    assert!(
+        refused.render().contains("must be denominated in EUR@v1"),
+        "{}",
+        refused.render()
+    );
+
+    // The old euro cannot state February's sale to its last place.
+    let (status, refused) = remeasure("FY2026-P02", "EUR@v0", rates, &[]);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-214");
+    assert!(
+        text(data(&refused), "fix").contains("--record-unit EUR@v1"),
+        "{}",
+        refused.render()
+    );
+
+    // January's translation into euros is in January's euro: assets of 1100.00
+    // USD at 0.80. The finer one has to be asked for.
+    let into_euros = [
+        add_rate("period_close", "2026-01-31", "80", ["EUR", "USD"]),
+        add_rate("period_average", "2026-01-31", "85", ["EUR", "USD"]),
+        add_rate("spot_close", "2026-01-01", "90", ["EUR", "USD"]),
+    ];
+    for (reporting_unit, total_assets) in [("EUR", "880.00 EUR@v0"), ("EUR@v1", "880.0000 EUR@v1")]
+    {
+        let translated = ok(
+            &book,
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                reporting_unit,
+                "--closing-rate",
+                &into_euros[0],
+                "--average-rate",
+                &into_euros[1],
+                "--historical-rate",
+                &into_euros[2],
+                "--equity-date",
+                "3000=2026-01-01:current",
+            ],
+        );
+        assert_eq!(text(data(&translated), "total_assets"), total_assets);
+    }
+
+    // With a third version held in March, the one to ask for is the newest:
+    // the second could not state March's sale either.
+    ok(
+        &book,
+        &[
+            "unit",
+            "version",
+            "EUR",
+            "--scale",
+            "6",
+            "--effective-from",
+            "2026-03-01",
+            "--law",
+            "ExactPowerOfTen",
+            "--key",
+            "finest-euro",
+        ],
+    );
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let spot = add_rate("spot_close", "2026-03-10", "120", ["USD", "EUR"]);
+    post(
+        "march-sale",
+        "2026-03-10",
+        &spot,
+        r#"{"side":"debit","account":"1000","amount":"1.000001 EUR"},{"side":"credit","account":"4000","amount":"1.000001 EUR"}"#,
+    );
+    let closing = add_rate("period_close", "2026-03-31", "120", ["USD", "EUR"]);
+    let average = add_rate("period_average", "2026-03-31", "120", ["USD", "EUR"]);
+    let rates = [closing.as_str(), &average, rates[2]];
+    let (status, refused) = remeasure("FY2026-P03", "EUR@v0", rates, &[]);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-214");
+    assert!(
+        text(data(&refused), "fix").contains("--record-unit EUR@v2"),
+        "{}",
+        refused.render()
+    );
 }
 
 #[test]

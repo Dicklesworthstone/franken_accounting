@@ -19,8 +19,8 @@ use crate::notary;
 use super::{
     BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, ledger_text,
     parse_digest, registered_unit_code, registered_unit_spelling, render_amount,
-    render_scoped_trial_balance, render_trial_balance_with_conversions, units_at_known_at, usage,
-    write_new_output_file,
+    render_scoped_trial_balance, render_trial_balance_with_conversions, units_at_known_at,
+    units_named, usage, write_new_output_file,
 };
 
 /// The envelope's effective selector for a period selection (plan §4.8).
@@ -2130,8 +2130,8 @@ pub(super) fn parse_gl_window(
     known_at: Option<CommitSeq>,
     default_label: &str,
 ) -> Result<GlWindow, Fail> {
-    let units = parse_gl_units(args, book, capability, known_at)?;
     let (from, to) = report_dates(args)?.resolve(book, capability, known_at)?;
+    let units = parse_gl_units(args, book, capability, known_at, to)?;
     let label = args.flag("--label").unwrap_or(default_label).to_string();
     out.effective(format!("between:{from}..{to}"));
     Ok(GlWindow {
@@ -2206,11 +2206,14 @@ pub(crate) fn period_dates(
     Ok((period.start, DateDay(last)))
 }
 
+/// The native units a report through `last_day` covers, as [`units_named`]
+/// reads each `--unit`; the book's base unit when none is named.
 pub(crate) fn parse_gl_units(
     args: &Args,
     book: &impl ReadSource,
     capability: &Capability,
     known_at: Option<CommitSeq>,
+    last_day: DateDay,
 ) -> Result<Vec<u32>, Fail> {
     let unit_codes: Vec<&str> = args
         .flag_all("--unit")
@@ -2219,31 +2222,35 @@ pub(crate) fn parse_gl_units(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let units: Vec<u32> = if unit_codes.is_empty() {
-        vec![
+    if unit_codes.is_empty() {
+        return Ok(vec![
             book.read_scope(capability.holder(), capability)??
                 .spec_at(known_at)??
                 .ok_or(BookError::NoBook)?
                 .base_unit
                 .0,
-        ]
-    } else {
-        let historical = known_at.map(|seq| units_at_known_at(book.book(), seq));
-        let unit_registry = historical
-            .as_deref()
-            .unwrap_or(&book.book().context().units);
-        unit_codes
-            .into_iter()
-            .map(|code| {
-                unit_registry.lookup(code).map(|u| u.0).ok_or_else(|| {
-                    usage(
-                        format!("unknown unit `{code}`"),
-                        "pass a registered currency/unit code such as USD",
-                    )
-                })
-            })
-            .collect::<Result<_, Fail>>()?
-    };
+        ]);
+    }
+    let historical = known_at.map(|seq| units_at_known_at(book.book(), seq));
+    let unit_registry = historical
+        .as_deref()
+        .unwrap_or(&book.book().context().units);
+    let mut units = Vec::with_capacity(unit_codes.len());
+    for code in unit_codes {
+        let named = units_named(book.book(), unit_registry, code, last_day);
+        if named.is_empty() {
+            return Err(usage(
+                format!("unknown unit `{code}`"),
+                "pass a registered currency/unit code such as USD",
+            ));
+        }
+        // `EUR,EUR@v0` names the old euro twice and lists it once.
+        for unit in named {
+            if !units.contains(&unit.0) {
+                units.push(unit.0);
+            }
+        }
+    }
     Ok(units)
 }
 
@@ -2275,7 +2282,7 @@ pub(crate) fn general_ledger_presentation(
                     c.account_id
                 ))
             })?;
-            let unit_code = registered_unit_code(fa_money::UnitId(c.unit_id), units)?;
+            let unit = registered_unit_spelling(fa_money::UnitId(c.unit_id), units)?;
             let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(c.unit_id), m), units);
             let line_count = c
                 .line_end
@@ -2289,7 +2296,7 @@ pub(crate) fn general_ledger_presentation(
                     "type",
                     s(AccountType(acc.account_type).name().unwrap_or("unknown")),
                 ),
-                ("unit", s(unit_code)),
+                ("unit", s(unit)),
                 ("opening", s(fmt(c.opening)?)),
                 ("debits", s(fmt(c.debits)?)),
                 ("credits", s(fmt(c.credits)?)),
@@ -2314,12 +2321,12 @@ pub(crate) fn general_ledger_presentation(
                 .buckets()
                 .get(line.bucket_index as usize)
                 .ok_or_else(|| Fail::Internal("gl line bucket_index out of bounds".into()))?;
-            let unit_code = registered_unit_code(fa_money::UnitId(cell.unit_id), units)?;
+            let unit = registered_unit_spelling(fa_money::UnitId(cell.unit_id), units)?;
             let fmt =
                 |m: i128| render_amount(Amount::new(fa_money::UnitId(cell.unit_id), m), units);
             Ok(obj(vec![
                 ("account", s(&acc.code)),
-                ("unit", s(unit_code)),
+                ("unit", s(unit)),
                 ("entry_digest", s(hex(&line.entry_digest))),
                 ("leg_index", Json::Int(i128::from(line.leg_index))),
                 ("recorded_at", Json::Int(i128::from(line.recorded_seq))),
@@ -2422,7 +2429,7 @@ pub(crate) fn roll_forward_presentation(
                         .name()
                         .unwrap_or("unknown")),
                 ),
-                ("unit", s(registered_unit_code(unit, units)?)),
+                ("unit", s(registered_unit_spelling(unit, units)?)),
                 ("opening", s(render(row.opening)?)),
                 ("activity", Json::Arr(activity)),
                 ("net_change", s(render(row.net_change)?)),

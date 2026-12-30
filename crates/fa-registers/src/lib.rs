@@ -2270,9 +2270,9 @@ impl TrialBalance {
     }
 }
 
-/// A lossless precision-version scale conversion applied when folding a trial
-/// balance that spans multiple precision versions of the same unit (plan §4.4,
-/// `FA-INV-02.unit-version`, bead `fa-thp`).
+/// A lossless precision-version scale conversion applied when a figure spans
+/// multiple precision versions of the same unit, as a trial balance or a
+/// remeasurement can (plan §4.4, `FA-INV-02.unit-version`, bead `fa-thp`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitVersionConversion {
     pub from_unit: fa_money::UnitId,
@@ -2286,6 +2286,48 @@ pub struct UnitVersionConversion {
     pub law: &'static str,
     pub effective_from: DateDay,
     pub control_entry: VId,
+}
+
+impl UnitVersionConversion {
+    /// The journaled conversion of amounts in `from` into `to`, a later
+    /// precision version of the same unit.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::Overflow`] when no journaled cutover leads from `from`
+    /// up to `to`, or when the factor does not fit an `i128`.
+    pub fn between(
+        evolution: &fa_journal::UnitEvolutionState,
+        from: fa_money::UnitId,
+        to: fa_money::UnitId,
+    ) -> Result<Self, RegisterError> {
+        let unit = |id: fa_money::UnitId| {
+            evolution
+                .units
+                .get(id)
+                .ok_or_else(|| KernelError::Corrupt(format!("missing unit id {}", id.0)))
+        };
+        let (from_unit, to_unit) = (unit(from)?, unit(to)?);
+        let (factor, steps) = evolution
+            .scale_chain(from, to)
+            .ok_or(RegisterError::Overflow)?;
+        let (Some(first_step), Some(last_step)) = (steps.first(), steps.last()) else {
+            return Err(KernelError::Corrupt("non-trivial scale chain had no steps".into()).into());
+        };
+        Ok(Self {
+            from_unit: from,
+            from_code: from_unit.code.clone(),
+            from_version: from_unit.version,
+            from_scale: from_unit.scale,
+            to_unit: to,
+            to_version: to_unit.version,
+            to_scale: to_unit.scale,
+            factor,
+            law: last_step.law.name(),
+            effective_from: first_step.effective_from,
+            control_entry: last_step.control_entry,
+        })
+    }
 }
 
 /// Fold trial-balance rows that span multiple precision versions of the same
@@ -2335,39 +2377,13 @@ pub fn consolidate_trial_balance_unit_versions(
         else {
             continue;
         };
-        let target_unit = evolution.units.get(target_id).ok_or_else(|| {
-            KernelError::Corrupt(format!("missing target unit id {}", target_id.0))
-        })?;
         for from_id in members {
             if from_id == target_id {
                 continue;
             }
-            let from_unit = evolution.units.get(from_id).ok_or_else(|| {
-                KernelError::Corrupt(format!("missing source unit id {}", from_id.0))
-            })?;
-            let (factor, steps) = evolution
-                .scale_chain(from_id, target_id)
-                .ok_or(RegisterError::Overflow)?;
-            let first_step = steps.first().ok_or_else(|| {
-                KernelError::Corrupt("non-trivial scale chain had no steps".into())
-            })?;
-            let last_step = steps.last().ok_or_else(|| {
-                KernelError::Corrupt("non-trivial scale chain had no steps".into())
-            })?;
-            mapping.insert(from_id.0, (target_id.0, factor));
-            conversions.push(UnitVersionConversion {
-                from_unit: from_id,
-                from_code: from_unit.code.clone(),
-                from_version: from_unit.version,
-                from_scale: from_unit.scale,
-                to_unit: target_id,
-                to_version: target_unit.version,
-                to_scale: target_unit.scale,
-                factor,
-                law: last_step.law.name(),
-                effective_from: first_step.effective_from,
-                control_entry: last_step.control_entry,
-            });
+            let conversion = UnitVersionConversion::between(evolution, from_id, target_id)?;
+            mapping.insert(from_id.0, (target_id.0, conversion.factor));
+            conversions.push(conversion);
         }
     }
 

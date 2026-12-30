@@ -22,8 +22,8 @@ use fgdb_types::{CommitSeq, VId};
 use crate::args::Args;
 use crate::authority::{MemberAccess, MemberGrant};
 use crate::cli::{
-    Ctx, Fail, Files, admit_whole_book_read, known_at_selection, parse_json, parse_vid, usage,
-    write_new_output_file,
+    Ctx, Fail, Files, admit_whole_book_read, known_at_selection, parse_json, parse_vid, shell_word,
+    usage, write_new_output_file,
 };
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
@@ -1933,19 +1933,6 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 const LOCATIONS: &str = "<locations.json>";
 const CERTIFICATE_FILE: &str = "<certificate-file>";
 const RANGE_CERTIFICATE_FILE: &str = "<range-certificate-file>";
-
-/// `value` as one shell word: as it is when it is plainly safe, else quoted.
-fn shell_word(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:+@".contains(&byte))
-    {
-        value.to_string()
-    } else {
-        crate::cli::quoted_argument(value)
-    }
-}
 
 /// Who runs the command and what they were granted, as given.
 fn author_flags(args: &Args) -> String {

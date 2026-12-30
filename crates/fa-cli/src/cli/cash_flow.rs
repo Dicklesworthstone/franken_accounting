@@ -18,8 +18,8 @@ use crate::notary;
 use super::statement::{expand_statement_selector, reported_range};
 use super::{
     Ctx, Fail, Files, GlWindow, Out, ReadSource, admit_direct_certification, admit_whole_book_read,
-    hex, known_at_read_flag, parse_gl_units, parse_gl_window, period_dates, registered_unit_code,
-    render_amount, usage, write_new_output_file,
+    hex, known_at_read_flag, parse_gl_units, parse_gl_window, period_dates,
+    registered_unit_spelling, render_amount, usage, write_new_output_file,
 };
 
 fn parse_digest32(text: &str, what: &str) -> Result<[u8; 32], Fail> {
@@ -1238,7 +1238,7 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
             days.ok_or_else(|| Fail::Internal(format!("`{selector}` resolved to no period")))?;
         out.effective(format!("between:{from}..{to}"));
         GlWindow {
-            units: parse_gl_units(args, &book, &capability, known_at)?,
+            units: parse_gl_units(args, &book, &capability, known_at, to)?,
             from,
             to,
             label: args
@@ -1327,7 +1327,7 @@ pub(crate) fn render_equity_roll_forward(
         let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(u.unit_id), m), units);
         human.push_str(&format!(
             "\n  {}: opening as reported {} + prior-period adjustments {} = opening as adjusted {}; + net income {} + issuances {} + distributions {} + other {} = closing {}",
-            registered_unit_code(fa_money::UnitId(u.unit_id), units)?,
+            registered_unit_spelling(fa_money::UnitId(u.unit_id), units)?,
             fmt(u.opening_total_equity)?,
             fmt(u.prior_period_adjustments)?,
             fmt(u.opening_equity_as_adjusted)?,
@@ -1340,7 +1340,10 @@ pub(crate) fn render_equity_roll_forward(
         unit_rows.push(obj(vec![
             (
                 "unit",
-                s(registered_unit_code(fa_money::UnitId(u.unit_id), units)?),
+                s(registered_unit_spelling(
+                    fa_money::UnitId(u.unit_id),
+                    units,
+                )?),
             ),
             (
                 "opening_contributed_equity",
@@ -1483,7 +1486,7 @@ pub(crate) fn equity_diff_presentation(
     let mut unit_rows = Vec::with_capacity(report.units().len());
     for unit in report.units() {
         let id = fa_money::UnitId(unit.unit_id);
-        let code = registered_unit_code(id, units)?;
+        let code = registered_unit_spelling(id, units)?;
         human.push_str(&format!("\n  {code}: before | after | delta"));
         let mut lines = Vec::with_capacity(unit.lines.len());
         for line in &unit.lines {

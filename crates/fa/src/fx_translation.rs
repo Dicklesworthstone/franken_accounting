@@ -130,6 +130,9 @@ pub struct FxRemeasurementOutcome {
     pub known_at: CommitSeq,
     pub entity: Option<String>,
     pub run: RemeasurementRunResult,
+    /// The earlier precision versions of the record unit that balances were
+    /// read in, and how each was lifted to it. Empty when there were none.
+    pub unit_conversions: Vec<fa_registers::UnitVersionConversion>,
     pub closing_rate_document: Oid,
     pub average_rate_document: Oid,
     pub historical_rate_documents: Vec<Oid>,
@@ -228,32 +231,81 @@ fn accumulate_functional_activity(
     Ok(totals)
 }
 
+/// What each account holds in `unit`. A balance in an earlier precision
+/// version of `unit` counts at its journaled scale conversion, which is added
+/// to `conversions`, as in a trial balance. One in a later version cannot be
+/// stated in `unit`, and is refused rather than left out (plan §4.4).
 fn accumulate_entity_balances(
     cells: &[fa_registers::entity::EntityBalance],
     entity: Option<&str>,
     unit: UnitId,
-) -> Result<BTreeMap<VId, (i128, i128)>, Refusal> {
-    let mut totals: BTreeMap<VId, (i128, i128)> = BTreeMap::new();
-    for cell in cells {
-        if cell.unit_id != unit.0 {
-            continue;
-        }
-        if let Some(selected) = entity
-            && cell.entity.as_deref() != Some(selected)
-        {
-            continue;
-        }
-        let slot = totals.entry(cell.account).or_insert((0, 0));
-        slot.0 = slot
-            .0
-            .checked_add(cell.debits)
-            .ok_or_else(|| overflow_refusal("entity debit total"))?;
-        slot.1 = slot
-            .1
-            .checked_add(cell.credits)
-            .ok_or_else(|| overflow_refusal("entity credit total"))?;
+    evolution: &fa_journal::UnitEvolutionState,
+    conversions: &mut BTreeMap<UnitId, fa_registers::UnitVersionConversion>,
+) -> Outcome<BTreeMap<VId, (i128, i128)>> {
+    let version = |id: UnitId| evolution.units.get(id).map(|unit| unit.version);
+    let counted: Vec<_> = cells
+        .iter()
+        .filter(|cell| evolution.units.same_family(UnitId(cell.unit_id), unit))
+        .filter(|cell| entity.is_none_or(|selected| cell.entity.as_deref() == Some(selected)))
+        .collect();
+    // The newest version held is the one that can state them all.
+    let newest = counted
+        .iter()
+        .map(|cell| UnitId(cell.unit_id))
+        .max_by_key(|held| version(*held));
+    if let Some(held) = newest.filter(|held| version(*held) > version(unit)) {
+        return Ok(Err(newer_version_refusal(&evolution.units, held, unit)));
     }
-    Ok(totals)
+    let mut totals: BTreeMap<VId, (i128, i128)> = BTreeMap::new();
+    for cell in counted {
+        let held = UnitId(cell.unit_id);
+        let factor = if held == unit {
+            1
+        } else if let Some(known) = conversions.get(&held) {
+            known.factor
+        } else {
+            let conversion = fa_registers::UnitVersionConversion::between(evolution, held, unit)?;
+            let factor = conversion.factor;
+            conversions.insert(held, conversion);
+            factor
+        };
+        let slot = totals.entry(cell.account).or_insert((0, 0));
+        for (total, amount, what) in [
+            (&mut slot.0, cell.debits, "entity debit total"),
+            (&mut slot.1, cell.credits, "entity credit total"),
+        ] {
+            let Some(sum) = amount
+                .checked_mul(factor)
+                .and_then(|lifted| total.checked_add(lifted))
+            else {
+                return Ok(Err(overflow_refusal(what)));
+            };
+            *total = sum;
+        }
+    }
+    Ok(Ok(totals))
+}
+
+/// The refusal of a remeasurement stated in `unit` while the book holds
+/// balances in later precision versions of it, the newest being `held`.
+fn newer_version_refusal(units: &fa_money::UnitRegistry, held: UnitId, unit: UnitId) -> Refusal {
+    let spelled = |id: UnitId| {
+        units.get(id).map_or_else(
+            || format!("unit {}", id.0),
+            |unit| format!("{}@v{}", unit.code, unit.version),
+        )
+    };
+    let (held, unit) = (spelled(held), spelled(unit));
+    Refusal::new(
+        code::UNIT_SUPERSEDED,
+        exit::REFUSAL,
+        format!(
+            "the book holds balances in {held} by the end of the period, and {unit} is too coarse to state them"
+        ),
+        "plan §4.4 (a balance over several precision versions of a unit is stated in the latest); §12.4",
+        format!("remeasure with --record-unit {held}"),
+    )
+    .at("record_unit", unit)
 }
 
 fn resolve_entity(
@@ -882,6 +934,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     plan_spec.disposal_gain_loss_account,
                     &closing_doc,
                     dims,
+                    &self.context().units,
                 ) {
                     Ok(proposal) => proposal,
                     Err(refusal) => return Ok(Err(refusal)),
@@ -1093,11 +1146,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )?;
 
             let functional_unit = spec.base_unit;
+            let evolution =
+                fa_journal::read_unit_evolution_at(db, book.book_id, &book.units, selected)?;
+            let mut conversions = BTreeMap::new();
             let stock_totals = match accumulate_entity_balances(
                 &stock.cells,
                 entity.as_deref(),
                 request.record_unit,
-            ) {
+                &evolution,
+                &mut conversions,
+            )? {
                 Ok(map) => map,
                 Err(refusal) => return Ok(Err(refusal)),
             };
@@ -1105,7 +1163,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 &activity.cells,
                 entity.as_deref(),
                 request.record_unit,
-            ) {
+                &evolution,
+                &mut conversions,
+            )? {
                 Ok(map) => map,
                 Err(refusal) => return Ok(Err(refusal)),
             };
@@ -1284,10 +1344,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 }
             }
 
-            Ok(Ok((period, period_end, entity, run)))
+            let unit_conversions: Vec<_> = conversions.into_values().collect();
+            Ok(Ok((period, period_end, entity, run, unit_conversions)))
         })?;
 
-        let (period, period_end, entity, run) = match computed {
+        let (period, period_end, entity, run, unit_conversions) = match computed {
             Ok(parts) => parts,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1347,6 +1408,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 &average_doc,
                 &historical_docs,
                 dims,
+                &self.context().units,
             ) {
                 Ok(proposal) => proposal,
                 Err(refusal) => return Ok(Err(refusal)),
@@ -1369,6 +1431,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             known_at: selected,
             entity,
             run,
+            unit_conversions,
             closing_rate_document: request.closing_rate_document,
             average_rate_document: request.average_rate_document,
             historical_rate_documents: request.historical_rate_documents.clone(),

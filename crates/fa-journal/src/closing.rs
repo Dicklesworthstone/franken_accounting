@@ -377,9 +377,7 @@ fn map_refusal<V: Vfs + Clone>(
         .filter(|row| AccountType(row.account_type) == AccountType::EQUITY)
         .collect();
     let accepts = |to: UnitPolicy, from: UnitPolicy| match (to, from) {
-        (UnitPolicy::Single(to), UnitPolicy::Single(from)) => {
-            same_unit_family(&book.units, to, from)
-        }
+        (UnitPolicy::Single(to), UnitPolicy::Single(from)) => book.units.same_family(to, from),
         (to, _) => !matches!(to, UnitPolicy::Single(_)),
     };
     // Where every other account in the same unit closes to, or else the only
@@ -847,14 +845,6 @@ fn closing_entity(
     }
 }
 
-fn same_unit_family(units: &fa_money::UnitRegistry, a: UnitId, b: UnitId) -> bool {
-    a == b
-        || matches!(
-            (units.get(a), units.get(b)),
-            (Some(ua), Some(ub)) if ua.code == ub.code && ua.kind == ub.kind
-        )
-}
-
 fn route_account<'a>(
     chart: &'a ChartSnapshot,
     units: &fa_money::UnitRegistry,
@@ -882,7 +872,7 @@ fn route_account<'a>(
         ));
     }
     if unit.is_some_and(|unit| {
-        matches!(row.unit_policy, UnitPolicy::Single(fixed) if !same_unit_family(units, fixed, unit))
+        matches!(row.unit_policy, UnitPolicy::Single(fixed) if !units.same_family(fixed, unit))
     }) {
         return Err(unsupported(
             "a closing route account does not accept the source currency",
@@ -1488,7 +1478,7 @@ fn observe<V: Vfs + Clone>(
         let foreign_route = routes.routes.iter().any(|(account, destination)| {
             [account, destination].into_iter().any(|vid| {
                 chart.accounts().get(vid).is_some_and(|row| {
-                    matches!(row.unit_policy, UnitPolicy::Single(unit) if !same_unit_family(&book.units, unit, spec.base_unit))
+                    matches!(row.unit_policy, UnitPolicy::Single(unit) if !book.units.same_family(unit, spec.base_unit))
                 })
             })
         });
@@ -1499,7 +1489,7 @@ fn observe<V: Vfs + Clone>(
                         .accounts()
                         .get(&leg.account_ref)
                         .is_some_and(|row| AccountType(row.account_type).is_flow())
-                        && (!same_unit_family(&book.units, leg.amount.unit, spec.base_unit)
+                        && (!book.units.same_family(leg.amount.unit, spec.base_unit)
                             || leg.base_amount.is_some())
                 })
             })
@@ -1673,7 +1663,7 @@ fn observe<V: Vfs + Clone>(
                 continue;
             }
             if !valued
-                && (!same_unit_family(&book.units, leg.amount.unit, spec.base_unit)
+                && (!book.units.same_family(leg.amount.unit, spec.base_unit)
                     || leg.base_amount.is_some())
             {
                 return Ok(Err(unsupported(
@@ -1699,8 +1689,7 @@ fn observe<V: Vfs + Clone>(
                 {
                     Some(base.mantissa)
                 }
-                None if (!valued
-                    && same_unit_family(&book.units, leg.amount.unit, spec.base_unit))
+                None if (!valued && book.units.same_family(leg.amount.unit, spec.base_unit))
                     || leg.amount.unit == spec.base_unit =>
                 {
                     Some(leg.amount.mantissa)

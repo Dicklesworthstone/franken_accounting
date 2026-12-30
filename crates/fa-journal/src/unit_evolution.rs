@@ -178,6 +178,33 @@ pub fn active_unit_for_code_on(
     Some(current)
 }
 
+/// The versions of `code` that entries effective through `last_day` can be
+/// in, oldest first: version 0 and every successor whose cutover has come by
+/// then. No entry of any class is in a version on a day before it began
+/// (`check_unit_begun_with`), so none is left out. Only versions `units`
+/// holds count, so a table read at an earlier recorded sequence gives the
+/// versions of that time. Empty for an unknown code and for a spelling that
+/// pins a version.
+#[must_use]
+pub fn unit_versions_through(
+    units: &UnitRegistry,
+    cutovers: &BTreeMap<UnitId, UnitVersionCutoverRecord>,
+    code: &str,
+    last_day: DateDay,
+) -> Vec<UnitId> {
+    let mut versions = Vec::new();
+    let mut next = units.lookup(&format!("{code}@v0"));
+    while let Some(unit) = next {
+        versions.push(unit);
+        next = cutovers
+            .get(&unit)
+            .filter(|cut| cut.effective_from <= last_day)
+            .map(|cut| cut.successor_unit_id)
+            .filter(|unit| units.get(*unit).is_some());
+    }
+    versions
+}
+
 /// Parse an exact decimal amount string (`"100.00 USD"` or `"100.00 USD@v0"`)
 /// using the unit version active on `effective_date` when the unit token omits
 /// an explicit `@v<N>` suffix (plan §4.4, `FA-INV-02.unit-version`, `fa-thp`).
@@ -275,9 +302,9 @@ fn unit_ref_matches_code(unit_ref: &str, code: &str) -> bool {
 /// 6. `active_recurring_template` — an uncancelled recurring schedule active on/after `effective_from` uses `unit_code`;
 /// 7. `active_canon_rule` — an activated Canon rule in force at/after `effective_from` references `unit_code`.
 ///
-/// (`ReversalSchedule` emits `EntryClass::REVERSAL`, which is exempt from the
-/// precision-cutover guard at `post/accounts.rs` because reversals mirror their
-/// target entry's exact `UnitId`.)
+/// (`ReversalSchedule` emits `EntryClass::REVERSAL`, which `post/accounts.rs`
+/// admits in a superseded version because reversals mirror their target
+/// entry's exact `UnitId`.)
 #[allow(clippy::too_many_arguments)]
 fn inspect_unit_cutover_blockers_with(
     book: &BookContext,
@@ -1559,16 +1586,86 @@ fn decode_unit_control_spec(
     Ok((spec, cut))
 }
 
+/// Refuse a precision version on a day before it began: `effective_date <
+/// cut.effective_from` of the version's own cutover. This binds every class,
+/// so no balance through an earlier day can hold the newer version. Zero
+/// reads for version 0, one Unit vertex (`{code}@v{version}`) for the others.
+///
+/// `dictated` is an entry that must keep its source entry's unit (a Reversal,
+/// a Resolution, a year-end Closing): for that one only another date helps.
+pub(crate) fn check_unit_begun_with(
+    book: &BookContext,
+    unit_id: UnitId,
+    leg_index: usize,
+    effective_date: DateDay,
+    dictated: bool,
+    mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Result<Option<Refusal>, KernelError> {
+    let Some(unit) = book.units.get(unit_id).filter(|unit| unit.version > 0) else {
+        return Ok(None);
+    };
+    let spelling = format!("{}@v{}", unit.code, unit.version);
+    let Some(row) = read_vertex(unit_vid(book.book_id, &spelling))? else {
+        return Err(corrupt(format!(
+            "registered unit {spelling} vertex is absent"
+        )));
+    };
+    let (_, cut) = decode_unit_control_spec(&spelling, &row, &mut read_vertex)?;
+    let begins = cut.effective_from;
+    if effective_date >= begins {
+        return Ok(None);
+    }
+    let predecessor = format!("{}@v{}", unit.code, unit.version.saturating_sub(1));
+    let message = format!(
+        "leg {leg_index}: unit `{spelling}` (scale {}) is effective from {begins} and cannot be posted on {effective_date}",
+        unit.scale
+    );
+    let (message, instead) = if dictated {
+        (
+            format!("{message}; this entry keeps the unit of the entry it answers"),
+            String::new(),
+        )
+    } else {
+        (
+            format!(
+                "{message}; use `{predecessor}` (scale {}) for dates before {begins}",
+                cut.previous_scale
+            ),
+            format!("post using `{predecessor}` for dates before {begins} or "),
+        )
+    };
+    let refusal = Refusal::new(
+        code::UNIT_SUPERSEDED,
+        exit::REFUSAL,
+        message,
+        "plan §4.4; FA-INV-02.unit-version (a precision version is valid only on or after its journaled effective_from cutover)",
+        format!(
+            "run fa unit list --json to inspect active unit versions and cutovers, then {instead}choose an effective date on or after {begins}"
+        ),
+    )
+    .at("leg", leg_index)
+    .at("unit", spelling);
+    let refusal = if dictated {
+        refusal.or_field_change("effective", vec![begins.to_string()])
+    } else {
+        refusal
+            .at("predecessor", predecessor.clone())
+            .or_field_change(format!("legs[{leg_index}].unit"), vec![predecessor])
+    };
+    Ok(Some(
+        refusal
+            .at("effective_from", begins.to_string())
+            .because(Why::Law("FA-INV-02.unit-version".to_string())),
+    ))
+}
+
 /// O(1) point-read cutover guard on the hot posting path (`post/accounts.rs`).
 ///
 /// 1. Forward check: witnesses `unit_vid(book_id, "{code}@v{version + 1}")`
 ///    inside the posting `WriteTxn`. When present and `effective_date >=
 ///    cut.effective_from`, refuses with `FA-REF-214 UNIT_SUPERSEDED` naming
 ///    the successor version.
-/// 2. Backward check (only when `unit.version > 0`; zero extra reads for v0):
-///    witnesses `unit_vid(book_id, "{code}@v{version}")` and refuses if
-///    `effective_date < cut.effective_from`, preventing a newer precision
-///    version from leaking into dates before its effective cutover.
+/// 2. Backward check: [`check_unit_begun_with`].
 pub(crate) fn check_unit_cutover_with(
     book: &BookContext,
     unit_id: UnitId,
@@ -1582,43 +1679,16 @@ pub(crate) fn check_unit_cutover_with(
     let cur_spelling = format!("{}@v{}", unit.code, unit.version);
 
     // 1. Refuse a newer version posted strictly before its cutover date.
-    if unit.version > 0 {
-        let cur_vid = unit_vid(book.book_id, &cur_spelling);
-        let Some(cur_row) = read_vertex(cur_vid)? else {
-            return Err(corrupt(format!(
-                "registered unit {cur_spelling} vertex is absent"
-            )));
-        };
-        let (_, cut) = decode_unit_control_spec(&cur_spelling, &cur_row, &mut read_vertex)?;
-        if effective_date < cut.effective_from {
-            let prev_version = unit.version.saturating_sub(1);
-            let prev_spelling = format!("{}@v{prev_version}", unit.code);
-            return Ok(Some(
-                Refusal::new(
-                    code::UNIT_SUPERSEDED,
-                    exit::REFUSAL,
-                    format!(
-                        "leg {leg_index}: unit `{cur_spelling}` (scale {}) is effective from {} and cannot be posted on {}; use `{prev_spelling}` (scale {}) for dates before {}",
-                        unit.scale,
-                        cut.effective_from,
-                        effective_date,
-                        cut.previous_scale,
-                        cut.effective_from
-                    ),
-                    "plan §4.4; FA-INV-02.unit-version (a precision version is valid only on or after its journaled effective_from cutover)",
-                    format!(
-                        "run fa unit list --json to inspect active unit versions and cutovers, then post using `{prev_spelling}` for dates before {} or choose an effective date on or after {}",
-                        cut.effective_from, cut.effective_from
-                    ),
-                )
-                .at("leg", leg_index)
-                .at("unit", cur_spelling)
-                .at("predecessor", prev_spelling.clone())
-                .at("effective_from", cut.effective_from.to_string())
-                .because(Why::Law("FA-INV-02.unit-version".to_string()))
-                .or_field_change(format!("legs[{leg_index}].unit"), vec![prev_spelling]),
-            ));
-        }
+    let early = check_unit_begun_with(
+        book,
+        unit_id,
+        leg_index,
+        effective_date,
+        false,
+        &mut read_vertex,
+    )?;
+    if early.is_some() {
+        return Ok(early);
     }
 
     // 2. Refuse a superseded version posted on or after its successor's cutover date.
@@ -2976,6 +3046,22 @@ mod tests {
             state.active_unit_for_code_on("XAU", cutover_day),
             Some(xau_v1)
         );
+        // A list through a day before the cutover can hold version 0 only, one
+        // through the cutover day or later both. A spelling that pins a
+        // version is not a code.
+        let through = |code: &str, day: &str| {
+            unit_versions_through(
+                &state.units,
+                &state.cutovers,
+                code,
+                DateDay::parse(day).unwrap(),
+            )
+        };
+        assert_eq!(through("XAU", "2026-03-31"), [xau_v0]);
+        assert_eq!(through("XAU", "2026-04-01"), [xau_v0, xau_v1]);
+        assert_eq!(through("XAU", "2026-12-31"), [xau_v0, xau_v1]);
+        assert!(through("XAU@v0", "2026-12-31").is_empty());
+        assert!(through("XPT", "2026-12-31").is_empty());
         assert_eq!(
             state
                 .parse_amount_on("100.00 XAU", DateDay::parse("2026-03-31").unwrap())
@@ -3017,6 +3103,12 @@ mod tests {
         assert!(state_before.units.lookup("XAG").is_none());
         assert!(state_before.units.lookup("XAU@v1").is_none());
         assert!(state_before.cutovers.is_empty());
+        // The unit table of that time beside today's cutovers names no version
+        // that was not registered yet.
+        assert_eq!(
+            unit_versions_through(&state_before.units, &state.cutovers, "XAU", cutover_day),
+            [xau_v0]
+        );
 
         // 6. Posting XAU@v0 on/after 2026-04-01 is refused with FA-REF-214 and zero writes.
         let before_refusal = h.db.frontier().unwrap();

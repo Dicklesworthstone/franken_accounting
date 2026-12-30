@@ -362,11 +362,10 @@ fn parse_rate(doc: &Json, book: &Book) -> Result<FxRateDocument, Fail> {
         }
     };
     // An amount in a bare currency code means the version in force on its day,
-    // so that day's rate has to mean the same one. The base unit is the book's
-    // own, which has one version, or the currency a report is translated into,
-    // which `--reporting-unit` names by its newest version.
+    // so that day's rate has to mean the same one.
     let base = string("base_unit")?;
     let quote = string("quote_unit")?;
+    let base_unit = resolve_unit_on(book, base, as_of).ok_or_else(|| unknown(base))?;
     let quote_unit = resolve_unit_on(book, quote, as_of).ok_or_else(|| unknown(quote))?;
     // A price of shares, hours or goods is not an exchange rate: an entry
     // that moves them values its money and leaves them without a value
@@ -381,11 +380,7 @@ fn parse_rate(doc: &Json, book: &Book) -> Result<FxRateDocument, Fail> {
     }
     Ok(FxRateDocument::new(
         FxRateTerms {
-            base_unit: book
-                .context()
-                .units
-                .lookup(base)
-                .ok_or_else(|| unknown(base))?,
+            base_unit,
             quote_unit,
             rate_num: rational_term("rate_num")?,
             rate_den: rational_term("rate_den")?,

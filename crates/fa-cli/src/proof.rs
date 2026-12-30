@@ -11,7 +11,7 @@ use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Files, Out, hex, usage};
+use crate::cli::{Ctx, Fail, Files, Out, hex, shell_word, usage};
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa proof signed-checkpoint|checkpoint|state|inclusion|consistency|suffix|prefix|access-log|balance|evidence-disclosure --state <oid|latest> [--out <new-file>] --json";
@@ -356,7 +356,32 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "balance" => {
             let code = account.ok_or_else(|| usage("--account is required", EXAMPLE))?;
             let unit_code = unit.ok_or_else(|| usage("--unit is required", EXAMPLE))?;
-            let unit = resolve_proof_unit(&book, &capability, state, unit_code, cutoff)?;
+            let unit = resolve_proof_unit(
+                &mut book,
+                &capability,
+                state,
+                code,
+                unit_code,
+                cutoff,
+                |versions| {
+                    let mut rest = String::new();
+                    for flag in ["--as-of", "--state"] {
+                        if let Some(value) = args.flag(flag) {
+                            rest.push_str(&format!(" {flag} {}", shell_word(value)));
+                        }
+                    }
+                    let proofs: Vec<String> = versions
+                        .iter()
+                        .map(|version| {
+                            format!(
+                                "`fa proof balance --account {} --unit {version}{rest}`",
+                                shell_word(code)
+                            )
+                        })
+                        .collect();
+                    format!("one proof for each version: {}", proofs.join(", then "))
+                },
+            )?;
             ProofKind::Balance {
                 account: account_vid(book.context().book_id, code),
                 unit,
@@ -841,41 +866,81 @@ pub(crate) fn bundle_scope_args<'a>(
     })
 }
 
-/// Resolve a unit code for a balance proof or bundle balance request against
-/// the selected checkpoint's historical unit table (when `--state` names a
-/// recorded checkpoint) and effective cutoff date (when supplied).
+fn unregistered_unit(unit_code: &str) -> Fail {
+    usage(
+        format!("unit {unit_code} is not registered in this book"),
+        "use an exact unit code from this book's canonical registry",
+    )
+}
+
+/// The unit of a balance proof or of a bundle's balance, from the units and
+/// the postings of the selected checkpoint, the latest one when `state` names
+/// none. A proof covers one precision version. A code written alone is the
+/// version the account has postings in through the cutoff day; with postings
+/// in several, a proof of any one would leave the others out unsaid, so the
+/// caller has to name it, and `instead` says how from the versions' names. An
+/// account without postings gets the version in force on the cutoff day.
 fn resolve_proof_unit(
-    book: &Book,
+    book: &mut Book,
     capability: &Capability,
     state: Option<Oid>,
+    account_code: &str,
     unit_code: &str,
     effective_through: Option<DateDay>,
+    instead: impl Fn(&[String]) -> String,
 ) -> Result<fa_money::UnitId, Fail> {
-    let hist_units = state
-        .and_then(|oid| {
-            book.checkpoints(capability)
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|states| states.into_iter().find(|stored| stored.oid == oid))
-                .map(|stored| crate::cli::units_at_known_at(book, stored.state.through_seq))
-        })
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed(&book.context().units));
-    let resolved = match effective_through {
-        Some(day) if !unit_code.contains("@v") => fa_journal::active_unit_for_code_on(
-            hist_units.as_ref(),
-            book.unit_cutovers(),
-            unit_code,
-            day,
-        )
-        .or_else(|| hist_units.lookup(unit_code)),
-        _ => hist_units.lookup(unit_code),
+    // Only a precision change makes the selected checkpoint's units differ
+    // from the head's. A missing state is the export's own refusal.
+    let through_seq = if book.unit_cutovers().is_empty() {
+        None
+    } else {
+        book.checkpoints(capability)??
+            .into_iter()
+            .find(|stored| state.is_none_or(|oid| stored.oid == oid))
+            .map(|stored| stored.state.through_seq)
     };
-    resolved.ok_or_else(|| {
-        usage(
-            format!("unit {unit_code} is not registered in this book"),
-            "use an exact unit code from this book's canonical registry",
-        )
-    })
+    let units = through_seq.map_or_else(
+        || book.context().units.clone(),
+        |seq| crate::cli::units_at_known_at(book, seq).into_owned(),
+    );
+    let last_day = effective_through.unwrap_or(DateDay(i32::MAX));
+    let versions = crate::cli::units_named(book, &units, unit_code, last_day);
+    let Some(in_force) = versions.last().copied() else {
+        return Err(unregistered_unit(unit_code));
+    };
+    if versions.len() == 1 {
+        return Ok(in_force);
+    }
+    let account = account_vid(book.context().book_id, account_code);
+    book.prepare_report_history(capability.holder(), capability, through_seq)??;
+    let balances = book.balance_as_of(capability, last_day, through_seq)??;
+    let held: Vec<fa_money::UnitId> = versions
+        .into_iter()
+        .filter(|unit| {
+            balances.rows.iter().any(|row| {
+                row.account == account
+                    && row.unit_id == unit.0
+                    && (row.debits != 0 || row.credits != 0)
+            })
+        })
+        .collect();
+    match held.as_slice() {
+        [] => Ok(in_force),
+        [unit] => Ok(*unit),
+        several => {
+            let names = several
+                .iter()
+                .map(|unit| crate::cli::registered_unit_spelling(*unit, &units))
+                .collect::<Result<Vec<_>, Fail>>()?;
+            Err(usage(
+                format!(
+                    "account {account_code} has postings in {}, and a balance proof covers one precision version",
+                    names.join(" and ")
+                ),
+                instead(&names),
+            ))
+        }
+    }
 }
 
 /// The bundle request over `book`: its scope, each `--balance
@@ -883,7 +948,7 @@ fn resolve_proof_unit(
 pub(crate) fn bundle_request(
     scope: &BundleScopeArgs<'_>,
     args: &Args,
-    book: &Book,
+    book: &mut Book,
     capability: &Capability,
     example: &str,
 ) -> Result<fa::BundleRequest, Fail> {
@@ -925,13 +990,46 @@ pub(crate) fn bundle_request(
         if parts.next().is_some() || code.is_empty() {
             return Err(malformed());
         }
-        let unit = resolve_proof_unit(
-            book,
-            capability,
-            scope.state,
-            unit_code,
-            effective_through.map(DateDay),
-        )?;
+        // A totals-only proof sums a currency's versions, at the finest scale,
+        // under the code alone. There is no version to choose.
+        let unit = if args.switch("--totals-only") {
+            let day = DateDay(effective_through.unwrap_or(i32::MAX));
+            if let Some((currency, _)) = unit_code.split_once("@v") {
+                let balance = shell_word(&format!("{code}:{currency}:{day}"));
+                return Err(usage(
+                    format!(
+                        "a totals-only proof covers every precision version of {currency} at once"
+                    ),
+                    format!("write the code alone: --balance {balance}"),
+                ));
+            }
+            crate::cli::resolve_unit_on(book, unit_code, day)
+                .ok_or_else(|| unregistered_unit(unit_code))?
+        } else {
+            resolve_proof_unit(
+                book,
+                capability,
+                scope.state,
+                code,
+                unit_code,
+                effective_through.map(DateDay),
+                |versions| {
+                    let day = effective_through
+                        .map(|day| format!(":{}", DateDay(day)))
+                        .unwrap_or_default();
+                    let named: Vec<String> = versions
+                        .iter()
+                        .map(|version| {
+                            format!(
+                                "--balance {}",
+                                shell_word(&format!("{code}:{version}{day}"))
+                            )
+                        })
+                        .collect();
+                    format!("name each version: {}", named.join(" "))
+                },
+            )?
+        };
         balances.push(fa::BalanceRequest {
             account: account_vid(book_id, code),
             unit: unit.0,
@@ -1083,7 +1181,7 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
-    let mut request = bundle_request(&scope_args, args, &book, &capability, BUNDLE_EXAMPLE)?;
+    let mut request = bundle_request(&scope_args, args, &mut book, &capability, BUNDLE_EXAMPLE)?;
     let mut scope_name = if report_source.is_some() {
         "report"
     } else {

@@ -5154,6 +5154,455 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     Ok(())
 }
 
+/// A USD book whose euro is kept to four places from 2026-03-20 on. In March
+/// account 1000 got 100.00 in `EUR@v0` and 50.1234 in `EUR@v1`, account 1200
+/// 40.00 in `EUR@v0` alone, and account 1300 nothing.
+fn finer_euro_in_mid_march(name: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+    let dir = tmp(name)?;
+    let book = dir.join("book");
+    let ok = |argv: &[&str]| {
+        let (code, out, err) = fa(Some(&book), argv);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+    };
+    ok(&["book", "create", "--name", "Finer Euro Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"1200","name":"AR","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"1300","name":"Deposits","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"EUR"},
+            {"code":"4000","name":"Sales","type":"Revenue","leaf":true,"unit":"EUR"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    ok(&[
+        "unit",
+        "version",
+        "EUR",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-03-20",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "finer-euro",
+        "--json",
+    ]);
+    for (key, date, accounts, amount) in [
+        ("capital", "2026-03-05", ["1000", "3000"], "100.00 EUR"),
+        ("invoice", "2026-03-10", ["1200", "4000"], "40.00 EUR"),
+        ("sale", "2026-03-25", ["1000", "4000"], "50.1234 EUR"),
+    ] {
+        post_euros(&dir, &book, key, date, accounts, amount);
+    }
+    Ok((dir, book))
+}
+
+/// Debits the first account and credits the second; the entry's vid.
+fn post_euros(
+    dir: &Path,
+    book: &Path,
+    key: &str,
+    date: &str,
+    accounts: [&str; 2],
+    amount: &str,
+) -> String {
+    let [debit, credit] = accounts;
+    let evidence = source_doc(dir, book);
+    let intent = write(
+        dir,
+        &format!("{key}.json"),
+        &format!(
+            r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}],"description":"{key}",{}}}"#,
+            euro_value(book, dir, date)
+        ),
+    );
+    let argv = [
+        "post",
+        "--intent",
+        &intent,
+        "--evidence",
+        &evidence,
+        "--json",
+    ];
+    let (code, out, err) = fa(Some(book), &argv);
+    assert_eq!(code, 0, "{key}: {out}{err}");
+    field(&out, "vid").expect("the entry's vid").to_string()
+}
+
+/// fa-nt9x (plan §4.4): `--unit EUR` on a list covers every precision version
+/// that entries through its last day are in, each version in its own rows and
+/// by its own name. The newest version alone left March's first 100.00 EUR
+/// out of all four lists without a word.
+#[test]
+fn a_currency_code_alone_lists_every_version_of_it() -> std::io::Result<()> {
+    let (dir, book) = finer_euro_in_mid_march("unit-ver-lists")?;
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+    let pairs = |out: &str, rows: &str, amount: &str| -> Vec<(String, String)> {
+        arr(&doc(out), rows)
+            .iter()
+            .map(|row| (text(row, "unit").to_string(), text(row, amount).to_string()))
+            .collect()
+    };
+    let owned = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(unit, amount)| ((*unit).to_string(), (*amount).to_string()))
+            .collect()
+    };
+    let coarse = ("EUR@v0", "100.00 EUR@v0");
+    let fine = ("EUR@v1", "50.1234 EUR@v1");
+
+    for (view, rows) in [("detail", "cells"), ("roll-forward", "rows")] {
+        let list = |unit: &str, to: &str| {
+            let out = ok(&[
+                "gl",
+                view,
+                "--account",
+                "1000",
+                "--unit",
+                unit,
+                "--from",
+                "2026-03-01",
+                "--to",
+                to,
+            ]);
+            pairs(&out, rows, "closing")
+        };
+        assert_eq!(list("EUR", "2026-03-31"), owned(&[coarse, fine]), "{view}");
+        // Before the finer euro began there is only the old one to list.
+        assert_eq!(list("EUR", "2026-03-19"), owned(&[coarse]), "{view}");
+        // A spelling with its version is that version alone.
+        assert_eq!(list("EUR@v0", "2026-03-31"), owned(&[coarse]), "{view}");
+        assert_eq!(list("EUR@v1", "2026-03-31"), owned(&[fine]), "{view}");
+        // Naming a version twice lists it once.
+        let twice = list("EUR,EUR@v0", "2026-03-31");
+        assert_eq!(twice, owned(&[coarse, fine]), "{view}");
+    }
+
+    let equity = |unit: &str| {
+        let out = ok(&[
+            "statement",
+            "equity-roll-forward",
+            "--for",
+            "FY2026-P03",
+            "--unit",
+            unit,
+        ]);
+        pairs(&out, "units", "closing_total_equity")
+    };
+    let coarse_equity = ("EUR@v0", "140.00 EUR@v0");
+    assert_eq!(equity("EUR"), owned(&[coarse_equity, fine]));
+    assert_eq!(equity("EUR@v0"), owned(&[coarse_equity]));
+
+    let register = |unit: &str| {
+        let out = ok(&[
+            "explain",
+            "register",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--unit",
+            unit,
+        ]);
+        (
+            pairs(&out, "cells", "net"),
+            arr(&doc(&out), "contributions").len(),
+        )
+    };
+    assert_eq!(register("EUR"), (owned(&[coarse, fine]), 2));
+    assert_eq!(register("EUR@v0"), (owned(&[coarse]), 1));
+    // A rendered register shows one unit. It says which ones there are, and
+    // the command it names renders the first.
+    let page = dir.join("register-1000.md").display().to_string();
+    let render = |unit: &str| {
+        fa(
+            Some(&book),
+            &[
+                "explain",
+                "register",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--unit",
+                unit,
+                "--render",
+                "md",
+                "--out",
+                &page,
+                "--json",
+            ],
+        )
+    };
+    let (code, both, err) = render("EUR");
+    assert_eq!(code, 2, "{both}{err}");
+    assert!(both.contains("EUR@v0 and EUR@v1"), "{both}");
+    assert!(both.contains("add --unit EUR@v0"), "{both}");
+    assert!(!std::path::Path::new(&page).exists());
+    let (code, first, err) = render("EUR@v0");
+    assert_eq!(code, 0, "{first}{err}");
+
+    // The receipt of a certified list names each version it covers, so its
+    // replay asks for the same rows however often the euro changes again.
+    let certified = ok(&[
+        "gl",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "EUR",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--certify",
+    ]);
+    let lines: Vec<&str> = certified.lines().collect();
+    assert_eq!(lines.len(), 2, "{certified}");
+    let receipt = doc(lines[1]);
+    let command = text(&receipt, "replay_command");
+    assert!(
+        command.contains("--unit 'EUR@v0' --unit 'EUR@v1'"),
+        "{command}"
+    );
+    let replayed = ok(&["replay", &format!("C:{}", text(&receipt, "oid"))]);
+    assert_eq!(replayed.lines().next(), Some(lines[0]));
+    Ok(())
+}
+
+/// fa-nt9x: a balance proof covers one precision version. With postings in
+/// several, a code alone is refused by name instead of proving the newest
+/// version's part as if it were the balance; with postings in one, it is that
+/// one, not a newer version's zero.
+#[test]
+fn a_balance_proof_never_leaves_out_another_version() -> std::io::Result<()> {
+    let (dir, book) = finer_euro_in_mid_march("unit-ver-proof")?;
+    let run = |argv: &[&str]| {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        fa(Some(&book), &full)
+    };
+    let done = |argv: &[&str]| -> String {
+        let (code, out, err) = run(argv);
+        assert_eq!(code, 0, "{argv:?}: {out}{err}");
+        out
+    };
+    // The clock record lets the totals-only bundle below say March is over.
+    done(&["sweep", "now"]);
+    let checkpoint = done(&["checkpoint", "create", "--grant", "witness"]);
+    let march = text(&doc(&checkpoint), "oid").to_string();
+    let proof = |account: &str, unit: &str, extra: &[&str]| {
+        let mut argv = vec!["proof", "balance", "--account", account, "--unit", unit];
+        argv.extend_from_slice(extra);
+        run(&argv)
+    };
+    let proven = |account: &str, unit: &str, extra: &[&str]| -> i128 {
+        let (code, out, err) = proof(account, unit, extra);
+        assert_eq!(code, 0, "{account} {unit}: {out}{err}");
+        doc(&out)
+            .get("claim")
+            .and_then(|claim| int(claim, "unit"))
+            .expect("the unit the proof covers")
+    };
+    let coarse = proven("1000", "EUR@v0", &[]);
+    let fine = proven("1000", "EUR@v1", &[]);
+    assert_ne!(coarse, fine);
+
+    // The refusal prints one command for each version, and they run as printed.
+    for extra in [
+        &[][..],
+        &["--as-of", "2026-03-31"],
+        &["--state", march.as_str()],
+    ] {
+        let (code, out, err) = proof("1000", "EUR", extra);
+        assert_eq!(code, 2, "{extra:?}: {out}{err}");
+        assert!(
+            out.contains("account 1000 has postings in EUR@v0 and EUR@v1"),
+            "{out}"
+        );
+        let refusal = doc(&out);
+        let printed: Vec<&str> = text(&refusal, "fix")
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        let expected = ["EUR@v0", "EUR@v1"].map(|version| {
+            let start = ["fa proof balance --account 1000 --unit", version];
+            [&start[..], extra].concat().join(" ")
+        });
+        assert_eq!(printed, expected);
+        for (command, unit) in printed.iter().zip([coarse, fine]) {
+            let words: Vec<&str> = command.split(' ').skip(1).collect();
+            let proved = doc(&done(&words));
+            let claim = proved.get("claim").expect("the proof's claim");
+            assert_eq!(int(claim, "unit"), Some(unit));
+        }
+    }
+    let (code, out, err) = run(&["bundle", "produce", "--balance", "1000:EUR:2026-03-31"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        out.contains("--balance 1000:EUR@v0:2026-03-31 --balance 1000:EUR@v1:2026-03-31"),
+        "{out}"
+    );
+    // A totals-only bundle sums both versions at four places, 150.1234, under
+    // the code alone.
+    let (code, out, err) = run(&[
+        "bundle",
+        "produce",
+        "--totals-only",
+        "--balance",
+        "1000:EUR@v0:2026-03-31",
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(out.contains("--balance 1000:EUR:2026-03-31"), "{out}");
+    let bundle = dir.join("totals.fab").display().to_string();
+    let receipt = dir.join("totals.receipt").display().to_string();
+    let produced = done(&[
+        "bundle",
+        "produce",
+        "--totals-only",
+        "--balance",
+        "1000:EUR:2026-03-31",
+        "--out",
+        &bundle,
+        "--receipt-out",
+        &receipt,
+    ]);
+    let key: [u8; 32] = text(&doc(&produced), "checkpoint_public_key")
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("a 32-byte key");
+    let summed = fa_verify::totals::verify_totals_bundle(
+        &std::fs::read(&bundle)?,
+        &[key],
+        &fa_verify::totals::TotalsBundleExpectation {
+            account_code: "1000".into(),
+            unit_code: "EUR".into(),
+            day: fa_time::DateDay::from_ymd(2026, 3, 31).unwrap().0,
+            utc_offset_seconds: None,
+        },
+    )
+    .expect("the verifier accepts the bundle")
+    .balance;
+    assert_eq!((summed.net, summed.scale), (1_501_234, 4));
+
+    // Through the day before the change the account has the old euro only.
+    assert_eq!(proven("1000", "EUR", &["--as-of", "2026-03-19"]), coarse);
+    // Postings in one version: that one. No postings: the one in force.
+    assert_eq!(proven("1200", "EUR", &[]), coarse);
+    assert_eq!(proven("1300", "EUR", &[]), fine);
+
+    // A proof is about its checkpoint. What account 1200 got after it does not
+    // count until there is a newer one.
+    post_euros(
+        &dir,
+        &book,
+        "late-invoice",
+        "2026-03-26",
+        ["1200", "4000"],
+        "5.0000 EUR",
+    );
+    assert_eq!(proven("1200", "EUR", &[]), coarse);
+    done(&["checkpoint", "create", "--grant", "witness"]);
+    assert_eq!(proven("1200", "EUR", &["--state", &march]), coarse);
+    let (code, out, err) = proof("1200", "EUR", &[]);
+    assert_eq!(code, 2, "{out}{err}");
+    Ok(())
+}
+
+/// fa-nt9x (plan §4.4): a reversal keeps its entry's precision version, and no
+/// entry is in a version before that version began. Dated inside the period but
+/// before the change, one put the finer euro where a list through that day
+/// does not look for it.
+#[test]
+fn a_reversal_cannot_put_a_version_before_its_first_day() -> std::io::Result<()> {
+    let (dir, book) = finer_euro_in_mid_march("unit-ver-reversal")?;
+    let sale = post_euros(
+        &dir,
+        &book,
+        "second-sale",
+        "2026-03-27",
+        ["1000", "4000"],
+        "7.0001 EUR",
+    );
+    let reverse = |day: &str| {
+        fa(
+            Some(&book),
+            &[
+                "reverse",
+                &sale,
+                "--reason",
+                "WrongAmount",
+                "--effective",
+                day,
+                "--json",
+            ],
+        )
+    };
+    let closing = |to: &str| -> Vec<String> {
+        let (code, out, err) = fa(
+            Some(&book),
+            &[
+                "gl",
+                "detail",
+                "--account",
+                "1000",
+                "--unit",
+                "EUR",
+                "--from",
+                "2026-03-01",
+                "--to",
+                to,
+                "--json",
+            ],
+        );
+        assert_eq!(code, 0, "{out}{err}");
+        arr(&doc(&out), "cells")
+            .iter()
+            .map(|cell| text(cell, "closing").to_string())
+            .collect()
+    };
+    let before = ["100.00 EUR@v0", "57.1235 EUR@v1"];
+    assert_eq!(closing("2026-03-31"), before);
+
+    let (code, refused, err) = reverse("2026-03-19");
+    assert_eq!(code, 3, "{refused}{err}");
+    let refusal = doc(&refused);
+    assert_eq!(text(&refusal, "refusal_id"), "FA-REF-214");
+    assert!(
+        text(&refusal, "message").contains("2026-03-19"),
+        "{refused}"
+    );
+    assert!(
+        text(&refusal, "fix").contains("on or after 2026-03-20"),
+        "{refused}"
+    );
+    assert_eq!(closing("2026-03-31"), before);
+
+    let (code, reversed, err) = reverse("2026-03-20");
+    assert_eq!(code, 0, "{reversed}{err}");
+    assert_eq!(closing("2026-03-19"), ["100.00 EUR@v0"]);
+    assert_eq!(closing("2026-03-20"), ["100.00 EUR@v0", "-7.0001 EUR@v1"]);
+    assert_eq!(closing("2026-03-31"), ["100.00 EUR@v0", "50.1234 EUR@v1"]);
+    Ok(())
+}
+
 #[test]
 fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(), String> {
     let dir = tmp("unit-ver-mig-event").map_err(|e| e.to_string())?;
@@ -6046,7 +6495,9 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
 
     // 5. `fa proof balance`: pre-cutover `--state` resolves bare EUR to v0;
     //    latest checkpoint with `--as-of 2026-03-31` resolves bare EUR to v0;
-    //    latest checkpoint with `--as-of 2026-04-30` resolves bare EUR to v1 (> v0).
+    //    latest checkpoint with `--as-of 2026-04-30` still proves the 1000.00 EUR
+    //    this account holds, all of it posted in v0, and not v1's zero; the
+    //    version in force is what an account without postings gets (fa-nt9x).
     let old_proof = ok(&[
         "proof",
         "balance",
@@ -6081,23 +6532,27 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "pre-cutover --as-of must resolve EUR@v0: {dated_pre_proof}"
     );
 
-    let dated_post_proof = ok(&[
-        "proof",
-        "balance",
-        "--account",
-        "1000",
-        "--unit",
-        "EUR",
-        "--as-of",
-        "2026-04-30",
-    ]);
-    let dated_post_unit = doc(&dated_post_proof)
-        .get("claim")
-        .and_then(|p| int(p, "unit"))
-        .expect("dated post proof unit");
+    let dated_post_unit = |account: &str| {
+        let proof = ok(&[
+            "proof",
+            "balance",
+            "--account",
+            account,
+            "--unit",
+            "EUR",
+            "--as-of",
+            "2026-04-30",
+        ]);
+        doc(&proof)
+            .get("claim")
+            .and_then(|p| int(p, "unit"))
+            .expect("dated post proof unit")
+    };
+    assert_eq!(dated_post_unit("1000"), old_unit);
+    let in_force = dated_post_unit("1005");
     assert!(
-        dated_post_unit > old_unit,
-        "post-cutover --as-of must resolve EUR@v1 (> {old_unit}): {dated_post_proof}"
+        in_force > old_unit,
+        "an account without EUR postings gets EUR@v1 (> {old_unit}), not {in_force}"
     );
 
     // 6. `fa rule eval` and `fa rule test` resolve bare EUR inputs/resources/legs
