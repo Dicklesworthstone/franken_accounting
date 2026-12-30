@@ -467,11 +467,21 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     gate_unrun "$label — $1 is not installed; did not run; log: $log"
     return
   fi
-  "$@" >"$log" 2>&1
+  local moved
+  if moved="$(checkout_left_the_frozen_commit)"; then
+    local_step_unjudged "$label" "$log" "did not run: the checkout has moved, $moved" "$started" "$started" 0
+    return
+  fi
+  without_this_run "$@" >"$log" 2>&1
   local rc=$?
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   t1="$(date +%s)"
   dur=$((t1 - t0))
+  if moved="$(checkout_left_the_frozen_commit)"; then
+    local_step_unjudged "$label" "$log" "exit $rc, but the checkout moved while it ran, $moved" \
+      "$started" "$finished" "$dur"
+    return
+  fi
   if [ "$rc" -eq 0 ]; then
     local lost=""
     if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
@@ -785,6 +795,52 @@ worktree_snapshot() {
   head="$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null || echo nogit)"
   status="$(git -C "$repo" status --porcelain=v1 --untracked-files=all 2>/dev/null || echo nostatus)"
   printf '%s\n%s\n' "$head" "$status"
+}
+
+# How the checkout differs from the frozen commit, in a few words. Prints nothing and
+# returns 1 when it does not differ, or when this run has frozen no commit (fa-69s2).
+checkout_left_the_frozen_commit() {
+  [ "${CHECK_FROZEN_ACTIVE:-0}" = 1 ] || return 1
+  local repo="${ROOT:-${SOURCE_ROOT:-.}}" head status
+  if ! head="$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null)"; then
+    printf 'its HEAD cannot be read'
+    return 0
+  fi
+  if [ "$head" != "$CHECK_COMMIT_HASH" ]; then
+    printf 'its HEAD is %s' "${head:0:12}"
+    return 0
+  fi
+  if ! status="$(git --no-optional-locks -C "$repo" status --porcelain=v1 --untracked-files=all 2>/dev/null)"; then
+    printf 'its git status cannot be read'
+    return 0
+  fi
+  [ -n "$status" ] || return 1
+  printf '%s changed or untracked files, first: %s' \
+    "$(grep -c '' <<<"$status")" "$(head -n 1 <<<"$status" | cut -c4-)"
+}
+
+# A local step runs on the checkout, but its result is filed under the frozen commit. When
+# the two differ, before the step or after it, the step is UNRUN and keeps no receipt, so a
+# later visit judges it again (fa-69s2):
+# `local_step_unjudged <label> <log> <why> <started> <finished> <secs>`.
+local_step_unjudged() {
+  local label="$1" log="$2" why="$3 (the frozen commit is ${CHECK_COMMIT_HASH:0:12})"
+  printf '==== not judged: %s\n' "$why" >>"$log"
+  record_step_verdict "$label" "UNRUN" "$4" "$5" "$6" "$log"
+  gate_unrun "$label — $why; no receipt is kept; log: $log"
+}
+
+# Runs a local step's command without the variables that describe this run (fa-rdt0).
+# Several steps are tests that start check.sh or local_proof.sh again; with these variables
+# they emptied this run's step manifest and took its receipts folder for their own.
+without_this_run() {
+  (
+    unset CHECK_LOG_DIR CHECK_STEP_MANIFEST CHECK_JOB_RECEIPTS_DIR FA_JOB_RECEIPTS_DIR \
+      CHECK_COMMIT_HASH CHECK_TREE_HASH CHECK_TOOLCHAIN CHECK_TARGET_TRIPLE CHECK_SCRIPT_BLOB \
+      CHECK_RUN_ID CHECK_FROZEN_ACTIVE CHECK_FROZEN_REEXEC CHECK_REPO_ROOT CHECK_VISIT_TOKEN \
+      CHECK_FRESH CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_RESUME_FROM
+    "$@"
+  )
 }
 
 # Encode shell argv as a JSON array on stdout.
@@ -2584,6 +2640,11 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   local started t0 finished t1 dur
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   t0="$(date +%s)"
+  local moved
+  if [ "$use_local_receipt" -eq 1 ] && moved="$(checkout_left_the_frozen_commit)"; then
+    local_step_unjudged "$label" "$log" "did not run: the checkout has moved, $moved" "$started" "$started" 0
+    return
+  fi
   # A gate script never writes this run's step manifest. A selftest that
   # inherited CHECK_STEP_MANIFEST once truncated it, erasing every earlier
   # record, so the script runs with the manifest read-only, and a manifest
@@ -2593,7 +2654,12 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     manifest_sum="$(sha256sum "$STEP_MANIFEST" | cut -d' ' -f1)"
     chmod a-w "$STEP_MANIFEST"
   fi
-  bash "$@" >"$log" 2>&1
+  # Only the conformance inversions keep receipts of this run themselves.
+  if [ "$label" = conformance-mutation ]; then
+    bash "$@" >"$log" 2>&1
+  else
+    without_this_run bash "$@" >"$log" 2>&1
+  fi
   local rc=$?
   # What a repeat of a killed job named before it ran (fa-eudr) reaches the transcript
   # too, indented, so that it counts as no verdict of its own.
@@ -2611,6 +2677,9 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   if [ "$manifest_now" != "$manifest_sum" ]; then
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
     gate_fail "$label changed this run's step manifest ($STEP_MANIFEST); a gate script must not inherit CHECK_STEP_MANIFEST; log: $log"
+  elif [ "$use_local_receipt" -eq 1 ] && moved="$(checkout_left_the_frozen_commit)"; then
+    local_step_unjudged "$label" "$log" "exit $rc, but the checkout moved while it ran, $moved" \
+      "$started" "$finished" "$dur"
   elif [ "$rc" -eq 0 ]; then
     local lost=""
     if [ "$use_local_receipt" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \

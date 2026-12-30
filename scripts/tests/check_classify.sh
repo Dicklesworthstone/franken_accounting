@@ -16,6 +16,8 @@
 #   scripts/tests/check_classify.sh::a_lost_fail_stops_every_later_visit_of_the_receipts_folder
 #   scripts/tests/check_classify.sh::a_killed_job_names_the_failed_tests_its_log_shows
 #   scripts/tests/check_classify.sh::single_builds_run_beside_the_test_jobs
+#   scripts/tests/check_classify.sh::a_local_step_never_acts_on_the_run_that_started_it
+#   scripts/tests/check_classify.sh::a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt
 # =============================================================================
 
 set -uo pipefail
@@ -752,23 +754,25 @@ EOF
 
 # run_gate runs a gate script with this run's step manifest read-only, and a
 # script that changes the manifest anyway fails its own step: no gate script
-# can erase the records of the steps before it.
+# can erase the records of the steps before it. The scripts here know the manifest's path
+# from the fixture, since check.sh no longer tells them (fa-rdt0).
 run_gate_protects_the_step_manifest() {
   local dir="$base/run-gate"
   mkdir -p "$dir/logs"
   cat > "$dir/truncate.sh" <<'EOF'
 #!/usr/bin/env bash
-: > "$CHECK_STEP_MANIFEST" 2>/dev/null
+: > "$FAKE_MANIFEST" 2>/dev/null
 exit 0
 EOF
   cat > "$dir/append.sh" <<'EOF'
 #!/usr/bin/env bash
-chmod u+w "$CHECK_STEP_MANIFEST"
-printf '{}\n' >> "$CHECK_STEP_MANIFEST"
+chmod u+w "$FAKE_MANIFEST"
+printf '{}\n' >> "$FAKE_MANIFEST"
 exit 0
 EOF
   (
     export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl"
+    export FAKE_MANIFEST="$CHECK_STEP_MANIFEST"
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
     gate_init "inner"
@@ -1694,7 +1698,9 @@ RECEIPT_WRITER_ERROR="PermissionError: [Errno 13] Permission denied: fixture-rec
 # the build, after a failed test or with none (fa-eudr). The step's commands (tool, gate
 # script or rch) are counted in <dir>/state/runs; the visit writes <dir>/state/went-on
 # after the step, which a step that ends the visit never reaches; the child's exit is in
-# <dir>/exit.
+# <dir>/exit. With RECEIPT_VISIT_CHECKOUT=<repository> the visit runs on that checkout with
+# RECEIPT_VISIT_COMMIT frozen, and RECEIPT_VISIT_MOVE=edit or commit moves it while the
+# step's tool or gate script runs (fa-69s2).
 receipt_visit() {
   local dir="$1" kind="$2" scenario="$3" store="$4" from="$5" crash_rc="$6" writer="$7"
   mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
@@ -1784,13 +1790,18 @@ EOF
   cat > "$dir/bin/fake-tool" <<'EOF'
 #!/usr/bin/env bash
 printf 'tool\n' >> "$FAKE_STATE/runs"
+move-checkout "$FAKE_MOVE"
 # A record of lost receipts that turns into a directory while the step runs cannot be written.
-[ "$FAKE_SCENARIO" != fail-unrecordable ] || mkdir -p "$CHECK_JOB_RECEIPTS_DIR/lost-receipts.txt"
+[ "$FAKE_SCENARIO" != fail-unrecordable ] || mkdir -p "$FAKE_STORE/lost-receipts.txt"
 [ "$FAKE_SCENARIO" = pass ] || { printf 'fixture tool failed\n'; exit 1; }
 printf 'fixture tool passed\n'
 EOF
-  cat > "$dir/gate.sh" <<'EOF'
+  # A kept PASS counts for the same command line only, so visits that are to read each
+  # other's name one RECEIPT_VISIT_GATE.
+  local gate="${RECEIPT_VISIT_GATE:-$dir/gate.sh}"
+  cat > "$gate" <<'EOF'
 printf 'gate\n' >> "$FAKE_STATE/runs"
+move-checkout "$FAKE_MOVE"
 # What a gate script prints when --rerun-killed repeats a killed job of its own (fa-eudr).
 [ "$FAKE_SCENARIO" != notice ] || printf '==== --rerun-killed probe-gate repeats a killed job: fixture notice\n'
 case "$FAKE_SCENARIO" in
@@ -1799,9 +1810,18 @@ case "$FAKE_SCENARIO" in
 esac
 printf 'probe-gate: 1 passed, 0 failed, 0 unrun\n'
 EOF
-  chmod +x "$dir/bin/python3" "$dir/bin/rch" "$dir/bin/fake-tool"
+  # Moves the checkout in $FAKE_CHECKOUT: a new file, or a commit that changes no file.
+  cat > "$dir/bin/move-checkout" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  edit) printf 'moved\n' > "$FAKE_CHECKOUT/moved.txt" ;;
+  commit) git -C "$FAKE_CHECKOUT" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved ;;
+esac
+EOF
+  chmod +x "$dir/bin/python3" "$dir/bin/rch" "$dir/bin/fake-tool" "$dir/bin/move-checkout"
   (
-    export FAKE_REAL_PYTHON
+    export FAKE_REAL_PYTHON FAKE_STORE="$store"
+    export FAKE_CHECKOUT="${RECEIPT_VISIT_CHECKOUT:-}" FAKE_MOVE="${RECEIPT_VISIT_MOVE:-none}"
     FAKE_REAL_PYTHON="$(command -v python3)"
     export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
     export FAKE_READER_FROM="$from" FAKE_READER_RC="$crash_rc" FAKE_WRITER="$writer" RECEIPT_WRITER_ERROR
@@ -1813,7 +1833,9 @@ EOF
     export CHECK_SCRIPT_BLOB=fedcba9876543210fedcba9876543210fedcba98
     export CHECK_TARGET_TRIPLE=x86_64-unknown-linux-gnu
     unset RCH_TEST_TIMEOUT_SEC CHECK_TEST_WORKERS CHECK_RUN_ID CHECK_FRESH FRESH \
-      CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_NO_FROZEN_OVERLAY FAKE_ALPHA_WAITS
+      CHECK_RERUN_KILLED_JOB CHECK_RERUN_KILLED_REASON CHECK_NO_FROZEN_OVERLAY FAKE_ALPHA_WAITS \
+      CHECK_FROZEN_ACTIVE
+    [ -z "$FAKE_CHECKOUT" ] || export CHECK_FROZEN_ACTIVE=1
     # RECEIPT_VISIT_WORKERS="w1 w2": alpha's lane and beta's run side by side.
     if [ -n "${RECEIPT_VISIT_WORKERS:-}" ]; then
       export CHECK_TEST_WORKERS="$RECEIPT_VISIT_WORKERS" FAKE_ALPHA_WAITS=1
@@ -1829,14 +1851,14 @@ EOF
     # shellcheck disable=SC1090
     . "$harness"
     # shellcheck disable=SC2034  # read by job_receipts_script, frozen_source_commit and worktree_snapshot.
-    ROOT="$dir/ws"
+    ROOT="${FAKE_CHECKOUT:-$dir/ws}"
     list_test_jobs() { printf 'alpha\t-p alpha\nbeta\t-p beta\n'; }
     case "$kind" in
       step) run_step probe-step fake-tool ;;
       build) cargo_build probe-build check --workspace ;;
       test) cargo_test_jobs ;;
       list) cargo_test_lists ;;
-      gate) run_gate probe-gate "$dir/gate.sh" ;;
+      gate) run_gate probe-gate "$gate" ;;
     esac
     : > "$FAKE_STATE/went-on"
     gate_verdict
@@ -2279,6 +2301,134 @@ a_killed_job_names_the_failed_tests_its_log_shows() {
   gate_pass "a_killed_job_names_the_failed_tests_its_log_shows (a test job and a build killed after case_two failed, and with nothing failed: FAIL line, the FAIL line of a later visit, rerun notice before the submission, verdict note; a test job without receipts; a test job and a build whose kill was not kept; a gate script's failures and notice in the transcript)"
 }
 
+# A local step runs without the variables of the run that started it (fa-rdt0): here a step,
+# a step that is a function of check.sh, and a gate script each do what the self-tests did in
+# the first full run, empty the step manifest and write into the receipts folder, wherever
+# the environment names one. The names come from check.sh's own `export` lines, so a new one
+# is covered. Only the conformance inversions, which keep receipts of this run, see them.
+a_local_step_never_acts_on_the_run_that_started_it() {
+  local dir="$base/own-run" step name failures=0
+  local -a names=()
+  mkdir -p "$dir/logs" "$dir/store" "$dir/seen"
+  cat > "$dir/meddle.sh" <<'EOF'
+#!/usr/bin/env bash
+env | grep -oE '^(CHECK|FA)_[A-Z_]+' | sort > "$FAKE_SEEN/$1"
+if [ "$1" != conformance-mutation ]; then
+  [ -z "${CHECK_STEP_MANIFEST:-}" ] || { chmod u+w "$CHECK_STEP_MANIFEST"; : > "$CHECK_STEP_MANIFEST"; }
+  [ -z "${CHECK_JOB_RECEIPTS_DIR:-}" ] || : > "$CHECK_JOB_RECEIPTS_DIR/planted-by-$1"
+fi
+printf 'probe: 1 passed, 0 failed, 0 unrun\n'
+EOF
+  while IFS= read -r name; do names+=("$name"); done < <({
+    grep -E '^export ' "$SOURCE_ROOT/scripts/check.sh" | grep -oE 'CHECK_[A-Z_]+'
+    printf '%s\n' CHECK_LOG_DIR CHECK_STEP_MANIFEST FA_JOB_RECEIPTS_DIR CHECK_RESUME_FROM \
+      CHECK_FROZEN_REEXEC CHECK_REPO_ROOT
+  } | sort -u)
+  if [ "${#names[@]}" -lt 18 ]; then
+    gate_fail "a_local_step_never_acts_on_the_run_that_started_it — only ${#names[@]} variables found in check.sh's export lines: ${names[*]}"
+    return 1
+  fi
+  (
+    for name in "${names[@]}"; do export "$name="; done
+    export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl" FAKE_SEEN="$dir/seen"
+    export CHECK_JOB_RECEIPTS_DIR="$dir/store" CHECK_FROZEN_ACTIVE=0 CHECK_TARGET_TRIPLE=x86_64-unknown-linux-gnu
+    export CHECK_COMMIT_HASH=89abcdef0123456789abcdef0123456789abcdef
+    export CHECK_SCRIPT_BLOB=fedcba9876543210fedcba9876543210fedcba98
+    # shellcheck source=../lib/gate_verdict.sh
+    . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
+    gate_init "inner"
+    # shellcheck disable=SC1090
+    . "$harness"
+    # shellcheck disable=SC2034  # read by job_receipts_script.
+    ROOT="$dir"
+    # Like public_ledger_unit, it reads a variable of check.sh that is not exported.
+    a_function_of_check_sh() { [ "$LOG_DIR" = "$dir/logs" ] && bash "$dir/meddle.sh" own-function; }
+    run_step own-step bash "$dir/meddle.sh" own-step
+    run_step own-function a_function_of_check_sh
+    run_gate own-gate "$dir/meddle.sh" own-gate
+    run_gate conformance-mutation "$dir/meddle.sh" conformance-mutation
+  ) > "$dir/stdout.log" 2>&1
+  for step in own-step own-function own-gate conformance-mutation; do
+    if ! grep -q "^PASS $step" "$dir/stdout.log" \
+      || ! grep -F "\"step\":\"$step\"," "$dir/step-verdicts.jsonl" | grep -Fq '"status":"PASS"'; then
+      gate_fail "a_local_step_never_acts_on_the_run_that_started_it — $step has no PASS in the transcript or in the step manifest; see $dir"
+      failures=$((failures + 1))
+    fi
+  done
+  for step in own-step own-function own-gate; do
+    for name in "${names[@]}"; do
+      if [ ! -f "$dir/seen/$step" ] || grep -qx "$name" "$dir/seen/$step"; then
+        gate_fail "a_local_step_never_acts_on_the_run_that_started_it — $step saw $name; see $dir/seen/$step"
+        failures=$((failures + 1))
+      fi
+    done
+  done
+  for name in CHECK_JOB_RECEIPTS_DIR CHECK_COMMIT_HASH CHECK_RUN_ID; do
+    if ! grep -qx "$name" "$dir/seen/conformance-mutation"; then
+      gate_fail "a_local_step_never_acts_on_the_run_that_started_it — conformance-mutation did not see $name; see $dir/seen/conformance-mutation"
+      failures=$((failures + 1))
+    fi
+  done
+  if [ -n "$(find "$dir/store" -name 'planted-by-*')" ]; then
+    gate_fail "a_local_step_never_acts_on_the_run_that_started_it — a step wrote into this run's receipts folder; see $dir/store"
+    failures=$((failures + 1))
+  fi
+  [ "$failures" -eq 0 ] || return 1
+  gate_pass "a_local_step_never_acts_on_the_run_that_started_it (${#names[@]} variables kept from a step, a function and a gate script; the conformance inversions still get theirs)"
+}
+
+# One visit on a checkout that may leave the frozen commit (fa-69s2):
+# `name:kind:move:scenario:store:expected`. <move> is `none`, or `before` or `during` the
+# step with `edit` (a new file) or `commit` (another HEAD over the same files). Every visit
+# builds the same commit in a repository of its own, so the visits of one store share it.
+moved_visit() {
+  local name kind move scenario store want commit during=none marker="its HEAD is"
+  IFS=: read -r name kind move scenario store want <<<"$1"
+  local dir="$base/visit-$name" repo="$base/visit-$name/repo"
+  mkdir -p "$repo"
+  (
+    cd "$repo" || exit 1
+    export GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"
+    git init -q && printf 'frozen\n' > file.txt && git add file.txt \
+      && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m frozen
+  ) > "$dir/setup.log" 2>&1
+  commit="$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
+  case "$move" in
+    before-edit) printf 'moved\n' > "$repo/moved.txt" ;;
+    before-commit) git -C "$repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false \
+      commit -q --allow-empty -m moved ;;
+    during-*) during="${move#during-}" ;;
+  esac
+  case "$move" in *-edit) marker="1 changed or untracked files, first: moved.txt" ;; esac
+  RECEIPT_VISIT_CHECKOUT="$repo" RECEIPT_VISIT_COMMIT="$commit" RECEIPT_VISIT_MOVE="$during" \
+    RECEIPT_VISIT_GATE="$base/visit-gate-$store.sh" \
+    receipt_visit "$dir" "$kind" "$scenario" "$base/visit-store-$store" 0 1 keep
+  receipt_visit_summary "$dir" "$kind" "no receipt is kept" "$marker"
+}
+
+# A local step runs on the checkout, but its result counts for the frozen commit (fa-69s2).
+# When the checkout left that commit before the step, the step does not run; when it left
+# while the step ran, the result, a pass or a failure, counts for nothing. Both are UNRUN
+# and leave no receipt: the next visit on the right checkout runs the step again. A receipt
+# earned on the right checkout is still read after it moved.
+a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt() {
+  # name:step:move:scenario:receipt store:expected (status, commands run, move named, child exit)
+  local -a specs=(
+    'm-step-edited:step:before-edit:pass:m-step-edited:UNRUN 0 yes 2'
+    'm-gate-committed:gate:before-commit:pass:m-gate-committed:UNRUN 0 yes 2'
+    'm-step-during:step:during-commit:pass:m-step:UNRUN 1 yes 2'
+    'm-step-again:step:none:pass:m-step:PASS 1 no 0'
+    'm-step-kept:step:before-edit:pass:m-step:PASS 0 no 0'
+    'm-gate-during:gate:during-edit:fail:m-gate:UNRUN 1 yes 2'
+    'm-gate-again:gate:none:pass:m-gate:PASS 1 no 0'
+    'm-gate-kept:gate:before-commit:pass:m-gate:PASS 0 no 0'
+    'm-gate-fails:gate:none:fail:m-gate-fails:FAIL 1 no 1'
+  )
+  run_receipt_visits a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt \
+    moved_visit "${specs[@]}" || return 1
+  gate_pass "a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt (9 visits over 5 receipt folders: moved before and during a step and a gate script, by a new file and by a commit)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -2300,5 +2450,7 @@ a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit
 a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place
 a_lost_fail_stops_every_later_visit_of_the_receipts_folder
 a_killed_job_names_the_failed_tests_its_log_shows
+a_local_step_never_acts_on_the_run_that_started_it
+a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt
 
 gate_verdict
