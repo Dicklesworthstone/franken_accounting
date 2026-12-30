@@ -2201,6 +2201,56 @@ pub(crate) fn periods_and_approvals(
     verify_periods_and_approvals(&h.db, &h.book, known_at, signatures).unwrap()
 }
 
+/// What `fa verify approvals` finds, with the fixture keys' signature check.
+pub(crate) fn entry_approvals(
+    h: &Harness,
+    known_at: Option<fgdb_types::CommitSeq>,
+) -> EntryApprovalsVerification {
+    let signatures = &signed_approval::FixtureVerifier;
+    verify_entry_approvals(&h.db, &h.book, known_at, signatures).unwrap()
+}
+
+/// The verifier finds exactly one entry without the approvals it needs:
+/// `entry`, of class `class`, because of `reason`. The book before it is green.
+pub(crate) fn assert_unapproved(h: &Harness, entry: VId, class: &str, reason: &str) {
+    let recorded_at = h.db.vertex(entry).unwrap().unwrap().created_at.0;
+    let drift = entry_approvals(h, None).drift;
+    let finding = format!(
+        "{class} entry {:032x}, recorded at {recorded_at}, is not authorized by the approvals recorded with it: ",
+        entry.0
+    );
+    assert!(
+        drift.len() == 1 && drift[0].starts_with(&finding) && drift[0].contains(reason),
+        "{reason}: {drift:#?}"
+    );
+    let before = entry_approvals(h, Some(fgdb_types::CommitSeq(recorded_at - 1)));
+    assert!(before.is_green(), "{reason}: {:?}", before.drift);
+}
+
+/// An entry written past every kernel law: its row alone, citing the approvals
+/// `cite` returns for its proposal digest, whatever they are worth.
+pub(crate) fn write_entry_citing(
+    h: &mut Harness,
+    proposal: EntryPayload,
+    cite: impl FnOnce(&mut Harness, [u8; 32]) -> Vec<fa_model::ApprovalRef>,
+) -> VId {
+    let approvals = cite(h, proposal.proposal_digest().unwrap());
+    let vid = entry_vid(
+        h.book.book_id,
+        &proposal.principal_ref.0.to_le_bytes(),
+        &proposal.idempotency_key,
+    );
+    let entry = proposal.seal(approvals, None).unwrap();
+    let mut batch = fgdb::WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        vid,
+        vec![fa_model::symbols::label::ENTRY],
+        fa_model::entry_mirrors(&entry).unwrap(),
+    );
+    h.write_raw(batch);
+    vid
+}
+
 /// The original dedicated control writer, before common outcome claims.
 pub(crate) fn write_legacy_transition(
     h: &mut Harness,

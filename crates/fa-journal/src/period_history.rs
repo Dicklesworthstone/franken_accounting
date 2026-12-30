@@ -30,28 +30,33 @@ impl PeriodHistoryVerification {
     }
 }
 
-/// Load native history and verify Entry integrity, period projections and the
-/// approvals recorded with each transition, whose signatures `signatures`
-/// computes, at the same prefix without publishing a commit. Admission
+/// A prefix whose native history is loaded and whose reader may see all of it.
+pub(crate) struct AdmittedPrefix {
+    genesis: CommitSeq,
+    pub basis: CommitSeq,
+}
+
+/// Admit `principal` to the check `what` over the whole book at `known_at`,
+/// and load native history for it, without publishing a commit. Admission
 /// requires current whole-book Read and Verify authority, including for a
 /// historical selection. Read-capable agents are admitted under the normal
 /// read law.
 ///
 /// None captures HEAD before history loading. An unavailable history window
 /// returns the existing native-history refusal, never a partial green result.
-pub async fn verify_periods_with_history<V: Vfs + Clone>(
+pub(crate) async fn admit_prefix<V: Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     principal: VId,
     capability: &Capability,
     known_at: Option<CommitSeq>,
-    signatures: &dyn SignatureVerifier,
-) -> Outcome<PeriodHistoryVerification> {
+    what: &'static str,
+) -> Outcome<AdmittedPrefix> {
     let query = ctx.query();
     query.checkpoint().map_err(WriteTxnError::Interrupted)?;
     if let Err(denial) = fa_policy::admit_read(capability, principal, book.book_id)
-        .and_then(|()| fa_policy::require(capability, Op::Verify, "verifying period history"))
+        .and_then(|()| fa_policy::require(capability, Op::Verify, what))
         .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
     {
         return Ok(Err(policy::refusal(&denial)));
@@ -106,27 +111,59 @@ pub async fn verify_periods_with_history<V: Vfs + Clone>(
             format!("verify at or after {}", genesis.0),
         )));
     }
-    query.with_restriction(|| {
-        // Only a Book born with version-1 bytes may use the legacy period
-        // baseline. Mutable accumulator properties do not alter this payload.
-        let root = crate::rows::book_root();
-        let born = db.vertex_at(root, genesis)?.ok_or_else(|| {
-            KernelError::Corrupt("the native Book creating snapshot is unavailable".into())
-        })?;
-        let selected = db.vertex_at(root, basis)?.ok_or_else(|| {
-            KernelError::Corrupt("the Book is absent at the verification prefix".into())
-        })?;
-        let payload = fa_model::symbols::property::FA_PAYLOAD;
-        if crate::rows::bytes(&born, payload, "native Book payload")?
-            != crate::rows::bytes(&selected, payload, "selected Book payload")?
-        {
-            return Err(KernelError::Corrupt(
-                "the selected Book payload differs from its native birth; a rewrite cannot change legacy period eligibility".into(),
-            ));
-        }
-        let history = verify_entry_history(db, ctx, book, Some(basis))?;
+    Ok(Ok(AdmittedPrefix { genesis, basis }))
+}
+
+/// Verify the Entry integrity of an admitted prefix, and that its Book is the
+/// one born at genesis: the calendar, the opening date and the period baseline
+/// every later check reads come from that payload.
+pub(crate) fn verify_prefix<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    prefix: &AdmittedPrefix,
+) -> Result<EntryHistoryVerification, KernelError> {
+    // Only a Book born with version-1 bytes may use the legacy period
+    // baseline. Mutable accumulator properties do not alter this payload.
+    let root = crate::rows::book_root();
+    let born = db.vertex_at(root, prefix.genesis)?.ok_or_else(|| {
+        KernelError::Corrupt("the native Book creating snapshot is unavailable".into())
+    })?;
+    let selected = db.vertex_at(root, prefix.basis)?.ok_or_else(|| {
+        KernelError::Corrupt("the Book is absent at the verification prefix".into())
+    })?;
+    let payload = fa_model::symbols::property::FA_PAYLOAD;
+    if crate::rows::bytes(&born, payload, "native Book payload")?
+        != crate::rows::bytes(&selected, payload, "selected Book payload")?
+    {
+        return Err(KernelError::Corrupt(
+            "the selected Book payload differs from its native birth; a rewrite cannot change legacy period eligibility".into(),
+        ));
+    }
+    verify_entry_history(db, ctx, book, Some(prefix.basis))
+}
+
+/// Verify Entry integrity, period projections and the approvals recorded with
+/// each transition, whose signatures `signatures` computes, at one admitted
+/// prefix ([`admit_prefix`]).
+pub async fn verify_periods_with_history<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+    known_at: Option<CommitSeq>,
+    signatures: &dyn SignatureVerifier,
+) -> Outcome<PeriodHistoryVerification> {
+    let what = "verifying period history";
+    let prefix = match admit_prefix(db, ctx, book, principal, capability, known_at, what).await? {
+        Ok(prefix) => prefix,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    ctx.query().with_restriction(|| {
+        let history = verify_prefix(db, ctx, book, &prefix)?;
         let (periods, approvals) =
-            verify_periods_and_approvals(db, book, Some(basis), signatures)?;
+            verify_periods_and_approvals(db, book, Some(prefix.basis), signatures)?;
         Ok(Ok(PeriodHistoryVerification {
             history,
             periods,

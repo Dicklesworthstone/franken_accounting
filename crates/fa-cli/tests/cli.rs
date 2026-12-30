@@ -5634,6 +5634,7 @@ fn verify_book_runs_every_verify_target() -> std::io::Result<()> {
     for event in [
         "projections_verified",
         "periods_verified",
+        "approvals_verified",
         "schedules_verified",
         "accumulator_verified",
         "open_items_verified",
@@ -5678,6 +5679,192 @@ fn verify_book_runs_every_verify_target() -> std::io::Result<()> {
         &["verify", "book", "--fiscal-year", "2026", "--json"],
     );
     assert_eq!(code, 2, "{out}");
+    Ok(())
+}
+
+/// fa-dgmi: `fa verify approvals`, and `fa verify book` with it, judge the
+/// approvals recorded with ordinary entries. An adjusting entry the kernel
+/// admitted into a closed month under an approval is green. The same entry
+/// written into the store past the kernel, without one, fails with exit 8,
+/// and the book before it still verifies.
+#[test]
+fn verify_book_judges_the_approvals_of_ordinary_entries() -> std::io::Result<()> {
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::types::Budget;
+    use fa::{Book, BookKeys, Entropy};
+    use fa_journal::BookSpec;
+    use fa_model::Id128;
+    use fa_model::symbols::{label, relation};
+    use fgdb::{Database, DatabaseKeys, WriteBatch};
+    use fgdb_types::VId;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    let dir = tmp("verify-approvals")?;
+    let book = dir.join("book");
+    let book_id = Id128([73; 16]);
+    let keys = BookKeys::for_development(73);
+    let handle = Book::create_dir(
+        &book,
+        keys.clone(),
+        BookSpec {
+            book_id,
+            name: "Verify approvals".into(),
+            base_unit: fa_money::UnitRegistry::embedded()
+                .unwrap()
+                .lookup("USD")
+                .unwrap(),
+            calendar: fa_time::FiscalCalendar::monthly("fiscal", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(73),
+    )
+    .unwrap();
+    keys.save(&book.join("book.keys")).unwrap();
+    drop(handle);
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let evidence = source_doc(&dir, &book);
+    ok(&[
+        "period",
+        "close",
+        "FY2026-P03",
+        "--reason",
+        "Scheduled",
+        "--yes",
+        "--json",
+    ]);
+    let adjustment = write(
+        &dir,
+        "adjustment.json",
+        r#"{"class":"Adjusting","effective_date":"2026-03-12","idempotency_key":"late-rent","legs":[{"side":"debit","account":"6000","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"1.00 USD"}]}"#,
+    );
+    let review = dir.join("adjustment.review").display().to_string();
+    let reviewed = doc(&ok(&[
+        "post",
+        "--intent",
+        &adjustment,
+        "--evidence",
+        &evidence,
+        "--review-out",
+        &review,
+        "--json",
+    ]));
+    let approval = doc(&ok(&[
+        "approve",
+        "--proposal",
+        text(&reviewed, "proposal_digest"),
+        "--as",
+        "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
+        "--json",
+    ]));
+    let posted = doc(&ok(&[
+        "post",
+        "--review",
+        &review,
+        "--digest",
+        text(&reviewed, "review_digest"),
+        "--approval",
+        text(&approval, "approval_vid"),
+        "--grant",
+        "post_closed",
+        "--yes",
+        "--json",
+    ]));
+
+    let lawful = doc(&ok(&["verify", "approvals", "--json"]));
+    for (count, wanted) in [
+        ("approvals_checked", 1),
+        ("unsigned_approvals", 0),
+        // `--as controller` acts under a capability built into the program.
+        ("unissued_approvals", 1),
+        ("preparer_unknown_entries", 0),
+    ] {
+        assert_eq!(int(&lawful, count), Some(wanted), "{count}: {lawful:?}");
+    }
+    assert!(arr(&lawful, "drift").is_empty(), "{lawful:?}");
+    let before = int(&lawful, "known_at").unwrap().to_string();
+    ok(&["verify", "book", "--json"]);
+
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let mut db = runtime
+        .block_on(Database::open(
+            &ctx.commit(),
+            &book.join("store"),
+            DatabaseKeys::new([73; 32], DatabaseSecurityNamespaceId([74; 32]), [75; 32]),
+        ))
+        .unwrap();
+    let genuine = VId(u128::from_str_radix(text(&posted, "vid"), 16).unwrap());
+    let (entry, _) = fa_journal::post::read_entry(&db, genuine).unwrap().unwrap();
+    let mut proposal = entry.proposal;
+    proposal.idempotency_key = b"past-the-kernel".to_vec();
+    let planted = fa_model::entry_vid(
+        book_id,
+        &proposal.principal_ref.0.to_le_bytes(),
+        &proposal.idempotency_key,
+    );
+    let unapproved = proposal.seal(Vec::new(), None).unwrap();
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        planted,
+        vec![label::ENTRY],
+        fa_model::entry_mirrors(&unapproved).unwrap(),
+    );
+    runtime.block_on(db.write(&ctx.commit(), batch)).unwrap();
+    drop(db);
+
+    let (code, out, err) = fa(Some(&book), &["verify", "approvals", "--json"]);
+    assert_eq!(code, 8, "{out}\n{err}");
+    let error = doc(&out);
+    assert_eq!(text(&error, "class"), "verification");
+    assert!(text(&error, "cite").contains("FA-INV-10"), "{out}");
+    let detail = error.get("detail").expect("what was checked");
+    assert_eq!(int(detail, "approvals_checked"), Some(1), "{out}");
+    let drift: Vec<_> = arr(detail, "drift")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    let finding = format!("Adjusting entry {:032x}, recorded at ", planted.0);
+    assert!(
+        drift.len() == 1
+            && drift[0].starts_with(&finding)
+            && drift[0].contains("requires 1 approval(s); 0 valid approval(s) supplied"),
+        "{out}"
+    );
+    let (code, out, err) = fa(Some(&book), &["verify", "book", "--json"]);
+    assert_eq!(code, 8, "{out}\n{err}");
+    assert!(format!("{out}{err}").contains(&finding), "{out}\n{err}");
+    let verdicts = out
+        .lines()
+        .find(|line| field(line, "event") == Some("book_verification"))
+        .map(doc)
+        .expect("every target ran");
+    let verdict = |target: &str| {
+        arr(&verdicts, "targets")
+            .iter()
+            .find(|row| text(row, "target") == target)
+            .map(|row| text(row, "verdict").to_owned())
+    };
+    assert_eq!(verdict("approvals").as_deref(), Some("fail"), "{out}");
+    assert_eq!(verdict("periods").as_deref(), Some("pass"), "{out}");
+    ok(&["verify", "approvals", "--as-known-at", &before, "--json"]);
     Ok(())
 }
 

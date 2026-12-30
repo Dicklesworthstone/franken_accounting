@@ -167,7 +167,7 @@ description = "Native and functional register recomputation verification (FA-INV
 id = "verify_book"
 category = "verify"
 owner_crate = "fa-journal"
-entry_points = ["verify_usage", "verify_open_items", "verify_availability", "verify_schedules", "verify_schedules_with_history", "verify_fx_conversions", "verify_fx_conversions_with_history", "unvalued_foreign_entries", "verify_periods", "verify_periods_with_history", "verify_entities", "verify_search", "verify_retention_policies", "verify_sweep_index", "verify_external_feed_manifest", "verify_replay", "replay_into_scratch", "verify_document_claims", "verify_rule_timelines"]
+entry_points = ["verify_usage", "verify_open_items", "verify_availability", "verify_schedules", "verify_schedules_with_history", "verify_fx_conversions", "verify_fx_conversions_with_history", "unvalued_foreign_entries", "verify_periods", "verify_periods_with_history", "verify_entry_approvals_with_history", "verify_entities", "verify_search", "verify_retention_policies", "verify_sweep_index", "verify_external_feed_manifest", "verify_replay", "replay_into_scratch", "verify_document_claims", "verify_rule_timelines"]
 description = "Authoritative book-wide invariant and subledger verification readers."
 
 [[reader]]

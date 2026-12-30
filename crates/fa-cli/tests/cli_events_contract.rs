@@ -2881,6 +2881,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         [
             "projections",
             "periods",
+            "approvals",
             "schedules",
             "assets",
             "accumulator",

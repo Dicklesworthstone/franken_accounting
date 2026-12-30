@@ -447,7 +447,7 @@ fn tamper_evidence_red_team_matrix() {
             Some(Json::Arr(targets)) => targets.clone(),
             other => panic!("targets: {other:?}"),
         };
-        assert_eq!(targets.len(), 17, "{book_out}");
+        assert_eq!(targets.len(), 18, "{book_out}");
         assert!(
             targets
                 .iter()

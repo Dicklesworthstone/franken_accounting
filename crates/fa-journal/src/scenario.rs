@@ -1935,9 +1935,22 @@ pub fn read_scenario<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     name: &str,
 ) -> Result<Option<ScenarioView>, KernelError> {
+    read_scenario_at(db, book, name, db.frontier()?)
+}
+
+/// [`read_scenario`] over the records retained at `at`.
+pub(crate) fn read_scenario_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    at: CommitSeq,
+) -> Result<Option<ScenarioView>, KernelError> {
     let vid = scenario_vid(book.book_id, name);
-    match db.vertex(vid)? {
-        Some(row) if row.labels.contains(&label::SCENARIO) => Ok(Some(view_of(db, &row)?)),
+    match db.vertex_at(vid, at)? {
+        Some(row) if row.labels.contains(&label::SCENARIO) => {
+            let edges = crate::op_witness::edges_by_relation_at(db, relation::IN_CASE, at)?;
+            view_from_memberships(db, &row, at, &edges).map(Some)
+        }
         Some(_) => Err(KernelError::Corrupt(format!(
             "scenario identity {:032x} holds a vertex that is not a Scenario",
             vid.0
@@ -1981,15 +1994,6 @@ pub fn list_scenarios<V: asupersync::fs::Vfs + Clone>(
     Ok(out)
 }
 
-fn view_of<V: asupersync::fs::Vfs + Clone>(
-    db: &Database<V>,
-    row: &VertexRow,
-) -> Result<ScenarioView, KernelError> {
-    let seq = db.frontier()?;
-    let edges = crate::op_witness::edges_by_relation_at(db, relation::IN_CASE, seq)?;
-    view_from_memberships(db, row, seq, &edges)
-}
-
 fn view_from_memberships<'a, V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     row: &VertexRow,
@@ -2027,7 +2031,7 @@ fn view_from_memberships<'a, V: asupersync::fs::Vfs + Clone>(
                 scenario.0, e.src.0
             )));
         }
-        if !crate::outcome::verify_control_recorded(db, &src, &entry)?
+        if !crate::outcome::verify_control_recorded_at(db, &src, &entry, seq)?
             || entry.proposal.book_id != body.book_id
             || !matches!(
                 &entry.proposal.origin,

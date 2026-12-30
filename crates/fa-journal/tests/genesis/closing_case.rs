@@ -156,6 +156,21 @@ fn locked_reclose_rehearses_exact_delta_but_cannot_publish_outside_its_case() {
     assert_eq!(h.db.frontier().unwrap(), at);
 }
 
+/// Two people's approvals do not close a Locked year again: its case does
+/// (fa-dgmi).
+#[test]
+fn verify_entry_approvals_names_a_locked_reclose_without_a_case() {
+    let (mut h, _) = locked();
+    let proposal = year_end_close_proposal(&h, &prepare(&h), b"past-the-kernel");
+    let entry = write_entry_citing(&mut h, proposal, |h, digest| {
+        [REVIEWER, OTHER_REVIEWER]
+            .map(|approver| h.approve_digest(approver, digest).unwrap())
+            .to_vec()
+    });
+    let reason = "in a Locked period belongs to a restatement case, and this one names none";
+    assert_unapproved(&h, entry, "Closing", reason);
+}
+
 #[test]
 fn case_reclose_requires_current_whole_book_restate_and_a_locked_period() {
     let (h, _) = year_end_close_fixture();

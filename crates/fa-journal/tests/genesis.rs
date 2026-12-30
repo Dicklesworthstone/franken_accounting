@@ -3178,8 +3178,8 @@ fn verify_periods_reads_the_approvals_of_a_lock() {
         .unwrap();
     let judged = ApprovalsJudged {
         checked: 1,
-        unsigned: 0,
         unissued: 1,
+        ..ApprovalsJudged::default()
     };
     for later in ["nothing", "a new key", "a revoked capability"] {
         match later {
@@ -3419,6 +3419,236 @@ fn no_period_rule_depends_on_the_preparers_profile() {
         rules += 1;
     }
     assert_eq!(rules, 8, "every legal period transition has its own rule");
+}
+
+/// The verifier judges the approvals of an ordinary entry as its commit does
+/// (fa-dgmi), in the state its month had then: an adjusting entry written past
+/// the kernel into a Closed month is drift that says why.
+#[test]
+fn verify_entry_approvals_names_an_adjusting_entry_without_its_approver() {
+    use fa_model::ApprovalRef;
+    type Cite = fn(&mut Harness, [u8; 32]) -> Vec<ApprovalRef>;
+    let closed_march = || {
+        let mut h = harness();
+        let march = h.march.clone();
+        h.transition(&march, PeriodTransition::Close, b"mar-close")
+            .unwrap();
+        h
+    };
+
+    // While its month is Open an adjusting entry needs no approver, and that
+    // the month closed since changes nothing. In a Closed one it needs one.
+    let mut h = harness();
+    let march = h.march.clone();
+    let early = h.proposal(h.rent_legs(100), b"early", EntryClass::ADJUSTING);
+    h.post(h.request(early, &["post"])).unwrap();
+    h.transition(&march, PeriodTransition::Close, b"mar-close")
+        .unwrap();
+    let late = h.proposal(h.rent_legs(200), b"late", EntryClass::ADJUSTING);
+    let approval = h
+        .approve_digest(APPROVER, late.proposal_digest().unwrap())
+        .unwrap();
+    let mut request = h.request(late, &["post", "post_closed"]);
+    request.approvals = vec![approval];
+    h.post(request).unwrap();
+    let lawful = entry_approvals(&h, None);
+    assert!(lawful.is_green(), "{:?}", lawful.drift);
+    assert_eq!(
+        lawful.approvals,
+        ApprovalsJudged {
+            checked: 1,
+            unissued: 1,
+            ..ApprovalsJudged::default()
+        }
+    );
+    // Every entry is looked at, except the transitions `verify periods` judges.
+    let others =
+        h.db.vertices()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.labels.contains(&label::ENTRY))
+            .map(|row| read_entry(&h.db, row.vid).unwrap().unwrap().0)
+            .filter(|entry| entry.proposal.class != EntryClass::PERIOD_CONTROL)
+            .count();
+    assert_eq!(lawful.entries_checked, others);
+
+    let faults: [(Cite, &str); 4] = [
+        (
+            |_, _| Vec::new(),
+            "requires 1 approval(s); 0 valid approval(s) supplied",
+        ),
+        (
+            |h, _| vec![h.approve_digest(APPROVER, [11; 32]).unwrap()],
+            "approval 0 binds a different proposal digest",
+        ),
+        (
+            |h, digest| {
+                // Approving something else registers the approver's key.
+                h.approve_digest(APPROVER, [11; 32]).unwrap();
+                vec![h.forged_approval(APPROVER, digest)]
+            },
+            "the signature is not the current key's signature of this approval's digest",
+        ),
+        (
+            |h, digest| vec![h.approve_digest(PRINCIPAL, digest).unwrap()],
+            "prepared this entry and cannot approve it",
+        ),
+    ];
+    for (cite, reason) in faults {
+        let mut h = closed_march();
+        let proposal = h.proposal(h.rent_legs(100), b"forged", EntryClass::ADJUSTING);
+        let entry = write_entry_citing(&mut h, proposal, cite);
+        assert_unapproved(&h, entry, "Adjusting", reason);
+    }
+
+    // What the month did not admit then, no approval makes good, and neither
+    // does a month that is open again.
+    let mut h = closed_march();
+    let proposal = h.proposal(h.rent_legs(100), b"forged", EntryClass::ORIGINAL);
+    let entry = write_entry_citing(&mut h, proposal, |h, digest| {
+        vec![h.approve_digest(APPROVER, digest).unwrap()]
+    });
+    let reason =
+        format!("`{march}` was Closed then, and admits no Original entry with any approvals");
+    assert_unapproved(&h, entry, "Original", &reason);
+    let to = PeriodState::Open;
+    write_transition_raw(
+        &mut h,
+        &march,
+        PeriodTransition::Reopen { to },
+        b"again",
+        None,
+    );
+    assert_unapproved(&h, entry, "Original", &reason);
+}
+
+/// A changed account limit takes a second person, though no row of
+/// `sod_policy.toml` says so: the verifier asks for the approval that the
+/// commit asked for (fa-dgmi).
+#[test]
+fn verify_entry_approvals_names_a_limit_change_without_its_approver() {
+    use fa_journal::limit::{
+        AccountLimitChangeRequest, AccountLimitChangeSpec, BalanceLimit, LimitScope,
+        limit_change_proposal, record_account_limit_change,
+    };
+    let change = |h: &Harness, upper: i128| {
+        let reason = "the board set a ceiling".to_string();
+        let limit = |upper| BalanceLimit {
+            lower: None,
+            upper: Some(upper),
+            scope: LimitScope::Lifetime,
+        };
+        let spec = AccountLimitChangeSpec {
+            account: h.cash,
+            old_limit: (upper != 1_000_000).then(|| limit(1_000_000)),
+            new_limit: Some(limit(upper)),
+            effective_from_period: None,
+            allow_existing_breach: false,
+            reason: reason.clone(),
+        };
+        let description = Erasable::seal(&reason, None, &h.book.seal_key, [5; 32], [6; 24]);
+        let key = upper.to_string().into_bytes();
+        let proposal = limit_change_proposal(
+            &h.book,
+            &spec,
+            PRINCIPAL,
+            &key,
+            Vec::new(),
+            description.clone(),
+        )
+        .unwrap();
+        (spec, key, description, proposal)
+    };
+
+    let mut h = harness();
+    let (spec, key, description, proposal) = change(&h, 1_000_000);
+    let approval = h
+        .approve_digest(APPROVER, proposal.proposal_digest().unwrap())
+        .unwrap();
+    let ctx = h.ctx();
+    let request = AccountLimitChangeRequest {
+        spec,
+        principal: PRINCIPAL,
+        key: &key,
+        description,
+        evidence: Vec::new(),
+        approvals: vec![approval],
+        capability: Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+    };
+    h.runtime
+        .block_on(record_account_limit_change(
+            &mut h.db, &ctx, &h.book, request,
+        ))
+        .unwrap()
+        .unwrap();
+    let lawful = entry_approvals(&h, None);
+    assert!(lawful.is_green(), "{:?}", lawful.drift);
+    assert_eq!(lawful.approvals.checked, 1);
+
+    let (.., proposal) = change(&h, 2_000_000);
+    let entry = write_entry_citing(&mut h, proposal, |_, _| Vec::new());
+    let reason = "requires 1 approval(s); 0 valid approval(s) supplied";
+    assert_unapproved(&h, entry, "SchemaControl", reason);
+}
+
+/// What the journal does not record is counted, neither passed over nor held
+/// against the entry (fa-dgmi).
+#[test]
+fn verify_entry_approvals_says_what_the_journal_cannot_show() {
+    // An exact Reversal in a Closed month needs an approver only if an agent
+    // prepared it, and an entry does not say which profile its preparer had.
+    // With an approver it is in order either way.
+    let mut h = harness();
+    let march = h.march.clone();
+    let rents = [(5_000, b"rent-1"), (6_000, b"rent-2")].map(|(cents, key)| {
+        let proposal = h.proposal(h.rent_legs(cents), key, EntryClass::ORIGINAL);
+        let posted = h.post(h.request(proposal, &["post"])).unwrap();
+        (posted.entry_ref(), cents)
+    });
+    h.transition(&march, PeriodTransition::Close, b"mar-close")
+        .unwrap();
+    for (approved, (target, cents)) in rents.into_iter().enumerate() {
+        let reversal = h.reversal_of(target, cents, &[b'u', approved as u8]);
+        let digest = reversal.proposal_digest().unwrap();
+        let mut request = h.request(reversal, &["post", "post_closed"]);
+        if approved == 1 {
+            request.approvals = vec![h.approve_digest(APPROVER, digest).unwrap()];
+        }
+        h.post(request).unwrap();
+        let found = entry_approvals(&h, None);
+        assert!(found.is_green(), "{:?}", found.drift);
+        assert_eq!(
+            found.approvals,
+            ApprovalsJudged {
+                checked: approved,
+                unsigned: 0,
+                unissued: approved,
+                preparer_unknown: 1,
+            }
+        );
+    }
+
+    // Books hold unsigned approvals from before their approver had a key.
+    let mut h = harness();
+    h.transition(&march, PeriodTransition::Close, b"mar-close")
+        .unwrap();
+    let proposal = h.proposal(h.rent_legs(100), b"unsigned", EntryClass::ADJUSTING);
+    write_entry_citing(&mut h, proposal, |h, digest| {
+        let approval = h.historical_approval(APPROVER, digest);
+        h.approve_digest(APPROVER, [11; 32]).unwrap();
+        vec![approval]
+    });
+    let found = entry_approvals(&h, None);
+    assert!(found.is_green(), "{:?}", found.drift);
+    assert_eq!(
+        found.approvals,
+        ApprovalsJudged {
+            checked: 1,
+            unsigned: 1,
+            unissued: 1,
+            preparer_unknown: 0,
+        }
+    );
 }
 
 #[test]

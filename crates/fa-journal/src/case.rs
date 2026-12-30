@@ -72,7 +72,7 @@ use fa_model::{
 };
 use fa_policy::{Capability, Intent};
 use fa_registry::evidence_policy::EvidencePolicy;
-use fa_time::DateDay;
+use fa_time::{DateDay, PeriodState};
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
@@ -1728,6 +1728,7 @@ fn manifest_of<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     view: &CaseView,
+    at: CommitSeq,
 ) -> Outcome<CaseManifest> {
     let ordinal = view.body.ordinal;
     let (CaseState::Rehearsed, Some(rehearsal)) = (view.state, view.rehearsal.as_ref()) else {
@@ -1738,7 +1739,8 @@ fn manifest_of<V: asupersync::fs::Vfs + Clone>(
             "Rehearsed",
         )));
     };
-    let Some(scenario) = crate::scenario::read_scenario(db, book, &rehearsal.scenario)? else {
+    let scenario = crate::scenario::read_scenario_at(db, book, &rehearsal.scenario, at)?;
+    let Some(scenario) = scenario else {
         return Ok(Err(rehearsal_refused(format!(
             "case {ordinal}'s scenario `{}` is not in this book",
             rehearsal.scenario
@@ -1785,9 +1787,81 @@ pub fn case_manifest<V: asupersync::fs::Vfs + Clone>(
     ordinal: u32,
 ) -> Outcome<CaseManifest> {
     match read_case(db, book, ordinal)? {
-        Some(view) => manifest_of(db, book, &view),
+        Some(view) => manifest_of(db, book, &view, db.frontier()?),
         None => Ok(Err(unknown(ordinal))),
     }
+}
+
+/// What a recorded Approve is judged over: the case's gate, and the posting
+/// rule its approvers were already held to ([`lineage_rule`]).
+pub(crate) struct RecordedApproval {
+    pub gate: MemberGate,
+    pub lineage_rule: Option<&'static str>,
+}
+
+/// What the Approve record `entry`, recorded at `recorded_at`, was judged
+/// over, derived again from the records before it. A manifest its rehearsal
+/// does not give is refused: its approvals would bind something else than the
+/// case's entries, or leave out a planner who may not approve.
+pub(crate) fn recorded_approval<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    entry: &fa_model::Entry,
+    recorded_at: CommitSeq,
+) -> Outcome<RecordedApproval> {
+    let before = CommitSeq(recorded_at.0.saturating_sub(1));
+    let Some(ControlPayload::LifecycleTransition { object_ref, .. }) = &entry.proposal.control
+    else {
+        return Err(KernelError::Corrupt(
+            "an Approve record names no case".into(),
+        ));
+    };
+    let Some((_, manifest)) = entry
+        .proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::CASE_APPROVAL_EXTENSION)
+    else {
+        return Err(KernelError::Corrupt(
+            "an Approve record carries no manifest".into(),
+        ));
+    };
+    let manifest = CaseManifest::decode(manifest)?;
+    let Some(view) = read_case_at(db, book, *object_ref, before)? else {
+        return Err(KernelError::Corrupt(format!(
+            "{:032x} was no restatement case of this book when it was approved",
+            object_ref.0
+        )));
+    };
+    match manifest_of(db, book, &view, before)? {
+        Ok(rehearsed) if rehearsed == manifest => {}
+        Ok(_) => {
+            return Ok(Err(membership(format!(
+                "case {}'s approved manifest is not the one its rehearsal gives",
+                view.body.ordinal
+            ))));
+        }
+        Err(refusal) => return Ok(Err(refusal)),
+    }
+    Ok(Ok(RecordedApproval {
+        gate: MemberGate {
+            approvals: entry.approvals.clone(),
+            digest: manifest.digest()?,
+            preparers: manifest.preparers(),
+        },
+        lineage_rule: lineage_rule(view.body.kind)?,
+    }))
+}
+
+/// The rule of the entries a case of `kind` posts, if it names
+/// `session_lineage` (a Restatement's does, plan §14.3). It binds the case's
+/// approvals at its Post, so a pairing it refuses is refused at the Approve,
+/// before the approvals are fixed.
+fn lineage_rule(kind: CaseKind) -> Result<Option<&'static str>, KernelError> {
+    Ok(match posting_class(kind).and_then(EntryClass::name) {
+        Some(class) => steward()?.posting_rule_excluding(class, "session_lineage"),
+        None => None,
+    })
 }
 
 /// Approve case `ordinal` (Rehearsed → Approved): one commit journaling the
@@ -1829,7 +1903,7 @@ pub async fn approve_case<V: asupersync::fs::Vfs + Clone>(
             }
         }
     } else {
-        match manifest_of(db, book, &view)? {
+        match manifest_of(db, book, &view, db.frontier()?)? {
             Ok(manifest) => manifest,
             Err(r) => return Ok(Err(r)),
         }
@@ -1950,15 +2024,7 @@ pub async fn approve_case<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    // The entries' own rule (a Restatement's names `session_lineage`, plan
-    // §14.3) binds these approvals at the case's Post; a pairing that rule
-    // refuses is refused here, before the case is Approved and its
-    // approvals fixed.
-    let lineage_rule = match posting_class(view.body.kind).and_then(EntryClass::name) {
-        Some(class) => steward()?.posting_rule_excluding(class, "session_lineage"),
-        None => None,
-    };
-    if let Some(rule) = lineage_rule
+    if let Some(rule) = lineage_rule(view.body.kind)?
         && let Err(r) = crate::policy::authorize_lineage(
             &txn, db, book, &approvals, &digest, epoch, rule, principal, &preparers,
         )?
@@ -2467,10 +2533,99 @@ pub(crate) fn admit_member<V: asupersync::fs::Vfs + Clone>(
     if state != CaseState::Approved {
         return Ok(Err(wrong_state(member.ordinal, state, "Post", "Approved")));
     }
-    let Some(view) = read_case(db, book, member.ordinal)? else {
+    let at = db.frontier()?;
+    let Some(view) = read_case_at(db, book, vid, at)? else {
         return Ok(Err(unknown(member.ordinal)));
     };
     witness_case_history(txn, db, book, &view)?;
+    let gate = match member_gate(db, book, &view, proposal, member, period, at)? {
+        Ok(gate) => gate,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Some(rehearsal) = &view.rehearsal {
+        witness_control_source(
+            txn,
+            db,
+            book,
+            member.plan,
+            EntryClass::SCENARIO_CONTROL,
+            scenario_vid(book.book_id, &rehearsal.scenario),
+        )?;
+    }
+    Ok(Ok(gate))
+}
+
+/// The gate of a posting recorded at `recorded_at`, while `period` was
+/// `state`, that is, or has to be, the entry of a restatement case: what
+/// [`admit_member`] decided at its commit, derived again from the records
+/// before it. `None` for a posting that is no case's.
+pub(crate) fn recorded_member<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    proposal: &EntryPayload,
+    period: &str,
+    state: PeriodState,
+    recorded_at: CommitSeq,
+) -> Outcome<Option<MemberGate>> {
+    let claim = proposal
+        .extensions
+        .iter()
+        .find(|(tag, _)| *tag == fa_model::entry::CASE_MEMBER_EXTENSION);
+    // Only a Locked year is closed again under a case, and only so.
+    let closing = proposal.class == EntryClass::CLOSING;
+    let closed_again = closing && state == PeriodState::Locked;
+    let Some((_, claim)) = claim else {
+        return Ok(if case_bound(proposal.class) || closed_again {
+            Err(membership(format!(
+                "a {} entry{} belongs to a restatement case, and this one names none",
+                proposal.class.name().unwrap_or("?"),
+                if closed_again {
+                    " in a Locked period"
+                } else {
+                    ""
+                }
+            )))
+        } else {
+            Ok(None)
+        });
+    };
+    if closing && !closed_again {
+        return Ok(Err(crate::closing::case_scope_refusal()));
+    }
+    let member = CaseMember::decode(claim)?;
+    if !case_bound(proposal.class) && !closing {
+        return Ok(Err(membership(format!(
+            "only a case-bound entry names a case, and this is a {} entry",
+            proposal.class.name().unwrap_or("?")
+        ))));
+    }
+    let before = CommitSeq(recorded_at.0.saturating_sub(1));
+    let vid = restatement_case_vid(book.book_id, member.ordinal);
+    let Some(view) = read_case_at(db, book, vid, before)? else {
+        return Ok(Err(unknown(member.ordinal)));
+    };
+    if view.state != CaseState::Approved {
+        return Ok(Err(wrong_state(
+            member.ordinal,
+            view.state,
+            "Post",
+            "Approved",
+        )));
+    }
+    Ok(member_gate(db, book, &view, proposal, member, period, before)?.map(Some))
+}
+
+/// The gate of `proposal` as `member` of the Approved case `view`, over the
+/// records retained at `at` (see [`admit_member`]).
+fn member_gate<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    view: &CaseView,
+    proposal: &EntryPayload,
+    member: CaseMember,
+    period: &str,
+    at: CommitSeq,
+) -> Outcome<MemberGate> {
     // A delta-law entry corrects the period it is dated in, so that period
     // is one the case affects.
     let delta = posting_class(view.body.kind).and_then(delta_kind).is_some();
@@ -2523,7 +2678,7 @@ pub(crate) fn admit_member<V: asupersync::fs::Vfs + Clone>(
             member.plan.0, member.ordinal
         ))));
     };
-    let planned = crate::scenario::read_scenario(db, book, &rehearsal.scenario)?
+    let planned = crate::scenario::read_scenario_at(db, book, &rehearsal.scenario, at)?
         .and_then(|s| s.intents.into_iter().find(|p| p.record == member.plan))
         .ok_or_else(|| {
             KernelError::Corrupt(format!(
@@ -2531,14 +2686,6 @@ pub(crate) fn admit_member<V: asupersync::fs::Vfs + Clone>(
                 member.ordinal, member.plan.0, rehearsal.scenario
             ))
         })?;
-    witness_control_source(
-        txn,
-        db,
-        book,
-        member.plan,
-        EntryClass::SCENARIO_CONTROL,
-        scenario_vid(book.book_id, &rehearsal.scenario),
-    )?;
     let intent = planned
         .intent
         .canonical_bytes()
@@ -3496,8 +3643,18 @@ pub fn read_case<V: asupersync::fs::Vfs + Clone>(
     ordinal: u32,
 ) -> Result<Option<CaseView>, KernelError> {
     let vid = restatement_case_vid(book.book_id, ordinal);
-    match db.vertex(vid)? {
-        Some(row) => view_of(db, book, &row).map(Some),
+    read_case_at(db, book, vid, db.frontier()?)
+}
+
+/// The case stored at `vid` as its records stated it at `at`.
+fn read_case_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    vid: VId,
+    at: CommitSeq,
+) -> Result<Option<CaseView>, KernelError> {
+    match db.vertex_at(vid, at)? {
+        Some(row) => view_of(db, book, &row, at).map(Some),
         None => Ok(None),
     }
 }
@@ -3522,6 +3679,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     row: &VertexRow,
+    seq: CommitSeq,
 ) -> Result<CaseView, KernelError> {
     let vid = row.vid;
     if row.labels.as_slice() != [label::RESTATEMENT_CASE] {
@@ -3545,7 +3703,6 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     let mut approval = None;
     let mut posted = Vec::new();
     let mut disclosure = None;
-    let seq = db.frontier()?;
     for evid in db.in_neighbours_at(vid, relation::IN_CASE, seq)? {
         let Some(src) = db.vertex_at(evid, seq)? else {
             continue;
@@ -3558,7 +3715,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         if entry.proposal.class != EntryClass::CASE_CONTROL {
             continue;
         }
-        if !crate::outcome::verify_control_recorded(db, &src, &entry)? {
+        if !crate::outcome::verify_control_recorded_at(db, &src, &entry, seq)? {
             return Err(KernelError::Corrupt(format!(
                 "case record {:032x} has no unchanged original outcome",
                 evid.0

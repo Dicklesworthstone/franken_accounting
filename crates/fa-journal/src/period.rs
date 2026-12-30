@@ -2968,18 +2968,20 @@ fn check_periods<V: asupersync::fs::Vfs + Clone>(
                 recorded_at: taken.recorded_at,
                 preparer: taken.preparer,
                 approvals: &taken.approvals,
-                proposal_digest: &taken.proposal_digest,
+                approved_digest: &taken.proposal_digest,
                 key: &key,
+                matrix_approvals: 0,
+                agent_approvals: Some(0),
                 case_preparers: taken.case.and_then(|case| case_preparers.get(&case)),
+                posting: None,
+                lineage_rule: None,
             },
             known_at,
             signatures,
         );
         let why = match judged {
             Ok(Ok(judged)) => {
-                approvals.checked += judged.checked;
-                approvals.unsigned += judged.unsigned;
-                approvals.unissued += judged.unissued;
+                approvals.add(judged);
                 continue;
             }
             Ok(Err(refusal)) => refusal.message,

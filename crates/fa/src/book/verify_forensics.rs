@@ -329,6 +329,22 @@ impl Book {
         ))
     }
 
+    /// Verify complete native Entry history and judge the approvals recorded
+    /// with every posting and book control again (plan §14.3, FA-INV-10), under
+    /// the authority [`Self::verify_periods_with_history`] asks for. That call
+    /// judges the approvals of the period transitions.
+    pub fn verify_entry_approvals_with_history(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::EntryApprovalsHistoryVerification> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.verify_entry_approvals_with_history(&purposes, principal, capability, known_at)
+        ))
+    }
+
     /// Explain an account's register cells in one period (`fa explain
     /// balance`, Doctrine 8): the cells, the fold they belong to, every
     /// contributing leg with its recorded sequence, and the cells' known-at

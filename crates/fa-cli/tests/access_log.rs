@@ -2290,6 +2290,18 @@ fn batch5_future_known_at_and_since_refuse_before_access_event() {
             ],
         ),
         (
+            "verify approvals --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "verify",
+                "approvals",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
             "verify search --as-known-at head+1",
             2,
             vec![

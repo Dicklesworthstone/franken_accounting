@@ -38,6 +38,7 @@ pub mod disposal;
 pub mod draft;
 pub mod engagement;
 pub mod entity;
+pub mod entry_approvals;
 pub mod entry_history;
 pub mod entry_storage;
 pub mod evidence;
@@ -166,6 +167,10 @@ pub use engagement::{
     file_procedure_run, file_workpaper, list_engagements, open_engagement, prior_period_error,
     propose_adjustment, read_engagement, read_uncorrected_engagement_chain, record_draw,
     superseder_at, uncorrected_misstatements, with_prior_period_error,
+};
+pub use entry_approvals::{
+    EntryApprovalsHistoryVerification, EntryApprovalsVerification, verify_entry_approvals,
+    verify_entry_approvals_with_history,
 };
 pub use entry_history::{EntryHistoryVerification, verify_entry_history};
 pub use evidence::{

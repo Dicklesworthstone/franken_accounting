@@ -350,6 +350,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Verify native Entry integrity and judge the approvals recorded with
+    /// every posting and book control again at one captured prefix, with the
+    /// admission and history loading of [`Self::verify_periods_with_history`],
+    /// which judges the period transitions.
+    pub async fn verify_entry_approvals_with_history(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::EntryApprovalsHistoryVerification> {
+        Ok(fa_journal::verify_entry_approvals_with_history(
+            &mut self.db,
+            cx,
+            &self.context,
+            principal,
+            capability,
+            known_at,
+            &crate::book::PRINCIPAL_SIGNATURES,
+        )
+        .await?)
+    }
+
     pub fn explain_balance(
         &self,
         cx: &PurposeContexts,

@@ -1,19 +1,20 @@
-//! `fa verify book|registers|projections|availability|open-items|schedules|periods|usage|fx-conversion|entities|replay|...`
+//! `fa verify book|registers|projections|availability|open-items|schedules|periods|approvals|usage|fx-conversion|entities|replay|...`
 //! (plan §15.3, §16; extracted from `cli.rs` in Wave 6, `fa-r8zg.5`).
 
 use fa::book::{Book, BookError, BookKeys, Entropy};
 use fa_journal::{Capability, UnitPolicy};
 use fa_money::Amount;
-use fgdb_types::CommitSeq;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
 use super::{
-    Ctx, Fail, admit_registers, admit_whole_book_read, hex, kind_name, known_at_flag,
-    periods_selector, reject_future_functional_prefix, render_amount, selected_periods, side_name,
-    unhandled, usage, verify_functional_registers_cmd, verify_retention, verify_search,
+    BookRef, BookSource, Ctx, Fail, Out, admit_registers, admit_whole_book_read, hex, kind_name,
+    known_at_flag, periods_selector, reject_future_functional_prefix, render_amount,
+    selected_periods, side_name, unhandled, usage, verify_functional_registers_cmd,
+    verify_retention, verify_search,
 };
 
 fn drift_json(drifts: &[fa_registers::Drift]) -> Vec<Json> {
@@ -160,9 +161,10 @@ fn verify_usage_at(
 /// The targets `fa verify book` runs, cheapest first (plan §15.3 Proofs;
 /// fa-waow). Fiscal-year closing and external export verification require
 /// their own selected year or artifact.
-const BOOK_VERIFY_TARGETS: [&str; 17] = [
+const BOOK_VERIFY_TARGETS: [&str; 18] = [
     "projections",
     "periods",
+    "approvals",
     "schedules",
     "assets",
     "accumulator",
@@ -437,6 +439,186 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
 }
 
+/// Admit current whole-book read and verify authority on trunk before branch
+/// selection, timestamp resolution or native history loading, then open the
+/// book at the prefix `--as-known-at` selects, at or before its head.
+fn open_history_prefix<'b>(
+    books: &'b mut BookSource<'_>,
+    out: &Out,
+    args: &Args,
+    principal: VId,
+    capability: &Capability,
+    what: &str,
+) -> Result<(BookRef<'b>, Option<CommitSeq>), Fail> {
+    let mut resolved_known_at = None;
+    let book = books.open_admitted_unstamped(args, |book| {
+        fa_policy::admit_read(capability, principal, book.context().book_id)
+            .and_then(|()| fa_policy::require(capability, fa_policy::Op::Verify, what))
+            .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(principal, capability)??;
+        let (known_at, _) = known_at_flag(args, book, out, capability)?;
+        if let Some(seq) = known_at
+            && let super::RecordedSeqCheck::BeyondHead(head) =
+                super::check_recorded_seq_not_future(book, capability, seq)?
+        {
+            let (msg, fix) = match head {
+                Some(head) => (
+                    format!(
+                        "verification prefix {} exceeds the book head {}",
+                        seq.0, head.0
+                    ),
+                    format!("verify at or before {}", head.0),
+                ),
+                None => (
+                    format!("verification prefix {} exceeds the book head", seq.0),
+                    "verify at or before the current book head".to_string(),
+                ),
+            };
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                msg,
+                "plan §7.1 (recorded prefixes)",
+                fix,
+            )));
+        }
+        resolved_known_at = Some(known_at);
+        Ok(())
+    })?;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
+    }
+    Ok((book, known_at))
+}
+
+/// What the journal alone does not show about the approvals judged, for a
+/// reader; empty when it shows everything.
+fn approvals_not_shown(approvals: &fa_journal::ApprovalsJudged) -> String {
+    let mut said = String::new();
+    if approvals.unsigned != 0 {
+        said.push_str(&format!(
+            "; {} approval(s) carry no signature: they name an approver, and nothing shows that this principal approved",
+            approvals.unsigned
+        ));
+    }
+    if approvals.unissued != 0 {
+        said.push_str(&format!(
+            "; the capability behind {} approval(s) was never journaled: that it could approve is the approval's own word",
+            approvals.unissued
+        ));
+    }
+    if approvals.preparer_unknown != 0 {
+        said.push_str(&format!(
+            "; {} entry(s) have the approvals they need if a person prepared them, and not if an agent did: the journal does not record which",
+            approvals.preparer_unknown
+        ));
+    }
+    said
+}
+
+/// `fa verify approvals [--as-known-at HEAD|<seq>|<RFC3339>]` (plan §14.3,
+/// FA-INV-10): the approvals recorded with every posting and book control,
+/// judged again as a commit judges them, over the immutable history of one
+/// recorded prefix. `verify periods` judges those of the period transitions.
+fn verify_approvals(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    const EXAMPLE: &str =
+        "fa verify approvals --book <dir> [--as-known-at HEAD|<seq>|<RFC3339>] [--json]";
+    if args.positional.len() > 2 {
+        return Err(usage(
+            "verify approvals takes no extra positional arguments",
+            EXAMPLE,
+        ));
+    }
+    if args.flag("--period").is_some() || args.flag("--fiscal-year").is_some() {
+        return Err(usage(
+            "verify approvals checks every posting and book control at the selected prefix; it takes no period filter",
+            EXAMPLE,
+        ));
+    }
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "verify"])?;
+    let out = &ctx.out;
+    let (mut book, known_at) = open_history_prefix(
+        &mut ctx.books,
+        out,
+        args,
+        principal,
+        &capability,
+        "verifying recorded approvals",
+    )?;
+    let verified = match book.verify_entry_approvals_with_history(principal, &capability, known_at)
+    {
+        Ok(result) => result?,
+        Err(BookError::Kernel(fa_journal::KernelError::Corrupt(problem))) => {
+            return Err(Fail::Verification {
+                message: format!("the history the approvals belong to does not verify: {problem}"),
+                detail: obj(vec![("problem", s(&problem))]),
+                cite: Some("FA-INV-02 (immutable journal history)".into()),
+                fix: Some(
+                    "retain this finding with fa verify approvals --json and the same --book and --as-known-at; preserve the original native history".into(),
+                ),
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let history = verified.history;
+    let v = verified.entries;
+    let approvals = v.approvals;
+    out.at_prefix(&book, v.known_at);
+    let fields = vec![
+        ("known_at", Json::Int(i128::from(v.known_at.0))),
+        ("entries_checked", Json::Int(v.entries_checked as i128)),
+        (
+            "history_commits_checked",
+            Json::Int(i128::from(history.commits_checked)),
+        ),
+        (
+            "history_entries_checked",
+            Json::Int(history.entries_checked as i128),
+        ),
+        ("approvals_checked", Json::Int(approvals.checked as i128)),
+        ("unsigned_approvals", Json::Int(approvals.unsigned as i128)),
+        ("unissued_approvals", Json::Int(approvals.unissued as i128)),
+        (
+            "preparer_unknown_entries",
+            Json::Int(approvals.preparer_unknown as i128),
+        ),
+        ("drift", Json::Arr(v.drift.iter().map(s).collect())),
+    ];
+    if v.is_green() {
+        out.event(
+            "approvals_verified",
+            fields,
+            &format!(
+                "approvals verified through native history: {} commits, {} posting(s) and book control(s) with {} approval(s), each entry authorized as recorded at {}{}",
+                history.commits_checked,
+                v.entries_checked,
+                approvals.checked,
+                v.known_at.0,
+                approvals_not_shown(&approvals)
+            ),
+        );
+        Ok(())
+    } else {
+        Err(Fail::Verification {
+            message: format!(
+                "{} recorded entry(s) without the approvals they need: {}",
+                v.drift.len(),
+                v.drift.join("; ")
+            ),
+            detail: obj(fields),
+            cite: Some("FA-INV-10 (an entry stands on the approvals its period and its rule ask for, each bound to what was recorded)".into()),
+            fix: Some(
+                "retain this finding with fa verify approvals --json and the same --book and --as-known-at; read each entry with fa entry show <vid>, and correct a posting nobody approved with a Reversal, never in place".into(),
+            ),
+        })
+    }
+}
+
 pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let target = args.positional.get(1).map(String::as_str);
     if let Some(flag) = args.flags.keys().find(|flag| flag.starts_with("--expect-"))
@@ -462,16 +644,19 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag("--as-known-at").is_some()
         && !matches!(
             target,
-            Some("periods" | "close" | "usage" | "fx-conversion" | "search" | "assets")
+            Some(
+                "periods" | "approvals" | "close" | "usage" | "fx-conversion" | "search" | "assets"
+            )
         )
     {
         return Err(usage(
-            "--as-known-at is supported only by verify periods, verify close, verify usage, verify fx-conversion, verify search and verify assets",
-            "select periods, close, usage, fx-conversion, search or assets for historical verification, or omit --as-known-at",
+            "--as-known-at is supported only by verify periods, verify approvals, verify close, verify usage, verify fx-conversion, verify search and verify assets",
+            "select periods, approvals, close, usage, fx-conversion, search or assets for historical verification, or omit --as-known-at",
         ));
     }
     match target {
         Some("book") => verify_book(ctx, args),
+        Some("approvals") => verify_approvals(ctx, args),
         Some("assets") => crate::asset::verify_assets(ctx, args),
         Some("export") => crate::export::verify_export(ctx, args),
         Some("fx-conversion") => verify_fx_conversion(ctx, args),
@@ -1100,58 +1285,14 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let principal = ctx.principal(args);
             let capability = ctx.capability(args, &["read", "verify"])?;
-            let mut resolved_known_at = None;
-            let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-                // Admit current whole-book authority on trunk before branch
-                // selection, timestamp resolution, or native history loading.
-                fa_policy::admit_read(&capability, principal, book.context().book_id)
-                    .and_then(|()| {
-                        fa_policy::require(
-                            &capability,
-                            fa_policy::Op::Verify,
-                            "verifying complete period history",
-                        )
-                    })
-                    .and_then(|()| {
-                        fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
-                    })
-                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-                book.read_scope(principal, &capability)??;
-                let (known_at, _) = known_at_flag(args, book, out, &capability)?;
-                if let Some(seq) = known_at
-                    && let super::RecordedSeqCheck::BeyondHead(head) =
-                        super::check_recorded_seq_not_future(book, &capability, seq)?
-                {
-                    let (msg, fix) = match head {
-                        Some(head) => (
-                            format!(
-                                "verification prefix {} exceeds the book head {}",
-                                seq.0, head.0
-                            ),
-                            format!("verify at or before {}", head.0),
-                        ),
-                        None => (
-                            format!("verification prefix {} exceeds the book head", seq.0),
-                            "verify at or before the current book head".to_string(),
-                        ),
-                    };
-                    return Err(Fail::Refusal(fa_journal::Refusal::new(
-                        fa_journal::refusal::code::STRUCTURE,
-                        fa_journal::exit::USAGE,
-                        msg,
-                        "plan §7.1 (recorded prefixes)",
-                        fix,
-                    )));
-                }
-                resolved_known_at = Some(known_at);
-                Ok(())
-            })?;
-            let known_at = resolved_known_at.flatten();
-            if let Some(seq) = known_at {
-                out.at_prefix(&book, seq);
-            } else {
-                out.at_book(&book)?;
-            }
+            let (mut book, known_at) = open_history_prefix(
+                &mut ctx.books,
+                out,
+                args,
+                principal,
+                &capability,
+                "verifying complete period history",
+            )?;
             let verified = match book.verify_periods_with_history(principal, &capability, known_at)
             {
                 Ok(result) => result?,
@@ -1218,18 +1359,13 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "periods_verified",
                     fields,
                     &format!(
-                        "periods verified through native history: {} commits, {} immutable entries, {} periods, {} transition(s) with {} approval(s); state mirrors agree at {}{}{}{}",
+                        "periods verified through native history: {} commits, {} immutable entries, {} periods, {} transition(s) with {} approval(s); state mirrors agree at {}{}{}",
                         history.commits_checked, history.entries_checked,
                         v.periods_checked, v.transitions_checked, approvals.checked, v.known_at.0,
                         if v.legacy_periods == 0 { String::new() } else {
                             format!("; {} legacy period(s) use the calendar baseline without journaled creation provenance", v.legacy_periods)
                         },
-                        if approvals.unsigned == 0 { String::new() } else {
-                            format!("; {} approval(s) carry no signature: they name an approver, and nothing shows that this principal approved", approvals.unsigned)
-                        },
-                        if approvals.unissued == 0 { String::new() } else {
-                            format!("; the capability behind {} approval(s) was never journaled: that it could approve is the approval's own word", approvals.unissued)
-                        }
+                        approvals_not_shown(&approvals)
                     ),
                 );
                 Ok(())

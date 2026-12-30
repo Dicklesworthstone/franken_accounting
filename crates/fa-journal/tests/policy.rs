@@ -5084,6 +5084,26 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     assert!(posted2.recorded_at() > posted.recorded_at());
     let _ = human_app;
 
+    // The verifier compares the families registered at each commit (fa-dgmi).
+    // Had an agent without a registered one prepared an entry, nothing would
+    // show that it is not its approver's, and the entry does not say who did.
+    let judged = |h: &Harness| {
+        let signatures = &signed_approval::FixtureVerifier;
+        let found = verify_entry_approvals(&h.db, &h.book, None, signatures).unwrap();
+        assert!(found.is_green(), "{:?}", found.drift);
+        found.approvals
+    };
+    let known = judged(&h);
+    assert_eq!((known.checked, known.preparer_unknown), (2, 0));
+    let plain = h.proposal(PREPARER, 7_500, b"mf-adj-plain", EntryClass::ADJUSTING);
+    let digest = plain.proposal_digest().unwrap();
+    let approval = h.approve(diff_fam_vid, digest).unwrap().approval();
+    let capability = human(PREPARER, &["post", "post_closed"]);
+    h.post(plain, capability, vec![approval])
+        .expect("a person without a model family is admitted");
+    let unknown = judged(&h);
+    assert_eq!((unknown.checked, unknown.preparer_unknown), (3, 1));
+
     // Append-only generation 1 rotation: update `same_fam_vid` from `claude-4` -> `gemini-3`
     // and verify `SUPERSEDES` edge + live SoD now admits `same_fam_vid`!
     let rotated_rec = PrincipalRecord::new(

@@ -945,7 +945,7 @@ checker_strength = "differential"
 first_gate = "G2"
 owner = "fa-llx"
 checkers = ["fa-policy::tests/sod_oracle.rs::engine_and_oracle_agree_on_every_transcript", "fa-registry::lib::sod_policy::tests::embedded_sod_policy_loads_and_governs_the_dangerous_classes"]
-negatives = ["fa-journal::tests/policy.rs::self_approval_is_refused_and_a_distinct_human_approval_admits", "fa-policy::tests/sod_oracle.rs::a_loosened_rule_is_caught_by_the_differential"]
+negatives = ["fa-journal::tests/policy.rs::self_approval_is_refused_and_a_distinct_human_approval_admits", "fa-policy::tests/sod_oracle.rs::a_loosened_rule_is_caught_by_the_differential", "fa-journal::tests/genesis.rs::verify_entry_approvals_names_an_adjusting_entry_without_its_approver", "fa-journal::tests/genesis_controls.rs::case_reopen::verify_entry_approvals_names_a_case_entry_approved_by_its_preparer"]
 waiver = "forbidden"
 
 [[clause]]

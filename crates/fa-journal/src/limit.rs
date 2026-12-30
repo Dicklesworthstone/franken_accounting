@@ -1444,6 +1444,9 @@ pub fn refusal(
 
 /// Schema-control kind tag for [`AccountLimitChangeSpec`] (`fa-r8zg.26`).
 pub const SCHEMA_CHANGE_ACCOUNT_LIMIT: u16 = 33;
+/// How many approvals a limit change takes. Its rule in `sod_policy.toml` is
+/// the chart installation's, which asks no one.
+pub(crate) const LIMIT_CHANGE_APPROVALS: u8 = 1;
 /// Payload magic for the durable observation & existing-breach finding vertex
 /// staged atomically alongside each `AccountLimitChange` control (`fa-r8zg.26`).
 pub const ACCOUNT_LIMIT_OBSERVATION_MAGIC: &[u8; 16] = b"FA-LIMIT-OBS-V1\0";
@@ -2908,7 +2911,7 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
             &proposal_digest,
             epoch,
             &sod_key,
-            1,
+            LIMIT_CHANGE_APPROVALS,
             preparer,
         )?
     {

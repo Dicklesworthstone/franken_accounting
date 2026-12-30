@@ -289,8 +289,9 @@ pub use fa_journal::closing::{
 pub use fa_journal::{
     AccountEffectivity, AccountLifecycleRecorded, ActiveExternalEvidencePolicy,
     ActiveRetentionPolicy, ActiveWitnessPolicy, AllocationPosting, AllocationTargetCell,
-    ConnectorTranscriptProof, DocumentEvidenceSummary, DocumentProvenanceProof, EventRow,
-    EvidenceExplanation, ExhibitMarkedOutcome, ExternalDocumentReference, ExternalEvidenceMode,
+    ConnectorTranscriptProof, DocumentEvidenceSummary, DocumentProvenanceProof,
+    EntryApprovalsHistoryVerification, EntryApprovalsVerification, EventRow, EvidenceExplanation,
+    ExhibitMarkedOutcome, ExternalDocumentReference, ExternalEvidenceMode,
     ExternalEvidencePolicyActivated, ExternalEvidencePolicyActivationRequest,
     ExternalEvidencePolicyRecord, ExternalIdRow, InstantSelection, InstrumentRow, LegalEntityRow,
     LineageEdgeSummary, LineageEntrySummary, LineageReport, ManualAssertionSummary, NetPosition,

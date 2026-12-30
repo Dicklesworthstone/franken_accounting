@@ -364,9 +364,28 @@ fn approved_case() -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
     (h, req, approved)
 }
 
-/// Case 1, Approved by [`REVIEWER`] and [`OTHER_REVIEWER`]: it affects
-/// FY2025-P12 and holds `members` entries, each planned by [`PLANNER`].
-pub(super) fn approved_case_of(members: usize) -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
+/// The entry that posts the first Plan record of case 1 when `principal`
+/// posts the case.
+pub(super) fn case_member(h: &Harness, principal: VId) -> EntryPayload {
+    let scenario = read_scenario(&h.db, &h.book, CASE_SCENARIO)
+        .unwrap()
+        .unwrap();
+    let planned = &scenario.intents[0];
+    derive_member(
+        h.book.book_id,
+        CaseKind::PriorPeriodAdjustment,
+        1,
+        planned.record,
+        planned.intent.proposal(),
+        principal,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// Case 1, Rehearsed: it affects FY2025-P12 and holds `members` entries, each
+/// planned by [`PLANNER`].
+pub(super) fn rehearsed_case_of(members: usize) -> Harness {
     let mut h = harness();
     let ctx = h.ctx();
     let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
@@ -520,6 +539,14 @@ pub(super) fn approved_case_of(members: usize) -> (Harness, CaseRequest, fa_jour
         ))
         .unwrap()
         .unwrap();
+    h
+}
+
+/// The case of [`rehearsed_case_of`], Approved by [`REVIEWER`] and
+/// [`OTHER_REVIEWER`].
+pub(super) fn approved_case_of(members: usize) -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
+    let mut h = rehearsed_case_of(members);
+    let ctx = h.ctx();
     let manifest = case_manifest(&h.db, &h.book, 1).unwrap().unwrap();
     assert_eq!(manifest.entries.len(), members);
     let digest = manifest.digest().unwrap();

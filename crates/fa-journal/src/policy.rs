@@ -50,7 +50,7 @@
 //! version admitted unsigned stay readable, and an operation they already
 //! authorized still replays its recorded outcome; nothing new may cite them,
 //! and `judge_recorded_approvals` counts them when it judges a recorded
-//! control again.
+//! entry again.
 //! Distinct keys show distinct key files, not distinct people: one person can
 //! register two.
 
@@ -448,10 +448,16 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
     };
     let mut lineages = None;
     if steward.excludes(key, "session_lineage") {
-        lineages = approval_lineages(txn, db, book, &witnessed.commitments)?;
+        lineages = approval_lineages(ApprovalReads::Txn(txn), db, book, &witnessed.commitments)?;
     }
     let model_families = if steward.excludes(key, "model_family") {
-        principal_model_families(txn, db, book, preparer, &witnessed.approvers)?
+        principal_model_families(
+            ApprovalReads::Txn(txn),
+            db,
+            book,
+            preparer,
+            &witnessed.approvers,
+        )?
     } else {
         None
     };
@@ -500,20 +506,34 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
     )
 }
 
-/// A recorded control and the approvals it cites, to be judged again.
+/// A recorded entry and the approvals it stands on, to be judged again.
 pub(crate) struct RecordedApprovals<'a> {
-    /// When the control was recorded.
+    /// When the entry was recorded.
     pub recorded_at: CommitSeq,
     pub preparer: VId,
     pub approvals: &'a [ApprovalRef],
-    pub proposal_digest: &'a [u8; 32],
+    /// What each approval must bind: the entry's own proposal, or the
+    /// manifest of the case it belongs to.
+    pub approved_digest: &'a [u8; 32],
     pub key: &'a SodKey,
+    /// How many approvals are asked for besides the rule: by
+    /// `admissibility.toml`, or by the change of an account's limit.
+    pub matrix_approvals: u8,
+    /// How many it takes, besides the rule, if an agent prepared the entry.
+    /// `None` for one that the book's own principal prepared: no agent did.
+    pub agent_approvals: Option<u8>,
     /// The principals who prepared an entry of the case it was taken under.
     pub case_preparers: Option<&'a BTreeSet<VId>>,
+    /// The posting the approvals name themselves, so an approver's limits are
+    /// judged over its legs and dates. `None` for a control or a manifest.
+    pub posting: Option<&'a EntryPayload>,
+    /// The posting rule that also holds a case's approvers to
+    /// `session_lineage` ([`authorize_lineage`]).
+    pub lineage_rule: Option<&'a str>,
 }
 
 /// How many recorded approvals were judged again, and of how many the journal
-/// alone does not show everything. Neither count is a fault.
+/// alone does not show everything. No count is a fault.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApprovalsJudged {
     pub checked: usize,
@@ -523,12 +543,26 @@ pub struct ApprovalsJudged {
     /// Their approver's capability was never journaled, only its commitment.
     /// That it held `approve`, and under which limits, is the approval's word.
     pub unissued: usize,
+    /// Entries, not approvals: their approvals are enough if a person prepared
+    /// them, and not shown to be enough if an agent did. The journal records
+    /// who prepared an entry, not whether that was as a person or an agent.
+    pub preparer_unknown: usize,
 }
 
-/// Judge the approvals recorded with a whole-book control as its commit did
-/// (plan §14.3): the same checks over the book as it stood just before the
-/// control was recorded, under the rule `sod_policy.toml` names for it. No
-/// approval may have been removed or rewritten since, up to `known_at`.
+impl ApprovalsJudged {
+    /// Add what another entry's approvals showed.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.checked += other.checked;
+        self.unsigned += other.unsigned;
+        self.unissued += other.unissued;
+        self.preparer_unknown += other.preparer_unknown;
+    }
+}
+
+/// Judge the approvals a recorded entry stands on as its commit did (plan
+/// §14.3): the same checks over the book as it stood just before the entry
+/// was recorded, under the rule `sod_policy.toml` names for it. No approval
+/// may have been removed or rewritten since, up to `known_at`.
 ///
 /// - A commit relies on what was checked when the approval and its approver's
 ///   keys were recorded. A record written past the kernel was never checked,
@@ -537,10 +571,13 @@ pub struct ApprovalsJudged {
 /// - An approval by a principal without a key, or under a capability that was
 ///   not journaled, is counted, not refused: books hold them from before both
 ///   were kept. A principal with a key could never leave the signature out.
-/// - The profile the preparer acted under is not recorded. No rule for a
-///   period transition depends on it: each asks for as many approvers of a
-///   person as of an agent, and only a person approves.
+/// - The profile the preparer acted under is not recorded, so the rule is
+///   evaluated for a person and for an agent. What fails for a person is
+///   refused; what fails only for an agent is counted.
 /// - A rule that names an exclusion not decided here is refused, never passed.
+///
+/// An entry that cites no approval, and whose rule and matrix cell ask for
+/// none of anyone, has nothing to judge.
 pub(crate) fn judge_recorded_approvals<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -548,9 +585,21 @@ pub(crate) fn judge_recorded_approvals<V: asupersync::fs::Vfs + Clone>(
     known_at: CommitSeq,
     signatures: &dyn SignatureVerifier,
 ) -> Outcome<ApprovalsJudged> {
+    let steward = steward()?;
+    let (rule, asked) = steward.sod.requirement(recorded.key);
+    let of_an_agent = recorded
+        .agent_approvals
+        .map_or(0, |needed| needed.max(asked.agent_prepared_human_approvers));
+    if recorded.approvals.is_empty()
+        && recorded.matrix_approvals == 0
+        && asked.approvers == 0
+        && of_an_agent == 0
+    {
+        return Ok(Ok(ApprovalsJudged::default()));
+    }
     let Some(before) = recorded.recorded_at.0.checked_sub(1).map(CommitSeq) else {
         return Err(KernelError::Corrupt(
-            "a control was recorded before the book".into(),
+            "an entry was recorded before the book".into(),
         ));
     };
     for (index, cited) in recorded.approvals.iter().enumerate() {
@@ -565,18 +614,20 @@ pub(crate) fn judge_recorded_approvals<V: asupersync::fs::Vfs + Clone>(
             }
         }
     }
-    let steward = steward()?;
     let reads = ApprovalReads::At(before);
     let witnessed = match witness_approvals(
         reads,
         db,
         book,
         recorded.approvals,
-        recorded.proposal_digest,
+        recorded.approved_digest,
         None,
-        None,
+        recorded.posting.map(|proposal| proposal.branch_id),
         security_policy_epoch_at(db, before)?,
-        ApprovalTarget::Class(EntryClass::from_name(&recorded.key.class)),
+        recorded.posting.map_or_else(
+            || ApprovalTarget::Class(EntryClass::from_name(&recorded.key.class)),
+            ApprovalTarget::Entry,
+        ),
     )? {
         Ok(read) => read,
         Err(r) => return Ok(Err(r)),
@@ -619,25 +670,75 @@ pub(crate) fn judge_recorded_approvals<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(crate::principal_key::key_refusal(&error, true)));
         }
     }
+    let lineages =
+        if steward.excludes(recorded.key, "session_lineage") || recorded.lineage_rule.is_some() {
+            approval_lineages(reads, db, book, &witnessed.commitments)?
+        } else {
+            None
+        };
+    let person = Party {
+        principal: recorded.preparer,
+        profile: fa_policy::Profile::Human,
+    };
+    let model_families = if steward.excludes(recorded.key, "model_family") {
+        principal_model_families(reads, db, book, person, &witnessed.approvers)?
+    } else {
+        None
+    };
+    let witnesses = fa_policy::Witnessed {
+        case_preparers: recorded.case_preparers,
+        lineages: lineages.as_deref(),
+        model_families: model_families
+            .as_ref()
+            .map(|families| (&families.preparer, families.approvers.as_slice())),
+    };
     if let Err(denial) = steward.segregate_in(
         recorded.key,
-        0,
-        Party {
-            principal: recorded.preparer,
-            profile: fa_policy::Profile::Human,
-        },
+        recorded.matrix_approvals,
+        person,
         &witnessed.approvers,
-        fa_policy::Witnessed {
-            case_preparers: recorded.case_preparers,
-            ..Default::default()
-        },
+        witnesses,
     ) {
+        return Ok(Err(refusal(&denial)));
+    }
+    if let Some(needed) = recorded.agent_approvals {
+        // An agent answers for its model family. Without a registered one,
+        // nothing shows that it is not also an approver's.
+        let family_unknown = model_families.as_ref().is_some_and(|families| {
+            families.preparer.is_none() && families.approvers.iter().any(Option::is_some)
+        });
+        let agent = Party {
+            profile: fa_policy::Profile::Agent,
+            ..person
+        };
+        if family_unknown
+            || steward
+                .segregate_in(
+                    recorded.key,
+                    recorded.matrix_approvals.max(needed),
+                    agent,
+                    &witnessed.approvers,
+                    witnesses,
+                )
+                .is_err()
+        {
+            judged.preparer_unknown = 1;
+        }
+    }
+    if let Some(rule) = recorded.lineage_rule
+        && let Err(denial) = fa_policy::sod::shared_lineage(
+            rule,
+            recorded.preparer,
+            &witnessed.approvers,
+            recorded.case_preparers,
+            lineages.as_deref().unwrap_or_default(),
+        )
+    {
         return Ok(Err(refusal(&denial)));
     }
     let excluded = recorded
         .case_preparers
         .filter(|_| steward.excludes(recorded.key, "case_preparer"));
-    let (rule, _) = steward.sod.requirement(recorded.key);
     if let Err(r) = authorize_signing_keys(
         reads,
         db,
@@ -827,7 +928,8 @@ pub fn authorize_lineage<V: asupersync::fs::Vfs + Clone>(
         Ok(read) => read,
         Err(r) => return Ok(Err(r)),
     };
-    let lineages = approval_lineages(txn, db, book, &witnessed.commitments)?.unwrap_or_default();
+    let lineages = approval_lineages(ApprovalReads::Txn(txn), db, book, &witnessed.commitments)?
+        .unwrap_or_default();
     if let Err(denial) = fa_policy::sod::shared_lineage(
         rule,
         preparer,
@@ -948,17 +1050,17 @@ pub(crate) fn authorize_signing_keys<V: asupersync::fs::Vfs + Clone>(
     )
 }
 
-/// Each approval's [`authority_lineage`], in order, read in `txn`; `None`
-/// when any chain is not read to its end.
+/// Each approval's [`authority_lineage`], in order, read through `reads`;
+/// `None` when any chain is not read to its end.
 fn approval_lineages<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
     commitments: &[[u8; 32]],
 ) -> Result<Option<Vec<BTreeSet<VId>>>, KernelError> {
     let mut read = Vec::with_capacity(commitments.len());
     for commitment in commitments {
-        match authority_lineage(txn, db, book, commitment)? {
+        match lineage_through(reads, db, book, commitment)? {
             Some(lineage) => read.push(lineage),
             None => return Ok(None),
         }
@@ -971,12 +1073,12 @@ struct PrincipalFamilies {
     approvers: Vec<Option<String>>,
 }
 
-/// Witness the preparer's and every approver's declared `model_family` from
-/// their journaled `Principal` metadata chains inside `txn` (plan §14.3,
+/// Read the preparer's and every approver's declared `model_family` from
+/// their journaled `Principal` metadata chains through `reads` (plan §14.3,
 /// fa-651f). An Agent profile requires an actual family, even when the
 /// principal is registered under a kind that permits omitting it.
 fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
+    reads: ApprovalReads<'_>,
     db: &Database<V>,
     book: &BookContext,
     preparer: Party,
@@ -985,8 +1087,15 @@ fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
     let resolve = |principal: VId,
                    profile: fa_policy::Profile|
      -> Result<Option<Option<String>>, KernelError> {
-        let family = crate::principal::current_principal_in(txn, db, book, principal)?
-            .and_then(|registered| registered.record.model_family);
+        let registered = match reads {
+            ApprovalReads::Txn(txn) => {
+                crate::principal::current_principal_in(txn, db, book, principal)?
+            }
+            ApprovalReads::At(at) => {
+                crate::principal::current_principal_at(db, book, principal, at)?
+            }
+        };
+        let family = registered.and_then(|registered| registered.record.model_family);
         if profile == fa_policy::Profile::Agent && family.is_none() {
             return Ok(None);
         }
@@ -2337,9 +2446,17 @@ pub fn authority_lineage<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     commitment: &[u8; 32],
 ) -> Result<Option<BTreeSet<VId>>, KernelError> {
-    match issuance_ancestry(book.book_id, commitment, false, |vid| {
-        Ok(txn.vertex(db, vid)?)
-    })? {
+    lineage_through(ApprovalReads::Txn(txn), db, book, commitment)
+}
+
+/// [`authority_lineage`] read through `reads`.
+fn lineage_through<V: asupersync::fs::Vfs + Clone>(
+    reads: ApprovalReads<'_>,
+    db: &Database<V>,
+    book: &BookContext,
+    commitment: &[u8; 32],
+) -> Result<Option<BTreeSet<VId>>, KernelError> {
+    match issuance_ancestry(book.book_id, commitment, false, |vid| reads.vertex(db, vid))? {
         Ok(ancestry) => Ok(Some(ancestry.issuers)),
         // This API's fail-closed contract is an undecided exclusion, not
         // an empty lineage. Corrupt retained rows still propagate above.

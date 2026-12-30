@@ -280,6 +280,7 @@ fn handlers_cannot_add_operations_omitted_from_the_launch_grant() {
         vec!["verify", "book", "--json"],
         vec!["verify", "registers", "--period", "FY2026-P03", "--json"],
         vec!["verify", "periods", "--json"],
+        vec!["verify", "approvals", "--json"],
         vec!["verify", "replay", "--json"],
         vec!["registers", "advance", "--period", "FY2026-P03", "--json"],
         vec![
@@ -302,6 +303,7 @@ fn handlers_cannot_add_operations_omitted_from_the_launch_grant() {
         vec!["verify", "book", "--json"],
         vec!["verify", "registers", "--period", "FY2026-P03", "--json"],
         vec!["verify", "periods", "--json"],
+        vec!["verify", "approvals", "--json"],
         vec!["verify", "replay", "--json"],
     ] {
         refused_before_open(&verifier, &argv, "FA-REF-011");
@@ -709,6 +711,8 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
         vec!["document", "list", "--kind", "BankStatement"],
         vec!["verify", "periods", "--as-known-at", INSTANT],
         vec!["verify", "periods", "--as-known-at", historical.as_str()],
+        vec!["verify", "approvals", "--as-known-at", INSTANT],
+        vec!["verify", "approvals", "--as-known-at", historical.as_str()],
         vec!["replay", "-"],
         vec!["replay", ZERO_DIGEST],
         vec!["replay", "supplied.cert", "--output", "unwritten.cert"],

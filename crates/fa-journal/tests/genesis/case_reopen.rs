@@ -1,9 +1,12 @@
 //! A Closed or Locked period reopens only under an Approved restatement case
 //! that affects it (plan §7.3, §8.3; fa-75j4): what planning refuses before
 //! anyone is asked to approve, what the commit decides in its own
-//! transaction, and what the verifier says of a journal that skipped the law.
+//! transaction, and what the verifier says of a journal that skipped the law,
+//! for a reopen and for the case's own entries (fa-dgmi).
 
-use super::large_control_storage::{PLANNER, approved_case_of, case_request};
+use super::large_control_storage::{
+    PLANNER, approved_case_of, case_member, case_request, rehearsed_case_of,
+};
 use super::*;
 use fa_model::{ApprovalRef, restatement_case_vid};
 
@@ -303,23 +306,27 @@ fn the_verifier_reports_a_reopen_its_case_does_not_authorize() {
     }
 }
 
+/// The case's Approve record.
+fn approve_record(h: &Harness) -> (VId, fa_model::Entry) {
+    h.db.vertices()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.labels.contains(&fa_model::symbols::label::ENTRY))
+        .map(|row| (row.vid, read_entry(&h.db, row.vid).unwrap().unwrap().0))
+        .find(|(_, entry)| {
+            let extensions = &entry.proposal.extensions;
+            extensions
+                .iter()
+                .any(|(tag, _)| *tag == fa_model::entry::CASE_APPROVAL_EXTENSION)
+        })
+        .expect("the case's Approve record")
+}
+
 /// Write a second Approve record of the case past the kernel, with the first
 /// one's manifest as `edit` changes it.
 fn plant_second_approval(h: &mut Harness, edit: impl FnOnce(&mut Vec<u8>)) -> VId {
     use fa_model::entry::CASE_APPROVAL_EXTENSION;
-    let (vid, entry) =
-        h.db.vertices()
-            .unwrap()
-            .into_iter()
-            .filter(|row| row.labels.contains(&fa_model::symbols::label::ENTRY))
-            .map(|row| (row.vid, read_entry(&h.db, row.vid).unwrap().unwrap().0))
-            .find(|(_, entry)| {
-                let extensions = &entry.proposal.extensions;
-                extensions
-                    .iter()
-                    .any(|(tag, _)| *tag == CASE_APPROVAL_EXTENSION)
-            })
-            .expect("the case's Approve record");
+    let (vid, entry) = approve_record(h);
     let mut proposal = entry.proposal;
     let (_, manifest) = proposal
         .extensions
@@ -417,4 +424,81 @@ fn verify_periods_names_an_approver_who_planned_an_entry_of_the_case() {
         assert_eq!(found, expected, "{who:?}, second record: {second_record}");
         assert_eq!(drift(&h), Vec::<String>::new(), "the projections are right");
     }
+}
+
+/// A case's entry stands on the approvals of its case (fa-dgmi): none by
+/// whoever posts it, and none by whoever planned an entry of that case.
+#[test]
+fn verify_entry_approvals_names_a_case_entry_approved_by_its_preparer() {
+    // The kernel's own: two approvals at the case's Approve, and the same two
+    // once more for its entry.
+    let (mut h, _, _) = approved_case_of(1);
+    let ctx = h.ctx();
+    let request = case_request(&h, b"case-post");
+    h.runtime
+        .block_on(post_case(&mut h.db, &ctx, &h.book, 1, request))
+        .unwrap()
+        .unwrap();
+    let lawful = entry_approvals(&h, None);
+    assert!(lawful.is_green(), "{:?}", lawful.drift);
+    assert_eq!(
+        lawful.approvals,
+        ApprovalsJudged {
+            checked: 4,
+            unissued: 4,
+            ..ApprovalsJudged::default()
+        }
+    );
+
+    // One of the case's approvers posts it.
+    let class = "PriorPeriodAdjustment";
+    let (mut h, _, _) = approved_case_of(1);
+    let member = case_member(&h, REVIEWER);
+    let entry = write_entry_citing(&mut h, member, |_, _| Vec::new());
+    let reason = format!(
+        "principal {:032x} prepared this entry and cannot approve it",
+        REVIEWER.0
+    );
+    assert_unapproved(&h, entry, class, &reason);
+
+    // The entry brings approvals of its own, or names no case.
+    let (mut h, _, _) = approved_case_of(1);
+    let member = case_member(&h, PRINCIPAL);
+    let entry = write_entry_citing(&mut h, member, |h, digest| {
+        [REVIEWER, OTHER_REVIEWER]
+            .map(|approver| h.approve_digest(approver, digest).unwrap())
+            .to_vec()
+    });
+    let reason = "a case's entry carries its case's approvals, never its own";
+    assert_unapproved(&h, entry, class, reason);
+    let (mut h, _, _) = approved_case_of(1);
+    let alone = h.proposal(
+        h.rent_legs(1),
+        b"alone",
+        EntryClass::PRIOR_PERIOD_ADJUSTMENT,
+    );
+    let entry = write_entry_citing(&mut h, alone, |_, _| Vec::new());
+    let reason = "entry belongs to a restatement case, and this one names none";
+    assert_unapproved(&h, entry, class, reason);
+
+    // The case is approved by the person who planned its entry, or again.
+    let (_, lawful) = approve_record(&h);
+    let mut h = rehearsed_case_of(1);
+    let manifest = case_manifest(&h.db, &h.book, 1).unwrap().unwrap();
+    let digest = manifest.digest().unwrap();
+    assert_eq!(lawful.approvals[0].approved_digest, digest, "the same case");
+    let entry = write_entry_citing(&mut h, lawful.proposal, |h, _| {
+        [REVIEWER, PLANNER]
+            .map(|approver| h.approve_digest(approver, digest).unwrap())
+            .to_vec()
+    });
+    let reason = format!(
+        "principal {:032x} prepared an entry in this case and cannot approve its work",
+        PLANNER.0
+    );
+    assert_unapproved(&h, entry, "CaseControl", &reason);
+    let (mut h, _, _) = approved_case_of(1);
+    let entry = plant_second_approval(&mut h, |_| {});
+    let reason = "case 1 is Approved; Approve applies only to a case that is Rehearsed";
+    assert_unapproved(&h, entry, "CaseControl", reason);
 }

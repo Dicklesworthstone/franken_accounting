@@ -2425,6 +2425,9 @@ fn verify_periods_reports_refolded_lifecycle_and_rejects_period_filters() -> std
         &["verify", "periods", "--period", "FY2026-P03", "--json"][..],
         &["verify", "periods", "--fiscal-year", "2026", "--json"][..],
         &["verify", "periods", "extra", "--json"][..],
+        &["verify", "approvals", "--period", "FY2026-P03", "--json"][..],
+        &["verify", "approvals", "--fiscal-year", "2026", "--json"][..],
+        &["verify", "approvals", "extra", "--json"][..],
     ] {
         let (c, o, e) = fa(None, bad);
         assert_eq!(c, 2, "args={bad:?}: {o}\n{e}");

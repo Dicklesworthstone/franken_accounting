@@ -372,6 +372,9 @@ fn locked_case_reclose_posts_once_under_dual_control_and_exports_functional_proo
     assert_eq!(head(&f.book), post_head);
     let verified = ok(&f.book, &["verify", "close", "FY2026"]);
     assert_eq!(get(&verified, "needs_reclose"), &Json::Bool(false));
+    // Two people approved the case, and its Closing stands on the same two.
+    let judged = ok(&f.book, &["verify", "approvals"]);
+    assert_eq!(integer(&judged, "approvals_checked"), 4);
 
     let mut book = fa::Book::open_dir(
         &f.book,
