@@ -6,9 +6,13 @@
 
 use super::{Reader, ReportError, failed, text};
 
+/// Version 1, or version 2 for an asset taken over from other books: the same
+/// terms, and then the leg beside the cost that holds earlier depreciation.
 pub(super) fn schedule(bytes: &[u8]) -> Result<(), ReportError> {
     let mut r = Reader::new(bytes);
-    if bytes.len() > 512 || r.bytes(64, "asset_schedule.format")? != b"fa:asset-schedule:v1" {
+    let format = r.bytes(64, "asset_schedule.format")?;
+    let taken_over = format == b"fa:asset-schedule:v2";
+    if bytes.len() > 512 || !(taken_over || format == b"fa:asset-schedule:v1") {
         return Err(failed(
             "schema_history",
             "unsupported asset schedule format",
@@ -28,7 +32,8 @@ pub(super) fn schedule(bytes: &[u8]) -> Result<(), ReportError> {
     }
     r.u128("asset_schedule.acquisition")?;
     r.fixed::<32>("asset_schedule.acquisition_digest")?;
-    if r.u16("asset_schedule.acquisition_ordinal")? >= 4096 {
+    let cost_leg = r.u16("asset_schedule.acquisition_ordinal")?;
+    if cost_leg >= 4096 {
         return Err(failed(
             "schema_history",
             "asset acquisition ordinal is out of bounds",
@@ -55,6 +60,15 @@ pub(super) fn schedule(bytes: &[u8]) -> Result<(), ReportError> {
             "schema_history",
             "invalid asset routes or rounding law",
         ));
+    }
+    if taken_over {
+        let earlier_leg = r.u16("asset_schedule.accumulated_ordinal")?;
+        if earlier_leg >= 4096 || earlier_leg == cost_leg {
+            return Err(failed(
+                "schema_history",
+                "invalid leg of an asset's earlier depreciation",
+            ));
+        }
     }
     r.finish("asset schedule")?;
     Ok(())
@@ -152,6 +166,41 @@ mod tests {
         trailing.push(0);
         assert!(schedule(&trailing).is_err());
         assert!(schedule(&vec![0; 513]).is_err());
+    }
+
+    /// The terms of version 1 under the name of version 2, with the leg of
+    /// earlier depreciation behind them (fa-yh4t).
+    #[test]
+    fn a_schedule_with_earlier_depreciation_is_read_in_its_own_format() {
+        let plain = declared_schedule(1, 12, 100);
+        let version = 4 + b"fa:asset-schedule:v".len();
+        assert_eq!(plain[version], b'1');
+        let with_leg = |ordinal: u16| {
+            let mut bytes = plain.clone();
+            bytes[version] = b'2';
+            bytes.extend_from_slice(&ordinal.to_le_bytes());
+            bytes
+        };
+        for ordinal in [1, 4095] {
+            schedule(&with_leg(ordinal)).unwrap();
+        }
+        // The cost's own leg, and one that no entry can have.
+        for ordinal in [0, 4096, u16::MAX] {
+            assert!(schedule(&with_leg(ordinal)).is_err(), "{ordinal}");
+        }
+        let valid = with_leg(1);
+        for end in 0..valid.len() {
+            assert!(schedule(&valid[..end]).is_err());
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(schedule(&trailing).is_err());
+        // Neither version can be read as the other, and there is no third.
+        for (terms, name) in [(&plain, b'2'), (&valid, b'1'), (&valid, b'3')] {
+            let mut renamed = terms.clone();
+            renamed[version] = name;
+            assert!(schedule(&renamed).is_err());
+        }
     }
 
     #[test]

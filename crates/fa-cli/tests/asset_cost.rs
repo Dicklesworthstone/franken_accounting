@@ -3373,6 +3373,147 @@ fn a_hand_posted_sale_is_reported_as_a_register_difference() {
     assert_eq!(text(assets_check, "status"), "fail");
 }
 
+/// The commands a fix prints between backticks, as argv after `fa`.
+fn printed_commands(fix: &str) -> Vec<Vec<String>> {
+    let spans = fix.split('`').skip(1).step_by(2);
+    spans
+        .map(|span| {
+            let mut words = Vec::new();
+            for (index, part) in span.split('\'').enumerate() {
+                if index % 2 == 1 {
+                    words.push(part.to_string());
+                } else {
+                    words.extend(part.split_whitespace().map(str::to_string));
+                }
+            }
+            assert_eq!(words.remove(0), "fa", "{fix}");
+            words
+        })
+        .collect()
+}
+
+/// fa-yh4t: a press that cost 2,400.00 USD comes from other books, which had
+/// recognized 600.00 USD of it. Who does not say so is told, and the printed
+/// command takes it over.
+#[test]
+fn a_half_depreciated_machine_is_taken_over_and_the_register_ties() {
+    let (dir, book, ev, _acq_vid) = setup_asset_disposal_book("taken-over");
+    let bring = |name: &str, cost: &str, recognized: &str, rest: &str| {
+        let file = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &file,
+            format!(
+                r#"{{"effective_date":"2026-01-02","idempotency_key":"{name}","legs":[
+                    {{"side":"debit","account":"1510","amount":"{cost}"}},
+                    {{"side":"credit","account":"1590","amount":"{recognized}"}},
+                    {{"side":"credit","account":"3000","amount":"{rest}"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        let file = file.to_str().unwrap();
+        let args = ["post", "--intent", file, "--evidence", &ev];
+        text(data(&ok(&book, "bring the asset", &args)), "vid").to_string()
+    };
+    let create = |name: &str, acquisition: &str, periods: &str| -> Vec<String> {
+        [
+            ["schedule", "asset"],
+            ["create", name],
+            ["--kind", "depreciation"],
+            ["--acquisition", acquisition],
+            ["--leg", "0"],
+            ["--first-period", "FY2026-P01"],
+            ["--periods", periods],
+            ["--salvage", "0.00 USD"],
+            ["--expense", "6700"],
+            ["--accumulated", "1590"],
+            ["--rounding-law", "HalfEven"],
+            ["--date", "2026-01-05"],
+            ["--key", name],
+        ]
+        .concat()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    };
+    let run = |step: &str, args: &[String], expected: i32| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        call(&book, step, &args, expected)
+    };
+
+    let press = bring("press", "2400.00 USD", "600.00 USD", "1800.00 USD");
+    let before = head(&book);
+    let refused = run("nothing said", &create("PRESS", &press, "18"), 2);
+    let message = text(data(&refused), "message");
+    assert!(message.contains("leg 1 (600.00 USD)"), "{message}");
+    assert_eq!(head(&book), before, "a usage error records nothing");
+    let fix = text(data(&refused), "fix");
+    let printed = printed_commands(fix);
+    let [show, take_over, leave] = &printed[..] else {
+        panic!("three printed commands: {fix}");
+    };
+    run("the first printed command only reads", show, 0);
+    assert!(leave.windows(2).any(|w| w == ["--accumulated-leg", "none"]));
+
+    let recorded = run("the printed command takes the press over", take_over, 0);
+    let schedule = data(&recorded).get("schedule").unwrap();
+    let terms = schedule.get("terms").unwrap();
+    assert_eq!(integer(terms, "accumulated_leg"), 1);
+    let repeated = run("the same command again", take_over, 0);
+    assert_eq!(
+        data(&repeated).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+
+    // The register starts where the old books stopped, and each of the
+    // eighteen months left takes 100.00.
+    let recognized = |expected: &str, carrying: &str| {
+        let register = ok(&book, "asset register", &["schedule", "asset", "register"]);
+        let row = rows(data(&register), "rows")
+            .iter()
+            .find(|row| {
+                let terms = row.get("schedule").unwrap().get("terms").unwrap();
+                text(terms, "name") == "PRESS"
+            })
+            .expect("the press is in the register");
+        assert_eq!(text(row, "original_cost"), "2400.00 USD");
+        assert_eq!(text(row, "recognized"), expected);
+        assert_eq!(text(row, "carrying_amount"), carrying);
+        ok(&book, "the register ties", &["verify", "assets"]);
+    };
+    recognized("600.00 USD", "1800.00 USD");
+    let charge = ["depreciate", "--schedule", "PRESS", "--period", FIRST];
+    let evidence = ["--key", "press-jan", "--evidence", &ev];
+    ok(&book, "january", &[&charge[..], &evidence[..]].concat());
+    recognized("700.00 USD", "1700.00 USD");
+
+    // Someone who says the credit belongs elsewhere is believed, a repeat
+    // without the flag finds the same schedule, and the register says which
+    // credit it misses.
+    let lathe = bring("lathe", "500.00 USD", "50.00 USD", "450.00 USD");
+    let mut left = create("LATHE", &lathe, "10");
+    let plain = left.clone();
+    left.extend(["--accumulated-leg", "none"].map(str::to_string));
+    let recorded = run("the credit is not the lathe's", &left, 0);
+    let schedule = data(&recorded).get("schedule").unwrap();
+    assert_eq!(
+        schedule.get("terms").unwrap().get("accumulated_leg"),
+        Some(&Json::Null)
+    );
+    let repeated = run("the same schedule, nothing said", &plain, 0);
+    assert_eq!(
+        data(&repeated).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    let (status, untied) = run_raw_json(&book, &["verify", "assets"]);
+    assert_eq!(status, 8, "{untied:?}");
+    let message = text(data(&untied), "message");
+    let named = format!("leg 1 of entry {lathe} credits it, and no schedule names that leg");
+    assert!(message.contains(&named), "{message}");
+    let fix = text(data(&untied), "fix");
+    assert!(fix.contains("--accumulated-leg 1"), "{fix}");
+}
+
 #[test]
 fn land_without_a_schedule_is_listed_and_does_not_break_the_tie() {
     let (dir, book, ev, _acq_vid) = setup_asset_disposal_book("land-unscheduled");

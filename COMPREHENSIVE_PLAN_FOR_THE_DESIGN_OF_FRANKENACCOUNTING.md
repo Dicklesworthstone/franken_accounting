@@ -732,7 +732,7 @@ An **intent** is the agent-facing unit of work: a typed, validated request whose
 | `Reverse` / `Replace` | Reversal; reversal+replacement pair | supersession |
 | `Allocate` | Distribute under an allocation law with a driver table | allocation |
 | `Revalue` / `Translate` | FX period-end (§12.4) | revaluation |
-| `Depreciate` / `Amortize` | Fixed-asset and intangible schedules | schedules |
+| `Depreciate` / `Amortize` | Fixed-asset and intangible schedules; an asset from other books names the credit of its own entry that holds what they had recognized, and only the rest is recognized here | schedules |
 | `MatchBank` / `ConfirmMatch` / `AssertBalance` | Reconciliation (§5.7, §9.4) | reconciliation |
 | `OpenAccount` / `CloseAccount` / `PromoteToSummary` / `ImportChart` | Chart control | schema control |
 | `OpenPeriod` / `SoftClose` / `ClosePeriod` / `LockPeriod` / `ReopenPeriod` | Period control (§7.3) | period control |
@@ -3582,7 +3582,7 @@ Every intent carries the common header `{ book, branch?: draft|branch name, idem
 | `Replace` | `target: EntryRef`, `replacement: PostEntry fields`, `reason_code` | reversal + replacement batch |
 | `Allocate` | `source: {account, dims?, amount|AllOfPeriod}`, `law: AllocationLawId`, `targets: [{account, dims, weight: Rate|Amount}]`, `driver_document?` | allocation |
 | `Revalue` / `Translate` | `period`, `law: FxLawId`, `rate_documents: [DocumentRef]`, `scope: accounts|entity` | revaluation entries |
-| `Depreciate` / `Amortize` | `instrument|asset refs`, `period`, `schedule_rule` | adjusting entries |
+| `Depreciate` / `Amortize` | `instrument|asset refs`, `period`, `schedule_rule`; the schedule holds the acquisition leg and, for an asset taken over from other books, the leg of the same entry with its earlier recognition | adjusting entries |
 | `MatchBank` / `ConfirmMatch` / `AssertBalance` | `instrument`, `statement: DocumentRef` / `matches: [MatchRef]` / `account, entity, balance, as_of_effective or period, activity, evidence` | MATCHES edges / attestation |
 | `OpenAccount` / `CloseAccount` / `PromoteToSummary` / `ImportChart` | Appendix A `Account` fields / `code, effective` / `code, effective` / `template_oid` | schema control |
 | `OpenPeriod` … `ReopenPeriod` | `period`, `reason`, (`case` for reopen) | period control |

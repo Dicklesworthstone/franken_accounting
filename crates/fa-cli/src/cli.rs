@@ -73,8 +73,8 @@ pub(crate) use books_io::{
 pub use books_io::{Books, Files, Stdin};
 mod bound_admission;
 pub(crate) use bound_admission::{
-    ASSERT_OVER_REVIEW, bound_command_rule, commit_plan_command, confirm_plan_digest, gate,
-    quoted_argument, shell_word, unhandled, verify_confirm_plan,
+    ASSERT_OVER_REVIEW, bound_command_rule, command_again, commit_plan_command,
+    confirm_plan_digest, gate, quoted_argument, shell_word, unhandled, verify_confirm_plan,
 };
 use bound_admission::{
     OPERATOR_PLAN_GUIDANCE, admit_bound_command, admit_bound_files, admit_daemon_files,

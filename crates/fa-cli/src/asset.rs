@@ -5,9 +5,11 @@ mod consumption;
 use std::collections::BTreeSet;
 
 use fa::{AssetChargeRequest, Book, PostIntent, SchemaControlReview, StoredAssetSchedule};
-use fa_journal::asset_cost::{AssetDisposalRequest, AssetImpairmentRequest};
+use fa_journal::asset_cost::{
+    AssetDisposalRequest, AssetImpairmentRequest, named_legs, unnamed_credits,
+};
 use fa_model::{
-    ApprovalRef, AssetCostKind, AssetDisposalKind, AssetFraction, AssetScheduleSpec,
+    AccountType, ApprovalRef, AssetCostKind, AssetDisposalKind, AssetFraction, AssetScheduleSpec,
     ControlPayload, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef,
     FinalPeriodConvention, Id128, Oid, PeriodRef, ReportingFramework, account_vid, domain_digest,
 };
@@ -19,13 +21,13 @@ use fgdb_types::VId;
 use crate::args::Args;
 use crate::cli::{
     ApprovalNeed, Completion, Ctx, Fail, Files, RetainedReview, check_post_planning_options,
-    emit_post_plan, emit_posted, hex, known_at_read_flag, parse_digest, parse_vid,
+    command_again, emit_post_plan, emit_posted, hex, known_at_read_flag, parse_digest, parse_vid,
     plan_intent_into_draft, quoted_argument, read_review_bytes, render_amount, usage,
 };
 use crate::disposal::emit_review;
 use crate::json::{Json, obj, s};
 
-const SCHEDULE_USAGE: &str = "fa schedule asset create NAME --kind depreciation|amortization --acquisition VID --leg N --first-period FY2026-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date YYYY-MM-DD --key KEY [--review-only]; or schedule asset show NAME | list | register [--as-known-at SEQ]";
+const SCHEDULE_USAGE: &str = "fa schedule asset create NAME --kind depreciation|amortization --acquisition VID --leg N --first-period FY2026-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 [--accumulated-leg N|none] --rounding-law HalfEven --date YYYY-MM-DD --key KEY [--review-only]; or schedule asset show NAME | list | register [--as-known-at SEQ]";
 const REGISTER_BASIS: &str =
     "all schedule effects recorded through known_at; no effective-date cutoff";
 const CHARGE_USAGE: &str = "fa depreciate|amortize --schedule NAME --period FY2026-P01 --key KEY --evidence D:<oid> [--review-only | --dry-run [--plan-out FILE]]; resume with --review <file|hex|-> --digest <review_digest> [--approval VID] [--draft NAME]";
@@ -38,6 +40,7 @@ const SCHEDULE_INPUTS: &[&str] = &[
     "--salvage",
     "--expense",
     "--accumulated",
+    "--accumulated-leg",
     "--rounding-law",
     "--date",
     "--key",
@@ -200,6 +203,11 @@ fn spec_json(spec: &AssetScheduleSpec, units: &fa_money::UnitRegistry) -> Result
         ("acquisition", s(format!("{:032x}", spec.acquisition.vid.0))),
         ("acquisition_digest", s(hex(&spec.acquisition.entry_digest))),
         ("leg", Json::Int(i128::from(spec.acquisition_ordinal))),
+        (
+            "accumulated_leg",
+            spec.accumulated_ordinal
+                .map_or(Json::Null, |leg| Json::Int(i128::from(leg))),
+        ),
         ("calendar", s(&spec.first_period.calendar)),
         ("first_period", s(&spec.first_period.code)),
         ("periods", Json::Int(i128::from(spec.useful_life_periods))),
@@ -292,14 +300,20 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     for schedule in &schedules {
         if selected.is_none_or(|name| name == schedule.spec.name) {
             rows.push(stored_json(schedule, units)?);
-            human.push(format!(
+            let mut line = format!(
                 "{}: {}, {} periods from {}, salvage {}",
                 schedule.spec.name,
                 schedule.spec.kind.name(),
                 schedule.spec.useful_life_periods,
                 schedule.spec.first_period.code,
                 render_amount(schedule.spec.salvage, units)?
-            ));
+            );
+            if let Some(leg) = schedule.spec.accumulated_ordinal {
+                line.push_str(&format!(
+                    ", with leg {leg} of its entry as earlier recognition"
+                ));
+            }
+            human.push(line);
         }
     }
     if human.is_empty() {
@@ -403,6 +417,71 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &human.join("\n"),
     );
     Ok(())
+}
+
+/// An entry that brings an asset from other books may also credit what those
+/// books had recognized of it. Terms are immutable, so a schedule that says
+/// nothing about such a credit would keep it out of the register for good:
+/// the caller says whose it is. Whether a name is used again is the book's to
+/// answer, so that a repeated command still finds its schedule (fa-yh4t).
+/// An account that cannot hold accumulated cost, such as the cash that paid
+/// for the asset, is refused with its reason later and not asked about here.
+fn no_credit_is_left_out(
+    book: &mut Book,
+    capability: &Capability,
+    args: &Args,
+    entry: &EntryPayload,
+    source: VId,
+    accumulated: VId,
+) -> Result<(), Fail> {
+    if unnamed_credits(entry, source, accumulated, &BTreeSet::new()).is_empty()
+        || !book.accounts(capability)??.iter().any(|row| {
+            row.vid == accumulated
+                && row.account_type == AccountType::ASSET.0
+                && row.normal_balance == 1
+        })
+    {
+        return Ok(());
+    }
+    let schedules = book.asset_schedules(None, capability)??;
+    if schedules
+        .iter()
+        .any(|schedule| args.positional.get(3) == Some(&schedule.spec.name))
+    {
+        return Ok(());
+    }
+    let legs = unnamed_credits(entry, source, accumulated, &named_legs(&schedules));
+    let Some(first) = legs.first() else {
+        return Ok(());
+    };
+    let units = &book.context().units;
+    let listed = legs
+        .iter()
+        .take(5)
+        .map(|leg| {
+            let amount = render_amount(entry.legs[usize::from(*leg)].amount, units)?;
+            Ok(format!("leg {leg} ({amount})"))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?
+        .join(", ");
+    let (more, ordinal) = match legs.len() {
+        1 => (String::new(), first.to_string()),
+        2..=5 => (String::new(), "<leg>".to_string()),
+        count => (format!(" and {} more", count - 5), "<leg>".to_string()),
+    };
+    let again = |ordinal: &str| command_again(args, 4, &["--accumulated-leg", ordinal]);
+    Err(usage(
+        format!(
+            "the entry that brings this asset also credits account `{}`: {listed}{more}. If that is what other books had already recognized of the asset, the schedule must name the leg, and only the rest is recognized from here on",
+            args.flag("--accumulated").unwrap_or_default(),
+        ),
+        format!(
+            "`fa entry show {:032x}` lists the legs. If the credit belongs to this asset: `{}`. If it belongs to another one: `{}`",
+            source.0,
+            again(&ordinal),
+            again("none"),
+        ),
+    ))
 }
 
 fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -510,6 +589,15 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book_id = book.context().book_id;
             let expense_account = account_vid(book_id, required(args, "--expense")?);
             let accumulated_account = account_vid(book_id, required(args, "--accumulated")?);
+            let accumulated_ordinal: Option<u16> = match args.flag("--accumulated-leg") {
+                None | Some("none") => None,
+                Some(leg) => Some(leg.parse().map_err(|_| {
+                    usage(
+                        "--accumulated-leg must be an unsigned acquisition-leg ordinal or `none`",
+                        SCHEDULE_USAGE,
+                    )
+                })?),
+            };
             let rounding_law = RoundingLaw::from_name(required(args, "--rounding-law")?)
                 .ok_or_else(|| usage("unknown rounding law", SCHEDULE_USAGE))?;
             let key = required(args, "--key")?.to_string();
@@ -522,6 +610,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 salvage,
                 expense_account,
                 accumulated_account,
+                accumulated_ordinal,
                 rounding_law,
                 date,
                 key,
@@ -541,6 +630,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             salvage,
             expense_account,
             accumulated_account,
+            accumulated_ordinal,
             rounding_law,
             date,
             key,
@@ -551,6 +641,16 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .read_scope(principal, &capability)??
             .read_entry(vid, None)??
             .ok_or_else(|| usage("the acquisition entry does not exist", SCHEDULE_USAGE))?;
+        if args.flag("--accumulated-leg").is_none() {
+            no_credit_is_left_out(
+                &mut book,
+                &capability,
+                args,
+                &entry.proposal,
+                vid,
+                accumulated_account,
+            )?;
+        }
         let spec = AssetScheduleSpec {
             name: name.clone(),
             kind,
@@ -565,6 +665,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             expense_account,
             accumulated_account,
             rounding_law,
+            accumulated_ordinal,
         };
         let description = book.seal_text(
             args.flag("--description")
@@ -1437,14 +1538,24 @@ pub(crate) fn verify_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             .map(|d| d.detail.as_str())
             .collect::<Vec<_>>()
             .join("; ");
+        let unnamed = rec
+            .differences
+            .iter()
+            .flat_map(|d| &d.unnamed_credits)
+            .next();
+        let fix = match unnamed {
+            Some((source, leg)) => format!(
+                "`fa entry show {:032x}` lists the legs. If leg {leg} belongs to an asset that has no schedule yet, create that schedule with --accumulated-leg {leg}. If its schedule was created without the leg, its terms cannot change: reverse its charges and then the entry with `fa reverse <vid> --reason DataEntryError`, post the entry again and schedule the asset under a new name with --accumulated-leg",
+                source.0
+            ),
+            None => "reverse any hand-posted sale/retirement and post it through `fa asset dispose --schedule <name> ... --final-period none|half|full`"
+                .to_string(),
+        };
         Err(Fail::Verification {
             message: format!("asset register does not tie to ledger: {summary}"),
             detail: obj(fields),
             cite: Some("plan §7.6 / fa-r8zg.40 (fixed-asset register-to-ledger tie-out)".into()),
-            fix: Some(
-                "reverse any hand-posted sale/retirement and post it through `fa asset dispose --schedule <name> ... --final-period none|half|full`"
-                    .into(),
-            ),
+            fix: Some(fix),
         })
     }
 }

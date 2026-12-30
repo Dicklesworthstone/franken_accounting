@@ -3,6 +3,8 @@
 //! Immutable terms select one original acquisition debit, complete normal fiscal
 //! periods and a separate accumulated-cost account. Charges are cumulative
 //! targets less the exact recorded charges and reversals, never caller amounts.
+//! An asset taken over from other books also selects the credit beside its cost
+//! that holds what those books had recognized; its schedule starts there.
 //! Both charge legs retain the selected acquisition debit's exact dimensions;
 //! ordinary posting still enforces destination requirements and value effectivity.
 //! The source projection is only a conflict witness: every read reconstructs
@@ -47,6 +49,49 @@ pub struct StoredAssetSchedule {
     pub entry: EntryRef,
     pub spec: AssetScheduleSpec,
     pub recorded_at: CommitSeq,
+}
+
+impl StoredAssetSchedule {
+    /// The legs of the acquisition entry that belong to this schedule alone.
+    fn governed_legs(&self) -> Vec<(VId, u16)> {
+        let source = self.spec.acquisition.vid;
+        core::iter::once(self.spec.acquisition_ordinal)
+            .chain(self.spec.accumulated_ordinal)
+            .map(|ordinal| (source, ordinal))
+            .collect()
+    }
+}
+
+/// Every acquisition leg that one of `schedules` names, its cost or its
+/// earlier depreciation.
+pub fn named_legs<'a>(
+    schedules: impl IntoIterator<Item = &'a StoredAssetSchedule>,
+) -> BTreeSet<(VId, u16)> {
+    schedules
+        .into_iter()
+        .flat_map(StoredAssetSchedule::governed_legs)
+        .collect()
+}
+
+/// The legs of the entry `source` that credit `accumulated` and are not among
+/// `named`. One of them may be what other books had recognized of an asset
+/// that the same entry brings (fa-yh4t).
+#[must_use]
+pub fn unnamed_credits(
+    entry: &EntryPayload,
+    source: VId,
+    accumulated: VId,
+    named: &BTreeSet<(VId, u16)>,
+) -> Vec<u16> {
+    (0u16..)
+        .zip(&entry.legs)
+        .filter(|(ordinal, leg)| {
+            leg.side == Side::Credit
+                && leg.account_ref == accumulated
+                && !named.contains(&(source, *ordinal))
+        })
+        .map(|(ordinal, _)| ordinal)
+        .collect()
 }
 
 /// One acquisition schedule as it stood at the register's recorded prefix.
@@ -491,6 +536,8 @@ struct StateVersion {
 struct ChargeState {
     active_cost: i128,
     active_salvage: i128,
+    /// What the acquisition entry itself credited to the accumulated account.
+    taken_over: i128,
     recognized: i128,
     high_water: Option<i64>,
     covered_through: Option<PeriodRef>,
@@ -505,17 +552,18 @@ struct ChargeState {
 }
 
 impl ChargeState {
-    fn initial(recorded: CommitSeq, cost: i128, salvage: i128) -> Self {
+    fn initial(recorded: CommitSeq, cost: i128, salvage: i128, taken_over: i128) -> Self {
         let seg = ScheduleSegment {
             cost,
             salvage,
-            base_accum: 0,
+            base_accum: taken_over,
             base_elapsed: 0,
         };
         let mut s = Self {
             active_cost: cost,
             active_salvage: salvage,
-            recognized: 0,
+            taken_over,
+            recognized: taken_over,
             high_water: None,
             covered_through: None,
             segment: seg.clone(),
@@ -529,6 +577,14 @@ impl ChargeState {
         };
         s.push_version(recorded);
         s
+    }
+
+    /// Whether later entries still count beside the acquisition entry. Its
+    /// exact reversal takes back what it brought and nothing else.
+    fn has_standing_activity(&self) -> bool {
+        self.recognized != self.taken_over
+            || self.retired_by.is_some()
+            || !self.active_events.is_empty()
     }
 
     fn snapshot(&self) -> LifecycleSnapshot {
@@ -743,7 +799,7 @@ fn source_leg<'a>(
         .ok_or_else(|| invalid("the acquisition leg ordinal is absent"))?;
     if entry.entry_digest != spec.acquisition.entry_digest
         || *recorded >= schedule.recorded_at
-        || source.class != EntryClass::ORIGINAL
+        || !matches!(source.class, EntryClass::ORIGINAL | EntryClass::MIGRATION)
         || source.pending.is_some()
         || !source.supersession.is_empty()
         || source.has_effect_extension()
@@ -763,10 +819,101 @@ fn source_leg<'a>(
         || leg.account_ref == spec.expense_account
     {
         return Err(invalid(
-            "the schedule needs one digest-bound positive Original asset debit, native cost, salvage at most cost and distinct destinations",
+            "the schedule needs one digest-bound positive asset debit of an Original or imported entry, native cost, salvage at most cost and distinct destinations",
         ));
     }
     Ok(leg)
+}
+
+/// What other books had recognized before this schedule: the amount of the
+/// credit its terms name beside the cost, or zero for an asset that starts
+/// here (fa-yh4t). It must look like the schedule's own charges, because a
+/// disposal takes both back together.
+fn taken_over(history: &History, schedule: &StoredAssetSchedule) -> Result<i128, Refusal> {
+    let spec = &schedule.spec;
+    let Some(ordinal) = spec.accumulated_ordinal else {
+        return Ok(0);
+    };
+    let cost = source_leg(history, schedule)?;
+    let source = spec.acquisition.vid;
+    let refused = |why: &str| {
+        invalid_with_fix(
+            format!(
+                "leg {ordinal} of entry {:032x} cannot be the depreciation taken over with this asset: {why}",
+                source.0
+            ),
+            format!(
+                "`fa entry show {:032x}` lists its legs; name the credit to the accumulated account that belongs to this asset alone. One credit for several assets has to be reversed and posted again with a leg for each",
+                source.0
+            ),
+        )
+    };
+    let leg = history
+        .entries
+        .get(&source)
+        .and_then(|(entry, _)| entry.proposal.legs.get(usize::from(ordinal)))
+        .ok_or_else(|| refused("the entry has no such leg"))?;
+    if leg.side != Side::Credit || leg.account_ref != spec.accumulated_account {
+        return Err(refused("it does not credit the accumulated account"));
+    }
+    if leg.amount.unit != cost.amount.unit
+        || leg.amount.mantissa <= 0
+        || leg.base_amount.is_some()
+        || !leg.settles.is_empty()
+        || history.applied_sources.contains(&(source, ordinal))
+    {
+        return Err(refused(
+            "it must be one positive amount in the currency of the cost, with nothing applied to it",
+        ));
+    }
+    if leg.dimension_set != cost.dimension_set {
+        return Err(refused("its dimensions differ from those of the cost"));
+    }
+    let depreciable = cost
+        .amount
+        .mantissa
+        .checked_sub(spec.salvage.mantissa)
+        .ok_or_else(|| refused("the cost less salvage overflows"))?;
+    if leg.amount.mantissa > depreciable {
+        return Err(refused("it is more than the cost less salvage"));
+    }
+    Ok(leg.amount.mantissa)
+}
+
+/// An imported entry can be scheduled once it counts (plan §8.6). A finalized
+/// run never changes again, so this holds from then on.
+fn imported_source_counts<V: Vfs + Clone>(
+    db: &Database<V>,
+    source: &Entry,
+    at: CommitSeq,
+) -> Outcome<()> {
+    let EntryOrigin::Migration { run_ref, .. } = &source.proposal.origin else {
+        return Ok(Ok(()));
+    };
+    let mut runs = BTreeMap::new();
+    if crate::migration::visible_at(db, source, at, &mut runs)? {
+        return Ok(Ok(()));
+    }
+    let run = run_ref.0;
+    let (why, fix) = if runs.values().any(|run| run.is_open()) {
+        (
+            "its migration run is still open",
+            format!(
+                "`fa migrate show {run:032x}` shows how far the run is; finalize it with `fa migrate finalize {run:032x} --plan-out <file>` and two approvals, then schedule the asset"
+            ),
+        )
+    } else {
+        (
+            "its migration run was abandoned, or it is dated before the run's opening day",
+            format!(
+                "`fa migrate show {run:032x}` shows the run; schedule the asset from the entry that brought its balance into the books"
+            ),
+        )
+    };
+    Ok(Err(invalid_with_fix(
+        format!("the acquisition does not count in the books: {why}"),
+        fix,
+    )))
 }
 
 fn charge_legs(
@@ -1195,7 +1342,8 @@ fn history<V: Vfs + Clone>(
         applied_sources: BTreeSet::new(),
     };
     let mut names = BTreeSet::new();
-    let mut acquisitions = BTreeSet::new();
+    // The legs schedules rest on: each cost, and each depreciation taken over.
+    let mut governed_legs = BTreeSet::new();
     for (recorded, vid, entry, schedule) in ordered {
         cx.query()
             .checkpoint()
@@ -1206,10 +1354,10 @@ fn history<V: Vfs + Clone>(
         };
         if let Some(schedule) = schedule {
             if !names.insert(schedule.spec.name.clone())
-                || !acquisitions.insert((
-                    schedule.spec.acquisition.vid,
-                    schedule.spec.acquisition_ordinal,
-                ))
+                || !schedule
+                    .governed_legs()
+                    .into_iter()
+                    .all(|leg| governed_legs.insert(leg))
             {
                 return Err(corrupt(
                     "duplicate immutable schedule name or acquisition leg",
@@ -1218,6 +1366,11 @@ fn history<V: Vfs + Clone>(
             let source_cost = source_leg(&result, &schedule)
                 .map_err(|r| corrupt(r.message))?
                 .amount;
+            let earlier = taken_over(&result, &schedule).map_err(|r| corrupt(r.message))?;
+            let source = &result.entries[&schedule.spec.acquisition.vid].0;
+            if let Err(r) = imported_source_counts(db, source, recorded)? {
+                return Err(corrupt(r.message));
+            }
             if !live_source(&result, schedule.spec.acquisition.vid)
                 .map_err(|r| corrupt(r.message))?
             {
@@ -1235,6 +1388,7 @@ fn history<V: Vfs + Clone>(
                     recorded,
                     source_cost.mantissa,
                     schedule.spec.salvage.mantissa,
+                    earlier,
                 ),
             );
             result.schedules.insert(vid, schedule);
@@ -1733,7 +1887,7 @@ fn history<V: Vfs + Clone>(
                         || link.kind != SupersessionKind::Reverses
                         || result.schedules.values().any(|schedule| {
                             schedule.spec.acquisition.vid == ancestor
-                                && result.states[&schedule.entry.vid].recognized != 0
+                                && result.states[&schedule.entry.vid].has_standing_activity()
                         })
                     {
                         return Err(corrupt(
@@ -1761,7 +1915,7 @@ fn history<V: Vfs + Clone>(
         }
         for leg in &entry.proposal.legs {
             for application in &leg.settles {
-                if acquisitions.contains(&(application.target.vid, application.ordinal))
+                if governed_legs.contains(&(application.target.vid, application.ordinal))
                     || result
                         .entries
                         .get(&application.target.vid)
@@ -1830,7 +1984,14 @@ fn accounts<V: Vfs + Clone>(
             "this profile requires an acquisition in the book's native base currency",
         )));
     }
-    let source = &history.entries[&schedule.spec.acquisition.vid].0.proposal;
+    if let Err(r) = taken_over(history, schedule) {
+        return Ok(Err(r));
+    }
+    let entry = &history.entries[&schedule.spec.acquisition.vid].0;
+    if let Err(r) = imported_source_counts(db, entry, at)? {
+        return Ok(Err(r));
+    }
+    let source = &entry.proposal;
     let source_account = source.legs[usize::from(schedule.spec.acquisition_ordinal)].account_ref;
     let side_label = |s: u8| if s == 0 { "debit" } else { "credit" };
     let type_label = |t: u8| AccountType(t).name().unwrap_or("unknown");
@@ -2123,16 +2284,6 @@ pub async fn create_asset_schedule_proposal<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let history = history(db, cx, book, txn.basis())?;
-    if history.schedules.values().any(|stored| {
-        stored.spec.name == spec.name
-            || (stored.spec.acquisition.vid == spec.acquisition.vid
-                && stored.spec.acquisition_ordinal == spec.acquisition_ordinal)
-    }) {
-        txn.abort();
-        return Ok(Err(invalid(
-            "schedule names and acquisition legs have immutable unique terms",
-        )));
-    }
     let next = CommitSeq(
         txn.basis()
             .0
@@ -2147,6 +2298,15 @@ pub async fn create_asset_schedule_proposal<V: Vfs + Clone>(
         spec: spec.clone(),
         recorded_at: next,
     };
+    let legs = provisional.governed_legs();
+    if history.schedules.values().any(|stored| {
+        stored.spec.name == spec.name || stored.governed_legs().iter().any(|leg| legs.contains(leg))
+    }) {
+        txn.abort();
+        return Ok(Err(invalid(
+            "schedule names and acquisition legs have immutable unique terms",
+        )));
+    }
     if let Err(r) = accounts(db, book, &provisional, &history, txn.basis())? {
         txn.abort();
         return Ok(Err(r));
@@ -2298,11 +2458,15 @@ fn register_of(
             .states
             .get(&schedule.entry.vid)
             .ok_or_else(|| corrupt("asset register schedule has no recognition state"))?;
-        let recognized = Amount::new(original_cost.unit, state.recognized);
+        // Reversing the acquisition entry also takes back what it brought.
+        let recognized = Amount::new(
+            original_cost.unit,
+            if source_live { state.recognized } else { 0 },
+        );
         let active_cost = Amount::new(original_cost.unit, state.active_cost);
         let active_salvage = Amount::new(original_cost.unit, state.active_salvage);
         let (carrying_amount, remaining_depreciable) = if !source_live {
-            if recognized.mantissa != 0 {
+            if state.has_standing_activity() {
                 return Err(corrupt(
                     "a reversed acquisition retains recognized asset cost",
                 ));
@@ -3160,6 +3324,9 @@ pub struct AssetRegisterDifference {
     pub ledger_balance: Amount,
     pub difference: Amount,
     pub detail: String,
+    /// Legs that credit this account in the entry that brought a scheduled
+    /// asset, although no schedule names them ([`unnamed_credits`]).
+    pub unnamed_credits: Vec<(VId, u16)>,
 }
 
 /// Complete register-to-ledger asset reconciliation (`fa verify assets`, `fa-r8zg.40`).
@@ -3342,10 +3509,12 @@ pub fn reconcile_asset_register<V: Vfs + Clone>(
                     "asset cost account `{}` ledger balance ({led_val}) differs from asset register ({reg_val}) by {diff}",
                     acc.code
                 ),
+                unnamed_credits: Vec::new(),
             });
         }
     }
 
+    let named = named_legs(history.schedules.values());
     for &acc_vid in &governed_accum_accounts {
         let acc = accounts_by_vid
             .get(&acc_vid)
@@ -3374,6 +3543,31 @@ pub fn reconcile_asset_register<V: Vfs + Clone>(
             difference: Amount::new(unit, diff),
         });
         if diff != 0 {
+            let mut detail = format!(
+                "accumulated depreciation account `{}` ledger balance ({led_val}) differs from asset register ({reg_val}) by {diff}",
+                acc.code
+            );
+            let mut unnamed = BTreeSet::new();
+            for row in schedules
+                .iter()
+                .filter(|row| row.accumulated_account == acc_vid)
+            {
+                let source = row.schedule.spec.acquisition.vid;
+                if live_source(&history, source).map_err(|r| corrupt(r.message))? {
+                    let entry = &history.entries[&source].0;
+                    unnamed.extend(
+                        unnamed_credits(&entry.proposal, source, acc_vid, &named)
+                            .into_iter()
+                            .map(|ordinal| (source, ordinal)),
+                    );
+                }
+            }
+            for (source, ordinal) in &unnamed {
+                detail.push_str(&format!(
+                    "; leg {ordinal} of entry {:032x} credits it, and no schedule names that leg",
+                    source.0
+                ));
+            }
             differences.push(AssetRegisterDifference {
                 account_vid: acc_vid,
                 account_code: acc.code.clone(),
@@ -3381,10 +3575,8 @@ pub fn reconcile_asset_register<V: Vfs + Clone>(
                 register_balance: Amount::new(unit, reg_val),
                 ledger_balance: Amount::new(unit, led_val),
                 difference: Amount::new(unit, diff),
-                detail: format!(
-                    "accumulated depreciation account `{}` ledger balance ({led_val}) differs from asset register ({reg_val}) by {diff}",
-                    acc.code
-                ),
+                detail,
+                unnamed_credits: unnamed.into_iter().collect(),
             });
         }
     }
@@ -3482,8 +3674,9 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
                 }
                 let history = history(db, cx, book, txn.basis())?;
                 if history.schedules.values().any(|schedule| {
-                    schedule.spec.acquisition.vid == application.target.vid
-                        && schedule.spec.acquisition_ordinal == application.ordinal
+                    schedule
+                        .governed_legs()
+                        .contains(&(application.target.vid, application.ordinal))
                 }) {
                     return Ok(Err(invalid(
                         "applications against a scheduled acquisition require an asset disposal lifecycle; this profile supports exact source reversal only",
@@ -3876,10 +4069,10 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
                 "a scheduled acquisition supports exact reversal only; replacement, reclassification and estimate revision need an asset lifecycle protocol",
             )));
         }
-        if governed.iter().any(|schedule| {
-            let st = &history.states[&schedule.entry.vid];
-            st.recognized != 0 || st.retired_by.is_some() || !st.active_events.is_empty()
-        }) {
+        if governed
+            .iter()
+            .any(|schedule| history.states[&schedule.entry.vid].has_standing_activity())
+        {
             return Ok(Err(asset_lifecycle(
                 "reverse the acquisition's recognized asset charges, disposals, and impairments before reversing its source",
                 "inspect standing schedule activity with `fa verify assets --json` and reverse all recognized charges, disposals, and impairments with `fa reverse <vid> --reason DataEntryError` first",

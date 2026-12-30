@@ -14,9 +14,10 @@ mod disposal_tests;
 use disposal_assets_fixture::AssetBook;
 use fa_journal::asset_cost::{
     AssetChargeRequest, AssetCostKind, AssetDisposalKind, AssetDisposalRequest, AssetFraction,
-    AssetImpairmentRequest, FinalPeriodConvention, ReportingFramework, asset_register,
-    period_asset_charges, prepare_asset_charge, prepare_asset_disposal, prepare_asset_impairment,
-    reconcile_asset_register, verify_asset_schedules,
+    AssetImpairmentRequest, AssetRegisterReconciliation, AssetScheduleSpec, FinalPeriodConvention,
+    ReportingFramework, asset_register, period_asset_charges, prepare_asset_charge,
+    prepare_asset_disposal, prepare_asset_impairment, reconcile_asset_register,
+    verify_asset_schedules,
 };
 use fa_model::PeriodRef;
 use fa_money::RoundingLaw;
@@ -797,24 +798,27 @@ fn reversing_charge_under_standing_partial_disposal_is_refused_until_disposal_is
 }
 
 mod disposal_assets_fixture {
+    use super::signed_approval;
     use asupersync::runtime::{Runtime, RuntimeBuilder};
     use asupersync::{Budget, Cx};
     use fa_journal::asset_cost::{
-        AssetChargeRequest, AssetCostKind, AssetScheduleRecorded, AssetScheduleRequest,
-        AssetScheduleSpec, create_asset_schedule, prepare_asset_charge,
+        AssetChargeRequest, AssetCostKind, AssetRegisterReconciliation, AssetScheduleRecorded,
+        AssetScheduleRequest, AssetScheduleSpec, create_asset_schedule, prepare_asset_charge,
+        reconcile_asset_register, verify_asset_schedules,
     };
     use fa_journal::evidence::{Document, add_document};
+    use fa_journal::policy::calendar_period;
     use fa_journal::{
-        AccountSpec, BookContext, BookSpec, Capability, PostRequest, UnitPolicy, create_book,
-        create_periods, install_chart, post, transition_period,
+        AccountSpec, ApprovalRequest, BookContext, BookSpec, Capability, PostRequest, UnitPolicy,
+        create_book, create_periods, install_chart, post, transition_period, transition_proposal,
     };
     use fa_model::{
-        AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, Erasable, EvidenceRef, Id128,
-        LegPayload, Oid, PeriodRef, SealKey, Supersession, SupersessionKind, SymbolTable,
-        account_vid,
+        AccountType, ApprovalRef, EntryClass, EntryOrigin, EntryPayload, EntryRef, Erasable,
+        EvidenceRef, Id128, LegPayload, Oid, PeriodRef, SealKey, Supersession, SupersessionKind,
+        SymbolTable, account_vid,
     };
     use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
-    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fa_time::{DateDay, FiscalCalendar, PeriodState, PeriodTransition};
     use fgdb::{Database, DatabaseKeys, MemVfs};
     use fgdb_types::VId;
     use fgdb_types::context::PurposeContexts;
@@ -865,7 +869,8 @@ mod disposal_assets_fixture {
                 calendar: calendar.clone(),
                 time_zone_policy: None,
                 entities: Vec::new(),
-                opening_date: None,
+                // Balances of earlier books can be imported from here on.
+                opening_date: DateDay::from_ymd(2026, 1, 1).ok(),
             };
             let symbols = SymbolTable::compiled();
             runtime
@@ -1092,7 +1097,7 @@ mod disposal_assets_fixture {
             Capability::embedded(PRINCIPAL, &["read", "schema_change"]).expect("schema cap")
         }
 
-        fn seal(&self, text: &str, tag: u8) -> Erasable<String> {
+        pub(super) fn seal(&self, text: &str, tag: u8) -> Erasable<String> {
             Erasable::seal(
                 &text.to_string(),
                 None,
@@ -1199,11 +1204,25 @@ mod disposal_assets_fixture {
                 tags: Vec::new(),
             };
             let acq_ref = self.post_entry(acq).expect("post acquisition").entry_ref();
-            let spec = AssetScheduleSpec {
+            let spec = self.schedule_spec(name, acq_ref, salvage_cents, life_periods);
+            self.try_schedule(spec, &format!("{key_prefix}:sched"))
+                .expect("schedule created")
+        }
+
+        /// Terms for the entry's first leg, starting in January.
+        pub(super) fn schedule_spec(
+            &self,
+            name: &str,
+            acquisition: EntryRef,
+            salvage_cents: i128,
+            life_periods: u32,
+        ) -> AssetScheduleSpec {
+            AssetScheduleSpec {
                 name: name.into(),
                 kind: AssetCostKind::Depreciation,
-                acquisition: acq_ref,
+                acquisition,
                 acquisition_ordinal: 0,
+                accumulated_ordinal: None,
                 first_period: PeriodRef {
                     calendar: self.book.calendar.id.clone(),
                     code: "FY2026-P01".into(),
@@ -1213,12 +1232,20 @@ mod disposal_assets_fixture {
                 expense_account: self.dep_exp,
                 accumulated_account: self.accum,
                 rounding_law: RoundingLaw::HalfEven,
-            };
+            }
+        }
+
+        /// The schedule, refused or not.
+        pub(super) fn try_schedule(
+            &mut self,
+            spec: AssetScheduleSpec,
+            key: &str,
+        ) -> Result<AssetScheduleRecorded, fa_journal::Refusal> {
             let req = AssetScheduleRequest {
                 principal: PRINCIPAL,
                 spec,
-                effective_date: day,
-                idempotency_key: format!("{key_prefix}:sched").into_bytes(),
+                effective_date: DateDay::from_ymd(2026, 1, 5).expect("date"),
+                idempotency_key: key.as_bytes().to_vec(),
                 description: self.seal("schedule", 32),
                 approvals: Vec::new(),
             };
@@ -1233,7 +1260,111 @@ mod disposal_assets_fixture {
                     req,
                 ))
                 .expect("kernel")
-                .expect("schedule created")
+        }
+
+        /// Balances of earlier books, dated the first day of the year. Each
+        /// leg is an account and its cents, a credit being negative.
+        pub(super) fn opening_entry(&self, legs: &[(VId, i128)], key: &str) -> EntryPayload {
+            let day = DateDay::from_ymd(2026, 1, 1).expect("date");
+            let mut entry = self.template(day, None, key.as_bytes());
+            entry.class = EntryClass::ORIGINAL;
+            entry.legs = legs
+                .iter()
+                .map(|&(account, cents)| {
+                    let side = if cents < 0 { Side::Credit } else { Side::Debit };
+                    LegPayload::simple(side, account, Amount::new(self.usd, cents.abs()))
+                })
+                .collect();
+            entry.unit_totals = EntryPayload::fold_unit_totals(&entry.legs).expect("totals");
+            entry
+        }
+
+        /// The two approvals an imported balance needs.
+        pub(super) fn approve_twice(&mut self, digest: [u8; 32]) -> Vec<ApprovalRef> {
+            [VId(8), VId(9)]
+                .into_iter()
+                .map(|approver| {
+                    let request = ApprovalRequest {
+                        capability: Capability::embedded(approver, &["approve"]).expect("cap"),
+                        approved_proposal_digest: digest,
+                        role: 1,
+                    };
+                    let ctx = self.ctx();
+                    self.runtime
+                        .block_on(signed_approval::approve(
+                            &mut self.db,
+                            &ctx,
+                            &self.book,
+                            request,
+                            None,
+                        ))
+                        .expect("kernel")
+                        .expect("approved")
+                        .approval()
+                })
+                .collect()
+        }
+
+        /// An imported balance is staged only into a locked Opening period.
+        pub(super) fn lock_opening_period(&mut self) {
+            let cap = Capability::embedded(PRINCIPAL, &["read", "close"]).expect("cap");
+            for transition in [
+                PeriodTransition::Open,
+                PeriodTransition::SoftClose,
+                PeriodTransition::Close,
+                PeriodTransition::Lock,
+            ] {
+                let key = format!("opening-{transition:?}");
+                let description = self.seal("opening period", 35);
+                let approvals = if transition == PeriodTransition::Lock {
+                    let period = calendar_period(&self.book, "FY2026-OPEN").expect("period");
+                    let digest = transition_proposal(
+                        &self.book,
+                        &period,
+                        PeriodState::Closed,
+                        PeriodState::Locked,
+                        PRINCIPAL,
+                        1,
+                        key.as_bytes(),
+                        description.clone(),
+                    )
+                    .proposal_digest()
+                    .expect("digest");
+                    self.approve_twice(digest)
+                } else {
+                    Vec::new()
+                };
+                let ctx = self.ctx();
+                self.runtime
+                    .block_on(transition_period(
+                        &mut self.db,
+                        &ctx,
+                        &self.book,
+                        "FY2026-OPEN",
+                        transition,
+                        PRINCIPAL,
+                        1,
+                        key.as_bytes(),
+                        description,
+                        &cap,
+                        &approvals,
+                    ))
+                    .expect("kernel")
+                    .expect("opening period");
+            }
+        }
+
+        /// The register agrees with the ledger, and every schedule replays.
+        pub(super) fn assert_tied(&self) -> AssetRegisterReconciliation {
+            let head = self.db.frontier().expect("frontier");
+            let ctx = self.ctx();
+            let tie = reconcile_asset_register(&self.db, &ctx, &self.book, &self.cap(), head)
+                .expect("kernel")
+                .expect("reconciled");
+            assert!(tie.tied(), "{:?}", tie.differences);
+            let verified = verify_asset_schedules(&self.db, &ctx, &self.book).expect("verified");
+            assert!(verified.is_green());
+            tie
         }
 
         pub(super) fn assign_role(&mut self, code: &str, role: &str) {
@@ -1844,4 +1975,348 @@ fn an_account_a_live_schedule_posts_to_cannot_become_a_summary() {
     for code in ["1500", "1590", "6100"] {
         b.try_promote(code).expect("the asset is retired");
     }
+}
+
+/// fa-yh4t: a press that cost $2,400.00 comes from other books, which had
+/// recognized $1,200.00 of it. It is to keep $120.00 and has nine months left,
+/// so each of them takes the $120.00 every earlier month took.
+#[test]
+fn a_half_depreciated_asset_goes_on_where_the_old_books_stopped() {
+    let mut b = AssetBook::new(13);
+    let legs = [(b.equip, 240_000), (b.accum, -120_000), (b.cash, -120_000)];
+    let opening = b.opening_entry(&legs, "opening");
+    let acquisition = b.post_entry(opening).expect("opening entry").entry_ref();
+    let spec = AssetScheduleSpec {
+        accumulated_ordinal: Some(1),
+        ..b.schedule_spec("press", acquisition, 12_000, 9)
+    };
+    let sched = b.try_schedule(spec, "press").expect("taken over");
+
+    // The register starts where the old books stopped.
+    let amounts = |tie: &AssetRegisterReconciliation| {
+        let row = &tie.schedules[0];
+        [row.original_cost, row.accumulated, row.carrying_amount].map(|amount| amount.mantissa)
+    };
+    assert_eq!(amounts(&b.assert_tied()), [240_000, 120_000, 120_000]);
+    for month in 1..=9 {
+        let (_, _, delta) = b.depreciate(sched.entry, month, &format!("dep-{month}"));
+        assert_eq!(delta, 12_000, "month {month}");
+    }
+    assert_eq!(amounts(&b.assert_tied()), [240_000, 228_000, 12_000]);
+
+    // The sale for $200.00 takes back all depreciation, old and new.
+    let day = DateDay::from_ymd(2026, 10, 10).expect("oct 10");
+    let tmpl = b.template(day, None, b"sell-press");
+    let req = AssetDisposalRequest {
+        schedule: sched.entry,
+        kind: AssetDisposalKind::Sale,
+        disposal_date: day,
+        final_period: FinalPeriodConvention::None,
+        fraction: AssetFraction::FULL,
+        proceeds: Amount::new(b.usd, 20_000),
+        proceeds_account: Some(b.cash),
+        gain_loss_account: b.gain_loss,
+        rounding_law: RoundingLaw::HalfEven,
+        replacement_asset_account: None,
+    };
+    let prep = prepare_asset_disposal(&b.db, &b.ctx(), &b.book, &b.cap(), &req, &tmpl)
+        .expect("kernel")
+        .expect("sale prepared");
+    assert_eq!(prep.amounts().disposed_accumulated.mantissa, 228_000);
+    assert_eq!(prep.amounts().gain_or_loss.mantissa, 8_000);
+    b.post_entry(prep.proposal(tmpl).expect("proposal"))
+        .expect("post the sale");
+    let tie = b.assert_tied();
+    assert!(tie.schedules[0].retired_by.is_some());
+    assert_eq!(tie.schedules[0].accumulated.mantissa, 0);
+}
+
+/// fa-yh4t: what the schedule takes over is read from the entry, and nothing
+/// but the asset's own credit can stand for it.
+#[test]
+fn earlier_depreciation_is_one_unused_credit_beside_the_cost() {
+    let mut b = AssetBook::new(14);
+    let refused = |b: &mut AssetBook, spec: AssetScheduleSpec, why: &str| {
+        let head = b.db.frontier().expect("frontier");
+        let refusal = b.try_schedule(spec, "refused").expect_err(why);
+        assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE);
+        assert!(refusal.message.contains(why), "{refusal}");
+        assert_eq!(b.db.frontier().expect("frontier"), head);
+    };
+
+    // Two assets in one entry: $600.00 of the press is gone, and the lathe is
+    // depreciated to $10.00.
+    let legs = [
+        (b.equip, 240_000),
+        (b.accum, -60_000),
+        (b.equip, 100_000),
+        (b.accum, -99_000),
+        (b.cash, -181_000),
+    ];
+    let opening = b.opening_entry(&legs, "opening");
+    let source = b.post_entry(opening).expect("opening entry").entry_ref();
+    let press = |b: &AssetBook, ordinal| AssetScheduleSpec {
+        accumulated_ordinal: Some(ordinal),
+        ..b.schedule_spec("press", source, 0, 18)
+    };
+    let lathe = |b: &AssetBook, ordinal, salvage| AssetScheduleSpec {
+        acquisition_ordinal: 2,
+        accumulated_ordinal: Some(ordinal),
+        ..b.schedule_spec("lathe", source, salvage, 1)
+    };
+    for (ordinal, why) in [
+        (2, "it does not credit the accumulated account"),
+        (4, "it does not credit the accumulated account"),
+        (5, "the entry has no such leg"),
+    ] {
+        let spec = press(&b, ordinal);
+        refused(&mut b, spec, why);
+    }
+    let spec = lathe(&b, 3, 5_000);
+    refused(&mut b, spec, "it is more than the cost less salvage");
+
+    let spec = press(&b, 1);
+    b.try_schedule(spec, "press").expect("the press");
+    let spec = lathe(&b, 1, 0);
+    refused(&mut b, spec, "immutable unique terms");
+    // Until the lathe has its schedule, the register names the credit that is
+    // still missing.
+    let head = b.db.frontier().expect("frontier");
+    let tie = reconcile_asset_register(&b.db, &b.ctx(), &b.book, &b.cap(), head)
+        .expect("kernel")
+        .expect("reconciled");
+    let missing = tie
+        .differences
+        .iter()
+        .find(|difference| difference.is_accumulated_contra)
+        .expect("the lathe's depreciation is not in the register");
+    assert_eq!(missing.difference.mantissa, 99_000);
+    assert_eq!(missing.unnamed_credits, [(source.vid, 3)]);
+    // An asset with nothing left to depreciate still belongs in the register.
+    let spec = lathe(&b, 3, 1_000);
+    b.try_schedule(spec, "lathe").expect("the lathe");
+    let tie = b.assert_tied();
+    assert_eq!(tie.total_scheduled_accumulated.mantissa, 159_000);
+
+    // Neither side of the application gets around it: no entry applies to a
+    // credit that was taken over, and one already applied to is not taken over.
+    let apply = |b: &AssetBook, target: EntryRef, ordinal: u16, cents: i128, key: &str| {
+        let mut entry = b.opening_entry(&[(b.accum, cents), (b.cash, -cents)], key);
+        entry.legs[0].settles = vec![Settlement {
+            target,
+            ordinal,
+            amount: Amount::new(b.usd, cents),
+        }];
+        entry
+    };
+    let entry = apply(&b, source, 1, 60_000, "apply-to-press");
+    let refusal = b.post_entry(entry).expect_err("the credit is taken over");
+    assert!(
+        refusal
+            .message
+            .contains("applications against a scheduled acquisition"),
+        "{refusal}"
+    );
+    let legs = [(b.equip, 50_000), (b.accum, -10_000), (b.cash, -40_000)];
+    let opening = b.opening_entry(&legs, "drill");
+    let drill = b.post_entry(opening).expect("the drill").entry_ref();
+    let entry = apply(&b, drill, 1, 10_000, "apply-to-drill");
+    b.post_entry(entry).expect("nothing governs the drill yet");
+    let spec = AssetScheduleSpec {
+        accumulated_ordinal: Some(1),
+        ..b.schedule_spec("drill", drill, 0, 4)
+    };
+    refused(&mut b, spec, "with nothing applied to it");
+}
+
+/// fa-yh4t: the entry that brought the asset also brought its depreciation, so
+/// its reversal takes back both; a charge made here must be reversed first.
+#[test]
+fn a_taken_over_asset_can_be_reversed_until_it_is_charged() {
+    let mut b = AssetBook::new(15);
+    let take_over = |b: &mut AssetBook, name: &str| {
+        let legs = [(b.equip, 240_000), (b.accum, -60_000), (b.cash, -180_000)];
+        let opening = b.opening_entry(&legs, name);
+        let source = b
+            .post_entry(opening.clone())
+            .expect("opening entry")
+            .entry_ref();
+        let spec = AssetScheduleSpec {
+            accumulated_ordinal: Some(1),
+            ..b.schedule_spec(name, source, 0, 18)
+        };
+        let sched = b
+            .try_schedule(spec, &format!("{name}-schedule"))
+            .expect("taken over");
+        (opening, source, sched.entry)
+    };
+
+    let (opening, source, _) = take_over(&mut b, "press");
+    let undo = b.reverse_proposal(&opening, source, b"undo-press");
+    b.post_entry(undo).expect("nothing rests on the press");
+    assert_eq!(b.assert_tied().total_scheduled_accumulated.mantissa, 0);
+    let head = b.db.frontier().expect("frontier");
+    let register = asset_register(&b.db, &b.ctx(), &b.book, &b.cap(), head)
+        .expect("kernel")
+        .expect("register");
+    assert!(!register.rows[0].source_live);
+    assert_eq!(register.rows[0].recognized.mantissa, 0);
+
+    let (opening, source, schedule) = take_over(&mut b, "lathe");
+    let (charge_ref, charge, delta) = b.depreciate(schedule, 1, "charge-lathe");
+    assert_eq!(delta, 10_000);
+    let undo = b.reverse_proposal(&opening, source, b"undo-lathe");
+    let refusal = b
+        .post_entry(undo.clone())
+        .expect_err("a charge rests on it");
+    assert_eq!(
+        refusal.code,
+        fa_journal::refusal::code::ASSET_LIFECYCLE,
+        "{refusal}"
+    );
+    let undo_charge = b.reverse_proposal(&charge, charge_ref, b"undo-charge");
+    b.post_entry(undo_charge).expect("the charge is reversed");
+    b.assert_tied();
+    b.post_entry(undo).expect("nothing rests on the lathe");
+    assert_eq!(b.assert_tied().total_scheduled_accumulated.mantissa, 0);
+}
+
+/// fa-yh4t: balances imported with a migration run count once the run is
+/// finalized, and from then on their assets can be scheduled.
+#[test]
+fn an_asset_of_a_finalized_migration_can_be_scheduled() {
+    use fa_journal::migration::{
+        RunBody, RunControlRequest, RunMode, TrialBalanceLine, kind, open_proposal, open_run,
+        plan_run_transition, transition_run,
+    };
+    let mut b = AssetBook::new(16);
+    b.lock_opening_period();
+    let importer = VId(7);
+    let cap = Capability::embedded(importer, &["read", "post", "migrate"]).expect("cap");
+    let opening_date = DateDay::from_ymd(2026, 1, 1).expect("date");
+    let body = RunBody {
+        book_id: b.book.book_id,
+        run_key: "move-in".into(),
+        source_system: "old-books".into(),
+        mode: RunMode::OpeningOnly,
+        trial_balance: b.memo_doc,
+        opening_date,
+        lines: [("1000", -180_000), ("1500", 240_000), ("1590", -60_000)]
+            .map(|(code, mantissa)| TrialBalanceLine {
+                account_code: code.into(),
+                unit: b.usd,
+                mantissa,
+            })
+            .to_vec(),
+        periods: Vec::new(),
+        detail_base: Vec::new(),
+        sole_opening_source: false,
+    };
+    let proposal = open_proposal(
+        &b.book,
+        importer,
+        &body,
+        vec![b.memo_evidence],
+        b"open-run",
+        b.seal("open the run", 36),
+    )
+    .expect("proposal");
+    let ctx = b.ctx();
+    b.runtime
+        .block_on(open_run(
+            &mut b.db,
+            &ctx,
+            &b.book,
+            &body,
+            RunControlRequest {
+                proposal,
+                capability: cap.clone(),
+                approvals: Vec::new(),
+            },
+        ))
+        .expect("kernel")
+        .expect("the run is open");
+
+    let legs = [(b.equip, 240_000), (b.accum, -60_000), (b.cash, -180_000)];
+    let mut chunk = b.opening_entry(&legs, "chunk");
+    chunk.schema_minor = fa_model::entry::SCHEMA_MINOR;
+    chunk.class = EntryClass::MIGRATION;
+    chunk.document_date = Some(opening_date);
+    chunk.effective_period = Some(PeriodRef {
+        calendar: b.book.calendar.id.clone(),
+        code: "FY2026-OPEN".into(),
+    });
+    chunk.origin = EntryOrigin::Migration {
+        run_ref: body.vid(),
+        source_system: body.source_system.clone(),
+        source_id: b.seal("old-1", 37),
+        source_recorded_at_ns: None,
+        source_entered_by: None,
+        source_approved_by: None,
+        batch_oid: b.memo_doc,
+    };
+    chunk.evidence = vec![b.memo_evidence];
+    let approvals = b.approve_twice(chunk.proposal_digest().expect("digest"));
+    let source = b
+        .runtime
+        .block_on(fa_journal::post::post(
+            &mut b.db,
+            &ctx,
+            &b.book,
+            PostRequest {
+                proposal: chunk,
+                approvals,
+                capability: cap.clone(),
+                plan_certificate: None,
+            },
+        ))
+        .expect("kernel")
+        .expect("the chunk is staged")
+        .entry_ref();
+
+    // Nothing of the run counts before two approvers finalize it.
+    let spec = AssetScheduleSpec {
+        accumulated_ordinal: Some(1),
+        ..b.schedule_spec("press", source, 0, 18)
+    };
+    let refusal = b
+        .try_schedule(spec.clone(), "press")
+        .expect_err("the run is still open");
+    assert!(
+        refusal.message.contains("its migration run is still open"),
+        "{refusal}"
+    );
+    assert!(refusal.fix.contains("fa migrate finalize"), "{refusal}");
+
+    let proposal = plan_run_transition(
+        &b.db,
+        &b.book,
+        body.vid(),
+        kind::FINALIZE,
+        importer,
+        b"finalize-run",
+        b.seal("finalize the run", 38),
+    )
+    .expect("kernel")
+    .expect("the run ties out");
+    let approvals = b.approve_twice(proposal.proposal_digest().expect("digest"));
+    b.runtime
+        .block_on(transition_run(
+            &mut b.db,
+            &ctx,
+            &b.book,
+            RunControlRequest {
+                proposal,
+                capability: cap,
+                approvals,
+            },
+        ))
+        .expect("kernel")
+        .expect("the run is finalized");
+
+    let sched = b.try_schedule(spec, "press").expect("the run counts");
+    assert_eq!(b.assert_tied().total_scheduled_accumulated.mantissa, 60_000);
+    let (_, _, delta) = b.depreciate(sched.entry, 1, "dep-1");
+    assert_eq!(delta, 10_000);
+    assert_eq!(b.assert_tied().total_scheduled_accumulated.mantissa, 70_000);
 }

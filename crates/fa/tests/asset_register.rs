@@ -148,6 +148,7 @@ fn create_charged_book(dir: &Path, keys: BookKeys) -> (Book, AssetRegister) {
                     kind: AssetCostKind::Depreciation,
                     acquisition,
                     acquisition_ordinal: 0,
+                    accumulated_ordinal: None,
                     first_period: selected.clone(),
                     useful_life_periods: 3,
                     salvage: Amount::new(usd, 0),

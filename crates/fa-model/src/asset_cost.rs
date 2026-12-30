@@ -1,9 +1,11 @@
 //! Source-bound finite straight-line depreciation and amortization.
 //!
-//! A schedule's acquisition reference identifies its original cost. Neither
-//! the schedule nor a charge basis accepts a caller-supplied cost, cumulative
-//! amount or current carrying balance. Native admission derives those terms
-//! from the immutable acquisition, schedule and prior charge history.
+//! A schedule's acquisition reference identifies its original cost, and, for
+//! an asset taken over from other books, the leg beside it that holds the
+//! depreciation those books had recognized. Neither the schedule nor a charge
+//! basis accepts a caller-supplied cost, cumulative amount or current carrying
+//! balance. Native admission derives those terms from the immutable
+//! acquisition, schedule and prior charge history.
 
 use fa_money::wide::U256;
 use fa_money::{Amount, RoundingLaw, UnitId};
@@ -15,6 +17,10 @@ use crate::{DecodeError, EncodeError, EntryRef, Oid, PeriodRef, Reader, Writer};
 pub const ASSET_SCHEDULE: u16 = 22;
 pub const SCHEMA_CHANGE_ASSET_SCHEDULE: u16 = ASSET_SCHEDULE;
 pub const ASSET_SCHEDULE_FORMAT: &[u8] = b"fa:asset-schedule:v1";
+/// The version 1 terms followed by the ordinal of the leg that holds earlier
+/// depreciation. A schedule without such a leg is always written as version 1,
+/// so every set of terms has exactly one encoding.
+pub const ASSET_SCHEDULE_TAKEN_OVER_FORMAT: &[u8] = b"fa:asset-schedule:v2";
 pub const ASSET_CHARGE_FORMAT: &[u8] = b"fa:asset-charge:v1";
 pub const ASSET_DISPOSAL_FORMAT: &[u8] = b"fa:asset-disposal:v1";
 pub const ASSET_IMPAIRMENT_FORMAT: &[u8] = b"fa:asset-impairment:v1";
@@ -60,7 +66,7 @@ impl AssetCostKind {
 }
 
 /// An immutable registration, with one original acquisition debit as its
-/// source. The kernel restricts version 1 to complete normal fiscal periods, native
+/// source. The kernel restricts schedules to complete normal fiscal periods, native
 /// base-currency acquisitions and supported account/dimension shapes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetScheduleSpec {
@@ -68,7 +74,12 @@ pub struct AssetScheduleSpec {
     pub kind: AssetCostKind,
     pub acquisition: EntryRef,
     pub acquisition_ordinal: u16,
+    /// The leg of the acquisition entry that credits `accumulated_account`
+    /// with what other books had recognized before `first_period`.
+    pub accumulated_ordinal: Option<u16>,
     pub first_period: PeriodRef,
+    /// The periods from `first_period` on. For an asset taken over they are
+    /// the life that is left.
     pub useful_life_periods: u32,
     pub salvage: Amount,
     pub expense_account: VId,
@@ -100,12 +111,15 @@ fn valid_period(period: &PeriodRef) -> bool {
 impl AssetScheduleSpec {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::new();
-        w.bytes(ASSET_SCHEDULE_FORMAT)
-            .str(&self.name)
-            .u8(self.kind.id())
-            .u128(self.acquisition.vid.0)
-            .fixed(&self.acquisition.entry_digest)
-            .u16(self.acquisition_ordinal);
+        w.bytes(match self.accumulated_ordinal {
+            None => ASSET_SCHEDULE_FORMAT,
+            Some(_) => ASSET_SCHEDULE_TAKEN_OVER_FORMAT,
+        })
+        .str(&self.name)
+        .u8(self.kind.id())
+        .u128(self.acquisition.vid.0)
+        .fixed(&self.acquisition.entry_digest)
+        .u16(self.acquisition_ordinal);
         self.first_period.encode(&mut w);
         w.u32(self.useful_life_periods)
             .u32(self.salvage.unit.0)
@@ -114,13 +128,18 @@ impl AssetScheduleSpec {
             .u128(self.accumulated_account.0)
             .u16(self.rounding_law.id())
             .u16(1);
+        if let Some(ordinal) = self.accumulated_ordinal {
+            w.u16(ordinal);
+        }
         w.finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
+        let format = r.bytes(64, "asset_schedule.format")?;
+        let taken_over = format == ASSET_SCHEDULE_TAKEN_OVER_FORMAT;
         if bytes.len() > MAX_ASSET_SCHEDULE_BYTES
-            || r.bytes(64, "asset_schedule.format")? != ASSET_SCHEDULE_FORMAT
+            || !(taken_over || format == ASSET_SCHEDULE_FORMAT)
         {
             return Err(r.invalid("asset_schedule.format"));
         }
@@ -144,11 +163,20 @@ impl AssetScheduleSpec {
         if r.u16("asset_schedule.rounding_version")? != 1 {
             return Err(r.invalid("asset_schedule.rounding_version"));
         }
+        let accumulated_ordinal = if taken_over {
+            Some(r.u16("asset_schedule.accumulated_ordinal")?)
+        } else {
+            None
+        };
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
             || usize::from(acquisition_ordinal) >= crate::limits::MAX_LEGS_PER_ENTRY
+            || accumulated_ordinal.is_some_and(|ordinal| {
+                usize::from(ordinal) >= crate::limits::MAX_LEGS_PER_ENTRY
+                    || ordinal == acquisition_ordinal
+            })
             || !valid_period(&first_period)
             || !(1..=MAX_ASSET_LIFE_PERIODS).contains(&useful_life_periods)
             || salvage.mantissa < 0
@@ -162,6 +190,7 @@ impl AssetScheduleSpec {
             kind,
             acquisition,
             acquisition_ordinal,
+            accumulated_ordinal,
             first_period,
             useful_life_periods,
             salvage,
@@ -913,6 +942,7 @@ mod tests {
                 entry_digest: [7; 32],
             },
             acquisition_ordinal: 0,
+            accumulated_ordinal: None,
             first_period: PeriodRef {
                 calendar: "monthly".into(),
                 code: "FY2026-P01".into(),
@@ -982,7 +1012,7 @@ mod tests {
         trailing.push(0);
         assert!(AssetChargeBasis::decode(&trailing).is_err());
         let mut future = schedule_bytes;
-        future[4 + ASSET_SCHEDULE_FORMAT.len() - 1] = b'2';
+        future[4 + ASSET_SCHEDULE_FORMAT.len() - 1] = b'3';
         assert!(AssetScheduleSpec::decode(&future).is_err());
         future = charge_bytes;
         future[4 + ASSET_CHARGE_FORMAT.len() - 1] = b'2';
@@ -990,6 +1020,44 @@ mod tests {
         future = schedule().encode().unwrap();
         *future.last_mut().unwrap() = 1;
         assert!(AssetScheduleSpec::decode(&future).is_err());
+    }
+
+    #[test]
+    fn a_schedule_with_earlier_depreciation_has_its_own_format() {
+        // Without such a leg nothing changes: version 1, byte for byte.
+        let plain = schedule().encode().unwrap();
+        assert_eq!(&plain[4..24], ASSET_SCHEDULE_FORMAT);
+        let taken_over = AssetScheduleSpec {
+            accumulated_ordinal: Some(1),
+            ..schedule()
+        };
+        let bytes = taken_over.encode().unwrap();
+        assert_eq!(AssetScheduleSpec::decode(&bytes).unwrap(), taken_over);
+        // Version 2 is version 1 with another name and the ordinal behind it.
+        assert_eq!(&bytes[4..24], ASSET_SCHEDULE_TAKEN_OVER_FORMAT);
+        assert_eq!(bytes[24..bytes.len() - 2], plain[24..]);
+        assert_eq!(bytes[bytes.len() - 2..], [1, 0]);
+        for end in 0..bytes.len() {
+            assert!(AssetScheduleSpec::decode(&bytes[..end]).is_err());
+        }
+        let mut other = bytes.clone();
+        other.push(0);
+        assert!(AssetScheduleSpec::decode(&other).is_err());
+        // Neither version can be read as the other.
+        other = bytes.clone();
+        other[23] = b'1';
+        assert!(AssetScheduleSpec::decode(&other).is_err());
+        other = plain;
+        other[23] = b'2';
+        assert!(AssetScheduleSpec::decode(&other).is_err());
+        // The cost cannot be its own depreciation, and an entry has its limit.
+        for ordinal in [0, u16::MAX] {
+            let value = AssetScheduleSpec {
+                accumulated_ordinal: Some(ordinal),
+                ..schedule()
+            };
+            assert!(AssetScheduleSpec::decode(&value.encode().unwrap()).is_err());
+        }
     }
 
     #[test]

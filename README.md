@@ -687,6 +687,14 @@ decides how much depreciation the month of sale bears. Without `--dry-run` the
 command posts the disposal. `--fraction 1/2` retires part of an asset, and
 `--new-asset <account>` records a trade-in.
 
+An asset that other books had already depreciated in part comes in with one
+entry: a debit for its cost, a credit to accumulated depreciation, and whatever
+balances the two. Name the credit with `--accumulated-leg 1` and give
+`--periods` the life that is left. The register then starts at the carrying
+amount of the old books, and a sale takes back their depreciation as well. If
+the flag is missing, the refusal names the leg and its amount, because the terms
+of a schedule cannot be changed later.
+
 `fa asset impair` writes an asset down to the amount that a memo document
 supports. `--reversal` restores value under `--framework ifrs`; under `us-gaap`
 it is refused. `fa reverse <vid>` undoes a disposal or an impairment, and

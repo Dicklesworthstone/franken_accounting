@@ -251,6 +251,7 @@ impl Fixture {
             kind,
             acquisition,
             acquisition_ordinal: 0,
+            accumulated_ordinal: None,
             first_period: PeriodRef {
                 calendar: h.book.calendar.id.clone(),
                 code: h.march.clone(),
@@ -1407,6 +1408,55 @@ fn source_bound_charges_refuse_balanced_dimension_substitution_or_omission() {
             .unwrap()
             .is_green()
     );
+}
+
+/// fa-yh4t: charges carry the dimensions of the cost and a disposal takes them
+/// back with what earlier books had recognized, so that credit carries them too.
+#[test]
+fn earlier_depreciation_carries_the_dimensions_of_the_cost() {
+    let mut f = Fixture::dimensioned(AssetCostKind::Depreciation);
+    let dimensions = f.source.legs[0].dimension_set.clone();
+    let entity_only = f.source.legs[1].dimension_set.clone();
+    for (key, earlier, accepted) in [
+        ("taken-over-elsewhere", entity_only.clone(), false),
+        ("taken-over", dimensions.clone(), true),
+    ] {
+        let accumulated = f.schedule.spec.accumulated_account;
+        let mut legs = vec![
+            f.source.legs[0].clone(),
+            LegPayload::simple(Side::Credit, accumulated, Amount::new(f.h.usd, 4_000)),
+            LegPayload::simple(Side::Credit, f.h.cash, Amount::new(f.h.usd, 6_007)),
+        ];
+        legs[1].dimension_set = earlier;
+        legs[2].dimension_set = entity_only.clone();
+        let source = f.h.proposal(legs, key.as_bytes(), EntryClass::ORIGINAL);
+        let acquisition = f.h.post(posting(source.clone())).unwrap().entry_ref();
+        let request = AssetScheduleRequest {
+            principal: PRINCIPAL,
+            spec: AssetScheduleSpec {
+                name: key.into(),
+                acquisition,
+                accumulated_ordinal: Some(1),
+                ..f.schedule.spec.clone()
+            },
+            effective_date: f.h.day(),
+            idempotency_key: format!("{key}-schedule").into_bytes(),
+            description: source.description,
+            approvals: vec![],
+        };
+        let recorded = register_schedule(&mut f.h, &request);
+        if accepted {
+            recorded.expect("the credit belongs to the asset");
+        } else {
+            let refusal = recorded.expect_err("the credit belongs to something else");
+            assert!(
+                refusal
+                    .message
+                    .contains("its dimensions differ from those of the cost"),
+                "{refusal}"
+            );
+        }
+    }
 }
 
 #[test]

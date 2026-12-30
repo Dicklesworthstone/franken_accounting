@@ -490,6 +490,10 @@ fn inspect_unit_cutover_blockers_with(
                 && let Some(orig_leg) = acq.proposal.legs.get(usize::from(spec.acquisition_ordinal))
                 && family_ids.contains(&orig_leg.amount.unit)
             {
+                let taken_over = spec
+                    .accumulated_ordinal
+                    .and_then(|ordinal| acq.proposal.legs.get(usize::from(ordinal)))
+                    .map_or(0, |leg| leg.amount.mantissa);
                 asset_schedules.insert(
                     *vid,
                     AssetScheduleProgress {
@@ -500,7 +504,7 @@ fn inspect_unit_cutover_blockers_with(
                         active_cost: orig_leg.amount.mantissa,
                         active_salvage: spec.salvage.mantissa,
                         unimpaired_salvage: spec.salvage.mantissa,
-                        recognized: 0,
+                        recognized: taken_over,
                         retired: false,
                     },
                 );
@@ -4355,6 +4359,9 @@ fn versioning_a_unit_with_limits_or_open_items_is_refused() {
         let acq_legs = vec![
             LegPayload::simple(Side::Debit, equip, Amount::new(usd, 12_000)),
             LegPayload::simple(Side::Credit, cash, Amount::new(usd, 12_000)),
+            // A second asset, which earlier books depreciated to the end.
+            LegPayload::simple(Side::Debit, equip, Amount::new(usd, 5_000)),
+            LegPayload::simple(Side::Credit, accum, Amount::new(usd, 5_000)),
         ];
         let acq_prop = EntryPayload {
             schema_minor: 0,
@@ -4408,6 +4415,7 @@ fn versioning_a_unit_with_limits_or_open_items_is_refused() {
             kind: fa_model::asset_cost::AssetCostKind::Depreciation,
             acquisition: acq_ref,
             acquisition_ordinal: 0,
+            accumulated_ordinal: None,
             first_period: fa_model::PeriodRef {
                 calendar: h.book.calendar.id.clone(),
                 code: "FY2026-P03".into(),
@@ -4418,23 +4426,33 @@ fn versioning_a_unit_with_limits_or_open_items_is_refused() {
             accumulated_account: accum,
             rounding_law: RoundingLaw::HalfEven,
         };
-        h.runtime
-            .block_on(crate::asset_cost::create_asset_schedule(
-                &mut h.db,
-                &cx,
-                &h.book,
-                &cap,
-                crate::asset_cost::AssetScheduleRequest {
-                    spec: sched_spec,
-                    principal: tests::PRINCIPAL,
-                    effective_date: DateDay::parse("2026-03-01").unwrap(),
-                    idempotency_key: b"sched-usd-1".to_vec(),
-                    description: tests::desc("smelter depreciation schedule"),
-                    approvals: Vec::new(),
-                },
-            ))
-            .unwrap()
-            .unwrap();
+        let worn_out = fa_model::asset_cost::AssetScheduleSpec {
+            name: "worn-out-press".into(),
+            acquisition_ordinal: 2,
+            accumulated_ordinal: Some(3),
+            useful_life_periods: 1,
+            ..sched_spec.clone()
+        };
+        for spec in [sched_spec, worn_out] {
+            let idempotency_key = format!("sched-usd-{}", spec.name).into_bytes();
+            h.runtime
+                .block_on(crate::asset_cost::create_asset_schedule(
+                    &mut h.db,
+                    &cx,
+                    &h.book,
+                    &cap,
+                    crate::asset_cost::AssetScheduleRequest {
+                        spec,
+                        principal: tests::PRINCIPAL,
+                        effective_date: DateDay::parse("2026-03-01").unwrap(),
+                        idempotency_key,
+                        description: tests::desc("depreciation schedule"),
+                        approvals: Vec::new(),
+                    },
+                ))
+                .unwrap()
+                .unwrap();
+        }
         let blockers = inspect_unit_cutover_blockers_at(
             &h.db,
             &h.book,
@@ -4447,12 +4465,12 @@ fn versioning_a_unit_with_limits_or_open_items_is_refused() {
             blockers.iter().any(|b| b.condition == "base_unit"),
             "expected base_unit finding: {blockers:?}"
         );
+        // Nothing is left to depreciate on the other asset, so it is no blocker.
         assert!(
             blockers
                 .iter()
-                .any(|b| b.condition == "active_asset_schedule"
-                    && b.affected.iter().any(|a| a == "smelter-depr")),
-            "expected active_asset_schedule finding naming smelter-depr: {blockers:?}"
+                .any(|b| b.condition == "active_asset_schedule" && b.affected == ["smelter-depr"]),
+            "expected active_asset_schedule finding naming smelter-depr alone: {blockers:?}"
         );
     }
 
