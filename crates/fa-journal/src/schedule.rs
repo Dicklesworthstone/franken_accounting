@@ -282,9 +282,9 @@ pub(crate) fn admit_request<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(Refusal::new(
             code::CLASS_NOT_IMPLEMENTED,
             exit::REFUSAL,
-            "this book declares no time_zone_policy, so no tick can become the civil date a scheduled reversal waits for",
+            "this book was created without a time zone, and none can be added later: it never knows that the day of a scheduled reversal has come",
             "plan §7.7 (the book's time_zone_policy governs instant → civil date; always explicit)",
-            "declare the policy at genesis (BookSpec.time_zone_policy = Utc; `fa book create --time-zone UTC`), or post the reversal by hand when it is due",
+            "post the entry without a reversal date, and take it back yourself on that day: `fa reverse <vid> --reason EstimateChange --effective <YYYY-MM-DD>`. A new book takes scheduled reversals when it is created with `--time-zone UTC`",
         )));
     }
     match period_of(book, reverse_on)? {

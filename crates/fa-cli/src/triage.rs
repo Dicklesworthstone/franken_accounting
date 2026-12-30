@@ -757,7 +757,7 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Class::Environment,
                 Status::Fail,
                 "no book directory named",
-                "--book <dir> (or export FA_BOOK=<dir>); a new book: fa book create --name <name> --book <dir>",
+                "--book <dir> (or export FA_BOOK=<dir>); a new book: fa book create --name <name> --book <dir> --time-zone UTC",
             ));
             for name in ["keys", "writer_lease", "book"] {
                 checks.push(Check::skipped(
@@ -773,7 +773,10 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Class::Environment,
                 Status::Fail,
                 format!("no directory at {}", dir.display()),
-                format!("fa book create --name <name> --book {}", dir.display()),
+                format!(
+                    "fa book create --name <name> --book {} --time-zone UTC",
+                    dir.display()
+                ),
             ));
             for name in ["keys", "writer_lease", "book"] {
                 checks.push(Check::skipped(

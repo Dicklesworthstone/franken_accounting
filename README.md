@@ -52,7 +52,7 @@ Then create a book with a template chart, open March, and record the invoice. Re
 
 <!-- commands -->
 ```bash
-fa book create --book acme --name "Acme Co" --base-unit USD
+fa book create --book acme --name "Acme Co" --base-unit USD --time-zone UTC
 fa chart import --template us-gaap-smb --book acme
 fa period create --fiscal-year 2026 --book acme
 fa period open FY2026-P03 --book acme
@@ -3644,7 +3644,7 @@ public exhibit replays from client engagements.
 
 ```bash
 # Available today (`--name` required; `--gaap` is target fa-9ae):
-fa book create --book acme.fabook --name "Acme" --keys fa.keys --base-unit USD --calendar monthly
+fa book create --book acme.fabook --name "Acme" --keys fa.keys --base-unit USD --calendar monthly --time-zone UTC
 fa chart import --template us-gaap-smb --book acme.fabook
 
 # Bare `fa` is triage, never a TUI. Agents start here (available today).

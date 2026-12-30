@@ -735,8 +735,12 @@ fn bound_plan<V: Vfs + Clone>(
             return Ok(Err(refusal("the recurring template names another book")));
         }
         if crate::schedule::book_policy(db)?.is_none() {
-            return Ok(Err(refusal(
-                "recurring schedules require the book's declared time_zone_policy",
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                "this book was created without a time zone, and none can be added later: it never knows that the day of a recurring entry has come",
+                "plan §7.7 (the book's time_zone_policy governs instant → civil date; always explicit)",
+                "post the entry of each month yourself: `fa post --intent <entry.json>`. A new book takes recurring entries when it is created with `--time-zone UTC`",
             )));
         }
         let explicit: Vec<_> = spec

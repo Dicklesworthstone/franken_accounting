@@ -318,7 +318,7 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         .ok_or_else(|| {
                             usage(
                                 format!("time zone `{zone}` is not supported"),
-                                "use --time-zone UTC or --time-zone UTC-05:00, or omit the flag to leave the policy undeclared",
+                                "use --time-zone UTC, or a fixed offset such as --time-zone UTC-05:00",
                             )
                         })?;
                     Some(policy)
@@ -413,6 +413,7 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 parse_cli_calendar(kind, args.flag("--year-start-month"), adj)?
             };
+            let has_time_zone = time_zone_policy.is_some();
             let entropy = Entropy::production();
             let keys = BookKeys::generate(&entropy)?;
             let mut id = [0u8; 16];
@@ -439,6 +440,12 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             keys.save(&keys_file)?;
             let book = Book::create_dir(&dir, keys, spec, entropy)?;
             out.at_book(&book)?;
+            if !has_time_zone {
+                // Genesis is the only moment that can declare it.
+                out.warn(
+                    "this book has no time zone, and none can be added later: it will refuse accruals that take themselves back (--reverse-on), recurring entries and daily budgets. If it may ever need one of them, create another book now, with --time-zone UTC",
+                );
+            }
             out.event(
                 "book_created",
                 vec![

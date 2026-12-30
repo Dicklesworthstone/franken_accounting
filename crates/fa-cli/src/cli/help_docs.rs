@@ -77,7 +77,7 @@ impl Here {
                 )
             }
             (Some(dir), None) => format!(
-                "here\n  {} is not a book: fa book create --book <dir> --name \"My Co\" makes one\n\n",
+                "here\n  {} is not a book: fa book create --book <dir> --name \"My Co\" --time-zone UTC makes one\n\n",
                 dir.display()
             ),
             (None, _) => "here\n  no book: pass --book <dir> or set FA_BOOK (the working directory is not a book)\n\n"
@@ -91,7 +91,7 @@ pub(super) fn triage_text() -> String {
         "fa {VERSION} — FrankenAccounting\n\
          A double-entry, evidence-native ledger on FrankenGraphDB. Agents: add --json to any command.\n\n\
          start here\n  \
-         fa book create --book <dir> --name \"My Co\" [--base-unit USD]\n  \
+         fa book create --book <dir> --name \"My Co\" --time-zone UTC [--base-unit USD]\n  \
          fa chart import <chart.json> --book <dir>\n  \
          fa period create --fiscal-year 2026 --book <dir>; fa period open FY2026-P03 --book <dir>\n  \
          fa post --intent entry.json --book <dir> --json\n  \
@@ -1209,7 +1209,7 @@ const EXAMPLES: &str = "fa robot-docs examples\n\
  \"legs\":[{\"side\":\"debit\",\"account\":\"6000\",\"amount\":\"1500.00 USD\"},\n\
           {\"side\":\"credit\",\"account\":\"1000\",\"amount\":\"1500.00 USD\"}]}\n\
 \n\
-fa book create --book ./books/myco --name \"My Co\" --json\n\
+fa book create --book ./books/myco --name \"My Co\" --time-zone UTC --json\n\
 fa chart import chart.json --book ./books/myco --json\n\
 fa period create --fiscal-year 2026 --book ./books/myco --json\n\
 fa period open FY2026-P03 --book ./books/myco --json\n\

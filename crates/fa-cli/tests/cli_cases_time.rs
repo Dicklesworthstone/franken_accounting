@@ -3895,6 +3895,166 @@ fn book_time_zone_persists_fixed_offsets_across_reopen() -> std::io::Result<()> 
     Ok(())
 }
 
+/// Only genesis declares a time zone. A book made without one says at once
+/// what it will refuse, and the refusal months later gives a way that works
+/// in that book.
+#[test]
+fn a_book_without_a_time_zone_says_at_once_what_it_will_refuse() -> std::io::Result<()> {
+    let dir = tmp("book-no-time-zone")?;
+    let made = |book: &std::path::Path, zone: &[&str]| {
+        let mut args = vec!["book", "create", "--name", "Zone Co", "--json"];
+        args.extend(zone);
+        let (code, out, err) = fa(Some(book), &args);
+        assert_eq!(code, 0, "{out}\n{err}");
+        arr(&robot_line(&out), "warnings")
+            .iter()
+            .filter_map(|said| said.as_str().map(str::to_string))
+            .collect::<Vec<String>>()
+    };
+    let silent = made(&dir.join("zoned"), &["--time-zone", "UTC"]);
+    assert!(silent.is_empty(), "{silent:?}");
+    let book = dir.join("zoneless");
+    let warned = made(&book, &[]);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    for named in ["--time-zone UTC", "--reverse-on", "recurring", "budget"] {
+        assert!(warned[0].contains(named), "{named} in {warned:?}");
+    }
+
+    let ok = |args: &[&str]| {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        doc(&out)
+    };
+    ok(&["chart", "import", "--template", "us-gaap-smb", "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    for month in ["FY2026-P01", "FY2026-P02"] {
+        ok(&["period", "open", month, "--json"]);
+    }
+    let evidence = source_doc(&dir, &book);
+    let mut accrual = vec![
+        "accrue",
+        "--date",
+        "2026-01-31",
+        "--debit",
+        "6200",
+        "--credit",
+        "2200",
+        "--amount",
+        "85.00 USD",
+        "--evidence",
+        &evidence,
+        "--json",
+    ];
+    let mut timed = accrual.clone();
+    timed.extend(["--reverse-on", "2026-02-01"]);
+    let (code, out, err) = fa(Some(&book), &timed);
+    let refused = doc(&out);
+    assert_eq!(
+        (code, text(&refused, "refusal_id")),
+        (3, "FA-REF-102"),
+        "{out}\n{err}"
+    );
+    let fix = text(&refused, "fix");
+    assert!(
+        fix.contains("fa reverse <vid> --reason EstimateChange --effective <YYYY-MM-DD>"),
+        "{fix}"
+    );
+
+    // The way it names, taken.
+    accrual.extend(["--description", "Power used in January"]);
+    let accrued = ok(&accrual);
+    let taken_back = ok(&[
+        "reverse",
+        text(&accrued, "vid"),
+        "--reason",
+        "EstimateChange",
+        "--effective",
+        "2026-02-01",
+        "--json",
+    ]);
+    assert_eq!(text(&taken_back, "period"), "FY2026-P02");
+
+    // A recurring entry waits for a day as well.
+    let rent = write(
+        &dir,
+        "rent.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-31","description":"Monthly rent","idempotency_key":"rent","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1010","amount":"50.00 USD"}}]}}"#
+        ),
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "rent",
+            "--template",
+            &rent,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let refused = doc(&out);
+    assert_eq!(
+        (code, text(&refused, "refusal_id")),
+        (2, "FA-REF-100"),
+        "{out}\n{err}"
+    );
+    assert!(
+        text(&refused, "message").contains("without a time zone"),
+        "{out}"
+    );
+    assert!(
+        text(&refused, "fix").contains("fa post --intent <entry.json>"),
+        "{out}"
+    );
+
+    // A daily limit is refused at its issue, not at its holder's first entry.
+    let token = dir.join("daily.token");
+    let token_path = token.to_str().expect("UTF-8 path");
+    let issue = vec![
+        "capability",
+        "issue",
+        "--holder",
+        "clerk",
+        "--profile",
+        "human",
+        "--op",
+        "post",
+        "--ceiling",
+        "1000.00 USD",
+        "--out",
+        token_path,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "post",
+        "--json",
+    ];
+    let mut daily = issue.clone();
+    daily.extend(["--daily-total", "1000.00 USD"]);
+    let (code, out, err) = fa(Some(&book), &daily);
+    assert_eq!(code, 2, "{out}\n{err}");
+    let refused = doc(&out);
+    assert!(
+        text(&refused, "message").contains("a book with a time zone"),
+        "{out}"
+    );
+    assert!(
+        text(&refused, "fix").contains("without --daily-total"),
+        "{out}"
+    );
+    assert!(!token.exists(), "a refused issue wrote a token");
+    ok(&issue);
+    assert!(token.exists());
+    Ok(())
+}
+
 #[test]
 fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
 -> std::io::Result<()> {

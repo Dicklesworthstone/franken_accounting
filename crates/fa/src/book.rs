@@ -635,7 +635,7 @@ impl BookError {
         }
         match self {
             Self::NoBook => Some(
-                "run `fa book create --book <dir> --name <name> --base-unit <unit>` first, or pass `--book <existing-dir>`"
+                "run `fa book create --book <dir> --name <name> --base-unit <unit> --time-zone UTC` first, or pass `--book <existing-dir>`"
                     .into(),
             ),
             Self::KeyFile(_) => Some(

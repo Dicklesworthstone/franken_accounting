@@ -897,6 +897,18 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .with_daily_root(root)
             .map_err(|e| usage(format!("inherited daily root: {e}"), FIX))?;
     }
+    // The kernel refuses every posting under a daily limit in a book that
+    // cannot tell its days, so such a capability is refused at its issue. An
+    // issuer that may not read the book's genesis leaves it to the kernel.
+    if args.flag("--daily-total").is_some()
+        && let Ok(spec) = book.spec(&issuer)?
+        && spec.time_zone_policy.is_none()
+    {
+        return Err(usage(
+            "--daily-total needs a book with a time zone: this one was created without, and none can be added later, so every posting under the capability would be refused",
+            "issue the capability without --daily-total; --ceiling \"1000.00 USD\" bounds each leg of an entry in any book",
+        ));
+    }
     for text in args.flag_all("--daily-total") {
         let amount = Amount::parse(text, &book.context().units).map_err(|e| {
             usage(format!("--daily-total `{text}`: {e:?}"), "--daily-total \"1000.00 USD\" (an exact positive gross-debit limit for each registered unit)")

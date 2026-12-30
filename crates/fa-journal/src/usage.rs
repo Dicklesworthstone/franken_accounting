@@ -169,9 +169,9 @@ pub(crate) fn judge<V: Vfs + Clone>(
         return Ok(Err(Refusal::new(
             code::CLASS_NOT_IMPLEMENTED,
             exit::REFUSAL,
-            "daily spending requires an explicit book time_zone_policy",
+            "this book was created without a time zone, and none can be added later: it cannot tell on which day a daily budget is spent",
             "plan §14.2 / §7.7 (budget day comes from the declared book calendar)",
-            "use a book created with --time-zone UTC; the posting effective date cannot select the budget day",
+            "post under a capability issued without a daily budget. A new book takes daily budgets when it is created with `--time-zone UTC`; the posting effective date cannot select the budget day",
         )));
     };
     let (_, tick) = crate::sweep::tick_witness(txn, db)?;

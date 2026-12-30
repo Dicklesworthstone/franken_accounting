@@ -91,8 +91,8 @@ flags = ["--name", "--base-unit", "--calendar", "--year-start-month", "--adjustm
 switches = []
 events = ["book_created", "book", "receivership_forked"]
 exits = [0, 2, 3, 4, 5, 6, 7]
-usage = ["book create --name \"My Co\" [--base-unit USD] [--calendar monthly|4-4-5|4-5-4|5-4-4|52-53[:last|nearest:<weekday>[:<month>]]] [--year-start-month 1] [--adjustment-periods 1] [--time-zone UTC|UTC±HH:MM] [--opening-date YYYY-MM-DD] [--entity <code>[:<name>][:<functional_unit>]]...", "--time-zone UTC or UTC±HH:MM records the explicit civil-day policy required by scheduled reversals. For example, UTC-05:00 stays five hours west of UTC year-round. Omitting the option leaves the policy unset.", "book create --name \"My Co\" --calendar custom --periods <periods.json|-> [--adjustment-periods 1] [--opening-date YYYY-MM-DD]   (plan §7.2 Custom: {\"years\":[{\"fiscal_year\":2026,\"periods\":[{\"start\":\"2026-01-04\",\"end\":\"2026-01-31\"},...]}]}, inclusive days; consecutive, contiguous fiscal years of 1..=53 contiguous periods each; only the declared years exist, and fa period create refuses any other)", "book info", "book fork receivership --authority <order-oid> [--at HEAD|<seq>] [--date YYYY-MM-DD] [--description <text>]   (plan §15.6, the receiver takes over; needs receivership, hold and post: a book-scope legal hold pins every entry, document and party recorded through the appointment sequence on the order's authority, and the `receivership` scenario forks at that sequence with the order as its assumption document; the estate posts with --scenario receivership and reads with --branch scenario:receivership until substrate branches land. Repeating the fork is its recorded outcome; another appointment is refused)"]
-example = "fa book create --book ./books/myco --name \"My Co\" --json"
+usage = ["book create --name \"My Co\" [--base-unit USD] [--calendar monthly|4-4-5|4-5-4|5-4-4|52-53[:last|nearest:<weekday>[:<month>]]] [--year-start-month 1] [--adjustment-periods 1] [--time-zone UTC|UTC±HH:MM] [--opening-date YYYY-MM-DD] [--entity <code>[:<name>][:<functional_unit>]]...", "--time-zone UTC or UTC±HH:MM records the explicit civil-day policy required by scheduled reversals. For example, UTC-05:00 stays five hours west of UTC year-round. It cannot be added later: a book created without it refuses scheduled reversals, recurring entries and daily budgets, and book create warns.", "book create --name \"My Co\" --calendar custom --periods <periods.json|-> [--adjustment-periods 1] [--opening-date YYYY-MM-DD]   (plan §7.2 Custom: {\"years\":[{\"fiscal_year\":2026,\"periods\":[{\"start\":\"2026-01-04\",\"end\":\"2026-01-31\"},...]}]}, inclusive days; consecutive, contiguous fiscal years of 1..=53 contiguous periods each; only the declared years exist, and fa period create refuses any other)", "book info", "book fork receivership --authority <order-oid> [--at HEAD|<seq>] [--date YYYY-MM-DD] [--description <text>]   (plan §15.6, the receiver takes over; needs receivership, hold and post: a book-scope legal hold pins every entry, document and party recorded through the appointment sequence on the order's authority, and the `receivership` scenario forks at that sequence with the order as its assumption document; the estate posts with --scenario receivership and reads with --branch scenario:receivership until substrate branches land. Repeating the fork is its recorded outcome; another appointment is refused)"]
+example = "fa book create --book ./books/myco --name \"My Co\" --time-zone UTC --json"
 
 [[verb]]
 name = "chart"
@@ -1235,7 +1235,7 @@ expands = ["schedule", "sweep"]
 # <placeholder>, so it cannot run as printed.
 [[first_guess]]
 words = ["init", "setup", "create book", "new book"]
-command = "fa book create --book <dir> --name \"My Co\""
+command = "fa book create --book <dir> --name \"My Co\" --time-zone UTC"
 
 [[first_guess]]
 words = ["status", "overview", "dashboard"]
@@ -1954,7 +1954,7 @@ fields = ["envelope:envelope_doc", "events:[event_doc]", "shapes:[shape_doc]"]
 [[event]]
 name = "book_created"
 book = true
-doc = "A new book directory: the store and the key file (keep it; keys are never regenerated)."
+doc = "A new book directory: the store and the key file (keep it; keys are never regenerated). Without --time-zone the envelope's warnings name what this book will refuse for good."
 fields = ["book_id:hex", "dir:string", "keys:string", "name:string", "base_unit:string", "calendar:string"]
 
 [[event]]
