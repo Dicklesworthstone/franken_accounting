@@ -58,6 +58,10 @@ fn functional_verification_counts_retained_births_without_rescanning_the_book() 
             .unwrap();
             let shared = census.finish();
             assert_eq!(cohort, [result.clone(), result]);
+            assert_eq!(
+                shared.vertex_scans, refold_scans,
+                "one read of the journal serves every period: {shared:?}"
+            );
             assert!(work.point_reads > 0);
             assert!(
                 shared.point_reads < work.point_reads.saturating_mul(2),

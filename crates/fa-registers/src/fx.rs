@@ -609,7 +609,7 @@ fn literal_period_functional<V: asupersync::fs::Vfs + Clone>(
         db,
         book,
         period_code,
-        known_at,
+        FunctionalPrefix::At(known_at),
         excluded_classes,
         filter,
         work,
@@ -627,16 +627,27 @@ struct FunctionalState {
     pending_holds: BTreeMap<(CommitSeq, VId), [u8; 32]>,
 }
 
+/// The journal prefix a functional period is folded from.
+enum FunctionalPrefix<'a> {
+    /// Read here, at this sequence or at the head.
+    At(Option<CommitSeq>),
+    /// Already read, exactly as [`entries_at`] returns it at this sequence.
+    Read(CommitSeq, &'a [(VId, Entry, CommitSeq)]),
+}
+
 fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     period_code: &str,
-    known_at: Option<CommitSeq>,
+    prefix: FunctionalPrefix<'_>,
     excluded_classes: &[EntryClass],
     filter: Option<&DimensionFilter>,
     work: &mut FunctionalFoldWork,
 ) -> Result<FunctionalState, RegisterError> {
-    let seq = resolve_known_at(db, known_at)?;
+    let (seq, read) = match prefix {
+        FunctionalPrefix::At(known_at) => (resolve_known_at(db, known_at)?, None),
+        FunctionalPrefix::Read(seq, entries) => (seq, Some(entries)),
+    };
     period_at(db, book, period_code, seq)?;
     let root = db
         .vertex_at(book_root(), seq)?
@@ -666,9 +677,16 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
     let mut posted_legs_digest = [0u8; 32];
     let mut pending_holds = BTreeMap::new();
 
-    let entries = functional_entries(db, book, seq, work)?;
-    let resolved = resolutions(&entries)?;
-    let activated = migration_activations(&entries)?;
+    let fetched;
+    let entries = match read {
+        Some(entries) => entries,
+        None => {
+            fetched = functional_entries(db, book, seq, work)?;
+            fetched.as_slice()
+        }
+    };
+    let resolved = resolutions(entries)?;
+    let activated = migration_activations(entries)?;
     let by_id: BTreeMap<_, _> = if excluded_classes.is_empty() {
         BTreeMap::new()
     } else {
@@ -679,7 +697,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
     };
 
     let mut selected_entries: Vec<(VId, &Entry, CommitSeq)> = Vec::new();
-    for (vid, entry, created_at) in &entries {
+    for (vid, entry, created_at) in entries {
         if entry.proposal.legs.is_empty()
             || entry_period(book, entry)? != period_code
             || filter
@@ -699,7 +717,7 @@ fn literal_period_functional_state<V: asupersync::fs::Vfs + Clone>(
         })
         .map(|(vid, entry, _)| (*vid, *entry))
         .collect();
-    let unvalued = UnvaluedPairs::of(&spec, &book.units, &selected_pairs, &entries);
+    let unvalued = UnvaluedPairs::of(&spec, &book.units, &selected_pairs, entries);
 
     for (vid, entry, created_at) in selected_entries {
         let contribution = contribution_seq(entry, created_at, &activated)?;

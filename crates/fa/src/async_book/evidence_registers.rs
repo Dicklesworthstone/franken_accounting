@@ -1315,6 +1315,39 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Load the retained commits back to the shortest journal prefix that
+    /// verifying `periods` refolds, so that one read of the journal answers
+    /// for all of them. The caller has admitted a whole-book read. A damaged
+    /// checkpoint chain is the verification's finding, and commits that
+    /// cannot be loaded leave each prefix to a read of its own.
+    pub(crate) async fn load_register_history(
+        &mut self,
+        cx: &PurposeContexts,
+        periods: &[&str],
+    ) -> Result<(), BookError> {
+        let prefixes = self.query(cx, |db, book| {
+            let head = db.frontier().map_err(KernelError::from)?;
+            let mut prefixes = std::collections::BTreeSet::new();
+            for period in periods {
+                cx.query().checkpoint().map_err(BookError::Context)?;
+                if let Ok(refolded) =
+                    fa_registers::checkpoint::refolded_prefixes(db, &cx.query(), book, period, head)
+                {
+                    prefixes.extend(refolded);
+                }
+            }
+            Ok(prefixes)
+        })?;
+        if let Some(shortest) = prefixes.first()
+            && prefixes.len() > 1
+            && let Err(fgdb::RebuildError::Interrupted(error)) =
+                self.db.ensure_delta_window(&cx.commit(), *shortest).await
+        {
+            return Err(BookError::Context(error));
+        }
+        Ok(())
+    }
+
     /// [`AsyncBook::verify_registers`] for each of `periods`, in order, from
     /// one shared read of the book; the results stop after the first error.
     pub fn verify_registers_each(

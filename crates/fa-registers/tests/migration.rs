@@ -858,6 +858,33 @@ fn maintainer_tracks_migration_visibility_across_activation_and_abandonment() {
                 .abandon_run(o, chunks.len(), close_key.as_bytes(), &ops)
                 .expect("oracle abandons");
         }
+        // Beside a period whose register ends after the run was closed, this
+        // one's still ends before it: a chunk activated in between is not in
+        // the shorter prefix, although it was recorded there (fa-v2jx).
+        let ctx = k.ctx();
+        k.runtime
+            .block_on(fa_registers::advance(
+                &mut k.db,
+                &ctx,
+                &k.book,
+                "FY2026-P01",
+            ))
+            .expect("the maintainer advances the other period");
+        let query = ctx.query();
+        let periods = [OPENING, "FY2026-P01"];
+        let alone: Vec<_> = periods
+            .iter()
+            .map(|period| {
+                fa_registers::verify_period_with_context(&k.db, &query, &k.book, period).unwrap()
+            })
+            .collect();
+        assert!(alone.iter().all(|verified| verified.is_green()));
+        let together: Vec<_> =
+            fa_registers::verify_periods_with_context(&k.db, &query, &k.book, &periods)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        assert_eq!(together, alone);
         let published = advance(&mut k);
         assert_eq!(published.rebuilt, finalize);
         if finalize {

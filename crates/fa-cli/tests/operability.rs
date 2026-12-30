@@ -702,6 +702,56 @@ fn explaining_a_balance_is_served_from_advanced_registers() {
     assert_eq!(served, folded);
 }
 
+/// Advancing registers gives the check more prefixes to prove, one for every
+/// cursor and retained checkpoint. A process that has just opened the book
+/// still reads the journal once for all of them (fa-v2jx).
+#[test]
+fn verifying_registers_costs_no_more_after_they_are_advanced() {
+    let dir = short_tmp("verify-advanced");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03", "FY2026-P04"]);
+    let b = book_dir.display().to_string();
+    let advance = |step: &str, period: &str| {
+        let argv = [
+            "registers",
+            "advance",
+            "--period",
+            period,
+            "--book",
+            &b,
+            "--json",
+        ];
+        run_fa(step, &argv, false);
+    };
+    let verify = |step: &str| {
+        let argv = [
+            "verify",
+            "registers",
+            "--fiscal-year",
+            "2026",
+            "--book",
+            &b,
+            "--json",
+        ];
+        run_fa(step, &argv, true).work().unwrap()
+    };
+    post_two_legs(&dir, &b, &oid, "verify-march-1", "2026-03-10", "10.01");
+    advance("advance_march_1", "FY2026-P03");
+    post_two_legs(&dir, &b, &oid, "verify-march-2", "2026-03-11", "10.02");
+    post_two_legs(&dir, &b, &oid, "verify-april-1", "2026-04-10", "10.03");
+    let before = verify("verify_before");
+    assert!(before.rows_hashed > 0);
+
+    // No entry is posted after this point: only the registers move.
+    advance("advance_march_2", "FY2026-P03");
+    advance("advance_april_1", "FY2026-P04");
+    let after = verify("verify_after");
+    assert_eq!(after.rows_hashed, before.rows_hashed);
+    assert!(
+        after.vertex_scans <= before.vertex_scans,
+        "before={before:?}, after={after:?}"
+    );
+}
+
 #[test]
 fn resident_post_work_is_independent_of_book_size() {
     let dir = short_tmp("resident-indep");

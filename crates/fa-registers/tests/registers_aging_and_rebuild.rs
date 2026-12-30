@@ -1092,6 +1092,154 @@ fn verifying_many_initialized_periods_scans_the_current_projection_once() {
     assert_eq!(work, fa_registers::ProjectionReadWork::default());
 }
 
+/// Proving a period refolds the journal at its cursor and at every retained
+/// checkpoint. One read answers for all of those prefixes (fa-v2jx), and each
+/// result is still the one verifying that period alone gives.
+#[test]
+fn verifying_many_checkpoints_reads_the_journal_once() {
+    use fa_journal::op_witness;
+    use fa_registers::{checkpoint, functional_maintainer};
+    use std::collections::BTreeSet;
+
+    let mut h = harness();
+    let april = h.open_april();
+    let march = h.march.clone();
+    let periods = [march.as_str(), april.as_str()];
+    let mut scans = Vec::new();
+    for round in 1..=3u8 {
+        let amount = i128::from(round) * 100;
+        h.post_rent(amount, &[b'm', round]);
+        let mut entry = h.proposal(h.expense_legs(amount), &[b'a', round], EntryClass::ORIGINAL);
+        entry.effective_date = DateDay::from_ymd(2026, 4, 15).unwrap();
+        h.commit(entry);
+        let ctx = h.ctx();
+        for period in periods {
+            h.runtime
+                .block_on(fa_registers::advance(&mut h.db, &ctx, &h.book, period))
+                .expect("advance the registers");
+            h.runtime
+                .block_on(functional_maintainer::advance(
+                    &mut h.db, &ctx, &h.book, period,
+                ))
+                .expect("advance the functional registers");
+        }
+
+        // Every advance ended at its own commit and kept a checkpoint.
+        let query = ctx.query();
+        let head = h.db.frontier().unwrap();
+        let mut prefixes = BTreeSet::new();
+        for period in periods {
+            prefixes.extend(
+                checkpoint::refolded_prefixes(&h.db, &query, &h.book, period, head).unwrap(),
+            );
+        }
+        assert_eq!(prefixes.len(), 2 * usize::from(round), "{prefixes:?}");
+
+        let census = op_witness::begin();
+        fold_period(&h.db, &h.book, &march).unwrap();
+        let one_read = census.finish();
+        assert!(one_read.rows_hashed > 0, "{one_read:?}");
+
+        let census = op_witness::begin();
+        let together: Vec<Verification> =
+            verify_periods_with_context(&h.db, &query, &h.book, &periods)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        let work = census.finish();
+        assert_eq!(work.rows_hashed, one_read.rows_hashed, "{work:?}");
+        scans.push(work.vertex_scans);
+        let alone: Vec<Verification> = periods
+            .iter()
+            .map(|period| verify_period_with_context(&h.db, &query, &h.book, period).unwrap())
+            .collect();
+        assert_eq!(together, alone);
+        assert!(together.iter().all(|v| v.is_green() && !v.stale));
+
+        let census = op_witness::begin();
+        let functional =
+            functional_maintainer::verify_each(&h.db, &query, &h.book, &periods, None).unwrap();
+        let work = census.finish();
+        assert_eq!(work.rows_hashed, one_read.rows_hashed, "{work:?}");
+        for (period, verified) in periods.iter().zip(&functional) {
+            assert!(verified.available && verified.is_green() && !verified.stale);
+            assert_eq!(
+                verified,
+                &functional_maintainer::verify(&h.db, &query, &h.book, period, None).unwrap()
+            );
+        }
+    }
+    assert!(scans.iter().all(|count| *count == scans[0]), "{scans:?}");
+}
+
+/// A shared read does not hold what a later commit changed. March's register
+/// ends before the damage and April's after it, so March's prefix has to be
+/// read for itself, and the finding is the one March alone gives (fa-v2jx).
+#[test]
+fn a_changed_entry_is_still_found_when_periods_are_verified_together() {
+    use fa_registers::functional_maintainer;
+
+    for deleted in [false, true] {
+        let mut h = harness();
+        let april = h.open_april();
+        let march = h.march.clone();
+        let entry = h.post_rent(1_000, b"changed-1").entry_ref().vid;
+        h.post_rent(5, b"changed-2");
+        // Built anew each time: advancing refuses a journal that was changed.
+        let rebuild = |h: &mut Harness, period: &str| {
+            let ctx = h.ctx();
+            h.runtime
+                .block_on(fa_registers::rebuild(&mut h.db, &ctx, &h.book, period))
+                .expect("rebuild the registers");
+            h.runtime
+                .block_on(functional_maintainer::rebuild(
+                    &mut h.db, &ctx, &h.book, period,
+                ))
+                .expect("rebuild the functional registers");
+        };
+        rebuild(&mut h, &march);
+        let mut damage = WriteBatch::new(relation::IN_PERIOD);
+        if deleted {
+            damage.delete_vertex(entry);
+        } else {
+            damage.set_vertex_property(entry, property::WATERMARK, Some(CanonicalScalar::Int(1)));
+        }
+        h.write_derived(damage);
+        rebuild(&mut h, &april);
+
+        let ctx = h.ctx();
+        let query = ctx.query();
+        let periods = [march.as_str(), april.as_str()];
+        let alone: Vec<Verification> = periods
+            .iter()
+            .map(|period| verify_period_with_context(&h.db, &query, &h.book, period).unwrap())
+            .collect();
+        assert!(
+            !alone[0].is_green() && alone[1].is_green(),
+            "deleted={deleted}: {alone:?}"
+        );
+        let together: Vec<Verification> =
+            verify_periods_with_context(&h.db, &query, &h.book, &periods)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        assert_eq!(together, alone, "deleted={deleted}");
+
+        let functional: Vec<_> = periods
+            .iter()
+            .map(|period| {
+                functional_maintainer::verify(&h.db, &query, &h.book, period, None).unwrap()
+            })
+            .collect();
+        assert!(!functional[0].is_green(), "deleted={deleted}");
+        assert_eq!(
+            functional_maintainer::verify_each(&h.db, &query, &h.book, &periods, None).unwrap(),
+            functional,
+            "deleted={deleted}"
+        );
+    }
+}
+
 #[test]
 fn verifying_entities_of_many_periods_reads_the_journal_once() {
     use fa_journal::op_witness;

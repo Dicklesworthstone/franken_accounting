@@ -2171,7 +2171,7 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
 /// observing book state, while full `Op::Read` succeeds on every method.
 #[test]
 fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
-    let (book, _unit, _day, entry_vid) = certified_fixture();
+    let (mut book, _unit, _day, entry_vid) = certified_fixture();
     let head = book_head(&book);
     assert!(head > CommitSeq(1));
     let principal = VId(71);

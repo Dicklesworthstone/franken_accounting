@@ -1523,14 +1523,16 @@ pub struct ProjectionReadWork {
 
 /// What verifying several periods reads of the book, each read once
 /// (fa-rbs3). A `&Database` cannot change, so every answer is the one a
-/// fresh read gives: a journal prefix is read and decoded once, and every
-/// requested period folded from it ([`folds_at`]); the current vertices and
-/// the edges' period memberships are scanned once, and a prefix's Entry
-/// storage rows once while it is in use.
+/// fresh read gives: the journal is read and decoded once for every prefix
+/// that read answers for ([`JournalPrefixes`]), and any other prefix once for
+/// every requested period ([`folds_at`]); the current vertices and the edges'
+/// period memberships are scanned once, and a prefix's Entry storage rows
+/// once while it is in use.
 pub(crate) struct Reads<'a, V: asupersync::fs::Vfs + Clone> {
     pub(crate) db: &'a Database<V>,
     pub(crate) book: &'a BookContext,
     periods: BTreeSet<String>,
+    journal: Option<JournalPrefixes>,
     folds: BTreeMap<CommitSeq, PeriodFolds>,
     vertices: Option<RegisterRows>,
     memberships: Option<Memberships>,
@@ -1545,6 +1547,7 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
             db,
             book,
             periods: periods.iter().map(|period| (*period).to_string()).collect(),
+            journal: None,
             folds: BTreeMap::new(),
             vertices: None,
             memberships: None,
@@ -1560,16 +1563,23 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
         if !self.periods.contains(period) {
             return fold_period_at(db, book, period, Some(seq));
         }
-        let periods = &self.periods;
-        let folds = self.folds.entry(seq).or_insert_with(|| {
-            folds_at(
-                db,
-                book,
-                &periods.iter().map(String::as_str).collect(),
-                seq,
-                None,
-            )
-        });
+        let folds = self.folds.entry(seq).or_default();
+        if !folds.contains_key(period) {
+            let journal = self.journal.get_or_insert_with(|| {
+                JournalPrefixes::new(highest_basis(db, book, &self.periods))
+            });
+            let shorter = seq < journal.longest;
+            let read = journal.up_to(db, book, seq);
+            // Periods usually share the longest prefix, and those that share
+            // a prefix read for itself must not read it again: both are
+            // folded for all of them. A shorter one is a checkpoint's.
+            let periods = if shorter && read.is_some() {
+                BTreeSet::from([period])
+            } else {
+                self.periods.iter().map(String::as_str).collect()
+            };
+            folds.extend(folds_at(db, book, &periods, seq, read));
+        }
         if let Some(Ok((fold, _))) = folds.get(period) {
             return Ok(fold.clone());
         }
@@ -1903,6 +1913,161 @@ fn retained_entry_lag<V: asupersync::fs::Vfs + Clone>(
         }
     }
     Ok(Some(lag))
+}
+
+/// One read of the journal that also answers for the shorter prefixes it
+/// contains unchanged.
+///
+/// A vertex row carries the commit that gave it its present content. A prefix
+/// therefore equals the longer one's entries recorded up to it, unless a
+/// commit between the two changed or removed an entry, or moved a migration
+/// run, which decides whether its entries count ([`settled_since`]). Where
+/// the retained commits do not exclude that, the caller reads the prefix
+/// itself: a finding never rests on an assumption about the journal.
+pub(crate) struct JournalPrefixes {
+    longest: CommitSeq,
+    settled: Option<CommitSeq>,
+    /// `Some(None)` once the read failed: the literal read of each prefix
+    /// then decides which error, if any, that prefix has.
+    entries: Option<Option<Vec<(VId, Entry, CommitSeq)>>>,
+}
+
+impl JournalPrefixes {
+    pub(crate) fn new(longest: CommitSeq) -> Self {
+        Self {
+            longest,
+            settled: None,
+            entries: None,
+        }
+    }
+
+    /// Exactly [`entries_at`] of `seq`, or `None` where this read does not
+    /// answer for it.
+    pub(crate) fn up_to<V: asupersync::fs::Vfs + Clone>(
+        &mut self,
+        db: &Database<V>,
+        book: &BookContext,
+        seq: CommitSeq,
+    ) -> Option<&[(VId, Entry, CommitSeq)]> {
+        let longest = self.longest;
+        if seq > longest {
+            return None;
+        }
+        if seq < longest {
+            let settled = *self.settled.get_or_insert_with(|| {
+                settled_since(db, longest).ok().flatten().unwrap_or(longest)
+            });
+            if seq < settled {
+                return None;
+            }
+        }
+        let entries = self
+            .entries
+            .get_or_insert_with(|| entries_at(db, book, longest).ok())
+            .as_deref()?;
+        let recorded = entries.partition_point(|(_, _, created_at)| *created_at <= seq);
+        entries.get(..recorded)
+    }
+}
+
+/// The highest prefix verifying `periods` folds: each period's maintenance
+/// cursor, or the head for a period without a readable one. Without a head
+/// nothing is shared, and the prefixes' own reads report why.
+fn highest_basis<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    periods: &BTreeSet<String>,
+) -> CommitSeq {
+    let Ok(head) = db.frontier() else {
+        return CommitSeq(0);
+    };
+    periods
+        .iter()
+        .map(|period| {
+            maintainer::cursor(db, book, period)
+                .ok()
+                .flatten()
+                .map_or(head, |cursor| cursor.min(head))
+        })
+        .max()
+        .unwrap_or(head)
+}
+
+/// The first sequence after which no commit through `at` changed, relabelled
+/// or deleted an Entry or one of its fragments, or touched a migration run.
+/// `None` when the retained commits do not reach `at` without a gap or hold a
+/// kind of change this does not know.
+fn settled_since<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+) -> Result<Option<CommitSeq>, RegisterError> {
+    use fgdb_delta_types::{DeltaRow, ElementId, LabelId};
+
+    let is_run =
+        |name: &LabelId| *name == label::MIGRATION_RUN || *name == label::MIGRATION_RUN_FRAGMENT;
+    let floor = db.delta_index()?.retained_after_commit_seq();
+    let mut settled = floor;
+    let mut cursor = floor;
+    // Changed vertices that are neither: maintenance rewrites the same cells
+    // again and again, and only a new label can make one matter.
+    let mut others = BTreeSet::new();
+    for batch in db
+        .delta_since(floor)?
+        .take_while(|batch| batch.commit_seq() <= at)
+    {
+        let seq = batch.commit_seq();
+        if cursor.0.checked_add(1) != Some(seq.0) {
+            return Ok(None);
+        }
+        let mut born = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        for coordinate in batch.coordinate_entries() {
+            for row in &coordinate.rows {
+                match row {
+                    DeltaRow::CreateVertex { vid, labels, .. } => {
+                        born.insert(*vid);
+                        if labels.iter().any(is_run) {
+                            settled = seq;
+                        }
+                    }
+                    DeltaRow::Property {
+                        elem: ElementId::Vertex(vid),
+                        ..
+                    } => {
+                        changed.insert(*vid);
+                    }
+                    DeltaRow::LabelMembership { vid, .. } | DeltaRow::DeleteVertex { vid, .. } => {
+                        others.remove(vid);
+                        changed.insert(*vid);
+                    }
+                    DeltaRow::CreateEdge { .. }
+                    | DeltaRow::DeleteEdge { .. }
+                    | DeltaRow::Property {
+                        elem: ElementId::Edge(_),
+                        ..
+                    } => {}
+                    _ => return Ok(None),
+                }
+            }
+        }
+        for vid in changed.difference(&others).copied().collect::<Vec<_>>() {
+            // What a commit creates is new after it, whatever else the commit
+            // does to it; what it changes was there before.
+            let new = born.contains(&vid);
+            let matters_at = |side| -> Result<bool, RegisterError> {
+                Ok(fa_journal::op_witness::vertex_at(db, vid, side)?
+                    .is_some_and(|row| is_entry_storage(&row) || row.labels.iter().any(is_run)))
+            };
+            let matters = matters_at(cursor)? || (!new && matters_at(seq)?);
+            if matters {
+                settled = seq;
+            } else if !new {
+                others.insert(vid);
+            }
+        }
+        cursor = seq;
+    }
+    Ok((cursor == at).then_some(settled))
 }
 
 /// Verify the maintained cells and every checkpoint reachable from their

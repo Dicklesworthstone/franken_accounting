@@ -49,12 +49,21 @@ impl Book {
 
     /// [`Book::verify_registers`] for each period, in order, reading the
     /// book once for all of them; the results stop after the first error,
-    /// as a loop over the periods stops (Doctrine 8).
+    /// as a loop over the periods stops (Doctrine 8). Loading the commits
+    /// that show one read to be enough publishes nothing, and what cannot be
+    /// loaded is read from the journal instead.
     pub fn verify_registers_each(
-        &self,
+        &mut self,
         capability: &fa_policy::Capability,
         period_codes: &[&str],
     ) -> Outcome<Vec<Result<Verification, BookError>>> {
+        if let Err(refusal) = self.admit_whole_book_read(&self.root, capability)? {
+            return Ok(Err(refusal));
+        }
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.load_register_history(&purposes, period_codes)
+        ))?;
         let scope = match self.admit_whole_book_read(&self.root, capability)? {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),

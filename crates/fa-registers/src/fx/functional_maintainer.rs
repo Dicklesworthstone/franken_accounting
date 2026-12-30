@@ -32,13 +32,13 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, ObjectId, QueryCx, VId};
 
 use super::{
-    FunctionalCell, FunctionalCellKey, FunctionalFold, FunctionalFoldWork, FunctionalState,
-    UnvaluedPairs, add_functional_entry, digest_of, fold_functional_entry_contributions,
-    literal_period_functional_state,
+    FunctionalCell, FunctionalCellKey, FunctionalFold, FunctionalFoldWork, FunctionalPrefix,
+    FunctionalState, UnvaluedPairs, add_functional_entry, digest_of,
+    fold_functional_entry_contributions, literal_period_functional_state,
 };
 use crate::{
-    JournalInventory, RegisterError, RetainedEntryLags, compare_journal_inventories,
-    journal_inventory,
+    JournalInventory, JournalPrefixes, RegisterError, RetainedEntryLags,
+    compare_journal_inventories, journal_inventory,
 };
 
 const FORMAT: &[u8] = b"fa:register-functional-period-checkpoint:v1";
@@ -1007,8 +1007,31 @@ fn rebuilt<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Result<(FunctionalState, FunctionalFoldWork), RegisterError> {
     let mut work = FunctionalFoldWork::default();
-    let state = literal_period_functional_state(db, book, period, Some(at), &[], None, &mut work)?;
+    let prefix = FunctionalPrefix::At(Some(at));
+    let state = literal_period_functional_state(db, book, period, prefix, &[], None, &mut work)?;
     Ok((state, work))
+}
+
+/// [`rebuilt`]'s state for a verification, from the journal read it shares
+/// where that answers for `at`. A fold that fails there is decided by the
+/// literal one, whose error is the one verifying `period` alone returns.
+fn literal_state<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+    journal: &mut JournalPrefixes,
+) -> Result<FunctionalState, RegisterError> {
+    if let Some(entries) = journal.up_to(db, book, at) {
+        let prefix = FunctionalPrefix::Read(at, entries);
+        let work = &mut FunctionalFoldWork::default();
+        if let Ok(state) =
+            literal_period_functional_state(db, book, period, prefix, &[], None, work)
+        {
+            return Ok(state);
+        }
+    }
+    rebuilt(db, book, period, at).map(|(state, _)| state)
 }
 
 /// Prepare exact functional activity from complete state and a retained tail.
@@ -1323,12 +1346,15 @@ pub fn verify<V: Vfs + Clone>(
 ) -> Result<Verification, RegisterError> {
     context(cx)?;
     let at = crate::resolve_known_at(db, known_at)?;
-    verify_at(db, cx, book, period, at, &mut LagReads::default())
+    let mut journal = journal_of(db, book, &[period], at);
+    let mut reads = LagReads::default();
+    verify_at(db, cx, book, period, at, &mut journal, &mut reads)
 }
 
 /// Verify selected periods at one observation, sharing the current Entry
-/// inventory. Each cached prefix is still independently refolded; the results
-/// preserve period order and the first error, without repairing derived state.
+/// inventory and the journal read. Each cached prefix is still independently
+/// refolded; the results preserve period order and the first error, without
+/// repairing derived state.
 pub fn verify_each<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
@@ -1341,11 +1367,29 @@ pub fn verify_each<V: Vfs + Clone>(
     }
     context(cx)?;
     let at = crate::resolve_known_at(db, known_at)?;
+    let mut journal = journal_of(db, book, periods, at);
     let mut reads = LagReads::default();
     periods
         .iter()
-        .map(|period| verify_at(db, cx, book, period, at, &mut reads))
+        .map(|period| verify_at(db, cx, book, period, at, &mut journal, &mut reads))
         .collect()
+}
+
+/// The journal read verifying `periods` shares. It goes as far as the latest
+/// prefix one of their snapshots claims. A pointer that cannot be read is no
+/// reason to read further: its period ends in a finding before any fold.
+fn journal_of<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    periods: &[&str],
+    at: CommitSeq,
+) -> JournalPrefixes {
+    let longest = periods
+        .iter()
+        .filter_map(|period| cursor(db, book, period, at).ok().flatten())
+        .max()
+        .map_or(at, |through| through.min(at));
+    JournalPrefixes::new(longest)
 }
 
 #[derive(Default)]
@@ -1389,6 +1433,7 @@ fn verify_at<V: Vfs + Clone>(
     book: &BookContext,
     period: &str,
     at: CommitSeq,
+    journal: &mut JournalPrefixes,
     reads: &mut LagReads,
 ) -> Result<Verification, RegisterError> {
     context(cx)?;
@@ -1417,7 +1462,7 @@ fn verify_at<V: Vfs + Clone>(
             drift,
         });
     };
-    let (literal, _) = rebuilt(db, book, period, reference.through)?;
+    let literal = literal_state(db, book, period, reference.through, journal)?;
     let (lag_entries, mut drift) = entry_lag(db, cx, Some(reference.through), at, reads)?;
     if snapshot.state != literal {
         drift.push("complete functional state disagrees with its literal journal prefix".into());

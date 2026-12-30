@@ -610,6 +610,39 @@ pub fn load_latest<V: Vfs + Clone>(
     Ok(Some(checkpoint))
 }
 
+/// The journal prefixes verifying `period` refolds: up to its maintenance
+/// cursor, or up to `at`, the head, where it has none that can be read, and
+/// up to the input frontier of every retained checkpoint. A
+/// caller loads the delta window back to the shortest, so that one read of
+/// the journal answers for all of them. A chain that breaks off ends here
+/// where the verification, which reports the break, ends as well.
+pub fn refolded_prefixes<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+) -> Result<BTreeSet<CommitSeq>, RegisterError> {
+    let cursor = crate::maintainer::cursor(db, book, period).ok().flatten();
+    let mut prefixes = BTreeSet::from([cursor.unwrap_or(at)]);
+    let mut next = load_latest(db, cx, book, period, at);
+    loop {
+        let checkpoint = match next {
+            Ok(Some(checkpoint)) => checkpoint,
+            Ok(None)
+            | Err(RegisterError::ProjectionDrift(_))
+            | Err(RegisterError::Kernel(KernelError::Corrupt(_))) => return Ok(prefixes),
+            Err(error) => return Err(error),
+        };
+        prefixes.insert(checkpoint.through);
+        // decode/build already enforce strict decrease, so this walk ends.
+        next = match checkpoint.previous {
+            Some(previous) => load(db, cx, book, period, previous, at).map(Some),
+            None => Ok(None),
+        };
+    }
+}
+
 /// Find the nearest complete snapshot through `target`, observing storage at
 /// `at`. A checkpoint may be published after its input frontier. Its storage
 /// visibility and the report's known-at are therefore distinct coordinates.
