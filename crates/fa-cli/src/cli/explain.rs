@@ -1170,6 +1170,14 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
     let transitions_raw = book.period_transitions(&read_cap, code)??;
+    // A case is a whole-book record: only a reader who may list the book's
+    // cases sees its number. Every reader sees the reference the period's own
+    // control entry records.
+    let cases = if transitions_raw.iter().any(|t| t.case_ref.is_some()) {
+        book.cases(&read_cap)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut transitions = Vec::with_capacity(transitions_raw.len());
     for t in &transitions_raw {
         let reason_name = reasons
@@ -1184,6 +1192,17 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("to", s(t.to.name())),
             ("reason_code", Json::Int(i128::from(t.reason_code))),
             ("reason", reason_name.map_or(Json::Null, s)),
+            (
+                "case",
+                t.case_ref
+                    .and_then(|case| cases.iter().find(|view| view.vid == case))
+                    .map_or(Json::Null, |view| Json::Int(i128::from(view.body.ordinal))),
+            ),
+            (
+                "case_ref",
+                t.case_ref
+                    .map_or(Json::Null, |case| s(format!("{:032x}", case.0))),
+            ),
             ("principal", s(format!("{:032x}", t.principal_ref.0))),
             ("approvals", Json::Int(t.approvals.len() as i128)),
             ("effective_date", s(t.effective_date.render())),

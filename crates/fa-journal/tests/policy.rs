@@ -1444,6 +1444,11 @@ fn period_plan_authenticates_every_field_and_rejects_unsigned_versions() {
             "version {version} must be replanned"
         );
     }
+    // Version 5 carries the restatement case a reopen is taken under; no
+    // other plan reads as one.
+    let mut case_bound = bytes.clone();
+    case_bound[14..16].copy_from_slice(&5_u16.to_le_bytes());
+    assert!(TransitionPlan::decode(&case_bound).is_err());
 
     let mut changed = Vec::new();
     let mut candidate = plan.clone();
@@ -1481,6 +1486,9 @@ fn period_plan_authenticates_every_field_and_rejects_unsigned_versions() {
         [0x31; 32],
         [0x32; 24],
     );
+    changed.push(candidate);
+    let mut candidate = plan.clone();
+    candidate.case = Some(1);
     changed.push(candidate);
     // The trailing two fixed fields are the prepared proposal digest and
     // the MAC. Neither may be replaced even if the wire remains decodable.
@@ -1721,7 +1729,7 @@ fn period_control_is_admitted_under_close_and_a_lock_needs_a_distinct_human_appr
     assert_eq!((r.code, r.exit), ("FA-REF-010", exit::SAFETY), "{r}");
     assert_eq!(
         r.fix,
-        "keep the entry's true effective date; never re-date it to escape the period law: a Locked period admits no posting class in this build, only Resolution releases; a reopen of a Locked period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>; `fa period list --json` shows each period's state"
+        "keep the entry's true effective date; never re-date it to escape the period law: outside a restatement case a Locked period admits only Resolution releases; `fa period list --json` shows each period's state; any other entry needs a restatement case: open one with `fa case open --kind Restatement --periods FY2026-P03`, then `fa case determine <case>`, `fa case rehearse <case>` and `fa case approve <case>`; the approved case posts its correction with `fa case post <case>`, or reopens the period for ordinary entries with `fa period reopen FY2026-P03 --to open --reason <name> --case <case> --plan-out <file>`"
     );
 }
 
@@ -2090,8 +2098,9 @@ fn a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed(
     assert_eq!(h.march_state(), PeriodState::Open);
     assert_eq!(h.db.frontier().unwrap(), frontier_after_reopen);
     // Closed -> Reopen is case-bound (Appendix C W(reopen, 2, case)): with two
-    // distinct Human approvers it still refuses, because no case exists to
-    // decide the case_preparer exclusion. Fail closed, never exempt.
+    // distinct Human approvers a reopen that names no case still refuses,
+    // because only a case decides the case_preparer exclusion. Fail closed,
+    // never exempt. (The reopen under a case: genesis_controls case_reopen.)
     h.transition(PeriodTransition::Close, b"c-after-reopen");
     let digest = h
         .period_proposal(PeriodState::Closed, PeriodState::Open, b"ro-closed")
@@ -2105,6 +2114,111 @@ fn a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed(
     assert_eq!((r.code, r.exit), ("FA-REF-008", exit::SAFETY));
     assert!(r.message.contains("case_preparer"), "{}", r.message);
     assert_eq!(h.march_state(), PeriodState::Closed);
+}
+
+/// fa-75j4: a Closed or Locked month changes only through a restatement
+/// case, and every refusal on the way there says so. The refused entry names
+/// `fa case open` and the reopen under a case, the refused reopen is refused
+/// when it is planned, before anyone is asked to approve it, and the list of
+/// legal transitions never offers a reopen without its case.
+#[test]
+fn closed_and_locked_refusals_name_the_case_route() {
+    let mut h = harness();
+    h.close_march();
+    for state in [PeriodState::Closed, PeriodState::Locked] {
+        if state == PeriodState::Locked {
+            let digest = h
+                .period_proposal(PeriodState::Closed, state, b"lock")
+                .proposal_digest()
+                .unwrap();
+            let alice = h.approve(ALICE, digest).unwrap().approval();
+            h.transition_with(PeriodTransition::Lock, b"lock", &period_cap(), &[alice])
+                .expect("locked under dual control");
+        }
+        assert_eq!(h.march_state(), state);
+        let head = h.db.frontier().unwrap();
+
+        let late = h.proposal(PREPARER, 5, b"late", EntryClass::ORIGINAL);
+        let entry = h
+            .post(late, human(PREPARER, &["post", "post_closed"]), Vec::new())
+            .unwrap_err();
+        assert_eq!((entry.code, entry.exit), ("FA-REF-010", exit::SAFETY));
+        for route in [
+            "`fa case open --kind Restatement --periods FY2026-P03`",
+            "`fa case post <case>`",
+            "`fa period reopen FY2026-P03 --to open --reason <name> --case <case> --plan-out <file>`",
+        ] {
+            assert!(entry.fix.contains(route), "{state:?}: {}", entry.fix);
+        }
+
+        for (to, word) in [
+            (PeriodState::Open, "open"),
+            (PeriodState::SoftClosed, "soft-closed"),
+        ] {
+            let planned = plan_transition(
+                &h.db,
+                &h.book,
+                &h.march,
+                PeriodTransition::Reopen { to },
+                PREPARER,
+                1,
+                b"bare",
+                h.period_description(),
+            )
+            .expect("kernel")
+            .unwrap_err();
+            assert_eq!((planned.code, planned.exit), ("FA-REF-008", exit::SAFETY));
+            assert_eq!(
+                planned.cite,
+                format!(
+                    "sod_policy.toml#period-reopen-{}",
+                    state.name().to_lowercase()
+                )
+            );
+            assert!(
+                planned.message.contains("case_preparer")
+                    && planned.message.contains("Nothing was written"),
+                "{}",
+                planned.message
+            );
+            for route in [
+                "`fa case open --kind Restatement --periods FY2026-P03 ".to_string(),
+                "`fa case approve <case>`".to_string(),
+                format!(
+                    "`fa period reopen FY2026-P03 --to {word} --reason <reason> --case <case> --plan-out <file>`"
+                ),
+            ] {
+                assert!(planned.fix.contains(&route), "{state:?}: {}", planned.fix);
+            }
+            // A caller that commits without planning first is told the same.
+            let direct = h
+                .transition_with(PeriodTransition::Reopen { to }, b"bare", &period_cap(), &[])
+                .unwrap_err();
+            assert_eq!(
+                (direct.code, direct.message, direct.fix),
+                (planned.code, planned.message, planned.fix)
+            );
+        }
+
+        let illegal = h
+            .transition_with(PeriodTransition::Open, b"again", &period_cap(), &[])
+            .unwrap_err();
+        assert_eq!((illegal.code, illegal.exit), ("FA-REF-040", exit::SAFETY));
+        let reopens: Vec<&str> = illegal
+            .fix
+            .split('`')
+            .filter(|command| command.starts_with("fa period reopen "))
+            .collect();
+        assert_eq!(reopens.len(), 2, "{}", illegal.fix);
+        assert!(
+            reopens
+                .iter()
+                .all(|command| command.ends_with(" --case <case> --plan-out <file>")),
+            "{}",
+            illegal.fix
+        );
+        assert_eq!(h.db.frontier().unwrap(), head, "a refusal wrote");
+    }
 }
 
 // ---------------------------------------------------------------------------

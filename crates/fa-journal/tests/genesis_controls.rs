@@ -7,6 +7,8 @@ use harness::*;
 
 #[path = "genesis/account_role.rs"]
 mod account_role_tests;
+#[path = "genesis/case_reopen.rs"]
+mod case_reopen;
 #[path = "genesis/class_scoped_posting.rs"]
 mod class_scoped_posting;
 #[path = "genesis/intercompany.rs"]

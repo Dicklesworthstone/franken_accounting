@@ -16,7 +16,7 @@ use fgdb_types::CommitSeq;
 
 const LARGE_SCENARIO: &str = "large-counterfactual";
 const CASE_SCENARIO: &str = "large-case";
-const PLANNER: VId = VId(44);
+pub(super) const PLANNER: VId = VId(44);
 
 fn scenario_request(h: &Harness, owner: VId) -> ScenarioRequest {
     ScenarioRequest {
@@ -316,7 +316,7 @@ fn missing_tampered_or_restored_scenario_fragment_refuses_consumers_without_publ
     }
 }
 
-fn case_request(h: &Harness, key: &[u8]) -> CaseRequest {
+pub(super) fn case_request(h: &Harness, key: &[u8]) -> CaseRequest {
     CaseRequest {
         capability: Capability::embedded(PRINCIPAL, &["restate", "post", "read"]).unwrap(),
         effective_date: h.day(),
@@ -354,6 +354,19 @@ fn retain_native_certificate(
 }
 
 fn approved_case() -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
+    let (h, req, approved) = approved_case_of(fa_model::limits::MAX_PROOF_REFS);
+    large_control(
+        &h,
+        approved.control_entry,
+        approved.recorded_at,
+        EntryClass::CASE_CONTROL,
+    );
+    (h, req, approved)
+}
+
+/// Case 1, Approved by [`REVIEWER`] and [`OTHER_REVIEWER`]: it affects
+/// FY2025-P12 and holds `members` entries, each planned by [`PLANNER`].
+pub(super) fn approved_case_of(members: usize) -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
     let mut h = harness();
     let ctx = h.ctx();
     let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
@@ -443,7 +456,7 @@ fn approved_case() -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
         ))
         .unwrap()
         .unwrap();
-    for index in 0..fa_model::limits::MAX_PROOF_REFS {
+    for index in 0..members {
         let mut proposal = h.proposal(
             vec![
                 LegPayload::simple(Side::Debit, h.cash, Amount::new(h.usd, 1)),
@@ -508,7 +521,7 @@ fn approved_case() -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
         .unwrap()
         .unwrap();
     let manifest = case_manifest(&h.db, &h.book, 1).unwrap().unwrap();
-    assert_eq!(manifest.entries.len(), fa_model::limits::MAX_PROOF_REFS);
+    assert_eq!(manifest.entries.len(), members);
     let digest = manifest.digest().unwrap();
     let approvals = [REVIEWER, OTHER_REVIEWER]
         .into_iter()
@@ -529,12 +542,6 @@ fn approved_case() -> (Harness, CaseRequest, fa_journal::CaseRecorded) {
         .unwrap()
         .unwrap();
     assert_eq!(approved.recorded_at.0, before.0 + 1);
-    large_control(
-        &h,
-        approved.control_entry,
-        approved.recorded_at,
-        EntryClass::CASE_CONTROL,
-    );
     (h, req, approved)
 }
 

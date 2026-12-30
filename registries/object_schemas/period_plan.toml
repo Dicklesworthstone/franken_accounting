@@ -2,10 +2,10 @@
 schema_version = 1
 owner = "fa-journal::period::TransitionPlan"
 format = "fa:period-plan"
-major = 4
+major = 5
 minor = 0
-versions = ["1:caller-dated-proposal", "2:period-dated-proposal", "3:authenticated-period-proposal", "4:authenticated-opening-effects"]
-accepted_versions = [4]
+versions = ["1:caller-dated-proposal", "2:period-dated-proposal", "3:authenticated-period-proposal", "4:authenticated-opening-effects", "5:reopen-under-a-restatement-case"]
+accepted_versions = [4, 5]
 authentication_key_domain = "fa:period-plan-authentication-key:v1"
 scope = "period-transition-proposal-or-opening-effects"
 externally_verifiable = false
@@ -19,7 +19,11 @@ retained_identity_domain = "fa:vid:period-plan:v1"
 # || book_id[16] || snapshot_seq:u64 || security_policy_epoch:u64
 # || str(period_code) || from:u8 || to:u8 || principal:u128
 # || reason:u16 || bytes(idempotency_key) || Erasable<String>(description)
+# || (version 5 only: case:u32)
 # || prepared_proposal_digest[32] || option(OpeningEffects).
+# Version 5 is a reopen under a restatement case, and case is that case's
+# number. Every other transition is written as version 4, so each plan has
+# one encoding and an opening's retained plan stays version 4.
 # OpeningEffects = capability_commitment[32] || option(tick_vid:u128)
 # || list(target:EntryRef, reversal:EntryRef)
 # || list(target:EntryRef, blocked_reason:str).
@@ -34,7 +38,7 @@ retained_identity_domain = "fa:vid:period-plan:v1"
 # including the period-derived effective date and the exact sealed text.
 
 # Readers reject versions 1 through 3; their holders must replan and
-# review the version-4 artifact. Changing any field, swapping book keys,
+# review the current artifact. Changing any field, swapping book keys,
 # supplying another book or selecting another transition cannot preserve
 # an admitted plan. The public approval digest remains the proposal digest.
 # Authentication establishes preparation, never authority. Current caller,

@@ -134,8 +134,17 @@ impl Steward {
     /// Whether the rule governing `key` names `exclusion`, so the kernel
     /// reads its witnesses only where a rule needs them.
     pub fn excludes(&self, key: &SodKey, exclusion: &str) -> bool {
-        let (_, req) = self.sod.requirement(key);
-        req.exclusions.iter().any(|e| e == exclusion)
+        self.rule_excluding(key, exclusion).is_some()
+    }
+
+    /// The name of the rule governing `key`, when it names `exclusion`, so a
+    /// refusal before any approval is collected can cite it.
+    pub fn rule_excluding(&self, key: &SodKey, exclusion: &str) -> Option<&str> {
+        let (rule, req) = self.sod.requirement(key);
+        req.exclusions
+            .iter()
+            .any(|e| e == exclusion)
+            .then_some(rule)
     }
 
     /// The name of the first posting rule of `class` that names

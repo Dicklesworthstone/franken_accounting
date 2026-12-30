@@ -568,8 +568,8 @@ pub(super) fn campaign(
         let mut fired: Option<&'static str> = None;
         if rng.chance(15) {
             let code = periods[1 + rng.below(3) as usize].clone(); // Feb, Mar, Apr
-            // Closed and Locked are absorbing until restatement cases land
-            // (fa-llx: Closed/Locked -> Reopen is case-bound, fa-oz3), so
+            // Closed and Locked are absorbing here: Closed/Locked -> Reopen
+            // needs a restatement case, and the walk opens none (fa-llx). So
             // only February closes and locks. For March and April the close
             // and lock draws become an approved SoftClosed -> Reopen, so they
             // stay mostly Open and keep taking posts and holds. The draw

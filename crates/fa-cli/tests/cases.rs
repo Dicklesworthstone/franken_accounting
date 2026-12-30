@@ -4595,3 +4595,348 @@ fn stage_with_one_approval_is_refused() {
         .collect::<Vec<_>>();
     assert_eq!(twin, [("MR-1", 7, Some("FA-REF-012"))], "{text}");
 }
+
+/// A company of two accounts with February and March 2026 open, driven by
+/// plain commands: what a bookkeeper types to reopen a closed month
+/// (fa-75j4).
+struct ReopenDesk {
+    dir: std::path::PathBuf,
+    book: std::path::PathBuf,
+    evidence: String,
+}
+
+impl ReopenDesk {
+    fn new(label: &str) -> Self {
+        let dir = run::tmp(label);
+        let mut desk = Self {
+            book: dir.join("book"),
+            dir,
+            evidence: String::new(),
+        };
+        desk.ok("book create --name Reopen");
+        let chart = desk.write(
+            "chart.json",
+            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6100","name":"Office expense","type":"Expense","unit":"USD"}]}"#,
+        );
+        desk.ok(&format!("chart import {chart}"));
+        desk.ok("period create --fiscal-year 2026");
+        desk.ok("period open FY2026-P02");
+        desk.ok("period open FY2026-P03");
+        let paper = desk.write("paper.txt", "The paper behind the entries of this book.\n");
+        desk.evidence = desk.text(
+            &format!("document add {paper} --kind Invoice --grade HumanUpload"),
+            "oid",
+        );
+        desk
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.dir.join(name).display().to_string()
+    }
+
+    fn write(&self, name: &str, text: &str) -> String {
+        std::fs::write(self.dir.join(name), text).expect("write a file beside the book");
+        self.file(name)
+    }
+
+    fn call(&self, line: &str) -> run::Call {
+        let mut args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        args.push("--json".to_string());
+        let call = fa(&self.book, &args);
+        assert_eq!(call.parse_error, None, "{}", run::reproduce(&call));
+        call
+    }
+
+    /// The data `line` answers with; it must succeed.
+    fn ok(&self, line: &str) -> Json {
+        let call = self.call(line);
+        assert_eq!(call.exit, 0, "{}\n{}", run::reproduce(&call), call.stdout);
+        call.observations.last().expect("an event").data.clone()
+    }
+
+    fn text(&self, line: &str, key: &str) -> String {
+        member(&self.ok(line), key)
+    }
+
+    fn head(&self) -> i128 {
+        self.call("period list")
+            .known_at()
+            .expect("the book's head")
+    }
+
+    /// What `line` prints when it is refused with `code`; it writes nothing.
+    fn refused(&self, line: &str, code: &str) -> String {
+        let head = self.head();
+        let call = self.call(line);
+        let refusal = call.refusal_id();
+        assert_eq!(refusal.as_deref(), Some(code), "{line}\n{}", call.stdout);
+        assert_eq!(self.head(), head, "a refusal wrote: {line}");
+        call.stdout
+    }
+
+    /// What `line` prints when it is no command `fa` takes.
+    fn misused(&self, line: &str) -> String {
+        let call = self.call(line);
+        assert_eq!(call.exit, 2, "{line}\n{}", call.stdout);
+        call.stdout
+    }
+
+    /// An expense of `amount` on `day`: the entry's vid.
+    fn post(&self, key: &str, day: &str, amount: &str) -> String {
+        let intent = self.write(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"{day}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"6100","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let evidence = &self.evidence;
+        self.text(
+            &format!("post --intent {intent} --evidence {evidence}"),
+            "vid",
+        )
+    }
+
+    fn close(&self, month: &str, reason: &str) {
+        self.ok(&format!("period close {month} --reason {reason} --yes"));
+    }
+
+    /// `who` approves `digest`: the flag for the command that needs it.
+    fn vote(&self, who: &str, digest: &str) -> String {
+        let key = signing_key::signing_key(&self.book, who);
+        let approval = self.text(
+            &format!("approve --proposal {digest} --sign-key {key} --as {who}"),
+            "approval_vid",
+        );
+        format!(" --approval {approval}")
+    }
+
+    /// Case `number` about `month`, with the correction of `wrong` that
+    /// `analyst` planned, as far as Rehearsed: the digest its approvers sign.
+    fn rehearsed_case(&self, number: u32, month: &str, wrong: &str) -> String {
+        let name = format!("case-{number}");
+        let evidence = &self.evidence;
+        self.ok(&format!(
+            "case open --kind Restatement --periods {month} --determined-on 2026-04-02 --authority {evidence}"
+        ));
+        self.ok(&format!("scenario fork {name} --as analyst"));
+        let correction = self.write(
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"class":"Restatement","restates":"{wrong}","reason":"WrongAmount","idempotency_key":"{name}","legs":[{{"side":"debit","account":"6100","amount":"200.00 USD"}},{{"side":"credit","account":"1000","amount":"200.00 USD"}}]}}"#
+            ),
+        );
+        self.ok(&format!(
+            "scenario run {name} --intent {correction} --as analyst --grant restate"
+        ));
+        let certificate = self.file(&format!("{name}.cert"));
+        self.ok(&format!(
+            "scenario diff {name} --period {month} --certificate-out {certificate}"
+        ));
+        self.ok(&format!(
+            "case rehearse {number} --certificate {certificate}"
+        ));
+        self.text(&format!("case approve {number} --dry-run"), "digest")
+    }
+
+    fn approve_case(&self, number: u32, digest: &str) {
+        let votes = self.vote("controller", digest) + &self.vote("auditor", digest);
+        self.ok(&format!("case approve {number}{votes}"));
+    }
+
+    fn lock(&self, month: &str) {
+        let plan = self.file(&format!("lock-{month}.plan"));
+        let digest = self.text(
+            &format!("period lock {month} --reason AuditComplete --plan-out {plan}"),
+            "proposal_digest",
+        );
+        let vote = self.vote("auditor", &digest);
+        self.ok(&format!("period lock {month} --plan {plan}{vote} --yes"));
+    }
+}
+
+/// The string `key` of an event's data.
+fn member(data: &Json, key: &str) -> String {
+    let value = data.get(key).and_then(Json::as_str);
+    assert!(value.is_some(), "no text `{key}` in {data:?}");
+    value.unwrap_or_default().to_string()
+}
+
+/// fa-75j4: March closes with an error in it, and a restatement case about
+/// March is approved. Under that case March reopens from Closed, takes the
+/// entry that arrived late, closes and locks, and reopens from Locked. Two
+/// people approve each reopen, and the analyst who planned the case's
+/// correction is neither of them. Closed again, March takes the case's own
+/// correction; a case that has posted reopens nothing.
+#[test]
+fn an_approved_case_reopens_a_closed_and_a_locked_period() {
+    let desk = ReopenDesk::new("reopen-under-case");
+    let wrong = desk.post("expense", "2026-03-16", "1000.00");
+    desk.close("FY2026-P03", "Scheduled");
+    let digest = desk.rehearsed_case(1, "FY2026-P03", &wrong);
+    desk.approve_case(1, &digest);
+
+    let plan = desk.file("reopen.plan");
+    let planned = desk.ok(&format!(
+        "period reopen FY2026-P03 --to open --reason LateTransactions --case 1 --plan-out {plan}"
+    ));
+    assert_eq!(planned.get("case"), Some(&Json::Int(1)), "{planned:?}");
+    let digest = member(&planned, "proposal_digest");
+    let auditor = desk.vote("auditor", &digest);
+    let analyst = desk.vote("analyst", &digest);
+    let commit = format!("period reopen FY2026-P03 --to open --plan {plan} --yes{auditor}");
+    desk.refused(&commit, "FA-REF-012");
+    desk.refused(&format!("{commit}{analyst}"), "FA-REF-008");
+    let controller = desk.vote("controller", &digest);
+    let reopened = desk.ok(&format!("{commit}{controller}"));
+    assert_eq!(
+        (member(&reopened, "from"), member(&reopened, "to")),
+        ("Closed".to_string(), "Open".to_string())
+    );
+    assert_eq!(reopened.get("case"), Some(&Json::Int(1)), "{reopened:?}");
+
+    desk.post("late", "2026-03-20", "25.00");
+    desk.close("FY2026-P03", "Reclose");
+    desk.lock("FY2026-P03");
+    let plan = desk.file("unlock.plan");
+    let digest = desk.text(
+        &format!(
+            "period reopen FY2026-P03 --to soft-closed --reason AuditAdjustment --case 1 --plan-out {plan}"
+        ),
+        "proposal_digest",
+    );
+    let votes = desk.vote("auditor", &digest) + &desk.vote("controller", &digest);
+    let reopened = desk.ok(&format!(
+        "period reopen FY2026-P03 --to soft-closed --plan {plan} --yes{votes}"
+    ));
+    assert_eq!(
+        (member(&reopened, "from"), member(&reopened, "to")),
+        ("Locked".to_string(), "SoftClosed".to_string())
+    );
+
+    desk.close("FY2026-P03", "Reclose");
+    desk.ok("case post 1");
+    let after = desk.file("after.plan");
+    desk.refused(
+        &format!(
+            "period reopen FY2026-P03 --to open --reason LateTransactions --case 1 --plan-out {after}"
+        ),
+        "FA-REF-176",
+    );
+
+    // The period's history names the case behind each reopen, and only there.
+    let history = desk.ok("explain period FY2026-P03");
+    let steps: Vec<_> = history
+        .get("transitions")
+        .and_then(Json::as_array)
+        .expect("transitions")
+        .iter()
+        .map(|step| (member(step, "from"), step.get("case").cloned()))
+        .collect();
+    let under = |case: Option<i128>| Some(case.map_or(Json::Null, Json::Int));
+    assert_eq!(
+        steps,
+        [
+            ("Future".to_string(), under(None)),
+            ("Open".to_string(), under(None)),
+            ("Closed".to_string(), under(Some(1))),
+            ("Open".to_string(), under(None)),
+            ("Closed".to_string(), under(None)),
+            ("Locked".to_string(), under(Some(1))),
+            ("SoftClosed".to_string(), under(None)),
+        ]
+    );
+    desk.ok("verify book");
+}
+
+/// fa-75j4: a reopen of a Closed or Locked month that names no case is
+/// refused while it is planned: no plan is written, so there is nothing
+/// anybody could be asked to approve, and the refusal names the way through a
+/// case. A SoftClosed month keeps its own rule, one approval and no case.
+#[test]
+fn reopen_without_a_case_is_refused_before_anyone_is_asked_to_approve() {
+    let desk = ReopenDesk::new("reopen-without-case");
+    desk.close("FY2026-P03", "Scheduled");
+    for state in ["closed", "locked"] {
+        if state == "locked" {
+            desk.lock("FY2026-P03");
+        }
+        let plan = desk.file("bare.plan");
+        for how in [
+            format!("--plan-out {plan}"),
+            "--dry-run".to_string(),
+            "--yes".to_string(),
+        ] {
+            let said = desk.refused(
+                &format!("period reopen FY2026-P03 --to open --reason LateTransactions {how}"),
+                "FA-REF-008",
+            );
+            for part in [
+                format!("sod_policy.toml#period-reopen-{state}"),
+                "fa case open --kind Restatement --periods FY2026-P03".to_string(),
+                "fa case approve".to_string(),
+                "--case <case> --plan-out <file>".to_string(),
+            ] {
+                assert!(said.contains(&part), "{state} {how}: no `{part}` in {said}");
+            }
+        }
+        assert!(!std::path::Path::new(&plan).exists(), "a plan was written");
+    }
+
+    // The case belongs to the command that plans the reopen, and to no other.
+    for line in [
+        "period reopen FY2026-P03 --to open --reason LateTransactions --case 1 --yes",
+        "period reopen FY2026-P03 --to open --reason LateTransactions --case first --dry-run",
+        "period reopen FY2026-P03 --to open --plan reopen.plan --case 1 --yes",
+        "period close FY2026-P02 --reason Scheduled --case 1 --yes",
+    ] {
+        let said = desk.misused(line);
+        assert!(said.contains("--case"), "{line}: {said}");
+    }
+
+    desk.ok("period soft-close FY2026-P02");
+    let plan = desk.file("soft.plan");
+    let reopen = "period reopen FY2026-P02 --to open --reason LateTransactions";
+    let said = desk.refused(
+        &format!("{reopen} --case 1 --plan-out {plan}"),
+        "FA-REF-178",
+    );
+    assert!(said.contains("SoftClosed"), "{said}");
+    let planned = desk.ok(&format!("{reopen} --plan-out {plan}"));
+    assert_eq!(planned.get("case"), Some(&Json::Null), "{planned:?}");
+    let vote = desk.vote("controller", &member(&planned, "proposal_digest"));
+    let reopened = desk.ok(&format!(
+        "period reopen FY2026-P02 --to open --plan {plan} --yes{vote}"
+    ));
+    assert_eq!(member(&reopened, "to"), "Open");
+}
+
+/// fa-75j4: a case reopens only the months it affects, and only once it is
+/// Approved. One about February opens nothing in March, whatever its state.
+#[test]
+fn a_case_about_another_period_cannot_reopen_this_one() {
+    let desk = ReopenDesk::new("reopen-other-period");
+    let wrong = desk.post("expense", "2026-02-16", "1000.00");
+    desk.close("FY2026-P02", "Scheduled");
+    desk.close("FY2026-P03", "Scheduled");
+    let digest = desk.rehearsed_case(1, "FY2026-P02", &wrong);
+    let plan = desk.file("reopen.plan");
+    let reopen = |month: &str, case: u32| {
+        format!(
+            "period reopen {month} --to open --reason ErrorCorrection --case {case} --plan-out {plan}"
+        )
+    };
+
+    let early = desk.refused(&reopen("FY2026-P02", 1), "FA-REF-176");
+    assert!(early.contains("Rehearsed"), "{early}");
+    desk.approve_case(1, &digest);
+    let elsewhere = desk.refused(&reopen("FY2026-P03", 1), "FA-REF-178");
+    assert!(
+        elsewhere.contains("case 1 affects FY2026-P02, not FY2026-P03"),
+        "{elsewhere}"
+    );
+    desk.refused(&reopen("FY2026-P03", 2), "FA-REF-175");
+    assert!(!std::path::Path::new(&plan).exists(), "a plan was written");
+
+    let planned = desk.ok(&reopen("FY2026-P02", 1));
+    assert_eq!(planned.get("case"), Some(&Json::Int(1)), "{planned:?}");
+}

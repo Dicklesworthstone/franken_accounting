@@ -1685,37 +1685,52 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
         reg.final_by_design.len() >= 3,
         "expected intentionally final states documented"
     );
-    assert!(
-        !reg.known_dead_ends.is_empty(),
-        "expected known dead ends parsed"
-    );
 
     let open = load_open_beads(&root).expect("load .beads/issues.jsonl");
     reg.validate("2026-12-22", Some(&open))
         .expect("real workspace known_dead_ends.toml must be valid on 2026-12-22");
 
+    // The controls below plant a dead end of their own before the registered
+    // ones: a repair removes its row, and the last repair removes the last one.
+    let row = "[[known_dead_end]]\n\
+               id = \"planted_dead_end\"\n\
+               task = \"close_month\"\n\
+               accepted_state = \"A state planted by this test\"\n\
+               owner_bead = \"fa-planted\"\n\
+               expires_on = \"2026-12-23\"\n\
+               reproduction_summary = \"planted by this test\"\n";
+    let (before, registered) = text
+        .split_once("[[known_dead_end]]\n")
+        .map_or((text.as_str(), String::new()), |(before, after)| {
+            (before, format!("\n[[known_dead_end]]\n{after}"))
+        });
+    let text = format!("{before}\n{row}{registered}");
+    let reg = KnownDeadEndsRegistry::parse(&text).expect("the planted row parses");
+    let mut open_with_owner = open.clone();
+    open_with_owner.insert("fa-planted".to_string());
+    reg.validate("2026-12-23", Some(&open_with_owner))
+        .expect("an owned dead end is valid through its expiry date");
+
     // Planted negative 1: expired date fails naming the dead end and expiry date.
     let expired_err = reg
-        .validate("2027-02-01", Some(&open))
+        .validate("2026-12-24", Some(&open_with_owner))
         .expect_err("expired known_dead_end must fail");
     assert!(
-        expired_err.contains("expired on 2027-01-31"),
+        expired_err.contains("planted_dead_end") && expired_err.contains("expired on 2026-12-23"),
         "expected expiry message, got: {expired_err}"
     );
 
     // Planted negative 2: closed owner bead fails naming the bead and dead end.
-    let mut open_without_owner = open.clone();
-    open_without_owner.remove("fa-75j4");
     let closed_err = reg
-        .validate("2026-12-22", Some(&open_without_owner))
+        .validate("2026-12-23", Some(&open))
         .expect_err("dead end owned by closed bead must fail");
     assert!(
-        closed_err.contains("fa-75j4") && closed_err.contains("early_closed_month_reopen_workflow"),
+        closed_err.contains("fa-planted") && closed_err.contains("planted_dead_end"),
         "expected closed owner error, got: {closed_err}"
     );
 
     // Planted negative 3: missing owner_bead fails parse.
-    let no_owner = text.replacen("owner_bead = \"fa-75j4\"\n", "", 1);
+    let no_owner = text.replacen("owner_bead = \"fa-planted\"\n", "", 1);
     let no_owner_err =
         KnownDeadEndsRegistry::parse(&no_owner).expect_err("missing owner_bead must fail");
     assert!(
@@ -1725,7 +1740,7 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
 
     // Planted negative 4: invalid calendar date fails parse.
     let bad_date = text.replacen(
-        "expires_on = \"2027-01-31\"",
+        "expires_on = \"2026-12-23\"",
         "expires_on = \"2027-02-30\"",
         1,
     );
@@ -1736,10 +1751,7 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
 
     // Planted negative 5: unregistered newly discovered dead end fails check.
     let unreg_err = reg
-        .check_discovered_dead_ends(&[
-            "early_closed_month_reopen_workflow",
-            "brand_new_unregistered_dead_end",
-        ])
+        .check_discovered_dead_ends(&["planted_dead_end", "brand_new_unregistered_dead_end"])
         .expect_err("unregistered dead end must fail");
     assert!(
         unreg_err.contains("brand_new_unregistered_dead_end"),
@@ -1747,11 +1759,8 @@ fn a_known_dead_end_needs_an_owner_and_an_unexpired_date() {
     );
 
     // Positive control: registered dead end + final_by_design pass.
-    reg.check_discovered_dead_ends(&[
-        "early_closed_month_reopen_workflow",
-        "locked_period_without_case",
-    ])
-    .expect("known dead end and final_by_design must be admitted");
+    reg.check_discovered_dead_ends(&["planted_dead_end", "locked_period_without_case"])
+        .expect("known dead end and final_by_design must be admitted");
 }
 
 /// Acceptance test for `fa-r8zg.45`: every procedure in `registries/procedures.toml`

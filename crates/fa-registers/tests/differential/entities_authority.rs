@@ -972,8 +972,8 @@ pub(super) fn kernel_and_oracle_agree_on_period_authority() {
     );
 }
 
-/// Closed/Locked -> Reopen: `W(reopen, 2, case)`, refused until restatement
-/// cases land (fa-oz3).
+/// Closed/Locked -> Reopen: `W(reopen, 2, case)`, refused here because no
+/// step names a restatement case.
 fn case_bound(t: PeriodTransition, from: PeriodState) -> bool {
     matches!(t, PeriodTransition::Reopen { .. })
         && matches!(from, PeriodState::Closed | PeriodState::Locked)

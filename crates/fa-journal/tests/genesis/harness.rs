@@ -2169,13 +2169,25 @@ pub(crate) fn write_legacy_transition(
     transition: PeriodTransition,
     key: &[u8],
 ) -> VId {
+    write_transition_raw(h, code, transition, key, None)
+}
+
+/// A period transition written past every kernel law, naming `case` as the
+/// restatement case it was taken under.
+pub(crate) fn write_transition_raw(
+    h: &mut Harness,
+    code: &str,
+    transition: PeriodTransition,
+    key: &[u8],
+    case: Option<VId>,
+) -> VId {
     let period = fa_journal::policy::calendar_period(&h.book, code).unwrap();
     let pvid = period_vid(&h.book.calendar.id, code);
     let from = PeriodRow::decode(&h.db.vertex(pvid).unwrap().unwrap())
         .unwrap()
         .state;
     let to = fa_time::period::transition(from, transition).unwrap();
-    let proposal = transition_proposal(
+    let mut proposal = transition_proposal(
         &h.book,
         &period,
         from,
@@ -2191,6 +2203,9 @@ pub(crate) fn write_legacy_transition(
             [4; 24],
         ),
     );
+    if let Some(ControlPayload::PeriodTransition { case_ref, .. }) = &mut proposal.control {
+        *case_ref = case;
+    }
     let entry = proposal.seal(Vec::new(), None).unwrap();
     let vid = entry_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
     let mut batch = fgdb::WriteBatch::new(relation::IN_PERIOD);

@@ -1665,8 +1665,7 @@ impl Oracle {
     /// The period law as the walks drive it: an authority holding `close`
     /// and `reopen`, with as many distinct Human approvals as the
     /// transition's rule asks for (the differential's kernel side records
-    /// exactly those). A case-bound reopen still refuses: its rule names an
-    /// exclusion no case object can decide yet.
+    /// exactly those). A case-bound reopen refuses: no walk names a case.
     #[allow(clippy::type_complexity)]
     pub fn transition_minting(
         &mut self,
@@ -1706,7 +1705,8 @@ impl Oracle {
     /// PeriodControl). The authority is judged before the period is looked
     /// at: holder, Agent, op (`reopen` for a reopen, `close` for every other
     /// transition: §14.2 has no `open` op), books, expiry, revocation. Then
-    /// the state machine; then each approval's epoch; then the SoD rule for
+    /// the state machine; then a reopen only a restatement case may plan, which
+    /// names none here; then each approval's epoch; then the SoD rule for
     /// (PeriodControl, from, transition).
     #[allow(clippy::too_many_arguments)]
     pub fn transition_under(
@@ -1774,10 +1774,13 @@ impl Oracle {
         }
         let from = *state;
         let to = admissibility::oracle_transition(from, t).map_err(|()| code::TRANSITION)?;
+        let req = self.period_rule(from, t);
+        if req.exclusions.iter().any(|e| e == "case_preparer") {
+            return Err(code::SOD);
+        }
         if approvals.iter().any(|a| a.epoch != self.epoch) {
             return Err(code::STALE_APPROVAL);
         }
-        let req = self.period_rule(from, t);
         let literal: Vec<sod::Approval> = approvals.iter().map(|a| a.approval.clone()).collect();
         if let Some((refusal, _kind)) = sod::verdict(req, 0, actor, &authority.profile, &literal) {
             return Err(refusal);

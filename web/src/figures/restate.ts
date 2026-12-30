@@ -203,7 +203,7 @@ export default async function (root: HTMLElement) {
       const lead: Record<string, string> = {
         original: "January is Locked: no Original posts into it, with any op.",
         adjust: "Even an Adjusting entry with post_closed and an approval cannot enter a Locked period.",
-        reopen: "Reopening a Locked period is case-bound: two approvals inside a restatement case. fa-journal refuses it today as well, since no case yet decides a reopen’s case_preparer exclusion; a restatement case corrects January without reopening it.",
+        reopen: "A Locked period reopens only under an approved restatement case, with two approvals from people who prepared none of the case’s entries (fa period reopen --case). This page holds no case, so it refuses. The case can also correct January without reopening it.",
         restate: "The period law admits a Restatement into Locked January with restate and two approvals, and a second law says it posts only as an approved case’s entry.",
       };
       say.innerHTML = `<b class="no-text">Refused ${esc(v.code ?? "")} ${esc(r?.name ?? "")}.</b> ${esc(lead[name] ?? "")} <span class="fine">Fix: ${esc(r ? fill(r.fix, values) : "")}</span>`;

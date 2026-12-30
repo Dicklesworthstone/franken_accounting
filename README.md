@@ -3683,6 +3683,12 @@ fa reverse <vid> --reason WrongAmount --replace-with corrected.json --book acme.
 # registered key, fa approve --sign-key).
 fa case open --kind Restatement --periods FY2024-P12 --narrative <memo-oid> --book acme.fabook --json
 fa case determine 1 --on 2025-03-03 --authority <minutes-oid> --book acme.fabook --json
+# A Closed or Locked month reopens only under a case that affects it and is Approved, so rehearse and approve the case
+# first (available today). The case is named when the reopen is planned. Two people approve that plan, and neither of
+# them planned one of the case's entries. Post what was missing, close the month again, then post the case's own
+# corrections with fa case post.
+fa period reopen FY2024-P12 --to open --reason LateTransactions --case 1 --plan-out reopen.plan --book acme.fabook --json
+fa period reopen FY2024-P12 --to open --plan reopen.plan --approval <vid> --approval <vid> --yes --book acme.fabook --json
 
 # Rehearse the close on a draft, diff it, let a human promote it (available today: close dry-run posts the draft's
 # plans as one scratch batch and shows the stock trial-balance change; --branch draft:<name> reads that rehearsal in

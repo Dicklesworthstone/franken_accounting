@@ -1,7 +1,7 @@
 //! Period lifecycle, approvals, principal keys, capabilities, close runs, drafts, and statement issuance facade methods on [`Book`].
 
 use fa_journal::Transitioned;
-use fa_time::{DateDay, PeriodDef, PeriodTransition};
+use fa_time::{DateDay, PeriodDef, PeriodState, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
 use super::{ApprovalSigningRequest, Book, Outcome, Store};
@@ -26,7 +26,8 @@ impl Book {
     /// caller supplies a date. The facade
     /// seals the description with fresh salt, so it cites no approvals:
     /// transitions that need approvers (Lock, SoftClosed→Reopen) are planned
-    /// with [`Book::plan_transition`], approved with [`Book::approve`], and
+    /// with [`Book::plan_transition`], a Closed or Locked period's reopen with
+    /// [`Book::plan_case_reopen`]; they are approved with [`Book::approve`] and
     /// committed with [`Book::transition_planned`].
     #[allow(clippy::too_many_arguments)]
     pub fn transition_period(
@@ -98,6 +99,29 @@ impl Book {
         }
         with_store!(&self.store, core => core.plan_transition(
             &purposes, period_code, t, principal, reason_code, idempotency_key,
+        ))
+    }
+
+    /// Plan the reopen of a Closed or Locked period to `to` under
+    /// restatement case `case` (plan §7.3, §8.3), which must be Approved and
+    /// affect the period. Read authority over the whole book admits the case
+    /// before it is observed. Two Human approvers, none of whom prepared an
+    /// entry of the case, approve the plan's digest, and
+    /// [`Book::transition_planned`] commits it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_case_reopen(
+        &self,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+        to: PeriodState,
+        case: u32,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+    ) -> Outcome<fa_journal::TransitionPlan> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.plan_case_reopen(
+            &purposes, capability, period_code, to, case, principal, reason_code, idempotency_key,
         ))
     }
 

@@ -257,7 +257,7 @@ derived_objects = "1 PeriodControl entry + 1 IntentOutcome"
 hot_object_exceptions = []
 external_authorities = "none"
 complexity_witness = "1 Period point read/witness/state-CAS + 1 PeriodControl entry + 1 common-key IntentOutcome; opaque key and original Entry probes plus authenticated coverage with a bounded genesis frame or O(log K) recovered-key nodes; reopened native history is hydrated before preparation. Open additionally pays its due scheduled-effect preparations, each including capacity O(snapshot vertices + journal legs) and native row/insertion witnesses before any monetary staging"
-notes = "First-committer-wins witnesses cover racing posts and competing scoped keys. Exact retries verify the original control, its optional atomic claim and ordered approvals without publication; legacy controls retain their normal-key Entry identities. A fresh legacy transition requires explicit verified outcome recovery. Opening may additionally mint the scheduled reversals priced under single_entry_post."
+notes = "First-committer-wins witnesses cover racing posts and competing scoped keys. Exact retries verify the original control, its optional atomic claim and ordered approvals without publication; legacy controls retain their normal-key Entry identities. A fresh legacy transition requires explicit verified outcome recovery. Opening may additionally mint the scheduled reversals priced under single_entry_post. A reopen under a restatement case additionally witnesses the case's state and each of its at most four control entries, and reads the case's retained history from them."
 
 [[operation_class]]
 id = "time_evidence_tick"

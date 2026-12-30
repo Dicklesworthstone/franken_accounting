@@ -2573,6 +2573,117 @@ pub(crate) fn admit_member<V: asupersync::fs::Vfs + Clone>(
     }))
 }
 
+/// The principals who prepared any entry of case `ordinal`, when that case
+/// authorizes reopening `period_code` (plan §7.3, §8.3): it is Approved and
+/// lists the period among those it affects, so a case about January never
+/// reopens March. None of them may approve the reopen (`case_preparer`).
+/// Judged at the head, for planning; the commit judges the same case again
+/// in its own transaction ([`witness_reopening_case`]).
+pub(crate) fn reopening_case<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    ordinal: u32,
+    period_code: &str,
+) -> Outcome<std::collections::BTreeSet<VId>> {
+    let Some(view) = read_case(db, book, ordinal)? else {
+        return Ok(Err(unknown(ordinal)));
+    };
+    reopening_preparers(&view, period_code)
+}
+
+/// [`reopening_case`] inside `txn`: the case's state and every record behind
+/// it are point witnesses, so a case that posts first refuses the reopen.
+pub(crate) fn witness_reopening_case<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    ordinal: u32,
+    period_code: &str,
+) -> Outcome<std::collections::BTreeSet<VId>> {
+    let Some(row) = txn.vertex(db, restatement_case_vid(book.book_id, ordinal))? else {
+        return Ok(Err(unknown(ordinal)));
+    };
+    let state = CaseState::from_scalar(prop(&row, property::STATE))
+        .ok_or_else(|| KernelError::Corrupt(format!("restatement case {ordinal} state mirror")))?;
+    if state != CaseState::Approved {
+        return Ok(Err(reopening_state(ordinal, state)));
+    }
+    let Some(view) = read_case(db, book, ordinal)? else {
+        return Ok(Err(unknown(ordinal)));
+    };
+    witness_case_history(txn, db, book, &view)?;
+    reopening_preparers(&view, period_code)
+}
+
+fn reopening_state(ordinal: u32, state: CaseState) -> Refusal {
+    wrong_state(ordinal, state, "reopening a period", "Approved")
+}
+
+fn reopening_preparers(
+    view: &CaseView,
+    period_code: &str,
+) -> Outcome<std::collections::BTreeSet<VId>> {
+    let ordinal = view.body.ordinal;
+    if view.state != CaseState::Approved {
+        return Ok(Err(reopening_state(ordinal, view.state)));
+    }
+    if !view.body.periods.iter().any(|p| p == period_code) {
+        return Ok(Err(Refusal {
+            cite: "plan §7.3, §8.3 (a restatement case reopens only a period it affects)".into(),
+            fix: format!(
+                "name the case that affects {period_code}: `fa case list --json` shows each case's periods, or open one with `fa case open --kind Restatement --periods {period_code}`"
+            ),
+            ..membership(format!(
+                "case {ordinal} affects {}, not {period_code}, so it cannot reopen that period",
+                view.body.periods.join(", ")
+            ))
+        }
+        .at("period", period_code)));
+    }
+    let Some(approval) = view.approval.as_ref() else {
+        return Err(KernelError::Corrupt(format!(
+            "approved case {ordinal} carries no approval record"
+        )));
+    };
+    Ok(Ok(approval.manifest.preparers()))
+}
+
+/// Why the case at `case_ref` did not authorize the reopen of `period_code`
+/// recorded at `reopened_at`, if it did not. `row` is the case as stored and
+/// `reached` when each of its states was recorded, both as the verifier read
+/// them from the journal at one prefix.
+pub(crate) fn reopening_drift(
+    row: Option<&VertexRow>,
+    case_ref: VId,
+    period_code: &str,
+    reached: impl Fn(CaseState) -> Option<CommitSeq>,
+    reopened_at: CommitSeq,
+) -> Option<String> {
+    let body = row
+        .filter(|row| row.labels.as_slice() == [label::RESTATEMENT_CASE])
+        .and_then(|row| bytes(row, property::FA_PAYLOAD, "case._fa_payload").ok())
+        .and_then(|bytes| CaseBody::decode(&bytes).ok())
+        .filter(|body| body.vid() == case_ref);
+    let Some(body) = body else {
+        return Some("which is no restatement case of this book".into());
+    };
+    if !body.periods.iter().any(|p| p == period_code) {
+        return Some(format!(
+            "but case {} affects {}",
+            body.ordinal,
+            body.periods.join(", ")
+        ));
+    }
+    let approved = reached(CaseState::Approved).is_some_and(|at| at < reopened_at);
+    let posted = reached(CaseState::Posted).is_some_and(|at| at < reopened_at);
+    (!approved || posted).then(|| {
+        format!(
+            "but case {} was not Approved at sequence {}",
+            body.ordinal, reopened_at.0
+        )
+    })
+}
+
 /// The entries case `ordinal` posts under `principal`, in manifest order.
 fn case_members<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,

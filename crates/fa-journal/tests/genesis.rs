@@ -150,7 +150,7 @@ fn closed_period_refuses_originals_and_admits_an_exact_reversal_under_post_close
     // (fa-l93 D8), each with the op its cell requires.
     assert_eq!(
         r.fix,
-        "keep the entry's true effective date; never re-date it to escape the period law: a Closed period admits Adjusting (with `post_closed` and 1 approval), Closing (with `close` and 1 approval), Reclassification (with `post_closed` and 1 approval), Reversal (with `post_closed`); a reopen of a Closed period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>; `fa period list --json` shows each period's state"
+        "keep the entry's true effective date; never re-date it to escape the period law: a Closed period admits Adjusting (with `post_closed` and 1 approval), Closing (with `close` and 1 approval), Reclassification (with `post_closed` and 1 approval), Reversal (with `post_closed`); `fa period list --json` shows each period's state; any other entry needs a restatement case: open one with `fa case open --kind Restatement --periods FY2026-P03`, then `fa case determine <case>`, `fa case rehearse <case>` and `fa case approve <case>`; the approved case posts its correction with `fa case post <case>`, or reopens the period for ordinary entries with `fa period reopen FY2026-P03 --to open --reason <name> --case <case> --plan-out <file>`"
     );
 
     // Reversal in a Closed period: needs post_closed.

@@ -240,8 +240,9 @@ pub use outcome::{
 pub use period::{
     OpeningEffects, OriginallyReported, PeriodCheck, PeriodTransitionRecord, PeriodVerification,
     PreparedTransition, ReportedBasis, TransitionPlan, Transitioned, originally_reported,
-    period_transitions, plan_open_transition, plan_transition, prepare_transition, transition_name,
-    transition_period, transition_planned, transition_proposal, verify_periods,
+    period_transitions, plan_case_reopen, plan_open_transition, plan_transition,
+    prepare_transition, transition_name, transition_period, transition_planned,
+    transition_proposal, verify_periods,
 };
 pub use period_history::{PeriodHistoryVerification, verify_periods_with_history};
 pub use plan::{

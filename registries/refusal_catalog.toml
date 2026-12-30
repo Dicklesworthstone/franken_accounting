@@ -118,7 +118,7 @@ name = "PERIOD_LAW"
 owners = ["fa-journal"]
 exit = "safety"
 cite = "admissibility.toml ({class}, {state})"
-fix = "keep the entry's true effective date (never re-date it to escape the period law): use a class the period's state admits, with the op and approvals its cell names; `fa period list --json` shows each period's state"
+fix = "keep the entry's true effective date (never re-date it to escape the period law): use a class the period's state admits, with the op and approvals its cell names; for a Closed or Locked period, open a restatement case (`fa case open`), which posts its own correction or, once approved, can reopen the period; `fa period list --json` shows each period's state"
 
 [[refusal]]
 code = "FA-REF-011"
@@ -307,7 +307,7 @@ name = "TRANSITION"
 owners = ["fa-journal"]
 exit = "safety"
 cite = "plan §7.3 period state machine"
-fix = "pick a legal transition: Future→Open, Open→SoftClose|Close, SoftClosed→Close|Reopen, Closed→Lock|Reopen, Locked→Reopen (the refusal names the commands its period admits)"
+fix = "pick a legal transition: Future→Open, Open→SoftClose|Close, SoftClosed→Close|Reopen, Closed→Lock|Reopen, Locked→Reopen, where a Closed or Locked period reopens only under an Approved restatement case (the refusal names the commands its period admits)"
 
 [[refusal]]
 code = "FA-REF-041"
@@ -1129,7 +1129,7 @@ name = "CASE_MEMBERSHIP"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §8.3, §8.4 (a case-bound entry is admissible only inside an Approved RestatementCase; bead fa-75j4)"
-fix = "post a case's entries with fa case post <case> after two Human approvals of its manifest; an entry of a case-bound class is never posted on its own"
+fix = "post a case's entries with fa case post <case> after two Human approvals of its manifest; an entry of a case-bound class is never posted on its own. A case reopens only a Closed or Locked period it affects: `fa case list --json` shows each case's periods"
 
 [[refusal]]
 code = "FA-REF-185"

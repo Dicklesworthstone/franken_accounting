@@ -7938,23 +7938,9 @@ fn no_text_calls_a_registered_command_unavailable() -> std::io::Result<()> {
             Because("AuthorityDocument and SubstrateMarker ticks have no evidence rule"),
         ),
         (
-            "crates/fa-journal/src/post.rs",
-            "is case-bound and refused in this build",
-            Because(
-                "the Closed and Locked reopen rules name case_preparer, which only fa case approve and fa case post decide, and no case records a reopen",
-            ),
-        ),
-        (
             "crates/fa-journal/src/post/authorize.rs",
             "this build posts no elimination entry",
             ELIMINATIONS,
-        ),
-        (
-            "web/engine/src/journal.rs",
-            "is case-bound and refused in this build",
-            Because(
-                "the site's journal ops copy the kernel's period-law fix, and the kernel still refuses a case-bound reopen",
-            ),
         ),
         (
             "web/src/chapters/world.ts",

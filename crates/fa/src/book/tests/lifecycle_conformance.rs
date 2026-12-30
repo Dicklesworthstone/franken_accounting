@@ -1166,10 +1166,10 @@ async fn execute_step(
                 {
                     Ok(plan) => (plan, true),
                     Err(refusal) => {
-                        assert_eq!(
+                        assert_ne!(
                             period_state,
-                            CorePeriod::Open,
-                            "plan_transition only refuses in Open: {refusal:?}"
+                            CorePeriod::SoftClosed,
+                            "a SoftClosed period's reopen can be planned: {refusal:?}"
                         );
                         return StepExecution::refused(refusal);
                     }

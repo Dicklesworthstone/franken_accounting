@@ -514,8 +514,23 @@ sometimes restate_closed_month
   fa case approve $case $votes
   fa case post $case
 
-task reopen_period_under_case
-  fa period reopen FY2025-P03 --reason ErrorCorrection --as controller --yes
+# A paper of February turns up after the close. The case corrects nothing by
+# itself: it lets February take the entry, and February is closed again.
+sometimes reopen_period_under_case
+  file late-paper.txt: A February charge of 12.00, received in January 2026.\n
+  fa document add late-paper.txt --kind Invoice --grade HumanUpload -> late=oid
+  fa case open --kind Restatement --periods FY2025-P02 --determined-on 2026-01-11 --authority $late -> case=case.case
+  fa scenario fork reopen --as analyst
+  fa scenario diff reopen --period FY2025-P02 --certificate-out reopen.cert
+  fa case rehearse $case --certificate reopen.cert
+  fa case approve $case --dry-run -> digest
+  sign $digest
+  fa case approve $case $votes
+  fa period reopen FY2025-P02 --reason LateTransactions --case $case --plan-out reopen.plan -> proposal_digest
+  sign $proposal_digest
+  fa period reopen FY2025-P02 --plan reopen.plan $votes --yes
+  post late-charge 2025-02-20 | debit 6800 12.00 USD; credit 1010 12.00 USD
+  fa period close FY2025-P02 --reason Reclose --yes
 
 task close_year
   fa close year-end --fiscal-year 2025 --period FY2025-CLOSE --key close-2025 --evidence $memo --yes

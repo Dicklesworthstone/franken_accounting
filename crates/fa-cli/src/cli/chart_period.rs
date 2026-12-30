@@ -4,6 +4,7 @@
 use std::io::Read;
 
 use fa::book::{Book, BookError};
+use fa_journal::refusal::command_word;
 use fa_journal::{AccountSpec, BalanceLimit, Capability, UnitPolicy};
 use fa_model::{AccountType, EntryClass};
 use fa_money::{Amount, Side};
@@ -762,6 +763,64 @@ fn account_fields(
 const ACCEPT_WAITING_USAGE: &str = "fa period soft-close <code> --accept-waiting <why> | fa period close <code> --reason Scheduled --accept-waiting <why> --yes   (closes without the scheduled reversals that are not in the journal, and records why; with --plan, the plan already carries it)";
 const MAX_ACCEPT_WAITING_BYTES: usize = 512;
 
+const CASE_REOPEN_USAGE: &str = "fa period reopen <code> --to open|soft-closed --reason <name> --case <case> --plan-out <file>   (<case> is the number of an Approved restatement case that affects the period: fa case list)";
+
+/// The restatement case `--case` names for a reopen. Two people approve such
+/// a reopen, so the flag belongs to the command that writes the plan, and
+/// the plan then carries the case.
+fn reopening_case(args: &Args, code: &str) -> Result<Option<u32>, Fail> {
+    let text = match args.flag_all("--case").as_slice() {
+        [] => return Ok(None),
+        [text] => *text,
+        _ => {
+            return Err(usage(
+                "--case must be supplied only once",
+                CASE_REOPEN_USAGE,
+            ));
+        }
+    };
+    let case = text.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+        usage(
+            format!("--case `{text}` is not a case number"),
+            CASE_REOPEN_USAGE,
+        )
+    })?;
+    let code = command_word(code);
+    let to = args
+        .flag("--to")
+        .map_or_else(String::new, |to| format!(" --to {}", command_word(to)));
+    if args.flag("--plan").is_some() {
+        return Err(usage(
+            "--case does not apply to --plan: the plan carries the case its approvals bind",
+            format!(
+                "fa period reopen {code}{to} --plan <file> --approval <vid> --approval <vid> --yes"
+            ),
+        ));
+    }
+    if !args.switch("--dry-run") && args.flag("--plan-out").is_none() {
+        let reason = command_word(args.flag("--reason").unwrap_or_default());
+        return Err(usage(
+            "a reopen under a case needs two approvals, so it is planned before it is committed",
+            format!(
+                "fa period reopen {code}{to} --reason {reason} --case {case} --plan-out <file>"
+            ),
+        ));
+    }
+    Ok(Some(case))
+}
+
+/// The case a transition was planned under, as robot data.
+fn case_number(case: Option<u32>) -> Json {
+    case.map_or(Json::Null, |case| Json::Int(i128::from(case)))
+}
+
+/// The case a transition was planned under, inside a printed sentence.
+fn under_case(case: Option<u32>) -> String {
+    case.map_or_else(String::new, |case| {
+        format!(" under restatement case {case}")
+    })
+}
+
 /// The reason a close goes ahead without its scheduled reversals. It is
 /// sealed into the transition's description, so it is bounded with it.
 pub(crate) fn accept_waiting(args: &Args) -> Result<Option<&str>, Fail> {
@@ -891,6 +950,12 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ACCEPT_WAITING_USAGE,
         ));
     }
+    if args.flag("--case").is_some() && sub != Some("reopen") {
+        return Err(usage(
+            "--case names the restatement case a Closed or Locked period reopens under; no other period command takes one",
+            CASE_REOPEN_USAGE,
+        ));
+    }
     if confirm_plan_digest(args)?.is_some() {
         if !matches!(
             sub,
@@ -1006,6 +1071,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     },
                 },
             };
+            let case = reopening_case(args, code)?;
             // Every transition is journaled with its reason (plan §7.3,
             // fa-cvg): a registered name or code of the transition's scope.
             // A routine open or soft close defaults to Scheduled; close, lock
@@ -1074,12 +1140,15 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // Opening may publish due scheduled reversals atomically with the
             // period transition. The embedded owner authorizes both effects;
             // a launch-bound capability remains unchanged in `capability`.
-            // A close names the scheduled reversals it would leave out, which
+            // A close names the scheduled reversals it would leave out, and a
+            // Closed or Locked period reopens under a restatement case: both
             // are the book's content.
             let implied_ops = match transition {
                 PeriodTransition::Open => vec![op.name(), "post", "read"],
-                PeriodTransition::SoftClose | PeriodTransition::Close => vec![op.name(), "read"],
-                PeriodTransition::Lock | PeriodTransition::Reopen { .. } => vec![op.name()],
+                PeriodTransition::SoftClose
+                | PeriodTransition::Close
+                | PeriodTransition::Reopen { .. } => vec![op.name(), "read"],
+                PeriodTransition::Lock => vec![op.name()],
             };
             let capability = ctx.capability(args, &implied_ops)?;
             // The default key observes the period's current version below.
@@ -1145,6 +1214,17 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let plan_transition =
                 |book: &Book, key: &[u8]| -> Result<fa_journal::TransitionPlan, Fail> {
+                    if let (Some(case), PeriodTransition::Reopen { to }) = (case, transition) {
+                        return Ok(book.plan_case_reopen(
+                            &capability,
+                            code,
+                            to,
+                            case,
+                            who,
+                            given_reason()?,
+                            key,
+                        )??);
+                    }
                     Ok(match &note {
                         Some(note) => book.plan_transition_noted(
                             &capability,
@@ -1225,6 +1305,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ("period", s(&plan.period_code)),
                         ("from", s(plan.from.name())),
                         ("to", s(plan.to.name())),
+                        ("case", case_number(plan.case)),
                         ("principal", s(format!("{:032x}", plan.principal_ref.0))),
                         ("proposal_digest", s(hex(&digest))),
                         ("bytes", s(&encoded)),
@@ -1236,7 +1317,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             reversal_tick.map_or(Json::Null, |t| s(format!("{:032x}", t.0))),
                         ),
                     ],
-                    &format!("{}: planned {} → {}; nothing was written.{mints} Approvals bind proposal {}. Commit authority and required approvals are checked separately.{guidance}\nCanonical period plan bytes (hex):\n{encoded}", plan.period_code, plan.from.name(), plan.to.name(), hex(&digest)),
+                    &format!("{}: planned {} → {}{}; nothing was written.{mints} Approvals bind proposal {}. Commit authority and required approvals are checked separately.{guidance}\nCanonical period plan bytes (hex):\n{encoded}", plan.period_code, plan.from.name(), plan.to.name(), under_case(plan.case), hex(&digest)),
                     &actions,
                 );
                 return Ok(());
@@ -1282,6 +1363,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ("period", s(&plan.period_code)),
                         ("from", s(plan.from.name())),
                         ("to", s(plan.to.name())),
+                        ("case", case_number(plan.case)),
                         ("proposal_digest", s(hex(&digest))),
                         ("plan", s(path)),
                         ("scope", s(if plan.opening_effects.is_some() { "period-opening-effects" } else { "period-transition-proposal" })),
@@ -1290,10 +1372,11 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ("reversal_tick", reversal_tick.map_or(Json::Null, |tick| s(format!("{:032x}", tick.0)))),
                     ],
                     &format!(
-                        "{}: planned {} → {}; approvals bind proposal {}; commit with --plan {path}{guidance}",
+                        "{}: planned {} → {}{}; approvals bind proposal {}; commit with --plan {path}{guidance}",
                         plan.period_code,
                         plan.from.name(),
                         plan.to.name(),
+                        under_case(plan.case),
                         hex(&digest)
                     ),
                     &actions,
@@ -1301,6 +1384,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 return Ok(());
             }
             let mut left_out = Vec::new();
+            let mut reopened_under = None;
             let tr = match args.flag("--plan") {
                 Some(path) => {
                     let bytes =
@@ -1335,6 +1419,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         .collect::<Result<Vec<_>, Fail>>()?;
                     book.admit_planned_close(&plan, transition, &capability)??;
                     left_out = book.reversals_left_out(code, transition, &capability)??;
+                    reopened_under = plan.case;
                     book.transition_planned(&plan, transition, &capability, &approvals)??
                 }
                 None if !approval_flags.is_empty() => {
@@ -1407,10 +1492,11 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .then(|| left_out.iter().map(scheduled::left_out).collect())
             };
             let mut human = format!(
-                "{}: {} → {} (recorded at {})",
+                "{}: {} → {}{} (recorded at {})",
                 tr.period,
                 tr.from.name(),
                 tr.to.name(),
+                under_case(reopened_under),
                 tr.recorded_at.0
             );
             for item in items.iter().flatten() {
@@ -1427,6 +1513,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("period", s(&tr.period)),
                     ("from", s(tr.from.name())),
                     ("to", s(tr.to.name())),
+                    ("case", case_number(reopened_under)),
                     ("control_entry", s(format!("{:032x}", tr.control_entry.0))),
                     ("recorded_at", Json::Int(i128::from(tr.recorded_at.0))),
                     (

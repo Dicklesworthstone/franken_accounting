@@ -718,19 +718,17 @@ fn policy(req: &Json, out: &mut Out) -> R {
                     match (postings.is_empty(), releases.is_empty()) {
                         (false, _) => format!("a {name} period admits {}", postings.join(", ")),
                         (true, false) => format!(
-                            "a {name} period admits no posting class in this build, only {}",
+                            "outside a restatement case a {name} period admits only {}",
                             releases.join(", ")
                         ),
-                        (true, true) => format!("a {name} period admits no entry in this build"),
+                        (true, true) => format!("a {name} period admits no entry"),
                     }
                 );
                 if class_name == "Reversal" {
                     fix.push_str("; a Reversal may instead be dated in the next Open period (Appendix B Reverse)");
                 }
                 if matches!(state, PeriodState::Closed | PeriodState::Locked) {
-                    fix.push_str(&format!(
-                        "; a reopen of a {name} period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>"
-                    ));
+                    fix.push_str(&format!("; a {name} period reopens only under an approved restatement case, which `fa case` keeps and this page does not"));
                 }
                 fix.push_str("; `fa period list --json` shows each period's state");
                 fix

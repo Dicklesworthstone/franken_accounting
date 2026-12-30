@@ -76,8 +76,8 @@ description = "Withdraw an active posting rule"
 
 [[required_task]]
 id = "reopen_period_under_case"
-known_good_steps = 10
-max_steps = 14
+known_good_steps = 1
+max_steps = 6
 description = "Reopen a closed/locked period through an approved RestatementCase workflow"
 
 [[required_task]]
@@ -127,11 +127,3 @@ id = "retired_principal_key"
 task = "reopen_period_under_case"
 state_description = "A retired principal signing key cannot be reactivated or sign new approvals"
 plan_section = "§14.2"
-
-[[known_dead_end]]
-id = "early_closed_month_reopen_workflow"
-task = "reopen_period_under_case"
-accepted_state = "Month closed prematurely requiring restatement-case reopen"
-owner_bead = "fa-75j4"
-expires_on = "2027-01-31"
-reproduction_summary = "Closed month -> end-to-end RestatementCase reopen path pending completion"

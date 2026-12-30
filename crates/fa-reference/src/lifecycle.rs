@@ -462,7 +462,7 @@ impl CoreCommand {
 
 /// Real `registries/refusal_catalog.toml` codes exercised by [`KernelCoreModel`].
 pub const CORE_REFUSAL_IDS: &[&str] = &[
-    "FA-REF-008", // SoD: self-approval on SoftClosed reopen, or case_preparer on Closed reopen
+    "FA-REF-008", // SoD: self-approval on SoftClosed reopen, or a Closed reopen without its case
     "FA-REF-010", // period law: Original/Pending refused in Closed period
     "FA-REF-011", // capability: missing post_softclosed (in SoftClosed) or post_closed (in Closed)
     "FA-REF-012", // approvals: SoftClosed reopen requires 1 independent Human approver
@@ -920,6 +920,11 @@ impl LifecycleModel for KernelCoreModel {
                 if state.period == CorePeriod::Open {
                     return (*state, StepOutcome::Refused("FA-REF-040"));
                 }
+                // A Closed period reopens only under a restatement case. Without
+                // one there is no plan, so there is nothing to approve.
+                if state.period == CorePeriod::Closed {
+                    return (*state, StepOutcome::Refused("FA-REF-008"));
+                }
                 if state.has_approved_reopen(p) {
                     return (*state, StepOutcome::AlreadyRecorded);
                 }
@@ -936,7 +941,8 @@ impl LifecycleModel for KernelCoreModel {
                 if self.fault == CoreFault::DeadReopenCommand {
                     return (*state, StepOutcome::Refused("FA-REF-012"));
                 }
-                // `Closed -> Reopen` requires `case_preparer` exclusion (undecidable outside a RestatementCase).
+                // `Closed -> Reopen` excludes `case_preparer`, which only a restatement case
+                // decides; this model holds none.
                 if state.period == CorePeriod::Closed {
                     return (*state, StepOutcome::Refused("FA-REF-008"));
                 }

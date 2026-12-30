@@ -17,14 +17,18 @@
 //! judges the approvals, which bind [`transition_proposal`]'s digest. Lock
 //! and SoftClosed→Reopen need one Human approver; Closed/Locked→Reopen is
 //! case-bound: its rules name `case_preparer`, which only a restatement
-//! case's records decide, and no case records a reopen, so it refuses. A
-//! case corrects such a period by posting into it (`fa case post`).
+//! case's records decide. Such a reopen is planned under a case
+//! ([`plan_case_reopen`]) that is Approved and affects the period, names it
+//! in `case_ref`, and needs two Human approvers of whom none prepared an
+//! entry of the case; without a case it refuses before anyone is asked to
+//! approve it. A case also corrects such a period without reopening it, by
+//! posting into it (`fa case post`).
 
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ApprovalRef, ControlPayload, DecodeError, EncodeError, EntryClass, EntryOrigin, EntryPayload,
     EntryRef, Erasable, Id128, PeriodRef, Reader, Writer, entry_mirrors, entry_vid, limits,
-    period_vid,
+    period_vid, restatement_case_vid,
 };
 use fa_policy::{Capability, Intent, Party};
 use fa_time::period::transition;
@@ -377,6 +381,15 @@ pub fn transition_proposal(
     }
 }
 
+/// A [`transition_proposal`] that names the restatement case it is taken
+/// under, so its digest, and with it every approval, binds that case.
+fn under_case(mut proposal: EntryPayload, book: &BookContext, case: Option<u32>) -> EntryPayload {
+    if let Some(ControlPayload::PeriodTransition { case_ref, .. }) = &mut proposal.control {
+        *case_ref = case.map(|ordinal| restatement_case_vid(book.book_id, ordinal));
+    }
+    proposal
+}
+
 pub(crate) fn unknown_period(book: &BookContext, period_code: &str) -> Refusal {
     Refusal::new(
         code::PERIOD_UNKNOWN,
@@ -682,7 +695,60 @@ fn kind_refusal(
     )))
 }
 
-fn illegal_transition(period_code: &str, from: PeriodState, t: PeriodTransition) -> Refusal {
+/// The `sod_policy.toml` rule that binds a reopen from `from` to a
+/// restatement case, if one does: it names `case_preparer`, which only a
+/// case's records decide.
+fn case_reopen_rule(
+    steward: &fa_policy::Steward,
+    from: PeriodState,
+    t: PeriodTransition,
+) -> Option<&str> {
+    matches!(t, PeriodTransition::Reopen { .. })
+        .then(|| {
+            steward.rule_excluding(
+                &fa_policy::sod::control_key("PeriodControl", Some(from), transition_name(t)),
+                "case_preparer",
+            )
+        })
+        .flatten()
+}
+
+/// What a case-bound reopen without its case is told, planned or not, before
+/// its approvals are looked at (`rule` is the [`case_reopen_rule`]).
+fn case_required(rule: &str, period_code: &str, from: PeriodState, to: PeriodState) -> Refusal {
+    let state = from.name();
+    Refusal {
+        message: format!(
+            "period `{period_code}` is {state}, and a {state} period reopens only under an Approved restatement case that affects it; none of the case's preparers may approve the reopen (`case_preparer`). Nothing was written"
+        ),
+        fix: format!(
+            "open a case for the period with `fa case open --kind Restatement --periods {period_code} --determined-on <YYYY-MM-DD> --authority <document-oid>`, rehearse it and approve it with `fa case approve <case>`; then plan the reopen with `fa period reopen {period_code} --to {} --reason <reason> --case <case> --plan-out <file>`. To correct what the period reports without reopening it, post that case instead (`fa case post <case>`)",
+            reopen_target(to)
+        ),
+        ..policy::refusal(&fa_policy::Denial::UnsupportedExclusion {
+            rule: rule.to_string(),
+            exclusion: "case_preparer".into(),
+        })
+    }
+    .at("period", period_code)
+    .at("state", state)
+}
+
+/// `--to`'s word for a reopen's target state.
+fn reopen_target(to: PeriodState) -> &'static str {
+    if to == PeriodState::SoftClosed {
+        "soft-closed"
+    } else {
+        "open"
+    }
+}
+
+fn illegal_transition(
+    period_code: &str,
+    from: PeriodState,
+    t: PeriodTransition,
+) -> Result<Refusal, KernelError> {
+    let steward = policy::steward()?;
     // The transitions this state admits (probed against the one transition
     // table, fa_time::transition), as the commands that take them. Open and
     // soft-close default their reason; the others keep a `<reason>` slot,
@@ -710,7 +776,12 @@ fn illegal_transition(period_code: &str, from: PeriodState, t: PeriodTransition)
     let legal: Vec<String> = candidates
         .iter()
         .filter(|(c, ..)| transition(from, *c).is_ok())
-        .map(|(_, verb, rest)| format!("`fa period {verb} {period_code}{rest}`"))
+        .map(|(c, verb, rest)| {
+            // A case-bound reopen is planned under its case, never run bare.
+            let case = case_reopen_rule(steward, from, *c)
+                .map_or("", |_| " --case <case> --plan-out <file>");
+            format!("`fa period {verb} {period_code}{rest}{case}`")
+        })
         .collect();
     let fix = if legal.is_empty() {
         format!("a {} period takes no further transition", from.name())
@@ -721,7 +792,7 @@ fn illegal_transition(period_code: &str, from: PeriodState, t: PeriodTransition)
             legal.join(" or ")
         )
     };
-    Refusal::new(
+    Ok(Refusal::new(
         code::TRANSITION,
         exit::SAFETY,
         format!(
@@ -732,7 +803,7 @@ fn illegal_transition(period_code: &str, from: PeriodState, t: PeriodTransition)
         fix,
     )
     .at("period", period_code)
-    .at("state", from.name())
+    .at("state", from.name()))
 }
 
 /// The actual scheduled outcomes staged by an authorized Open rehearsal.
@@ -810,6 +881,10 @@ pub struct TransitionPlan {
     pub reason_code: u16,
     pub idempotency_key: Vec<u8>,
     pub description: Erasable<String>,
+    /// The restatement case a Closed or Locked period reopens under
+    /// ([`plan_case_reopen`]), by its number; `None` for every other
+    /// transition. The proposal names it in `case_ref`, so approvers bind it.
+    pub case: Option<u32>,
     pub opening_effects: Option<OpeningEffects>,
     prepared_proposal_digest: [u8; 32],
     authentication: [u8; 32],
@@ -822,6 +897,11 @@ pub const PLAN_DOMAIN: &[u8; 14] = b"fa:period-plan";
 /// an Open's actual staged outcomes and retains them with its publication.
 /// Older ephemeral plans must be replanned; durable journal formats do not change.
 const PLAN_VERSION: u16 = 4;
+/// Version 5 is version 4 with the restatement case a Closed or Locked
+/// period reopens under. Only such a plan is written as version 5, so every
+/// plan has one encoding and an opening's retained version-4 plan still
+/// reads as it was published.
+const CASE_PLAN_VERSION: u16 = 5;
 const MAX_PERIOD_PLAN_BYTES: usize = limits::MAX_BATCH_TEMPLATE_BYTES;
 
 fn invalidated_plan(message: impl Into<String>) -> Refusal {
@@ -844,15 +924,19 @@ impl TransitionPlan {
         }
         let period = policy::calendar_period(book, &self.period_code)
             .ok_or_else(|| unknown_period(book, &self.period_code))?;
-        Ok(transition_proposal(
+        Ok(under_case(
+            transition_proposal(
+                book,
+                &period,
+                self.from,
+                self.to,
+                self.principal_ref,
+                self.reason_code,
+                &self.idempotency_key,
+                self.description.clone(),
+            ),
             book,
-            &period,
-            self.from,
-            self.to,
-            self.principal_ref,
-            self.reason_code,
-            &self.idempotency_key,
-            self.description.clone(),
+            self.case,
         ))
     }
 
@@ -885,8 +969,12 @@ impl TransitionPlan {
     }
 
     fn write_body(&self, w: &mut Writer) {
+        let version = match self.case {
+            Some(_) => CASE_PLAN_VERSION,
+            None => PLAN_VERSION,
+        };
         w.fixed(PLAN_DOMAIN)
-            .u16(PLAN_VERSION)
+            .u16(version)
             .fixed(&self.book_id.0)
             .u64(self.snapshot_seq.0)
             .u64(self.security_policy_epoch)
@@ -897,6 +985,9 @@ impl TransitionPlan {
             .u16(self.reason_code)
             .bytes(&self.idempotency_key);
         self.description.encode(w);
+        if let Some(case) = self.case {
+            w.u32(case);
+        }
         w.fixed(&self.prepared_proposal_digest)
             .opt(self.opening_effects.as_ref(), |w, effects| {
                 effects.encode(w)
@@ -910,9 +1001,10 @@ impl TransitionPlan {
         Ok(fgdb_crypto::keyed_hash(&key, &w.finish()?).0)
     }
 
-    /// Version 4: domain, version, book, basis, policy epoch, period,
-    /// from/to, principal, reason, key, sealed description, proposal digest,
-    /// optional opening outcomes, then a book-key MAC over all preceding bytes.
+    /// Domain, version, book, basis, policy epoch, period, from/to,
+    /// principal, reason, key, sealed description, the case (version 5
+    /// only), proposal digest, optional opening outcomes, then a book-key
+    /// MAC over all preceding bytes.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::new();
         self.write_body(&mut w);
@@ -932,9 +1024,11 @@ impl TransitionPlan {
         if domain != *PLAN_DOMAIN {
             return Err(r.invalid("plan.domain"));
         }
-        if r.u16("plan.version")? != PLAN_VERSION {
-            return Err(r.invalid("plan.version"));
-        }
+        let under_case = match r.u16("plan.version")? {
+            PLAN_VERSION => false,
+            CASE_PLAN_VERSION => true,
+            _ => return Err(r.invalid("plan.version")),
+        };
         let book_id = Id128(r.fixed("plan.book")?);
         let snapshot_seq = CommitSeq(r.u64("plan.snapshot_seq")?);
         let security_policy_epoch = r.u64("plan.security_policy_epoch")?;
@@ -960,6 +1054,11 @@ impl TransitionPlan {
                 .bytes(limits::MAX_IDEMPOTENCY_KEY_BYTES, "plan.key")?
                 .to_vec(),
             description: Erasable::decode(&mut r, limits::MAX_DESCRIPTION_BYTES)?,
+            case: if under_case {
+                Some(r.u32("plan.case")?)
+            } else {
+                None
+            },
             prepared_proposal_digest: r.fixed("plan.proposal_digest")?,
             opening_effects: r.opt("plan.opening_effects", OpeningEffects::decode)?,
             authentication: r.fixed("plan.authentication")?,
@@ -967,6 +1066,9 @@ impl TransitionPlan {
         r.finish()?;
         if plan.opening_effects.is_some() && !plan.is_for(PeriodTransition::Open) {
             return Err(Reader::new(bytes).invalid("plan.opening_effects"));
+        }
+        if plan.case.is_some() && !plan.is_for(PeriodTransition::Reopen { to: plan.to }) {
+            return Err(Reader::new(bytes).invalid("plan.case"));
         }
         Ok(plan)
     }
@@ -983,7 +1085,9 @@ impl TransitionPlan {
 /// [`transition_period`] apply. Authority is not judged here; the commit
 /// judges it, before any read. An Open prepared by this read-only function
 /// is proposal-only: use [`plan_open_transition`] to obtain the mandatory
-/// rehearsal of its monetary effects before publication.
+/// rehearsal of its monetary effects before publication. A Closed or Locked
+/// period reopens only under a case, so its reopen is refused here, before
+/// anyone is asked to approve it: use [`plan_case_reopen`].
 #[allow(clippy::too_many_arguments)]
 pub fn plan_transition<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
@@ -995,6 +1099,105 @@ pub fn plan_transition<V: asupersync::fs::Vfs + Clone>(
     idempotency_key: &[u8],
     description: Erasable<String>,
 ) -> Outcome<TransitionPlan> {
+    plan_transition_in(
+        db,
+        book,
+        period_code,
+        t,
+        principal_ref,
+        reason_code,
+        idempotency_key,
+        description,
+        None,
+    )
+}
+
+/// Plan the reopen of a Closed or Locked period to `to` under restatement
+/// case `case` (plan §7.3, §8.3): the case is Approved and affects the
+/// period, and the proposal names it, so both approvers bind it. A case is
+/// a whole-book record, so its reader must reach the whole book, checked
+/// before the period or the case is read. [`transition_planned`] judges the
+/// case again when it commits, and refuses an approver who prepared any of
+/// the case's entries.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_case_reopen<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period_code: &str,
+    to: PeriodState,
+    case: u32,
+    principal_ref: VId,
+    reason_code: u16,
+    idempotency_key: &[u8],
+    description: Erasable<String>,
+    capability: &Capability,
+) -> Outcome<TransitionPlan> {
+    let t = PeriodTransition::Reopen { to };
+    if let Err(denial) = admit_case_read(book, principal_ref, capability) {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    if let Err(refusal) =
+        admit_transition_plan(db, book, period_code, t, principal_ref, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    plan_transition_in(
+        db,
+        book,
+        period_code,
+        t,
+        principal_ref,
+        reason_code,
+        idempotency_key,
+        description,
+        Some(case),
+    )
+}
+
+/// The authority to observe the restatement case a reopen names.
+fn admit_case_read(
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+) -> Result<(), fa_policy::Denial> {
+    fa_policy::admit_read(capability, principal, book.book_id)?;
+    fa_policy::reach_class(
+        capability,
+        &fa_policy::Reach::whole_book(true),
+        None,
+        EntryClass::CASE_CONTROL,
+    )
+}
+
+/// What a case given for a transition that takes none is told.
+fn case_not_taken(period_code: &str, from: PeriodState, t: PeriodTransition) -> Refusal {
+    Refusal::new(
+        code::CASE_MEMBERSHIP,
+        exit::REFUSAL,
+        format!(
+            "period `{period_code}` is {}: its {} is not taken under a restatement case",
+            from.name(),
+            transition_name(t)
+        ),
+        "plan §7.3 (only a Closed or Locked period reopens under a case)",
+        "plan the transition without a case: `fa period reopen` takes `--case` only for a Closed or Locked period",
+    )
+    .at("period", period_code)
+    .at("state", from.name())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_transition_in<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period_code: &str,
+    t: PeriodTransition,
+    principal_ref: VId,
+    reason_code: u16,
+    idempotency_key: &[u8],
+    description: Erasable<String>,
+    case: Option<u32>,
+) -> Outcome<TransitionPlan> {
     let Some(row) = db.vertex(period_vid(&book.calendar.id, period_code))? else {
         return Ok(Err(unknown_period(book, period_code)));
     };
@@ -1005,10 +1208,20 @@ pub fn plan_transition<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(r));
     }
     let Ok(to) = transition(from, t) else {
-        return Ok(Err(illegal_transition(period_code, from, t)));
+        return Ok(Err(illegal_transition(period_code, from, t)?));
     };
     if let Some(r) = reason_refusal(t, reason_code)? {
         return Ok(Err(r));
+    }
+    match (case_reopen_rule(policy::steward()?, from, t), case) {
+        (Some(rule), None) => return Ok(Err(case_required(rule, period_code, from, to))),
+        (None, Some(_)) => return Ok(Err(case_not_taken(period_code, from, t))),
+        (Some(_), Some(ordinal)) => {
+            if let Err(r) = crate::case::reopening_case(db, book, ordinal, period_code)? {
+                return Ok(Err(r));
+            }
+        }
+        (None, None) => {}
     }
     let mut plan = TransitionPlan {
         book_id: book.book_id,
@@ -1021,6 +1234,7 @@ pub fn plan_transition<V: asupersync::fs::Vfs + Clone>(
         reason_code,
         idempotency_key: idempotency_key.to_vec(),
         description,
+        case,
         opening_effects: None,
         prepared_proposal_digest: [0; 32],
         authentication: [0; 32],
@@ -1434,6 +1648,11 @@ async fn transition_planned_in<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(invalidated_plan(
             "the requested transition is not the transition this plan reviewed",
         )));
+    }
+    if plan.case.is_some()
+        && let Err(denial) = admit_case_read(book, plan.principal_ref, capability)
+    {
+        return Ok(Err(policy::refusal(&denial)));
     }
     if t == PeriodTransition::Open {
         let Some(effects) = &plan.opening_effects else {
@@ -1955,7 +2174,7 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
             };
         }
         txn.abort();
-        return Ok(Err(illegal_transition(period_code, from, t)));
+        return Ok(Err(illegal_transition(period_code, from, t)?));
     };
     if let Some(existing) = txn.vertex(db, evid)? {
         let basis = txn.basis();
@@ -1999,15 +2218,42 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    let proposal = transition_proposal(
+    // Only a plan carries a case (`transition_planned` admitted its read): the
+    // case is judged again here, as this transaction reads it.
+    let case = expected_plan.and_then(|plan| plan.case);
+    let case_preparers = match (case_reopen_rule(policy::steward()?, from, t), case) {
+        (None, None) => None,
+        (Some(rule), None) => {
+            txn.abort();
+            return Ok(Err(case_required(rule, period_code, from, to)));
+        }
+        (None, Some(_)) => {
+            txn.abort();
+            return Ok(Err(case_not_taken(period_code, from, t)));
+        }
+        (Some(_), Some(ordinal)) => {
+            match crate::case::witness_reopening_case(&txn, db, book, ordinal, period_code)? {
+                Ok(preparers) => Some(preparers),
+                Err(r) => {
+                    txn.abort();
+                    return Ok(Err(r));
+                }
+            }
+        }
+    };
+    let proposal = under_case(
+        transition_proposal(
+            book,
+            &period,
+            from,
+            to,
+            principal_ref,
+            reason_code,
+            idempotency_key,
+            description,
+        ),
         book,
-        &period,
-        from,
-        to,
-        principal_ref,
-        reason_code,
-        idempotency_key,
-        description,
+        case,
     );
     if let Some(control) = &proposal.control
         && let Err(r) = policy::validate_control_scope(
@@ -2023,10 +2269,11 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
     let proposal_digest = proposal.proposal_digest()?;
     // Segregation of duties for this transition from this state (plan §14.3):
     // every cited approval is a witnessed Approval of exactly this proposal
-    // under the current epoch, judged by the registered rule.
+    // under the current epoch, judged by the registered rule. The case's
+    // preparers decide `case_preparer`.
     let key = fa_policy::sod::control_key("PeriodControl", Some(from), name);
     let preparer = Party::for_capability(principal_ref, capability);
-    if let Err(r) = policy::authorize_approvals(
+    if let Err(r) = policy::authorize_approvals_in(
         &txn,
         db,
         book,
@@ -2036,6 +2283,7 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
         &key,
         0,
         preparer,
+        case_preparers.as_ref(),
     )? {
         txn.abort();
         return Ok(Err(r));
@@ -2176,6 +2424,8 @@ pub struct PeriodTransitionRecord {
     pub from: PeriodState,
     pub to: PeriodState,
     pub reason_code: u16,
+    /// The restatement case a Closed or Locked period reopened under.
+    pub case_ref: Option<VId>,
     pub principal_ref: VId,
     pub approvals: Vec<ApprovalRef>,
 }
@@ -2207,7 +2457,7 @@ pub fn period_transitions<V: asupersync::fs::Vfs + Clone>(
             from,
             to,
             reason_code,
-            ..
+            case_ref,
         }) = &entry.proposal.control
         else {
             continue;
@@ -2235,6 +2485,7 @@ pub fn period_transitions<V: asupersync::fs::Vfs + Clone>(
             from: from_state,
             to: to_state,
             reason_code: *reason_code,
+            case_ref: *case_ref,
             principal_ref: entry.proposal.principal_ref,
             approvals: entry.approvals,
         });
@@ -2446,6 +2697,11 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
             ));
         }
     }
+    let steward = policy::steward()?;
+    // The reopens that name a case, and when each case took each state: the
+    // case behind a reopen is judged once every record has been read.
+    let mut case_reopens: Vec<(CommitSeq, VId, String, VId)> = Vec::new();
+    let mut case_steps: BTreeMap<(VId, u8), CommitSeq> = BTreeMap::new();
     let mut transitions_checked: usize = 0;
     let mut transitions_by_period: BTreeMap<
         String,
@@ -2469,6 +2725,7 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                 period_ref,
                 from,
                 to,
+                case_ref,
                 ..
             }) => {
                 transitions_checked += 1;
@@ -2547,6 +2804,34 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                                 row.vid.0, period_ref.code, book.calendar.id
                             )),
                         }
+                        // Only a Closed or Locked period reopens under a
+                        // case, and it never reopens without one (plan §7.3).
+                        let reopen = PeriodTransition::Reopen { to: t };
+                        let bound = transition(f, reopen) == Ok(t)
+                            && case_reopen_rule(steward, f, reopen).is_some();
+                        match case_ref {
+                            Some(case) if bound => case_reopens.push((
+                                row.created_at,
+                                row.vid,
+                                period_ref.code.clone(),
+                                *case,
+                            )),
+                            Some(case) => drift.push(format!(
+                                "period transition entry {:032x} takes `{}` {} -> {} under case {:032x}, and only a Closed or Locked period reopens under a case",
+                                row.vid.0,
+                                period_ref.code,
+                                f.name(),
+                                t.name(),
+                                case.0
+                            )),
+                            None if bound => drift.push(format!(
+                                "period transition entry {:032x} reopens `{}` from {} without the restatement case that authorizes it",
+                                row.vid.0,
+                                period_ref.code,
+                                f.name()
+                            )),
+                            None => {}
+                        }
                         transitions_by_period
                             .entry(period_ref.code.clone())
                             .or_default()
@@ -2566,7 +2851,26 @@ pub fn verify_periods<V: asupersync::fs::Vfs + Clone>(
                     row.vid.0
                 ));
             }
+            Some(ControlPayload::LifecycleTransition { object_ref, to, .. })
+                if entry.proposal.class == EntryClass::CASE_CONTROL =>
+            {
+                case_steps.insert((*object_ref, *to), row.created_at);
+            }
             _ => {}
+        }
+    }
+    for (reopened_at, entry, code, case) in case_reopens {
+        if let Some(why) = crate::case::reopening_drift(
+            rows.iter().find(|row| row.vid == case),
+            case,
+            &code,
+            |state| case_steps.get(&(case, state.tag())).copied(),
+            reopened_at,
+        ) {
+            drift.push(format!(
+                "period transition entry {:032x} reopens `{code}` under case {:032x}, {why}",
+                entry.0, case.0
+            ));
         }
     }
 

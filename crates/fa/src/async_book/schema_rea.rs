@@ -3,7 +3,7 @@
 
 use asupersync::fs::Vfs;
 use fa_journal::{AccountSpec, ChartInstalled, KernelError, Transitioned};
-use fa_time::{DateDay, PeriodDef, PeriodTransition};
+use fa_time::{DateDay, PeriodDef, PeriodState, PeriodTransition};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
@@ -1142,6 +1142,40 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 reason_code,
                 idempotency_key,
                 description,
+            )?)
+        })
+    }
+
+    /// Plan the reopen of a Closed or Locked period to `to` under
+    /// restatement case `case` ([`fa_journal::plan_case_reopen`]). Its
+    /// sealed description names the case by its number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_case_reopen(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+        to: PeriodState,
+        case: u32,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+    ) -> Outcome<fa_journal::TransitionPlan> {
+        let note = format!("under restatement case {case}");
+        let text = transition_text(period_code, PeriodTransition::Reopen { to }, Some(&note));
+        let description = self.seal_text(cx, &text)?;
+        self.query(cx, |db, book| {
+            Ok(fa_journal::plan_case_reopen(
+                db,
+                book,
+                period_code,
+                to,
+                case,
+                principal,
+                reason_code,
+                idempotency_key,
+                description,
+                capability,
             )?)
         })
     }

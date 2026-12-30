@@ -2457,7 +2457,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                 // Lawful routes only (doctrine: never re-date an entry to
                 // escape the period law; rulings 3397/3408, fa-l93 D8): the
                 // classes this state's cells admit that this slice posts,
-                // without case-bound cells (refused in this build), Migration
+                // without case-bound cells (their case posts them), Migration
                 // (its run's periods only) and Resolution (its own route).
                 let posted = |class: &str| {
                     class != "Migration"
@@ -2499,21 +2499,24 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
                     match (postings.is_empty(), releases.is_empty()) {
                         (false, _) => format!("a {name} period admits {}", postings.join(", ")),
                         (true, false) => format!(
-                            "a {name} period admits no posting class in this build, only {}",
+                            "outside a restatement case a {name} period admits only {}",
                             releases.join(", ")
                         ),
-                        (true, true) => format!("a {name} period admits no entry in this build"),
+                        (true, true) => format!("a {name} period admits no entry"),
                     }
                 );
+                // The first command a fix names is the one a program runs, so
+                // the one that only reads comes before the one that opens a case.
+                fix.push_str("; `fa period list --json` shows each period's state");
                 if matches!(
                     state,
                     fa_time::PeriodState::Closed | fa_time::PeriodState::Locked
                 ) {
+                    let code = &period.code;
                     fix.push_str(&format!(
-                        "; a reopen of a {name} period is case-bound and refused in this build, so correct what it reports through a restatement case: fa case open --kind Restatement --periods <code>, then fa case determine, rehearse and approve <case>, and fa case post <case>"
+                        "; any other entry needs a restatement case: open one with `fa case open --kind Restatement --periods {code}`, then `fa case determine <case>`, `fa case rehearse <case>` and `fa case approve <case>`; the approved case posts its correction with `fa case post <case>`, or reopens the period for ordinary entries with `fa period reopen {code} --to open --reason <name> --case <case> --plan-out <file>`"
                     ));
                 }
-                fix.push_str("; `fa period list --json` shows each period's state");
                 fix
             };
             let refusal = Refusal::new(

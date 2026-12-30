@@ -194,7 +194,7 @@ export default async function (root: HTMLElement) {
     out.innerHTML =
       (v.verdict === "transitioned"
         ? `<p class="pm-verdict ok"><b>${esc(v.from ?? "")} → ${esc(v.to ?? "")}</b> ${esc(period)}</p><p class="pm-note">${esc(need)} The oracle holds the op and supplies the approvals the rule asks for, so the transition is journaled.</p>`
-        : `${refusal(v.code ?? "", { rule: `period-reopen-${e.from.toLowerCase()}` })}<p class="pm-note">${esc(need)} ${e.rule.caseBound ? "The oracle has no case object, so a case-bound reopen fails closed outside one. fa-journal refuses it today too (FA-REF-008): no restatement case yet decides a reopen’s case_preparer exclusion." : ""}</p>`) +
+        : `${refusal(v.code ?? "", { rule: `period-reopen-${e.from.toLowerCase()}` })}<p class="pm-note">${esc(need)} ${e.rule.caseBound ? "The oracle has no case object, so it refuses a case-bound reopen. In the CLI, fa period reopen --case <case> plans it under an approved restatement case, and two people who prepared none of the case’s entries approve it." : ""}</p>`) +
       `<p class="pm-meta">${run.ms.toFixed(1)} ms · ${run.steps.length} steps replayed in WebAssembly</p>`;
   };
 
