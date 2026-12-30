@@ -38,7 +38,6 @@ pub(crate) fn explain_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if args.switch("--certify")
             || args.flag("--certificate-out").is_some()
             || args.flag("--branch").is_some_and(|v| v != "trunk")
-            || args.flag("--unit").is_some()
         {
             return Err(usage(
                 "pages cover every unit of one trunk balance. For certification or a branch omit --summary and --offset",
@@ -2038,7 +2037,7 @@ pub(crate) fn render_balance_explanation(
     out.effective(format!("period:{}", ex.period));
     let account = &ex.account_row;
     let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
-    let unit_code = |unit: u32| registered_unit_code(fa_money::UnitId(unit), units);
+    let unit_name = |unit: u32| registered_unit_spelling(fa_money::UnitId(unit), units);
     let type_name = AccountType(account.account_type).name().unwrap_or("?");
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
@@ -2062,7 +2061,7 @@ pub(crate) fn render_balance_explanation(
         .iter()
         .map(|(u, [d, c, n, pd, pc, pn])| {
             Ok(obj(vec![
-                ("unit", s(unit_code(*u)?)),
+                ("unit", s(unit_name(*u)?)),
                 ("debits", s(render(*u, *d)?)),
                 ("credits", s(render(*u, *c)?)),
                 ("net", s(render(*u, d - c)?)),
@@ -2083,7 +2082,7 @@ pub(crate) fn render_balance_explanation(
             .map(|(&unit, &(debits, credits))| {
                 let net = super::tb_net(&account.code, debits, credits)?;
                 Ok([
-                    unit_code(unit)?,
+                    unit_name(unit)?,
                     render(unit, debits)?,
                     render(unit, credits)?,
                     render(unit, net)?,
@@ -2182,7 +2181,7 @@ pub(crate) fn render_balance_explanation(
         .map(|h| {
             Ok(obj(vec![
                 ("recorded_at", Json::Int(i128::from(h.recorded_at.0))),
-                ("unit", s(unit_code(h.unit_id)?)),
+                ("unit", s(unit_name(h.unit_id)?)),
                 ("debits", s(render(h.unit_id, h.debits)?)),
                 ("credits", s(render(h.unit_id, h.credits)?)),
                 ("debits_pending", s(render(h.unit_id, h.debits_pending)?)),
@@ -2337,7 +2336,7 @@ pub(crate) fn render_balance_explanation(
         for (u, [d, c, n, pd, pc, _]) in &by_unit {
             out.line(format!(
                 "{:<6} {:>20} {:>20} {:>20} {:>7} {:>20} {:>20}",
-                unit_code(*u)?,
+                unit_name(*u)?,
                 render(*u, *d)?,
                 render(*u, *c)?,
                 render(*u, d - c)?,

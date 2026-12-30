@@ -4820,12 +4820,12 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
     assert!(hist_bs.contains("100.00 EUR"), "{hist_bs}");
     assert!(!hist_bs.contains("EUR@v0"), "{hist_bs}");
 
-    // 3. Historical `fa explain balance 1000 --unit EUR --as-known-at <seq_before>`
+    // 3. Historical `fa explain register 1000 --unit EUR --as-known-at <seq_before>`
     //    MUST resolve `--unit EUR` to EUR@v0 (returning the 100.00 EUR cell, not
     //    empty `[]`) and render "100.00 EUR" without "EUR@v0".
     let hist_ex = ok(&[
         "explain",
-        "balance",
+        "register",
         "1000",
         "--period",
         "FY2026-P03",
@@ -5378,6 +5378,73 @@ fn a_currency_code_alone_lists_every_version_of_it() -> std::io::Result<()> {
     );
     let replayed = ok(&["replay", &format!("C:{}", text(&receipt, "oid"))]);
     assert_eq!(replayed.lines().next(), Some(lines[0]));
+    Ok(())
+}
+
+/// fa-ckwf: an explained balance is one fold over every unit of the account,
+/// with one digest and one certificate. It took `--unit` and answered with
+/// every unit all the same. It refuses the flag and names `explain register`,
+/// which shows that unit alone at the same coordinate.
+#[test]
+fn explain_balance_refuses_a_unit_and_names_the_register() -> std::io::Result<()> {
+    let (_dir, book) = finer_euro_in_mid_march("explain-balance-unit")?;
+    let run = |argv: &[&str]| fa(Some(&book), argv);
+    let nets = |out: &str| -> Vec<String> {
+        arr(&doc(out), "cells")
+            .iter()
+            .map(|cell| text(cell, "net").to_string())
+            .collect()
+    };
+    let balance = [
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-P03",
+        "--json",
+    ];
+    let (code, whole, err) = run(&balance);
+    assert_eq!(code, 0, "{whole}{err}");
+    assert_eq!(nets(&whole), ["100.00 EUR@v0", "50.1234 EUR@v1"]);
+    let whole = doc(&whole);
+    let known_at = int(&whole, "known_at")
+        .expect("the explained sequence")
+        .to_string();
+
+    for extra in [
+        &["--certify"][..],
+        &[],
+        &["--summary"],
+        &["--as-known-at", &known_at],
+        &["--as-originally-reported"],
+    ] {
+        let mut argv = balance.to_vec();
+        argv.extend_from_slice(&["--unit", "EUR@v0"]);
+        argv.extend_from_slice(extra);
+        let (code, refused, err) = run(&argv);
+        assert_eq!(code, 2, "{argv:?}: {refused}{err}");
+        assert_eq!(
+            text(&doc(&refused), "message"),
+            "--unit is not a flag of `fa explain balance`; it belongs to explain register",
+            "{argv:?}"
+        );
+    }
+    for coordinate in [&["--as-known-at", &known_at][..], &[]] {
+        let mut argv = vec!["explain", "register"];
+        argv.extend_from_slice(&balance[2..]);
+        argv.extend_from_slice(&["--unit", "EUR@v0"]);
+        argv.extend_from_slice(coordinate);
+        let (code, one, err) = run(&argv);
+        assert_eq!(code, 0, "{argv:?}: {one}{err}");
+        assert_eq!(nets(&one), ["100.00 EUR@v0"], "{argv:?}");
+    }
+
+    // Two rows of one currency tell each other apart by name as well.
+    let named: Vec<&str> = arr(&whole, "cells")
+        .iter()
+        .map(|cell| text(cell, "unit"))
+        .collect();
+    assert_eq!(named, ["EUR@v0", "EUR@v1"]);
     Ok(())
 }
 
