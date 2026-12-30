@@ -8,7 +8,6 @@
 #![allow(clippy::inconsistent_digit_grouping)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -16,7 +15,7 @@ use fa_cli::json::{self, Json};
 use fa_cli::verbs::registry;
 use fa_registry::company_years::CompanyYearsRegistry;
 
-use super::{FA_BIN, FA_VERIFY_BIN, short_tmp, write_file};
+use super::{FA_BIN, FA_VERIFY_BIN, Scratch, short_tmp, write_file};
 
 const MONTH_END: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
@@ -149,7 +148,7 @@ fn is_nominal(account: &str) -> bool {
 pub(super) struct Firm {
     /// Its row in `registries/company_years.toml`.
     id: &'static str,
-    dir: PathBuf,
+    dir: Scratch,
     book: String,
     pub(super) month: String,
     steps: usize,

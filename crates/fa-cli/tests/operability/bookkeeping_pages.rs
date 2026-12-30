@@ -7,7 +7,6 @@
 #![allow(clippy::inconsistent_digit_grouping)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use fa_cli::json::{self, Json};
@@ -17,10 +16,10 @@ use fa_registry::{Admissibility, Decision, EntryClasses};
 use fa_time::PeriodState;
 
 use super::firm::{field, list, usd, word, words};
-use super::{FA_BIN, FA_VERIFY_BIN, short_tmp, write_file};
+use super::{FA_BIN, FA_VERIFY_BIN, Scratch, short_tmp, write_file};
 
 struct Reader {
-    dir: PathBuf,
+    dir: Scratch,
     /// `<NAME>` on a page, and what it stands for.
     kept: BTreeMap<String, String>,
     /// Every command as typed, with the lines of its answer.

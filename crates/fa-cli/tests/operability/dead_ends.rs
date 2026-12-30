@@ -32,7 +32,7 @@ use fa_cli::json::{self, Json};
 use fa_registry::known_dead_ends::KnownDeadEndsRegistry;
 
 use super::firm::{field, list, word, words};
-use super::{FA_BIN, FA_VERIFY_BIN, short_tmp, write_file};
+use super::{FA_BIN, FA_VERIFY_BIN, kept_tmp, write_file};
 
 /// The gate's size: this many books of this many shapes. A longer campaign
 /// sets `FA_DEAD_END_BOOKS`, and `FA_DEAD_END_SEED` for other neighbours; its
@@ -231,7 +231,7 @@ impl Book {
         static BASE: OnceLock<Book> = OnceLock::new();
         BASE.get_or_init(|| {
             let mut book = Self {
-                dir: short_tmp("ends-base"),
+                dir: kept_tmp("ends-base"),
                 kept: BTreeMap::new(),
                 entries: Vec::new(),
                 holds: Vec::new(),
@@ -252,7 +252,7 @@ impl Book {
 
     fn copy_of_base() -> Self {
         let mut book = Self::base().clone();
-        book.dir = short_tmp("ends");
+        book.dir = kept_tmp("ends");
         copy(&Self::base().dir, &book.dir);
         book
     }

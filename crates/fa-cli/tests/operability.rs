@@ -71,7 +71,39 @@ const RESIDENT_POST_ROWS_READ_SLACK: u64 = 4;
 /// decode an entry are not all counted as `rows_read` (fa-r6ol).
 const RESIDENT_POST_ROWS_HASHED_SLACK: u64 = 4;
 
-fn short_tmp(label: &str) -> PathBuf {
+/// A folder that is removed, with the book in it, when the test that owns it
+/// ends, also by a failure. A large book is hundreds of thousands of files. A
+/// run that is killed still leaves its folder behind.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("{} is left behind: {error}", self.0.display());
+        }
+    }
+}
+
+fn short_tmp(label: &str) -> Scratch {
+    Scratch(kept_tmp(label))
+}
+
+/// The same folder for a caller that decides itself whether it is removed.
+fn kept_tmp(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -752,6 +784,21 @@ fn verifying_registers_costs_no_more_after_they_are_advanced() {
     );
 }
 
+/// The large books filled a build machine's /tmp (fa-y0f9).
+#[test]
+fn a_test_folder_goes_with_its_test_also_when_it_fails() {
+    fn failing(seen: &mut PathBuf) {
+        let dir = short_tmp("goes");
+        write_file(&dir, "book", "a file in it");
+        *seen = dir.to_path_buf();
+        std::panic::resume_unwind(Box::new("a failing test"));
+    }
+    let mut seen = PathBuf::new();
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failing(&mut seen)));
+    assert!(ended.is_err());
+    assert!(seen.is_absolute() && !seen.exists(), "{}", seen.display());
+}
+
 #[test]
 fn resident_post_work_is_independent_of_book_size() {
     let dir = short_tmp("resident-indep");
@@ -972,8 +1019,8 @@ fn planted_full_scan_regression_fails_the_work_bound() {
                 &argv,
                 book,
                 book_dir.clone(),
-                Some(dir.clone()),
-                Some(dir.clone()),
+                Some(dir.to_path_buf()),
+                Some(dir.to_path_buf()),
                 Stdin::Missing,
                 DaemonClock::Off,
                 true,
@@ -997,8 +1044,8 @@ fn planted_full_scan_regression_fails_the_work_bound() {
                 &argv,
                 book,
                 book_dir.clone(),
-                Some(dir.clone()),
-                Some(dir.clone()),
+                Some(dir.to_path_buf()),
+                Some(dir.to_path_buf()),
                 Stdin::Missing,
                 DaemonClock::Off,
                 false,
@@ -1034,8 +1081,8 @@ fn planted_full_scan_regression_fails_the_work_bound() {
         ],
         &mut book,
         book_dir.clone(),
-        Some(dir.clone()),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
+        Some(dir.to_path_buf()),
         Stdin::Missing,
         DaemonClock::Off,
         false,
