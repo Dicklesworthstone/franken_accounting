@@ -586,6 +586,11 @@ fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
         ("ledger", "fa gl detail"),
         ("balance-sheet", "fa statement balance-sheet"),
         ("income-statement", "fa statement income-statement"),
+        // `fa ap aging` used to get "did you mean `fa cap`?".
+        ("ap aging", "fa gl aging ap"),
+        ("ar aging", "fa gl aging ar"),
+        ("documents", "fa document list"),
+        ("show 1f", "fa entry show"),
     ] {
         let named = reg.first_guess(&phrase.split(' ').collect::<Vec<_>>());
         assert!(
@@ -664,6 +669,18 @@ fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
         r#"{"code":"6100","name":"Office supplies","type":"Expense","unit":"USD"}"#,
     );
     let (fresh, right) = (entry("fresh", "5.00 USD"), entry("right", "3.50 USD"));
+    // `fa gl aging ar|ap` find their account by its role.
+    for account in [
+        r#"{"code":"1200","name":"Debtors","type":"Asset","unit":"USD","roles":["receivable"]}"#,
+        r#"{"code":"2000","name":"Creditors","type":"Liability","unit":"USD","roles":["payable"]}"#,
+    ] {
+        let spec = write(&dir, "role.json", account);
+        let run = fa(
+            Some(&book),
+            &["chart", "open", &spec, "--opened", "2026-01-01", "--json"],
+        );
+        assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    }
     let word = |text: &str| -> String {
         // Placeholders by the command that uses them; anything else in angle
         // brackets has no value here and fails the row below.
@@ -690,7 +707,7 @@ fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
                 ("<code>", "--period") => "FY2026-P03".into(),
                 ("<code>", "--reason") if command.starts_with("fa reverse") => "Duplicate".into(),
                 ("<code>", "--reason") => "WrongAmount".into(),
-                ("<entry>", "reverse") => wrong.clone(),
+                ("<entry>", "reverse" | "show") => wrong.clone(),
                 ("<entry>", "replace") => corrected.clone(),
                 ("<YYYY-MM-DD>", "--to") => "2026-03-31".into(),
                 ("<YYYY-MM-DD>", _) => "2026-03-01".into(),
@@ -720,6 +737,93 @@ fn obvious_first_commands_are_answered_with_the_command_that_does_it() {
         log("first-guess-command", &args, &run);
         assert_eq!(run.code, 0, "{command}\n{}\n{}", run.stdout, run.stderr);
     }
+}
+
+/// A period, day or account typed without its flag (`fa tb FY2026-P03`) is
+/// refused with the caller's own command, the flag in its place, and that
+/// command runs. Planted: a word that is none of these, a flag that is given
+/// already and two words at once get the usage line, never a guess.
+#[test]
+fn a_word_without_its_flag_is_answered_with_the_whole_command() {
+    let (_dir, book) = posted_book("stray-word");
+    let answer = |typed: &str| {
+        let args: Vec<&str> = typed.split(' ').chain(["--json"]).collect();
+        let run = fa(Some(&book), &args);
+        log("stray-word", &args, &run);
+        assert_eq!(run.code, 2, "{typed}\n{}\n{}", run.stdout, run.stderr);
+        assert_eq!(events(&run.stdout), ["error"], "{typed}");
+        field(&run, "fix").expect("a fix")
+    };
+    for (typed, fix) in [
+        ("tb FY2026-P03", "fa tb --period FY2026-P03"),
+        (
+            "tb --activity FY2026-P03",
+            "fa tb --period FY2026-P03 --activity",
+        ),
+        ("tb 2026", "fa tb --fiscal-year 2026"),
+        ("tb 2026-03-31", "fa tb --as-of 2026-03-31"),
+        (
+            "gl detail 6000 --period FY2026-P03",
+            "fa gl detail --account 6000 --period FY2026-P03",
+        ),
+        (
+            "gl detail 6000",
+            "fa gl detail --account 6000 --period <code>",
+        ),
+        (
+            "gl-detail FY2026-P03 --account 6000",
+            "fa gl-detail --period FY2026-P03 --account 6000",
+        ),
+        ("gl 6000", "fa gl detail --account 6000 --period <code>"),
+        (
+            "gl roll-forward 6000 --period FY2026-P03",
+            "fa gl roll-forward --account 6000 --period FY2026-P03",
+        ),
+        ("aging 1000", "fa aging --account 1000 --as-of <YYYY-MM-DD>"),
+        (
+            "aging 2026-03-31 --account 1000",
+            "fa aging --as-of 2026-03-31 --account 1000",
+        ),
+        ("open-items 1000", "fa open-items --account 1000"),
+        (
+            "statement balance-sheet FY2026-P03",
+            "fa statement balance-sheet --for FY2026-P03",
+        ),
+        ("explain 6000", "fa explain balance 6000 --period <code>"),
+    ] {
+        assert_eq!(answer(typed), fix, "{typed}");
+        let args: Vec<&str> = fix
+            .split(' ')
+            .skip(1)
+            .map(|word| match word {
+                "<code>" => "FY2026-P03",
+                "<YYYY-MM-DD>" => "2026-03-31",
+                word => word,
+            })
+            .chain(["--json"])
+            .collect();
+        let run = fa(Some(&book), &args);
+        log("stray-word-fix", &args, &run);
+        assert_eq!(run.code, 0, "{fix}\n{}\n{}", run.stdout, run.stderr);
+    }
+    assert_eq!(
+        answer("explain 00000000000000000000000000000001"),
+        "fa explain entry 00000000000000000000000000000001"
+    );
+    for typed in ["tb cash", "tb FY2026-P03 --period FY2026-P02"] {
+        assert_eq!(answer(typed), "fa tb --help", "{typed}");
+    }
+    let two = answer("gl detail 1000 6000");
+    assert!(two.starts_with("fa gl detail --account <code> ("), "{two}");
+    // `aging ar` finds its account by role and refuses --account.
+    let role = answer("aging ar 1200 --as-of 2026-03-31");
+    assert!(!role.contains("1200"), "{role}");
+
+    // `--month` is `--period`.
+    let month = fa(Some(&book), &["tb", "--month", "FY2026-P03", "--json"]);
+    let period = fa(Some(&book), &["tb", "--period", "FY2026-P03", "--json"]);
+    assert_eq!(month.code, 0, "{}\n{}", month.stdout, month.stderr);
+    assert_eq!(month.stdout, period.stdout);
 }
 
 /// Plan §15.3 spells some verbs shorter than the registry names them (`fa

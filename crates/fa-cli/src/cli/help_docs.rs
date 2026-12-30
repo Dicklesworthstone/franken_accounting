@@ -10,7 +10,7 @@ use crate::authority::LaunchAuthority;
 use crate::json::{Json, obj, s};
 use crate::verbs::{self, Registry, Verb};
 
-use super::{Ctx, Fail, Out, VERSION, hex, named_book, registry, unhandled, usage};
+use super::{Ctx, Fail, Out, VERSION, hex, named_book, registry, shell_word, unhandled, usage};
 
 /// Where bare `fa` stands (plan §15.3): the book this invocation would use
 /// (`--book`, else FA_BOOK, else the working directory when it is a book)
@@ -700,7 +700,8 @@ pub(super) fn unknown_command(reg: &Registry, words: &[String]) -> UsageError {
 
 /// The usage error for a word that is no subcommand of `verb`: what someone
 /// who types these two words usually means (`fa close month`), then the
-/// nearest spelling, then the subcommands there are.
+/// nearest spelling, then the command for an account or an entry named without
+/// its subcommand, then the subcommands there are.
 pub(super) fn unknown_subcommand(reg: &Registry, verb: &Verb, sub: &str) -> UsageError {
     let known: Vec<&str> = verb.subcommands.iter().map(String::as_str).collect();
     UsageError {
@@ -711,8 +712,23 @@ pub(super) fn unknown_subcommand(reg: &Registry, verb: &Verb, sub: &str) -> Usag
         ) {
             (Some(command), _) => command.to_owned(),
             (None, Some(n)) => format!("did you mean `fa {} {n}`?", verb.name),
-            (None, None) => format!("fa {} {}", verb.name, known.join("|")),
+            (None, None) => subject_without_subcommand(&verb.name, sub)
+                .unwrap_or_else(|| format!("fa {} {}", verb.name, known.join("|"))),
         },
+    }
+}
+
+/// `fa gl 1000`, `fa explain 1000` and `fa explain <entry vid>`: a code that
+/// begins with a digit is an account, 32 hex digits are an entry.
+fn subject_without_subcommand(verb: &str, word: &str) -> Option<String> {
+    let entry = word.len() == 32 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let account = word.len() < 32 && word.starts_with(|first: char| first.is_ascii_digit());
+    let named = shell_word(word);
+    match verb {
+        "explain" if entry => Some(format!("fa explain entry {named}")),
+        "explain" if account => Some(format!("fa explain balance {named} --period <code>")),
+        "gl" if account => Some(format!("fa gl detail --account {named} --period <code>")),
+        _ => None,
     }
 }
 

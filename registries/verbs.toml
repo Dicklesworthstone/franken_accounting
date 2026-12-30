@@ -46,7 +46,7 @@ correction_distance = 1
 # The spellings agents try first for registered flags (plan §15.3: `--robot`
 # anywhere, `--for-period`, `--effective-at`), rewritten to the flag before
 # parsing: registered synonyms, never guessed corrections.
-flag_aliases = ["--robot=--json", "--for-period=--period", "--effective-at=--as-of"]
+flag_aliases = ["--robot=--json", "--for-period=--period", "--month=--period", "--effective-at=--as-of"]
 usage = "--book <dir> (or FA_BOOK) · --keys <file> (default <dir>/book.keys) · --json · --format json|toon|text · --as <principal> (default operator) · --grant <op> (an owner's command runs with this right besides its own, as a refusal for want of one asks; repeatable; `fa capabilities --json` lists them) · --token <file> (act as the holder of an issued capability token instead of --as/--grant: the session is bound to its journaled capability, directly or through the book's fad) · --via fad|direct (default: through the book's fad when one holds its writer lease) · --yes (confirm an operation that cannot be undone; `fa capabilities --json` lists them) · --no-color (also NO_COLOR, CI, TERM=dumb, or stdout not a terminal) · --help (also `fa <verb> --help`) · aliases: --robot = --json, --for-period = --period, --effective-at = --as-of · --robot-triage alone prints the JSON starting points · a one-edit flag typo on a direct owner read runs corrected with a warning. Writes, token requests and forwarded requests require exact spellings and name the correction"
 
 # The fad daemon (plan §15.3, Appendix D, bead fa-i8j). One fad per book
@@ -1246,7 +1246,7 @@ words = ["version"]
 command = "fa --version"
 
 [[first_guess]]
-words = ["accounts", "list accounts", "show accounts", "chart-of-accounts", "coa"]
+words = ["accounts", "list accounts", "show accounts", "account list", "account", "chart-of-accounts", "coa"]
 command = "fa chart list"
 
 [[first_guess]]
@@ -1254,7 +1254,7 @@ words = ["add account", "create account", "new account"]
 command = "fa chart open <account.json> --opened <YYYY-MM-DD>"
 
 [[first_guess]]
-words = ["periods", "list periods"]
+words = ["periods", "list periods", "period show"]
 command = "fa period list"
 
 [[first_guess]]
@@ -1262,24 +1262,36 @@ words = ["ledger", "general-ledger"]
 command = "fa gl detail --account <code> --from <YYYY-MM-DD> --to <YYYY-MM-DD>"
 
 [[first_guess]]
-words = ["balances", "list balances", "show balances"]
+words = ["balances", "list balances", "show balances", "report trial-balance"]
 command = "fa tb --period <code>"
 
 [[first_guess]]
-words = ["balance-sheet", "bs"]
+words = ["balance-sheet", "bs", "report balance-sheet"]
 command = "fa statement balance-sheet --for <period>"
 
 [[first_guess]]
-words = ["income-statement", "profit-and-loss", "pnl"]
+words = ["income-statement", "profit-and-loss", "pnl", "report income-statement"]
 command = "fa statement income-statement --for <period>"
+
+[[first_guess]]
+words = ["ar", "receivables", "accounts-receivable"]
+command = "fa gl aging ar --as-of <YYYY-MM-DD>"
+
+[[first_guess]]
+words = ["ap", "payables", "accounts-payable"]
+command = "fa gl aging ap --as-of <YYYY-MM-DD>"
 
 [[first_guess]]
 words = ["journal-entry", "add entry", "new entry", "create entry", "transaction", "add transaction"]
 command = "fa post --intent <entry.json> --evidence <document>"
 
 [[first_guess]]
-words = ["entries", "list entries", "transactions", "list transactions"]
+words = ["entries", "list entries", "entry list", "transactions", "list transactions"]
 command = "fa search <words> --kind entry"
+
+[[first_guess]]
+words = ["show", "show entry"]
+command = "fa entry show <entry>"
 
 # Nothing recorded is changed or removed: a correction is a new entry.
 [[first_guess]]
@@ -1297,6 +1309,14 @@ command = "fa party list"
 [[first_guess]]
 words = ["users", "list users", "permissions", "tokens"]
 command = "fa capability list"
+
+[[first_guess]]
+words = ["documents", "list documents", "attachments"]
+command = "fa document list"
+
+[[first_guess]]
+words = ["info"]
+command = "fa book info"
 
 [[first_guess]]
 words = ["upload", "add document", "upload document"]

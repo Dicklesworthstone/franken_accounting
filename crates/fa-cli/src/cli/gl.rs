@@ -15,6 +15,8 @@ use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
+use super::bound_admission::stray_word;
+use super::reports::account_or_day;
 use super::{
     BookRef, BookSource, Ctx, Fail, Files, Out, ParsedCashFlowSplits, ReadSource,
     aging_presentation, cash_flow_split_rows_json, general_ledger_presentation,
@@ -1135,6 +1137,19 @@ fn open_gl_book<'a>(
     }
 }
 
+/// The flag for a word without one in `fa gl detail 1000`: the account, or
+/// the period once the account is named. Then what the command still needs.
+fn account_or_window(args: &Args) -> (Option<&'static str>, &'static str) {
+    let given = |flag: &str| args.flag(flag).is_some();
+    let window = ["--period", "--from", "--to"].into_iter().any(given);
+    match (given("--account"), window) {
+        (false, true) => (Some("--account"), ""),
+        (false, false) => (Some("--account"), " --period <code>"),
+        (true, false) => (Some("--period"), ""),
+        (true, true) => (None, ""),
+    }
+}
+
 pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag_all("--certificate-out").len() > 1 {
         return Err(usage(
@@ -1159,9 +1174,14 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match sub {
         Some("detail") => {
             if args.positional.len() != 2 {
-                return Err(usage(
-                    "unexpected gl detail argument",
-                    "fa gl detail --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
+                let (flag, needs) = account_or_window(args);
+                return Err(stray_word(
+                    args,
+                    2,
+                    "gl detail",
+                    flag,
+                    needs,
+                    "fa gl detail --account <code> (--period <code> | --from YYYY-MM-DD --to YYYY-MM-DD) --book <dir>",
                 ));
             }
             let mut book = open_gl_book(
@@ -1222,9 +1242,14 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         Some("roll-forward") => {
             if args.positional.len() != 2 {
-                return Err(usage(
-                    "unexpected gl roll-forward argument",
-                    "fa gl roll-forward --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
+                let (flag, needs) = account_or_window(args);
+                return Err(stray_word(
+                    args,
+                    2,
+                    "gl roll-forward",
+                    flag,
+                    needs,
+                    "fa gl roll-forward --account <code> (--period <code> | --from YYYY-MM-DD --to YYYY-MM-DD) --book <dir>",
                 ));
             }
             let mut book = open_gl_book(
@@ -1290,9 +1315,19 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some("ap") => Some("payable"),
                 _ => None,
             };
-            if args.positional.len() != 2 + usize::from(role.is_some()) {
-                return Err(usage(
-                    "unexpected gl aging argument",
+            let taken = 2 + usize::from(role.is_some());
+            if args.positional.len() != taken {
+                // Neither a role nor --all-posting goes with --account.
+                let names_accounts = role.is_some() || args.switch("--all-posting");
+                let flag = account_or_day(args, taken)
+                    .filter(|flag| *flag == "--as-of" || !names_accounts);
+                let dated = args.flag("--as-of").is_some() || flag == Some("--as-of");
+                return Err(stray_word(
+                    args,
+                    taken,
+                    "gl aging",
+                    flag,
+                    if dated { "" } else { " --as-of <YYYY-MM-DD>" },
                     "fa gl aging [ar | ap | --account <code[,code...]> | --all-posting] --as-of YYYY-MM-DD [--bucket <days>]... [--reconcile] --book <dir>",
                 ));
             }

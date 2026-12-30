@@ -17,6 +17,7 @@ use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
+use super::bound_admission::stray_word;
 use super::{
     Ctx, Fail, Files, Out, admit_direct_certification, amount_corruption, emit_rendering, hex,
     known_at_read_flag, periods_selector, prepare_certificate_history,
@@ -449,10 +450,18 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             "fa statement custom --definition <name> --for <period>",
         ));
     }
+    const FORM: &str =
+        "fa statement balance-sheet|income-statement --for <period> [--compare <period>] --json";
+    if let Some("balance-sheet" | "income-statement") = args.positional.get(1).map(String::as_str)
+        && args.positional.len() > 2
+    {
+        let flag = args.flag("--for").is_none().then_some("--for");
+        return Err(stray_word(args, 2, "statement", flag, "", FORM));
+    }
     if args.positional.len() != 2 {
         return Err(usage(
             "statement needs a registered definition name, diff|trace, or issue|issuances",
-            "fa statement balance-sheet|income-statement --for <period> [--compare <period>] --json",
+            FORM,
         ));
     }
     let functional = args.switch("--functional");

@@ -1186,6 +1186,46 @@ pub(crate) fn shell_word(value: &str) -> String {
     }
 }
 
+/// The usage error for one word more than the `taken` words a command takes.
+/// A word with a digit in it is the value of `flag`, left out by someone who
+/// types `fa tb FY2026-P03`: the fix is the same command with the flag in its
+/// place, followed by `needs`, what it still lacks. Any other word gets
+/// `usage_line`. The book, the identity and the output format are global and
+/// stay the caller's to repeat.
+pub(super) fn stray_word(
+    args: &Args,
+    taken: usize,
+    what: &str,
+    flag: Option<&str>,
+    needs: &str,
+    usage_line: &str,
+) -> Fail {
+    let stray = args.positional.get(taken..).unwrap_or_default();
+    let global = |name: &String| {
+        registry()
+            .is_ok_and(|reg| reg.global.flags.contains(name) || reg.global.switches.contains(name))
+    };
+    let fix = match (stray, flag) {
+        ([word], Some(flag)) if word.bytes().any(|byte| byte.is_ascii_digit()) => {
+            let mut words: Vec<String> = vec!["fa".into()];
+            words.extend(args.positional.iter().take(taken).cloned());
+            words.extend([flag.to_string(), shell_word(word)]);
+            for (name, values) in args.flags.iter().filter(|(name, _)| !global(name)) {
+                for value in values {
+                    words.extend([name.clone(), shell_word(value)]);
+                }
+            }
+            words.extend(args.switches.iter().filter(|name| !global(name)).cloned());
+            words.join(" ") + needs
+        }
+        _ => usage_line.to_string(),
+    };
+    usage(
+        format!("unexpected {what} argument `{}`", stray.join(" ")),
+        fix,
+    )
+}
+
 /// The token file is deliberately absent from bound argv and daemon frames.
 /// A literal placeholder fails closed until the holder supplies that same file;
 /// omitting --token could silently fall back to embedded-owner authority.

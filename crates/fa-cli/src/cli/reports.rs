@@ -16,6 +16,7 @@ use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
+use super::bound_admission::stray_word;
 use super::{
     BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, ledger_text,
     parse_digest, registered_unit_code, registered_unit_spelling, render_amount,
@@ -540,7 +541,22 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return crate::fx::functional_tb(ctx, args);
     }
     if args.positional.len() != 1 {
-        return Err(usage("unexpected trial-balance argument", "fa tb --help"));
+        let year = |word: &str| word.len() == 4 && word.bytes().all(|byte| byte.is_ascii_digit());
+        let window = ["--period", "--fiscal-year", "--as-of"];
+        let flag = match args.positional.get(1) {
+            _ if window.iter().any(|flag| args.flag(flag).is_some()) => None,
+            Some(word) if year(word) => Some("--fiscal-year"),
+            Some(word) if DateDay::parse(word).is_ok() => Some("--as-of"),
+            _ => Some("--period"),
+        };
+        return Err(stray_word(
+            args,
+            1,
+            "trial-balance",
+            flag,
+            "",
+            "fa tb --help",
+        ));
     }
     if args.flag_all("--as-of").len() > 1 {
         return Err(usage("--as-of may be supplied only once", "fa tb --help"));
@@ -1611,6 +1627,14 @@ pub(crate) fn emit_rendering(out: &Out, request: &RenderRequest<'_>, rendering: 
     );
 }
 
+/// The flag for the word at `at` in a report of one account on one day, or
+/// `None` when that flag is given already.
+pub(super) fn account_or_day(args: &Args, at: usize) -> Option<&'static str> {
+    let day = DateDay::parse(args.positional.get(at)?).is_ok();
+    let flag = if day { "--as-of" } else { "--account" };
+    args.flag(flag).is_none().then_some(flag)
+}
+
 pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const RENDER_EXAMPLE: &str = "fa open-items --account 1200 [--render md | --render pdfa --out open-items.pdf] --book <dir>";
     let render_req = render_request(args, RENDER_EXAMPLE)?;
@@ -1621,8 +1645,12 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         ));
     }
     if args.positional.len() != 1 {
-        return Err(usage(
-            "unexpected open-items argument",
+        return Err(stray_word(
+            args,
+            1,
+            "open-items",
+            account_or_day(args, 1),
+            "",
             "fa open-items [--account <code>] [--as-of YYYY-MM-DD] [--as-known-at HEAD|<seq>|<RFC3339>] --book <dir>",
         ));
     }
