@@ -14,6 +14,7 @@
 #   scripts/tests/check_classify.sh::a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit
 #   scripts/tests/check_classify.sh::a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place
 #   scripts/tests/check_classify.sh::a_lost_fail_stops_every_later_visit_of_the_receipts_folder
+#   scripts/tests/check_classify.sh::a_killed_job_names_the_failed_tests_its_log_shows
 #   scripts/tests/check_classify.sh::single_builds_run_beside_the_test_jobs
 # =============================================================================
 
@@ -1212,7 +1213,15 @@ case "$FAKE_SCENARIO:$job" in
   unmarked:clippy) printf '    Finished dev profile\n'; exit 0 ;;
   # Somebody edits the tree of a gate that builds the tree itself, not a commit.
   moved:clippy) until_submitted test-alpha; until_submitted test-beta; printf 'edited\n' >> "$FAKE_STATE/tree" ;;
-  killed*:clippy) printf 'Remote command finished: exit=137 in 9ms\n'; exit 137 ;;
+  # Killed after a test it runs failed, once, after every test job was submitted, and no
+  # receipt of it can be written (fa-eudr).
+  killed-unkept:clippy)
+    [ "$earlier" != 0 ] || {
+      until_submitted test-gamma
+      mkdir -p "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"; chmod 500 "$CHECK_JOB_RECEIPTS_DIR/receipts/clippy"
+      printf 'test case_two ... FAILED\nRemote command finished: exit=137 in 9ms\n'; exit 137
+    } ;;
+  killed*:clippy) printf 'test case_two ... FAILED\nRemote command finished: exit=137 in 9ms\n'; exit 137 ;;
   lost:clippy) until_submitted test-alpha; until_submitted test-beta; printf 'RCH_SCOPED_COMPLETION_UNCONFIRMED\n'; exit 1 ;;
   lost:test-alpha|moved:test-alpha) until_file -s "$CHECK_LOG_DIR/test-jobs/lane.stop" ;;
 esac
@@ -1302,6 +1311,7 @@ single_builds_run_beside_the_test_jobs() {
     [moved]="$two test-alpha@w1 test-beta@w2 | test=UNRUN | 2"
     [killed]="$two $lists $tests | ${after/clippy=PASS/clippy=FAIL} | 1"
     [killed-again]="clippy@w3 | ${after/clippy=PASS/clippy=FAIL} | 1"
+    [killed-unkept]="$two $tests | test=PASS clippy=FAIL | 1"
     [lost]="$two test-alpha@w1 test-beta@w2 | test=UNRUN | 2"
     [dead]="$two $tests | test=UNRUN | 2"
     [no-workers]="$two $one $later | $before $others | 0"
@@ -1309,14 +1319,14 @@ single_builds_run_beside_the_test_jobs() {
   local scenario got failures=0
   local -a pids=()
   # A second visit reads the receipts of the first; the others run beside them.
-  for scenario in beside refused failed unkept unmarked moved killed lost dead no-workers no-receipts fresh; do
+  for scenario in beside refused failed unkept unmarked moved killed killed-unkept lost dead no-workers no-receipts fresh; do
     (
       store="$base/builds-store-$scenario"
       [ "$scenario" = no-receipts ] && store=""
       invoke_single_builds "$scenario" "$store" > "$base/builds-$scenario.got"
       case "$scenario" in
         beside) invoke_single_builds again "$store" > "$base/builds-again.got" ;;
-        unkept) chmod 700 "$store/receipts/clippy" ;;
+        unkept|killed-unkept) chmod 700 "$store/receipts/clippy" ;;
         killed) invoke_single_builds killed-again "$store" > "$base/builds-killed-again.got" ;;
       esac
     ) &
@@ -1359,8 +1369,15 @@ single_builds_run_beside_the_test_jobs() {
     gate_fail "single_builds_run_beside_the_test_jobs — unkept: clippy's verdict does not name the writer's error, or its log does not hold that error once; see $base/builds-unkept"
     failures=$((failures + 1))
   fi
+  # A build killed beside the test jobs names what its log shows, from its kept receipt
+  # and without one (fa-eudr).
+  if ! grep -Fq 'FAIL clippy (kept FAIL/KILLED job receipt on commit 89abcdef0123; its log shows failed tests: case_two; never retried automatically)' "$base/builds-killed/stdout.log" \
+    || ! grep -Eq '^FAIL clippy — ended KILLED beside the test jobs \(its log shows failed tests: case_two\); the KILLED receipt of clippy was not kept \(PermissionError: ' "$base/builds-killed-unkept/stdout.log"; then
+    gate_fail "single_builds_run_beside_the_test_jobs — killed, killed-unkept: clippy's verdict does not name case_two, which its log shows failed; see $base/builds-killed and $base/builds-killed-unkept"
+    failures=$((failures + 1))
+  fi
   [ "$failures" -eq 0 ] || return 1
-  gate_pass "single_builds_run_beside_the_test_jobs (fourteen visits: beside, repeated, refused, failed, failed without a receipt, without a completion marker, under a moving tree, killed, killed again under --rerun-killed, unsettled, a dead lane, and three without a build lane)"
+  gate_pass "single_builds_run_beside_the_test_jobs (fifteen visits: beside, repeated, refused, failed, failed without a receipt, without a completion marker, under a moving tree, killed, killed again under --rerun-killed, killed without a receipt, unsettled, a dead lane, and three without a build lane)"
 }
 
 # This is an argv-contract test, not evidence that a Rust build ran. Every
@@ -1672,9 +1689,12 @@ RECEIPT_WRITER_ERROR="PermissionError: [Errno 13] Permission denied: fixture-rec
 # so on every FAIL or KILLED receipt only, `damage` for one that keeps the receipt and then
 # finds it overwritten (fa-ep5k), or `keep`. <store> holds the receipts, so two visits can
 # share them. With RECEIPT_VISIT_WORKERS="w1 w2" the test jobs run in two lanes, alpha's
-# job ending only after beta's began. The step's commands (tool, gate script or rch) are
-# counted in <dir>/state/runs; the visit writes <dir>/state/went-on after the step, which
-# a step that ends the visit never reaches; the child's exit is in <dir>/exit.
+# job ending only after beta's began. With RECEIPT_VISIT_RERUN="<job>:<reason>" the visit
+# repeats that killed job; <scenario> kill-shows or kill-clean kills alpha's test job, or
+# the build, after a failed test or with none (fa-eudr). The step's commands (tool, gate
+# script or rch) are counted in <dir>/state/runs; the visit writes <dir>/state/went-on
+# after the step, which a step that ends the visit never reaches; the child's exit is in
+# <dir>/exit.
 receipt_visit() {
   local dir="$1" kind="$2" scenario="$3" store="$4" from="$5" crash_rc="$6" writer="$7"
   mkdir -p "$dir/bin" "$dir/state" "$dir/ws" "$dir/logs"
@@ -1734,6 +1754,21 @@ if [ "${FAKE_ALPHA_WAITS:-0}" = 1 ]; then
       while [ ! -f "$FAKE_STATE/beta-started" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done ;;
   esac
 fi
+# kill-shows and kill-clean: alpha's test job, or the build, is killed (exit 137) after
+# case_two failed, or with nothing failed (fa-eudr). Whether --rerun-killed already said
+# what the kill hid when the job is submitted again goes to $FAKE_STATE/notice-first.
+case "$args" in
+  *--\ --list*) ;;
+  *cargo\ check*|*-p\ alpha*)
+    if grep -q 'repeats a killed job' "$FAKE_OUT" 2>/dev/null; then : > "$FAKE_STATE/notice-first"; fi
+    case "$FAKE_SCENARIO" in
+      kill-*)
+        printf 'running 2 tests\ntest case_one ... ok\n'
+        [ "$FAKE_SCENARIO" = kill-shows ] && printf 'test case_two ... FAILED\n'
+        printf 'Remote command finished: exit=137 in 9ms\n'
+        exit 137 ;;
+    esac ;;
+esac
 case "$args" in
   *--\ --list*)
     [ "$fail" = 0 ] || { printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'; exit 101; }
@@ -1756,7 +1791,12 @@ printf 'fixture tool passed\n'
 EOF
   cat > "$dir/gate.sh" <<'EOF'
 printf 'gate\n' >> "$FAKE_STATE/runs"
-[ "$FAKE_SCENARIO" = pass ] || { printf 'FAIL fixture gate\nprobe-gate: 0 passed, 1 failed, 0 unrun\n'; exit 1; }
+# What a gate script prints when --rerun-killed repeats a killed job of its own (fa-eudr).
+[ "$FAKE_SCENARIO" != notice ] || printf '==== --rerun-killed probe-gate repeats a killed job: fixture notice\n'
+case "$FAKE_SCENARIO" in
+  pass|notice) ;;
+  *) printf 'FAIL fixture gate\nprobe-gate: 0 passed, 1 failed, 0 unrun\n'; exit 1 ;;
+esac
 printf 'probe-gate: 1 passed, 0 failed, 0 unrun\n'
 EOF
   chmod +x "$dir/bin/python3" "$dir/bin/rch" "$dir/bin/fake-tool"
@@ -1778,6 +1818,11 @@ EOF
     if [ -n "${RECEIPT_VISIT_WORKERS:-}" ]; then
       export CHECK_TEST_WORKERS="$RECEIPT_VISIT_WORKERS" FAKE_ALPHA_WAITS=1
     fi
+    # RECEIPT_VISIT_RERUN="<job>:<reason>": the visit repeats that killed job (fa-eudr).
+    if [ -n "${RECEIPT_VISIT_RERUN:-}" ]; then
+      export CHECK_RERUN_KILLED_JOB="${RECEIPT_VISIT_RERUN%%:*}" CHECK_RERUN_KILLED_REASON="${RECEIPT_VISIT_RERUN#*:}"
+    fi
+    export FAKE_OUT="$dir/stdout.log"
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
     gate_init "inner"
@@ -2124,6 +2169,116 @@ a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place() {
   gate_pass "a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place (8 cases over the 5 receipt-keeping steps; no job runs in place of a damaged receipt)"
 }
 
+# note_rerun_lines <store> <out>: the verdict note's `rerun_killed=` lines for the kills
+# that the receipts in <store> answered, made the way local_proof.sh makes them (fa-eudr).
+# The store holds `receipts/` and `logs/` itself (receipts_store_root's canonical layout).
+note_rerun_lines() {
+  local store="$1" out="$2"
+  python3 -B "$SOURCE_ROOT/scripts/test_shard_plan.py" receipt-verify-dir \
+    --receipts-root "$store" --commit 89abcdef0123456789abcdef0123456789abcdef \
+    --tree 0123456789abcdef0123456789abcdef01234567 --toolchain "rustc 1.100.0-nightly" \
+    --target-triple x86_64-unknown-linux-gnu \
+    --check-script-blob fedcba9876543210fedcba9876543210fedcba98 >"$out.verify.json"
+  [ -s "$out.verify.json" ] \
+    && python3 -B "$SOURCE_ROOT/scripts/test_shard_plan.py" note-rerun-lines --verify-json "$out.verify.json" >"$out"
+}
+
+# A job killed after one of its tests failed stays KILLED, as its exit says (fa-eudr). But
+# the step's FAIL line names that test, --rerun-killed says so before it submits the job
+# again, and the verdict note of the run that repeated it names it beside the reason. A
+# kill with no test failed names none. For a test job, with receipts and without, and for
+# a build.
+a_killed_job_names_the_failed_tests_its_log_shows() {
+  local dir="$base/eudr" reason="fixture: the worker ran out of memory"
+  local shown="its log shows failed tests: case_two" spec kind job scenario store fail_line
+  local first second again note step want_note line
+  for spec in \
+    "test|alpha|shows|FAIL test (jobs failed: none; killed: alpha (alpha — $shown); " \
+    "test|alpha|clean|FAIL test (jobs failed: none; killed: alpha; " \
+    "build|probe-build|shows|FAIL probe-build killed (exit 137 or out of disk space; $shown; repeat only via --rerun-killed probe-build " \
+    "build|probe-build|clean|FAIL probe-build killed (exit 137 or out of disk space; repeat only via --rerun-killed probe-build "; do
+    IFS='|' read -r kind job scenario fail_line <<<"$spec"
+    store="$dir/store-$kind-$scenario" first="$dir/$kind-$scenario-killed" second="$dir/$kind-$scenario-repeated"
+    receipt_visit "$first" "$kind" "kill-$scenario" "$store" 0 0 keep
+    if [ "$(cat "$first/exit")" != 1 ] || ! grep -E '^FAIL ' "$first/stdout.log" | grep -Fq "$fail_line"; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind, kill-$scenario: want exit 1 and a line holding '$fail_line'; got exit $(cat "$first/exit"); log $first/stdout.log)"
+      return 1
+    fi
+    if [ "$scenario" = clean ] && grep -Fq 'its log shows' "$first/stdout.log"; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind: a kill with no failed test named one; log $first/stdout.log)"
+      return 1
+    fi
+    step="$job"
+    [ "$kind" = test ] && step="test"
+    # A later visit without --rerun-killed runs nothing, and its FAIL line, read from the
+    # kept receipt, names what the kill's log showed.
+    again="$dir/$kind-$scenario-again"
+    receipt_visit "$again" "$kind" pass "$store" 0 0 keep
+    if [ "$(cat "$again/exit")" != 1 ] || [ -s "$again/state/runs" ] \
+      || { [ "$scenario" = shows ] && ! grep -E "^FAIL $step " "$again/stdout.log" | grep -Fq "$shown"; } \
+      || { [ "$scenario" = clean ] && grep -Fq 'its log shows' "$again/stdout.log"; }; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind, kill-$scenario: a later visit ran the job, or its FAIL line from the kept receipt does not name what the kill's log showed; log $again/stdout.log)"
+      return 1
+    fi
+    # The repeat may run only because the kept receipt is still KILLED.
+    RECEIPT_VISIT_RERUN="$job:$reason" receipt_visit "$second" "$kind" pass "$store" 0 0 keep
+    if [ "$(cat "$second/exit")" != 0 ]; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind, kill-$scenario: the repeat did not pass; exit $(cat "$second/exit"); log $second/stdout.log)"
+      return 1
+    fi
+    if [ "$scenario" = shows ]; then
+      if ! grep -Fxq "==== --rerun-killed $job repeats a killed job: $shown (a verdict note over this run names them beside the reason)" "$second/stdout.log" \
+        || [ ! -f "$second/state/notice-first" ]; then
+        gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind: --rerun-killed did not name case_two before it submitted $job again; log $second/stdout.log)"
+        return 1
+      fi
+    elif grep -Fq 'repeats a killed job' "$second/stdout.log"; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind: --rerun-killed named failed tests that its log did not show; log $second/stdout.log)"
+      return 1
+    fi
+    want_note="^rerun_killed=$step:$job old=[0-9a-f]{64} new=[0-9a-f]{64} reason=$reason\$"
+    [ "$scenario" = shows ] \
+      && want_note="^rerun_killed=$step:$job old=[0-9a-f]{64} new=[0-9a-f]{64} killed_run_showed=\\[\"case_two\"\\] reason=$reason\$"
+    note="$dir/$kind-$scenario-note.txt"
+    if ! note_rerun_lines "$store" "$note" || [ "$(wc -l <"$note" | tr -d ' ')" != 1 ] || ! grep -Eq "$want_note" "$note"; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind, kill-$scenario: the verdict note's line is not /$want_note/; see $note)"
+      return 1
+    fi
+  done
+  # Without receipts the visit's own lane names it.
+  receipt_visit "$dir/test-shows-plain" test kill-shows "" 0 0 keep
+  if [ "$(cat "$dir/test-shows-plain/exit")" != 1 ] \
+    || ! grep -E '^FAIL test ' "$dir/test-shows-plain/stdout.log" | grep -Fq "killed: alpha (alpha — $shown); "; then
+    gate_fail "a_killed_job_names_the_failed_tests_its_log_shows (a test job killed without receipts: its FAIL line does not name case_two; log $dir/test-shows-plain/stdout.log)"
+    return 1
+  fi
+  # A kill whose receipt cannot be written names it too, in the line that ends the visit.
+  for spec in "test|test (this visit: jobs failed: none; killed: alpha (alpha — $shown); " \
+    "build|probe-build killed (exit 137 or out of disk space; $shown; "; do
+    IFS='|' read -r kind fail_line <<<"$spec"
+    receipt_visit "$dir/$kind-shows-lost" "$kind" kill-shows "$dir/store-$kind-lost" 0 0 lose-fail
+    line="$(grep -E '^FAIL ' "$dir/$kind-shows-lost/stdout.log" | head -n 1)"
+    if [ "$(cat "$dir/$kind-shows-lost/exit")" != 1 ] || [[ "$line" != "FAIL $fail_line"*"KILLED receipt of "*" was not kept"* ]]; then
+      gate_fail "a_killed_job_names_the_failed_tests_its_log_shows ($kind killed with its receipt lost: want exit 1 and a FAIL line holding '$fail_line' and the loss; got exit $(cat "$dir/$kind-shows-lost/exit"), '$line'; log $dir/$kind-shows-lost/stdout.log)"
+      return 1
+    fi
+  done
+  # A gate script's own lines reach the transcript, indented under the step's verdict, so
+  # that none counts as a verdict: its failures, and the notice it prints before
+  # --rerun-killed repeats a killed job of its own (conformance-mutation's).
+  receipt_visit "$dir/gate-fails" gate fail "" 0 0 keep
+  receipt_visit "$dir/gate-notice" gate notice "" 0 0 keep
+  if [ "$(cat "$dir/gate-fails/exit")" != 1 ] || [ "$(cat "$dir/gate-notice/exit")" != 0 ] \
+    || ! grep -Fxq '    from the log: FAIL fixture gate' "$dir/gate-fails/stdout.log" \
+    || grep -q '^FAIL fixture gate' "$dir/gate-fails/stdout.log" \
+    || ! grep -Fxq '    from the log: ==== --rerun-killed probe-gate repeats a killed job: fixture notice' "$dir/gate-notice/stdout.log" \
+    || grep -q '^FAIL\|^UNRUN' "$dir/gate-notice/stdout.log"; then
+    gate_fail "a_killed_job_names_the_failed_tests_its_log_shows (a gate script's failure or notice is missing from the transcript, or counts as a verdict of its own; logs $dir/gate-fails/stdout.log and $dir/gate-notice/stdout.log)"
+    return 1
+  fi
+  gate_pass "a_killed_job_names_the_failed_tests_its_log_shows (a test job and a build killed after case_two failed, and with nothing failed: FAIL line, the FAIL line of a later visit, rerun notice before the submission, verdict note; a test job without receipts; a test job and a build whose kill was not kept; a gate script's failures and notice in the transcript)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -2144,5 +2299,6 @@ a_crashed_receipt_reader_is_unrun_and_names_its_error
 a_receipt_that_cannot_be_written_is_named_and_a_lost_fail_ends_the_visit
 a_damaged_receipt_is_unrun_and_no_job_runs_in_its_place
 a_lost_fail_stops_every_later_visit_of_the_receipts_folder
+a_killed_job_names_the_failed_tests_its_log_shows
 
 gate_verdict

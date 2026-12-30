@@ -547,6 +547,31 @@ sys.exit(0 if re.search(r"No space left on device", "\n".join(outside), re.I) el
 ' "$log"
 }
 
+# what_the_kill_hid <step> <log>: what the log of a killed job already shows wrong, as
+# "its log shows failed tests: a, b", or nothing (fa-eudr). The job stays KILLED, as its
+# exit says; but its FAIL line, --rerun-killed and the verdict note name these.
+what_the_kill_hid() {
+  python3 -B "$(job_receipts_script)" kill-shows --step "$1" --log-file "$2" \
+    || printf 'what its log shows could not be read\n'
+}
+
+# kept_kill_shows <job>: what the logs of <job>'s kept kills already show wrong, from
+# $status_json, as "its log shows failed tests: a, b", or nothing (fa-eudr).
+kept_kill_shows() {
+  python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["jobs"].get(sys.argv[2],{}).get("kill_shows",""))' "$status_json" "$1" \
+    || printf 'what the logs of its kills show could not be read\n'
+}
+
+# say_what_the_kill_hid <job>: before --rerun-killed submits <job> again, what the logs of
+# its open kills already show wrong (fa-eudr); nothing when they show nothing. A verdict
+# note over the run that repeats it names them again, beside the reason.
+say_what_the_kill_hid() {
+  local hid
+  hid="$(kept_kill_shows "$1")"
+  [ -z "$hid" ] \
+    || printf '==== --rerun-killed %s repeats a killed job: %s (a verdict note over this run names them beside the reason)\n' "$1" "$hid"
+}
+
 job_receipts_init_defaults() {
   CHECK_COMMIT_HASH="${CHECK_COMMIT_HASH:-$(git -C "${ROOT:-.}" rev-parse --verify HEAD 2>/dev/null || echo unknown)}"
   CHECK_TREE_HASH="${CHECK_TREE_HASH:-$(git -C "${ROOT:-.}" rev-parse 'HEAD^{tree}' 2>/dev/null || echo unknown)}"
@@ -900,6 +925,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         while IFS= read -r kd; do
           [ -n "$kd" ] && rerun_killed_digests+=("$kd")
         done < <(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["jobs"].get(sys.argv[2],{}).get("killed_digests",[])))' "$status_json" "$label")
+        say_what_the_kill_hid "$label"
         rerun_this=1
       elif [ "$cur_job_status" = "FAIL" ]; then
         finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -927,8 +953,10 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         [ "$r_st" = "none" ] && r_st="$started"
         [ "$r_fin" = "none" ] && r_fin="$started"
         dur=$(($(date +%s) - t0))
+        local r_hid
+        r_hid="$(kept_kill_shows "$label")"
         record_step_verdict "$label" "FAIL" "$r_st" "$r_fin" "$dur" "$log"
-        gate_fail "$label (kept FAIL/KILLED job receipt on commit ${CHECK_COMMIT_HASH:0:12}; never retried automatically); log: $log"
+        gate_fail "$label (kept FAIL/KILLED job receipt on commit ${CHECK_COMMIT_HASH:0:12}${r_hid:+; $r_hid}; never retried automatically); log: $log"
         return
       fi
     fi
@@ -942,16 +970,21 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         || gate_diag "$label: the log of its run beside the test jobs was not kept"
       finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       dur=$(($(date +%s) - t0))
+      # A kill with no receipt to carry it names here what its log already shows (fa-eudr).
+      local l_hid=""
+      case "$lane_outcome" in
+        KILLED|receipt-lost-KILLED) l_hid="$(what_the_kill_hid "$label" "$log")" ;;
+      esac
       if [ "$lane_outcome" = "UNRUN" ]; then
         record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
         gate_unrun "$label — ran beside the test jobs, but its log lacks a completion marker; log: $log"
       elif [ "${lane_outcome#receipt-lost-}" != "$lane_outcome" ]; then
         # Its log already holds the writer's error output, so nothing is appended to it.
         record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-        gate_fail "$label — ended ${lane_outcome#receipt-lost-} beside the test jobs; $(receipt_not_kept "${lane_outcome#receipt-lost-}" "$label" "$log.receipt-err" /dev/null); log: $log"
+        gate_fail "$label — ended ${lane_outcome#receipt-lost-} beside the test jobs${l_hid:+ ($l_hid)}; $(receipt_not_kept "${lane_outcome#receipt-lost-}" "$label" "$log.receipt-err" /dev/null); log: $log"
       else
         record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-        gate_fail "$label — ended $lane_outcome beside the test jobs, and no receipt of it could be read; log: $log"
+        gate_fail "$label — ended $lane_outcome beside the test jobs${l_hid:+ ($l_hid)}, and no receipt of it could be read; log: $log"
       fi
       return
     done
@@ -991,8 +1024,11 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
 
   if [ "$unsettled" -eq 1 ]; then
     if rch_finished_failure "$rc" "$log"; then
-      local unsettled_st="FAIL" u_lost=""
-      is_killed_exit_or_log "$rc" "$log" && unsettled_st="KILLED"
+      local unsettled_st="FAIL" u_lost="" u_hid=""
+      if is_killed_exit_or_log "$rc" "$log"; then
+        unsettled_st="KILLED"
+        u_hid="$(what_the_kill_hid "$label" "$log")"
+      fi
       if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
           --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
           --status "$unsettled_st" --commit "$CHECK_COMMIT_HASH" --tree "$CHECK_TREE_HASH" \
@@ -1004,7 +1040,7 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
         u_lost="; $(receipt_not_kept "$unsettled_st" "$label" "$log.receipt-err" "$log")"
       fi
       record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-      gate_fail "$label — remote command failed (exit $rc); recover the existing RCH wrapper before retrying$u_lost; log: $log"
+      gate_fail "$label — remote command failed (exit $rc)${u_hid:+; $u_hid}; recover the existing RCH wrapper before retrying$u_lost; log: $log"
     else
       record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
       gate_unrun "$label — remote completion or source release is unconfirmed; recover the existing RCH wrapper before retrying; log: $log"
@@ -1050,7 +1086,9 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     unrun_msg="$label — the rch offloader did not run the command (exit $rc: refused, no admissible worker, SSH timeout, or lost the worker before completion; retryable, not a product verdict); log: $log"
   elif is_killed_exit_or_log "$rc" "$log"; then
     step_verdict="KILLED"
-    fail_msg="$label killed (exit $rc or out of disk space; repeat only via --rerun-killed $label --reason <text>); log: $log"
+    local kill_hid
+    kill_hid="$(what_the_kill_hid "$label" "$log")"
+    fail_msg="$label killed (exit $rc or out of disk space${kill_hid:+; $kill_hid}; repeat only via --rerun-killed $label --reason <text>); log: $log"
   else
     step_verdict="FAIL"
     fail_msg="$label (exit $rc); log: $log"
@@ -1338,10 +1376,27 @@ lane_tally() {
   printf '%s\t%s\n' "$1" "$2" >>"$result"
 }
 
+# lane_kill_hid <job> <log>: what the log of the test job just killed already shows
+# wrong, as a `killed-shows` tally for the step's FAIL line (fa-eudr).
+lane_kill_hid() {
+  local hid
+  hid="$(what_the_kill_hid test "$2")"
+  [ -z "$hid" ] || lane_tally killed-shows "$1 — $hid"
+}
+
+# kill_hid_note [<entry>...]: the `killed-shows` entries of a visit as " (<entry>; <entry>)",
+# for the FAIL line after the killed jobs, or nothing when there are none (fa-eudr).
+kill_hid_note() {
+  [ "$#" -gt 0 ] || return 0
+  local joined
+  printf -v joined '%s; ' "$@"
+  printf ' (%s)' "${joined%; }"
+}
+
 # take_killed_job <job>: the job that --rerun-killed names. Puts the digests of
 # its open kills (from $status_json) into the caller's rerun_killed_digests, so
-# that a PASS can answer them. For a job in any other state it records the
-# step's failure and returns 1.
+# that a PASS can answer them, and says what their logs show wrong (fa-eudr). For
+# a job in any other state it records the step's failure and returns 1.
 take_killed_job() {
   local cur_st kd finished dur
   cur_st="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["jobs"].get(sys.argv[2],{}).get("status",""))' "$status_json" "$1" 2>/dev/null || echo "")"
@@ -1359,6 +1414,7 @@ take_killed_job() {
   while IFS= read -r kd; do
     [ -n "$kd" ] && rerun_killed_digests+=("$kd")
   done < <(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["jobs"].get(sys.argv[2],{}).get("killed_digests",[])))' "$status_json" "$1")
+  say_what_the_kill_hid "$1"
 }
 
 # order_job_log <log>: the names cargo gave its test binaries, moved in front of
@@ -1444,6 +1500,7 @@ run_test_lane() {
         if is_killed_exit_or_log "$rc" "$job_log"; then
           u_outcome="KILLED"
           lane_tally killed "$job"
+          lane_kill_hid "$job" "$job_log"
         else
           lane_tally failed "$job"
         fi
@@ -1508,6 +1565,7 @@ run_test_lane() {
       no_receipt_reason="refused"
     elif is_killed_exit_or_log "$rc" "$job_log"; then
       lane_tally killed "$job"
+      lane_kill_hid "$job" "$job_log"
       job_outcome="KILLED"
     else
       lane_tally failed "$job"
@@ -1729,6 +1787,7 @@ run_lanes() {
           refused) refused_total=$((refused_total + value)) ;;
           failed) failed+=("$value") ;;
           killed) killed+=("$value") ;;
+          killed-shows) killed_shows+=("$value") ;;
           unrun) unrun+=("$value") ;;
           stale) stale+=("$value") ;;
           recovery) recovery_job="${recovery_job:+$recovery_job }$value" ;;
@@ -1937,7 +1996,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   fi
 
   local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
-  local -a failed=() killed=() unrun=() stale=() receipt_lost=() pass_not_kept=()
+  local -a failed=() killed=() killed_shows=() unrun=() stale=() receipt_lost=() pass_not_kept=()
   local visit_log="$job_dir/visit-transcript.log"
   : >"$visit_log"
   [ -n "$builds_lane" ] && lanes+=("$builds_lane")
@@ -1962,7 +2021,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       local lost_text
       lost_text="$(printf '%s; ' "${receipt_lost[@]}")"
       record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-      gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; isolated stale: ${stale[*]:-none}; ${lost_text}${pass_note}log: $log)"
+      gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}$(kill_hid_note ${killed_shows[@]+"${killed_shows[@]}"}); isolated stale: ${stale[*]:-none}; ${lost_text}${pass_note}log: $log)"
       gate_verdict
       exit $?
     fi
@@ -1982,7 +2041,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       r_why="$(receipt_reader_stopped "$status_json" "$log")"
       if [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
         record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-        gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; isolated stale: ${stale[*]:-none}; and $r_why; log: $log)"
+        gate_fail "$label (this visit: jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}$(kill_hid_note ${killed_shows[@]+"${killed_shows[@]}"}); isolated stale: ${stale[*]:-none}; and $r_why; log: $log)"
       else
         record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
         gate_unrun "$label — this visit attempted $count of ${#run_queue[@]} queued jobs, but $r_why; log: $log"
@@ -1994,7 +2053,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
       fi
       return
     fi
-    local progress_line oldest_receipt merged_failed merged_killed merged_missing merged_passed merged_conflicts merged_errors
+    local progress_line oldest_receipt merged_failed merged_killed merged_killed_shows merged_missing merged_passed merged_conflicts merged_errors
     local rec_earliest rec_latest
     eval "$(python3 -B -c '
 import json, shlex, sys
@@ -2011,6 +2070,7 @@ vals = {
     "rec_latest": d["latest_finished"],
     "merged_failed": " ".join(d["failed_jobs"]),
     "merged_killed": " ".join(d["killed_jobs"]),
+    "merged_killed_shows": "; ".join(f"{job} — {hid}" for job, hid in sorted(d.get("killed_shows", {}).items())),
     "merged_missing": " ".join(d["missing_jobs"]),
     "merged_passed": str(d["passed_count"]),
     "merged_conflicts": "; ".join(parts),
@@ -2065,7 +2125,11 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
     fi
     if [ -n "$merged_failed" ] || [ -n "$merged_killed" ] || [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
       record_step_verdict "$label" "FAIL" "$step_st" "$step_fin" "$dur" "$log"
-      gate_fail "$label (jobs failed: ${merged_failed:-${failed[*]:-none}}; killed: ${merged_killed:-${killed[*]:-none}}; isolated stale: ${stale[*]:-none}; ${merged_conflicts:+conflicts: $merged_conflicts; }${progress_line}; ${pass_note}${admission_detail:+$admission_detail; }log: $log)"
+      # What the killed jobs' logs show: the kept kills' when the receipts name any, else
+      # this visit's (fa-eudr).
+      local kill_note="${merged_killed_shows:+ ($merged_killed_shows)}"
+      [ -n "$merged_killed" ] || kill_note="$(kill_hid_note ${killed_shows[@]+"${killed_shows[@]}"})"
+      gate_fail "$label (jobs failed: ${merged_failed:-${failed[*]:-none}}; killed: ${merged_killed:-${killed[*]:-none}}$kill_note; isolated stale: ${stale[*]:-none}; ${merged_conflicts:+conflicts: $merged_conflicts; }${progress_line}; ${pass_note}${admission_detail:+$admission_detail; }log: $log)"
       gate_diag "---- $label: failed tests"
       grep -E '^test .+ \.\.\. FAILED$' "$log" >&2 || true
     elif [ -n "$recovery_job" ] || [ -n "$tree_moved_job" ] || [ "$stopped_refusals" -eq 1 ] || [ -n "$merged_missing" ] || [ -n "$merged_errors" ]; then
@@ -2100,7 +2164,7 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as inp, open(sys.argv
   fi
     if [ "${#failed[@]}" -gt 0 ] || [ "${#killed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-    gate_fail "$label (${#failed[@]} of $count jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}; isolated tests matching no test: ${stale[*]:-none}); ${admission_detail:+$admission_detail; }log: $log"
+    gate_fail "$label (${#failed[@]} of $count jobs failed: ${failed[*]:-none}; killed: ${killed[*]:-none}$(kill_hid_note ${killed_shows[@]+"${killed_shows[@]}"}); isolated tests matching no test: ${stale[*]:-none}); ${admission_detail:+$admission_detail; }log: $log"
     gate_diag "---- $label: failed tests"
     grep -E '^test .+ \.\.\. FAILED$' "$log" >&2 || true
   elif [ "${#unrun[@]}" -gt 0 ]; then
@@ -2353,7 +2417,7 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(entries, indent=2) + "\n"
   fi
 
   local count=0 refused_total=0 recovery_job="" tree_moved_job="" stopped_refusals=0
-  local -a failed=() killed=() unrun=() stale=() receipt_lost=() pass_not_kept=()
+  local -a failed=() killed=() killed_shows=() unrun=() stale=() receipt_lost=() pass_not_kept=()
   local visit_log="$log"
   run_lanes run_list_lane "$job_dir/list-lane" "${lanes[@]}"
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -2531,6 +2595,9 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   fi
   bash "$@" >"$log" 2>&1
   local rc=$?
+  # What a repeat of a killed job named before it ran (fa-eudr) reaches the transcript
+  # too, indented, so that it counts as no verdict of its own.
+  sed -n 's/^==== --rerun-killed /    from the log: ==== --rerun-killed /p' "$log"
   local manifest_now="absent"
   if [ -f "$STEP_MANIFEST" ]; then
     chmod u+w "$STEP_MANIFEST"
@@ -2575,6 +2642,9 @@ open(sys.argv[4], "w", encoding="utf-8").write(json.dumps(out) + "\n")
     fi
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
     gate_fail "$label (exit $rc; $tally$lost); log: $log"
+    # The script's own failures, such as what a killed job's log showed (fa-eudr), in the
+    # transcript as well, indented under the step's one FAIL line.
+    sed -n 's/^FAIL /    from the log: FAIL /p' "$log"
     grep '^FAIL ' "$log" >&2 || true
     if [ -n "$lost" ]; then
       # No later visit could see this FAIL, and it would run the gate again.

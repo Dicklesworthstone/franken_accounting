@@ -2475,6 +2475,140 @@ class JobReceiptsTest(unittest.TestCase):
             self.assertIn("UNRUN conformance-mutation — a kept job receipt is damaged (1 of them; first: ", said)
             self.assertIn("start over with a new --receipts-dir", said)
 
+    def test_a_conformance_log_cut_off_after_a_wrong_result_names_it(self) -> None:
+        """fa-eudr: the whole job is killed (exit 137) inside inverted run 3, after inverted run 2
+        came back wrong. The job stays KILLED and may be repeated; but its FAIL line, the notice
+        of --rerun-killed before the job runs again, and the verdict note of the run that
+        repeated it name that run. A kill after right results names none."""
+        names = ["alpha", "beta", "gamma"]
+
+        def cut(log: bytes) -> bytes:
+            mark = b"==== inverted gamma begins\n"
+            at = log.index(mark) + len(mark)
+            return log[:at] + b"running 3 tests\ntest alpha ... ok\nRemote command finished: exit=137 in 9ms\n"
+
+        wrong = cut(_make_inversions_log(names, failing={"beta": []}))
+        right = cut(_make_inversions_log(names))
+        good = _make_inversions_log(names)
+        self.assertEqual(tsp.failures_a_kill_hid("conformance-mutation", wrong), ["inverted beta"])
+        self.assertEqual(tsp.failures_a_kill_hid("conformance-mutation", right), [])
+        # Every inverted run is meant to fail its own test: those are no failures to name.
+        self.assertIn(b"test alpha ... FAILED", right)
+        # Read as the log of a test job, the same bytes would name the FAILED line of inverted
+        # alpha, which is the result that run was meant to have.
+        self.assertEqual(tsp.failures_a_kill_hid("test", wrong), ["alpha"])
+        # Killed after its last run came back right, with no remote exit or another one: nothing
+        # to name, and no exit of the job's own is read from such a log.
+        unfinished = good.replace(b"Remote command finished: exit=0 in 9ms\n", b"")
+        self.assertNotIn(b"Remote command finished", unfinished)
+        self.assertEqual(tsp.failures_a_kill_hid("conformance-mutation", unfinished), [])
+        self.assertEqual(
+            tsp.failures_a_kill_hid("conformance-mutation", unfinished + b"Remote command finished: exit=137 in 9ms\n"),
+            [],
+        )
+        with tempfile.TemporaryDirectory(prefix="fa-eudr-step-") as td:
+            base = Path(td)
+            repo, answers, said_file = base / "repo", base / "answers", base / "said.log"
+            for rel in ("conformance_mutation.sh", "test_shard_plan.py", "lib/gate_verdict.sh", "crate_verdicts.py"):
+                (repo / "scripts" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / "scripts" / rel).write_bytes((ROOT / "scripts" / rel).read_bytes())
+            (repo / "crates/fa-conformance/tests").mkdir(parents=True)
+            (repo / "crates/fa-conformance/tests/substrate.rs").write_text("// read by the stand-in only\n")
+            for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *command],
+                    cwd=repo, check=True, capture_output=True,
+                )
+            tree = subprocess.run(
+                ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            (base / "bin").mkdir()
+            rch = base / "bin/rch"
+            # Whether the notice was in the transcript when the job was submitted again.
+            rch.write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{base}/calls"\n'
+                f'grep -q "repeats a killed job" "{said_file}" && echo yes >> "{base}/notice-first"\n'
+                f'cat "{answers}/log"; exit "$(cat "{answers}/exit")"\n'
+            )
+            rch.chmod(0o755)
+            answers.mkdir()
+            repeat = {"CHECK_RERUN_KILLED_JOB": "inversions", "CHECK_RERUN_KILLED_REASON": "the worker ran out of memory"}
+
+            def visit(store: str, log: bytes, exit_code: int, want: int, **env: str) -> str:
+                (answers / "log").write_bytes(log)
+                (answers / "exit").write_text(str(exit_code))
+                for name in ("calls", "notice-first"):
+                    (base / name).write_text("")
+                with said_file.open("w", encoding="utf-8") as said:
+                    done = subprocess.run(
+                        ["bash", str(repo / "scripts/conformance_mutation.sh")],
+                        cwd=repo, stdout=said, stderr=subprocess.PIPE, text=True,
+                        env=dict(
+                            {k: v for k, v in os.environ.items() if not k.startswith(("CHECK_", "RCH_"))},
+                            PATH=f"{base / 'bin'}:{os.environ['PATH']}", CHECK_JOB_RECEIPTS_DIR=str(base / store),
+                            CHECK_TOOLCHAIN=self.TOOLCHAIN, CHECK_TARGET_TRIPLE=self.TRIPLE,
+                            CHECK_SCRIPT_BLOB=self.CHECK_BLOB, **env,
+                        ),
+                    )
+                text = said_file.read_text(encoding="utf-8")
+                self.assertEqual(done.returncode, want, text + done.stderr)
+                self.assertEqual(len((base / "calls").read_text().splitlines()), 1, text)
+                return text
+
+            def note_lines(store: str) -> list[str]:
+                verified = base / f"verified-{store}.json"
+                with verified.open("w", encoding="utf-8") as out:
+                    subprocess.run(
+                        [sys.executable, "-B", str(ROOT / "scripts/test_shard_plan.py"), "receipt-verify-dir",
+                         "--receipts-root", str(tsp.receipts_store_root(base / store, tree)), "--tree", tree,
+                         "--toolchain", self.TOOLCHAIN, "--target-triple", self.TRIPLE,
+                         "--check-script-blob", self.CHECK_BLOB],
+                        stdout=out, check=False,
+                    )
+                return subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "scripts/test_shard_plan.py"), "note-rerun-lines",
+                     "--verify-json", str(verified)],
+                    capture_output=True, text=True, check=True,
+                ).stdout.splitlines()
+
+            hex64 = "[0-9a-f]{64}"
+            said = visit("w", wrong, 137, 1)
+            self.assertRegex(
+                said,
+                r"(?m)^FAIL conformance-mutation — stopped \(exit 137\) or out of disk space; its log shows a "
+                r"wrong result in inverted beta; repeat only via --rerun-killed inversions",
+            )
+            said = visit("w", good, 0, 0, **repeat)
+            self.assertIn(
+                "==== --rerun-killed inversions repeats a killed job: its log shows a wrong result in inverted "
+                "beta (a verdict note over this run names them beside the reason)\n",
+                said,
+            )
+            self.assertEqual((base / "notice-first").read_text(), "yes\n")
+            [line] = note_lines("w")
+            self.assertRegex(
+                line,
+                rf"^rerun_killed=conformance-mutation:inversions old={hex64} new={hex64} "
+                r'killed_run_showed=\["inverted beta"\] reason=the worker ran out of memory$',
+            )
+
+            # The control: killed after right results, it names nothing, now or later.
+            said = visit("r", right, 137, 1)
+            self.assertRegex(
+                said,
+                r"(?m)^FAIL conformance-mutation — stopped \(exit 137\) or out of disk space; repeat only via",
+            )
+            self.assertNotIn("its log shows", said)
+            said = visit("r", good, 0, 0, **repeat)
+            self.assertNotIn("repeats a killed job", said)
+            [line] = note_lines("r")
+            self.assertRegex(
+                line,
+                rf"^rerun_killed=conformance-mutation:inversions old={hex64} new={hex64} "
+                r"reason=the worker ran out of memory$",
+            )
+
     def test_a_run_over_several_visits_agrees_with_a_cold_run_job_by_job(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg52-spells-") as td:
             base = Path(td)

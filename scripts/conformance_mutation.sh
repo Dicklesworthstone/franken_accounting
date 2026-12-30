@@ -224,6 +224,14 @@ print("\n".join(job.get("killed_digests", []) if job.get("status") == "KILLED" e
       gate_verdict
       exit $?
     fi
+    # Before the job runs again: what the logs of its kills already show wrong (fa-eudr).
+    hid="$(python3 -B -c '
+import json, sys
+job = json.load(open(sys.argv[1], encoding="utf-8"))["jobs"].get(sys.argv[2], {})
+print(job.get("kill_shows", ""))
+' "$LOG_DIR/status.json" "$cm_label")" || hid="what the logs of its kills show could not be read"
+    [ -z "$hid" ] \
+      || printf '==== --rerun-killed %s repeats a killed job: %s (a verdict note over this run names them beside the reason)\n' "$cm_label" "$hid"
     while IFS= read -r digest; do
       repeated+=(--repeats-killed "$digest")
     done <<<"$kills"

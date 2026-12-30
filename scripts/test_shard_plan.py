@@ -1252,7 +1252,7 @@ def order_test_log(text: str) -> tuple[str, list[str], list[str]]:
     return "".join(ordered), unmatched, silent
 
 
-def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
+def judge_inversions(plain: str, *, cut_off: bool = False) -> list[tuple[str, str, str]]:
     """Judge the log of scripts/lib/invert_each_test.sh: (verdict, test, why) per run.
 
     A test counts only if the suite passes as it is and, with this one test inverted,
@@ -1261,10 +1261,14 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
     KILLED is a run that SIGKILL ended (exit 137), for want of memory say, with nothing wrong
     up to there; no verdict beside it is then FAIL. A log that does not hold every run
     from beginning to end is UNRUN. The step passes only if every verdict is PASS.
+
+    With cut_off, the log is one that the kill of the whole job ended (fa-eudr): the runs it
+    holds from beginning to end are judged, and the run it ends in, and every run after
+    that, get no verdict. So a wrong result from before the kill can be named.
     """
     whole = "conformance-mutation"
     exits = REMOTE_EXIT_ANY_RE.findall(plain)
-    if len(exits) != 1:
+    if len(exits) != 1 and not cut_off:
         return [("UNRUN", whole, "the log shows no single remote completion")]
     runs: list[tuple[str, int, list[str]]] = []
     current: tuple[str, list[str]] | None = None
@@ -1282,7 +1286,7 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
             current = None
         else:
             return [("UNRUN", whole, f"the marks do not pair up at `{line}`")]
-    if current is not None or not runs or runs[0][0] != "list":
+    if (current is not None and not cut_off) or not runs or runs[0][0] != "list":
         return [("UNRUN", whole, "the marked runs are missing or cut off")]
 
     _, list_exit, listed = runs[0]
@@ -1328,7 +1332,10 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
     if why is not None:
         return [("FAIL", "baseline", f"the suite is not green as it is: {why}")]
     verdicts = [("PASS", "baseline", f"all {len(names)} compiled tests passed")]
-    if [what for what, _, _ in runs[2:]] != [f"inverted {name}" for name in names]:
+    expected_runs = [f"inverted {name}" for name in names]
+    if cut_off:
+        expected_runs = expected_runs[: len(runs) - 2]
+    if [what for what, _, _ in runs[2:]] != expected_runs:
         return [*verdicts, ("UNRUN", whole, "the inverted runs are not one per listed test")]
     for name, (_, run_exit, lines) in zip(names, runs[2:]):
         if killed(run_exit, lines, [name]):
@@ -1344,9 +1351,44 @@ def judge_inversions(plain: str) -> list[tuple[str, str, str]]:
     # has no result.
     if any(verdict == "FAIL" for verdict, _, _ in verdicts):
         verdicts = [("UNRUN" if verdict == "KILLED" else verdict, name, why) for verdict, name, why in verdicts]
-    if exits != ["0"] and all(verdict == "PASS" for verdict, _, _ in verdicts):
+    # A cut-off log has no single exit of its own to judge: the kill ended it.
+    if not cut_off and exits != ["0"] and all(verdict == "PASS" for verdict, _, _ in verdicts):
         verdicts.append(("UNRUN", whole, f"every run is as expected, but the job ended with exit {exits[0]}"))
     return verdicts
+
+
+FAILED_TEST_RE = re.compile(r"^test (.+?)(?: - should panic)? \.\.\. FAILED$", re.M)
+
+
+def failures_a_kill_hid(step: str, log_bytes: bytes) -> list[str]:
+    """What the log of a killed job already shows wrong (fa-eudr).
+
+    A job killed after one of its tests failed stays KILLED: its exit decides that, since a
+    stricter rule could turn a worker's time limit or a full disk into a lasting FAIL on a
+    good commit. But what its log shows is named in the kill's FAIL line, by --rerun-killed
+    before it submits the job again, and in the verdict note of the run that repeated it.
+    For a test job these are the tests its log shows FAILED, in their order. For
+    conformance-mutation, where each inverted run is meant to fail its one test, they are
+    the runs the log holds in full whose result was wrong: `baseline`, or `inverted <test>`.
+    """
+    text = log_bytes.decode("utf-8", errors="replace").replace("\r", "")
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    if step == "conformance-mutation":
+        return [
+            name if name == "baseline" else f"inverted {name}"
+            for verdict, name, _ in judge_inversions(plain, cut_off=True)
+            if verdict == "FAIL"
+        ]
+    return list(dict.fromkeys(FAILED_TEST_RE.findall(plain)))
+
+
+def what_a_kill_hid(step: str, shown: list[str]) -> str:
+    """failures_a_kill_hid's list in words, or "" when it is empty."""
+    if not shown:
+        return ""
+    if step == "conformance-mutation":
+        return f"its log shows a wrong result in {', '.join(shown)}"
+    return f"its log shows failed tests: {', '.join(shown)}"
 
 
 def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[str, Any]:
@@ -2100,6 +2142,8 @@ def merge_job_receipts(
     passed_jobs: list[str] = []
     failed_jobs: list[str] = []
     killed_jobs: list[str] = []
+    # Of each job still KILLED, what its kills' logs already show wrong, in words (fa-eudr).
+    killed_shows: dict[str, str] = {}
     missing_jobs: list[str] = []
     stale_jobs: list[str] = []
     conflicting_jobs: dict[str, dict[str, Any]] = {}
@@ -2199,10 +2243,19 @@ def merge_job_receipts(
             killed_jobs.append(label)
             all_started_times.append(chosen_rec["started"])
             all_finished_times.append(chosen_rec["finished"])
+            kill_shows = what_a_kill_hid(
+                step,
+                list(dict.fromkeys(
+                    name for _, k_log in unrepeated_killeds for name in failures_a_kill_hid(step, k_log)
+                )),
+            )
+            if kill_shows:
+                killed_shows[label] = kill_shows
             job_states[label] = {
                 "status": "KILLED",
                 "receipt_digest": chosen_rec["receipt_digest"],
                 "killed_digests": [k_rec["receipt_digest"] for k_rec, _ in unrepeated_killeds],
+                "kill_shows": kill_shows,
                 "log_digest": chosen_rec["log_digest"],
                 "worker": chosen_rec["worker"],
                 "started": chosen_rec["started"],
@@ -2333,6 +2386,7 @@ def merge_job_receipts(
         "passed_jobs": passed_jobs,
         "failed_jobs": failed_jobs,
         "killed_jobs": killed_jobs,
+        "killed_shows": killed_shows,
         "missing_jobs": missing_jobs,
         "stale_jobs": stale_jobs,
         "conflicting_jobs": conflicting_jobs,
@@ -2470,7 +2524,9 @@ def cmd_judge_inversions(args: argparse.Namespace) -> int:
     facts = recompute_log_facts(log_bytes, step=whole, job_label="")
     verdicts = facts["inversions"]
     if is_killed_run(args.exit_code, log_bytes):
-        verdicts = [("KILLED", whole, f"stopped (exit {args.exit_code}) or out of disk space")]
+        why = f"stopped (exit {args.exit_code}) or out of disk space"
+        hid = what_a_kill_hid(whole, failures_a_kill_hid(whole, log_bytes))
+        verdicts = [("KILLED", whole, f"{why}; {hid}" if hid else why)]
     elif facts["remote_exits"] and facts["remote_exits"] != [args.exit_code]:
         why = f"the command ended with exit {args.exit_code}, the remote one with {facts['remote_exits']}"
         verdicts = [("UNRUN", whole, why)]
@@ -2480,6 +2536,30 @@ def cmd_judge_inversions(args: argparse.Namespace) -> int:
         ]
     for verdict in verdicts:
         print(*verdict, sep="\t")
+    return 0
+
+
+def cmd_kill_shows(args: argparse.Namespace) -> int:
+    """Print what the log of a killed job already shows wrong, in words, or nothing (fa-eudr)."""
+    print(what_a_kill_hid(args.step, failures_a_kill_hid(args.step, Path(args.log_file).read_bytes())))
+    return 0
+
+
+def cmd_note_rerun_lines(args: argparse.Namespace) -> int:
+    """Print a `rerun_killed=` verdict-note line for each kill that a named repeat answered.
+
+    What the killed run's log showed stands beside the reason (fa-eudr), which comes last
+    because it is free text.
+    """
+    verified = json.loads(Path(args.verify_json).read_text(encoding="utf-8"))
+    for item in verified.get("repeated_killed", []):
+        showed = item.get("killed_run_showed") or []
+        print(
+            f"rerun_killed={item['step']}:{item['job_label']} old={item['killed_receipt']} "
+            f"new={item['pass_receipt']}"
+            + (f" killed_run_showed={json.dumps(showed, separators=(',', ':'))}" if showed else "")
+            + f" reason={item['reason']}"
+        )
     return 0
 
 
@@ -2686,6 +2766,9 @@ def cmd_receipt_verify_dir(args: argparse.Namespace) -> int:
                     f"job `{job_label}` ({step_name}): KILLED receipt {k_dig[:12]} has no named repeat PASS receipt"
                 )
             else:
+                # What the killed run's log showed, named beside the reason (fa-eudr). A log
+                # that is not kept is an error of its own above, and shows nothing here.
+                k_log = logs_dir / f"{k_rec['log_digest']}.log"
                 repeated_killed.append(
                     {
                         "step": step_name,
@@ -2693,6 +2776,9 @@ def cmd_receipt_verify_dir(args: argparse.Namespace) -> int:
                         "killed_receipt": k_dig,
                         "pass_receipt": repeater["receipt_digest"],
                         "reason": repeater["rerun_reason"],
+                        "killed_run_showed": (
+                            failures_a_kill_hid(step_name, k_log.read_bytes()) if k_log.is_file() else []
+                        ),
                     }
                 )
     for key, p_list in sorted(pass_by_key.items()):
@@ -2784,6 +2870,13 @@ def main(argv: list[str] | None = None) -> int:
     p_ji.add_argument("--log", required=True)
     p_ji.add_argument("--exit-code", type=int, required=True)
 
+    p_ks = sub.add_parser("kill-shows", help="What the log of a killed job already shows wrong")
+    p_ks.add_argument("--step", required=True)
+    p_ks.add_argument("--log-file", required=True)
+
+    p_nr = sub.add_parser("note-rerun-lines", help="The verdict note's lines for repeated kills")
+    p_nr.add_argument("--verify-json", required=True)
+
     p_rk = sub.add_parser("receipt-killed", help="Whether a job of this label was killed")
     p_rk.add_argument("--store-dir", required=True)
     p_rk.add_argument("--tree", required=True)
@@ -2838,6 +2931,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_order_log(args)
     if args.cmd == "judge-inversions":
         return cmd_judge_inversions(args)
+    if args.cmd == "kill-shows":
+        return cmd_kill_shows(args)
+    if args.cmd == "note-rerun-lines":
+        return cmd_note_rerun_lines(args)
     if args.cmd == "receipt-killed":
         return cmd_receipt_killed(args)
     if args.cmd == "receipt-status":

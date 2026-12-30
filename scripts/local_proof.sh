@@ -299,11 +299,9 @@ if [ -n "$receipts_dir" ] && [ -d "$receipts_dir" ]; then
     if [ -s "$rv_json" ]; then
       rv_oldest="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("oldest_pass_receipt","none"))' "$rv_json" 2>/dev/null || echo none)"
       [ "$rv_oldest" != "none" ] && oldest_receipt="$rv_oldest"
-      python3 -B -c '
-import json, sys
-for item in json.load(open(sys.argv[1])).get("repeated_killed", []):
-    print(f"rerun_killed={item[\"step\"]}:{item[\"job_label\"]} old={item[\"killed_receipt\"]} new={item[\"pass_receipt\"]} reason={item[\"reason\"]}")
-' "$rv_json" >> "$output/tools.txt" 2>/dev/null || true
+      # One line per answered kill, naming what the killed run's log showed (fa-eudr).
+      python3 -B "$root/scripts/test_shard_plan.py" note-rerun-lines --verify-json "$rv_json" \
+        >> "$output/tools.txt" || true
     fi
   fi
 fi
