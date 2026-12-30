@@ -1092,6 +1092,88 @@ fn verifying_many_initialized_periods_scans_the_current_projection_once() {
     assert_eq!(work, fa_registers::ProjectionReadWork::default());
 }
 
+#[test]
+fn verifying_entities_of_many_periods_reads_the_journal_once() {
+    use fa_journal::op_witness;
+    use fa_registers::{EntityVerification, verify_entities, verify_entities_each};
+
+    let mut h = harness();
+    let april = h.open_april();
+    h.post_rent(1_000, b"entities-march-1");
+    h.post_rent(5, b"entities-march-2");
+    let before_april = h.db.frontier().unwrap();
+    let mut entry = h.proposal(h.expense_legs(300), b"entities-april", EntryClass::ORIGINAL);
+    entry.effective_date = DateDay::from_ymd(2026, 4, 15).unwrap();
+    h.commit(entry);
+    let periods: Vec<String> = h
+        .book
+        .calendar
+        .periods_for_year(2026)
+        .unwrap()
+        .into_iter()
+        .filter(|period| period.kind == PeriodKind::Normal)
+        .map(|period| period.code)
+        .collect();
+    assert_eq!(periods.len(), 12);
+    let selected: Vec<&str> = periods.iter().map(String::as_str).collect();
+    let ctx = h.ctx();
+    let query = ctx.query();
+    for (known_at, in_april) in [(None, 1), (Some(before_april), 0)] {
+        let mut alone = Vec::new();
+        for period in &selected {
+            let census = op_witness::begin();
+            let verified = verify_entities(&h.db, &h.book, period, known_at).unwrap();
+            let work = census.finish();
+            assert_eq!(work.vertex_scans, 1, "{period}: {work:?}");
+            assert!(verified.is_green(), "{verified:?}");
+            let expected = if *period == h.march {
+                2
+            } else if *period == april {
+                in_april
+            } else {
+                0
+            };
+            assert_eq!(verified.entries_checked, expected, "{verified:?}");
+            alone.push(verified);
+        }
+        for count in [1, 4, selected.len()] {
+            let census = op_witness::begin();
+            let results =
+                verify_entities_each(&h.db, &query, &h.book, &selected[..count], known_at);
+            let work = census.finish();
+            let together: Vec<EntityVerification> =
+                results.into_iter().map(Result::unwrap).collect();
+            assert_eq!(together, alone[..count]);
+            assert_eq!(work.vertex_scans, 1, "periods={count}: {work:?}");
+            // The rent and the cash account, however many legs name them.
+            let accounts = if count == 1 { 0 } else { 2 };
+            assert_eq!(work.point_reads, accounts, "periods={count}: {work:?}");
+        }
+    }
+    // A period the book does not declare ends the results with the error
+    // verifying it alone gives; the periods after it are not verified.
+    let stopped = verify_entities_each(
+        &h.db,
+        &query,
+        &h.book,
+        &[&h.march, "FY2099-P01", &april],
+        None,
+    );
+    assert_eq!(stopped.len(), 2);
+    assert_eq!(
+        stopped[0].as_ref().unwrap(),
+        &verify_entities(&h.db, &h.book, &h.march, None).unwrap()
+    );
+    assert_eq!(
+        format!("{:?}", stopped[1].as_ref().unwrap_err()),
+        format!(
+            "{:?}",
+            verify_entities(&h.db, &h.book, "FY2099-P01", None).unwrap_err()
+        )
+    );
+    assert!(verify_entities_each(&h.db, &query, &h.book, &[], None).is_empty());
+}
+
 /// A book whose March cache is stale, whose April cache has one rewritten
 /// cell and whose third period was never materialized; `entangled` also
 /// links a March register to April, so both periods would write it.

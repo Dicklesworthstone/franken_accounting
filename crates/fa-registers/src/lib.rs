@@ -61,7 +61,7 @@ pub use entity::{
     EntityActivity, EntityBalance, EntityCell, EntityCellKey, EntityFold, EntityStock,
     EntityVerification, RegisterEquals, check_register_equals, closing_balance,
     fold_period_by_entity, period_activity_by_entity, period_last_day, register_equals,
-    stock_by_entity, verify_entities,
+    stock_by_entity, verify_entities, verify_entities_each,
 };
 pub use explain::{BalanceExplanation, explain_balance, explain_balance_with_context};
 pub use fx::functional_maintainer;

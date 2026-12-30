@@ -81,6 +81,23 @@ impl Book {
         ))
     }
 
+    /// [`Book::verify_entities`] for each period, in order, reading the
+    /// journal once for all of them; the results stop after the first
+    /// error, as a loop over the periods stops (Doctrine 8).
+    pub fn verify_entities_each(
+        &self,
+        capability: &fa_policy::Capability,
+        period_codes: &[&str],
+    ) -> Outcome<Vec<Result<fa_registers::EntityVerification, BookError>>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_entities_each(&scope.purposes, period_codes))?,
+        ))
+    }
+
     /// Incrementally maintain native posted/pending period registers from
     /// committed Entry payloads. Cells and the consumed cursor publish in
     /// one commit. A retired delta cursor rebuilds from the journal; detected

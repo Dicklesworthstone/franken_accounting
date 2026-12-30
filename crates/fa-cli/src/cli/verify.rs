@@ -754,8 +754,12 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             out.effective(periods_selector(&periods));
             let mut details = Vec::new();
             let mut findings = Vec::new();
-            for p in &periods {
-                let v = book.verify_entities(&capability, p)??;
+            let codes: Vec<&str> = periods.iter().map(String::as_str).collect();
+            for (p, v) in periods
+                .iter()
+                .zip(book.verify_entities_each(&capability, &codes)??)
+            {
+                let v = v?;
                 findings.extend(v.findings.iter().map(|f| format!("{p}: {f}")));
                 details.push(obj(vec![
                     ("period", s(p)),

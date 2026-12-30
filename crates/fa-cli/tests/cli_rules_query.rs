@@ -4444,6 +4444,21 @@ fn verify_entities_proves_each_legal_entitys_register_by_refold() -> std::io::Re
     assert!(arr(check, "findings").is_empty(), "{out}");
     assert_eq!(text(check, "fold_digest").len(), 64, "{out}");
 
+    // The whole year in one call says of March what March alone said, and of
+    // every other period that it holds no entry.
+    let (code, out, _) = run(&["verify", "entities", "--fiscal-year", "2026"]);
+    assert_eq!(code, 0, "{out}");
+    let year = arr(&doc(&out), "periods").to_vec();
+    assert!(year.len() >= 12, "{out}");
+    for period in &year {
+        if text(period, "period") == "FY2026-P03" {
+            assert_eq!(period, check, "{out}");
+        } else {
+            assert_eq!(int(period, "entries_checked"), Some(0), "{out}");
+            assert_eq!(period.get("green"), Some(&Json::Bool(true)), "{out}");
+        }
+    }
+
     // An unknown period is refused, not an empty green.
     let (code, out, _) = run(&["verify", "entities", "--period", "FY2099-P01"]);
     assert_eq!(code, 7, "{out}");

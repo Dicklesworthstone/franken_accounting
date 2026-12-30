@@ -1347,6 +1347,23 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// [`AsyncBook::verify_entities`] for each of `periods`, in order, from
+    /// one read of the journal; the results stop after the first error.
+    pub fn verify_entities_each(
+        &self,
+        cx: &PurposeContexts,
+        periods: &[&str],
+    ) -> Result<Vec<Result<fa_registers::EntityVerification, BookError>>, BookError> {
+        self.query(cx, |db, book| {
+            Ok(
+                fa_registers::verify_entities_each(db, &cx.query(), book, periods, None)
+                    .into_iter()
+                    .map(|result| result.map_err(BookError::from))
+                    .collect(),
+            )
+        })
+    }
+
     pub async fn advance_registers(
         &mut self,
         cx: &PurposeContexts,

@@ -2250,6 +2250,13 @@ fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
         "FA-REF-011"
     );
     assert_eq!(
+        book.verify_entities_each(&no_read_cap, &["FY2026-P03"])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
         book.read_event(&no_read_cap, event_vid, None)
             .unwrap()
             .unwrap_err()
@@ -2344,6 +2351,13 @@ fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
     );
     assert_eq!(
         book.verify_entities(&scoped_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_entities_each(&scoped_cap, &["FY2026-P03"])
             .unwrap()
             .unwrap_err()
             .code,

@@ -29,11 +29,12 @@ use fa_money::{Amount, Side, UnitId};
 use fa_time::DateDay;
 use fgdb::Database;
 use fgdb_crypto::Hasher;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::{CommitSeq, QueryCx, VId};
 
 use crate::{
-    RegisterCapacity, RegisterError, capacity_add, contribution_seq, entries_at, entry_period,
-    fold_period_at, migration_activations, period_at, resolutions, resolve_known_at,
+    EntryReadCount, Fold, PeriodFolds, PeriodOf, RegisterCapacity, RegisterError, capacity_add,
+    contribution_seq, entries_at, entries_at_counted_with_context, entry_period, fold_period_at,
+    folds_at, migration_activations, period_at, report_checkpoint, resolutions, resolve_known_at,
 };
 
 pub const ENTITY_FOLD_DIGEST_DOMAIN: &[u8] = b"fa:register-entity-fold:v1";
@@ -235,6 +236,147 @@ pub(crate) fn book_spec<V: asupersync::fs::Vfs + Clone>(
         .ok_or_else(|| KernelError::Corrupt("no book spec on the root".into()))?)
 }
 
+/// The journal as known at one sequence, read and decoded once for every
+/// period folded from it.
+struct EntityJournal {
+    known_at: CommitSeq,
+    spec: BookSpec,
+    entries: Vec<(VId, Entry, CommitSeq)>,
+    resolved: BTreeMap<VId, CommitSeq>,
+    activated: BTreeMap<VId, CommitSeq>,
+    /// The places in `entries` of those with legs, by the period they belong
+    /// to, in journal order.
+    by_period: BTreeMap<String, Vec<usize>>,
+}
+
+impl EntityJournal {
+    fn read<V: asupersync::fs::Vfs + Clone>(
+        db: &Database<V>,
+        cx: Option<&QueryCx>,
+        book: &BookContext,
+        known_at: CommitSeq,
+    ) -> Result<Self, RegisterError> {
+        let spec = book_spec(db, known_at)?;
+        let entries = entries_at_counted_with_context(
+            db,
+            cx,
+            book,
+            known_at,
+            &mut EntryReadCount::default(),
+        )?;
+        Self::of(book, spec, entries, known_at)
+    }
+
+    /// `entries`, all those of the snapshot at `known_at`, by period.
+    fn of(
+        book: &BookContext,
+        spec: BookSpec,
+        entries: Vec<(VId, Entry, CommitSeq)>,
+        known_at: CommitSeq,
+    ) -> Result<Self, RegisterError> {
+        let resolved = resolutions(&entries)?;
+        let activated = migration_activations(&entries)?;
+        let mut period_of = PeriodOf::new(book);
+        let mut by_period: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (place, (_, entry, _)) in entries.iter().enumerate() {
+            if entry.proposal.legs.is_empty() {
+                continue;
+            }
+            let period = period_of.period(entry)?;
+            if let Some(places) = by_period.get_mut(period) {
+                places.push(place);
+            } else {
+                by_period.insert(period.to_string(), vec![place]);
+            }
+        }
+        Ok(Self {
+            known_at,
+            spec,
+            entries,
+            resolved,
+            activated,
+            by_period,
+        })
+    }
+
+    /// The entries with legs that belong to `period_code`, in journal order.
+    fn entries_of(&self, period_code: &str) -> impl Iterator<Item = &(VId, Entry, CommitSeq)> {
+        self.by_period
+            .get(period_code)
+            .into_iter()
+            .flatten()
+            .filter_map(move |place| self.entries.get(*place))
+    }
+
+    fn fold(&self, period_code: &str) -> Result<EntityFold, RegisterError> {
+        let mut cells: BTreeMap<EntityCellKey, EntityCell> = BTreeMap::new();
+        let mut pending: BTreeMap<EntityCellKey, EntityCell> = BTreeMap::new();
+        let mut watermark: Option<CommitSeq> = None;
+        let mut posted_legs_digest = [0u8; 32];
+        let mut pending_holds = BTreeMap::new();
+        for (vid, entry, created_at) in self.entries_of(period_code) {
+            let contribution = contribution_seq(entry, *created_at, &self.activated)?;
+            watermark = Some(watermark.map_or(contribution, |w| w.max(contribution)));
+            if entry.proposal.class == EntryClass::PENDING {
+                if let Some(release) = self.resolved.get(vid) {
+                    watermark = Some(watermark.map_or(*release, |w| w.max(*release)));
+                } else {
+                    add_entry(
+                        &mut pending,
+                        &self.spec,
+                        entry,
+                        period_code,
+                        (*vid, *created_at),
+                        self.known_at,
+                    )?;
+                    let hold_digest = fold_entity_entry_contributions(
+                        [0u8; 32],
+                        &self.spec,
+                        *created_at,
+                        *vid,
+                        entry,
+                    )?;
+                    pending_holds.insert((*created_at, *vid), hold_digest);
+                }
+            } else {
+                add_entry(
+                    &mut cells,
+                    &self.spec,
+                    entry,
+                    period_code,
+                    (*vid, *created_at),
+                    self.known_at,
+                )?;
+                posted_legs_digest = fold_entity_entry_contributions(
+                    posted_legs_digest,
+                    &self.spec,
+                    *created_at,
+                    *vid,
+                    entry,
+                )?;
+            }
+        }
+        let cells: Vec<EntityCell> = cells.into_values().collect();
+        let pending: Vec<EntityCell> = pending.into_values().collect();
+        let fold_digest = digest_of(
+            period_code,
+            &cells,
+            &pending,
+            watermark,
+            posted_legs_digest,
+            &pending_holds,
+        )?;
+        Ok(EntityFold {
+            period: period_code.to_string(),
+            known_at: self.known_at,
+            cells,
+            pending,
+            watermark,
+            fold_digest,
+        })
+    }
+}
+
 /// The per-entity fold of `period_code` at `known_at` (head when `None`):
 /// posted legs and unresolved holds, keyed `(account, unit, period,
 /// entity)`, with the same watermark rule as the plain fold.
@@ -246,73 +388,7 @@ pub fn fold_period_by_entity<V: asupersync::fs::Vfs + Clone>(
 ) -> Result<EntityFold, RegisterError> {
     let seq = resolve_known_at(db, known_at)?;
     period_at(db, book, period_code, seq)?;
-    let spec = book_spec(db, seq)?;
-    let mut cells: BTreeMap<EntityCellKey, EntityCell> = BTreeMap::new();
-    let mut pending: BTreeMap<EntityCellKey, EntityCell> = BTreeMap::new();
-    let mut watermark: Option<CommitSeq> = None;
-    let mut posted_legs_digest = [0u8; 32];
-    let mut pending_holds = BTreeMap::new();
-    let entries = entries_at(db, book, seq)?;
-    let resolved = resolutions(&entries)?;
-    let activated = migration_activations(&entries)?;
-    for (vid, entry, created_at) in &entries {
-        if entry.proposal.legs.is_empty() || entry_period(book, entry)? != period_code {
-            continue;
-        }
-        let contribution = contribution_seq(entry, *created_at, &activated)?;
-        watermark = Some(watermark.map_or(contribution, |w| w.max(contribution)));
-        if entry.proposal.class == EntryClass::PENDING {
-            if let Some(release) = resolved.get(vid) {
-                watermark = Some(watermark.map_or(*release, |w| w.max(*release)));
-            } else {
-                add_entry(
-                    &mut pending,
-                    &spec,
-                    entry,
-                    period_code,
-                    (*vid, *created_at),
-                    seq,
-                )?;
-                let hold_digest =
-                    fold_entity_entry_contributions([0u8; 32], &spec, *created_at, *vid, entry)?;
-                pending_holds.insert((*created_at, *vid), hold_digest);
-            }
-        } else {
-            add_entry(
-                &mut cells,
-                &spec,
-                entry,
-                period_code,
-                (*vid, *created_at),
-                seq,
-            )?;
-            posted_legs_digest = fold_entity_entry_contributions(
-                posted_legs_digest,
-                &spec,
-                *created_at,
-                *vid,
-                entry,
-            )?;
-        }
-    }
-    let cells: Vec<EntityCell> = cells.into_values().collect();
-    let pending: Vec<EntityCell> = pending.into_values().collect();
-    let fold_digest = digest_of(
-        period_code,
-        &cells,
-        &pending,
-        watermark,
-        posted_legs_digest,
-        &pending_holds,
-    )?;
-    Ok(EntityFold {
-        period: period_code.to_string(),
-        known_at: seq,
-        cells,
-        pending,
-        watermark,
-        fold_digest,
-    })
+    EntityJournal::read(db, None, book, seq)?.fold(period_code)
 }
 
 /// One posted cell by legal entity: the debits and credits of the legs a
@@ -540,9 +616,118 @@ pub fn verify_entities<V: asupersync::fs::Vfs + Clone>(
     period_code: &str,
     known_at: Option<CommitSeq>,
 ) -> Result<EntityVerification, RegisterError> {
-    let by_entity = fold_period_by_entity(db, book, period_code, known_at)?;
-    let plain = fold_period_at(db, book, period_code, Some(by_entity.known_at))?;
-    let spec = book_spec(db, by_entity.known_at)?;
+    EntityReads::new(db, None, book, &[period_code], known_at).verify(period_code)
+}
+
+/// [`verify_entities`] for each of `periods`, in order, from one read and
+/// decode of the journal for all of them (fa-p35t): each result is the one
+/// verifying that period alone returns, and the results stop after the first
+/// error, as a loop over the periods stops.
+pub fn verify_entities_each<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    periods: &[&str],
+    known_at: Option<CommitSeq>,
+) -> Vec<Result<EntityVerification, RegisterError>> {
+    let mut reads = EntityReads::new(db, Some(cx), book, periods, known_at);
+    let mut results = Vec::with_capacity(periods.len());
+    for period in periods {
+        let result = reads.verify(period);
+        let failed = result.is_err();
+        results.push(result);
+        if failed {
+            break;
+        }
+    }
+    results
+}
+
+/// What one entity verification reads of the book, held for all its periods.
+struct EntityReads<'a, V: asupersync::fs::Vfs + Clone> {
+    db: &'a Database<V>,
+    cx: Option<&'a QueryCx>,
+    book: &'a BookContext,
+    periods: &'a [&'a str],
+    known_at: Option<CommitSeq>,
+    /// The journal, and the plain register of each period folded from it.
+    journal: Option<(EntityJournal, PeriodFolds)>,
+    account_types: BTreeMap<VId, AccountType>,
+}
+
+impl<'a, V: asupersync::fs::Vfs + Clone> EntityReads<'a, V> {
+    fn new(
+        db: &'a Database<V>,
+        cx: Option<&'a QueryCx>,
+        book: &'a BookContext,
+        periods: &'a [&'a str],
+        known_at: Option<CommitSeq>,
+    ) -> Self {
+        Self {
+            db,
+            cx,
+            book,
+            periods,
+            known_at,
+            journal: None,
+            account_types: BTreeMap::new(),
+        }
+    }
+
+    fn verify(&mut self, period_code: &str) -> Result<EntityVerification, RegisterError> {
+        let (db, book) = (self.db, self.book);
+        report_checkpoint(self.cx)?;
+        let seq = resolve_known_at(db, self.known_at)?;
+        period_at(db, book, period_code, seq)?;
+        if self.journal.is_none() {
+            let journal = EntityJournal::read(db, self.cx, book, seq)?;
+            // An undeclared period ends the results: none after it is folded.
+            let declared = self
+                .periods
+                .iter()
+                .copied()
+                .take_while(|period| period_at(db, book, period, seq).is_ok())
+                .collect();
+            let plain = folds_at(db, book, &declared, seq, Some(&journal.entries));
+            self.journal = Some((journal, plain));
+        }
+        let Some((journal, folds)) = &self.journal else {
+            return Err(KernelError::Corrupt("the journal was not read".into()).into());
+        };
+        let alone;
+        let plain = if let Some(Ok((fold, _))) = folds.get(period_code) {
+            fold
+        } else {
+            alone = fold_period_at(db, book, period_code, Some(seq))?;
+            &alone
+        };
+        let account_types = &mut self.account_types;
+        verify_period_by_entity(book, journal, plain, |account| {
+            if let Some(known) = account_types.get(&account) {
+                return Ok(*known);
+            }
+            let row = fa_journal::op_witness::vertex_at(db, account, seq)?.ok_or_else(|| {
+                KernelError::Corrupt(format!("missing account {account:?} at sequence {}", seq.0))
+            })?;
+            let read = AccountType(AccountRow::decode(&row)?.account_type);
+            account_types.insert(account, read);
+            Ok(read)
+        })
+    }
+}
+
+/// Prove the per-entity register of `plain`'s period, folded from `journal`,
+/// against `plain` and the entries themselves. `type_of` answers for an account
+/// as known at the journal's sequence.
+fn verify_period_by_entity(
+    book: &BookContext,
+    journal: &EntityJournal,
+    plain: &Fold,
+    mut type_of: impl FnMut(VId) -> Result<AccountType, RegisterError>,
+) -> Result<EntityVerification, RegisterError> {
+    let period_code = plain.period.as_str();
+    let by_entity = journal.fold(period_code)?;
+    let spec = &journal.spec;
     let mut findings = Vec::new();
     let sum = |column: &[EntityCell]| -> Result<AccountSums, RegisterError> {
         let mut out = AccountSums::new();
@@ -574,12 +759,8 @@ pub fn verify_entities<V: asupersync::fs::Vfs + Clone>(
             ));
         }
     }
-    let entries = entries_at(db, book, by_entity.known_at)?;
     let mut entries_checked = 0usize;
-    for (vid, entry, _) in &entries {
-        if entry.proposal.legs.is_empty() || entry_period(book, entry)? != period_code {
-            continue;
-        }
+    for (vid, entry, _) in journal.entries_of(period_code) {
         entries_checked += 1;
         let allows_single_sided_class = matches!(
             entry.proposal.class,
@@ -590,22 +771,13 @@ pub fn verify_entities<V: asupersync::fs::Vfs + Clone>(
         );
         let mut totals: BTreeMap<(u8, u32, Option<String>), (i128, i128)> = BTreeMap::new();
         for leg in &entry.proposal.legs {
-            if spec.entities.len() > 1 && leg_entity(&spec, leg).is_none() {
+            if spec.entities.len() > 1 && leg_entity(spec, leg).is_none() {
                 findings.push(format!(
                     "entry {:032x} has a leg naming no declared legal entity",
                     vid.0
                 ));
             }
-            let account_row = db
-                .vertex_at(leg.account_ref, by_entity.known_at)?
-                .ok_or_else(|| {
-                    KernelError::Corrupt(format!(
-                        "missing account {:?} at sequence {}",
-                        leg.account_ref, by_entity.known_at.0
-                    ))
-                })?;
-            let account = AccountRow::decode(&account_row)?;
-            let account_type = AccountType(account.account_type);
+            let account_type = type_of(leg.account_ref)?;
             let partition = if account_type.is_balanced_memo() {
                 1u8
             } else if account_type.is_statistical() {
@@ -622,7 +794,7 @@ pub fn verify_entities<V: asupersync::fs::Vfs + Clone>(
                 0u8
             };
             let slot = totals
-                .entry((partition, leg.amount.unit.0, entity_of(&spec, leg)))
+                .entry((partition, leg.amount.unit.0, entity_of(spec, leg)))
                 .or_insert((0, 0));
             let side = match leg.side {
                 Side::Debit => &mut slot.0,
@@ -1048,4 +1220,169 @@ pub fn check_register_equals<V: asupersync::fs::Vfs + Clone>(
         && claim.as_of_effective == expected_effective
         && net_of(&fold, &claim.cell_key)? == claim.amount.mantissa
         && claim.amount.unit == UnitId(claim.cell_key.unit_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold_entries;
+    use fa_journal::genesis::LegalEntitySpec;
+    use fa_model::{
+        EntryOrigin, EntryPayload, Erasable, Id128, LEGAL_ENTITY_DIMENSION, Oid, SealKey,
+        SymbolTable, entity_value_vid,
+    };
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+
+    fn book() -> BookContext {
+        BookContext {
+            book_id: Id128([0x31; 16]),
+            calendar: FiscalCalendar::monthly("entity-findings", 1, 1).unwrap(),
+            units: UnitRegistry::with_defaults(),
+            seal_key: SealKey([0x32; 32]),
+            symbols: SymbolTable::compiled(),
+        }
+    }
+
+    /// 5.00 USD whose debit names the first of `entities` and whose credit
+    /// names the second.
+    fn entry(book: &BookContext, key: &str, date: DateDay, entities: [Option<&str>; 2]) -> Entry {
+        let usd = book.units.lookup("USD").unwrap();
+        let legs: Vec<LegPayload> = [Side::Debit, Side::Credit]
+            .into_iter()
+            .zip([VId(100), VId(200)])
+            .zip(entities)
+            .map(|((side, account), entity)| {
+                let mut leg = LegPayload::simple(side, account, Amount::new(usd, 500));
+                leg.dimension_set = entity
+                    .map(|code| (LEGAL_ENTITY_DIMENSION, entity_value_vid(book.book_id, code)))
+                    .into_iter()
+                    .collect();
+                leg
+            })
+            .collect();
+        EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id: book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: date,
+            document_date: None,
+            description: Erasable::seal(
+                &key.to_string(),
+                None,
+                &book.seal_key,
+                [0x33; 32],
+                [0x34; 24],
+            ),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.as_bytes().to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x35; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(300),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .unwrap()
+    }
+
+    /// The kernel admits none of these entries, so no committed book can show
+    /// the findings: the journal here is made by hand. Every period is judged
+    /// from the one journal, and each finding stands only in its own.
+    #[test]
+    fn an_entity_finding_is_reported_in_its_own_period() {
+        let book = book();
+        let usd = book.units.lookup("USD").unwrap();
+        let legal_entity = |code: &str| LegalEntitySpec {
+            code: code.into(),
+            name: code.into(),
+            functional_unit: usd,
+        };
+        let spec = BookSpec {
+            book_id: book.book_id,
+            name: "Two entities".into(),
+            base_unit: usd,
+            calendar: book.calendar.clone(),
+            time_zone_policy: None,
+            entities: vec![legal_entity("US"), legal_entity("EU")],
+            opening_date: None,
+        };
+        let day = |month| DateDay::from_ymd(2026, month, 10).unwrap();
+        let entries = vec![
+            (
+                VId(1),
+                entry(&book, "within", day(3), [Some("US"), Some("US")]),
+                CommitSeq(1),
+            ),
+            (
+                VId(2),
+                entry(&book, "across", day(4), [Some("US"), Some("EU")]),
+                CommitSeq(2),
+            ),
+            (
+                VId(3),
+                entry(&book, "nameless", day(5), [None, None]),
+                CommitSeq(3),
+            ),
+        ];
+        let periods: Vec<String> = entries
+            .iter()
+            .map(|(_, entry, _)| entry_period(&book, entry).unwrap())
+            .collect();
+        let head = CommitSeq(3);
+        let mut plain = fold_entries(
+            &book,
+            &entries,
+            &periods.iter().map(String::as_str).collect(),
+            head,
+        )
+        .unwrap();
+        let journal = EntityJournal::of(&book, spec, entries, head).unwrap();
+        let verify = |plain: &Fold| {
+            verify_period_by_entity(&book, &journal, plain, |_| Ok(AccountType::ASSET)).unwrap()
+        };
+
+        let within = verify(&plain[&periods[0]].0);
+        assert!(within.is_green(), "{:?}", within.findings);
+        assert_eq!((within.entries_checked, within.cells_checked), (1, 2));
+
+        let across = verify(&plain[&periods[1]].0);
+        assert_eq!(across.entries_checked, 1);
+        let unbalanced = |entity: &str| {
+            format!(
+                "entry {:032x} is unbalanced for entity {:?} in unit {}",
+                2,
+                Some(entity),
+                usd.0
+            )
+        };
+        assert_eq!(across.findings, [unbalanced("EU"), unbalanced("US")]);
+
+        let nameless = verify(&plain[&periods[2]].0);
+        let unnamed = format!("entry {:032x} has a leg naming no declared legal entity", 3);
+        assert_eq!(nameless.findings, [unnamed.clone(), unnamed]);
+
+        // A plain register that says something else than the entity cells.
+        let altered = &mut plain.get_mut(&periods[0]).unwrap().0;
+        altered.cells[0].debits = 501;
+        assert_eq!(
+            verify(altered).findings,
+            [format!(
+                "posted entity cells of `{}` do not sum to the plain register",
+                periods[0]
+            )]
+        );
+    }
 }
