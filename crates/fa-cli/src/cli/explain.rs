@@ -1705,6 +1705,11 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if let Some(capability) = certify_cap.as_ref() {
         book.prepare_native_certificate_history(capability, known_at)?;
+    } else if known_at.is_none() && page.is_none() {
+        // As for `fa tb`: with the tail after the registers loaded, they serve
+        // the balances shown beside the explanation (fa-nud8). A capability
+        // that may not load it still gets them, from the journal.
+        let _ = book.prepare_head_reads(who, &read_cap)?;
     }
     // Judged against the scope caveats before the query is constructed
     // (doctrine 8, fa-0x0): the explanation reaches its one period.

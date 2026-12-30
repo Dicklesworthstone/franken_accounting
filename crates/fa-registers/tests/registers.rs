@@ -44,6 +44,27 @@ fn fold_equals_the_posted_legs_with_the_last_commit_as_watermark() {
     );
 }
 
+/// The fold and the legs listed under it come from one reading of the
+/// journal, so explaining costs what folding the period costs (fa-nud8).
+#[test]
+fn explaining_a_balance_reads_the_journal_once() {
+    let mut h = harness();
+    h.post_rent(1_000, b"r1");
+    h.post_rent(2_500, b"r2");
+    let census = op_witness::begin();
+    let fold = fold_period(&h.db, &h.book, &h.march).unwrap();
+    let folding = census.finish();
+    assert!(folding.rows_hashed >= 2, "{folding:?}");
+    let census = op_witness::begin();
+    let explained = fa_registers::explain_balance(&h.db, &h.book, h.cash, &h.march, None).unwrap();
+    let explaining = census.finish();
+    assert_eq!(explaining.rows_hashed, folding.rows_hashed);
+    assert_eq!(explaining.vertex_scans, folding.vertex_scans);
+    assert_eq!(explained.fold_digest, fold.fold_digest);
+    assert_eq!(explained.contributions.len(), 2);
+    assert_cell(&explained.cells, h.cash, (0, 3_500, 2));
+}
+
 #[test]
 fn materialize_then_verify_is_green_and_a_tampered_register_is_drift() {
     let mut h = harness();

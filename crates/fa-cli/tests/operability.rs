@@ -610,8 +610,8 @@ fn build_batch_json(
     )
 }
 
-/// Post one two-leg entry of `amount` through the resident book, under a key
-/// named after `step`, and return the work it counted.
+/// Post one two-leg entry of `amount` under a key named after `step`, and
+/// return the work it counted.
 fn post_two_legs(
     dir: &Path,
     book: &str,
@@ -634,7 +634,72 @@ fn post_two_legs(
         true,
     )
     .work()
-    .expect("resident post must emit work witness")
+    .expect("a post must emit its work witness")
+}
+
+/// The balances shown beside an explanation come from advanced registers and
+/// the entries after them, also in a process that has just opened the book
+/// (fa-nud8). Only the explanation itself reads the journal.
+#[test]
+fn explaining_a_balance_is_served_from_advanced_registers() {
+    let dir = short_tmp("explain-served");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03"]);
+    let b = book_dir.display().to_string();
+    let batch = write_file(
+        &dir,
+        "batch.json",
+        &build_batch_json("explain-served", 0, 20, &oid, false),
+    );
+    let batch = batch.to_str().unwrap();
+    run_fa(
+        "seed",
+        &["batch", "--intent", batch, "--book", &b, "--json"],
+        false,
+    );
+    let explain = |step: &str, known_at: &str| {
+        let argv = [
+            "explain",
+            "balance",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            known_at,
+            "--book",
+            &b,
+            "--json",
+        ];
+        let answer = run_fa(step, &argv, true);
+        let data = answer.last().get("data").unwrap().clone();
+        (data, answer.work().unwrap().rows_hashed)
+    };
+    let (_, from_the_journal) = explain("explain_before", "HEAD");
+
+    // The whole year, because the opening period begins in January as well, and
+    // the journal is read to know that a period never advanced is empty.
+    run_fa(
+        "advance",
+        &[
+            "registers",
+            "advance",
+            "--fiscal-year",
+            "2026",
+            "--book",
+            &b,
+            "--json",
+        ],
+        false,
+    );
+    post_two_legs(&dir, &b, &oid, "after-advance", "2026-03-20", "12.34");
+    let (served, work) = explain("explain_served", "HEAD");
+    assert!(
+        work * 2 < from_the_journal,
+        "served={work}, from the journal={from_the_journal}"
+    );
+    // A read at a named sequence folds the journal, and agrees.
+    let head = served.get("known_at").unwrap().render();
+    let (folded, _) = explain("explain_folded", &head);
+    assert_eq!(served, folded);
 }
 
 #[test]

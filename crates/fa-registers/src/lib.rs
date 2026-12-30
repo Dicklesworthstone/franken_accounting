@@ -869,22 +869,20 @@ pub(crate) fn fold_period_counted<V: asupersync::fs::Vfs + Clone>(
     period_code: &str,
     known_at: Option<CommitSeq>,
 ) -> Result<(Fold, u64), RegisterError> {
-    fold_period_counted_with_context(db, None, book, period_code, known_at)
-}
-
-pub(crate) fn fold_period_counted_with_context<V: asupersync::fs::Vfs + Clone>(
-    db: &Database<V>,
-    cx: Option<&QueryCx>,
-    book: &BookContext,
-    period_code: &str,
-    known_at: Option<CommitSeq>,
-) -> Result<(Fold, u64), RegisterError> {
-    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     period_at(db, book, period_code, seq)?;
-    let entries =
-        entries_at_counted_with_context(db, cx, book, seq, &mut EntryReadCount::default())?;
-    fold_entries_with_context(cx, book, &entries, &BTreeSet::from([period_code]), seq)?
+    fold_period_from(None, book, &entries_at(db, book, seq)?, period_code, seq)
+}
+
+/// [`fold_period_counted`] over the entries already read at `seq`.
+pub(crate) fn fold_period_from(
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    entries: &[(VId, Entry, CommitSeq)],
+    period_code: &str,
+    seq: CommitSeq,
+) -> Result<(Fold, u64), RegisterError> {
+    fold_entries_with_context(cx, book, entries, &BTreeSet::from([period_code]), seq)?
         .into_values()
         .next()
         .ok_or_else(|| KernelError::Corrupt("a requested period has no fold".into()).into())

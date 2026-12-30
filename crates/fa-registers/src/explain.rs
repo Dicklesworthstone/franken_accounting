@@ -24,9 +24,9 @@ use fgdb::Database;
 use fgdb_types::{CommitSeq, QueryCx, VId};
 
 use crate::{
-    Cell, RegisterError, contribution_seq, entries_at_counted_with_context, entry_period,
-    fold_period_counted_with_context, migration_activations, report_checkpoint, resolutions,
-    resolve_known_at,
+    Cell, EntryReadCount, RegisterError, contribution_seq, entries_at_counted_with_context,
+    entry_period, fold_period_from, migration_activations, period_at, report_checkpoint,
+    resolutions, resolve_known_at,
 };
 
 /// Which column of the register a contributing leg lands in.
@@ -228,8 +228,12 @@ fn explain_balance_inner<V: asupersync::fs::Vfs + Clone>(
 ) -> Result<BalanceExplanation, RegisterError> {
     report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
-    // The projection first; it also refuses a period unknown at `seq`.
-    let (fold, _) = fold_period_counted_with_context(db, cx, book, period_code, Some(seq))?;
+    // The projection first. A period unknown at `seq` is refused. The legs
+    // listed below are of the entries this fold reads (fa-nud8).
+    period_at(db, book, period_code, seq)?;
+    let entries =
+        entries_at_counted_with_context(db, cx, book, seq, &mut EntryReadCount::default())?;
+    let (fold, _) = fold_period_from(cx, book, &entries, period_code, seq)?;
     report_checkpoint(cx)?;
     // The account is resolved at the same coordinate: one created later is
     // refused like a period created later, never described with its
@@ -252,8 +256,6 @@ fn explain_balance_inner<V: asupersync::fs::Vfs + Clone>(
             account_row.code
         )));
     }
-    let entries =
-        entries_at_counted_with_context(db, cx, book, seq, &mut crate::EntryReadCount::default())?;
     let resolved = resolutions(&entries)?;
     let activated = migration_activations(&entries)?;
     let mut contributions = Vec::new();
