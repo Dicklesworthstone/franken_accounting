@@ -62,6 +62,16 @@ sed -n '/^run_step() {/,/^run_gate() {/{ /^run_gate() {/!p; }' "$SOURCE_ROOT/scr
 sed -n '/^run_gate() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 sed -n '/^run_invariant_gates() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 sed -n '/^run_evidence_gates() {/,/^}/p' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
+# The checks of the steps registries, forbidden-deps and reference-boundary, and in
+# closure_steps the lines with which check.sh runs them (fa-rr74).
+for name in registries_are_embedded direct_dependencies_are_admitted oracle_closure_is_admitted; do
+  sed -n "/^$name() {/,/^}/p" "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
+done
+{
+  printf 'closure_steps() {\n  :\n'
+  grep -E '^run_step "(registries|forbidden-deps|reference-boundary)" ' "$SOURCE_ROOT/scripts/check.sh"
+  printf '}\n'
+} >> "$harness"
 
 # Helper that runs a single step through check.sh's actual run_step or cargo_build
 # in a subshell and echoes the recorded status from step-verdicts.jsonl.
@@ -1866,6 +1876,13 @@ EOF
       test) cargo_test_jobs ;;
       list) cargo_test_lists ;;
       gate) run_gate probe-gate "$gate" ;;
+      closures)
+        # The steps read the working directory, and so does gate_verdict, which voids a
+        # verdict when the tree it saw at gate_init is another one at the end.
+        local began_in="$PWD"
+        cd "$ROOT" || exit 1
+        closure_steps
+        cd "$began_in" || exit 1 ;;
     esac
     : > "$FAKE_STATE/went-on"
     gate_verdict
@@ -2472,6 +2489,84 @@ Remote command finished: exit=130 in 9ms" "130|Selected worker: w1 at u@h"; do
   gate_pass "a_job_withdrawn_before_it_started_is_unrun (test jobs and a build, withdrawn and interrupted, each with the next visit of its receipts folder; four logs that stay a FAIL)"
 }
 
+# One visit of the steps registries, forbidden-deps and reference-boundary, as check.sh runs
+# them, on a repository with one embedded registry: `closure_visit <name> <closure> <move>
+# <store>`. <closure> says what the visit's `cargo` answers: good (first-party packages
+# only), foreign (a direct dependency on serde, and fa-money below the oracle; the
+# repository then has a registry that nothing embeds, too) or broken (cargo fails). <move>
+# is before-commit when the checkout has left the frozen commit, else none. Prints the
+# three verdicts, the number of receipts in the store and the child's exit.
+closure_visit() {
+  local name="$1" closure="$2" move="$3" store="$base/visit-store-$4"
+  local dir="$base/visit-$name" repo="$base/visit-$name/repo" commit
+  mkdir -p "$dir/bin" "$repo/registries" "$repo/crates/x/src"
+  printf '%s\n' "$closure" > "$dir/closure"
+  printf 'a = 1\n' > "$repo/registries/used.toml"
+  printf '// registries/used.toml\n' > "$repo/crates/x/src/lib.rs"
+  [ "$closure" != foreign ] || printf 'a = 1\n' > "$repo/registries/unused.toml"
+  cat > "$dir/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+closure="$(cat "$(dirname "$0")/../closure")"
+[ "$closure" != broken ] || { printf 'error: fixture cargo\n' >&2; exit 101; }
+case "$1:$closure" in
+  metadata:good) printf '{"packages":[{"name":"fa-x","dependencies":[{"name":"fa-money"}]}]}\n' ;;
+  metadata:foreign) printf '{"packages":[{"name":"fa-x","dependencies":[{"name":"fa-money"},{"name":"serde"}]}]}\n' ;;
+  tree:good) printf 'fa-reference v0.0.1 (/r)\nfa-time v0.0.1 (/r)\n' ;;
+  tree:foreign) printf 'fa-reference v0.0.1 (/r)\nfa-money v0.0.1 (/r)\n' ;;
+esac
+EOF
+  chmod +x "$dir/bin/cargo"
+  (
+    cd "$repo" || exit 1
+    export GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"
+    git init -q && git add . \
+      && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m frozen
+  ) > "$dir/setup.log" 2>&1
+  commit="$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
+  [ "$move" != before-commit ] || git -C "$repo" -c user.name=t -c user.email=t@example.com \
+    -c commit.gpgsign=false commit -q --allow-empty -m moved
+  RECEIPT_VISIT_CHECKOUT="$repo" RECEIPT_VISIT_COMMIT="$commit" \
+    receipt_visit "$dir" closures pass "$store" 0 0 keep
+  python3 -c '
+import json, sys
+print(" ".join("{step}={status}".format(**json.loads(line)) for line in open(sys.argv[1])), end=" ")
+' "$dir/step-verdicts.jsonl"
+  printf 'receipts=%s exit=%s\n' \
+    "$(find "$store/receipts" -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')" "$(cat "$dir/exit")"
+}
+
+# These three steps kept their own books until fa-rr74: no receipt, and no look at the
+# checkout. A visit on a checkout that has moved judges none of them; the visit on the right
+# one keeps a receipt of each; a later visit reads those although the checkout moved and
+# cargo no longer answers. What they look for still fails them, and a cargo that does not
+# answer is UNRUN, without a receipt.
+the_closure_steps_keep_receipts_and_notice_a_moved_checkout() {
+  local spec name closure move store want got log
+  for spec in \
+    "c-moved|good|before-commit|c-good|registries=UNRUN forbidden-deps=UNRUN reference-boundary=UNRUN receipts=0 exit=2" \
+    "c-here|good|none|c-good|registries=PASS forbidden-deps=PASS reference-boundary=PASS receipts=3 exit=0" \
+    "c-later|broken|before-commit|c-good|registries=PASS forbidden-deps=PASS reference-boundary=PASS receipts=3 exit=0" \
+    "c-foreign|foreign|none|c-foreign|registries=FAIL forbidden-deps=FAIL reference-boundary=FAIL receipts=3 exit=1" \
+    "c-broken|broken|none|c-broken|registries=PASS forbidden-deps=UNRUN reference-boundary=UNRUN receipts=1 exit=2"; do
+    IFS='|' read -r name closure move store want <<<"$spec"
+    got="$(closure_visit "$name" "$closure" "$move" "$store")"
+    if [ "$got" != "$want" ]; then
+      gate_fail "the_closure_steps_keep_receipts_and_notice_a_moved_checkout — $name: got '$got', expected '$want'; see $base/visit-$name"
+      return 1
+    fi
+  done
+  log="$base/visit-c-foreign/logs"
+  if ! grep -q '^FAIL unused.toml ' "$log/registries.log" || grep -q '^FAIL used.toml ' "$log/registries.log" \
+    || ! grep -q '^FAIL fa-x depends directly on serde,' "$log/forbidden-deps.log" \
+    || ! grep -q '^FAIL production dependency in oracle closure: fa-money ' "$log/reference-boundary.log" \
+    || ! grep -Eq '^UNRUN registries .*no receipt is kept' "$base/visit-c-moved/stdout.log" \
+    || ! grep -q '^UNRUN forbidden-deps — cargo metadata or jq did not produce' "$base/visit-c-broken/stdout.log"; then
+    gate_fail "the_closure_steps_keep_receipts_and_notice_a_moved_checkout — a finding or a reason is not named; see $base/visit-c-foreign, $base/visit-c-moved and $base/visit-c-broken"
+    return 1
+  fi
+  gate_pass "the_closure_steps_keep_receipts_and_notice_a_moved_checkout (registries, forbidden-deps and reference-boundary in 5 visits: moved, in place, read again after a move, with findings, without cargo)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -2496,5 +2591,6 @@ a_killed_job_names_the_failed_tests_its_log_shows
 a_local_step_never_acts_on_the_run_that_started_it
 a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt
 a_job_withdrawn_before_it_started_is_unrun
+the_closure_steps_keep_receipts_and_notice_a_moved_checkout
 
 gate_verdict

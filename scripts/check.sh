@@ -412,6 +412,7 @@ fi
 #   "[RCH] … refusing local fallback" or "… completion unconfirmed" (SSH
 #   timeout, remote process killed) or exit 100 (network/SSH) with NO
 #   "Remote command finished" line (nothing executed)                → UNRUN
+#   exit 2 of a function of this script that printed an `UNRUN ` line → UNRUN
 #   anything else nonzero, including 101/102 after execution         → FAIL
 run_step() {
   local label="$1"; shift
@@ -508,6 +509,9 @@ open(sys.argv[5], "w", encoding="utf-8").write(json.dumps(out) + "\n")
   if is_rch_offloader_unrun "$rc" "$log"; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
     gate_unrun "$label — the rch offloader did not run the command (exit $rc: refused, no admissible worker, SSH timeout, or lost the worker before completion; retryable, not a product verdict); log: $log"
+  elif [ "$rc" -eq 2 ] && [ "$(type -t "$1")" = function ] && grep -q '^UNRUN ' "$log"; then
+    record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+    gate_unrun "$label — $(grep -m1 '^UNRUN ' "$log" | cut -c7-); log: $log"
   else
     if [ "$use_receipts" -eq 1 ] && ! write_job_receipt "$tsp" "$log.receipt-err" \
         --store-dir "$CHECK_JOB_RECEIPTS_DIR" --step "$label" --job-label "$label" \
@@ -2888,29 +2892,20 @@ run_gate "docs-sync" "$ROOT/scripts/docs_sync_check.sh" "$ROOT"
 # Registries: every TOML under registries/ is consumed by compiled code and
 # validated by the fa-registry / fa-model tests, which `test` above ran. This
 # step asserts the closure: a registry file nothing embeds is a dead artifact.
-REG_LOG="$LOG_DIR/registries.log"
-if ! try_reuse_step "registries" "$REG_LOG"; then
-  REG_STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  REG_FAIL=0
-  : >"$REG_LOG"
-  for f in registries/*.toml; do
-    base="$(basename "$f")"
-    if ! grep -rq "registries/$base" crates/ --include='*.rs'; then
-      printf 'FAIL %s is not embedded\n' "$base" >>"$REG_LOG"
-      gate_fail "registry $base is not embedded by any crate (dead artifact)"
-      REG_FAIL=1
-    else
-      printf 'PASS %s is embedded\n' "$base" >>"$REG_LOG"
+registries_are_embedded() {
+  local file name checked=0 rc=0
+  for file in registries/*.toml; do
+    name="$(basename "$file")"
+    checked=$((checked + 1))
+    if ! grep -rq "registries/$name" crates/ --include='*.rs'; then
+      printf 'FAIL %s is not embedded by any crate (dead artifact)\n' "$name"
+      rc=1
     fi
   done
-  REG_FINISHED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  if [ "$REG_FAIL" -eq 0 ]; then
-    record_step_verdict "registries" "PASS" "$REG_STARTED" "$REG_FINISHED" 0 "$REG_LOG"
-    gate_pass "registries — every registries/*.toml is embedded by code"
-  else
-    record_step_verdict "registries" "FAIL" "$REG_STARTED" "$REG_FINISHED" 0 "$REG_LOG"
-  fi
-fi
+  printf '%s registries checked\n' "$checked"
+  return "$rc"
+}
+run_step "registries" registries_are_embedded
 if [ "$QUICK" -eq 0 ]; then
   single_build registry-check
   single_build reachability
@@ -2923,40 +2918,34 @@ fi
 # closures and are deny.toml's business (cargo deny), not this tripwire's.
 # What this admits that a lockfile grep would not: foundation-transitive paths.
 # What it still catches: any new direct dependency of fa-* on anything else.
-DEPS_LOG="$LOG_DIR/forbidden-deps.log"
-if try_reuse_step "forbidden-deps" "$DEPS_LOG"; then
-  :
-elif ! command -v jq >/dev/null 2>&1; then
-  record_step_verdict "forbidden-deps" "UNRUN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$DEPS_LOG"
-  gate_unrun "forbidden-deps — jq is not installed; first-party direct dependencies were not checked"
-else
-  DEPS_STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+direct_dependencies_are_admitted() {
+  local metadata="$LOG_DIR/forbidden-deps.log.json" pairs="$LOG_DIR/forbidden-deps.log.pairs"
+  local pkg dep rc=0
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'UNRUN jq is not installed; first-party direct dependencies were not checked\n'
+    return 2
+  fi
   # Two steps, each checked: a failed `cargo metadata` must not become an
   # empty edge list that jq turns into a green zero-edge verdict.
-  if cargo metadata --no-deps --format-version 1 >"$DEPS_LOG.json" 2>>"$DEPS_LOG" \
-    && jq -r '.packages[] | .name as $p | .dependencies[] | "\($p) \(.name)"' <"$DEPS_LOG.json" >"$DEPS_LOG.pairs" 2>>"$DEPS_LOG" \
-    && [ -s "$DEPS_LOG.pairs" ]; then
-    DEP_FAIL=0
-    while read -r pkg dep; do
-      case "$dep" in
-        fa|fa-*|asupersync|fgdb|fgdb-*|fnx-*|fastmcp-rust|fastmcp-*|fsym-bigint|fsym-rational|fsym-budget|fmd-font|franken_markdown) ;;
-        *)
-          gate_fail "forbidden-deps — $pkg depends directly on \`$dep\`, which is neither first-party nor a foundation"
-          DEP_FAIL=1
-          ;;
-      esac
-    done <"$DEPS_LOG.pairs"
-    if [ "$DEP_FAIL" -eq 0 ]; then
-      record_step_verdict "forbidden-deps" "PASS" "$DEPS_STARTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$DEPS_LOG"
-      gate_pass "forbidden-deps — every first-party direct dependency is first-party or a foundation ($(wc -l <"$DEPS_LOG.pairs" | tr -d ' ') edges)"
-    else
-      record_step_verdict "forbidden-deps" "FAIL" "$DEPS_STARTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$DEPS_LOG"
-    fi
-  else
-    record_step_verdict "forbidden-deps" "UNRUN" "$DEPS_STARTED" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$DEPS_LOG"
-    gate_unrun "forbidden-deps — cargo metadata or jq did not produce the dependency edges (offloader, toolchain, or empty output); log: $DEPS_LOG"
+  if ! cargo metadata --no-deps --format-version 1 >"$metadata" \
+    || ! jq -r '.packages[] | .name as $p | .dependencies[] | "\($p) \(.name)"' <"$metadata" >"$pairs" \
+    || ! [ -s "$pairs" ]; then
+    printf 'UNRUN cargo metadata or jq did not produce the dependency edges (offloader, toolchain, or empty output)\n'
+    return 2
   fi
-fi
+  while read -r pkg dep; do
+    case "$dep" in
+      fa|fa-*|asupersync|fgdb|fgdb-*|fnx-*|fastmcp-rust|fastmcp-*|fsym-bigint|fsym-rational|fsym-budget|fmd-font|franken_markdown) ;;
+      *)
+        printf 'FAIL %s depends directly on %s, which is neither first-party nor a foundation\n' "$pkg" "$dep"
+        rc=1
+        ;;
+    esac
+  done <"$pairs"
+  printf '%s direct dependencies checked\n' "$(wc -l <"$pairs" | tr -d ' ')"
+  return "$rc"
+}
+run_step "forbidden-deps" direct_dependencies_are_admitted
 
 # Resolved foundation sources, singleton type identities and production feature
 # ceilings, separately for each shipped posture. Metadata's workspace feature
@@ -2972,28 +2961,22 @@ run_gate "doctrine-negative" "$ROOT/scripts/tests/doctrine_negative.sh" \
 # The reference model must not reach the production arithmetic through a
 # registry dependency. Observed before fa-pri: fa-reference -> fa-registry ->
 # fa-money. Check the actual resolved normal closure, not just direct edges.
-REFERENCE_LOG="$LOG_DIR/reference-boundary.log"
-if try_reuse_step "reference-boundary" "$REFERENCE_LOG"; then
-  :
-elif cargo tree --locked -p fa-reference --edges normal --prefix none --format '{p}' >"$REFERENCE_LOG" 2>"$REFERENCE_LOG.stderr" \
-  && [ -s "$REFERENCE_LOG" ]; then
-  REFERENCE_FAIL=0
+oracle_closure_is_admitted() {
+  local closure="$LOG_DIR/reference-boundary.log.closure" pkg rest rc=0
+  if ! cargo tree --locked -p fa-reference --edges normal --prefix none --format '{p}' >"$closure" \
+    || ! [ -s "$closure" ]; then
+    printf 'UNRUN cargo tree did not resolve the oracle closure\n'
+    return 2
+  fi
   while read -r pkg rest; do
     case "$pkg" in
-      fa-reference|fa-registry|fa-time) ;;
-      *) gate_fail "reference-boundary — production dependency in oracle closure: $pkg $rest"; REFERENCE_FAIL=1 ;;
+      fa-reference|fa-registry|fa-time) printf 'PASS %s %s\n' "$pkg" "$rest" ;;
+      *) printf 'FAIL production dependency in oracle closure: %s %s\n' "$pkg" "$rest"; rc=1 ;;
     esac
-  done <"$REFERENCE_LOG"
-  if [ "$REFERENCE_FAIL" -eq 0 ]; then
-    record_step_verdict "reference-boundary" "PASS" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$REFERENCE_LOG"
-    gate_pass "reference-boundary — oracle imports only registry data and calendar primitives"
-  else
-    record_step_verdict "reference-boundary" "FAIL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$REFERENCE_LOG"
-  fi
-else
-  record_step_verdict "reference-boundary" "UNRUN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$REFERENCE_LOG"
-  gate_unrun "reference-boundary — cargo tree did not resolve the oracle closure; log: $REFERENCE_LOG.stderr"
-fi
+  done <"$closure"
+  return "$rc"
+}
+run_step "reference-boundary" oracle_closure_is_admitted
 
 # Workspace topology (bead fa-37f): the cargo graph obeys the layer order of
 # registries/workspace_topology.toml (plan §18.1) and every crate has a row;
