@@ -126,7 +126,9 @@ fi
 gate_pass "gate-evidence — positive completion markers present ($LISTED_COUNT listed, $PASSED_TOTAL passed)"
 
 # ---- 2. Executed vs listed test-inventory witness ---------------------------
-awk '{ sub(/\r$/, ""); if (/^test .+ \.\.\. (ok|ignored(, .*)?)$/) { line = $0; sub(/^test /, "", line); sub(/ \.\.\. (ok|ignored(, .*)?)$/, "", line); sub(/ - should panic$/, "", line); if (line != "") print line } }' "$TEST_LOG" \
+# A run adds a test's mode to its name and a listing does not: ` - should panic`,
+# and after the line of a documentation test ` - compile fail` or ` - compile`.
+awk '{ sub(/\r$/, ""); if (/^test .+ \.\.\. (ok|ignored(, .*)?)$/) { line = $0; sub(/^test /, "", line); sub(/ \.\.\. (ok|ignored(, .*)?)$/, "", line); sub(/ - should panic$/, "", line); if (line ~ / \(line [0-9]+\) - compile( fail)?$/) sub(/ - compile( fail)?$/, "", line); if (line != "") print line } }' "$TEST_LOG" \
   | LC_ALL=C sort >"$WORK/executed-tests.txt"
 EXECUTED_COUNT="$(wc -l <"$WORK/executed-tests.txt" | tr -d ' ')"
 

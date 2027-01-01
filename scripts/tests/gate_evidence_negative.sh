@@ -13,6 +13,8 @@
 #      UNRUN (exit 2);
 #   2. stub test run executing zero tests (`0 passed`) -> UNRUN (exit 2);
 #   3. stub test run dropping one listed test -> FAIL (exit 1);
+#   3c. a documentation test that ran counts under its listed name; one that is
+#      missing or failed is dropped -> FAIL (fa-7rhw);
 #   4. commit removing an `assert` (or negative test) without a
 #      `Weakened-tests:` / `Retired-tests:` trailer -> FAIL (exit 1), and with
 #      the matching trailer -> PASS (exit 0);
@@ -27,9 +29,13 @@
 #      UNRUN (fa-dcfo); a baseline archive that outlives tar is still read,
 #      and one that tar could not write in full is UNRUN (fa-46mj).
 #
-# The body and landing cases report themselves through body_case and
-# expect_case, so their names are written out here for the acceptance-test
-# inventory:
+# The documentation, body and landing cases report themselves through doc_case,
+# body_case and expect_case, so their names are written out here for the
+# acceptance-test inventory:
+#   - scripts/tests/gate_evidence_negative.sh::a_documentation_test_that_ran_counts_as_run
+#   - scripts/tests/gate_evidence_negative.sh::a_documentation_test_that_did_not_run_is_dropped
+#   - scripts/tests/gate_evidence_negative.sh::a_documentation_test_that_failed_is_dropped
+#   - scripts/tests/gate_evidence_negative.sh::only_a_documentation_test_loses_the_ending
 #   - scripts/tests/gate_evidence_negative.sh::a_negative_test_is_judged_by_its_own_body
 #   - scripts/tests/gate_evidence_negative.sh::a_refusal_check_after_line_60_is_protected
 #   - scripts/tests/gate_evidence_negative.sh::a_backslash_char_literal_does_not_stretch_the_body
@@ -222,6 +228,51 @@ if [ "$RC" -eq 1 ] && grep -q '^FAIL ' "$OUT" && grep -Fq 'alpha::retains_lineag
 else
   gate_fail "gate-evidence-negative — malformed status 'ignored_forged' gave exit $RC (expected FAIL exit 1); see $OUT"
 fi
+
+# 3c. Documentation tests. A run adds ` - compile fail` or ` - compile` to the
+#     name, a listing does not. One that ran counts; one that is missing or
+#     failed, and a unit test whose name has such an ending, is dropped.
+cat >"$WORK/doc-list.log" <<'LOG'
+alpha::computes_exact_balance: test
+crates/fa-sample/src/lib.rs - Rate (line 85): test
+crates/fa-sample/src/lib.rs - Book::open (line 12): test
+
+3 tests, 0 benchmarks
+Remote command finished: exit=0
+LOG
+doc_case() { # <case> <expected exit> <text the transcript must hold> <name shown>; run lines on stdin
+  {
+    cat
+    printf '\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'
+    printf '\nRemote command finished: exit=0\n'
+  } >"$WORK/doc-$1.log"
+  run_case "doc-$1" "$CURR_TREE" "$WORK/doc-list.log" "$WORK/doc-$1.log" "$WORK/case-doc-$1" \
+    --base-root "$BASE_TREE" --commit-msg-file "$WORK/empty-msg.txt"
+  if [ "$RC" -eq "$2" ] && grep -Fq -- "$3" "$OUT"; then
+    gate_pass "gate_evidence_negative.sh::$4"
+  else
+    gate_fail "gate_evidence_negative.sh::$4 — exit $RC (expected $2 and '$3'); see $OUT"
+  fi
+}
+doc_case ran 0 '3/3 listed tests executed' a_documentation_test_that_ran_counts_as_run <<'LOG'
+test alpha::computes_exact_balance ... ok
+test crates/fa-sample/src/lib.rs - Rate (line 85) - compile fail ... ok
+test crates/fa-sample/src/lib.rs - Book::open (line 12) - compile ... ok
+LOG
+doc_case missing 1 'Rate (line 85)' a_documentation_test_that_did_not_run_is_dropped <<'LOG'
+test alpha::computes_exact_balance ... ok
+test crates/fa-sample/src/lib.rs - Book::open (line 12) - compile ... ok
+LOG
+doc_case failed 1 'Rate (line 85)' a_documentation_test_that_failed_is_dropped <<'LOG'
+test alpha::computes_exact_balance ... ok
+test crates/fa-sample/src/lib.rs - Rate (line 85) - compile fail ... FAILED
+test crates/fa-sample/src/lib.rs - Book::open (line 12) - compile ... ok
+LOG
+doc_case unit-test 1 'alpha::computes_exact_balance' only_a_documentation_test_loses_the_ending <<'LOG'
+test alpha::computes_exact_balance - compile fail ... ok
+test crates/fa-sample/src/lib.rs - Rate (line 85) - compile fail ... ok
+test crates/fa-sample/src/lib.rs - Book::open (line 12) - compile ... ok
+LOG
 
 # 4. Commit removing an assert without a `Weakened-tests:` trailer -> FAIL;
 #    with `Weakened-tests:` trailer -> PASS.
