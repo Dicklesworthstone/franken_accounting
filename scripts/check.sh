@@ -320,14 +320,19 @@ rch_finished_failure() {
 # Returns 0 (UNRUN) when a nonzero exit came from the rch offloader failing to
 # run or complete the command on a worker (exit 1/100/101/103 with "SSH command
 # timed out", "no admissible workers", "refusing local fallback", "completion
-# unconfirmed", etc. and no "Remote command finished" marker). If "Remote
-# command finished" is present, the remote command executed and its exit code
-# is a product verdict (returns 1 -> FAIL).
+# unconfirmed", etc. and no "Remote command finished" marker), or when somebody
+# withdrew the job while it waited for a worker (exit 130 with rch's own line
+# "cancelled before remote admission", fa-1hg2). If "Remote command finished"
+# is present, the remote command executed and its exit code is a product
+# verdict (returns 1 -> FAIL).
 is_rch_offloader_unrun() {
   local rc="$1" log="$2"
   [ "$rc" -eq 103 ] && return 0
   if [ -f "$log" ] && grep -Fq 'Remote command finished' "$log"; then
     return 1
+  fi
+  if [ "$rc" -eq 130 ] && [ -f "$log" ] && grep -Fxq '[RCH] cancelled before remote admission' "$log"; then
+    return 0
   fi
   if [ -f "$log" ] && grep -Eq '^\[RCH\] source topology incompatible; no command was executed\. .*RCH_SOURCE_TOPOLOGY_INCOMPATIBLE' "$log"; then
     return 0
@@ -402,6 +407,8 @@ fi
 # through (observed: `Remote command finished: exit=101` with real rustc
 # diagnostics). So:
 #   exit 103 (rch refused to offload)                                → UNRUN
+#   exit 130 with "[RCH] cancelled before remote admission" (somebody
+#   withdrew the job while it waited for a worker)                   → UNRUN
 #   "[RCH] … refusing local fallback" or "… completion unconfirmed" (SSH
 #   timeout, remote process killed) or exit 100 (network/SSH) with NO
 #   "Remote command finished" line (nothing executed)                → UNRUN

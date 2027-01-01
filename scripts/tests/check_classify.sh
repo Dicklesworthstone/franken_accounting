@@ -1695,7 +1695,8 @@ RECEIPT_WRITER_ERROR="PermissionError: [Errno 13] Permission denied: fixture-rec
 # share them. With RECEIPT_VISIT_WORKERS="w1 w2" the test jobs run in two lanes, alpha's
 # job ending only after beta's began. With RECEIPT_VISIT_RERUN="<job>:<reason>" the visit
 # repeats that killed job; <scenario> kill-shows or kill-clean kills alpha's test job, or
-# the build, after a failed test or with none (fa-eudr). The step's commands (tool, gate
+# the build, after a failed test or with none (fa-eudr); withdrawn cancels every job while
+# it waits for a worker, interrupted after it had one (fa-1hg2). The step's commands (tool, gate
 # script or rch) are counted in <dir>/state/runs; the visit writes <dir>/state/went-on
 # after the step, which a step that ends the visit never reaches; the child's exit is in
 # <dir>/exit. With RECEIPT_VISIT_CHECKOUT=<repository> the visit runs on that checkout with
@@ -1748,7 +1749,13 @@ EOF
 #!/usr/bin/env bash
 args="$*"
 printf 'rch %s\n' "$args" >> "$FAKE_STATE/runs"
+if [ "$FAKE_SCENARIO" = withdrawn ]; then
+  printf '[RCH] still waiting for a worker, for up to 720 more min; blocked by: slots.insufficient (w1)\n'
+  printf '[RCH] cancelled before remote admission\n'
+  exit 130
+fi
 printf 'Selected worker: w1 at u@h\n'
+[ "$FAKE_SCENARIO" != interrupted ] || { printf 'running 1 test\n'; exit 130; }
 fail=0
 case "$FAKE_SCENARIO:$args" in fail:*cargo\ check*|fail:*-p\ alpha*) fail=1 ;; esac
 # With two lanes, alpha's job ends only once beta's has begun (receipt_visit's <lanes>).
@@ -2429,6 +2436,42 @@ a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt() {
   gate_pass "a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt (9 visits over 5 receipt folders: moved before and during a step and a gate script, by a new file and by a commit)"
 }
 
+# `rch jobs cancel` withdraws a job that waits for a worker: exit 130 and one line of rch
+# (fa-1hg2). Nothing ran, so it is UNRUN and leaves no receipt, and the next visit of the
+# same folder can pass. A job interrupted after it had a worker exits 130 too; it stays a
+# FAIL, which the next visit reads. So does a log that quotes the line, or that shows the
+# command finished.
+a_job_withdrawn_before_it_started_is_unrun() {
+  local dir="$base/withdrawn" line='[RCH] cancelled before remote admission'
+  local spec kind scenario verdict first_exit left next_exit store first next receipts log
+  for spec in \
+    "test|withdrawn|UNRUN test |2|0|0" "build|withdrawn|UNRUN probe-build |2|0|0" \
+    "test|interrupted|FAIL test |1|2|1" "build|interrupted|FAIL probe-build |1|1|1"; do
+    IFS='|' read -r kind scenario verdict first_exit left next_exit <<<"$spec"
+    store="$dir/store-$kind-$scenario" first="$dir/$kind-$scenario" next="$dir/$kind-$scenario-next"
+    receipt_visit "$first" "$kind" "$scenario" "$store" 0 0 keep
+    receipts="$(find "$store/receipts" -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
+    receipt_visit "$next" "$kind" pass "$store" 0 0 keep
+    if [ "$(cat "$first/exit")" != "$first_exit" ] || ! grep -Eq "^$verdict" "$first/stdout.log" \
+      || [ "$receipts" != "$left" ] || [ "$(cat "$next/exit")" != "$next_exit" ]; then
+      gate_fail "a_job_withdrawn_before_it_started_is_unrun ($kind, $scenario: want '$verdict', exit $first_exit, $left receipt(s), next visit exit $next_exit; got exit $(cat "$first/exit"), $receipts receipt(s), next visit exit $(cat "$next/exit"); logs $first/stdout.log and $next/stdout.log)"
+      return 1
+    fi
+  done
+  # shellcheck disable=SC1090
+  . "$harness"
+  log="$dir/line.log"
+  for spec in "101|$line" "130|test prints $line" "130|$line
+Remote command finished: exit=130 in 9ms" "130|Selected worker: w1 at u@h"; do
+    printf '%s\n' "${spec#*|}" > "$log"
+    if is_rch_offloader_unrun "${spec%%|*}" "$log"; then
+      gate_fail "a_job_withdrawn_before_it_started_is_unrun (exit ${spec%%|*} with '${spec#*|}' counted as a job that never started)"
+      return 1
+    fi
+  done
+  gate_pass "a_job_withdrawn_before_it_started_is_unrun (test jobs and a build, withdrawn and interrupted, each with the next visit of its receipts folder; four logs that stay a FAIL)"
+}
+
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
@@ -2452,5 +2495,6 @@ a_lost_fail_stops_every_later_visit_of_the_receipts_folder
 a_killed_job_names_the_failed_tests_its_log_shows
 a_local_step_never_acts_on_the_run_that_started_it
 a_local_step_on_a_moved_checkout_is_unrun_and_leaves_no_receipt
+a_job_withdrawn_before_it_started_is_unrun
 
 gate_verdict
