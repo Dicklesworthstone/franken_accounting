@@ -135,6 +135,11 @@ consumer = "crates/fa-journal/tests/genesis/policy_outcome_keys.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-journal/tests/genesis/policy_outcome_keys.rs."
 
 [[verification_item]]
+path = "fa_journal::policy::authority_lineage"
+consumer = "crates/fa-journal/tests/policy/issuance_ancestry.rs"
+reason = "Transaction-bound form of the issuance walk that the separation-of-duties checks run through lineage_through, which also reads at a past sequence (fa-dgmi). crates/fa-journal/tests/policy/issuance_ancestry.rs proves with it that an incomplete or damaged chain never counts as an independent approver."
+
+[[verification_item]]
 path = "fa_journal::revaluation::prepare_fx_revaluation"
 consumer = "crates/fa-journal/tests/genesis/carrying/revaluation.rs"
 reason = "Verification/test-harness convenience wrapper (fn) over prepare_fx_revaluation_at exercised by crates/fa-journal/tests/genesis/carrying/revaluation.rs, fx_purchase_tests.rs, fx_law/admission.rs, and crates/fa-registers/tests/fx_revaluation.rs."
