@@ -694,6 +694,9 @@ impl<'a, V: asupersync::fs::Vfs + Clone> EntityReads<'a, V> {
         let Some((journal, folds)) = &self.journal else {
             return Err(KernelError::Corrupt("the journal was not read".into()).into());
         };
+        // Before the plain register: of a cell that is too large, only this
+        // fold can say which entity it belongs to.
+        let by_entity = journal.fold(period_code)?;
         let alone;
         let plain = if let Some(Ok((fold, _))) = folds.get(period_code) {
             fold
@@ -702,7 +705,7 @@ impl<'a, V: asupersync::fs::Vfs + Clone> EntityReads<'a, V> {
             &alone
         };
         let account_types = &mut self.account_types;
-        verify_period_by_entity(book, journal, plain, |account| {
+        verify_period_by_entity(book, journal, &by_entity, plain, |account| {
             if let Some(known) = account_types.get(&account) {
                 return Ok(*known);
             }
@@ -716,17 +719,17 @@ impl<'a, V: asupersync::fs::Vfs + Clone> EntityReads<'a, V> {
     }
 }
 
-/// Prove the per-entity register of `plain`'s period, folded from `journal`,
-/// against `plain` and the entries themselves. `type_of` answers for an account
-/// as known at the journal's sequence.
+/// Prove the per-entity register of one period, folded from `journal`, against
+/// its `plain` register and the entries themselves. `type_of` answers for an
+/// account as known at the journal's sequence.
 fn verify_period_by_entity(
     book: &BookContext,
     journal: &EntityJournal,
+    by_entity: &EntityFold,
     plain: &Fold,
     mut type_of: impl FnMut(VId) -> Result<AccountType, RegisterError>,
 ) -> Result<EntityVerification, RegisterError> {
     let period_code = plain.period.as_str();
-    let by_entity = journal.fold(period_code)?;
     let spec = &journal.spec;
     let mut findings = Vec::new();
     let sum = |column: &[EntityCell]| -> Result<AccountSums, RegisterError> {
@@ -1351,7 +1354,11 @@ mod tests {
         .unwrap();
         let journal = EntityJournal::of(&book, spec, entries, head).unwrap();
         let verify = |plain: &Fold| {
-            verify_period_by_entity(&book, &journal, plain, |_| Ok(AccountType::ASSET)).unwrap()
+            let by_entity = journal.fold(&plain.period).unwrap();
+            verify_period_by_entity(&book, &journal, &by_entity, plain, |_| {
+                Ok(AccountType::ASSET)
+            })
+            .unwrap()
         };
 
         let within = verify(&plain[&periods[0]].0);
