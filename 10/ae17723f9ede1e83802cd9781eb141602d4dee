@@ -1,0 +1,18 @@
+tier0 v1
+verdict=pass
+commit=10ae17723f9ede1e83802cd9781eb141602d4dee
+tree=e0f718d1400f11112e56e73b39a0618fa9b64ae9
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=vmi1149989
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+readiness_status=PASS
+readiness_seconds=14
+fmt_status=PASS
+fmt_seconds=40
+check_status=PASS
+check_seconds=4559
+g0_status=PASS
+g0_duration_ms=192271
+log_dir=/Users/jemanuel/.claude/projects/-Users-jemanuel-projects-franken-accounting/d2b94b60-aa0b-4e76-99d3-a18b954f850d/wbwd-backup/landing_5_1/tier0_10ae
+recorded_utc=2027-01-01T20:12:14Z
